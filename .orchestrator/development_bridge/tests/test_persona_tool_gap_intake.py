@@ -1,0 +1,945 @@
+"""Service-bound E2E and unit tests for TOOL-DEV-A (PERSONA-TOOL-DEV-A-20261202).
+
+Exercises:
+- Canonical 7-gap classification & Governance decision_kind enforcement
+- Four negative routing cases (TDA-01 existing_tool_permission, TDA-02 worker_activation,
+  TDA-04 source_or_entitlement_gap, one_off_research_compute) -> 0 engineering tasks
+- Positive thin-wrapper intake (TDA-03) across real Persona FastAPI owner, real Governance
+  FastAPI owner, real PersonaCycleController/CycleOwners, Ed25519 Development Bridge,
+  real supervisor.drain_assistant_dev_packet_inbox, and restart-surviving scoped readback
+- Positive adapter_gap & approved underlying_oss_gap (TDA-05) with byte-preserving retry
+  (identical signed bytes / emittedAt / SHA-256) and conflicting digest fail-closed
+- Revision, digest, scope, expiry, tenant, provenance, review-independence, and active-task
+  overlap guards
+- Pre-admission and post-admission revocation status lifecycle preservation
+- Read-only hosted acceptance probe (live TestClient verification + clean-env exit 77)
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services.foundation.reliable_delivery import build_record_store
+from services.governance import approval_targets
+from services.persona.persona_cycle_controller import CycleOwners
+from services.persona.tool_capability_requests import (
+    CreateToolCapabilityRequestBody,
+    PersistentToolCapabilityRequestOwner,
+    ToolCapabilityProposalParameters,
+)
+from services.persona.write_owner import (
+    CreatePersonaRequest,
+    PersistentPersonaOwner,
+    create_app as create_persona_app,
+)
+from services.runtime_auth_inbound import encode_jwt_hs256
+
+from .. import dev_bridge_inbox, persona_tool_gap_intake as intake
+from ..probe_persona_tool_gap_intake import verify_tool_gap_intake_readback
+from .dev_bridge_test_support import (
+    authoritative_test_runtime_env,
+    write_materializing_ai_status,
+)
+
+_KEY_STORE = {"assistant-bridge-dev": b"persona-tool-gap-test-signing-seed-v1"}
+_FIXED_NOW = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+_PERSONA_SECRET = "tool-dev-a-persona-jwt-secret-0123456789"
+_GOV_SECRET = "tool-dev-a-gov-jwt-secret-0123456789"
+
+
+def _persona_jwt(sub: str, roles: list[str], tenant_id: str) -> str:
+    return encode_jwt_hs256(
+        {"sub": sub, "roles": roles, "tenant_id": tenant_id, "exp": 4102444800},
+        secret=_PERSONA_SECRET,
+    )
+
+
+def _gov_jwt(sub: str, roles: list[str], tenant_id: str) -> str:
+    return encode_jwt_hs256(
+        {
+            "sub": sub,
+            "roles": roles,
+            "tenant_id": tenant_id,
+            "iss": "pantheon-test-iss",
+            "aud": "pantheon-test-aud",
+            "exp": 4102444800,
+        },
+        secret=_GOV_SECRET,
+    )
+
+
+def _build_service_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Wire real Governance FastAPI app + real Persona FastAPI app + isolated supervisor repo root."""
+    monkeypatch.setenv("PANTHEON_PERSONA_JWT_SECRET", _PERSONA_SECRET)
+    monkeypatch.setenv("PERSONA_JWT_SECRET", _PERSONA_SECRET)
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_SECRET", _GOV_SECRET)
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_ISSUER", "pantheon-test-iss")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_AUDIENCE", "pantheon-test-aud")
+    monkeypatch.setenv("GOVERNANCE_DATA_DIR", str(tmp_path / "gov_data"))
+    monkeypatch.setenv("PERSONA_STORE_BACKEND", "json")
+    monkeypatch.setenv("PERSONA_TOOL_CAPABILITY_REQUEST_STORE_BACKEND", "json")
+    monkeypatch.setenv("PANTHEON_TOOL_CAPABILITY_REQUEST_INTAKE_ENABLED", "true")
+    from ..dev_bridge_signer import public_key_environment
+
+    monkeypatch.setenv("BRIDGE_SIGNING_PUBLIC_KEYS_JSON", public_key_environment(_KEY_STORE))
+
+    gov_control_dir = str(Path(__file__).resolve().parents[3] / "services" / "control-plane" / "governance")
+    if gov_control_dir not in sys.path:
+        sys.path.insert(0, gov_control_dir)
+
+    from approval_decision import ApprovalDecision  # type: ignore
+    from services.governance import main as gov_main
+    from services.governance.pg_store import ApprovalCommandConflict, ApprovalCommandNotFound
+
+    class _CasMemoryStore:
+        def __init__(self) -> None:
+            self.rows: dict[str, dict[str, Any]] = {}
+            self.receipts: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
+
+        def get(self, decision_id: str) -> Any:
+            row = self.rows.get(decision_id)
+            return ApprovalDecision.from_dict(copy.deepcopy(row)) if row else None
+
+        def list_all(self, tenant_id: str | None = None, **kwargs: Any) -> list[Any]:
+            return [
+                ApprovalDecision.from_dict(copy.deepcopy(row))
+                for row in self.rows.values()
+                if tenant_id is None or row.get("tenant_id") == tenant_id
+            ]
+
+        def find_by_target(self, target_type: str, target_id: str) -> list[Any]:
+            return [d for d in self.list_all() if d.target_id == target_id]
+
+        def execute_command(self, *, command: dict[str, Any], mutate: Any, audit_store: Any) -> dict[str, Any]:
+            digest = hashlib.sha256(json.dumps(command, sort_keys=True).encode()).hexdigest()
+            key = (command["tenant_id"], command["actor_id"], command["idempotency_key"])
+            if key in self.receipts:
+                if self.receipts[key][0] != digest:
+                    raise ApprovalCommandConflict("Idempotency key has different command content")
+                return copy.deepcopy(self.receipts[key][1])
+            base = self.rows.get(command["decision_id"])
+            if base and base["tenant_id"] != command["tenant_id"]:
+                raise ApprovalCommandNotFound("Approval decision not found")
+            if (base.get("version", 0) if base else 0) != command["expected_version"]:
+                raise ApprovalCommandConflict("Approval base version is stale")
+            decision = mutate(ApprovalDecision.from_dict(copy.deepcopy(base)) if base else None)
+            decision.version = command["expected_version"] + 1
+            decision.event_id = f"evt-{decision.version}"
+            payload = decision.to_dict()
+            self.rows[decision.decision_id] = payload
+            self.receipts[key] = (digest, copy.deepcopy(payload))
+            return copy.deepcopy(payload)
+
+    gov_store = _CasMemoryStore()
+    monkeypatch.setattr(gov_main, "store", gov_store)
+    gov_client = TestClient(gov_main.app)
+
+    proposer_token = _gov_jwt("persona-svc", ["approval_proposer"], "tenant-alpha")
+    reviewer_token = _gov_jwt("gov-reviewer-1", ["risk_owner"], "tenant-alpha")
+    admin_token = _persona_jwt("persona-cycle-controller", ["persona.admin"], "tenant-alpha")
+    viewer_token = _persona_jwt("persona-reader", ["viewer"], "tenant-alpha")
+    tenant_b_token = _persona_jwt("tenant-b-reader", ["viewer"], "tenant-beta")
+
+    def _gov_sender(payload: dict[str, Any]) -> dict[str, Any]:
+        did = payload["decision_id"]
+        headers = {
+            "Authorization": f"Bearer {proposer_token}",
+            "X-Tenant-Id": payload["tenant_id"],
+            "Idempotency-Key": did,
+        }
+        r = gov_client.get(f"/api/governance/approvals/{did}", headers=headers)
+        if r.status_code == 200:
+            return r.json()
+        r = gov_client.post("/api/governance/approvals", json=payload, headers=headers)
+        assert r.status_code in (200, 201), r.text
+        return r.json()
+
+    persona_path = tmp_path / "personas.json"
+    persona_owner = PersistentPersonaOwner.from_json_path(persona_path)
+    for pid, name, tid, state in (
+        ("persona-alpha", "Alpha Researcher", "tenant-alpha", "paper_owner"),
+        ("persona-beta", "Beta Researcher", "tenant-alpha", "paper_owner"),
+        ("persona-panel", "Panel Consultant", "tenant-alpha", "consultable"),
+        ("persona-other-tenant", "Other Tenant", "tenant-beta", "paper_owner"),
+    ):
+        persona_owner.create(
+            CreatePersonaRequest(
+                actor_id="persona-admin",
+                persona_id=pid,
+                name=name,
+                mandate="Research",
+                tenant_id=tid,
+            )
+        )
+        raw = persona_owner._records.get(pid)
+        assert persona_owner._records.compare_and_set(pid, raw, {**raw, "lifecycle_state": state})[0]
+
+    req_store_path = tmp_path / "tool_capability_requests.json"
+    req_records = build_record_store(
+        backend="json",
+        dsn=None,
+        table_name="persona.tool_capability_requests",
+        json_path=str(req_store_path),
+        owner_service="persona-svc",
+    )
+    req_owner = PersistentToolCapabilityRequestOwner(
+        req_records,
+        persona_owner,
+        governance_sender=_gov_sender,
+        proposer_id="persona-svc",
+        now=lambda: _FIXED_NOW,
+    )
+    persona_app = create_persona_app(
+        owner=persona_owner,
+        tool_capability_request_owner=req_owner,
+    )
+    persona_client = TestClient(persona_app)
+
+    # Isolated supervisor / development-bridge repository root.
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    write_materializing_ai_status(repo_root)
+    (repo_root / "ai-activity-log.jsonl").write_text("", encoding="utf-8")
+
+    return {
+        "tmp_path": tmp_path,
+        "repo_root": repo_root,
+        "persona_path": persona_path,
+        "req_store_path": req_store_path,
+        "persona_owner": persona_owner,
+        "req_owner": req_owner,
+        "persona_client": persona_client,
+        "gov_client": gov_client,
+        "gov_store": gov_store,
+        "proposer_token": proposer_token,
+        "reviewer_token": reviewer_token,
+        "admin_token": admin_token,
+        "viewer_token": viewer_token,
+        "tenant_b_token": tenant_b_token,
+    }
+
+
+def _make_request_body(
+    *,
+    gap_type: str = "missing_mcp_facade",
+    operation: str = "quant_research.run_diagnostics",
+    adapter_ref: str | None = "services/research/adapters/statsmodels_adapter.py",
+    oss_candidate: str | None = "statsmodels",
+    alternatives: list[str] | None = None,
+    acceptance_cases: list[str] | None = None,
+    expiry: str | None = "2026-12-20T00:00:00Z",
+) -> dict[str, Any]:
+    params = ToolCapabilityProposalParameters(
+        capability_gap_type=gap_type,  # type: ignore[arg-type]
+        research_question="Verify cointegration stability across Taiwan semiconductor pairs",
+        requested_operation=operation,
+        capability_tags=["econometrics", "diagnostics"],
+        why_existing_insufficient="Adapter exists in statsmodels_adapter but lacks an OpenClaw MCP facade",
+        expected_input="governed_snapshot_ref + pair_symbols + window_days",
+        expected_output="cointegration_pvalue + owner_research_artifact_ref",
+        data_classes=["market_ohlcv"],
+        min_data_scope="TWSE daily bars 252d read_only",
+        read_write_behavior="read_only",
+        budget={"max_calls_per_run": 4, "max_latency_seconds": 30, "cost_cap_note": "bounded local compute"},
+        acceptance_cases=acceptance_cases or [
+            "positive: valid governed snapshot returns statsmodels cointegration receipt",
+            "negative: unentitled tenant or stale snapshot fails closed",
+        ],
+        underlying_oss_candidate=oss_candidate,
+        existing_adapter_ref=adapter_ref,
+        alternatives=alternatives if alternatives is not None else [
+            "checked OpenClaw catalog: no MCP facade exposed",
+            "evaluated one-off sandbox compute: reusable across daily cycles",
+        ],
+        expiry=expiry,
+    )
+    body = CreateToolCapabilityRequestBody(
+        run_purpose="daily_cycle",
+        session_ref="sess-alpha-20261207",
+        run_ref="run-alpha-20261207-01",
+        packet_id="pkt-alpha-20261207-01",
+        case_file_id="cf-alpha-20261207-01",
+        proposal_index=0,
+        evidence_refs=["casefile:cf-alpha-20261207-01", "prototype:research-proto-001"],
+        cited_case_file_item_ids=["item-1"],
+        reason="Need thin MCP facade over existing statsmodels diagnostics adapter",
+        request=params,
+    )
+    return body.model_dump(mode="json")
+
+
+def _submit_via_http(
+    env: dict[str, Any],
+    *,
+    idem_key: str,
+    persona_id: str = "persona-alpha",
+    tenant_id: str = "tenant-alpha",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    body = _make_request_body(**kwargs)
+    resp = env["persona_client"].post(
+        f"/api/personas/{persona_id}/tool-capability-requests",
+        json=body,
+        headers={
+            "Authorization": f"Bearer {env['admin_token']}",
+            "X-Tenant-Id": tenant_id,
+            "Idempotency-Key": idem_key,
+        },
+    )
+    assert resp.status_code in (200, 201), resp.text
+    return resp.json()
+
+
+def _approve_in_governance(
+    env: dict[str, Any],
+    record: dict[str, Any],
+    *,
+    decision_kind: str = "engineering_approval",
+    expires_at: str | None = None,
+    allowed_scope: list[str] | None = None,
+    target_repo: str = "pantheon",
+) -> dict[str, Any]:
+    did = record["governance_decision_id"]
+    headers = {
+        "Authorization": f"Bearer {env['reviewer_token']}",
+        "X-Tenant-Id": record["tenant_id"],
+    }
+    rev = env["gov_client"].post(
+        f"/api/governance/approvals/{did}/review",
+        json={"expected_version": 1, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+        headers={**headers, "Idempotency-Key": f"rev-{did}"},
+    )
+    assert rev.status_code == 200, rev.text
+
+    exp = expires_at or (datetime.now(timezone.utc) + timedelta(days=5)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    grant_scope: dict[str, Any] = {
+        "decision_kind": decision_kind,
+        "tenant_id": record["tenant_id"],
+        "persona_id": record["persona_id"],
+        "request_id": record["request_id"],
+        "request_version": str(record["version"]),
+        "content_digest": record["content_digest"],
+        "run_purpose": "daily_cycle",
+        "granted_tools": [],
+    }
+    if decision_kind == "engineering_approval":
+        grant_scope["target_repo"] = target_repo
+        if allowed_scope is not None:
+            grant_scope["allowed_scope"] = allowed_scope
+
+    dec = env["gov_client"].post(
+        f"/api/governance/approvals/{did}/decide",
+        json={
+            "expected_version": 2,
+            "outcome": "approved",
+            "rationale": "Scoped engineering review approved; no tool grant implied",
+            "actor_role": "risk_owner",
+            "actor_id": "gov-reviewer-1",
+            "expires_at": exp,
+            "grant_scope": grant_scope,
+        },
+        headers={**headers, "Idempotency-Key": f"dec-{did}"},
+    )
+    assert dec.status_code == 200, dec.text
+    return dec.json()
+
+
+def _revoke_in_governance(env: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    did = record["governance_decision_id"]
+    headers = {
+        "Authorization": f"Bearer {env['reviewer_token']}",
+        "X-Tenant-Id": record["tenant_id"],
+        "Idempotency-Key": f"revoke-{did}",
+    }
+    cur = env["gov_client"].get(f"/api/governance/approvals/{did}", headers=headers).json()
+    resp = env["gov_client"].post(
+        f"/api/governance/approvals/{did}/revoke",
+        json={
+            "expected_version": cur["version"],
+            "actor_role": "risk_owner",
+            "actor_id": "gov-reviewer-1",
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_tda_seven_gap_classification_and_governance_decision_kind_enforcement():
+    """All 7 documented gap types classify deterministically and enforce strict decision_kind boundaries."""
+    assert len(approval_targets.TOOL_CAPABILITY_GAP_TYPES) == 7
+    assert approval_targets.ENGINEERING_CAPABILITY_GAP_TYPES == frozenset({
+        "missing_mcp_facade",
+        "adapter_gap",
+        "underlying_oss_gap",
+    })
+    assert approval_targets.NON_ENGINEERING_CAPABILITY_GAP_TYPES == frozenset({
+        "existing_tool_permission",
+        "worker_activation",
+        "source_or_entitlement_gap",
+        "one_off_research_compute",
+    })
+
+    for gap in approval_targets.NON_ENGINEERING_CAPABILITY_GAP_TYPES:
+        info = intake.classify_persona_tool_gap(gap)
+        assert info["engineering_eligible"] is False
+    for gap in approval_targets.ENGINEERING_CAPABILITY_GAP_TYPES:
+        info = intake.classify_persona_tool_gap(gap)
+        assert info["engineering_eligible"] is True
+        assert info["expected_decision_kind"] == "engineering_approval"
+
+    digest = "a" * 64
+    base_scope = {
+        "tenant_id": "t1",
+        "persona_id": "p1",
+        "request_id": "tcr-1",
+        "request_version": "1",
+        "content_digest": digest,
+        "run_purpose": "daily_cycle",
+        "granted_tools": [],
+    }
+
+    # engineering_approval MUST be rejected for all 4 non-engineering gap types.
+    for non_eng_gap in approval_targets.NON_ENGINEERING_CAPABILITY_GAP_TYPES:
+        errs = approval_targets.grant_scope_errors(
+            {**base_scope, "decision_kind": "engineering_approval"},
+            subject={"capability_gap_type": non_eng_gap, "request_id": "tcr-1", "persona_id": "p1", "content_digest": digest},
+        )
+        assert any("engineering_approval" in e for e in errs), (non_eng_gap, errs)
+
+    # worker_activation & data_entitlement only match their exact gap types.
+    assert approval_targets.grant_scope_errors(
+        {**base_scope, "decision_kind": "worker_activation"},
+        subject={"capability_gap_type": "worker_activation", "request_id": "tcr-1", "persona_id": "p1", "content_digest": digest},
+    ) == []
+    assert any(
+        "worker_activation" in e
+        for e in approval_targets.grant_scope_errors(
+            {**base_scope, "decision_kind": "worker_activation"},
+            subject={"capability_gap_type": "missing_mcp_facade", "request_id": "tcr-1", "persona_id": "p1", "content_digest": digest},
+        )
+    )
+    assert approval_targets.grant_scope_errors(
+        {**base_scope, "decision_kind": "data_entitlement"},
+        subject={"capability_gap_type": "source_or_entitlement_gap", "request_id": "tcr-1", "persona_id": "p1", "content_digest": digest},
+    ) == []
+    assert any(
+        "source_or_entitlement_gap" in e
+        for e in approval_targets.grant_scope_errors(
+            {**base_scope, "decision_kind": "data_entitlement"},
+            subject={"capability_gap_type": "one_off_research_compute", "request_id": "tcr-1", "persona_id": "p1", "content_digest": digest},
+        )
+    )
+
+    # Forbidden engineering scope paths fail closed.
+    for bad_path in (
+        "services/execution/router.py",
+        "services/capital/pool.py",
+        "services/governance/main.py",
+        ".orchestrator/supervisor.py",
+        "../outside",
+        "/etc/passwd",
+        "ai-status.json",
+    ):
+        errs = approval_targets.grant_scope_errors(
+            {**base_scope, "decision_kind": "engineering_approval", "allowed_scope": [bad_path]},
+            subject={"capability_gap_type": "missing_mcp_facade", "request_id": "tcr-1", "persona_id": "p1", "content_digest": digest},
+        )
+        assert any("forbidden or invalid path" in e for e in errs), (bad_path, errs)
+
+
+def test_tda01_02_04_and_one_off_four_negative_routing_cases(tmp_path, monkeypatch):
+    """TDA-01, TDA-02, TDA-04, and one_off_research_compute stay with existing non-engineering owners."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+    cases = [
+        ("existing_tool_permission", "governance_persona_profile_owner", "route_to_p1_tool_use_grant"),
+        ("worker_activation", "oss_worker_activation_owner", "route_to_worker_activation_gate"),
+        ("source_or_entitlement_gap", "source_data_owner", "route_to_source_entitlement_owner"),
+        ("one_off_research_compute", "existing_sandbox_oss_adapter", "route_to_one_off_research_compute"),
+    ]
+    for idx, (gap_type, expected_owner, expected_action) in enumerate(cases):
+        record = _submit_via_http(
+            env,
+            idem_key=f"neg-route-{idx}",
+            gap_type=gap_type,
+            operation=f"research.op_{idx}",
+        )
+        result = intake.submit_persona_tool_gap_to_bridge(
+            record,
+            governance_decision=None,
+            repo_root=env["repo_root"],
+            key_store=_KEY_STORE,
+            now_fn=lambda: _FIXED_NOW,
+        )
+        assert result["status"] == "routed_to_existing_owner"
+        assert result["queued"] is False
+        assert result["packet_id"] is None
+        assert result["task_id"] is None
+        receipt = result["receipt"]
+        assert receipt["routing_outcome"] == "routed_to_existing_owner"
+        assert receipt["target_owner"] == expected_owner
+        assert receipt["reason"] == expected_action
+        assert receipt["engineering_task_id"] is None
+        assert receipt["profile_changed"] is False
+
+    # Zero packets queued and zero engineering tasks created in TaskStore.
+    inbox = env["repo_root"] / ".orchestrator" / "assistant-dev-packets"
+    assert not (inbox / "pending").exists() or list((inbox / "pending").glob("*.json")) == []
+    state = json.loads((env["repo_root"] / "ai-status.json").read_text(encoding="utf-8"))
+    assert state["tasks"] == []
+
+
+def test_tda03_service_bound_thin_wrapper_intake_supervisor_receipt_and_restart_readback(tmp_path, monkeypatch):
+    """TDA-03 full E2E: Persona owner -> Governance -> Ed25519 bridge -> supervisor drain -> restart readback -> probe."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+    record = _submit_via_http(
+        env,
+        idem_key="tda03-thin-wrapper-001",
+        gap_type="missing_mcp_facade",
+        operation="quant_research.run_diagnostics",
+    )
+    assert record["profile_changed"] is False
+
+    gov_decision = _approve_in_governance(
+        env,
+        record,
+        decision_kind="engineering_approval",
+        allowed_scope=["services/research-worker-gateway/", "services/research/adapters/"],
+    )
+
+    # Queue signed packet via local Development Bridge.
+    submit_res = intake.submit_persona_tool_gap_to_bridge(
+        record,
+        governance_decision=gov_decision,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        engineering_owner="Claude2",
+        engineering_reviewer="Codex2",
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert submit_res["status"] == "queued"
+    assert submit_res["queued"] is True
+    assert submit_res["task_id"].startswith("PERSONA-TOOL-GAP-")
+    assert submit_res["signed_bytes_sha256"]
+    assert submit_res["receipt"]["routing_outcome"] == "pending_engineering_pickup"
+    assert submit_res["receipt"]["profile_changed"] is False
+
+    # Drain through the real inbox drainer + materializer with authoritative runtime env.
+    from ..dev_bridge_signer import public_key_environment
+
+    dispatch_env = {
+        **authoritative_test_runtime_env(env["repo_root"]),
+        "BRIDGE_SIGNING_PUBLIC_KEYS_JSON": public_key_environment(_KEY_STORE),
+    }
+    drain = dev_bridge_inbox.drain_task_packet_inbox(
+        repo_root=str(env["repo_root"]),
+        dispatch_env=dispatch_env,
+    )
+    assert drain["processedCount"] == 1
+    assert drain["errorCount"] == 0
+    drained_receipt = drain["packets"][0]
+    assert drained_receipt["status"] == "processed"
+    gap_receipt = drained_receipt["personaToolGapReceipt"]
+    assert gap_receipt["routing_outcome"] == "admitted_engineering_task"
+    assert gap_receipt["engineering_task_id"] == submit_res["task_id"]
+    assert gap_receipt["request_id"] == record["request_id"]
+    assert gap_receipt["tenant_id"] == "tenant-alpha"
+    assert gap_receipt["persona_id"] == "persona-alpha"
+    assert gap_receipt["profile_changed"] is False
+
+    # Verify single materialized thin-wrapper task in TaskStore.
+    state = json.loads((env["repo_root"] / "ai-status.json").read_text(encoding="utf-8"))
+    assert len(state["tasks"]) == 1
+    mat_task = state["tasks"][0]
+    assert mat_task["id"] == submit_res["task_id"]
+    assert mat_task["owner"] == "Claude2"
+    assert mat_task["reviewer"] == "Codex2"
+    assert "Thin MCP facade only" in mat_task["acceptance"][0]
+    assert mat_task["dev_bridge"]["tool_capability_intake"]["request_id"] == record["request_id"]
+    assert mat_task["dev_bridge"]["tool_capability_intake"]["content_digest"] == record["content_digest"]
+
+    # Sync restricted summary to Persona owner (profile_changed stays False).
+    synced = intake.sync_restricted_receipt_to_owner(env["req_owner"], gap_receipt)
+    assert synced is not None
+    assert synced["profile_changed"] is False
+    assert submit_res["task_id"] in synced["persona_summary"]
+
+    # Simulate FULL RESTART: construct fresh owners & CycleOwners from disk only.
+    restarted_persona_owner = PersistentPersonaOwner.from_json_path(env["persona_path"])
+    restarted_req_owner = PersistentToolCapabilityRequestOwner(
+        build_record_store(
+            backend="json",
+            dsn=None,
+            table_name="persona.tool_capability_requests",
+            json_path=str(env["req_store_path"]),
+            owner_service="persona-svc",
+        ),
+        restarted_persona_owner,
+    )
+    restarted_owners = CycleOwners(
+        restarted_persona_owner,
+        pool_store=None,
+        tool_capability_request_owner=restarted_req_owner,
+        tool_gap_receipt_reader=lambda *, tenant_id, persona_id, request_id, version: intake.read_scoped_persona_tool_gap_receipt(
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+            request_id=request_id,
+            version=version,
+            repo_root=env["repo_root"],
+        ),
+    )
+
+    # Original requester reads back its exact scoped receipt after restart!
+    alpha = restarted_persona_owner.get("persona-alpha").model_dump(mode="json")
+    alpha_readback = restarted_owners.observe_tool_capability_requests(alpha)
+    assert len(alpha_readback) == 1
+    row = alpha_readback[0]
+    assert row["request_id"] == record["request_id"]
+    assert row["engineering_eligible"] is True
+    assert row["target_owner"] == "research_worker_gateway_owner"
+    assert row["profile_changed"] is False
+    assert row["engineering_receipt"]["routing_outcome"] == "admitted_engineering_task"
+    assert row["engineering_receipt"]["engineering_task_id"] == submit_res["task_id"]
+
+    # Isolation: other persona in same tenant, different tenant, and Consultation persona see ZERO!
+    beta = restarted_persona_owner.get("persona-beta").model_dump(mode="json")
+    assert restarted_owners.observe_tool_capability_requests(beta) == []
+    other_tenant = restarted_persona_owner.get("persona-other-tenant").model_dump(mode="json")
+    assert restarted_owners.observe_tool_capability_requests(other_tenant) == []
+    panel = restarted_persona_owner.get("persona-panel").model_dump(mode="json")
+    assert restarted_owners.observe_tool_capability_requests(panel) == []
+    # Scoped bridge reader also denies cross-persona and cross-tenant reads.
+    assert intake.read_scoped_persona_tool_gap_receipt(
+        tenant_id="tenant-alpha",
+        persona_id="persona-beta",
+        request_id=record["request_id"],
+        version=1,
+        repo_root=env["repo_root"],
+    ) is None
+    assert intake.read_scoped_persona_tool_gap_receipt(
+        tenant_id="tenant-beta",
+        persona_id="persona-alpha",
+        request_id=record["request_id"],
+        version=1,
+        repo_root=env["repo_root"],
+    ) is None
+
+    # Read-only hosted acceptance probe passes against live TestClients + durable supervisor receipt.
+    probe_report = verify_tool_gap_intake_readback(
+        persona_get=lambda path: env["persona_client"].get(
+            path,
+            headers={"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"},
+        ).json(),
+        governance_get=lambda path: env["gov_client"].get(
+            path,
+            headers={"Authorization": f"Bearer {env['reviewer_token']}", "X-Tenant-Id": "tenant-alpha"},
+        ).json(),
+        tenant_id="tenant-alpha",
+        persona_id="persona-alpha",
+        request_id=record["request_id"],
+        supervisor_receipt_reader=lambda tid, pid, rid, ver: intake.read_scoped_persona_tool_gap_receipt(
+            tenant_id=tid,
+            persona_id=pid,
+            request_id=rid,
+            version=ver,
+            repo_root=env["repo_root"],
+        ),
+    )
+    assert probe_report["passed"] is True, probe_report
+    assert probe_report["engineering_task_id"] == submit_res["task_id"]
+    assert probe_report["routing_outcome"] == "admitted_engineering_task"
+
+    # Clean-env probe CLI exits 77 cleanly.
+    probe_path = Path(__file__).resolve().parents[1] / "probe_persona_tool_gap_intake.py"
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("PANTHEON_")}
+    proc = subprocess.run([sys.executable, str(probe_path)], env=clean_env, capture_output=True, text=True)
+    assert proc.returncode == 77
+
+
+def test_tda05_adapter_and_underlying_oss_gap_byte_preserving_retry_and_conflict(tmp_path, monkeypatch):
+    """TDA-05: underlying_oss_gap requires alternatives & positive/negative cases; retries replay exact signed bytes; conflicts fail closed."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+
+    # Missing alternatives -> rejected fail-closed before signing.
+    incomplete = _submit_via_http(
+        env,
+        idem_key="tda05-incomplete",
+        gap_type="underlying_oss_gap",
+        operation="regime.markov_copula",
+        alternatives=[],
+        acceptance_cases=["single case only"],
+    )
+    gov_inc = _approve_in_governance(env, incomplete, decision_kind="engineering_approval")
+    res_inc = intake.submit_persona_tool_gap_to_bridge(
+        incomplete,
+        governance_decision=gov_inc,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res_inc["status"] == "rejected"
+    assert res_inc["queued"] is False
+    assert "underlying_oss_gap_requires_evaluated_alternatives" in res_inc["errors"]
+    assert "underlying_oss_gap_requires_positive_and_negative_acceptance_cases" in res_inc["errors"]
+
+    # Valid approved underlying_oss_gap -> signed and queued once.
+    valid = _submit_via_http(
+        env,
+        idem_key="tda05-valid-oss-gap",
+        gap_type="underlying_oss_gap",
+        operation="regime.markov_copula",
+        oss_candidate="statsmodels",
+        adapter_ref="services/research/adapters/statsmodels_adapter.py",
+    )
+    gov_valid = _approve_in_governance(env, valid, decision_kind="engineering_approval")
+
+    first = intake.submit_persona_tool_gap_to_bridge(
+        valid,
+        governance_decision=gov_valid,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert first["status"] == "queued"
+    assert first["replayed_existing_signed_bytes"] is False
+
+    # Retry 5 minutes later: MUST replay exact first-signed bytes (no new emittedAt / signature!).
+    later_now = _FIXED_NOW + timedelta(minutes=5)
+    retry = intake.submit_persona_tool_gap_to_bridge(
+        valid,
+        governance_decision=gov_valid,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: later_now,
+    )
+    assert retry["status"] == "duplicate_pending"
+    assert retry["duplicate"] is True
+    assert retry["replayed_existing_signed_bytes"] is True
+    assert retry["signed_bytes_sha256"] == first["signed_bytes_sha256"]
+    assert retry["signed_packet_bytes"] == first["signed_packet_bytes"]
+    assert retry["emitted_at"] == first["emitted_at"]
+    assert retry["packet_digest"] == first["packet_digest"]
+    assert retry["task_id"] == first["task_id"]
+
+    # Conflicting digest on same (request_id, version): MUST fail closed without overwriting!
+    conflicting = copy.deepcopy(valid)
+    conflicting["content_digest"] = "f" * 64
+    conflict_res = intake.submit_persona_tool_gap_to_bridge(
+        conflicting,
+        governance_decision=gov_valid,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: later_now,
+    )
+    assert conflict_res["status"] == "conflict"
+    assert conflict_res["queued"] is False
+    assert conflict_res["receipt"]["routing_outcome"] == "conflict"
+    assert conflict_res["receipt"]["reason"] == "conflicting_request_digest"
+
+    # Original pending signed bytes remain completely untouched.
+    pending_leaf = env["repo_root"] / ".orchestrator" / "assistant-dev-packets" / "pending" / f"{first['packet_id']}.json"
+    assert hashlib.sha256(pending_leaf.read_bytes()).hexdigest() == first["signed_bytes_sha256"]
+
+
+def test_validation_failures_revision_digest_scope_expiry_tenant_provenance_and_review_independence(tmp_path, monkeypatch):
+    """Every pre-admission check fails closed: digest, revision, expiry, stale, tenant, repo/scope, review independence."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+    record = _submit_via_http(env, idem_key="val-checks-01", gap_type="adapter_gap", operation="alpha.factor_ic")
+    gov = _approve_in_governance(env, record, decision_kind="engineering_approval")
+
+    # 1. Tampered request content vs recorded content_digest.
+    tampered = copy.deepcopy(record)
+    tampered["reason"] = "tampered after submit"
+    v_tamper = intake.validate_persona_tool_gap_intake(tampered, governance_decision=gov, now_fn=lambda: _FIXED_NOW)
+    assert not v_tamper["admissible"] and "content_digest_mismatch" in v_tamper["errors"]
+
+    # 2. Revision mismatch.
+    bad_rev_gov = copy.deepcopy(gov)
+    bad_rev_gov["target_version"] = "2"
+    v_rev = intake.validate_persona_tool_gap_intake(record, governance_decision=bad_rev_gov, now_fn=lambda: _FIXED_NOW)
+    assert not v_rev["admissible"] and "governance_revision_mismatch" in v_rev["errors"]
+
+    # 3. Expired Governance decision.
+    future_after_expiry = datetime.now(timezone.utc) + timedelta(days=30)
+    v_exp = intake.validate_persona_tool_gap_intake(record, governance_decision=gov, now_fn=lambda: future_after_expiry)
+    assert not v_exp["admissible"] and v_exp["routing_outcome"] == "expired"
+
+    # 4. Superseded Governance decision -> stale.
+    sup_gov = copy.deepcopy(gov)
+    sup_gov["decision_state"] = "superseded"
+    v_sup = intake.validate_persona_tool_gap_intake(record, governance_decision=sup_gov, now_fn=lambda: _FIXED_NOW)
+    assert not v_sup["admissible"] and v_sup["routing_outcome"] == "stale"
+
+    # 5. Tenant mismatch.
+    v_tenant = intake.validate_persona_tool_gap_intake(
+        record, governance_decision=gov, expected_tenant_id="tenant-beta", now_fn=lambda: _FIXED_NOW
+    )
+    assert not v_tenant["admissible"] and "tenant_scope_mismatch" in v_tenant["errors"]
+
+    # 6. Disallowed target_repo and forbidden scope.
+    v_repo = intake.validate_persona_tool_gap_intake(
+        record, governance_decision=gov, target_repo="unknown-repo", allowed_repos=("pantheon",), now_fn=lambda: _FIXED_NOW
+    )
+    assert not v_repo["admissible"] and any("target_repo_not_allowed" in e for e in v_repo["errors"])
+    v_scope = intake.validate_persona_tool_gap_intake(
+        record, governance_decision=gov, artifact_scope=["services/capital/ledger.py"], now_fn=lambda: _FIXED_NOW
+    )
+    assert not v_scope["admissible"] and any("forbidden_engineering_scope_path" in e for e in v_scope["errors"])
+
+    # 7. Same-family owner/reviewer rejected without explicit capacity exception.
+    v_family = intake.validate_persona_tool_gap_intake(
+        record,
+        governance_decision=gov,
+        engineering_owner="Antigravity2",
+        engineering_reviewer="Antigravity",
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert not v_family["admissible"] and "reviewer_must_be_different_model_family" in v_family["errors"]
+
+    # 8. Consultation / non-daily purpose rejected.
+    bad_purpose = copy.deepcopy(record)
+    bad_purpose["run_purpose"] = "consultation"
+    v_purpose = intake.validate_persona_tool_gap_intake(bad_purpose, governance_decision=gov, now_fn=lambda: _FIXED_NOW)
+    assert not v_purpose["admissible"] and "purpose_not_allowed" in v_purpose["errors"]
+
+
+def test_revocation_lifecycle_before_and_after_admission(tmp_path, monkeypatch):
+    """Pre-admission revocation stops pending packet; post-admission revocation preserves shared artifacts."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+    from ..dev_bridge_signer import public_key_environment
+
+    dispatch_env = {
+        **authoritative_test_runtime_env(env["repo_root"]),
+        "BRIDGE_SIGNING_PUBLIC_KEYS_JSON": public_key_environment(_KEY_STORE),
+    }
+
+    # Case A: Pre-admission revocation stops unadmitted pending packet.
+    rec_pre = _submit_via_http(env, idem_key="rev-pre-01", gap_type="missing_mcp_facade", operation="quant.pre_rev")
+    gov_pre = _approve_in_governance(env, rec_pre, decision_kind="engineering_approval")
+    queued_pre = intake.submit_persona_tool_gap_to_bridge(
+        rec_pre, governance_decision=gov_pre, repo_root=env["repo_root"], key_store=_KEY_STORE, now_fn=lambda: _FIXED_NOW
+    )
+    assert queued_pre["queued"] is True
+
+    revoked_gov_pre = _revoke_in_governance(env, rec_pre)
+    stop_res = intake.submit_persona_tool_gap_to_bridge(
+        rec_pre,
+        governance_decision=revoked_gov_pre,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert stop_res["status"] == "revoked_before_admission"
+    assert stop_res["stopped_pending"] is True
+    assert stop_res["receipt"]["routing_outcome"] == "revoked"
+
+    # Supervisor drain MUST NOT materialize the stopped revoked packet.
+    drain_pre = dev_bridge_inbox.drain_task_packet_inbox(repo_root=str(env["repo_root"]), dispatch_env=dispatch_env)
+    assert drain_pre["processedCount"] == 0
+    assert json.loads((env["repo_root"] / "ai-status.json").read_text(encoding="utf-8"))["tasks"] == []
+
+    # Stale retry with old approved decision copy still sees revoked_before_admission receipt!
+    stale_retry = intake.submit_persona_tool_gap_to_bridge(
+        rec_pre, governance_decision=gov_pre, repo_root=env["repo_root"], key_store=_KEY_STORE, now_fn=lambda: _FIXED_NOW
+    )
+    assert stale_retry["status"] == "revoked"
+    assert stale_retry["queued"] is False
+
+    # Case B: Post-admission revocation preserves TaskStore task & shared artifacts.
+    rec_post = _submit_via_http(env, idem_key="rev-post-01", gap_type="adapter_gap", operation="quant.post_rev")
+    gov_post = _approve_in_governance(env, rec_post, decision_kind="engineering_approval")
+    queued_post = intake.submit_persona_tool_gap_to_bridge(
+        rec_post, governance_decision=gov_post, repo_root=env["repo_root"], key_store=_KEY_STORE, now_fn=lambda: _FIXED_NOW
+    )
+    drain_post = dev_bridge_inbox.drain_task_packet_inbox(repo_root=str(env["repo_root"]), dispatch_env=dispatch_env)
+    assert drain_post["processedCount"] == 1
+
+    revoked_gov_post = _revoke_in_governance(env, rec_post)
+    post_rev = intake.submit_persona_tool_gap_to_bridge(
+        rec_post,
+        governance_decision=revoked_gov_post,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert post_rev["status"] == "post_admission_revocation_recorded"
+    assert post_rev["shared_artifacts_preserved"] is True
+    assert post_rev["task_id"] == queued_post["task_id"]
+    assert post_rev["receipt"]["routing_outcome"] == "revoked"
+    assert post_rev["receipt"]["engineering_task_status"] == "stop_requested_after_admission"
+
+    # Admitted task remains preserved in TaskStore (no silent deletion of shared artifacts).
+    tasks_after = json.loads((env["repo_root"] / "ai-status.json").read_text(encoding="utf-8"))["tasks"]
+    assert [t["id"] for t in tasks_after] == [queued_post["task_id"]]
+
+    # Owner sync preserves revoked status even if a stale admitted receipt arrives later.
+    intake.sync_restricted_receipt_to_owner(env["req_owner"], post_rev["receipt"])
+    after_rev = env["req_owner"].get(persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=rec_post["request_id"])
+    assert after_rev["status"] == "revoked"
+    intake.sync_restricted_receipt_to_owner(
+        env["req_owner"],
+        {**post_rev["receipt"], "routing_outcome": "admitted_engineering_task"},
+    )
+    after_stale = env["req_owner"].get(persona_id="persona-alpha", tenant_id="tenant-alpha", request_id=rec_post["request_id"])
+    assert after_stale["status"] == "revoked"
+
+
+def test_prior_active_task_overlap_prevents_duplicate_or_overlapping_tasks(tmp_path, monkeypatch):
+    """Active TaskStore task covering the same capability contract or operation is reused (0 overlapping tasks)."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+
+    # Seed an active task in ai-status.json (simulating e.g. an active P2 / tool-gap task).
+    status_path = env["repo_root"] / "ai-status.json"
+    status_path.write_text(
+        json.dumps({
+            "tasks": [
+                {
+                    "id": "PERSONA-TOOL-P2-A-20261201",
+                    "title": "Read licensed point-in-time market data through an approved read-only MCP",
+                    "status": "in_progress",
+                    "owner": "Antigravity",
+                    "reviewer": "Codex2",
+                    "covered_operations": ["market_data.get_snapshot"],
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    record = _submit_via_http(
+        env,
+        idem_key="overlap-p2a-01",
+        gap_type="missing_mcp_facade",
+        operation="market_data.get_snapshot",
+        adapter_ref="services/research/governed_market_dataset.py",
+        oss_candidate="governed_market_dataset",
+    )
+    gov = _approve_in_governance(env, record, decision_kind="engineering_approval")
+
+    res = intake.submit_persona_tool_gap_to_bridge(
+        record,
+        governance_decision=gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res["status"] == "reused_existing_task"
+    assert res["queued"] is False
+    assert res["reused_existing_task"] is True
+    assert res["task_id"] == "PERSONA-TOOL-P2-A-20261201"
+    assert res["receipt"]["routing_outcome"] == "reused_existing_task"
+    assert res["receipt"]["engineering_task_id"] == "PERSONA-TOOL-P2-A-20261201"
+
+    # Zero new tasks created and zero packets queued.
+    tasks = json.loads(status_path.read_text(encoding="utf-8"))["tasks"]
+    assert len(tasks) == 1
