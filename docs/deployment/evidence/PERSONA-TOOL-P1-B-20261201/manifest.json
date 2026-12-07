@@ -2,11 +2,11 @@
   "task_id": "PERSONA-TOOL-P1-B-20261201",
   "owner": "Antigravity",
   "reviewer": "Antigravity2",
-  "review_independence_note": "Residual finding RES-P1B-001: owner=Antigravity and currently assigned reviewer=Antigravity2 belong to the same model family; Human/Ops should reassign reviewer to a cross-family agent (e.g. Claude or Codex) if another family has capacity, or record the capacity exception per AGENTS.md.",
+  "review_independence_note": "Capacity exception for RES-P1B-001 recorded by Human/Ops on 2026-12-07T04:39:18Z per AGENTS.md Review Independence: claude1/claude2 (quota_terminal until 2026-12-07T12:00:00Z) and codex1/lupinchen (quota_terminal until 2026-12-11T14:12:00Z) currently lack capacity, so assigned reviewer remains Antigravity2.",
   "base_branch": "dev",
   "base_dev_sha": "4263cd2e1701f6460053ac146b94f8158a33fb0c",
-  "source_head": "6cdc1f114692bede6c7a2e87e821780600f82d6a",
-  "manifest_note": "source_head records the verified code+test+probe commit immediately preceding this evidence-manifest commit; PR handoff freezes the exact PR head containing this manifest.",
+  "source_head": "da95f0e13e6d5c8a98c8404af9ab53d90e80073d",
+  "manifest_note": "source_head records the verified code+test+probe+storage-manifest commit immediately preceding this evidence-manifest commit; PR handoff freezes the exact PR head containing this manifest.",
   "design_prs": [8196, 8268],
   "prerequisite_tasks": ["PERSONA-TOOL-P1-A-20261201"],
   "requirements": ["REQ-004", "REQ-011", "REQ-013", "REQ-014", "G01", "G02", "V05", "P1-01", "SEC-01", "SEC-02", "CLEAN-01"],
@@ -90,6 +90,9 @@
     ],
     "services/persona/probe_tool_profile_revision_readback.py": [
       "Executable read-only acceptance probe verifying request -> Governance decision -> Persona profile revision -> action-capability readback (exits 77 skipped when hosted probe env vars are absent)"
+    ],
+    "docs/operations/storage-manifest.json": [
+      "Registered changed persistent writers per AGENTS.md Runtime Budget: updated schema_table persona.personas (metadata.tool_profile_state caps 50/200/200, _prune_bounded_state cleanup, bound_proof), table runs & sqlite_connect persona_tool_broker.py (4 research_child lineage TEXT columns under MAX_RUNS=500 & 3600s TTL), schema_table governance.approval_decisions (in-place metadata.grant_scope), schema_table persona.tool_capability_requests (in-place apply transitions), and added two structured runtime_budgets entries."
     ]
   },
   "existing_implementation_inventory_and_reuse_matrix": {
@@ -174,8 +177,8 @@
         "result": "34 passed, 0 failed (tsc build + node --test, exit 0; includes cold-cache & post-restart non-Pantheon /authorize security test)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
-        "result": "passed (exit 0; storage manifest bounded=40, failures=[])"
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; test_check_storage_manifest 11 passed; ci_stage0 validate passed)"
       },
       {
         "command": "env -i PATH=\"/usr/bin:/bin\" .venv-pantheon/bin/python3 services/persona/probe_tool_profile_revision_readback.py",
@@ -207,22 +210,44 @@
     ]
   },
   "runtime_budget_and_storage": {
+    "storage_manifest_registered": true,
+    "storage_manifest_path": "docs/operations/storage-manifest.json",
     "new_recurring_jobs": 0,
     "new_storage_tables": 0,
     "changed_existing_writers": [
       {
         "surface": "persona.personas (metadata.tool_profile_state via PersistentPersonaOwner.try_metadata_cas)",
-        "cadence": "event-driven on Governance tool_use_grant apply, sync, revoke, or rollback (0 recurring jobs; <= 1-2/persona/week typical)",
-        "hosted_scale_estimate": "3 enrolled dev personas -> <= 1-2 revisions/week (~2-4 KB/revision; <= 50 KB/persona steady-state)",
+        "storage_manifest_entries": [
+          "entries[kind=schema_table,name=persona.personas]",
+          "runtime_budgets[name=Persona versioned tool_profile_state (key metadata.tool_profile_state inside persona.personas)]"
+        ],
+        "cadence": "event-driven on Governance tool_use_grant apply, sync, revoke, rollback, or operator freeze/kill-switch control change (0 recurring jobs; <= 1-2/persona/week typical)",
+        "hosted_scale_estimate": "3 enrolled dev personas -> <= 1-2 revisions/week (~2-4 KB/revision; <= 50 KB/persona steady-state typical, <= ~250 KB/persona absolute worst-case ceiling; ~1-2 KB/day across all 3 personas prior to cap and 0 B/day net steady-state)",
         "cap": "MAX_PROFILE_REVISIONS_PER_PERSONA=50, MAX_REVOKED_DECISIONS_PER_PERSONA=200, MAX_APPLIED_DECISIONS_PER_PERSONA=200",
         "cleanup": "_prune_bounded_state synchronously prunes oldest superseded/revoked/rolled_back revisions above 50 on write while preserving baseline r1, active_revision, and pending_revision; revoked/applied decision maps capped at 200."
       },
       {
         "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py (SQLite runs table: 4 TEXT columns parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id)",
+        "storage_manifest_entries": [
+          "entries[kind=table,name=runs]",
+          "entries[kind=sqlite_connect,name=services/openclaw-gateway-adapter/persona_tool_broker.py]",
+          "runtime_budgets[name=PersonaToolBroker research_child lineage columns (parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id inside SQLite runs table)]"
+        ],
         "cadence": "event-driven on research_child run registration (0 recurring jobs)",
-        "hosted_scale_estimate": "adds <= ~120 bytes per research_child run row; already governed by existing MAX_RUNS=500, MAX_CALLS=10000 and run TTL pruning in _Store._prune_locked",
-        "cap": "MAX_RUNS=500, MAX_CALLS=10000 (registered in docs/operations/storage-manifest.json)",
+        "hosted_scale_estimate": "adds <= ~120 bytes per research_child run row (<= ~2 KB/day at hosted scale before 3600s TTL pruning); already governed by existing MAX_RUNS=500, MAX_CALLS=10000 and run TTL pruning in _Store._prune_locked",
+        "cap": "MAX_RUNS=500, MAX_CALLS=10000, MAX_AUTHORIZATIONS=2000, run_ttl_seconds=3600s (registered in docs/operations/storage-manifest.json)",
         "cleanup": "Existing _Store._prune_locked deletes expired runs/calls and evicts oldest runs over cap."
+      },
+      {
+        "surface": "governance.approval_decisions (in-place metadata.grant_scope on tool_capability_request approval) and persona.tool_capability_requests (in-place record_apply_transition status updates)",
+        "storage_manifest_entries": [
+          "entries[kind=schema_table,name=governance.approval_decisions]",
+          "entries[kind=schema_table,name=persona.tool_capability_requests]"
+        ],
+        "cadence": "event-driven on Governance approval decide and Persona apply/sync/revoke transitions (0 recurring jobs; 0 new rows)",
+        "hosted_scale_estimate": "~400-800 B in-place metadata.grant_scope per approved request (<= ~1 KB/day across 3 personas); request transitions stay within existing MAX_REQUEST_BYTES=16384",
+        "cap": "In-place updates on existing rows; request table capped at MAX_REQUESTS_PER_PERSONA=200, MAX_TOTAL_REQUESTS=2000, MAX_REQUEST_BYTES=16384; governance whole-table historical retention remains tracked under RC3 WP3.1",
+        "cleanup": "In-place keyed updates; request terminal retention 90 days via _prune_terminal_if_needed; governance whole-table retention remains RC3 WP3.1."
       }
     ]
   },
@@ -231,27 +256,31 @@
       "id": "RES-P1B-001",
       "category": "review_independence",
       "severity": "governance_policy",
-      "summary": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family. Per AGENTS.md Review Independence, Human/Ops should reassign reviewer to a different model family (Claude or Codex) when another family has capacity, or record the capacity exception on the task.",
+      "status": "capacity_exception_recorded",
+      "summary": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family. Capacity exception recorded on the canonical task by Human/Ops at 2026-12-07T04:39:18Z per AGENTS.md Review Independence: claude1/claude2 (quota_terminal until 2026-12-07T12:00:00Z) and codex1/lupinchen (quota_terminal until 2026-12-11T14:12:00Z) currently lack capacity, so reviewer remains Antigravity2.",
       "recommended_owner": "Human/Ops"
     },
     {
       "id": "RES-P1B-002",
       "category": "hosted_deployment_and_acceptance",
       "severity": "delivery_state",
-      "summary": "This PR delivers source code, service-bound HTTP E2E tests, and executable read-only probe services/persona/probe_tool_profile_revision_readback.py. Live hosted dev deployment (persona-svc, governance-svc, openclaw-gateway-adapter, openclaw-gateway plugin) and hosted readback acceptance with release SHA/digest and trace IDs follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages complete.",
+      "status": "open_post_merge",
+      "summary": "This PR delivers source code, service-bound HTTP E2E tests, storage-manifest registrations, and executable read-only probe services/persona/probe_tool_profile_revision_readback.py. Live hosted dev deployment (persona-svc, governance-svc, openclaw-gateway-adapter, openclaw-gateway plugin) and hosted readback acceptance with release SHA/digest and trace IDs follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages complete.",
       "recommended_owner": "Deployment coordinator / Persona & Governance owners"
     },
     {
       "id": "RES-P1B-003",
       "category": "governance_postgres_test_env",
       "severity": "ci_verification",
-      "summary": "4 PG-DSN-only tests in services/governance/test_approval_targets.py (test_scheduled_paper_candidacy_inbox_decision_journey) were deselected in local non-Postgres execution and require green CI Service suites (postgres) verification on the PR.",
+      "status": "verified_in_ci_postgres",
+      "summary": "4 PG-DSN-only tests in services/governance/test_approval_targets.py (test_scheduled_paper_candidacy_inbox_decision_journey) were deselected in local non-Postgres execution and verified green in CI Service suites (postgres) on PR #8526; re-verified by CI on the refreshed head.",
       "recommended_owner": "CI / Governance reviewer"
     },
     {
       "id": "RES-P1B-004",
       "category": "legacy_cleanup_followup",
       "severity": "low",
+      "status": "open_followup",
       "summary": "services/control-plane/persona/main.py::_DEFAULT_POLICY_RESOLVER still provides an in-memory static ToolProfile('persona-default') for legacy session-smoke routes outside this task's artifact contract. Track retirement once those legacy routes migrate to persistent Persona owner records.",
       "recommended_owner": "Persona control-plane owner"
     },
@@ -259,8 +288,9 @@
       "id": "RES-P1B-005",
       "category": "storage_manifest_registration",
       "severity": "governance_policy",
-      "summary": "docs/operations/storage-manifest.json is not currently declared in PERSONA-TOOL-P1-B-20261201's task artifacts contract. Per AGENTS.md Runtime Budget and PR #8526 reopen instructions, Human/Ops must amend the task via artifact-contract add docs/operations/storage-manifest.json (valid on todo/blocked tasks) so the changed persistent writers (persona.personas metadata.tool_profile_state bounded caps and openclaw-gateway-adapter runs child-session columns) can be registered directly in docs/operations/storage-manifest.json before re-handoff.",
-      "recommended_owner": "Human/Ops"
+      "status": "resolved",
+      "summary": "Resolved: Human/Ops amended the task artifact contract at 2026-12-07T04:39:10Z to add docs/operations/storage-manifest.json, and commit da95f0e13e6d5c8a98c8404af9ab53d90e80073d registered all changed persistent writers (persona.personas metadata.tool_profile_state, broker runs child-lineage columns, governance.approval_decisions metadata.grant_scope, persona.tool_capability_requests apply transitions, plus runtime_budgets entries) with check_storage_manifest.py and test_check_storage_manifest.py passing.",
+      "recommended_owner": "Antigravity (resolved)"
     }
   ]
 }
