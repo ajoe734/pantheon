@@ -515,6 +515,29 @@ def validate_persona_tool_gap_intake(
 
     gap_type = classification["gap_type"]
     request_status = str(record.get("status") or "").strip().lower()
+    tenant_id = str(record.get("tenant_id") or "").strip()
+    persona_id = str(record.get("persona_id") or "").strip()
+    request_id = str(record.get("request_id") or "").strip()
+    try:
+        version = int(record.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    content_digest = str(record.get("content_digest") or "").strip()
+
+    # Caller tenant/persona scope checks MUST fail closed before any routing or lifecycle transition.
+    scope_errors: list[str] = []
+    if expected_tenant_id and tenant_id != expected_tenant_id:
+        scope_errors.append("tenant_scope_mismatch")
+    if expected_persona_id and persona_id != expected_persona_id:
+        scope_errors.append("persona_scope_mismatch")
+    if scope_errors:
+        return {
+            "admissible": False,
+            "routing_outcome": "rejected",
+            "reason": scope_errors[0],
+            "errors": scope_errors,
+            "classification": classification,
+        }
 
     # Check non-engineering gap types FIRST: they stay with existing non-engineering owners.
     if not classification["engineering_eligible"]:
@@ -542,8 +565,35 @@ def validate_persona_tool_gap_intake(
             "classification": classification,
         }
 
-    # Lifecycle check on the request record itself.
+    # Verify immutable content_digest integrity before honoring any request/governance lifecycle state
+    # so a tampered payload carrying an old claimed content_digest always fails closed as rejected.
+    digest_errors: list[str] = []
+    if not re.fullmatch(r"[0-9a-f]{64}", content_digest):
+        digest_errors.append("content_digest_invalid")
+    else:
+        try:
+            recomputed = recompute_tool_capability_content_digest(record)
+            if recomputed != content_digest:
+                digest_errors.append("content_digest_mismatch")
+        except Exception:
+            digest_errors.append("content_digest_recompute_failed")
+
+    errors: list[str] = list(digest_errors)
+    if not tenant_id or not persona_id or not request_id or version < 1:
+        errors.append("request_identity_or_revision_missing")
+    if str(record.get("run_purpose") or "").strip() != "daily_cycle":
+        errors.append("purpose_not_allowed")
+
+    # Lifecycle check on the request record itself (only honored if content_digest is untampered).
     if request_status == "revoked":
+        if digest_errors:
+            return {
+                "admissible": False,
+                "routing_outcome": "rejected",
+                "reason": digest_errors[0],
+                "errors": sorted(dict.fromkeys(errors)),
+                "classification": classification,
+            }
         return {
             "admissible": False,
             "routing_outcome": "revoked",
@@ -552,6 +602,14 @@ def validate_persona_tool_gap_intake(
             "classification": classification,
         }
     if request_status == "expired":
+        if digest_errors:
+            return {
+                "admissible": False,
+                "routing_outcome": "rejected",
+                "reason": digest_errors[0],
+                "errors": sorted(dict.fromkeys(errors)),
+                "classification": classification,
+            }
         return {
             "admissible": False,
             "routing_outcome": "expired",
@@ -564,39 +622,9 @@ def validate_persona_tool_gap_intake(
             "admissible": False,
             "routing_outcome": "rejected",
             "reason": f"request_{request_status}",
-            "errors": [f"request status is terminal ({request_status})"],
+            "errors": sorted(dict.fromkeys([*errors, f"request status is terminal ({request_status})"])),
             "classification": classification,
         }
-
-    errors: list[str] = []
-    tenant_id = str(record.get("tenant_id") or "").strip()
-    persona_id = str(record.get("persona_id") or "").strip()
-    request_id = str(record.get("request_id") or "").strip()
-    try:
-        version = int(record.get("version") or 0)
-    except (TypeError, ValueError):
-        version = 0
-    content_digest = str(record.get("content_digest") or "").strip()
-
-    if not tenant_id or not persona_id or not request_id or version < 1:
-        errors.append("request_identity_or_revision_missing")
-    if expected_tenant_id and tenant_id != expected_tenant_id:
-        errors.append("tenant_scope_mismatch")
-    if expected_persona_id and persona_id != expected_persona_id:
-        errors.append("persona_scope_mismatch")
-    if str(record.get("run_purpose") or "").strip() != "daily_cycle":
-        errors.append("purpose_not_allowed")
-
-    # Immutable content_digest verification (detect post-submit tampering).
-    if not re.fullmatch(r"[0-9a-f]{64}", content_digest):
-        errors.append("content_digest_invalid")
-    else:
-        try:
-            recomputed = recompute_tool_capability_content_digest(record)
-            if recomputed != content_digest:
-                errors.append("content_digest_mismatch")
-        except Exception:
-            errors.append("content_digest_recompute_failed")
 
     # Safety surface scan (forbid trading/order/capital/RuntimeBinding/shell/secret/profile_patch).
     safety_errors = scan_forbidden_capability_payload(dict(req), reject_identity_keys=False)
@@ -623,6 +651,14 @@ def validate_persona_tool_gap_intake(
         try:
             req_expiry = parse_expiry(str(req_expiry_raw))
             if req_expiry <= now:
+                if digest_errors:
+                    return {
+                        "admissible": False,
+                        "routing_outcome": "rejected",
+                        "reason": digest_errors[0],
+                        "errors": sorted(dict.fromkeys(errors)),
+                        "classification": classification,
+                    }
                 return {
                     "admissible": False,
                     "routing_outcome": "expired",
@@ -675,8 +711,36 @@ def validate_persona_tool_gap_intake(
             "classification": classification,
         }
 
+    # Verify Governance decision targets this exact request before honoring revoked/superseded/expired.
+    gov_binding_errors: list[str] = []
+    if str(gov.get("target_type") or "").strip() != "tool_capability_request":
+        gov_binding_errors.append("governance_target_type_mismatch")
+    if record.get("governance_decision_id") and str(gov.get("decision_id") or "").strip() != str(record.get("governance_decision_id")):
+        gov_binding_errors.append("governance_decision_id_mismatch")
+    if str(gov.get("tenant_id") or "").strip() != tenant_id:
+        gov_binding_errors.append("governance_tenant_mismatch")
+    if str(gov.get("persona_id") or "").strip() != persona_id:
+        gov_binding_errors.append("governance_persona_mismatch")
+    if str(gov.get("target_id") or "").strip() != request_id:
+        gov_binding_errors.append("governance_target_id_mismatch")
+    if str(gov.get("target_version") or "").strip() != str(version):
+        gov_binding_errors.append("governance_revision_mismatch")
+    if gov.get("proposal_revision") is not None and int(gov.get("proposal_revision")) != version:
+        gov_binding_errors.append("governance_proposal_revision_mismatch")
+    if str(gov.get("proposal_content_digest") or "").strip() != content_digest:
+        gov_binding_errors.append("governance_content_digest_mismatch")
+
     decision_state = str(gov.get("decision_state") or "").strip().lower()
     decision_verdict = str(gov.get("decision") or "").strip().lower()
+    if (digest_errors or gov_binding_errors) and decision_state in {"revoked", "superseded", "expired"}:
+        combined = sorted(dict.fromkeys([*errors, *gov_binding_errors]))
+        return {
+            "admissible": False,
+            "routing_outcome": "rejected",
+            "reason": (digest_errors or gov_binding_errors)[0],
+            "errors": combined,
+            "classification": classification,
+        }
     if decision_state == "revoked":
         return {
             "admissible": False,
@@ -717,6 +781,14 @@ def validate_persona_tool_gap_intake(
         try:
             expires_at = parse_expiry(str(expires_at_raw))
             if expires_at <= now:
+                if digest_errors or gov_binding_errors:
+                    return {
+                        "admissible": False,
+                        "routing_outcome": "rejected",
+                        "reason": (digest_errors or gov_binding_errors)[0],
+                        "errors": sorted(dict.fromkeys([*errors, *gov_binding_errors])),
+                        "classification": classification,
+                    }
                 return {
                     "admissible": False,
                     "routing_outcome": "expired",
@@ -727,22 +799,7 @@ def validate_persona_tool_gap_intake(
         except ValueError:
             errors.append("governance_expires_at_invalid")
 
-    if str(gov.get("target_type") or "").strip() != "tool_capability_request":
-        errors.append("governance_target_type_mismatch")
-    if record.get("governance_decision_id") and str(gov.get("decision_id") or "").strip() != str(record.get("governance_decision_id")):
-        errors.append("governance_decision_id_mismatch")
-    if str(gov.get("tenant_id") or "").strip() != tenant_id:
-        errors.append("governance_tenant_mismatch")
-    if str(gov.get("persona_id") or "").strip() != persona_id:
-        errors.append("governance_persona_mismatch")
-    if str(gov.get("target_id") or "").strip() != request_id:
-        errors.append("governance_target_id_mismatch")
-    if str(gov.get("target_version") or "").strip() != str(version):
-        errors.append("governance_revision_mismatch")
-    if gov.get("proposal_revision") is not None and int(gov.get("proposal_revision")) != version:
-        errors.append("governance_proposal_revision_mismatch")
-    if str(gov.get("proposal_content_digest") or "").strip() != content_digest:
-        errors.append("governance_content_digest_mismatch")
+    errors.extend(gov_binding_errors)
 
     meta = _extract_decision_metadata(gov)
     subj = meta.get("subject") if isinstance(meta.get("subject"), Mapping) else {}
@@ -1110,9 +1167,14 @@ def reconcile_persona_tool_gap_revocation(
     inbox_dir: str | None = None,
     key_store: Optional[Dict[str, bytes]] = None,
     reason: str = "governance_decision_revoked",
+    lifecycle_outcome: str = "revoked",
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Handle revocation/expiry cleanly without deleting shared artifacts after admission."""
+    """Handle revocation/expiry/stale lifecycle transitions cleanly without deleting shared artifacts after admission."""
+    normalized_outcome = str(lifecycle_outcome or "revoked").strip().lower()
+    if normalized_outcome not in {"revoked", "expired", "stale"}:
+        raise ValueError(f"unsupported lifecycle_outcome: {lifecycle_outcome!r}")
+
     root = _repo_root(str(repo_root))
     inbox = _inbox_root(str(root), inbox_dir)
     request_id = str(record.get("request_id") or "").strip()
@@ -1131,6 +1193,20 @@ def reconcile_persona_tool_gap_revocation(
     prior = find_prior_matching_tasks(record, repo_root=root, inbox_dir=inbox_dir)
     if prior["match"] == "exact_reuse" and prior.get("task_id"):
         task_id = str(prior["task_id"])
+        if normalized_outcome == "revoked":
+            post_task_status = "stop_requested_after_admission"
+            post_summary = (
+                f"Approval revoked after admission of {task_id}; engineering owner notified "
+                "via stop procedure and shared artifacts preserved."
+            )
+            post_return_status = "post_admission_revocation_recorded"
+        else:
+            post_task_status = normalized_outcome
+            post_summary = (
+                f"Approval {normalized_outcome} after admission of {task_id}; "
+                "shared artifacts preserved."
+            )
+            post_return_status = normalized_outcome
         receipt = project_restricted_engineering_receipt(
             request_id=request_id,
             version=version,
@@ -1140,37 +1216,43 @@ def reconcile_persona_tool_gap_revocation(
             capability_gap_type=gap_type,
             content_digest=content_digest,
             governance_decision_id=record.get("governance_decision_id"),
-            routing_outcome="revoked",
+            routing_outcome=normalized_outcome,
             target_owner=target_owner,
             engineering_task_id=task_id,
-            engineering_task_status="stop_requested_after_admission",
+            engineering_task_status=post_task_status,
             packet_id=packet_id,
             packet_digest_value=prior.get("packet_digest"),
             reason=reason,
-            persona_summary=(
-                f"Approval revoked after admission of {task_id}; engineering owner notified "
-                "via stop procedure and shared artifacts preserved."
-            ),
+            persona_summary=post_summary,
             shared_artifacts_preserved=True,
             recorded_at=now_iso,
         )
-        # Update the inbox receipt metadata if present so post-restart readback reflects revocation
+        # Update the inbox receipt metadata if present so post-restart readback reflects lifecycle state
         # while keeping processed/ and TaskStore artifacts intact.
         receipt_path = inbox / "receipts" / safe_name
         with _file_lock(inbox / ".queue.lock"):
             existing_r = _read_json(receipt_path) if receipt_path.is_file() else {"packetId": packet_id, "status": "processed"}
-            existing_r["personaToolGapRevocation"] = {
-                "revokedAt": now_iso,
-                "reason": reason,
-                "engineeringAction": "notify_owner_stop_procedure",
-                "sharedArtifactsPreserved": True,
-                "taskId": task_id,
-            }
+            if normalized_outcome == "revoked":
+                existing_r["personaToolGapRevocation"] = {
+                    "revokedAt": now_iso,
+                    "reason": reason,
+                    "engineeringAction": "notify_owner_stop_procedure",
+                    "sharedArtifactsPreserved": True,
+                    "taskId": task_id,
+                }
+            else:
+                existing_r["personaToolGapLifecycle"] = {
+                    "outcome": normalized_outcome,
+                    "recordedAt": now_iso,
+                    "reason": reason,
+                    "sharedArtifactsPreserved": True,
+                    "taskId": task_id,
+                }
             existing_r["personaToolGapReceipt"] = receipt
             _write_json_atomic(receipt_path, existing_r)
         return {
-            "status": "post_admission_revocation_recorded",
-            "engineering_action": "notify_owner_stop_procedure",
+            "status": post_return_status,
+            "engineering_action": "notify_owner_stop_procedure" if normalized_outcome == "revoked" else f"post_admission_{normalized_outcome}_recorded",
             "shared_artifacts_preserved": True,
             "task_id": task_id,
             "receipt": receipt,
@@ -1199,6 +1281,19 @@ def reconcile_persona_tool_gap_revocation(
             _fsync_directory(failed_path.parent)
             stopped_pending = True
 
+        if normalized_outcome == "revoked":
+            pre_task_status = "stopped_before_admission"
+            pre_summary = "Approval revoked before supervisor admission; pending engineering packet stopped."
+            pre_return_status = "revoked_before_admission"
+        elif normalized_outcome == "expired":
+            pre_task_status = "expired_before_admission"
+            pre_summary = "Request or Governance approval expired before supervisor admission; pending engineering packet stopped."
+            pre_return_status = "expired"
+        else:
+            pre_task_status = "stale_before_admission"
+            pre_summary = "Governance approval superseded (stale) before supervisor admission; pending engineering packet stopped."
+            pre_return_status = "stale"
+
         receipt = project_restricted_engineering_receipt(
             request_id=request_id,
             version=version,
@@ -1208,32 +1303,40 @@ def reconcile_persona_tool_gap_revocation(
             capability_gap_type=gap_type,
             content_digest=content_digest,
             governance_decision_id=record.get("governance_decision_id"),
-            routing_outcome="revoked",
+            routing_outcome=normalized_outcome,
             target_owner=target_owner,
             engineering_task_id=None,
-            engineering_task_status="stopped_before_admission",
+            engineering_task_status=pre_task_status,
             packet_id=packet_id if stopped_pending else None,
             packet_digest_value=packet_digest_val,
             signed_bytes_sha256=signed_bytes_sha256,
             reason=reason,
-            persona_summary="Approval revoked before supervisor admission; pending engineering packet stopped.",
+            persona_summary=pre_summary,
             shared_artifacts_preserved=True,
             recorded_at=now_iso,
         )
         if stopped_pending or receipt_path.is_file():
             existing_r = _read_json(receipt_path) if receipt_path.is_file() else {}
-            existing_r.update({
+            update_fields: dict[str, Any] = {
                 "packetId": packet_id,
                 "status": "failed",
-                "revokedBeforeAdmission": True,
-                "revokedAt": now_iso,
+                "stoppedBeforeAdmission": True,
+                "stoppedOutcome": normalized_outcome,
+                "stoppedAt": now_iso,
                 "reason": reason,
                 "personaToolGapReceipt": receipt,
-            })
+            }
+            if normalized_outcome == "revoked":
+                update_fields["revokedBeforeAdmission"] = True
+                update_fields["revokedAt"] = now_iso
+            else:
+                existing_r.pop("revokedBeforeAdmission", None)
+                existing_r.pop("revokedAt", None)
+            existing_r.update(update_fields)
             _write_json_atomic(receipt_path, existing_r)
 
     return {
-        "status": "revoked_before_admission",
+        "status": pre_return_status,
         "stopped_pending": stopped_pending,
         "shared_artifacts_preserved": True,
         "task_id": None,
@@ -1272,8 +1375,53 @@ def submit_persona_tool_gap_to_bridge(
     req = record.get("request") if isinstance(record.get("request"), Mapping) else {}
     raw_gap = str(req.get("capability_gap_type") or "")
 
+    # 0. Caller tenant/persona scope check MUST fail closed before probing any existing inbox leaf.
+    if (expected_tenant_id and tenant_id != expected_tenant_id) or (
+        expected_persona_id and persona_id != expected_persona_id
+    ):
+        scope_val = validate_persona_tool_gap_intake(
+            record,
+            governance_decision=governance_decision,
+            allowed_repos=allowed_repos,
+            target_repo=target_repo,
+            artifact_scope=artifact_scope,
+            engineering_owner=engineering_owner,
+            engineering_reviewer=engineering_reviewer,
+            capacity_exception_reason=capacity_exception_reason,
+            expected_tenant_id=expected_tenant_id,
+            expected_persona_id=expected_persona_id,
+            now_fn=now_fn,
+        )
+        scope_cls = scope_val.get("classification") or {}
+        scope_receipt = project_restricted_engineering_receipt(
+            request_id=request_id,
+            version=version,
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+            work_ref=str(record.get("case_file_id") or ""),
+            capability_gap_type=raw_gap,
+            content_digest=content_digest,
+            governance_decision_id=record.get("governance_decision_id"),
+            routing_outcome="rejected",
+            target_owner=str(scope_cls.get("target_owner") or "unknown_owner"),
+            engineering_task_id=None,
+            engineering_task_status=None,
+            reason=scope_val.get("reason") or "tenant_scope_mismatch",
+            recorded_at=now_iso,
+        )
+        return {
+            "status": "rejected",
+            "queued": False,
+            "duplicate": False,
+            "replayed_existing_signed_bytes": False,
+            "errors": list(scope_val.get("errors") or []),
+            "packet_id": None,
+            "task_id": None,
+            "receipt": scope_receipt,
+        }
+
     # 1. Inspect existing inbox packet FIRST to preserve exact first-signed bytes on retries
-    #    and fail closed on conflicting digests.
+    #    and fail closed on conflicting digests or rejected validation.
     if request_id and version >= 1:
         packet_id = deterministic_tool_gap_packet_id(request_id, version)
         found_leaf = _find_inbox_packet_leaf(inbox, packet_id)
@@ -1286,11 +1434,16 @@ def submit_persona_tool_gap_to_bridge(
             binding = _intake_binding_from_packet(existing_packet) or {}
 
             # Detect conflicting digest or tenant/persona mismatch on the same (request_id, version).
-            if (
+            cross_scope = (
                 str(binding.get("tenant_id") or "") != tenant_id
                 or str(binding.get("persona_id") or "") != persona_id
-                or str(binding.get("content_digest") or "") != content_digest
-            ):
+            )
+            if cross_scope or str(binding.get("content_digest") or "") != content_digest:
+                conflict_task_id = None if cross_scope else (existing_packet.tasks[0].id if existing_packet.tasks else None)
+                conflict_pkt_id = None if cross_scope else packet_id
+                conflict_pkt_digest = None if cross_scope else packet_digest(existing_packet)
+                conflict_bytes_sha = None if cross_scope else signed_bytes_sha256
+                conflict_reason = "conflicting_request_scope" if cross_scope else "conflicting_request_digest"
                 conflict_receipt = project_restricted_engineering_receipt(
                     request_id=request_id,
                     version=version,
@@ -1302,13 +1455,13 @@ def submit_persona_tool_gap_to_bridge(
                     governance_decision_id=record.get("governance_decision_id"),
                     routing_outcome="conflict",
                     target_owner=str(binding.get("target_owner") or "engineering_owner"),
-                    engineering_task_id=existing_packet.tasks[0].id if existing_packet.tasks else None,
+                    engineering_task_id=conflict_task_id,
                     engineering_task_status="conflict",
-                    packet_id=packet_id,
-                    packet_digest_value=packet_digest(existing_packet),
+                    packet_id=conflict_pkt_id,
+                    packet_digest_value=conflict_pkt_digest,
                     replayed_existing_signed_bytes=False,
-                    signed_bytes_sha256=signed_bytes_sha256,
-                    reason="conflicting_request_digest",
+                    signed_bytes_sha256=conflict_bytes_sha,
+                    reason=conflict_reason,
                     recorded_at=now_iso,
                 )
                 return {
@@ -1316,14 +1469,14 @@ def submit_persona_tool_gap_to_bridge(
                     "queued": False,
                     "duplicate": False,
                     "replayed_existing_signed_bytes": False,
-                    "packet_id": packet_id,
-                    "packet_digest": packet_digest(existing_packet),
-                    "signed_bytes_sha256": signed_bytes_sha256,
-                    "task_id": existing_packet.tasks[0].id if existing_packet.tasks else None,
+                    "packet_id": conflict_pkt_id,
+                    "packet_digest": conflict_pkt_digest,
+                    "signed_bytes_sha256": conflict_bytes_sha,
+                    "task_id": conflict_task_id,
                     "receipt": conflict_receipt,
                 }
 
-            # Check if the request or Governance decision became revoked/expired/stale!
+            # Re-validate the caller's request + Governance decision fail-closed BEFORE replaying bytes.
             validation = validate_persona_tool_gap_intake(
                 record,
                 governance_decision=governance_decision,
@@ -1337,6 +1490,16 @@ def submit_persona_tool_gap_to_bridge(
                 expected_persona_id=expected_persona_id,
                 now_fn=now_fn,
             )
+
+            receipt_file = inbox / "receipts" / leaf_path.name
+            existing_inbox_receipt: dict[str, Any] = _read_json(receipt_file) if receipt_file.is_file() else {}
+            existing_proj_raw = existing_inbox_receipt.get("personaToolGapReceipt")
+            existing_proj: dict[str, Any] = dict(existing_proj_raw) if isinstance(existing_proj_raw, Mapping) else {}
+            already_revoked = bool(
+                existing_inbox_receipt.get("revokedBeforeAdmission") is True
+                or existing_inbox_receipt.get("personaToolGapRevocation")
+            )
+
             if validation["routing_outcome"] == "revoked":
                 return reconcile_persona_tool_gap_revocation(
                     record,
@@ -1344,21 +1507,52 @@ def submit_persona_tool_gap_to_bridge(
                     inbox_dir=inbox_dir,
                     key_store=key_store,
                     reason=str(validation.get("reason") or "governance_decision_revoked"),
+                    lifecycle_outcome="revoked",
                     now_fn=now_fn,
                 )
+
             if validation["routing_outcome"] in {"expired", "stale"}:
+                if already_revoked:
+                    return {
+                        "status": "revoked",
+                        "queued": False,
+                        "duplicate": True,
+                        "replayed_existing_signed_bytes": True,
+                        "signed_packet_bytes": raw_bytes,
+                        "signed_bytes_sha256": signed_bytes_sha256,
+                        "packet_id": packet_id,
+                        "packet_digest": packet_digest(existing_packet),
+                        "task_id": existing_proj.get("engineering_task_id"),
+                        "receipt": existing_proj,
+                    }
                 if queue_state == "pending":
-                    rev_res = reconcile_persona_tool_gap_revocation(
+                    return reconcile_persona_tool_gap_revocation(
                         record,
                         repo_root=root,
                         inbox_dir=inbox_dir,
                         key_store=key_store,
                         reason=str(validation.get("reason") or "approval_expired_or_stale"),
+                        lifecycle_outcome=validation["routing_outcome"],
                         now_fn=now_fn,
                     )
-                    rev_res["receipt"]["routing_outcome"] = validation["routing_outcome"]
-                    rev_res["status"] = validation["routing_outcome"]
-                    return rev_res
+                if (
+                    queue_state == "failed"
+                    and existing_inbox_receipt.get("stoppedBeforeAdmission") is True
+                    and existing_proj.get("routing_outcome") == validation["routing_outcome"]
+                ):
+                    return {
+                        "status": validation["routing_outcome"],
+                        "queued": False,
+                        "duplicate": True,
+                        "replayed_existing_signed_bytes": True,
+                        "signed_packet_bytes": raw_bytes,
+                        "signed_bytes_sha256": signed_bytes_sha256,
+                        "packet_id": packet_id,
+                        "packet_digest": packet_digest(existing_packet),
+                        "task_id": None,
+                        "receipt": existing_proj,
+                    }
+                stale_task_id = None if queue_state == "failed" else (existing_packet.tasks[0].id if existing_packet.tasks else None)
                 stale_receipt = project_restricted_engineering_receipt(
                     request_id=request_id,
                     version=version,
@@ -1370,7 +1564,7 @@ def submit_persona_tool_gap_to_bridge(
                     governance_decision_id=record.get("governance_decision_id"),
                     routing_outcome=validation["routing_outcome"],
                     target_owner=str(binding.get("target_owner") or ""),
-                    engineering_task_id=existing_packet.tasks[0].id if existing_packet.tasks else None,
+                    engineering_task_id=stale_task_id,
                     engineering_task_status=validation["routing_outcome"],
                     packet_id=packet_id,
                     packet_digest_value=packet_digest(existing_packet),
@@ -1388,31 +1582,177 @@ def submit_persona_tool_gap_to_bridge(
                     "signed_bytes_sha256": signed_bytes_sha256,
                     "packet_id": packet_id,
                     "packet_digest": packet_digest(existing_packet),
-                    "task_id": existing_packet.tasks[0].id if existing_packet.tasks else None,
+                    "task_id": stale_task_id,
                     "receipt": stale_receipt,
                 }
 
-            # Check if existing inbox receipt already marked this leaf revoked_before_admission.
-            receipt_file = inbox / "receipts" / leaf_path.name
-            if receipt_file.is_file():
-                existing_inbox_receipt = _read_json(receipt_file)
-                if existing_inbox_receipt.get("revokedBeforeAdmission") is True:
-                    existing_proj = existing_inbox_receipt.get("personaToolGapReceipt") or {}
+            # Any other non-admissible validation result (e.g. rejected: tampered payload,
+            # missing/invalid governance_decision, forbidden scope, review independence) MUST fail
+            # closed WITHOUT leaking signed_packet_bytes or reporting duplicate_pending!
+            if not validation["admissible"]:
+                val_cls = validation.get("classification") or {}
+                rejected_receipt = project_restricted_engineering_receipt(
+                    request_id=request_id,
+                    version=version,
+                    tenant_id=tenant_id,
+                    persona_id=persona_id,
+                    work_ref=str(record.get("case_file_id") or ""),
+                    capability_gap_type=raw_gap,
+                    content_digest=content_digest,
+                    governance_decision_id=record.get("governance_decision_id"),
+                    routing_outcome=validation["routing_outcome"],
+                    target_owner=str(val_cls.get("target_owner") or binding.get("target_owner") or "unknown_owner"),
+                    engineering_task_id=None,
+                    engineering_task_status=None,
+                    packet_id=None,
+                    packet_digest_value=None,
+                    replayed_existing_signed_bytes=False,
+                    signed_bytes_sha256=None,
+                    reason=validation.get("reason"),
+                    persona_summary=val_cls.get("persona_summary")
+                    if validation["routing_outcome"] == "routed_to_existing_owner"
+                    else None,
+                    recorded_at=now_iso,
+                )
+                return {
+                    "status": validation["routing_outcome"],
+                    "queued": False,
+                    "duplicate": False,
+                    "replayed_existing_signed_bytes": False,
+                    "errors": list(validation.get("errors") or []),
+                    "packet_id": None,
+                    "task_id": None,
+                    "receipt": rejected_receipt,
+                }
+
+            # Check if existing inbox receipt already marked this leaf stopped before admission
+            # (revoked, expired, or stale) or revoked after admission.
+            if (
+                existing_inbox_receipt.get("revokedBeforeAdmission") is True
+                or existing_inbox_receipt.get("stoppedBeforeAdmission") is True
+            ):
+                stopped_outcome = (
+                    "revoked"
+                    if existing_inbox_receipt.get("revokedBeforeAdmission") is True
+                    else str(
+                        existing_inbox_receipt.get("stoppedOutcome")
+                        or existing_proj.get("routing_outcome")
+                        or "revoked"
+                    ).strip().lower()
+                )
+                if stopped_outcome not in {"revoked", "expired", "stale"}:
+                    stopped_outcome = "revoked"
+                if not existing_proj:
+                    existing_proj = project_restricted_engineering_receipt(
+                        request_id=request_id,
+                        version=version,
+                        tenant_id=tenant_id,
+                        persona_id=persona_id,
+                        work_ref=str(record.get("case_file_id") or ""),
+                        capability_gap_type=raw_gap,
+                        content_digest=content_digest,
+                        governance_decision_id=binding.get("governance_decision_id"),
+                        routing_outcome=stopped_outcome,
+                        target_owner=str(binding.get("target_owner") or ""),
+                        engineering_task_id=None,
+                        engineering_task_status=f"{stopped_outcome}_before_admission"
+                        if stopped_outcome != "revoked"
+                        else "stopped_before_admission",
+                        packet_id=packet_id,
+                        packet_digest_value=packet_digest(existing_packet),
+                        replayed_existing_signed_bytes=True,
+                        signed_bytes_sha256=signed_bytes_sha256,
+                        reason=str(existing_inbox_receipt.get("reason") or f"stopped_before_admission:{stopped_outcome}"),
+                        recorded_at=now_iso,
+                    )
+                return {
+                    "status": stopped_outcome,
+                    "queued": False,
+                    "duplicate": True,
+                    "replayed_existing_signed_bytes": True,
+                    "signed_packet_bytes": raw_bytes,
+                    "signed_bytes_sha256": signed_bytes_sha256,
+                    "packet_id": packet_id,
+                    "packet_digest": packet_digest(existing_packet),
+                    "task_id": None,
+                    "receipt": existing_proj,
+                }
+
+            if existing_inbox_receipt.get("personaToolGapRevocation"):
+                rev_task_id = existing_packet.tasks[0].id if existing_packet.tasks else None
+                return {
+                    "status": "revoked",
+                    "queued": False,
+                    "duplicate": True,
+                    "replayed_existing_signed_bytes": True,
+                    "signed_packet_bytes": raw_bytes,
+                    "signed_bytes_sha256": signed_bytes_sha256,
+                    "packet_id": packet_id,
+                    "packet_digest": packet_digest(existing_packet),
+                    "task_id": rev_task_id,
+                    "receipt": existing_proj,
+                }
+
+            # Failed inbox leaf without pre-admission stop marker MUST NOT report pending_engineering_pickup!
+            task_id = existing_packet.tasks[0].id if existing_packet.tasks else None
+            if queue_state == "failed":
+                existing_outcome = str(existing_proj.get("routing_outcome") or "").strip().lower()
+                if existing_outcome in {"revoked", "expired", "stale"}:
                     return {
-                        "status": "revoked",
+                        "status": existing_outcome,
                         "queued": False,
                         "duplicate": True,
                         "replayed_existing_signed_bytes": True,
                         "signed_packet_bytes": raw_bytes,
                         "signed_bytes_sha256": signed_bytes_sha256,
+                        "emitted_at": existing_packet.emitted_at,
                         "packet_id": packet_id,
                         "packet_digest": packet_digest(existing_packet),
                         "task_id": None,
                         "receipt": existing_proj,
                     }
+                fail_reason = str(
+                    existing_proj.get("reason")
+                    or existing_inbox_receipt.get("error")
+                    or existing_inbox_receipt.get("reason")
+                    or "duplicate_replayed_failed_packet"
+                )
+                failed_receipt = project_restricted_engineering_receipt(
+                    request_id=request_id,
+                    version=version,
+                    tenant_id=tenant_id,
+                    persona_id=persona_id,
+                    work_ref=str(record.get("case_file_id") or ""),
+                    capability_gap_type=raw_gap,
+                    content_digest=content_digest,
+                    governance_decision_id=binding.get("governance_decision_id"),
+                    routing_outcome="rejected",
+                    target_owner=str(binding.get("target_owner") or ""),
+                    engineering_task_id=task_id,
+                    engineering_task_status="failed",
+                    packet_id=packet_id,
+                    packet_digest_value=packet_digest(existing_packet),
+                    reused_existing_task=False,
+                    replayed_existing_signed_bytes=True,
+                    signed_bytes_sha256=signed_bytes_sha256,
+                    reason=fail_reason,
+                    recorded_at=now_iso,
+                )
+                return {
+                    "status": "duplicate_failed",
+                    "queued": False,
+                    "duplicate": True,
+                    "replayed_existing_signed_bytes": True,
+                    "signed_packet_bytes": raw_bytes,
+                    "signed_bytes_sha256": signed_bytes_sha256,
+                    "emitted_at": existing_packet.emitted_at,
+                    "packet_id": packet_id,
+                    "packet_digest": packet_digest(existing_packet),
+                    "task_id": task_id,
+                    "receipt": failed_receipt,
+                }
 
-            # Exact matching retry: replay the EXACT first-signed bytes without re-signing!
-            task_id = existing_packet.tasks[0].id if existing_packet.tasks else None
+            # Exact matching retry (processed / processing / pending): replay the EXACT first-signed bytes without re-signing!
             outcome = "admitted_engineering_task" if queue_state == "processed" else "pending_engineering_pickup"
             task_status = "todo" if queue_state == "processed" else queue_state
             replay_receipt = project_restricted_engineering_receipt(
@@ -1668,12 +2008,17 @@ def read_scoped_persona_tool_gap_receipt(
             ):
                 projected = dict(candidate)
 
-    # If still queued in pending/ (before supervisor drain), project pending receipt from exact leaf.
+    # If still queued in pending/ (before supervisor drain) or failed without a receipt file, project from exact leaf.
     if projected is None:
-        pending_path = inbox / "pending" / safe_name
-        if pending_path.is_file():
+        for state_dir, default_outcome, default_status, default_reason in (
+            ("pending", "pending_engineering_pickup", "queued", "pending_supervisor_pickup"),
+            ("failed", "rejected", "failed", "inbox_packet_failed"),
+        ):
+            leaf_path = inbox / state_dir / safe_name
+            if not leaf_path.is_file():
+                continue
             try:
-                raw_bytes = pending_path.read_bytes()
+                raw_bytes = leaf_path.read_bytes()
                 pkt = packet_from_payload(json.loads(raw_bytes.decode("utf-8")))
                 binding = _intake_binding_from_packet(pkt) or {}
                 if (
@@ -1690,25 +2035,26 @@ def read_scoped_persona_tool_gap_receipt(
                         capability_gap_type=str(binding.get("capability_gap_type") or ""),
                         content_digest=str(binding.get("content_digest") or ""),
                         governance_decision_id=binding.get("governance_decision_id"),
-                        routing_outcome="pending_engineering_pickup",
+                        routing_outcome=default_outcome,
                         target_owner=str(binding.get("target_owner") or ""),
                         engineering_task_id=pkt.tasks[0].id if pkt.tasks else None,
-                        engineering_task_status="queued",
+                        engineering_task_status=default_status,
                         packet_id=pkt.packet_id,
                         packet_digest_value=packet_digest(pkt),
                         signed_bytes_sha256=hashlib.sha256(raw_bytes).hexdigest(),
-                        reason="pending_supervisor_pickup",
+                        reason=default_reason,
                         recorded_at=pkt.emitted_at,
                     )
+                    break
             except Exception:
                 return None
 
     if projected is None:
         return None
 
-    # Enrich engineering_task_status from canonical TaskStore without regressing revoked/expired!
+    # Enrich engineering_task_status from canonical TaskStore without regressing terminal/rejected states!
     task_id = projected.get("engineering_task_id")
-    if task_id and projected.get("routing_outcome") not in {"revoked", "expired", "conflict"}:
+    if task_id and projected.get("routing_outcome") not in {"revoked", "expired", "stale", "conflict", "rejected"}:
         state = _task_store_state(root)
         active = next(
             (t for t in (state.get("tasks") or []) if isinstance(t, Mapping) and str(t.get("id") or "") == task_id),

@@ -26,6 +26,10 @@ from typing import Any, Callable, Mapping
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from services.governance.approval_targets import (
     classify_tool_capability_gap,
     grant_scope_errors,

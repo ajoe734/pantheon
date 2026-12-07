@@ -659,11 +659,15 @@ def test_tda03_service_bound_thin_wrapper_intake_supervisor_receipt_and_restart_
     assert probe_report["engineering_task_id"] == submit_res["task_id"]
     assert probe_report["routing_outcome"] == "admitted_engineering_task"
 
-    # Clean-env probe CLI exits 77 cleanly.
+    # Clean-env probe CLI (with PYTHONPATH stripped too) exits 77 cleanly.
     probe_path = Path(__file__).resolve().parents[1] / "probe_persona_tool_gap_intake.py"
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("PANTHEON_")}
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("PANTHEON_") and k != "PYTHONPATH"
+    }
     proc = subprocess.run([sys.executable, str(probe_path)], env=clean_env, capture_output=True, text=True)
-    assert proc.returncode == 77
+    assert proc.returncode == 77, proc.stderr
 
 
 def test_tda05_adapter_and_underlying_oss_gap_byte_preserving_retry_and_conflict(tmp_path, monkeypatch):
@@ -943,3 +947,347 @@ def test_prior_active_task_overlap_prevents_duplicate_or_overlapping_tasks(tmp_p
     # Zero new tasks created and zero packets queued.
     tasks = json.loads(status_path.read_text(encoding="utf-8"))["tasks"]
     assert len(tasks) == 1
+
+
+def test_existing_inbox_leaf_fails_closed_on_tamper_tenant_missing_gov_and_failed_queue_state(tmp_path, monkeypatch):
+    """Regression for PR #8530 finding (1): existing inbox leaf MUST NOT fail-open or leak signed_packet_bytes."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+    record = _submit_via_http(
+        env,
+        idem_key="failclosed-existing-leaf-01",
+        gap_type="missing_mcp_facade",
+        operation="quant.existing_leaf_guard",
+    )
+    gov = _approve_in_governance(env, record, decision_kind="engineering_approval")
+
+    first = intake.submit_persona_tool_gap_to_bridge(
+        record,
+        governance_decision=gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert first["status"] == "queued"
+    assert first["queued"] is True
+
+    # 1a. Tampered payload carrying the same claimed content_digest -> rejected, NO signed_packet_bytes leak!
+    tampered = copy.deepcopy(record)
+    tampered["reason"] = "tampered after first queue"
+    res_tamper = intake.submit_persona_tool_gap_to_bridge(
+        tampered,
+        governance_decision=gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res_tamper["status"] == "rejected"
+    assert res_tamper["queued"] is False
+    assert res_tamper["duplicate"] is False
+    assert "content_digest_mismatch" in res_tamper["errors"]
+    assert "signed_packet_bytes" not in res_tamper
+    assert res_tamper["packet_id"] is None
+    assert res_tamper["task_id"] is None
+    assert res_tamper["receipt"]["routing_outcome"] == "rejected"
+
+    # 1b. Mismatched expected_tenant_id or expected_persona_id -> rejected, NO signed_packet_bytes leak!
+    res_tenant = intake.submit_persona_tool_gap_to_bridge(
+        record,
+        governance_decision=gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        expected_tenant_id="tenant-beta",
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res_tenant["status"] == "rejected"
+    assert "tenant_scope_mismatch" in res_tenant["errors"]
+    assert "signed_packet_bytes" not in res_tenant
+    assert res_tenant["packet_id"] is None
+    assert res_tenant["task_id"] is None
+
+    res_persona = intake.submit_persona_tool_gap_to_bridge(
+        record,
+        governance_decision=gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        expected_persona_id="persona-beta",
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res_persona["status"] == "rejected"
+    assert "persona_scope_mismatch" in res_persona["errors"]
+    assert "signed_packet_bytes" not in res_persona
+    assert res_persona["packet_id"] is None
+
+    # 1c. Missing governance_decision=None -> rejected, NO signed_packet_bytes leak!
+    res_no_gov = intake.submit_persona_tool_gap_to_bridge(
+        record,
+        governance_decision=None,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res_no_gov["status"] == "rejected"
+    assert "governance_decision_missing" in res_no_gov["errors"]
+    assert "signed_packet_bytes" not in res_no_gov
+    assert res_no_gov["packet_id"] is None
+    assert res_no_gov["task_id"] is None
+    assert res_no_gov["receipt"]["routing_outcome"] == "rejected"
+
+    # 1d. Tampered payload claiming status='revoked' or wrong-target revoked decision MUST NOT stop the pending leaf!
+    tampered_rev = copy.deepcopy(record)
+    tampered_rev["reason"] = "tampered revoke attempt"
+    tampered_rev["status"] = "revoked"
+    res_tamper_rev = intake.submit_persona_tool_gap_to_bridge(
+        tampered_rev,
+        governance_decision=gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res_tamper_rev["status"] == "rejected"
+    assert "signed_packet_bytes" not in res_tamper_rev
+
+    wrong_gov_rev = copy.deepcopy(gov)
+    wrong_gov_rev["decision_state"] = "revoked"
+    wrong_gov_rev["target_id"] = "tcr-other-request"
+    res_wrong_gov = intake.submit_persona_tool_gap_to_bridge(
+        record,
+        governance_decision=wrong_gov_rev,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res_wrong_gov["status"] == "rejected"
+    assert "signed_packet_bytes" not in res_wrong_gov
+
+    # Original pending leaf must still be intact in pending/.
+    inbox = env["repo_root"] / ".orchestrator" / "assistant-dev-packets"
+    pending_leaf = inbox / "pending" / f"{first['packet_id']}.json"
+    assert pending_leaf.is_file()
+
+    # 1e. queue_state == 'failed' WITHOUT revokedBeforeAdmission MUST NOT report pending_engineering_pickup!
+    failed_dir = inbox / "failed"
+    failed_dir.mkdir(parents=True, exist_ok=True)
+    failed_leaf = failed_dir / f"{first['packet_id']}.json"
+    pending_leaf.replace(failed_leaf)
+
+    res_failed = intake.submit_persona_tool_gap_to_bridge(
+        record,
+        governance_decision=gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert res_failed["status"] == "duplicate_failed"
+    assert res_failed["queued"] is False
+    assert res_failed["receipt"]["routing_outcome"] == "rejected"
+    assert res_failed["receipt"]["routing_outcome"] != "pending_engineering_pickup"
+    assert res_failed["receipt"]["engineering_task_status"] == "failed"
+
+    # Post-restart scoped readback of a bare failed leaf also reports rejected/failed, not pending!
+    readback_failed = intake.read_scoped_persona_tool_gap_receipt(
+        tenant_id="tenant-alpha",
+        persona_id="persona-alpha",
+        request_id=record["request_id"],
+        version=1,
+        repo_root=env["repo_root"],
+    )
+    assert readback_failed is not None
+    assert readback_failed["routing_outcome"] == "rejected"
+    assert readback_failed["engineering_task_status"] == "failed"
+
+
+def test_expired_and_stale_pending_leaves_persist_exact_lifecycle_across_restart(tmp_path, monkeypatch):
+    """Regression for PR #8530 finding (2): expired/stale pending leaves persist 'expired'/'stale' (never 'revoked') on disk."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+    from ..dev_bridge_signer import public_key_environment
+
+    dispatch_env = {
+        **authoritative_test_runtime_env(env["repo_root"]),
+        "BRIDGE_SIGNING_PUBLIC_KEYS_JSON": public_key_environment(_KEY_STORE),
+    }
+    inbox = env["repo_root"] / ".orchestrator" / "assistant-dev-packets"
+
+    # Case A: Expired pending leaf.
+    rec_exp = _submit_via_http(env, idem_key="exp-persist-01", gap_type="missing_mcp_facade", operation="quant.exp_persist")
+    gov_exp = _approve_in_governance(env, rec_exp, decision_kind="engineering_approval")
+    q_exp = intake.submit_persona_tool_gap_to_bridge(
+        rec_exp, governance_decision=gov_exp, repo_root=env["repo_root"], key_store=_KEY_STORE, now_fn=lambda: _FIXED_NOW
+    )
+    assert q_exp["queued"] is True
+
+    future_after_expiry = datetime.now(timezone.utc) + timedelta(days=30)
+    exp_res = intake.submit_persona_tool_gap_to_bridge(
+        rec_exp,
+        governance_decision=gov_exp,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: future_after_expiry,
+    )
+    assert exp_res["status"] == "expired"
+    assert exp_res["stopped_pending"] is True
+    assert exp_res["receipt"]["routing_outcome"] == "expired"
+    assert exp_res["receipt"]["engineering_task_status"] == "expired_before_admission"
+
+    # Verify disk receipt does NOT write routing_outcome='revoked' or revokedBeforeAdmission=True!
+    exp_disk = json.loads((inbox / "receipts" / f"{q_exp['packet_id']}.json").read_text(encoding="utf-8"))
+    assert exp_disk["stoppedBeforeAdmission"] is True
+    assert exp_disk["stoppedOutcome"] == "expired"
+    assert exp_disk.get("revokedBeforeAdmission") is not True
+    assert exp_disk["personaToolGapReceipt"]["routing_outcome"] == "expired"
+
+    # Post-restart readback returns 'expired', NOT 'revoked'!
+    exp_readback = intake.read_scoped_persona_tool_gap_receipt(
+        tenant_id="tenant-alpha",
+        persona_id="persona-alpha",
+        request_id=rec_exp["request_id"],
+        version=1,
+        repo_root=env["repo_root"],
+    )
+    assert exp_readback is not None
+    assert exp_readback["routing_outcome"] == "expired"
+    assert exp_readback["engineering_task_status"] == "expired_before_admission"
+
+    # Subsequent retry with old approved decision copy still returns 'expired', NOT 'revoked'!
+    exp_retry = intake.submit_persona_tool_gap_to_bridge(
+        rec_exp, governance_decision=gov_exp, repo_root=env["repo_root"], key_store=_KEY_STORE, now_fn=lambda: _FIXED_NOW
+    )
+    assert exp_retry["status"] == "expired"
+    assert exp_retry["receipt"]["routing_outcome"] == "expired"
+
+    # Case B: Superseded (stale) pending leaf.
+    rec_stale = _submit_via_http(env, idem_key="stale-persist-01", gap_type="adapter_gap", operation="quant.stale_persist")
+    gov_stale = _approve_in_governance(env, rec_stale, decision_kind="engineering_approval")
+    q_stale = intake.submit_persona_tool_gap_to_bridge(
+        rec_stale, governance_decision=gov_stale, repo_root=env["repo_root"], key_store=_KEY_STORE, now_fn=lambda: _FIXED_NOW
+    )
+    assert q_stale["queued"] is True
+
+    sup_gov = copy.deepcopy(gov_stale)
+    sup_gov["decision_state"] = "superseded"
+    stale_res = intake.submit_persona_tool_gap_to_bridge(
+        rec_stale,
+        governance_decision=sup_gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert stale_res["status"] == "stale"
+    assert stale_res["stopped_pending"] is True
+    assert stale_res["receipt"]["routing_outcome"] == "stale"
+    assert stale_res["receipt"]["engineering_task_status"] == "stale_before_admission"
+
+    stale_disk = json.loads((inbox / "receipts" / f"{q_stale['packet_id']}.json").read_text(encoding="utf-8"))
+    assert stale_disk["stoppedBeforeAdmission"] is True
+    assert stale_disk["stoppedOutcome"] == "stale"
+    assert stale_disk.get("revokedBeforeAdmission") is not True
+    assert stale_disk["personaToolGapReceipt"]["routing_outcome"] == "stale"
+
+    stale_readback = intake.read_scoped_persona_tool_gap_receipt(
+        tenant_id="tenant-alpha",
+        persona_id="persona-alpha",
+        request_id=rec_stale["request_id"],
+        version=1,
+        repo_root=env["repo_root"],
+    )
+    assert stale_readback is not None
+    assert stale_readback["routing_outcome"] == "stale"
+    assert stale_readback["engineering_task_status"] == "stale_before_admission"
+
+    stale_retry = intake.submit_persona_tool_gap_to_bridge(
+        rec_stale, governance_decision=gov_stale, repo_root=env["repo_root"], key_store=_KEY_STORE, now_fn=lambda: _FIXED_NOW
+    )
+    assert stale_retry["status"] == "stale"
+    assert stale_retry["receipt"]["routing_outcome"] == "stale"
+
+    # Supervisor drain MUST materialize 0 tasks for stopped expired/stale packets.
+    drain = dev_bridge_inbox.drain_task_packet_inbox(repo_root=str(env["repo_root"]), dispatch_env=dispatch_env)
+    assert drain["processedCount"] == 0
+    assert json.loads((env["repo_root"] / "ai-status.json").read_text(encoding="utf-8"))["tasks"] == []
+
+
+def test_forbidden_engineering_scope_blocks_all_repo_control_auth_bff_execution_paths(tmp_path, monkeypatch):
+    """Regression for PR #8530 finding (3): every real governance/permissions/auth/BFF/RuntimeBinding/execution path is blocked."""
+    forbidden_paths = (
+        "services/control-plane/governance/",
+        "services/control-plane/governance/approvals.py",
+        "services/control-plane/permissions/",
+        "services/control-plane/permissions/rbac.py",
+        "services/control-plane/bff/",
+        "services/control-plane/bff/main.py",
+        "services/control-plane/internal/",
+        "services/control_plane/internal/",
+        "services/bff/",
+        "services/bff/main.py",
+        "services/runtime-manager/",
+        "services/runtime-manager/bindings.py",
+        "services/runtime_manager/",
+        "services/dev-paper-principal-issuer/",
+        "services/runtime_auth.py",
+        "services/runtime_auth_inbound.py",
+        "services/service_token_file.py",
+        "services/external_egress.py",
+        "services/trade_journey/",
+        "services/promotion/",
+        "services/paper_fleet_reconciler/",
+        "services/reconciliation-drift/",
+        "services/deployment/",
+        "services/loop-control/",
+        "lean/",
+        "lean/Algorithm.Python/pantheon_algo/main.py",
+        "deploy/",
+        "env/",
+        # Parent-directory and glob wildcard bypasses MUST also fail closed.
+        "services/",
+        "services/control-plane/",
+        "services/control_plane/",
+        "services/*",
+        "services/governance*",
+    )
+    digest = "a" * 64
+    base_scope = {
+        "decision_kind": "engineering_approval",
+        "tenant_id": "t1",
+        "persona_id": "p1",
+        "request_id": "tcr-1",
+        "request_version": "1",
+        "content_digest": digest,
+        "run_purpose": "daily_cycle",
+        "target_repo": "pantheon",
+    }
+    subject = {
+        "capability_gap_type": "missing_mcp_facade",
+        "request_id": "tcr-1",
+        "persona_id": "p1",
+        "content_digest": digest,
+    }
+    for bad_path in forbidden_paths:
+        assert approval_targets.is_forbidden_engineering_scope_path(bad_path) is True, bad_path
+        errs = approval_targets.grant_scope_errors(
+            {**base_scope, "allowed_scope": [bad_path]},
+            subject=subject,
+        )
+        assert any("forbidden or invalid path" in e for e in errs), (bad_path, errs)
+
+    # Verify legitimate research / adapter / gateway / source scopes remain allowed.
+    allowed_paths = (
+        "services/research-worker-gateway/",
+        "services/research/adapters/statsmodels_adapter.py",
+        "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "services/source_ingestion/",
+        "docs/deployment/evidence/PERSONA-TOOL-GAP-TEST-V1/evidence.json",
+    )
+    for good_path in allowed_paths:
+        assert approval_targets.is_forbidden_engineering_scope_path(good_path) is False, good_path
+
+    # Also prove end-to-end rejection in validate_persona_tool_gap_intake for one of the newly blocked paths.
+    env = _build_service_stack(tmp_path, monkeypatch)
+    rec = _submit_via_http(env, idem_key="scope-block-e2e-01", gap_type="missing_mcp_facade", operation="quant.scope_e2e")
+    gov = _approve_in_governance(env, rec, decision_kind="engineering_approval")
+    v_bad = intake.validate_persona_tool_gap_intake(
+        rec,
+        governance_decision=gov,
+        artifact_scope=["services/control-plane/governance/approvals.py"],
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert not v_bad["admissible"]
+    assert any("forbidden_engineering_scope_path" in e for e in v_bad["errors"])

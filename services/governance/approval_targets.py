@@ -104,15 +104,41 @@ TOOL_CAPABILITY_DECISION_KINDS = frozenset({
     'data_entitlement',
 })
 _FORBIDDEN_ENGINEERING_SCOPE_PREFIXES = (
+    # Execution / LEAN / trading / broker / capital / promotion surfaces
     'services/execution/',
     'services/broker/',
     'services/capital/',
+    'services/trade_journey/',
+    'services/promotion/',
+    'services/paper_fleet_reconciler/',
+    'services/reconciliation-drift/',
+    'lean/',
+    # Governance / permissions / auth / principal / service-token surfaces
     'services/governance/',
+    'services/control-plane/governance/',
+    'services/control-plane/permissions/',
+    'services/control-plane/internal/',
+    'services/control_plane/internal/',
     'services/auth/',
+    'services/dev-paper-principal-issuer/',
+    'services/runtime_auth.py',
+    'services/runtime_auth_inbound.py',
+    'services/service_token_file.py',
+    'services/external_egress.py',
+    # BFF / RuntimeBinding / runtime-manager / deployment control surfaces
+    'services/control-plane/bff/',
+    'services/bff/',
+    'services/runtime-manager/',
+    'services/runtime_manager/',
+    'services/deployment/',
+    'services/loop-control/',
+    # Repository / CI / orchestrator / secrets / deploy infrastructure
     '.git/',
     '.github/',
     '.orchestrator/',
     'secrets/',
+    'deploy/',
+    'env/',
 )
 _FORBIDDEN_GRANT_TOOL_TOKEN_RE = re.compile(
     r'(?:^|[^a-z0-9])('
@@ -238,9 +264,11 @@ def classify_tool_capability_gap(gap_type: Any) -> dict[str, Any]:
 
 
 def is_forbidden_engineering_scope_path(path: str) -> bool:
-    """Reject traversal, absolute paths, and capital/trading/auth/bridge control surfaces."""
+    """Reject traversal, wildcards, absolute paths, and capital/trading/auth/BFF/RuntimeBinding/bridge surfaces."""
     clean = str(path or '').strip()
     if not clean or clean.startswith('/') or clean.startswith('\\'):
+        return True
+    if any(ch in clean for ch in ('*', '?', '[', ']')):
         return True
     normalized = clean.replace('\\', '/')
     parts = [part for part in normalized.split('/') if part]
@@ -249,10 +277,15 @@ def is_forbidden_engineering_scope_path(path: str) -> bool:
     lowered = '/'.join(parts).lower()
     if lowered in {'ai-status.json', 'current-work.md'} or lowered.startswith('ai-activity-log.'):
         return True
-    return any(
-        lowered == prefix.rstrip('/') or lowered.startswith(prefix)
-        for prefix in _FORBIDDEN_ENGINEERING_SCOPE_PREFIXES
-    )
+    for prefix in _FORBIDDEN_ENGINEERING_SCOPE_PREFIXES:
+        norm_prefix = prefix.rstrip('/')
+        if (
+            lowered == norm_prefix
+            or lowered.startswith(norm_prefix + '/')
+            or norm_prefix.startswith(lowered + '/')
+        ):
+            return True
+    return False
 
 
 def is_forbidden_grant_tool(name: str) -> bool:
