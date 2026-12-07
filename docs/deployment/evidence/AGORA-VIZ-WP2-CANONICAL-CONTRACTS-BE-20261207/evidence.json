@@ -8,7 +8,7 @@
     "services/control-plane/specs/agora/widget_registry.v2.json",
     "services/control-plane/specs/agora/widget_registry.release.json",
     "services/control-plane/bff/agora/widget_registry.py",
-    "scripts/agora/registry_release.py"
+    "services/control-plane/bff/tests/registry_release.py"
   ],
   "registry_v2_sha256": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
   "registry_v2_entries": 42,

@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "services", "control-plane"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from bff.agora import widget_registry as wr  # noqa: E402
 
 
