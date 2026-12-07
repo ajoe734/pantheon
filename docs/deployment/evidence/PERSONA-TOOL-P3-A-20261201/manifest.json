@@ -6,8 +6,9 @@
   "pr_number": 8534,
   "artifact_contract_revision": "Human/Ops added docs/operations/storage-manifest.json to the task artifact contract at 2026-12-07T12:07:57Z so changed persistent writers are registered per AGENTS.md Runtime Budget.",
   "base_branch": "dev",
-  "base_dev_sha": "484c8e55c63be1d9f2d6c353258a67adb6ebccb2",
-  "source_head": "b2807dd5b55677e93266f3355b33a91a1effe11f",
+  "base_dev_sha": "41e154d3f1b6ff97144d2383f5c5ae7fbab08614",
+  "source_head": "2dea8e32125828fa7e631c7a3d465cccdc48017f",
+  "rebase_note": "Rebased onto origin/dev 41e154d3f1b6ff97144d2383f5c5ae7fbab08614 (PR #8535 PERSONA-TOOL-DEV-B-20261202) to resolve the append conflict in services/openclaw-gateway-adapter/test_persona_tool_broker.py, preserving both PR #8535 (_sanitize_rfc8259_json + test_tdb_01_to_05_*) and all P3-A runtime/test coverage.",
   "design_prs": [8196, 8268],
   "prerequisite_tasks": [
     "PERSONA-TOOL-P2-C-20261201"
@@ -101,7 +102,7 @@
     ]
   },
   "existing_implementation_inventory_and_reuse_matrix": {
-    "baseline_sha": "484c8e55c63be1d9f2d6c353258a67adb6ebccb2",
+    "baseline_sha": "41e154d3f1b6ff97144d2383f5c5ae7fbab08614",
     "reuse_matrix": [
       {
         "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py (_Store SQLite runs/calls/authorizations + _finish + run_record)",
@@ -142,9 +143,9 @@
         "single_writer": "Research Worker Gateway",
         "named_consumers": [
           "services/openclaw-gateway-adapter/persona_tool_broker.py (http_research_worker_mcp_call)",
-          "Sibling in-progress task PERSONA-TOOL-DEV-B-20261202"
+          "Merged sibling task PERSONA-TOOL-DEV-B-20261202 (PR #8535)"
         ],
-        "notes": "Reconciled overlapping ownership: left untouched to avoid conflict with active sibling task PERSONA-TOOL-DEV-B-20261202; broker reads owner-reported duration_ms and optional cost block if provided, defaulting omitted cost to unknown."
+        "notes": "Reconciled overlapping ownership: left untouched to preserve sibling task PERSONA-TOOL-DEV-B-20261202 (PR #8535, merged at 41e154d3f1b6); broker preserves PR #8535 _sanitize_rfc8259_json and reads owner-reported duration_ms and optional cost block if provided, defaulting omitted cost to unknown."
       }
     ]
   },
@@ -176,23 +177,23 @@
   "verification": {
     "unit_and_contract_tests": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_usage_measurements.py services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'test_cost_zero or test_outcome_taxonomy or test_http_dedup or test_p3a'",
-        "result": "5 passed, 67 deselected, 0 failed (exit 0)",
-        "proves": "Zero-with-source vs unknown cost, model-estimate separation, failure taxonomy vs strategy_no_alpha separation, reproducibility states (pending/verified/diverged/unavailable), owner-only evidence quality (Persona self-assessment 403), natural-language/privacy 403 guards, direct PATCH & HarnessPatch protection, replay dedup vs real retry, concurrent/out-of-order CAS convergence, restart persistence, cross-tenant 404/403 isolation, legacy pre-P3-A readback, bounded compaction caps, rollback toggle, and broker child-receipt correlation."
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_usage_measurements.py services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'test_cost_zero or test_outcome_taxonomy or test_http_dedup or test_p3a or test_tdb_01_to_05_contract_schema_parity'",
+        "result": "6 passed, 68 deselected, 0 failed (exit 0)",
+        "proves": "Zero-with-source vs unknown cost, model-estimate separation, failure taxonomy vs strategy_no_alpha separation, reproducibility states (pending/verified/diverged/unavailable), owner-only evidence quality (Persona self-assessment 403), natural-language/privacy 403 guards, direct PATCH & HarnessPatch protection, replay dedup vs real retry, concurrent/out-of-order CAS convergence, restart persistence, cross-tenant 404/403 isolation, legacy pre-P3-A readback, bounded compaction caps, rollback toggle, broker child-receipt correlation, and preserved PR #8535 TOOL-DEV-B contract parity."
       }
     ],
     "service_integration_and_e2e_tests": [
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_usage_measurements.py services/research/experiment_orchestrator/ services/research/tests/test_p2c_backtest_experiment_workflow.py services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'not compiled_plugin and not real_http_node_e2e'",
-        "result": "79 passed, 4 skipped, 3 deselected, 0 failed (exit 0)",
-        "proves": "Real end-to-end 3-producer reconciliation across live HTTP uvicorn Persona owner + live HTTP uvicorn Research Authority (real vectorbt formal Experiment + independent GET readback + independent deterministic replay) + SQLite PersonaToolBroker (1 real success + 1 real 504 timeout + 1 controlled real retry + duplicate replay deduplication + cross-tenant isolation) + live read-only CLI --probe + all P0/P1/P2-A/P2-B/P2-C regression suites."
+        "result": "80 passed, 5 skipped, 3 deselected, 0 failed (exit 0)",
+        "proves": "Real end-to-end 3-producer reconciliation across live HTTP uvicorn Persona owner + live HTTP uvicorn Research Authority (real vectorbt formal Experiment + independent GET readback + independent deterministic replay) + SQLite PersonaToolBroker (1 real success + 1 real 504 timeout + 1 controlled real retry + duplicate replay deduplication + cross-tenant isolation) + live read-only CLI --probe + all P0/P1/P2-A/P2-B/P2-C/DEV-B regression suites."
       }
     ],
     "ci_environment_simulation": [
       {
-        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, statsmodels, QuantLib>; pytest.main([\"-v\", \"services/persona/test_tool_usage_measurements.py\", \"services/research/experiment_orchestrator/test_authority.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"(p3a or authority or cost_zero or outcome_taxonomy or http_dedup) and not compiled_plugin\"])'",
-        "result": "10 passed, 1 skipped, 66 deselected, 0 failed (exit 0)",
-        "proves": "Simulates pure-Python CI jobs without vectorbt/statsmodels/QuantLib installed: all 10 pure-Python P3-A, Authority, and Broker tests pass cleanly while the 1 real-vectorbt E2E test skips via pytest.importorskip."
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, statsmodels, QuantLib>; pytest.main([\"-v\", \"services/persona/test_tool_usage_measurements.py\", \"services/research/experiment_orchestrator/test_authority.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"(p3a or authority or cost_zero or outcome_taxonomy or http_dedup or tdb_01_to_05_contract) and not compiled_plugin\"])'",
+        "result": "11 passed, 1 skipped, 67 deselected, 0 failed (exit 0)",
+        "proves": "Simulates pure-Python CI jobs without vectorbt/statsmodels/QuantLib installed: all 11 pure-Python P3-A, Authority, Broker, and DEV-B contract tests pass cleanly while the 1 real-vectorbt E2E test skips via pytest.importorskip."
       }
     ],
     "regression_suites": [
@@ -284,8 +285,8 @@
       "category": "upstream_owner_cost_metering_wiring",
       "severity": "low",
       "status": "open_followup",
-      "summary": "Research Worker Gateway (services/research-worker-gateway/mcp_facade.py, actively owned by sibling task PERSONA-TOOL-DEV-B-20261202) and Source governed_market_dataset do not yet emit an explicit owner cost block in their payloads; per zero-with-source semantics, PersonaToolBroker honestly records their cost as amount='unknown', is_estimated=true until those owners emit explicit metered cost blocks (which broker already forwards automatically when present).",
-      "recommended_owner": "Research Worker Gateway & Source owners (after PERSONA-TOOL-DEV-B-20261202 merges)"
+      "summary": "Research Worker Gateway (services/research-worker-gateway/mcp_facade.py, merged via PR #8535 PERSONA-TOOL-DEV-B-20261202) and Source governed_market_dataset do not yet emit an explicit owner cost block in their payloads; per zero-with-source semantics, PersonaToolBroker honestly records their cost as amount='unknown', is_estimated=true until those owners emit explicit metered cost blocks (which broker already forwards automatically when present).",
+      "recommended_owner": "Research Worker Gateway & Source owners"
     },
     {
       "id": "RES-P3A-004",
