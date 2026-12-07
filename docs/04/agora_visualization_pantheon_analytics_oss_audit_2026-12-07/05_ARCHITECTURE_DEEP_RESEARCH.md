@@ -1,6 +1,6 @@
 # Architecture Deep Review — Pantheon × Agora × OpenClaw
 
-- Revision: 2.1 — pinned source findings with corrected required scope
+- Revision: 2.2 — pinned findings, concrete consolidation and parallel execution
 - Date: 2026-12-07
 - Review baselines: Pantheon 29f8b9161e163bf97c978645ef150d42a787be9e; execute-plans 3a082b207e9fdb615501d25099a1f3c6036f8f85
 - Focus: ownership, reuse, call paths, domain authority and maintainability; security is a constraint, not the main review axis
@@ -22,6 +22,8 @@ The second gap is that Factor Rule is canonical for calculations, but the inspec
 The third gap is that Workspace Proposal Generator has a reusable view_factory seam, but reviewed implementation remains specialized around Winner Branch views. Generalize this seam instead of creating a Workspace Compiler service.
 
 The required extension work then closes three product gaps: a versioned Vega rendering adapter, a real reviewed/pinned Plugin Runtime behind the existing D1 process, and Library collection/publication/installation flows over canonical Widget/recipe revisions. The source distinction between designed and implemented remains important; it no longer changes the approved scope. The [scope decision / Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md) records lifecycle and acceptance details.
+
+The v2.2 [entrypoint and retirement map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) adds concrete route/client/store symbols at Pantheon `975f608ca37c5a72c99acb49f2562cae2f25327d`, retaining the reviewed frontend baseline. It verifies two independent ChartSpec types (`payload`/`params` drift), fabricated candidate defaults in the data switch and missing proof of atomic workspace/version writes and replayable idempotency. These are explicit SD/consolidation obligations, not claims of product fixes in this documentation change.
 
 ## 2. Exact baselines and evidence limits
 
@@ -118,11 +120,15 @@ The shared Registry release/checksum spans the browser projection, backend valid
 - **OUTSIDE THIS CHANGE:** unrequested research/data dependency upgrades remain with their existing owners and compatibility process.
 - **NEW (narrow):** chart-ready bounded Factor Rule time-series read operation in existing calculation owner. Not a new service.
 
+`REMOVE from target design` rejects a proposed architecture; it does not establish that any matching source file exists. Actual retirement uses document 07's path/symbol/caller ledger and Roadmap §4: migrate callers, verify behavior and remove superseded code/registrations/dependencies before the owning feature closes. Preserve supported ECharts/Recharts paths, schema readers, installed pins and the consumed Registry projection. Neither “cleanup later” nor an error fallback to the old implementation satisfies consolidation.
+
 ## 7. Clean implementation sequence
+
+The numbered list below groups obligations, not a global serial schedule. [Document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) defines parallel contract streams, independently runnable modules and one writer for each shared file. Freeze each consumed boundary under [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract), then integrate ready slices with their own retirement evidence.
 
 1. Registry/data-owner inventory: map active Widget to Registry entry, WidgetSpec, renderer, source/query and existing owner operation.
 2. Registry release sync: pin/generate frontend projection and align backend/OpenClaw validators to same version/checksum.
-3. Widget resolver: move switch cases into in-app resolver; migrate incrementally; remove switch after parity.
+3. Widget resolver: reuse the existing resolution responsibility, migrate legitimate switch behavior, remove fabricated defaults and delete the superseded dispatch after parity within the same package.
 4. Workspace factory: extract strategy-specific views from Winner Branch into templates behind existing view_factory.
 5. Factor series: add chart-ready read to existing Factor Rule owner; UI compiles to factor_rule_v1; preserve research artifact flow.
 6. Required Vega integration: release compatible ChartSpec/schema extensions and render composed/interactive views through the existing Agora entry point. Keep ECharts/Recharts routing for existing views.
@@ -144,6 +150,9 @@ The shared Registry release/checksum spans the browser projection, backend valid
 10. Treating architecture reuse, phased rollout or pending implementation as grounds to remove the approved three-feature scope.
 11. Calling a plugin sandboxed merely because its reviewed code runs in the same browser origin.
 12. Automatically floating installed versions to an author's latest publication.
+13. Calling conceptual interfaces a completed SD while types, route/storage names, concurrency or errors remain undecided for their consumers.
+14. Giving several agents write ownership of the same registry, host, service/store, generated types or lockfile, or creating a second entry point to avoid integration conflicts.
+15. Reporting feature completion while superseded code, writer, route registration or failure fallback remains active without a bounded compatibility reason.
 
 ## 9. Pinned source links
 

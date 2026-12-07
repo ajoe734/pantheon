@@ -1,10 +1,12 @@
 # SD — Agora Widget Runtime, Data Resolution and Factor-Series Integration
 
-- Revision: 2.1 — required renderer, plugin and Library delivery contracts
+- Revision: 2.2 — SD completion, canonical entry points and mandatory retirement
 - Date: 2026-12-07
-- Parent: SA v2.1; [scope decision and Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
+- Parent: SA v2.2; [scope decision and Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
 - Baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
 - Status: target contract for extending existing components; the three approved product capabilities are required scope. This document does not claim they are implemented or deployed.
+
+**Readiness:** this pack is sufficient to assign bounded SD completion and implementation work, but its conceptual interfaces are not a finished wire/storage specification. Section 14 makes each missing decision a required, owned deliverable before its consumers implement against it. The [existing-entrypoint map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) supplies verified source anchors; the [agent work plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) assigns parallel work and shared-file ownership. Neither publication of these documents nor a contract freeze proves product delivery.
 
 ## 1. Binding design constraints
 
@@ -19,6 +21,8 @@
 - Existing OpenClaw integration remains the agent runtime path; do not insert OpenClaw into normal chart refresh.
 - Vega-Lite, a reviewed Widget Plugin Runtime, and Widget / Workspace Template Library are required deliveries, with implementation and acceptance gates below.
 - Library search, private collection, installation, reuse, sharing and import are product scope; only commercial payments, commissions and billing subscriptions remain deferred within that scope.
+- Each business operation has one authoritative implementation and current writer. Manual, Servant and Library callers converge on the applicable existing operation; different product operations may have different endpoints.
+- Consolidation includes removal of the implementation and registrations that the feature supersedes. The relevant work package cannot close with an active old path, independent fallback or unowned cleanup promise; see §14 and Roadmap §4.
 
 ## 2. Existing components and extension points
 
@@ -68,6 +72,8 @@ Requirements:
 - Existing CI paths compare projections and reject drift.
 - Do not delete the frontend snapshot until generated/pinned replacement exists and imports have migrated.
 
+The source audit in document 07 verifies identical backend/frontend Registry JSON at its pinned refs, but does not establish automatic Registry generation. The existing contract generator produces `types.ts` and `contract-snapshot.json`; Registry sync/drift enforcement remains delivery work. Remove superseded independent maintenance and stale imports after migration, while retaining the projection actually consumed by supported clients.
+
 This is a release discipline, not a new Registry service.
 
 ## 4. Agora Widget data resolution
@@ -78,7 +84,7 @@ The inspected WorkspaceGridEditor selects data through getWidgetData(widget.widg
 
 ### 4.2 Target implementation
 
-Add a WidgetDataResolver module inside the existing Agora frontend/application package. It is a module, not a service and not a new authority.
+Converge data resolution inside the existing Agora frontend/application package. `WidgetDataResolver` names this responsibility, not a requirement to create another class, wrapper, hook or service. First locate and extend an existing resolver/client hook that can own it; add only the missing in-process module if no such seam exists. Keep the existing product BFF query owner authoritative.
 
 Responsibilities:
 
@@ -96,7 +102,7 @@ Do not create a WidgetDataBinding table/registry, new Data API service or second
 
 ### 4.3 Conceptual resolver interface
 
-This is a module interface, not a new persisted schema. Use actual existing generated types and product error enums:
+This is a conceptual module interface, not a new persisted schema. The `Existing*` names below are placeholders, not declared source types. SD closure under §14 must replace them with exact imports/generated types, field mapping and product error/status enums before the resolver boundary is handed to consumers:
 
 ~~~ts
 type ResolveWidgetDataInput = {
@@ -120,10 +126,12 @@ Migration sequence:
 
 1. Inventory Registry entries and current switch cases.
 2. Map each active Widget to source/query and existing owner operation.
-3. Move current cases behind the resolver without behavior change.
+3. Preserve legitimate existing data behavior while moving active callers to that responsibility. Fabricated score/confidence defaults are not behavior to preserve; return the defined empty/unavailable state when real values are absent.
 4. Add mappings only where owner operations exist.
 5. Mark unsupported entries explicitly unavailable/inactive under existing lifecycle.
-6. Remove old switch only after all active callers are migrated and contract tests pass.
+6. After active-caller migration and contract parity pass, delete the superseded switch, fabricated defaults, unused imports/exports and path-specific fixtures in the same work package. The new path must never fall back to that switch on error.
+
+The pinned initial deletion candidates are `WorkspaceGridEditor.tsx:getWidgetData` and its candidate defaults, plus overlapping `ChartSpecV1` declarations and the `payload`/`params` drift documented in 07. Recheck current consumers at execution; do not delete the Workspace editor or supported renderer implementations.
 
 ## 5. Chart-ready Factor Rule series
 
@@ -189,7 +197,7 @@ Extend it by:
 5. Returning a proposal for trader preview/edit/apply, not mutating active workspace directly.
 6. Using existing Revision / Version / Rollback after explicit apply.
 
-No new Workspace Compiler, recipe store or revision API.
+No new Workspace Compiler service, parallel recipe/proposal store or independently implemented apply/version lifecycle. A genuinely missing operation may be added to the existing owner's versioned contract and client; it must reuse the same validation and persistence operations. Product terms `preview` and `apply` already map to proposal create/get and accept in document 07; their wording does not justify new parallel `/preview` or `/apply` implementations.
 
 ## 7. Trader-facing Servant and autonomous Persona
 
@@ -342,7 +350,70 @@ ECharts/Recharts remain Agora renderers and Custom Series reuses ECharts. Vega-L
 12. Upgrade preview, apply and rollback preserve old recipe versions and require compatible non-revoked runtime dependencies. No silent renderer or calculation substitution occurs.
 13. Measure the defined resource/performance workload and incremental dependency footprint. Record evidence against exact frontend/backend/release identities; documentation or source presence alone is not hosted acceptance.
 14. Trader-facing UI, tools and errors use Agora vocabulary and reveal no Pantheon, MCP, worker or internal endpoint identities.
+15. Every consumed boundary satisfies §14 with concrete schemas, operations, storage and failure semantics. No `Existing*` placeholder, unresolved `payload`/`params` choice or unselected transaction alternative remains in a handed-off contract.
+16. Manual, Servant, Library install/import and upgrade use the applicable canonical operation; all renderers use the canonical data path. The retirement ledger includes deletion diffs, consumer/registration checks and bounded compatibility evidence. Canonical-path failures cannot reactivate a retired implementation.
+17. Parallel contributions follow document 08: one writer per shared file, declared contract revisions and integration evidence per slice. Passing a standalone fixture does not count as a working runtime integration.
 
 ## 13. Non-goals
 
 This design change modifies documents only. Implementation must not create a second Widget Catalog/WidgetDataBinding authority, Workspace Compiler service, Indicator DSL/evaluator, generic Capability Manager, Persona runtime, chart Research Worker or general event service. It does not change broker/order/capital execution authority. Arbitrary unreviewed plugin execution and commercial payments/commissions/billing subscriptions are outside this approved release. Vega-Lite, the reviewed Plugin Runtime and non-commercial Library functionality are required scope.
+
+## 14. SD completion and canonical operation contract
+
+### 14.1 Meaning of SD completion
+
+Sections 4.3, 5.3, 8.1, 8.4 and 9 define required behavior and conceptual shapes. Document 06 defines Library semantics. They deliberately do not assert that proposed field names, successor schemas, routes or tables already exist. A worker must finish the concrete design within the existing WP-0/WP-2/domain packages before implementing the affected boundary. This is engineering completion evidence within the normal repository flow, not another approval service, task fleet or feasibility phase.
+
+Use contract labels **OPEN**, **SPECIFIED** and **VERIFIED** only in the design handoff: OPEN has named unresolved decisions; SPECIFIED fixes all required source/schema/operation/storage choices and executable fixtures; VERIFIED additionally has consumer integration evidence. These are not canonical TaskStore or deployment statuses. A design can be SPECIFIED before implementation exists. Runtime delivery still follows the repository's merged/deployed/accepted definitions.
+
+Freeze each boundary independently when its producer and consumers agree on the exact versioned artifact. An agent may implement its module against that artifact and contract fixtures while other independent boundaries remain OPEN. Do not wait for a global all-SD milestone. Mocks/fixtures are test inputs, never a production fallback or invented evidence of live data. A contract change increments its revision and explicitly notifies affected consumers; no agent silently edits the shared contract to fit its implementation.
+
+### 14.2 Required record for every changed operation
+
+| Record | Required concrete content before handoff |
+|---|---|
+| Identity and owner | Repository, inspected SHA, real source path and symbol; existing domain owner; assigned work-package lane and shared-file writer |
+| Caller and entry point | UI/client/Servant/Library caller matrix; actual BFF method/path and handler or module signature; existing operation ID where present, or explicitly assigned ID in the owning contract |
+| Input and output | Exact canonical schema IDs, required/optional fields, discriminated variants, generated imports, units, timestamps, enum values, null and freshness semantics |
+| Authority and access | Sole validation/calculation/persistence owner, authenticated scope source, permitted source/query/action mapping and entitlement recheck point |
+| State and concurrency | Actual record/table/key/index or stateless declaration; state transitions; revision precondition/CAS, transaction boundary, idempotency scope/request hash/result replay and recovery |
+| Failure behavior | Actual HTTP/status/error-enum mapping, retryability, cancellation, conflict, unauthorized/not-found projection and stale-response handling |
+| Version and migration | Producer/consumer compatibility matrix, exact release/checksum/digest, old-reader policy, caller/data migration and rollback strategy |
+| Retirement | Each superseded path/symbol/route/flag/dependency, destination, migration evidence, deletion deadline within its work package and any bounded compatibility exception |
+| Verification | Valid/invalid fixtures, meaningful failure/parity tests, reference workload, expected result and exact artifact/source identities |
+
+Use document 07 as the starting inventory, then re-read the execution branch. A path absent from the reviewed sources is **not found in inspected scope**, not proof of global absence. Assign genuinely missing contracts under the existing owner; never fill the gap by inventing an implemented API or by duplicating its domain.
+
+### 14.3 Required closure matrix
+
+| Boundary | Decisions and artifacts required | Owning work |
+|---|---|---|
+| Widget data resolution | Map every active Registry source/query to the existing trading-data client/router/service operation or an explicitly added owner operation; replace §4.3 placeholders with real imports and status/error variants; define cancellation, auth-scoped request identity and unavailable behavior | WP-0/WP-1; data contract stream |
+| Factor series | Pin evaluator and data-owner symbols; exact operation/request/result schemas, rule/dataset identities, timestamps, unit/frequency, bounds, warm-up/null/PIT semantics, permission errors and frozen numeric parity fixture | WP-4 with the data contract stream |
+| Registry and presentation schemas | Implement exact WidgetSpec/ChartSpec/Registry successor schema fields, discriminators, enum/required/limit rules and old/new fixtures; normalize both existing ChartSpec type consumers through the canonical generator; define Registry projection generation/sync and drift proof | WP-2; contract/type owner |
+| Renderer/plugin boundary | Exact adapter and host module exports/signatures, configuration schema, lifecycle order, cancellation/disposal, error propagation, digest/host-API compatibility and release resolution; retain one renderer dispatcher | WP-5/WP-7 with the contract/type owner |
+| Workspace interaction | Resolve existing `click_action.payload` versus `params`; exact generated action/selection payloads, local bridge signatures, sync-group ownership, event ordering/loop suppression and access-safe re-query mapping | WP-2/WP-5/WP-7; shared host integration owner |
+| Workspace mutation | Map preview/create/get/accept/revision/rollback to document 07's existing operations; define initial creation versus update preconditions, atomic workspace/version writing, ETag/CAS and replayable idempotency under the existing service/store | WP-3/WP-8; persistence contract stream and shared writer |
+| Library persistence and API | Exact metadata tables/keys/indexes/foreign references/access predicates, migrations/backfill, pagination/search projection, export schema, release/version policy and routes under the existing owner; select one implementable transaction/recovery design for each deployed backend | WP-8; Library contract and persistence lanes |
+| Compatibility and retirement | Full active-caller matrix, supported reader/artifact/pin scope, two ChartSpec declarations and legacy switch disposition, aliases/registrations/flags/dependencies, rollout cutover and deletion evidence | Every affected WP; integration owner verifies each slice |
+| Acceptance workload | Exact browser/device/build fixture, input dataset and data-access context; defined performance/resource measurements and executable read-only hosted probe coverage | Each feature lane with existing release/acceptance owner |
+
+The successor version identifiers in §8.1 remain target choices until canonical artifacts exist; the same names must be used consistently across producers, validators and generated consumers. An `any`, open options bag or third hand-written ChartSpec type is not closure.
+
+### 14.4 Persistence decisions that cannot be assumed
+
+Document 07's pinned source shows `TradingRoomService.persist_workspace_with_version` calling workspace and version writes separately, and `PostgresTradingRoomStore` wrapping individual public store calls. A pre-read ETag check is not transaction-level compare-and-swap. The existing boolean idempotency guard is not proof of request-hash/result replay. Source availability of a Postgres adapter also does not prove that the deployed backend uses it.
+
+The owning SD must therefore name the real deployed adapter and choose a concrete atomic commit or durable pending/recovery design within that owner. Specify transaction boundaries, unique keys, expected-revision checks, crash points, retry outcomes and recovery cadence/caps. Initial workspace creation and replacement of an existing workspace need distinct precondition rules. If different supported adapters need different mechanics, document each implementation and the same externally observable guarantees. Leaving “atomic or reconcile later” undecided cannot satisfy SPECIFIED.
+
+Retain the existing memory adapter where it legitimately implements the same store contract for tests or supported modes. Do not create a second Workspace service/store to obtain stronger transaction semantics; extend the existing owner. A Library installation cannot be active before its exact lock and workspace revision commit as the defined logical operation.
+
+### 14.5 One authoritative operation and retirement closure
+
+“One entry point” means one authoritative implementation per business operation, not one URL for all product functions. Library search, publication and installation are different operations. Multiple UI callers, transport aliases and renderer adapters are legitimate only when they delegate shared business meaning to the same existing operation. An alias must not independently validate, calculate or write the same state.
+
+Manual editing, Servant-generated proposals, Library installation/import and upgrades converge on applicable shared authorization, validation and Workspace mutation operations. Builtin, ECharts/Recharts, Vega and plugins converge on the applicable data-resolution owner. No current dual writer, alternate evaluator, private renderer fetch, duplicate state authority or fallback to the retired implementation is permitted.
+
+Consolidation is part of delivery. Complete the disposition and evidence in [document 07](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) and [Roadmap §4](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md#4-consolidation-and-retirement-order) before the affected work package closes. Delete obsolete code, imports/exports, registrations, flags, configuration, exclusive fixtures and unused direct dependencies after verified migration. Retain only justified shared dependencies, supported readers/pinned artifacts or bounded adapters that delegate to the canonical operation. A rollback uses compatible reviewed releases and preserved revisions; it does not justify keeping two live business implementations.
+
+The [agent execution plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) assigns this closure to every lane. There is no final catch-all cleanup task that allows duplicate paths to survive feature acceptance.

@@ -1,6 +1,6 @@
 # ADR 2.1 — Required Renderer Scope and Widget / Workspace Template Library
 
-- Revision: 2.1
+- Revision: 2.2 — SD closure and canonical-operation integration; ADR 2.1 scope decision retained
 - Date: 2026-12-07
 - Decision status: product scope accepted by the operator; implementation and hosted acceptance remain pending
 - Scope: design documentation; this decision does not change runtime code, create canonical tasks, install packages or deploy features
@@ -34,6 +34,8 @@ The Library is an Agora product feature implemented in the existing frontend, pr
 
 Implementation first maps the existing owner records and operations. New field names, migrations and routes are then introduced through that owner's versioned contract and generated types. The logical model below specifies required semantics; it is not evidence that these fields or endpoints already exist.
 
+[SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract) makes this mapping a required contract deliverable: exact API/schema/generated types, tables/keys/indexes, access predicates, concurrency/idempotency, chosen transaction/recovery mechanics and valid/invalid fixtures. A contract handed to an implementing consumer cannot leave these choices as “map later.” The [existing-entrypoint map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) identifies current proposal/accept/revision/version/store operations; Library operations not found in that inspection remain target contracts under the same owner, not invented existing endpoints.
+
 | Object | Authority and storage | Library responsibility |
 |---|---|---|
 | Widget definition | A3 Registry entry identified by immutable Widget type | Display an authorized projection; never redefine its data, renderer or interaction permissions |
@@ -45,6 +47,8 @@ Implementation first maps the existing owner records and operations. New field n
 | Installation | Recipient-owned reference and binding metadata associated with existing workspace revisions | Record exact installed release, dependencies, recipient bindings and upgrade history |
 
 The design does not assume an existing generic Library API or metadata schema. Adding the required metadata is in scope; rebuilding the existing Widget or workspace lifecycle is not.
+
+Each business operation has one authoritative implementation/current writer. Search, publish and install may have distinct routes, but manual/Servant/Library callers of the same Workspace mutation must delegate to the existing operation. Do not add another `/preview` or `/apply` implementation merely to match product vocabulary. Required caller migration and deletion of superseded wrappers/registrations belong to WP-8's delivery, with document 07's compatibility safeguards.
 
 ## 3. Asset identity, versions and dependency pins
 
@@ -92,6 +96,8 @@ Installation reuses the existing proposal / preview / apply lifecycle:
 6. Return the persisted exact lock and revision. A retry with the same operation identity returns the same result instead of duplicating Widgets or workspaces.
 
 Use an existing atomic transaction where the owner supports it. If existing persistence cannot atomically commit metadata and revision, extend that owner with an idempotent pending/apply record and reconciliation under its existing write path. Do not expose an installation as active while its workspace revision or dependency lock is missing. Concurrent edits return a conflict and a new preview; they do not silently overwrite the user's workspace.
+
+These alternatives are a design constraint, not an unresolved implementation choice that can survive SD handoff. The Library/persistence contract owner must select and specify the actual mechanism for every supported backend, including unique keys, CAS inside the commit boundary, request-hash/result replay, crash/retry behavior and bounded recovery. Document 07 shows that separate existing store calls and pre-read ETag checks do not establish these guarantees. Extend the existing application/store operation; do not add another Workspace writer or independent reconciliation scheduler.
 
 A template is installed consistently as a whole. Missing required dependencies prevent activation. A user may explicitly save a draft with clearly marked unavailable Widgets or deselect optional components in the preview; this creates a new recipient-owned revision rather than pretending the original release installed successfully. Existing workspace content remains usable if an installation fails.
 
@@ -182,6 +188,8 @@ The proposed aggregate tenant cap is 64 GiB for Library-associated payload, meta
 Cleanup runs through the existing persistence owner's cleanup mechanism, at most once daily plus quota-triggered reclamation; it must not create a second scheduler. Reference checks protect current saved assets and drafts, active installations, retained rollback versions and formal artifact lineage. “Unreferenced” means discarded or superseded content without a retained owner reference; quota pressure cannot silently delete a user's current saved draft. Cleanup never deletes an unsafe plugin's revocation tombstone to regain quota. Library access and chart refresh create no recurring revision writes, export snapshots or per-render audit payloads.
 
 ## 11. Acceptance evidence
+
+The [parallel agent plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) separates Library contract, persistence and UI work so consumers can use frozen contract fixtures while the backend is implemented. Shared service/store/client/editor wiring has one writer; contract fixtures never become a production fallback. In addition to the journeys below, WP-8 requires concrete SD closure, shared-operation call-path evidence and deletion/compatibility disposition for every superseded path. A private duplicate store/SDK or deferred cleanup promise fails acceptance.
 
 The Library work package must demonstrate the following with actual contract, runtime and permission behavior:
 

@@ -1,8 +1,8 @@
 # SA — Agora Dynamic Visualization & Pantheon Capability Architecture
 
-- Revision: 2.1 — architecture consolidation and approved product scope
+- Revision: 2.2 — architecture consolidation, canonical operations and delivery closure
 - Date: 2026-12-07
-- Status: implementation design; revision 2.1 supersedes conflicting scope conclusions in revisions 1.0 and 2.0; runtime acceptance remains separate
+- Status: target implementation design with required SD completion; revision 2.1's scope correction remains binding and revision 2.2 adds completion/retirement/parallel-work obligations; runtime acceptance remains separate
 - Source baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
 
 ## 1. Executive decision
@@ -20,6 +20,8 @@ Binding non-goals:
 The required program connects WidgetSpec source/query to the Agora renderer, generalizes the existing Workspace Proposal Generator, exposes chart-ready Factor Rule series, and delivers Vega-Lite, Widget Plugin Runtime and the Widget / Workspace Template Library. These capabilities extend existing owners. Their implementation can be sequenced, but none of the three product capabilities is optional or conditioned on an ECharts limitation.
 
 The [scope decision and Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md) records this correction. Commercial marketplace payments, commissions, settlement and paid billing/subscriptions remain deferred. Non-commercial publishing, sharing, discovery, installation and reuse are included.
+
+One authoritative implementation/current writer per business operation is mandatory. Different UI callers and transports converge on that operation; different product capabilities may still need distinct routes. Each work package includes caller migration and removal of the obsolete code it supersedes, with bounded compatibility evidence. [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract), the [source/retirement map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) and [parallel agent plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) turn these requirements into owned deliverables.
 
 ## 2. Evidence baseline and limits
 
@@ -40,6 +42,8 @@ Key source paths:
 - Internal tool broker: `services/openclaw-gateway-adapter/persona_tool_broker.py`
 
 Source presence does not prove hosted activation, current worker image, traffic or production acceptance. Mark those states unknown until independently read back.
+
+Document 07 adds a focused entrypoint/persistence review at Pantheon `975f608ca37c5a72c99acb49f2562cae2f25327d` and the same frontend baseline. It verifies exact proposal/query/store paths and existing type/data-switch debt without asserting those are the latest execution branches.
 
 ## 3. System responsibilities
 
@@ -115,7 +119,8 @@ No second registry is introduced for an object already owned above.
 | A3 Registry / WidgetSpec / ChartSpec / DashboardRecipe | **KEEP + EXTEND** | Canonical presentation contracts |
 | Frontend Registry snapshot | **KEEP + CONSOLIDATE** | Runtime projection; pin/generate from one release/checksum |
 | ECharts / Recharts / ChartSpecRenderer | **KEEP + EXTEND** | Existing Agora renderer path |
-| WorkspaceGridEditor hard-coded getWidgetData switch | **CONSOLIDATE** | Replace incrementally with resolver driven by existing source/query semantics |
+| WorkspaceGridEditor hard-coded getWidgetData switch | **CONSOLIDATE + DELETE superseded path** | Migrate active callers to canonical source/query resolution; remove obsolete switch and fabricated defaults within WP-1 |
+| Two frontend ChartSpecV1 declarations | **CONSOLIDATE + DELETE duplicate maintenance** | Resolve payload/params drift through canonical schema/generated imports; no third type; bounded adapter only where required |
 | New WidgetDataBinding domain/registry | **REMOVE** | Reuse WidgetSpec data_source_id + query |
 | New generic Workspace Compiler service | **REMOVE** | Extend existing proposal generator/view_factory |
 | New Indicator DSL/evaluator | **REMOVE** | Compile UI authoring to factor_rule_v1 |
@@ -131,13 +136,15 @@ No second registry is introduced for an object already owned above.
 | Commercial marketplace | **DEFER** | Payments, commissions, settlement and paid billing/subscriptions only |
 | Research Workers / OSS adapters | **KEEP + EXTEND** | Extend existing owners only for concrete method gaps |
 
+`REMOVE` rows for proposed new frameworks reject architecture concepts; they are not claims that source code exists or has already been removed. Concrete path/symbol/caller dispositions and deletion evidence are required by document 07 and Roadmap §4.
+
 ## 6. Runtime topology and call paths
 
 ### 6.1 Ordinary Widget data refresh
 
 The Agora Workspace resolves the WidgetSpec's approved source/query through an in-application WidgetDataResolver and the existing product BFF client. The BFF calls the existing Pantheon source or calculation owner and returns typed results. Agora dispatches those results to the selected ChartSpec renderer or reviewed plugin host.
 
-WidgetDataResolver is an application module, not a service or binding registry. The same source entitlement, request identity, cancellation and freshness semantics apply to builtin, ECharts/Recharts, Vega and plugin views. OpenClaw, MCP, Persona OODA and Research Workers are not ordinary chart-refresh dependencies.
+WidgetDataResolver names an application responsibility: reuse an existing resolver/client hook before adding a missing module. It does not authorize a service, binding registry or redundant wrapper. The same source entitlement, request identity, cancellation and freshness semantics apply to builtin, ECharts/Recharts, Vega and plugin views. OpenClaw, MCP, Persona OODA and Research Workers are not ordinary chart-refresh dependencies.
 
 ### 6.2 Workspace design/change
 
@@ -210,7 +217,9 @@ Preference order:
 2. extension of existing module/schema;
 3. narrow adapter at existing boundary;
 4. the approved Vega-Lite library integration and any further dependency supported by a concrete requirement;
-5. new service only where independent scaling, lifecycle, ownership or fault isolation is demonstrably required.
+5. any proposed new service belongs to a separate future architecture/scope decision supported by independent scaling, lifecycle, ownership or fault-isolation evidence. This is not permission to add a deployment unit in the current scope.
+
+Before a feature closes, the owner also records which existing paths it replaces and proves migration plus deletion. A thin adapter may translate an interface to the same operation; it cannot independently authorize, evaluate or persist the same business meaning. A failed canonical path never silently invokes a retired one.
 
 ## 10. Explicit non-goals
 
@@ -234,3 +243,5 @@ Revision 2.1 takes precedence over earlier scope restrictions in this visualizat
 Architecture acceptance requires one authority per domain object and the call paths above, plus end-to-end proof of all three required capabilities: a saved Vega view renders and interacts through ChartSpec; a reviewed/pinned plugin mounts, receives data, updates, disposes and handles disable/revoke; and a private Widget/template can be collected, published/shared, discovered, installed/imported with recipient rebinding, explicitly upgraded and rolled back.
 
 All Registry consumers pin the same compatible release/checksum. Old recipes remain readable or enter a documented compatibility state. The roadmap includes resource budgets, permissions, error states and exact version evidence. Documentation, merged source, deployment and hosted acceptance are separate states; this SA alone proves none of the runtime outcomes.
+
+Architecture acceptance also requires SD §14's concrete boundary closure and the retirement ledger, with no duplicate current writer, active obsolete fallback or deferred cleanup for a completed feature. Document 08 enables parallel work after each relevant contract is specified; one named writer integrates shared files per ready slice. Parallelism does not permit another entry point or an independently editable copy of a canonical contract.

@@ -1,6 +1,6 @@
 # Agora Visualization & Pantheon Analytics OSS Audit
 
-- Current revision: 2.1 — approved scope correction
+- Current revision: 2.2 — approved scope, SD closure, retirement and parallel execution
 - Original source audit date: 2026-12-07
 - Source review baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
 
@@ -8,11 +8,15 @@
 
 Read the [design index](./00_INDEX.md), [SA](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), [roadmap](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md), and [scope decision / Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md). The [deep review](./05_ARCHITECTURE_DEEP_RESEARCH.md) records the inspected source; the [release addendum](./04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md) records dependency/task evidence at the audit snapshot.
 
+For worker execution, also read the [verified entrypoint and retirement map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) and [parallel agent task cards](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md). [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract) lists the exact API/schema/storage/error/concurrency decisions required before each contract is consumed. The pack provides bounded work to complete SD; conceptual examples do not mean those contracts are already fully specified or implemented.
+
 ## Approved architecture and product scope
 
 Agora owns the trader workspace, chart rendering, plugin lifecycle and Library experience. Pantheon owns governed source data, Factor Rule calculation, research/artifacts and autonomous Persona policy. OpenClaw owns agent runtime/session/tool wiring. Ordinary Widget refresh follows the existing application/BFF path to data/calculation owners.
 
 The platform already has the main authorities. Extend A3 Registry / WidgetSpec / ChartSpec, D1 and Dynamic UI; keep one definition authority, one proposal/revision lifecycle and the canonical `factor_rule_v1` calculation grammar. Library collection, publication and installation metadata reference those objects and use existing owners. The Library is not a replacement Registry, and a saved personal Widget is not automatically a new global component type.
+
+Keep one authoritative implementation and current writer per business operation. All relevant callers converge on it, and each feature includes verified migration and deletion of the old code/registrations it replaces. In particular, consolidate the source-backed legacy `getWidgetData` path and duplicate ChartSpec types; retain supported renderers, version readers and required runtime projections. Parallel work follows per-contract freezes and exclusive shared-file writers, with integration and cleanup in each ready slice.
 
 | Required deliverable | Concrete scope | Existing integration point |
 |---|---|---|
@@ -46,4 +50,4 @@ The recurring OSS inventory stays with existing OSS-A. Its inspected evidence do
 - [D1 Widget Plugin Pipeline](../pantheon_agora_cross_repo_2026-06-20/design-closure/D1_custom_widget_plugin_pipeline.md)
 - [Persona Tool Autonomy](../pantheon_persona_tool_autonomy_2026-12-01/04_CAPABILITY_AND_TOOL_CONTRACTS.md)
 
-Revision 2.1 supersedes earlier conflicting scope conclusions, while preserving these authorities and their versioned release process. No product code, package lock, deployment or task fleet changes are included in this documentation update.
+Revision 2.1's scope correction remains binding; revision 2.2 adds enforceable SD completion, retirement and parallel work ownership while preserving the existing authorities and release process. No product code, package lock, deployment or task fleet changes are included in this documentation update.

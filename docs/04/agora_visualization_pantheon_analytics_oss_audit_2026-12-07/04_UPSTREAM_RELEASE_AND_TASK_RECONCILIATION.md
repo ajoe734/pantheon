@@ -1,7 +1,7 @@
 # Research Addendum — Upstream Releases, OSS-A State & Adoption Decisions
 
 - Date: 2026-12-07
-- Current revision: 2.1 — scope alignment; original release observations retained
+- Current revision: 2.2 — execution alignment; original release observations retained
 - Delivery branch: docs/agora-architecture-consolidation-20261207
 - Original audit branch: docs/oss-visualization-analytics-audit-20261207
 - Scope: official upstream release verification and read-only GitHub task/PR/evidence reconciliation
@@ -10,6 +10,8 @@
 ## 1. Corrections to the first audit
 
 Release and task observations below are the recorded audit snapshot, not a fresh claim of latest package or hosted state. Revision 2.1 changes the adoption direction to match the approved product scope in the [SA](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md) and [scope decision](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md). It does not change package pins or existing architectural ownership. Implementation must read back exact current locks and upstream compatibility before choosing the dependency tuple.
+
+Revision 2.2 adds [concrete entrypoint/retirement evidence](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) and [parallel work ownership](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md). Dependency manifests, lockfiles and release evidence have one designated writer in that plan; renderer/plugin workers submit exact requirements to the existing release/OSS-A owner. Remove a superseded direct dependency only after current consumers and supported pins are checked. This addendum creates no additional scheduler, task fleet or package-upgrade scope.
 
 ### 1.1 Verified upstream release state as of 2026-12-07
 
