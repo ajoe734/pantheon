@@ -2862,3 +2862,132 @@ def test_case_file_probe_variable_overrides_constant(monkeypatch, capsys):
 def test_case_file_probe_invalid_variable_fails(monkeypatch, capsys):
     code, out, _ = _cf_main_run(monkeypatch, capsys, "not-a-time")
     assert code == 1 and "ACCEPTANCE_CASE_FILE_AFTER" in out
+
+
+# --- unobserved pool changes are pending (PROBE-MEMBER-BOOK-UNOBSERVED-MEMBER-PENDING-20261207) -----
+def _oo_pool(version, members):
+    return {"pool_version": version, "members": [
+        {"artifact_ref": ref, "checksum": f"sha-{ref}", "stage": stage, "risk_weight": weight}
+        for ref, stage, weight in members]}
+
+
+def _oo_pool_detail(current, versions, *, mvb, books=None, rows=None, lifecycle="paper_running"):
+    detail = _oo_detail(books or {}, lifecycle=lifecycle, members=[])
+    pool = detail["data"]["strategyPool"]
+    pool["current"] = current
+    pool["versions"] = versions
+    if rows is not None:
+        pool["memberVirtualBooks"] = rows
+    detail["meta"]["surfaces"]["member_virtual_books"] = mvb
+    return detail
+
+
+def _oo_ok_row(ref, latest="2026-11-30"):
+    return {"artifact_ref": ref, "status": "ok", "reason": None,
+            "book": _oo_book(latest, [_oo_fill("2026-11-27", 217.5)])}
+
+
+def _oo_mismatch_surface(observed):
+    return {"status": "unavailable", "reason": "cycle_pool_snapshot_mismatch", "observed_pool_version": observed}
+
+
+def _oo_run(details):
+    # a qualifying post-switch official receipt (session 2026-11-30) so pending/empty states are reached
+    source = _oo_source_detail(_oo_official_observed(finished_at="2026-11-30T23:35:25Z",
+                                                     source_timestamp="2026-11-30T06:30:00Z"))
+    return _official_open_probe().run(_oo_fetch(details, _oo_hosted_bff(), source=source)[0])
+
+
+def _oo_changed(current_members, observed_members, observed=15, current_version=16):
+    return _oo_pool_detail(_oo_pool(current_version, current_members),
+                           [_oo_pool(observed, observed_members), _oo_pool(current_version, current_members)],
+                           mvb=_oo_mismatch_surface(observed))
+
+
+def test_official_open_probe_removal_only_change_is_pending_and_exits_77_without_other_failures():
+    detail = _oo_changed([("a", "removed", 0.1)], [("a", "active", 0.1)])
+    report = _oo_run({_OO_PID: detail})
+    assert report["pending"] == {_OO_PID: ["pool_changed_after_observation:observed_v15:current_v16"]}
+    assert report["failed"] == {} and report["results"][_OO_PID] == "pending"
+    assert report["books_expected"] == 0 and report["books_checked"] == 0
+    assert report["skipped"] is True and report["passed"] is False and report["reason"] == "member_books_pending_the_latest_official_bar"
+
+
+def test_official_open_probe_weight_only_change_is_pending():
+    detail = _oo_changed([("a", "active", 0.2)], [("a", "active", 0.1)])
+    report = _oo_run({_OO_PID: detail})
+    assert report["pending"] == {_OO_PID: ["pool_changed_after_observation:observed_v15:current_v16"]}
+    assert report["failed"] == {} and report["skipped"] is True
+
+
+def test_official_open_probe_false_mismatch_and_bad_observed_versions_fail():
+    same = [("a", "active", 0.1)]
+    report = _oo_run({_OO_PID: _oo_changed(same, same)})
+    assert report["failed"] == {_OO_PID: ["member_virtual_books_false_mismatch:observed_v15"]}
+    changed = ([("a", "removed", 0.1)], [("a", "active", 0.1)])
+    missing = _oo_changed(*changed)
+    del missing["meta"]["surfaces"]["member_virtual_books"]["observed_pool_version"]
+    unknown = _oo_changed(*changed, observed=9)
+    unknown["data"]["strategyPool"]["versions"] = [_oo_pool(16, changed[0])]
+    for detail in (missing, unknown, _oo_changed(*changed, observed=16), _oo_changed(*changed, observed=17)):
+        report = _oo_run({_OO_PID: detail})
+        assert report["passed"] is False and report["skipped"] is False and _OO_PID in report["failed"]
+        assert report["pending"] == {}
+
+
+def test_official_open_probe_member_admitted_after_observation_is_pending_while_other_rows_are_judged():
+    current = _oo_pool(16, [("a", "active", 0.1), ("b", "active", 0.1)])
+    rows = [_oo_ok_row("a"), {"artifact_ref": "b", "status": "unavailable",
+                              "reason": "member_not_in_latest_observation", "book": None}]
+    mvb = {"status": "unavailable", "reason": "member_books_incomplete", "observed_pool_version": 15}
+    detail = _oo_pool_detail(current, [_oo_pool(15, [("a", "active", 0.1)]), current], mvb=mvb, rows=rows)
+    report = _oo_run({_OO_PID: detail})
+    assert report["failed"] == {}
+    assert report["pending"] == {_OO_PID: ["b:not_in_latest_observation:observed_v15:current_v16"]}
+    assert report["books_checked"] == 1 and report["skipped"] is True and report["passed"] is False
+    # the ok row is still judged: a null open without a reason fails it
+    bad = _oo_book("2026-11-30", [_oo_fill("2026-11-27", None, False)])
+    rows[0] = {"artifact_ref": "a", "status": "ok", "reason": None, "book": bad}
+    report = _oo_run({_OO_PID: _oo_pool_detail(current, [_oo_pool(15, [("a", "active", 0.1)]), current],
+                                               mvb=mvb, rows=rows)})
+    assert report["passed"] is False and _OO_PID in report["failed"]
+
+
+def test_official_open_probe_not_in_latest_observation_row_for_an_observed_member_fails():
+    current = _oo_pool(16, [("a", "active", 0.1), ("b", "active", 0.1)])
+    rows = [_oo_ok_row("a"), {"artifact_ref": "b", "status": "unavailable",
+                              "reason": "member_not_in_latest_observation", "book": None}]
+    mvb = {"status": "unavailable", "reason": "member_books_incomplete", "observed_pool_version": 15}
+    observed = _oo_pool(15, [("a", "active", 0.1), ("b", "active", 0.1)])
+    report = _oo_run({_OO_PID: _oo_pool_detail(current, [observed, current], mvb=mvb, rows=rows)})
+    assert report["passed"] is False and report["skipped"] is False
+    assert "member_book_unavailable:b:member_not_in_latest_observation" in report["failed"][_OO_PID]
+    assert report["pending"] == {}
+
+
+def test_official_open_probe_empty_current_pool_is_no_active_members_and_exits_77_when_alone():
+    empty = _oo_pool(3, [("a", "removed", 0.1)])
+    detail = _oo_pool_detail(empty, [empty], mvb={"status": "ok"}, rows=[])
+    report = _oo_run({_OO_PID: detail})
+    assert report["results"][_OO_PID] == "no_active_members" and report["no_active_members"] == [_OO_PID]
+    assert report["failed"] == {} and report["pending"] == {} and report["books_expected"] == 0
+    assert report["skipped"] is True and report["passed"] is False and report["reason"] == "no_member_books_to_check"
+    # a book-bearing persona beside it still passes and the empty one is not counted
+    both = {_OO_PID: detail, _OO_OTHER: _oo_detail({_OO_REF: _oo_book("2026-11-30", [_oo_fill("2026-11-27", 217.5)])})}
+    report = _oo_run(both)
+    assert report["passed"] is True and report["books_checked"] == 1 and report["no_active_members"] == [_OO_PID]
+
+
+def test_official_open_probe_pending_persona_beside_a_failing_book_still_exits_1():
+    pending = _oo_changed([("a", "removed", 0.1)], [("a", "active", 0.1)])
+    bad = _oo_detail({_OO_REF: _oo_book("2026-11-30", [_oo_fill("2026-11-27", None, False)])})
+    report = _oo_run({_OO_PID: pending, _OO_OTHER: bad})
+    assert report["passed"] is False and report["skipped"] is False
+    assert _OO_OTHER in report["failed"] and _OO_PID in report["pending"]
+
+
+def test_official_open_probe_docstring_describes_the_new_states():
+    doc = _official_open_probe().__doc__
+    for text in ("pool_changed_after_observation", "not_in_latest_observation", "no_active_members",
+                 "no_member_books_to_check"):
+        assert text in doc
