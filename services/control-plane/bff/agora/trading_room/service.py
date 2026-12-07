@@ -551,41 +551,6 @@ class TradingRoomService:
         _mstate().expected_etag = current
         return current
 
-    def record_workspace_version(
-        self,
-        workspace: Dict[str, Any],
-        *,
-        scope: Dict[str, str],
-        change_summary: str,
-        generated_by: Optional[str] = None,
-        changed_by: Optional[str] = None,
-        reason: Optional[str] = None,
-        affected_views: Optional[List[str]] = None,
-        affected_widgets: Optional[List[str]] = None,
-        effect_evaluation: Optional[str] = None,
-        source_revision_proposal_id: Optional[str] = None,
-        rollback_of_version_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        return self.store.record_workspace_version(
-            workspace,
-            tenant_id=scope["tenant_id"],
-            user_id=scope["user_id"],
-            created_at=self.utc_now(),
-            change_summary=change_summary,
-            generated_by=generated_by,
-            changed_by=changed_by,
-            reason=reason,
-            affected_views=affected_views,
-            affected_widgets=affected_widgets,
-            effect_evaluation=effect_evaluation,
-            source_revision_proposal_id=source_revision_proposal_id,
-            rollback_of_version_id=rollback_of_version_id,
-        )
-
-    # -----------------------------------------------------------------------
-    # Atomic CAS / idempotency plumbing
-    # -----------------------------------------------------------------------
-
     def response_etag(self, workspace: Dict[str, Any]) -> str:
         """ETag to return: the persisted one on idempotent replay, else the live one."""
         state = _mstate()

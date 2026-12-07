@@ -651,3 +651,127 @@ def test_writers_registered_in_storage_manifest():
     source = (Path(__file__).parents[5] / proof["file"]).read_text()
     assert proof["contains"] in source
     assert B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES == 68719476736
+
+
+# ------------------------------------------------------------------ Postgres adapter (fake driver)
+
+class _FakeDb:
+    """Row store + per-row locks emulating ``SELECT ... FOR UPDATE`` transactions."""
+
+    def __init__(self) -> None:
+        import threading
+        self.rows: Dict[str, Any] = {}
+        self.locks: Dict[str, Any] = {}
+        self.guard = threading.Lock()
+        self._threading = threading
+
+    def lock_for(self, state_id: str):
+        with self.guard:
+            return self.locks.setdefault(state_id, self._threading.RLock())
+
+
+class _FakeConn:
+    def __init__(self, db: _FakeDb) -> None:
+        self.db, self.held, self.pending = db, [], {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_):
+        if exc_type is None:
+            self.db.rows.update(copy.deepcopy(self.pending))  # commit
+        for lock in reversed(self.held):
+            lock.release()
+        return False
+
+    def execute(self, sql: str, params=()):
+        class R:
+            def __init__(self, row=None): self.row = row
+            def fetchone(self): return self.row
+        text = " ".join(sql.split())
+        if text.startswith("INSERT INTO"):
+            self.db.rows.setdefault(params[0], {})
+            return R()
+        if text.startswith("SELECT payload"):
+            if text.endswith("FOR UPDATE"):
+                lock = self.db.lock_for(params[0])
+                lock.acquire()
+                self.held.append(lock)
+            return R((copy.deepcopy(self.db.rows.get(params[0], {})),))
+        if text.startswith("UPDATE"):
+            self.pending[params[1]] = copy.deepcopy(params[0])
+            return R()
+        return R()  # CREATE SCHEMA / TABLE
+
+
+@pytest.fixture()
+def pg_stores(monkeypatch):
+    import sys
+    import types
+
+    json_mod = types.ModuleType("psycopg.types.json")
+    json_mod.Jsonb = lambda value: value
+    types_mod = types.ModuleType("psycopg.types")
+    types_mod.json = json_mod
+    root = types.ModuleType("psycopg")
+    root.types = types_mod
+    for name, mod in (("psycopg", root), ("psycopg.types", types_mod), ("psycopg.types.json", json_mod)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    from .store import PostgresTradingRoomStore
+    db = _FakeDb()
+    monkeypatch.setattr(PostgresTradingRoomStore, "_connect", lambda self: _FakeConn(db))
+    return db, PostgresTradingRoomStore(dsn="postgresql://fake", schema="agora"), PostgresTradingRoomStore(dsn="postgresql://fake", schema="agora")
+
+
+def test_postgres_adapter_shares_library_state_atomically_across_instances(pg_stores):
+    db, first, second = pg_stores
+    assert set(db.rows) == {"trading-room-v1", "library-v1"}
+    c1, c2 = make_app(first), make_app(second)
+    ws = make_workspace(c1)
+    asset, etag = create_widget(c1, ws, title="pg asset")
+    # a different process (second store) sees workspace, receipt and Library rows after the commit
+    got = c2.get(f"{A}/assets/{asset['assetId']}", headers=h())
+    assert got.status_code == 200 and got.json()["data"]["asset"]["title"] == "pg asset"
+    assert db.rows["library-v1"]["_lib_assets"] and not any("_lib_" in k for k in db.rows["trading-room-v1"])
+    assert db.rows["trading-room-v1"]["_idempotency_receipts"]
+    rel = publish(c1, asset, etag, "tenant_published").json()["data"]["release"]
+    pv = c2.post(f"{A}/installations/preview", headers=h(**K()), json={"releaseId": rel["releaseId"], "workspaceId": ws["workspace"]["id"]})
+    assert pv.status_code == 201, pv.text
+    key = idem()
+    ok = c2.post(f"{A}/installations/apply", headers=h(**{"Idempotency-Key": key, "If-Match": ws["etag"]}),
+                 json={"previewId": pv.json()["data"]["previewId"]})
+    assert ok.status_code == 200, ok.text
+    replay = c1.post(f"{A}/installations/apply", headers=h(**{"Idempotency-Key": key, "If-Match": ws["etag"]}),
+                     json={"previewId": pv.json()["data"]["previewId"]})
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert len(db.rows["library-v1"]["_lib_installations"]) == 1
+    # failure inside the commit leaves BOTH rows untouched (single transaction)
+    before = copy.deepcopy(db.rows)
+    stale = c1.post(f"{A}/installations/apply", headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}),
+                    json={"previewId": pv.json()["data"]["previewId"]})
+    assert stale.status_code in (409, 412)
+    assert db.rows == before
+
+
+def test_postgres_adapter_cas_serializes_concurrent_writers(pg_stores):
+    import threading
+    db, first, second = pg_stores
+    c1, c2 = make_app(first), make_app(second)
+    ws = make_workspace(c1)
+    w = ws["workspace"]
+    widget = w["views"][0]["widgets"][0]
+    out = []
+
+    def edit(client, x):
+        out.append(client.patch(
+            f"/bff/agora/trading-room/workspaces/{w['id']}/layout",
+            headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}),
+            json={"operations": [{"op": "move_widget", "widgetId": widget["id"], "placement": {**widget["placement"], "x": x}}]}))
+
+    threads = [threading.Thread(target=edit, args=(c, x)) for c, x in ((c1, 1), (c2, 2))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+    assert sorted(r.status_code for r in out) == [200, 412]
+    assert db.rows["trading-room-v1"]["_workspaces"][w["id"]]["workspace"]["dashboardVersion"] == 2

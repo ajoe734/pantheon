@@ -1741,6 +1741,22 @@ class LibraryService:
                               key=idempotency_key, if_match=if_match, body=body, resource=preview_id,
                               path="/bff/agora/library/installations/apply", workspace_id=workspace_id, build=build)
 
+    def to_bff_error(self, exc: LibraryError) -> Exception:
+        """Map a Library error onto the shared BFF error envelope (SD freeze §3.6)."""
+        code_enum = self.trs._error_code_enum()
+        code = {c.name: c for c in code_enum}.get(exc.error_code, exc.error_code) if hasattr(code_enum, "__iter__") else exc.error_code
+        return self.trs.bff_error(
+            exc.status, code, exc.message, exc.detail_type,
+            details_extra={"retryable": exc.retryable, **exc.details},
+        )
+
+    def workspace_for_receipt(self, body: Dict[str, Any], identity: Any) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        workspace, scope = self.trs.load_workspace_for_identity(
+            workspace_id=str(body.get("workspaceId")), identity=identity)
+        version = self.store.get_workspace_version_record(
+            workspace["id"], str(body.get("versionId")), tenant_id=scope["tenant_id"], user_id=scope["user_id"])
+        return workspace, version
+
     def _preview_workspace(self, preview_id: str, caller: Dict[str, Any]) -> str:
         def run(tx: Any) -> Optional[str]:
             prev = tx.previews.get(preview_id)

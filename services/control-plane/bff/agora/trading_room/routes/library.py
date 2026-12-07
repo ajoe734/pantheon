@@ -26,12 +26,7 @@ def build_library_router(ctx: TradingRoomRouteContext) -> APIRouter:
         try:
             return call()
         except LibraryError as exc:
-            code_enum = ctx.service._error_code_enum()
-            extra = {"retryable": exc.retryable, **exc.details}
-            raise ctx.bff_error(
-                exc.status, getattr(code_enum, exc.error_code, exc.error_code), exc.message, exc.detail_type,
-                details_extra=extra,
-            )
+            raise library.to_bff_error(exc)
 
     def read_ident(authorization: Optional[str], session: Optional[str]) -> Any:
         identity = ctx.extract_identity(authorization, session_cookie=session)
@@ -61,11 +56,8 @@ def build_library_router(ctx: TradingRoomRouteContext) -> APIRouter:
             response.headers["Idempotency-Replayed"] = "true"
         body = result.response_body
         workspace, version = result.workspace, result.version
-        if workspace is None:
-            workspace, scope = ctx.service.load_workspace_for_identity(
-                workspace_id=str(body.get("workspaceId")), identity=identity)
-            version = ctx.service.store.get_workspace_version_record(
-                workspace["id"], str(body.get("versionId")), tenant_id=scope["tenant_id"], user_id=scope["user_id"])
+        if workspace is None:  # idempotent replay: rebuild from the committed receipt
+            workspace, version = library.workspace_for_receipt(body, identity)
         installation = result.installation or guard(lambda: library.get_installation(str(body["installationId"]), identity))
         etag = result.etag or _workspace_etag(workspace)
         response.headers["ETag"] = etag

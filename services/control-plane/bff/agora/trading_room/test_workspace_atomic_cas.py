@@ -1,0 +1,287 @@
+"""Doc 07 §4 closure: atomic CAS, If-Match on accept, request-hash idempotency, retries."""
+from __future__ import annotations
+
+import copy
+import threading
+from typing import Any, Dict
+
+import pytest
+
+from .library_test_support import NONE_ETAG, Clock, h, idem, make_app, make_workspace
+from .store import TradingRoomStore
+
+WS = "/bff/agora/trading-room/workspaces"
+
+
+@pytest.fixture()
+def env():
+    store = TradingRoomStore()
+    client = make_app(store, Clock())
+    ws = make_workspace(client)
+    return client, store, ws
+
+
+def layout_op(ws: Dict[str, Any], x: int = 1) -> Dict[str, Any]:
+    widget = ws["views"][0]["widgets"][0]
+    return {"operations": [{"op": "move_widget", "widgetId": widget["id"],
+                            "placement": {**widget["placement"], "x": x}}]}
+
+
+def patch_layout(client, ws, etag, key=None, body=None, user="u1"):
+    return client.patch(f"{WS}/{ws['id']}/layout", headers=h(user, **{"Idempotency-Key": key or idem(), "If-Match": etag}),
+                        json=body if body is not None else layout_op(ws))
+
+
+def versions(store, ws_id):
+    return store.list_workspace_version_records(ws_id, tenant_id="t1", user_id="u1")
+
+
+# ------------------------------------------------------------------ If-Match on accept
+
+def new_proposal(client, strategy="strat-wb", user="u1"):
+    r = client.post(f"/bff/agora/strategies/{strategy}/trading-room/proposals",
+                    headers=h(user, **{"Idempotency-Key": idem()}), json={"strategyVersion": "V5"})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_preview_captures_acceptance_mode_and_base(env):
+    client, store, ws = env
+    body = new_proposal(client)
+    meta = body["meta"]
+    gen = store.get_workspace_proposal_generation_meta(body["data"]["proposalId"])
+    assert gen["acceptanceMode"] == "replace" and gen["baseWorkspaceId"] == ws["workspace"]["id"]
+    assert gen["baseWorkspaceEtag"] == ws["etag"] and gen["baseDashboardVersion"] == 1
+    fresh = make_app(TradingRoomStore())
+    b2 = new_proposal(fresh, strategy="s-new")
+    assert fresh is not None and b2["data"]["proposalId"]
+
+
+def test_accept_requires_if_match_and_rejects_wildcard_and_stale(env):
+    client, store, ws = env
+    pid = new_proposal(client)["data"]["proposalId"]
+    url = f"/bff/agora/strategies/strat-wb/trading-room/proposals/{pid}/accept"
+    missing = client.post(url, headers=h(**{"Idempotency-Key": idem()}), json={})
+    assert missing.status_code == 428 and missing.json()["detail"]["reason"] == "missing_if_match"
+    assert missing.json()["detail"]["details_extra"]["expected_mode"] == "replace"
+    star = client.post(url, headers=h(**{"Idempotency-Key": idem(), "If-Match": "*"}), json={})
+    assert star.status_code == 412 and star.json()["detail"]["reason"] == "wildcard_if_match_not_allowed"
+    wrong = client.post(url, headers=h(**{"Idempotency-Key": idem(), "If-Match": NONE_ETAG}), json={})
+    assert wrong.status_code == 412 and wrong.json()["detail"]["reason"] == "workspace_etag_mismatch"
+    ok = client.post(url, headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}), json={})
+    assert ok.status_code == 200 and ok.json()["data"]["workspace"]["dashboardVersion"] == 2
+    st = store.get_workspace_proposal_record(pid)["proposal"]["status"]
+    assert st == "accepted"
+    assert [d["proposalId"] for d in store.list_workspace_revision_decisions(ws["workspace"]["id"], tenant_id="t1", user_id="u1")
+            ][-1] == pid
+
+
+def test_stale_replace_accept_after_concurrent_edit_is_412_and_atomic(env):
+    client, store, ws = env
+    pid = new_proposal(client)["data"]["proposalId"]
+    edit = patch_layout(client, ws["workspace"], ws["etag"])
+    assert edit.status_code == 200
+    url = f"/bff/agora/strategies/strat-wb/trading-room/proposals/{pid}/accept"
+    stale = client.post(url, headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}), json={})
+    assert stale.status_code == 412
+    assert store.get_workspace_proposal_record(pid)["proposal"]["status"] == "preview"
+    assert len(versions(store, ws["workspace"]["id"])) == 2
+
+
+# ------------------------------------------------------------------ concurrency
+
+def race(store, call_a, call_b):
+    """Run two request callables so both pass pre-reads before either commits."""
+    barrier = threading.Barrier(2, timeout=10)
+    original = store.commit_workspace_mutation
+
+    def gated(**kw):
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+        return original(**kw)
+
+    store.commit_workspace_mutation = gated
+    out = [None, None]
+    threads = [threading.Thread(target=lambda i=i, f=f: out.__setitem__(i, f())) for i, f in enumerate((call_a, call_b))]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+    finally:
+        del store.commit_workspace_mutation
+    return out
+
+
+def test_two_concurrent_edits_with_same_if_match_exactly_one_wins(env):
+    client, store, ws = env
+    w = ws["workspace"]
+    a, b = race(store, lambda: patch_layout(client, w, ws["etag"], body=layout_op(w, 1)),
+                lambda: patch_layout(client, w, ws["etag"], body=layout_op(w, 2)))
+    assert sorted([a.status_code, b.status_code]) == [200, 412]
+    loser = a if a.status_code == 412 else b
+    assert loser.json()["detail"]["reason"] == "workspace_etag_mismatch"
+    assert loser.json()["detail"]["details_extra"]["current_version"] == 2
+    assert len(versions(store, w["id"])) == 2  # v1 + exactly one winner
+    stored = store.get_workspace_record(w["id"])["workspace"]
+    assert stored["dashboardVersion"] == 2
+
+
+def test_two_concurrent_initial_create_accepts_one_workspace(env):
+    client, store, _ws = env
+    first = new_proposal(client, strategy="strat-race")["data"]["proposalId"]
+    url1 = f"/bff/agora/strategies/strat-race/trading-room/proposals/{first}/accept"
+    # a second, independent preview for the same strategy created before either accept
+    second_client = make_app(store)
+    second = store.get_workspace_proposal_record(first)
+    p2 = copy.deepcopy(second["proposal"])
+    p2["proposalId"] = "trp_second_preview"
+    store.upsert_workspace_proposal(p2, tenant_id="t1", user_id="u1", generation_meta=second["generation_meta"])
+    store._workspace_proposals[first]["proposal"]["status"] = "preview"  # both previews are live (cross-device race)
+    url2 = f"/bff/agora/strategies/strat-race/trading-room/proposals/trp_second_preview/accept"
+    a, b = race(store,
+                lambda: client.post(url1, headers=h(**{"Idempotency-Key": idem(), "If-Match": NONE_ETAG}), json={}),
+                lambda: second_client.post(url2, headers=h(**{"Idempotency-Key": idem(), "If-Match": NONE_ETAG}), json={}))
+    assert sorted([a.status_code, b.status_code]) == [200, 412], (a.text, b.text)
+    loser = a if a.status_code == 412 else b
+    assert loser.json()["detail"]["reason"] == "workspace_already_exists"
+    assert loser.json()["detail"]["details_extra"]["current_workspace_id"]
+    mine = [w for w in store.list_workspaces(tenant_id="t1", user_id="u1") if w["strategyId"] == "strat-race"]
+    assert len(mine) == 1 and mine[0]["dashboardVersion"] == 1
+
+
+# ------------------------------------------------------------------ idempotency
+
+def test_replay_returns_exact_status_etag_body_with_zero_new_rows(env):
+    client, store, ws = env
+    w = ws["workspace"]
+    key = idem()
+    first = patch_layout(client, w, ws["etag"], key=key)
+    assert first.status_code == 200 and "Idempotency-Replayed" not in first.headers
+    n = len(versions(store, w["id"]))
+    again = patch_layout(client, w, ws["etag"], key=key)
+    assert again.status_code == 200 and again.headers["Idempotency-Replayed"] == "true"
+    assert again.headers["etag"] == first.headers["etag"]
+    assert again.json()["data"]["dashboardVersion"] == first.json()["data"]["dashboardVersion"] == 2
+    assert len(versions(store, w["id"])) == n
+    assert len(store._idempotency_receipts) >= 1
+
+
+def test_same_key_different_payload_or_if_match_conflicts(env):
+    client, store, ws = env
+    w = ws["workspace"]
+    key = idem()
+    assert patch_layout(client, w, ws["etag"], key=key).status_code == 200
+    diff = patch_layout(client, w, ws["etag"], key=key, body=layout_op(w, 9))
+    assert diff.status_code == 409 and diff.json()["detail"]["reason"] == "idempotency_payload_mismatch"
+    other_if_match = patch_layout(client, w, '"tr-workspace:other"', key=key)
+    assert other_if_match.status_code == 409
+
+
+def test_validation_and_cas_failures_do_not_poison_the_key(env):
+    client, store, ws = env
+    w = ws["workspace"]
+    key = idem()
+    baseline = dict(store._idempotency_receipts)
+    bad = patch_layout(client, w, ws["etag"], key=key, body={"operations": []})
+    assert bad.status_code == 400
+    stale = patch_layout(client, w, '"tr-workspace:stale"', key=key)
+    assert stale.status_code == 412
+    assert store._idempotency_receipts == baseline
+    ok = patch_layout(client, w, ws["etag"], key=key)
+    assert ok.status_code == 200 and "Idempotency-Replayed" not in ok.headers
+
+
+def test_crash_before_commit_rolls_back_every_write(env, monkeypatch):
+    client, store, ws = env
+    w = ws["workspace"]
+    pid = new_proposal(client)["data"]["proposalId"]
+    before = copy.deepcopy((store._workspaces, store._workspace_versions, store._workspace_proposals,
+                            store._workspace_revision_decisions, store._idempotency_receipts))
+    original = store.record_workspace_revision_decision
+
+    def boom(*a, **k):
+        raise RuntimeError("db went away")
+
+    store.record_workspace_revision_decision = boom  # last write of the accept commit
+    key = idem()
+    url = f"/bff/agora/strategies/strat-wb/trading-room/proposals/{pid}/accept"
+    with pytest.raises(RuntimeError):
+        client.post(url, headers=h(**{"Idempotency-Key": key, "If-Match": ws["etag"]}), json={})
+    del store.record_workspace_revision_decision
+    after = (store._workspaces, store._workspace_versions, store._workspace_proposals,
+             store._workspace_revision_decisions, store._idempotency_receipts)
+    assert after == before  # workspace, version, proposal, decision and receipt all rolled back
+    retry = client.post(url, headers=h(**{"Idempotency-Key": key, "If-Match": ws["etag"]}), json={})
+    assert retry.status_code == 200 and "Idempotency-Replayed" not in retry.headers
+    assert retry.json()["data"]["workspace"]["dashboardVersion"] == 2
+
+
+def test_crash_after_commit_before_response_replays_exact_result(env):
+    client, store, ws = env
+    pid = new_proposal(client)["data"]["proposalId"]
+    key = idem()
+    url = f"/bff/agora/strategies/strat-wb/trading-room/proposals/{pid}/accept"
+    headers = h(**{"Idempotency-Key": key, "If-Match": ws["etag"]})
+    first = client.post(url, headers=headers, json={"expectedStatus": "preview"})
+    assert first.status_code == 200  # the client never saw this response; it retries
+    n_versions, n_decisions = len(versions(store, ws["workspace"]["id"])), len(
+        store.list_workspace_revision_decisions(ws["workspace"]["id"], tenant_id="t1", user_id="u1"))
+    retry = client.post(url, headers=headers, json={"expectedStatus": "preview"})
+    assert retry.status_code == 200 and retry.headers["Idempotency-Replayed"] == "true"
+    assert retry.headers["etag"] == first.headers["etag"]
+    assert retry.json()["data"]["version"]["id"] == first.json()["data"]["version"]["id"]
+    assert len(versions(store, ws["workspace"]["id"])) == n_versions
+    assert len(store.list_workspace_revision_decisions(ws["workspace"]["id"], tenant_id="t1", user_id="u1")) == n_decisions
+
+
+def test_concurrent_identical_retries_execute_once(env):
+    client, store, ws = env
+    w = ws["workspace"]
+    key = idem()
+    a, b = race(store, lambda: patch_layout(client, w, ws["etag"], key=key), lambda: patch_layout(client, w, ws["etag"], key=key))
+    assert sorted([a.status_code, b.status_code]) == [200, 200]
+    assert sorted(["Idempotency-Replayed" in a.headers, "Idempotency-Replayed" in b.headers]) == [False, True]
+    assert len(versions(store, w["id"])) == 2
+
+
+def test_idempotency_key_format_and_receipt_scope(env):
+    client, store, ws = env
+    w = ws["workspace"]
+    bad = patch_layout(client, w, ws["etag"], key="x" * 129)
+    assert bad.status_code == 400
+    key = idem()
+    baseline = len(store._idempotency_receipts)
+    assert patch_layout(client, w, ws["etag"], key=key).status_code == 200
+    # another user's identical key is a different receipt scope and cannot read this workspace
+    other = patch_layout(client, w, ws["etag"], key=key, user="u2")
+    assert other.status_code == 403
+    assert len(store._idempotency_receipts) == baseline + 1
+
+
+def test_widget_revision_and_rollback_use_atomic_commit_and_replay(env):
+    client, store, ws = env
+    w = ws["workspace"]
+    ed = patch_layout(client, w, ws["etag"])
+    v2 = ed.json()["data"]
+    key = idem()
+    rb = client.post(f"{WS}/{w['id']}/versions/trdv_{w['id']}_v1/rollback",
+                     headers=h(**{"Idempotency-Key": key, "If-Match": ed.headers["etag"]}), json={"reason": "undo"})
+    assert rb.status_code == 200, rb.text
+    again = client.post(f"{WS}/{w['id']}/versions/trdv_{w['id']}_v1/rollback",
+                        headers=h(**{"Idempotency-Key": key, "If-Match": ed.headers["etag"]}), json={"reason": "undo"})
+    assert again.status_code == 200 and again.headers["Idempotency-Replayed"] == "true"
+    assert again.json()["data"]["rollbackOfVersion"]["id"] == f"trdv_{w['id']}_v1"
+    assert len(versions(store, w["id"])) == 3 and v2["dashboardVersion"] == 2
+
+
+def test_no_duplicate_mutation_wrapper_remains():
+    import inspect
+    from . import service
+    src = inspect.getsource(service)
+    # the only multi-call persistence wrapper was replaced by one atomic store commit
+    assert "self.store.upsert_workspace(" not in src
+    assert "def record_workspace_version(" not in src  # non-atomic wrapper retired
+    assert src.count("commit_workspace_mutation(") == 1

@@ -1,0 +1,67 @@
+{
+  "task_id": "AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207",
+  "title": "WP-8A: Implement Library metadata, atomic CAS workspace persistence, and bounded writers",
+  "owner": "Claude",
+  "reviewer": "Antigravity",
+  "base_commit": "b3236a6a04ddbe3346577df29016ad7d1074265d",
+  "delivery_state": "source_validated_pending_review",
+  "scope_note": "Source-level backend delivery only. No hosted deployment, no real-Postgres run, no frontend change; commercial billing deferred (zero monetization fields, enforced by test_no_commercial_billing_surface).",
+  "artifacts": [
+    "services/control-plane/bff/agora/trading_room/library_budgets.py",
+    "services/control-plane/bff/agora/trading_room/library_models.py",
+    "services/control-plane/bff/agora/trading_room/library_store.py",
+    "services/control-plane/bff/agora/trading_room/library_service.py",
+    "services/control-plane/bff/agora/trading_room/library_test_support.py",
+    "services/control-plane/bff/agora/trading_room/routes/library.py",
+    "services/control-plane/bff/agora/trading_room/routes/workspaces.py",
+    "services/control-plane/bff/agora/trading_room/routes/common.py",
+    "services/control-plane/bff/agora/trading_room/store.py",
+    "services/control-plane/bff/agora/trading_room/service.py",
+    "services/control-plane/bff/agora/trading_room/router.py",
+    "services/control-plane/bff/agora/trading_room/test_library_persistence.py",
+    "services/control-plane/bff/agora/trading_room/test_workspace_atomic_cas.py",
+    "services/control-plane/bff/agora/trading_room/test_trading_room.py",
+    "services/control-plane/bff/tests/test_bff_test_architecture.py",
+    "services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+    "services/control-plane/bff/contract_snapshots/backend_routes_manifest.json",
+    "docs/bff/contract_snapshots/route-diff-baseline.json",
+    "docs/operations/storage-manifest.json",
+    "docs/deployment/evidence/AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207/evidence.json"
+  ],
+  "acceptance_mapping": {
+    "ac1_atomic_cas_if_match_idempotency": "TradingRoomStore.commit_workspace_mutation / commit_library_workspace_operation commit CAS + workspace + version + proposal status + revision decision + idempotency receipt in one commit (RLock+snapshot in memory; one FOR UPDATE transaction over trading-room-v1 then library-v1 in PostgresTradingRoomStore, proven with a fake driver). The ETag is re-verified against the STORED workspace inside the lock. persist_workspace_with_version is the single path for all 8 workspace mutations; the non-atomic upsert_workspace + record_workspace_version sequence and the service/route-context record_workspace_version wrappers are retired. accept_workspace_proposal now requires If-Match (428 missing, 412 wildcard/mismatch; create mode uses \"tr-workspace:none\"; preview captures acceptanceMode/baseWorkspaceEtag/baseDashboardVersion). Idempotency: request_sha256 of method+path+If-Match+body, receipt written only on commit, exact replay (status/ETag/body, Idempotency-Replayed: true, 0 new versions/audit/quota), 409 idempotency_payload_mismatch on a different request, failures never poison a key. Tests: test_workspace_atomic_cas.py (14) incl. threaded same-If-Match race, concurrent initial-create race, crash-before-commit rollback, crash-after-commit replay, concurrent identical retries; test_library_persistence.py Postgres fake-driver tests (2).",
+    "ac2_library_metadata_pins_export_import": "private/shared/tenant_published assets, immutable sanitized_publication revisions and monotonic releases with exact-pinned LibraryDependencyLockV1 (registry checksum re-verified on install), grants (user/role/group, view<install<export), collections (never grant access, masked when unavailable, update badge computed at read time), publish-preview + HMAC confirmation token bound to draft/digest/visibility with 15 min TTL, 8-step untrusted import (256 KiB / 128 KiB per widget, closed schema, digests, forbidden-content scanner, pinning, sensitivity no-downgrade, revoked-origin rejection, attribution_verified only for a matching local release), export gated by permission and sensitivity (restricted/broker_sensitive denied), recipient-bound install preview/apply/upgrade/rollback/uninstall, deprecate (ack required) / unlist (search row removed, direct+post-preview installs 409) / revoke (admin only, installs revoked_blocked, never pruned) / tombstone on delete. Tests: test_library_persistence.py (30).",
+    "ac3_budgets_and_manifest": "library_budgets.py constants enforced inside the committing transaction: 200 mutations/user/UTC day, 20 payload writes/day, 16 KiB metadata/op, 256 KiB package, 128 KiB/widget, 32 MiB/user retained payload, 10,000 tenant releases, 64 GiB tenant aggregate, 50 assets/20 revisions/200 collections/200 installs, receipts <=4 KiB and <=1400/user (7-day TTL), audit 30 days, daily + quota-triggered cleanup that never prunes referenced/current rows or revoked tombstones. One RC4 runtime_budgets entry registered in docs/operations/storage-manifest.json (bound_proof = LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736); scripts/check_storage_manifest.py exit 0."
+  },
+  "verification": [
+    {
+      "command": "python -m pytest bff/agora/trading_room/test_library_persistence.py bff/agora/trading_room/test_workspace_atomic_cas.py",
+      "result": "44 passed"
+    },
+    {
+      "command": "python -m pytest bff/agora",
+      "result": "484 passed, 19 skipped (before the final wrapper-retirement edit; trading_room + architecture + servant revisions re-run afterwards: 187 passed, 3 skipped)"
+    },
+    {
+      "command": "python -m pytest bff/tests/test_bff_test_architecture.py bff/tests/test_agora_route_ownership.py bff/tests/test_agora_router.py scripts/test_bff_route_diff.py scripts/test_check_storage_manifest.py scripts/test_agora_v1_5_bundle.py",
+      "result": "passed (architecture route-file count 27 -> 28 for routes/library.py)"
+    },
+    {
+      "command": "python scripts/check_storage_manifest.py",
+      "result": "exit 0"
+    },
+    {
+      "command": "python scripts/bff_route_manifest_backend.py && python scripts/bff_route_diff.py --write-baseline --check-baseline",
+      "result": "backend manifest 699 -> 730 routes; baseline refreshed (598 grandfathered backend-only routes)"
+    }
+  ],
+  "known_residuals": [
+    "Library state is stored as a separate JSONB row (state_id library-v1) in agora.trading_room_store_state under the same FOR UPDATE transaction as trading-room-v1, NOT as the normalized agora.library_* tables / 001_agora_library_and_idempotency.sql in SD_FREEZE_LIBRARY_PERSISTENCE section 2. Single-transaction atomicity holds; normalized-table scale (1 GiB JSONB limit, whole-row rewrite) is a follow-up if hosted measurement approaches it. Idempotency receipts live in the trading-room-v1 row (bounded 1,400/user, 7 days).",
+    "No real PostgreSQL was available: the Postgres adapter is proven against a fake psycopg driver with per-row FOR UPDATE locks; the TEST_DATABASE_URL tests were not run. Hosted durability and pg_total_relation_size calibration remain WP-8 hosted-acceptance gates.",
+    "Install preview stores a library-scoped preview record (libprev_*) and apply commits workspace + version + decision + installation atomically; it does not create a canonical TradingRoomWorkspaceProposal/WidgetRevisionProposal row. Install targets an existing workspace only.",
+    "Only the 8 workspace mutation endpoints and all Library endpoints use the new request-hash idempotency; legacy boolean check_idempotency remains on proposal create/reject, decision and intent endpoints (out of the doc 07 section 4 workspace scope).",
+    "accept_workspace_proposal now returns 428 without If-Match: the execute-plans client (acceptTradingRoomWorkspaceProposalWithMeta) must send it (frontend/integration owner). OpenAPI / capability manifest / bundle index (canonical contract owner) and Alias A retirement were not touched.",
+    "entitlement_fn for TradingDataService.list_allowlist() is an injectable hook (create_trading_room_router(library_entitlement_fn=...)); it is not wired to a live allowlist in this task, so source-entitlement gating is inactive until wired.",
+    "Group principals read the groups attribute of the authenticated identity; no separate JWT-claims verification was added."
+  ]
+}
