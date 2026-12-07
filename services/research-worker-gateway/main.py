@@ -1,18 +1,50 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import subprocess
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from services.foundation.health import register_fastapi_health_routes
 from services.foundation.persistence_posture import require_persistence_posture
-from store import ResearchWorkerGatewayStore, build_research_worker_gateway_store
+
+_SERVICE_DIR = str(Path(__file__).resolve().parent)
+if _SERVICE_DIR not in sys.path:
+    sys.path.insert(0, _SERVICE_DIR)
+
+from mcp_facade import (  # noqa: E402
+    DEFERRED_WORKER_TOOL_MAP,
+    MCP_PROTOCOL_VERSION,
+    MCP_SERVER_ID,
+    MCP_SERVER_VERSION,
+    QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+    STATSMODELS_ACTIVATION_EVIDENCE_REF,
+    TOOL_QUANT_DIAGNOSTICS,
+    TOOL_QUANT_DIAGNOSTICS_VERSION,
+    HostInvocationContext,
+    McpFacadeRefusal,
+    ResearchWorkerMcpFacade,
+    validate_diagnostics_arguments,
+)
+from sandbox import (  # noqa: E402
+    DEFAULT_ABS_TOL,
+    DEFAULT_REL_TOL,
+    SandboxLimits,
+    SandboxUnavailableError,
+    execute_isolated_worker,
+    probe_sandbox_isolation,
+)
+from store import ResearchWorkerGatewayStore, build_research_worker_gateway_store  # noqa: E402
 
 
 SAFE_WORKERS = {"stub", "handoff_only", "manual"}
@@ -150,6 +182,105 @@ def _repo_root() -> str:
     return os.getenv("PANTHEON_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
 
 
+def _statsmodels_mcp_enabled() -> bool:
+    return os.getenv("RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _statsmodels_real_backend_enabled() -> bool:
+    return os.getenv("PANTHEON_STATSMODELS_BACKEND", "").strip().lower() == "real"
+
+
+def _mcp_auth_token() -> str:
+    return (os.getenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN") or "").strip()
+
+
+def _sandbox_limits() -> SandboxLimits:
+    def _env_int(name: str, default: int) -> int:
+        try:
+            return int(os.getenv(name, "") or default)
+        except ValueError:
+            return default
+
+    def _env_float(name: str, default: float) -> float:
+        try:
+            return float(os.getenv(name, "") or default)
+        except ValueError:
+            return default
+
+    return SandboxLimits(
+        cpu_seconds=_env_int("RESEARCH_WORKER_GATEWAY_SANDBOX_CPU_SECONDS", 30),
+        wall_timeout_seconds=_env_float("RESEARCH_WORKER_GATEWAY_SANDBOX_TIMEOUT_SECONDS", 30.0),
+        memory_mb=_env_int("RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB", 2048),
+        max_file_bytes=_env_int("RESEARCH_WORKER_GATEWAY_SANDBOX_MAX_FILE_BYTES", 10 * 1024 * 1024),
+        max_output_bytes=_env_int("RESEARCH_WORKER_GATEWAY_SANDBOX_MAX_OUTPUT_BYTES", 262_144),
+        max_child_processes=_env_int("RESEARCH_WORKER_GATEWAY_SANDBOX_MAX_CHILD_PROCESSES", 32),
+        max_open_files=_env_int("RESEARCH_WORKER_GATEWAY_SANDBOX_MAX_OPEN_FILES", 256),
+    ).bounded()
+
+
+def _statsmodels_mcp_readiness() -> Dict[str, Any]:
+    isolation = probe_sandbox_isolation()
+    mcp_enabled = _statsmodels_mcp_enabled()
+    real_backend = _statsmodels_real_backend_enabled()
+    if not mcp_enabled:
+        return {
+            "statsmodels_invocable": False,
+            "statsmodels_mcp_enabled": False,
+            "statsmodels_real_backend_enabled": real_backend,
+            "isolation": isolation.to_dict(),
+            "reason": "research_worker_connector_disabled",
+            "detail": "RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED is false (fail-closed default).",
+        }
+    if not real_backend:
+        return {
+            "statsmodels_invocable": False,
+            "statsmodels_mcp_enabled": True,
+            "statsmodels_real_backend_enabled": False,
+            "isolation": isolation.to_dict(),
+            "reason": "activation_deferred",
+            "detail": "PANTHEON_STATSMODELS_BACKEND=real is required; stub fallback is forbidden.",
+        }
+    if not isolation.available:
+        return {
+            "statsmodels_invocable": False,
+            "statsmodels_mcp_enabled": True,
+            "statsmodels_real_backend_enabled": True,
+            "isolation": isolation.to_dict(),
+            "reason": "sandbox_isolation_unavailable",
+            "detail": f"OS sandbox isolation is unavailable: {isolation.reason}",
+        }
+    return {
+        "statsmodels_invocable": True,
+        "statsmodels_mcp_enabled": True,
+        "statsmodels_real_backend_enabled": True,
+        "isolation": isolation.to_dict(),
+        "reason": "ok",
+        "detail": "statsmodels isolated MCP tool is ready.",
+    }
+
+
+def _verify_internal_auth(authorization: Optional[str]) -> None:
+    expected = _mcp_auth_token()
+    if not expected:
+        return
+    raw = str(authorization or "").strip()
+    if not raw.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="missing_bearer_token")
+    supplied = raw[7:].strip()
+    if not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=403, detail="invalid_bearer_token")
+
+
+def _sha256_canonical(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
 DATA_DIR = _data_dir()
 MAX_ACTIVE_JOBS = _max_active_jobs()
 PRODUCTION_ADAPTERS_ALLOWED = _production_adapters_allowed()
@@ -203,11 +334,22 @@ def _event(timestamp: str, event_type: str, summary: str, actor: str, job_id: st
     }
 
 
-def _idempotent_match(records: List[Dict[str, Any]], key: str | None) -> Optional[Dict[str, Any]]:
+def _idempotent_match(
+    records: List[Dict[str, Any]],
+    key: str | None,
+    *,
+    tenant_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     if not key:
         return None
     for record in records:
-        if record.get("idempotency_key") == key:
+        if record.get("idempotency_key") != key:
+            continue
+        rec_tenant = str(record.get("tenant_id") or "").strip()
+        if tenant_id is None:
+            if not rec_tenant:
+                return record
+        elif rec_tenant == tenant_id:
             return record
     return None
 
@@ -374,14 +516,19 @@ def health() -> Dict[str, Any]:
 
 @app.get("/api/research-worker-gateway/capabilities")
 def capabilities() -> Dict[str, Any]:
+    readiness = _statsmodels_mcp_readiness()
+
     def _effective_metadata(worker: str, meta: Dict[str, Any]) -> Dict[str, Any]:
+        updated = dict(meta)
         if OFFLINE_GATE_ENABLED and worker in OFFLINE_WORKERS:
-            updated = dict(meta)
             updated["gate_state"] = "activation_ready"
             updated["allowed_scope"] = OFFLINE_DISPATCH_ENABLED_SCOPE
             updated["offline_dispatch"] = "enabled"
-            return updated
-        return meta
+        if worker == "statsmodels":
+            updated["activation_evidence_ref"] = STATSMODELS_ACTIVATION_EVIDENCE_REF
+            updated["isolated_mcp_invocable"] = bool(readiness["statsmodels_invocable"])
+            updated["isolated_mcp_reason"] = readiness["reason"]
+        return updated
 
     return {
         "service": "research-worker-gateway",
@@ -389,6 +536,21 @@ def capabilities() -> Dict[str, Any]:
         "production_activation": "disabled",
         "offline_gate": "enabled" if OFFLINE_GATE_ENABLED else "disabled",
         "bounded_dispatch": {"max_active_jobs": MAX_ACTIVE_JOBS},
+        "sandbox_isolation": readiness["isolation"],
+        "mcp_facade": {
+            "server_id": MCP_SERVER_ID,
+            "server_version": MCP_SERVER_VERSION,
+            "protocol_version": MCP_PROTOCOL_VERSION,
+            "endpoint": "/mcp",
+            "statsmodels_mcp_enabled": readiness["statsmodels_mcp_enabled"],
+            "statsmodels_real_backend_enabled": readiness["statsmodels_real_backend_enabled"],
+            "statsmodels_invocable": readiness["statsmodels_invocable"],
+            "reason": readiness["reason"],
+            "invocable_tools": [TOOL_QUANT_DIAGNOSTICS] if readiness["statsmodels_invocable"] else [],
+            "pinned_schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+            "deferred_workers": sorted(set(DEFERRED_WORKER_TOOL_MAP.values())),
+            "stub_workers_exposed": False,
+        },
         "safety_boundary": {
             "registry_writes": "disabled",
             "governance_writes": "disabled",
@@ -505,14 +667,505 @@ def dispatch_job(body: DispatchJobBody) -> Dict[str, Any]:
     return job
 
 
+def _project_isolated_receipt(job: Mapping[str, Any], *, idempotent_replay: bool) -> Dict[str, Any]:
+    return {
+        "job_id": job["job_id"],
+        "readback_path": f"/api/research-worker-gateway/jobs/{job['job_id']}",
+        "status": job["status"],
+        "worker": job["worker"],
+        "tenant_id": job["tenant_id"],
+        "persona_id": job["persona_id"],
+        "run_ref": job["run_ref"],
+        "governance_decision_id": job["governance_decision_id"],
+        "trace_id": job["trace_id"],
+        "production_activation": job["production_activation"],
+        "real_backend": bool(job.get("real_backend")),
+        "stub": bool(job.get("stub")),
+        "artifact_id": job.get("artifact_id"),
+        "artifact_family": job.get("artifact_family"),
+        "artifact_state": job.get("artifact_state"),
+        "deployment_stage": job.get("deployment_stage"),
+        "analysis_path": job.get("analysis_path"),
+        "seed": job.get("seed"),
+        "source_dataset_ref": job.get("source_dataset_ref"),
+        "dataset_manifest_digest": job.get("dataset_manifest_digest"),
+        "snapshot_id": job.get("snapshot_id"),
+        "as_of": job.get("as_of"),
+        "input_digest": job.get("input_digest"),
+        "result_digest": job.get("result_digest"),
+        "code_digest": job.get("code_digest"),
+        "env_digest": job.get("env_digest"),
+        "versions": job.get("versions") or {},
+        "results_summary": job.get("results_summary") or {},
+        "governance": job.get("governance") or {},
+        "sandbox_limits": job.get("sandbox_limits") or {},
+        "sandbox_isolation": job.get("sandbox_isolation") or {},
+        "workspace_cleaned": bool(job.get("workspace_cleaned")),
+        "duration_ms": int(job.get("duration_ms") or 0),
+        "output_refs": list(job.get("output_refs") or []),
+        "server_id": MCP_SERVER_ID,
+        "tool_version": TOOL_QUANT_DIAGNOSTICS_VERSION,
+        "schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+        "tolerance_policy": {"abs_tol": DEFAULT_ABS_TOL, "rel_tol": DEFAULT_REL_TOL},
+        "idempotent_replay": idempotent_replay,
+        "created_at": job.get("created_at"),
+        "updated_at": job.get("updated_at"),
+    }
+
+
+def dispatch_isolated_statsmodels_job(
+    validated_args: Dict[str, Any],
+    host_context: HostInvocationContext,
+) -> Dict[str, Any]:
+    """Execute one isolated, tenant-scoped statsmodels job on the canonical gateway store."""
+    readiness = _statsmodels_mcp_readiness()
+    if not readiness["statsmodels_invocable"]:
+        reason = str(readiness["reason"])
+        status_code = 503 if reason in {"research_worker_connector_disabled", "sandbox_isolation_unavailable"} else 403
+        raise McpFacadeRefusal(status_code, reason, str(readiness["detail"]), extra={"isolation": readiness["isolation"]})
+
+    tenant_id = str(host_context.tenant_id or "").strip()
+    persona_id = str(host_context.persona_id or "").strip()
+    run_ref = str(host_context.run_ref or "").strip()
+    decision_id = str(host_context.governance_decision_id or "").strip()
+    if not (tenant_id and persona_id and run_ref and decision_id):
+        raise McpFacadeRefusal(
+            403,
+            "host_context_required",
+            "verified host tenant_id, persona_id, run_ref, and governance_decision_id are required",
+        )
+
+    fingerprint_input = {k: v for k, v in validated_args.items() if k != "idempotency_key"}
+    request_digest = _sha256_canonical(fingerprint_input)
+    idempotency_key = validated_args.get("idempotency_key")
+    if idempotency_key:
+        existing = _idempotent_match(store.list_jobs(), idempotency_key, tenant_id=tenant_id)
+        if existing is not None:
+            if existing.get("request_digest") != request_digest:
+                raise McpFacadeRefusal(
+                    409,
+                    "idempotency_conflict",
+                    "idempotency_key was already used with different request parameters for this tenant",
+                    extra={"existing_job_id": existing.get("job_id")},
+                )
+            if str(existing.get("status") or "").lower() == "completed":
+                return _project_isolated_receipt(existing, idempotent_replay=True)
+            raise McpFacadeRefusal(
+                409,
+                "idempotent_job_not_completed",
+                f"existing job {existing.get('job_id')} is in status={existing.get('status')}",
+                extra={"job_id": existing.get("job_id"), "status": existing.get("status")},
+            )
+
+    active_count = len([j for j in store.list_jobs() if str(j.get("status") or "").lower() in ACTIVE_STATUSES])
+    if active_count >= MAX_ACTIVE_JOBS:
+        raise McpFacadeRefusal(
+            429,
+            "active_jobs_limit_exceeded",
+            f"active research worker jobs exceed RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS={MAX_ACTIVE_JOBS}",
+        )
+
+    timestamp = utc_now()
+    job_id = _next_id("wjob", timestamp, {str(j.get("job_id") or "") for j in store.list_jobs()})
+    trace_id = str(host_context.trace_id or "").strip() or f"rwg-{job_id}-{uuid.uuid4().hex[:8]}"
+    actor_id = str(host_context.actor_id or "").strip() or f"persona:{persona_id}"
+    limits = _sandbox_limits()
+
+    events: List[Dict[str, Any]] = []
+    start_event = _event(
+        timestamp,
+        "isolated_job_dispatched",
+        f"Isolated statsmodels diagnostics started for tenant={tenant_id} persona={persona_id}",
+        actor_id,
+        job_id,
+        events,
+    )
+    events.append(start_event)
+
+    input_refs: List[Dict[str, Any]] = [
+        {"type": "governed_dataset", "id": validated_args["source_dataset_ref"]},
+    ]
+    if validated_args.get("snapshot_id"):
+        input_refs.append({"type": "market_snapshot", "id": validated_args["snapshot_id"]})
+
+    job: Dict[str, Any] = {
+        "id": job_id,
+        "job_id": job_id,
+        "worker": "statsmodels",
+        "task_id": None,
+        "run_id": run_ref,
+        "run_ref": run_ref,
+        "tenant_id": tenant_id,
+        "persona_id": persona_id,
+        "session_key": str(host_context.session_key or ""),
+        "governance_decision_id": decision_id,
+        "trace_id": trace_id,
+        "objective": validated_args["purpose"],
+        "requested_mode": "isolated_research",
+        "dispatch_mode": "isolated_sandbox",
+        "status": "running",
+        "production_activation": "disabled",
+        "input_refs": input_refs,
+        "parameters": {
+            "analysis_paths": validated_args["analysis_paths"],
+            "seed": validated_args["seed"],
+            "source_dataset_ref": validated_args["source_dataset_ref"],
+            "dataset_manifest_digest": validated_args.get("dataset_manifest_digest"),
+            "snapshot_id": validated_args.get("snapshot_id"),
+            "as_of": validated_args.get("as_of"),
+        },
+        "source_dataset_ref": validated_args["source_dataset_ref"],
+        "dataset_manifest_digest": validated_args.get("dataset_manifest_digest"),
+        "snapshot_id": validated_args.get("snapshot_id"),
+        "as_of": validated_args.get("as_of"),
+        "seed": validated_args["seed"],
+        "request_digest": request_digest,
+        "output_refs": [],
+        "stdout": None,
+        "stderr": None,
+        "exit_code": None,
+        "real_backend": False,
+        "stub": False,
+        "workspace_cleaned": False,
+        "sandbox_limits": limits.to_dict(),
+        "sandbox_isolation": readiness["isolation"],
+        "created_by": actor_id,
+        "created_at": timestamp,
+        "updated_at": timestamp,
+        "idempotency_key": idempotency_key,
+        "rejection": None,
+        "cancel_reason": None,
+        "events": events,
+    }
+    store.put_job(job)
+    store.append_event(start_event)
+
+    dataset_payload: Dict[str, Any] = {
+        "price_series": validated_args["price_series"],
+        "factor_series": validated_args["factor_series"],
+        "metadata": {
+            "governed": True,
+            "source_dataset_ref": validated_args["source_dataset_ref"],
+            "tenant_id": tenant_id,
+            "purpose": validated_args["purpose"],
+            **({"snapshot_id": validated_args["snapshot_id"]} if validated_args.get("snapshot_id") else {}),
+            **(
+                {"manifest_digest": validated_args["dataset_manifest_digest"]}
+                if validated_args.get("dataset_manifest_digest")
+                else {}
+            ),
+            **({"as_of": validated_args["as_of"]} if validated_args.get("as_of") else {}),
+        },
+    }
+
+    entrypoint_abs = Path(_repo_root()) / WORKER_REGISTRY["statsmodels"]["entrypoint"]
+
+    def _is_canceled() -> bool:
+        current = store.get_job(job_id)
+        return str((current or {}).get("status") or "").lower() in {"canceled", "cancel_requested"}
+
+    try:
+        exec_result = execute_isolated_worker(
+            entrypoint=entrypoint_abs,
+            repo_root=_repo_root(),
+            job_id=job_id,
+            input_payload=dataset_payload,
+            input_env_var="STATSMODELS_DATASET_PATH",
+            worker_env={
+                "PANTHEON_STATSMODELS_BACKEND": "real",
+                "STATSMODELS_STRICT_GOVERNED_INPUT": "1",
+                "STATSMODELS_ANALYSIS_PATHS": ",".join(validated_args["analysis_paths"]),
+                "STATSMODELS_SEED": str(validated_args["seed"]),
+            },
+            limits=limits,
+            seed=validated_args["seed"],
+            cancel_check=_is_canceled,
+        )
+    except SandboxUnavailableError as exc:
+        failed_at = utc_now()
+        job["status"] = "failed"
+        job["updated_at"] = failed_at
+        job["error_code"] = exc.code
+        job["stderr"] = exc.detail
+        fail_event = _event(failed_at, "job_failed", exc.detail, "system", job_id, events)
+        job["events"] = events + [fail_event]
+        store.put_job(job)
+        store.append_event(fail_event)
+        raise McpFacadeRefusal(503, exc.code, exc.detail, extra={"job_id": job_id}) from exc
+
+    completed_at = utc_now()
+    job["stdout"] = exec_result.stdout
+    job["stderr"] = exec_result.stderr
+    job["exit_code"] = exec_result.exit_code
+    job["duration_ms"] = exec_result.duration_ms
+    job["workspace_cleaned"] = exec_result.workspace_cleaned
+    job["sandbox_limits"] = exec_result.limits
+    job["sandbox_isolation"] = exec_result.isolation
+    job["updated_at"] = completed_at
+
+    if exec_result.outcome != "completed":
+        job["status"] = "canceled" if exec_result.outcome == "canceled" else "failed"
+        job["error_code"] = exec_result.error_code or "worker_execution_failed"
+        fail_event = _event(
+            completed_at,
+            "job_canceled" if exec_result.outcome == "canceled" else "job_failed",
+            exec_result.error_detail or f"outcome={exec_result.outcome}",
+            "system",
+            job_id,
+            events,
+        )
+        job["events"] = events + [fail_event]
+        store.put_job(job)
+        store.append_event(fail_event)
+        status_map = {
+            "timeout": 504,
+            "output_limit_exceeded": 422,
+            "canceled": 409,
+        }
+        raise McpFacadeRefusal(
+            status_map.get(exec_result.outcome, 502),
+            exec_result.error_code or "worker_execution_failed",
+            exec_result.error_detail or f"isolated worker failed (exit_code={exec_result.exit_code})",
+            extra={
+                "job_id": job_id,
+                "workspace_cleaned": exec_result.workspace_cleaned,
+                "duration_ms": exec_result.duration_ms,
+            },
+        )
+
+    try:
+        parsed = json.loads(exec_result.stdout)
+    except json.JSONDecodeError as exc:
+        job["status"] = "failed"
+        job["error_code"] = "worker_invalid_output"
+        fail_event = _event(completed_at, "job_failed", "worker stdout was not valid JSON", "system", job_id, events)
+        job["events"] = events + [fail_event]
+        store.put_job(job)
+        store.append_event(fail_event)
+        raise McpFacadeRefusal(502, "worker_invalid_output", "isolated worker returned non-JSON output") from exc
+
+    if (
+        not isinstance(parsed, Mapping)
+        or parsed.get("real_backend") is not True
+        or parsed.get("stub") is not False
+        or parsed.get("artifact_state") != "draft"
+        or parsed.get("deployment_stage") != "none"
+        or (parsed.get("governance") or {}).get("direct_live_influence") is not False
+        or not str(parsed.get("result_digest") or "").startswith("sha256:")
+    ):
+        job["status"] = "failed"
+        job["error_code"] = "worker_contract_violation"
+        fail_event = _event(
+            completed_at,
+            "job_failed",
+            "worker output failed real-backend/draft-only governance check",
+            "system",
+            job_id,
+            events,
+        )
+        job["events"] = events + [fail_event]
+        store.put_job(job)
+        store.append_event(fail_event)
+        raise McpFacadeRefusal(
+            502,
+            "worker_contract_violation",
+            "isolated worker output failed real-backend or draft-only governance verification",
+        )
+
+    output_id = _next_id("wgout", completed_at, {str(o.get("output_id") or "") for o in store.list_outputs()})
+    output_record = store.put_output(
+        {
+            "id": output_id,
+            "output_id": output_id,
+            "job_id": job_id,
+            "tenant_id": tenant_id,
+            "output_type": "isolated_statsmodels_diagnostics",
+            "storage_ref": f"research-worker-gateway://jobs/{job_id}",
+            "artifact_id": parsed.get("artifact_id"),
+            "result_digest": parsed.get("result_digest"),
+            "summary": f"Isolated real statsmodels diagnostics ({parsed.get('analysis_path')}).",
+            "created_at": completed_at,
+        }
+    )
+
+    job.update(
+        {
+            "status": "completed",
+            "real_backend": True,
+            "stub": False,
+            "artifact_id": parsed.get("artifact_id"),
+            "artifact_family": parsed.get("artifact_family"),
+            "artifact_state": parsed.get("artifact_state"),
+            "deployment_stage": parsed.get("deployment_stage"),
+            "analysis_path": parsed.get("analysis_path"),
+            "input_digest": parsed.get("input_digest"),
+            "result_digest": parsed.get("result_digest"),
+            "code_digest": parsed.get("code_digest"),
+            "env_digest": parsed.get("env_digest"),
+            "versions": parsed.get("versions") or {},
+            "results_summary": parsed.get("results_summary") or {},
+            "governance": parsed.get("governance") or {},
+            "output_refs": [{"output_id": output_record["output_id"], "output_type": output_record["output_type"]}],
+        }
+    )
+    done_event = _event(
+        completed_at,
+        "job_completed",
+        f"Isolated statsmodels diagnostics completed (artifact_id={parsed.get('artifact_id')})",
+        "system",
+        job_id,
+        events,
+    )
+    job["events"] = events + [done_event]
+    store.put_job(job)
+    store.append_event(done_event)
+    return _project_isolated_receipt(job, idempotent_replay=False)
+
+
+mcp_facade = ResearchWorkerMcpFacade(
+    readiness_fn=_statsmodels_mcp_readiness,
+    worker_registry_fn=lambda: WORKER_REGISTRY,
+    execute_diagnostics_fn=dispatch_isolated_statsmodels_job,
+)
+
+
+def _host_context_from_headers(
+    *,
+    x_pantheon_tenant_id: Optional[str],
+    x_pantheon_persona_id: Optional[str],
+    x_pantheon_run_ref: Optional[str],
+    x_pantheon_session_key: Optional[str],
+    x_pantheon_governance_decision_id: Optional[str],
+    x_pantheon_trace_id: Optional[str],
+    x_pantheon_actor_id: Optional[str],
+) -> Optional[HostInvocationContext]:
+    if not any(
+        (
+            x_pantheon_tenant_id,
+            x_pantheon_persona_id,
+            x_pantheon_run_ref,
+            x_pantheon_governance_decision_id,
+        )
+    ):
+        return None
+    return HostInvocationContext(
+        tenant_id=str(x_pantheon_tenant_id or "").strip(),
+        persona_id=str(x_pantheon_persona_id or "").strip(),
+        run_ref=str(x_pantheon_run_ref or "").strip(),
+        session_key=str(x_pantheon_session_key or "").strip(),
+        governance_decision_id=str(x_pantheon_governance_decision_id or "").strip(),
+        trace_id=str(x_pantheon_trace_id or "").strip(),
+        actor_id=str(x_pantheon_actor_id or "").strip(),
+    )
+
+
+@app.post("/mcp")
+async def mcp_jsonrpc_endpoint(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
+    x_pantheon_persona_id: Optional[str] = Header(default=None, alias="X-Pantheon-Persona-Id"),
+    x_pantheon_run_ref: Optional[str] = Header(default=None, alias="X-Pantheon-Run-Ref"),
+    x_pantheon_session_key: Optional[str] = Header(default=None, alias="X-Pantheon-Session-Key"),
+    x_pantheon_governance_decision_id: Optional[str] = Header(
+        default=None, alias="X-Pantheon-Governance-Decision-Id"
+    ),
+    x_pantheon_trace_id: Optional[str] = Header(default=None, alias="X-Pantheon-Trace-Id"),
+    x_pantheon_actor_id: Optional[str] = Header(default=None, alias="X-Pantheon-Actor-Id"),
+) -> JSONResponse:
+    _verify_internal_auth(authorization)
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse(
+            status_code=400,
+            content=ResearchWorkerMcpFacade._jsonrpc_error(None, -32700, "Parse error: invalid JSON"),
+        )
+    host_ctx = _host_context_from_headers(
+        x_pantheon_tenant_id=x_pantheon_tenant_id,
+        x_pantheon_persona_id=x_pantheon_persona_id,
+        x_pantheon_run_ref=x_pantheon_run_ref,
+        x_pantheon_session_key=x_pantheon_session_key,
+        x_pantheon_governance_decision_id=x_pantheon_governance_decision_id,
+        x_pantheon_trace_id=x_pantheon_trace_id,
+        x_pantheon_actor_id=x_pantheon_actor_id,
+    )
+    resp = mcp_facade.handle_jsonrpc(payload, host_context=host_ctx)
+    if resp is None:
+        return JSONResponse(status_code=202, content={"acknowledged": True})
+    return JSONResponse(status_code=200, content=resp)
+
+
+@app.post("/api/research-worker-gateway/isolated-jobs", status_code=201)
+async def create_isolated_job(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
+    x_pantheon_persona_id: Optional[str] = Header(default=None, alias="X-Pantheon-Persona-Id"),
+    x_pantheon_run_ref: Optional[str] = Header(default=None, alias="X-Pantheon-Run-Ref"),
+    x_pantheon_session_key: Optional[str] = Header(default=None, alias="X-Pantheon-Session-Key"),
+    x_pantheon_governance_decision_id: Optional[str] = Header(
+        default=None, alias="X-Pantheon-Governance-Decision-Id"
+    ),
+    x_pantheon_trace_id: Optional[str] = Header(default=None, alias="X-Pantheon-Trace-Id"),
+    x_pantheon_actor_id: Optional[str] = Header(default=None, alias="X-Pantheon-Actor-Id"),
+) -> Dict[str, Any]:
+    _verify_internal_auth(authorization)
+    try:
+        raw_body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+    host_ctx = _host_context_from_headers(
+        x_pantheon_tenant_id=x_pantheon_tenant_id,
+        x_pantheon_persona_id=x_pantheon_persona_id,
+        x_pantheon_run_ref=x_pantheon_run_ref,
+        x_pantheon_session_key=x_pantheon_session_key,
+        x_pantheon_governance_decision_id=x_pantheon_governance_decision_id,
+        x_pantheon_trace_id=x_pantheon_trace_id,
+        x_pantheon_actor_id=x_pantheon_actor_id,
+    )
+    if host_ctx is None:
+        raise HTTPException(status_code=403, detail="host_context_required")
+    try:
+        validated = validate_diagnostics_arguments(raw_body)
+        return dispatch_isolated_statsmodels_job(validated, host_ctx)
+    except McpFacadeRefusal as refusal:
+        raise HTTPException(
+            status_code=refusal.status_code,
+            detail={"reason": refusal.reason, "message": refusal.message, **refusal.extra},
+        ) from refusal
+
+
+def _enforce_job_tenant_access(job: Mapping[str, Any], caller_tenant_id: Optional[str]) -> None:
+    job_tenant = str(job.get("tenant_id") or "").strip()
+    if not job_tenant:
+        return
+    supplied = str(caller_tenant_id or "").strip()
+    if not supplied or supplied != job_tenant:
+        raise HTTPException(status_code=403, detail="tenant_isolation_denied")
+
+
 @app.get("/api/research-worker-gateway/jobs")
 def list_jobs(
     worker: Optional[str] = Query(default=None),
     status: Optional[str] = Query(default=None),
     task_id: Optional[str] = Query(default=None),
     run_id: Optional[str] = Query(default=None),
+    tenant_id: Optional[str] = Query(default=None),
+    x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
 ) -> List[Dict[str, Any]]:
+    caller_tenant = str(x_pantheon_tenant_id or "").strip()
+    query_tenant = str(tenant_id or "").strip()
+    if caller_tenant and query_tenant and caller_tenant != query_tenant:
+        raise HTTPException(status_code=403, detail="tenant_isolation_denied")
     jobs = store.list_jobs()
+    if caller_tenant:
+        jobs = [job for job in jobs if str(job.get("tenant_id") or "").strip() == caller_tenant]
+    elif query_tenant:
+        raise HTTPException(status_code=403, detail="tenant_isolation_denied")
+    else:
+        # Unscoped legacy reads only see non-tenant jobs; tenant-scoped jobs never leak.
+        jobs = [job for job in jobs if not str(job.get("tenant_id") or "").strip()]
     if worker:
         jobs = [job for job in jobs if str(job.get("worker") or "").lower() == worker.lower()]
     if status:
@@ -525,17 +1178,24 @@ def list_jobs(
 
 
 @app.get("/api/research-worker-gateway/jobs/{job_id}")
-def get_job(job_id: str) -> Dict[str, Any]:
+def get_job(
+    job_id: str,
+    x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
+) -> Dict[str, Any]:
     job = store.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="research worker gateway job not found")
+    _enforce_job_tenant_access(job, x_pantheon_tenant_id)
     return job
 
 
 @app.get("/api/research-worker-gateway/jobs/{job_id}/status")
-def get_job_status(job_id: str) -> Dict[str, Any]:
-    job = get_job(job_id)
-    return {
+def get_job_status(
+    job_id: str,
+    x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
+) -> Dict[str, Any]:
+    job = get_job(job_id, x_pantheon_tenant_id=x_pantheon_tenant_id)
+    payload: Dict[str, Any] = {
         "job_id": job["job_id"],
         "worker": job["worker"],
         "task_id": job.get("task_id"),
@@ -553,11 +1213,28 @@ def get_job_status(job_id: str) -> Dict[str, Any]:
         "events": job.get("events", []),
         "updated_at": job.get("updated_at"),
     }
+    if job.get("tenant_id"):
+        payload.update(
+            {
+                "tenant_id": job.get("tenant_id"),
+                "persona_id": job.get("persona_id"),
+                "artifact_id": job.get("artifact_id"),
+                "result_digest": job.get("result_digest"),
+                "workspace_cleaned": job.get("workspace_cleaned"),
+                "real_backend": job.get("real_backend"),
+                "stub": job.get("stub"),
+            }
+        )
+    return payload
 
 
 @app.post("/api/research-worker-gateway/jobs/{job_id}/cancel")
-def cancel_job(job_id: str, body: CancelJobBody) -> Dict[str, Any]:
-    job = get_job(job_id)
+def cancel_job(
+    job_id: str,
+    body: CancelJobBody,
+    x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
+) -> Dict[str, Any]:
+    job = get_job(job_id, x_pantheon_tenant_id=x_pantheon_tenant_id)
     status = str(job.get("status") or "").lower()
     if status in TERMINAL_STATUSES:
         return job
