@@ -15,6 +15,13 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from .library_store import (
+    LIBRARY_ATTRS, LIBRARY_ONLY_METHODS,
+    LIBRARY_MUTATORS,
+    LIBRARY_READERS,
+    LibraryStoreMixin,
+)
+
 
 BACKEND_ENV = "AGORA_TRADING_ROOM_STORE_BACKEND"
 DSN_ENV = "AGORA_TRADING_ROOM_STORE_DSN"
@@ -23,7 +30,7 @@ DEFAULT_SCHEMA = "agora"
 _logger = logging.getLogger(__name__)
 
 
-class TradingRoomStore:
+class TradingRoomStore(LibraryStoreMixin):
     """Thread-unsafe single-process store for trading room decision events and intents."""
 
     def __init__(self) -> None:
@@ -39,6 +46,7 @@ class TradingRoomStore:
         self._widget_revision_proposals: Dict[str, Dict[str, Any]] = {}
         self._workspace_versions: Dict[str, List[Dict[str, Any]]] = {}
         self._workspace_revision_decisions: Dict[str, List[Dict[str, Any]]] = {}
+        self._init_library_state()
 
     # ------------------------------------------------------------------
     # Decision events
@@ -925,7 +933,17 @@ class PostgresTradingRoomStore(TradingRoomStore):
         "_handoffs_by_intent", "_trader_decisions", "_idempotency_keys",
         "_workspace_proposals", "_workspaces", "_widget_revision_proposals",
         "_workspace_versions", "_workspace_revision_decisions",
+        "_idempotency_receipts",
     )
+    # Library state lives in its own locked row so the workspace blob does not
+    # grow with Library payloads (SD freeze §1.1); lock order is always
+    # trading-room-v1 first, library-v1 second.
+    _LIBRARY_STATE_ID = "library-v1"
+    # library-v1 is ONE JSONB cell (PostgreSQL hard limit 1 GiB); the 64 GiB business cap is not
+    # physically reachable there, so admission fails closed at 512 MiB until normalized
+    # agora.library_* tables land (storage-manifest.json records the deviation).
+    LIBRARY_PHYSICAL_CEILING_BYTES = 512 * 1024 * 1024
+    _LIBRARY_ATTRS = LIBRARY_ATTRS
 
     def __init__(self, *, dsn: str, schema: str = DEFAULT_SCHEMA) -> None:
         if not dsn:
@@ -966,11 +984,12 @@ class PostgresTradingRoomStore(TradingRoomStore):
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
-            conn.execute(
-                f"INSERT INTO {self._table} (state_id) VALUES (%s) "
-                "ON CONFLICT (state_id) DO NOTHING",
-                (self._STATE_ID,),
-            )
+            for state_id in (self._STATE_ID, self._LIBRARY_STATE_ID):
+                conn.execute(
+                    f"INSERT INTO {self._table} (state_id) VALUES (%s) "
+                    "ON CONFLICT (state_id) DO NOTHING",
+                    (state_id,),
+                )
 
     def _load_payload(self, payload: Any) -> None:
         if isinstance(payload, str):
@@ -983,14 +1002,38 @@ class PostgresTradingRoomStore(TradingRoomStore):
     def _payload(self) -> Dict[str, Any]:
         return {attr: copy.deepcopy(getattr(self, attr)) for attr in self._STATE_ATTRS}
 
+    def _load_library_payload(self, payload: Any) -> None:
+        if isinstance(payload, str):
+            import json
+            payload = json.loads(payload)
+        payload = payload or {}
+        for attr in self._LIBRARY_ATTRS:
+            default: Any = [] if attr == "_lib_audit" else {}
+            setattr(self, attr, copy.deepcopy(payload.get(attr, default)))
+
+    def _library_payload(self) -> Dict[str, Any]:
+        return {attr: copy.deepcopy(getattr(self, attr)) for attr in self._LIBRARY_ATTRS}
+
     def _call(self, method: str, *args: Any, write: bool = False, **kwargs: Any) -> Any:
+        uses_library = method in LIBRARY_MUTATORS or method in LIBRARY_READERS
+        # Library-only operations (library_commit / library_cleanup / library_read) never touch
+        # the trading-room-v1 row: no lock, no rewrite (SD_FREEZE §1.1). Only
+        # commit_library_workspace_operation spans both rows (lock order: trading-room-v1, library-v1).
+        library_only = method in LIBRARY_ONLY_METHODS
         with self._connect() as conn:
             suffix = " FOR UPDATE" if write else ""
-            row = conn.execute(
-                f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
-                (self._STATE_ID,),
-            ).fetchone()
-            self._load_payload(row[0] if row else {})
+            if not library_only:
+                row = conn.execute(
+                    f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
+                    (self._STATE_ID,),
+                ).fetchone()
+                self._load_payload(row[0] if row else {})
+            if uses_library:
+                lib_row = conn.execute(
+                    f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
+                    (self._LIBRARY_STATE_ID,),
+                ).fetchone()
+                self._load_library_payload(lib_row[0] if lib_row else {})
             self._inside_persisted_call = True
             try:
                 result = getattr(super(), method)(*args, **kwargs)
@@ -998,10 +1041,16 @@ class PostgresTradingRoomStore(TradingRoomStore):
                 self._inside_persisted_call = False
             if write:
                 from psycopg.types.json import Jsonb  # type: ignore[import]
-                conn.execute(
-                    f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
-                    (Jsonb(self._payload()), self._STATE_ID),
-                )
+                if not library_only:
+                    conn.execute(
+                        f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
+                        (Jsonb(self._payload()), self._STATE_ID),
+                    )
+                if uses_library:
+                    conn.execute(
+                        f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
+                        (Jsonb(self._library_payload()), self._LIBRARY_STATE_ID),
+                    )
             return copy.deepcopy(result)
 
     def __getattribute__(self, name: str) -> Any:
@@ -1017,7 +1066,8 @@ class PostgresTradingRoomStore(TradingRoomStore):
             "upsert_workspace", "upsert_widget_revision_proposal",
             "record_workspace_version", "supersede_pending_proposals_for_workspace",
             "record_workspace_revision_decision",
-        }
+            "commit_workspace_mutation", "idempotency_replay",
+        } | LIBRARY_MUTATORS
         readers = {
             "get_decision_event", "list_decision_events", "get_intent",
             "get_intent_state", "get_handoff", "list_handoffs_for_intent",
@@ -1027,7 +1077,8 @@ class PostgresTradingRoomStore(TradingRoomStore):
             "get_widget_revision_proposal_record",
             "list_workspace_version_records", "get_workspace_version_record",
             "list_workspace_revision_decisions", "list_workspace_revision_proposals",
-        }
+            "idempotency_receipt_count",
+        } | LIBRARY_READERS
         if name in mutators or name in readers:
             return lambda *args, **kwargs: object.__getattribute__(self, "_call")(
                 name, *args, write=name in mutators, **kwargs
