@@ -2,10 +2,10 @@
   "task_id": "PERSONA-TOOL-P2-C-20261201",
   "owner": "Antigravity",
   "reviewer": "Antigravity2",
-  "review_independence_note": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family; recorded as open residual finding RES-P2C-001 pending Human/Ops cross-family capacity check or formal capacity exception per AGENTS.md Review Independence.",
+  "review_independence_note": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family; Human/Ops formally recorded the cross-family capacity exception at 2026-12-07T03:13:01Z (event human-ops-task-reassigned-0dd4129613750ff22fc80d9697d080a10a3bde1486e393f43553ed15cd804fd0, no Claude/Codex capacity available) per AGENTS.md Review Independence (tracked in RES-P2C-001).",
   "base_branch": "dev",
   "base_dev_sha": "b60aa10b116562c2d8667b3537557c846d44c85d",
-  "source_head": "32b2b9eb58ec12053e23f96fc674b870f20e3f86",
+  "source_head": "364feeb1eff80ed0852c5a4905dcfa4692092967",
   "design_prs": [8196, 8268],
   "prerequisite_tasks": [
     "PERSONA-TOOL-P2-B-20261201"
@@ -121,8 +121,8 @@
     "services/research/experiment_orchestrator/persona_research_workflow.py": [
       "ACTIVATED_RESEARCH_WORKERS, DEFERRED_RESEARCH_WORKERS, STUB_RESEARCH_WORKERS, PersonaResearchWorkflowError, check_worker_activation_policy",
       "run_exploratory_hypothesis_workflow (real vectorbt -> exploratory EvidenceBundle + draft StrategySpecSeed -> optional StrategySpecSeedStore readback; zero formal ExperimentTask/Run created)",
-      "run_formal_experiment_workflow (verified approved immutable StrategySpec -> real vectorbt -> ResearchAuthorityHttpClient ExperimentTask + ExperimentRun + ResearchArtifact -> independent GET readback & idempotency convergence)",
-      "verify_formal_experiment_replay (independent GET readback + independent real vectorbt replay verified within abs_tol=1e-9/rel_tol=1e-7)",
+      "run_formal_experiment_workflow (verified approved immutable StrategySpec -> real vectorbt -> ResearchAuthorityHttpClient ExperimentTask + ExperimentRun + ResearchArtifact with snapshot_id/dataset_manifest_digest persisted on domain_run.metadata -> independent GET readback & idempotency convergence)",
+      "verify_formal_experiment_replay (independent GET readback + independent real vectorbt replay verified within abs_tol=1e-9/rel_tol=1e-7, including metadata fallback when snapshot_id/dataset_manifest_digest args are omitted)",
       "run_governed_quantlib_analytics (P2C-03 real QuantLibBackend reuse under PANTHEON_QUANTLIB_BACKEND=real & RES-ACT-QUANTLIB-001-V2 proof)",
       "probe_p2c_research_workflow & CLI --probe (executable read-only acceptance probe mutating zero research-orchestrator state)"
     ],
@@ -282,6 +282,11 @@
       {
         "command": ".venv-pantheon/bin/python3 -m py_compile <all 13 touched Python files> && git diff --check origin/dev",
         "result": "passed (exit 0)"
+      },
+      {
+        "command": "for i in 1 2 3; do .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py; done",
+        "result": "11 passed, 0 failed x3 (1.88s, 1.93s, 1.91s; exit 0)",
+        "proves": "Confirms the PR #8533 CI shard 0 failure on test_cockpit_shared_read_deadline.py (run 47796037991 / job 146550210221) is an out-of-scope BFF concurrent-load wall-clock timeout flake (tracked in RES-P2C-005), not caused by P2-C changes."
       }
     ],
     "executable_readonly_acceptance_probe": {
@@ -332,8 +337,8 @@
       "id": "RES-P2C-001",
       "category": "review_independence",
       "severity": "governance_policy",
-      "status": "open_for_coordinator",
-      "summary": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family. Per AGENTS.md Review Independence, reassign to a different model family (Claude/Codex) if capacity is available, or record an explicit capacity exception on the canonical task before approval.",
+      "status": "exception_recorded",
+      "summary": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family. Per AGENTS.md Review Independence, Human/Ops formally recorded the cross-family capacity exception at 2026-12-07T03:13:01Z (event human-ops-task-reassigned-0dd4129613750ff22fc80d9697d080a10a3bde1486e393f43553ed15cd804fd0; no Claude/Codex capacity available).",
       "recommended_owner": "Human/Ops / Supervisor coordinator"
     },
     {
@@ -359,6 +364,14 @@
       "status": "open_followup",
       "summary": "Hosted compose files (outside P2-C artifact contract) do not yet enable PERSONA_RESEARCH_BACKTEST_ENABLED=true, PERSONA_QUANTLIB_PRICING_ENABLED=true, PANTHEON_VECTORBT_BACKEND=real, PANTHEON_QUANTLIB_BACKEND=real, or set PERSONA_TOOL_BROKER_RESEARCH_ORCHESTRATOR_URL on openclaw-gateway-adapter. Until explicitly wired on hosted, both P2-C broker tools remain fail-closed (503).",
       "recommended_owner": "DevOps / OpenClaw & Research deployment owners"
+    },
+    {
+      "id": "RES-P2C-005",
+      "category": "out_of_scope_ci_flake",
+      "severity": "medium",
+      "status": "open_for_coordinator",
+      "summary": "PR #8533 Branch CI Gate run 47796037991 / job 146550210221 (Test sweep shard 0) failed 1/445 files on services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[persona_directory_timeout] (assert 'runtime_bindings_unavailable' == 'persona_directory_unavailable', with bff.human_inbox_persona_readiness late worker-thread TimeoutError). That test does not mock time.monotonic and uses real wall-clock 1.0s/3.0s budgets under 8 concurrent threads; locally it passed 11/11 in 3 consecutive runs (1.88s-1.93s) and P2-C touches zero BFF files. Coordinator should attach this instance to the RC1 required-check timing / BFF-COCKPIT-SHARED-READ-DEADLINE-20261203 class in docs/operations/problem-register.md.",
+      "recommended_owner": "BFF / RC1 required-check timing coordinator"
     }
   ]
 }
