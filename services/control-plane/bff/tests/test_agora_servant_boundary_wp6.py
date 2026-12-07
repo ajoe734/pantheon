@@ -215,8 +215,10 @@ def test_ac1_trading_data_http_query_incl_factor_series_never_touches_openclaw(t
                            "cutoff": "2026-08-13T14:00:00Z"})
     assert r1.status_code == 200 and r1.json()["data"]["status"] == "ok", r1.text
     r2 = client.post("/bff/agora/trading-data/query", headers={"Authorization": "Bearer x"},
-                     json=tfs._req(case).model_dump())
+                     json={**tfs._req(case).model_dump(), "tenant_id": "t1", "user_id": "u1"})
     assert r2.status_code == 200, r2.text
+    assert r2.json()["data"]["status"] == "ok", r2.text
+    assert len(r2.json()["data"]["data"]["points"]) > 0, r2.text
     surfaces += [r1.text, r2.text,
                  client.get("/bff/agora/trading-data/allowlist", headers={"Authorization": "Bearer x"}).text]
     bad = client.post("/bff/agora/trading-data/query", headers={"Authorization": "Bearer x"},
