@@ -1278,6 +1278,7 @@ class PersonaCycleController:
                     observe["meeting_actions"] = self.owners.observe_meeting_actions(persona, cursor)
                 self._observe_prior_lessons(persona, observe, snapshots)
                 self._observe_tool_capability_requests(persona, observe, snapshots)
+                self._observe_tool_experiences(persona, observe, snapshots)
                 self._observe_regime(persona, observe, cycle, packet, snapshots, run)
                 self._harness_loop().observation(persona, observe, snapshots, packet_id)
                 cycle["observe_bundle"] = observe
@@ -1389,6 +1390,14 @@ class PersonaCycleController:
                                 )
                             )
                         cycle["decisions"].append(result)
+                    # Record explicit Persona disposition (adopted/ignored/retested) on loaded tool experiences.
+                    if observe.get("tool_experiences"):
+                        from services.persona.tool_experience import evaluate_tool_experience_decisions
+                        cycle["tool_experience_decisions"] = evaluate_tool_experience_decisions(
+                            observe.get("tool_experiences") or [],
+                            output,
+                            tool_use,
+                        )
                     # Candidates the agent proposed become governed lesson candidates (never canonical memory);
                     # a proposal that cites endorsed lessons goes to the existing rule-proposal owner route.
                     cycle["lesson_staging"] = self._lesson_step(
@@ -1451,6 +1460,10 @@ class PersonaCycleController:
                     observe["pending_lesson_candidates"] = pending_lesson_count(cycle.get("lesson_governance"))
                 cycle["meetings"] = self._meeting_step(persona, observe, packet, snapshots)
             cycle["harness_loop"] = self._harness_loop().run(persona, packet)
+            if run["status"] == "ok" and persona["lifecycle_state"] != "consultable":
+                wb = self._write_tool_experiences(persona, observe, packet)
+                if wb is not None:
+                    cycle["tool_experience_writeback"] = wb
             # Internal policy consumes the owner data above; packet and model share one projection.
             cycle["observe_bundle"] = bound_observe(observe)
             cycle.update(phase="terminal", failure_reason=failure)
@@ -1804,6 +1817,49 @@ class PersonaCycleController:
         if isinstance(items, list) and items:
             observe["tool_capability_requests"] = items[:20]
 
+    def _observe_tool_experiences(
+        self,
+        persona: Mapping[str, Any],
+        observe: dict[str, Any],
+        snapshots: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        """Read back bounded persona-private tool usage experiences from Memory (advisory, never fails cycle)."""
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return
+        from services.persona.tool_experience import tool_experience_projection_enabled
+        if not tool_experience_projection_enabled():
+            return
+        reader = getattr(self.owners, "observe_tool_experiences", None)
+        if not callable(reader):
+            return
+        try:
+            items = reader(persona, observe=observe, snapshots=snapshots)
+        except Exception:
+            return
+        if isinstance(items, list) and items:
+            observe["tool_experiences"] = items
+
+    def _write_tool_experiences(
+        self,
+        persona: Mapping[str, Any],
+        observe: Mapping[str, Any],
+        packet: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Optionally trigger Day N tool-experience synthesis/writeback through existing owners (never fails cycle)."""
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return None
+        from services.persona.tool_experience import tool_experience_projection_enabled
+        if not tool_experience_projection_enabled():
+            return None
+        writer = getattr(self.owners, "write_tool_experiences", None)
+        if not callable(writer):
+            return None
+        try:
+            res = writer(persona, observe=observe, packet=packet)
+            return dict(res) if isinstance(res, Mapping) else None
+        except Exception as exc:
+            return {"status": "degraded", "reason": type(exc).__name__}
+
     @staticmethod
     def _observe_prior_lessons(persona, observe, snapshots) -> None:
         """This turn's governance runs after the brokered turn, so show the persona's own latest prior result.
@@ -2135,7 +2191,8 @@ class AgentEnsureError(Exception):
 class CycleOwners:
     """Fixed product-owner ports. No caller/model-selected URLs or command routes."""
     def __init__(self, persona_owner: Any, pool_store: Any, env=None, *, telemetry_reader=None, feedback_owner=None,
-                 regime_transport=None, tool_capability_request_owner=None, tool_gap_receipt_reader=None):
+                 regime_transport=None, tool_capability_request_owner=None, tool_gap_receipt_reader=None,
+                 tool_experience_reader=None, tool_experience_writer=None):
         self.persona_owner, self.pool_store = persona_owner, pool_store
         self.env = os.environ if env is None else env
         self.telemetry_reader = telemetry_reader
@@ -2143,6 +2200,119 @@ class CycleOwners:
         self.regime_transport = regime_transport
         self.tool_capability_request_owner = tool_capability_request_owner
         self.tool_gap_receipt_reader = tool_gap_receipt_reader
+        self.tool_experience_reader = tool_experience_reader
+        self.tool_experience_writer = tool_experience_writer
+
+    def observe_tool_experiences(
+        self,
+        persona: Mapping[str, Any],
+        *,
+        observe: Mapping[str, Any] | None = None,
+        snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only, persona-private tool experience recall with P0 capability snapshot drift check."""
+        from services.persona.tool_experience import (
+            project_relevant_tool_experiences,
+            read_canonical_tool_experiences_http,
+            tool_experience_projection_enabled,
+        )
+        if (not tool_experience_projection_enabled()
+                or not is_daily_cycle_persona(persona)
+                or persona.get("lifecycle_state") == "consultable"):
+            return []
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return []
+
+        raw_entries: list[Mapping[str, Any]] = []
+        if callable(self.tool_experience_reader):
+            try:
+                raw_entries = list(self.tool_experience_reader(persona_id=persona_id, tenant_id=tenant_id) or [])
+            except Exception:
+                raw_entries = []
+        else:
+            mem_url = (
+                self.env.get("PANTHEON_MEMORY_API_URL")
+                or self.env.get("MEMORY_API_URL")
+                or ""
+            ).strip().rstrip("/")
+            token = ""
+            try:
+                from services.runtime_auth import resolve_runtime_manager_auth
+                auth_hdr = resolve_runtime_manager_auth(
+                    token_env_key="PANTHEON_MEMORY_AUTH_TOKEN",
+                    token_file_env_key="PANTHEON_MEMORY_AUTH_TOKEN_FILE",
+                    default_token="",
+                ).headers().get("Authorization", "")
+                if auth_hdr.lower().startswith("bearer "):
+                    token = auth_hdr[7:].strip()
+            except Exception:
+                token = str(self.env.get("PANTHEON_MEMORY_AUTH_TOKEN") or "").strip()
+            if mem_url and token:
+                try:
+                    raw_entries = read_canonical_tool_experiences_http(
+                        memory_api_url=mem_url,
+                        auth_token=token,
+                        tenant_id=tenant_id,
+                        persona_id=persona_id,
+                    )
+                except Exception:
+                    raw_entries = []
+
+        if not raw_entries:
+            return []
+
+        cap_snapshot: Mapping[str, Any] | None = None
+        try:
+            snap_owner = self._capability_snapshot_owner(allow_default_store=False)
+            if snap_owner is not None:
+                snap = snap_owner.get_for_persona(persona_id, "daily_cycle").model_dump(mode="json")
+                if isinstance(snap, Mapping) and str(snap.get("persona_id") or "") == persona_id:
+                    cap_snapshot = snap
+        except Exception:
+            cap_snapshot = None
+        if cap_snapshot is None:
+            binding = self.run_capability_binding(persona, run_purpose="daily_cycle")
+            if binding.get("profile_revision"):
+                cap_snapshot = {"profile_revision": binding["profile_revision"]}
+
+        obs = observe if isinstance(observe, Mapping) else {}
+        work_hyps: list[str] = []
+        work_data: list[str] = []
+        if persona.get("strategy_family"):
+            work_hyps.append(str(persona["strategy_family"]))
+        for ticket in (obs.get("meeting_actions") or {}).get("runnable") or []:
+            if isinstance(ticket, Mapping):
+                if ticket.get("deliverable"):
+                    work_hyps.append(str(ticket["deliverable"]))
+                if ticket.get("subject_ref"):
+                    work_data.append(str(ticket["subject_ref"]))
+        for ds in persona.get("required_data_sources") or []:
+            if isinstance(ds, Mapping) and ds.get("market"):
+                work_data.append(str(ds["market"]))
+            elif isinstance(ds, str) and ds.strip():
+                work_data.append(ds.strip())
+
+        return project_relevant_tool_experiences(
+            raw_entries,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            capability_snapshot=cap_snapshot,
+            work_hypothesis_classes=work_hyps,
+            work_markets_or_datasets=work_data,
+        )
+
+    def write_tool_experiences(
+        self,
+        persona: Mapping[str, Any],
+        *,
+        observe: Mapping[str, Any] | None = None,
+        packet: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if not callable(self.tool_experience_writer):
+            return None
+        return self.tool_experience_writer(persona, observe=observe, packet=packet)
 
     def observe_tool_capability_requests(
         self,

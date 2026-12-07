@@ -107,7 +107,16 @@ def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str
         "shell/install commands, raw credentials, arbitrary endpoints/URLs, profile patches, or "
         "trading/order/capital/RuntimeBinding actions; never use harness_patch to request tool permissions "
         "(approved learning fields only); never assume Governance approval.\n"
-        "For meeting_actions.runnable, propose kind=meeting_action with: ticket_id, action=submit, title, "
+        + (
+            "Tool experience: treat Observe.tool_experiences as bounded evidence with source_refs, never automatic "
+            "rules; check tool_version/profile_revision/applicable_data/confounders, re-read "
+            "persona_capability_snapshot when reread_capability_snapshot_required=true, do not blame one tool when "
+            "confounded, and record tool_experience_ref + tool_experience_disposition (adopted|ignored|retested) + "
+            "reason citing canonical_ref.\n"
+            if observe.get("tool_experiences")
+            else ""
+        )
+        + "For meeting_actions.runnable, propose kind=meeting_action with: ticket_id, action=submit, title, "
         "analysis (evidence-linked, <=8000 UTF-8 B), evidence_refs (copy full Observe ref objects keeping "
         "checksum, meeting_id and case_file_id). For returns, reviewer_sources names the verified reviewing "
         "meeting; prior_submission is rejected work to correct, never source support. If human-only evidence is "
