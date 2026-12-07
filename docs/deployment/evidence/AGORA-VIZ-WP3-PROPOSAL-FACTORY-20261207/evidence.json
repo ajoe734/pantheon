@@ -3,7 +3,7 @@
   "title": "WP-3: Generalize trading_room_workspace view_factory for strategy lenses and templates",
   "owner": "Antigravity",
   "reviewer": "Claude2",
-  "base_commit": "f653687ed0112517ebfe225f37dc55dc9e1a1a1c",
+  "base_commit": "5a032cabba3b3ba69e9b06dddd968cb41ca965e7",
   "delivery_state": "source_validated_pending_review",
   "pinned_registry": {
     "registry_version": "widget_registry.v2",
@@ -48,23 +48,36 @@
       "lines": [229],
       "owner_lane": "backend_integration_owner",
       "detail": "GET /bff/agora/trading-room/strategies/{strategy_id}/workspace (Alias A, SD_FREEZE_SCHEMA_REGISTRY.md row R7 / SD_FREEZE_LIBRARY_PERSISTENCE.md §6.2) is outside this task's artifact scope and remains TEMP_COMPAT until its two test callers (test_agora_projections_workspace_pool_identity.py:86,110 and execute-plans e2e/agora-shell-hosted.spec.ts:742), route snapshots, and 7-day 0-traffic dev log gate complete under the shared backend/FE integration slice."
+    },
+    {
+      "id": "WP3-RESIDUAL-COCKPIT-DEADLINE-CI-FLAKE",
+      "file": "services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
+      "lines": [631, 732],
+      "owner_lane": "bff_cockpit_owner",
+      "register_class": "Required check that fails under CI load",
+      "detail": "PR #8565 head 270f62b89 Branch CI Gate run 47890935708 / job 146881282918 (Test sweep shard 0) passed 444/445 files (including all WP-3 tests: test_skill.py 14 passed, test_trading_room.py 84 passed, test_winner_branch_trading_room_e2e.py 72 passed, test_agora_projections_workspace_pool_identity.py 3 passed) and failed only on unrelated services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[inbox_short_deadline_only] with KeyError: 'summary'. Verified root cause: although the test monkeypatches reads.time and management.time to a logical clock, services/control-plane/bff/management_read_models/service.py passes the 1.0s/3.0s budget floats to wall-clock concurrent.futures.wait (_futures_wait, line 4085), triggering late worker-thread timeout warnings (line 263) under CI runner CPU contention across 8 concurrent cockpit requests sharing the 8-worker _HUMAN_INBOX_CONTRIBUTOR_EXECUTOR and falling back to get_management_cockpit_degraded_payload (missing trading_pulse.summary). Zero imports/references to trading_room or WP-3 files; passed 5/5 consecutively locally. Out of WP-3 artifact scope; coordinator to attach to register class 'Required check that fails under CI load'."
     }
   ],
   "validation": {
     "batch_1_skill_and_contracts": {
       "command": "./.venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/skills/agora/trading_room_workspace/test_skill.py services/control-plane/bff/tests/test_agora_locale_contract.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_risk_runtime_capability.py",
       "exit_code": 0,
-      "summary": "99 passed in 27.63s"
+      "summary": "99 passed, 3 warnings in 28.10s"
     },
-    "batch_2_trading_room_integration": {
-      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_trading_room.py services/control-plane/bff/agora/trading_room/test_trading_room_stream.py services/control-plane/bff/agora/trading_room/test_agora_projections_workspace_pool_identity.py",
+    "batch_2_trading_room_and_e2e": {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_trading_room.py services/control-plane/bff/agora/trading_room/test_trading_room_stream.py services/control-plane/bff/agora/trading_room/test_agora_projections_workspace_pool_identity.py services/control-plane/tests/agora/test_winner_branch_trading_room_e2e.py",
       "exit_code": 0,
-      "summary": "89 passed in 32.60s"
+      "summary": "161 passed, 3 warnings in 38.19s"
     },
     "batch_3_registry_drift_and_bundle": {
       "command": "./.venv-pantheon/bin/python3 services/control-plane/bff/tests/registry_release.py --check && ./.venv-pantheon/bin/python3 -m pytest -q scripts/test_agora_v1_5_bundle.py",
       "exit_code": 0,
-      "summary": "registry_release --check exit 0; 5 passed in 0.32s"
+      "summary": "registry_release --check exit 0; 5 passed in 0.27s"
+    },
+    "batch_4_unrelated_cockpit_deadline_repro": {
+      "command": "for i in 1 2 3 4 5; do ./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py -k test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait; done",
+      "exit_code": 0,
+      "summary": "5/5 consecutive runs passed (3 passed, 8 deselected per run, ~1.35s each); confirms CI shard 0 failure on head 270f62b89 was an unrelated wall-clock flake under CI load"
     }
   },
   "not_claimed": [
