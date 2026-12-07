@@ -338,6 +338,61 @@ export function createMarketDataMcpServer(
         },
       };
     }
+    if (method === "tools/describe") {
+      const params = req.params && typeof req.params === "object" && !Array.isArray(req.params)
+        ? (req.params as Json)
+        : {};
+      const rawName = typeof params["name"] === "string" ? params["name"].trim() : "";
+      const canonicalName = rawName === TOOL_MARKET_DATA_SNAPSHOT_ALIAS ? TOOL_MARKET_DATA_SNAPSHOT : rawName;
+      if (canonicalName !== TOOL_MARKET_DATA_SNAPSHOT) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            status_code: 404,
+            error: "tool_not_discovered",
+            message: `tool '${rawName || "(empty)"}' is not registered on ${MARKET_DATA_MCP_SERVER_ID}`,
+          },
+        };
+      }
+      const invocable = Boolean(config.enabled && config.ownerApproved && brokerUrl && brokerToken);
+      const reason = !config.enabled
+        ? "market_data_connector_disabled"
+        : !config.ownerApproved
+          ? "owner_approval_required"
+          : !brokerUrl || !brokerToken
+            ? "market_data_source_unconfigured"
+            : "activated_owner_bound";
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          tool: {
+            name: TOOL_MARKET_DATA_SNAPSHOT,
+            title: MARKET_DATA_TOOL_SPEC.label,
+            description: MARKET_DATA_TOOL_SPEC.description,
+            inputSchema: MARKET_DATA_SNAPSHOT_PARAMETERS,
+            annotations: {
+              readOnlyHint: true,
+              destructiveHint: false,
+              idempotentHint: true,
+              openWorldHint: false,
+            },
+            _meta: {
+              server_id: MARKET_DATA_MCP_SERVER_ID,
+              version: MARKET_DATA_TOOL_VERSION,
+              schema_digest: MARKET_DATA_SCHEMA_DIGEST,
+              canonical_alias: TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+              annotations_informational_only: true,
+              invocable,
+            },
+          },
+          invocable,
+          reason,
+        },
+      };
+    }
     if (method === "tools/call") {
       const params = req.params && typeof req.params === "object" && !Array.isArray(req.params)
         ? (req.params as Json)

@@ -24,6 +24,11 @@ import {
   TOOL_MARKET_DATA_SNAPSHOT,
   TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
 } from "./market_data_mcp.js";
+import {
+  RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
+  TOOL_PRICING_ANALYTICS,
+  TOOL_RESEARCH_BACKTEST,
+} from "./research_authority_mcp.js";
 
 export {
   TOOL_MARKET_DATA_SNAPSHOT,
@@ -48,6 +53,72 @@ export {
   type JsonRpcRequest,
   type JsonRpcResponse,
 } from "./market_data_mcp.js";
+
+export {
+  RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  RESEARCH_AUTHORITY_MCP_SERVER_VERSION,
+  RESEARCH_AUTHORITY_MCP_PROTOCOL_VERSION,
+  RESEARCH_AUTHORITY_MCP_SDK_ID,
+  RESEARCH_AUTHORITY_MCP_TRANSPORT,
+  TOOL_RESEARCH_BACKTEST,
+  RESEARCH_BACKTEST_TOOL_VERSION,
+  RESEARCH_BACKTEST_TOOL_ALIASES,
+  RESEARCH_BACKTEST_UNDERLYING_OSS,
+  RESEARCH_BACKTEST_WORKER_ENTRYPOINT,
+  RESEARCH_BACKTEST_ACTIVATION_PROOF_REF,
+  RESEARCH_BACKTEST_PARAMETERS,
+  RESEARCH_BACKTEST_SCHEMA_DIGEST,
+  RESEARCH_BACKTEST_TOOL_SPEC,
+  TOOL_PRICING_ANALYTICS,
+  PRICING_ANALYTICS_TOOL_VERSION,
+  PRICING_ANALYTICS_TOOL_ALIASES,
+  PRICING_ANALYTICS_UNDERLYING_OSS,
+  PRICING_ANALYTICS_WORKER_ENTRYPOINT,
+  PRICING_ANALYTICS_ACTIVATION_PROOF_REF,
+  PRICING_ANALYTICS_PARAMETERS,
+  PRICING_ANALYTICS_SCHEMA_DIGEST,
+  PRICING_ANALYTICS_TOOL_SPEC,
+  ENV_RESEARCH_BACKTEST_ENABLED,
+  ENV_PRICING_ANALYTICS_ENABLED,
+  RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
+  DEFERRED_RESEARCH_WORKERS,
+  STUB_RESEARCH_WORKERS,
+  FORBIDDEN_RESEARCH_CAPABILITY_MARKERS,
+  FORBIDDEN_RESEARCH_MUTATION_KEYS,
+  FORBIDDEN_RESEARCH_PARAM_KEYS,
+  computeResearchAuthoritySchemaDigest,
+  normalizeResearchAuthorityToolName,
+  isForbiddenResearchCapabilityName,
+  findForbiddenResearchParamKey,
+  classifyResearchAuthorityToolTarget,
+  createResearchAuthorityMcpServer,
+  serveResearchAuthorityMcpStdio,
+  probeResearchAuthorityMcp,
+  type ResearchAuthorityMcpConfig,
+  type ResearchAuthorityHostContext,
+  type ResearchAuthorityMcpDeps,
+  type ResearchAuthorityJsonRpcRequest,
+  type ResearchAuthorityJsonRpcResponse,
+} from "./research_authority_mcp.js";
+
+const TOOL_QUANT_DIAGNOSTICS = "quant_research_run_diagnostics";
+const TOOL_QUANT_DIAGNOSTICS_ALIAS = "quant_research.run_diagnostics";
+
+const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
+  [TOOL_MARKET_DATA_SNAPSHOT_ALIAS]: TOOL_MARKET_DATA_SNAPSHOT,
+  [TOOL_QUANT_DIAGNOSTICS_ALIAS]: TOOL_QUANT_DIAGNOSTICS,
+  ...RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
+};
+
+function normalizeDynamicToolName(raw: string): string {
+  return CANONICAL_DYNAMIC_TOOL_ALIASES[raw] ?? raw;
+}
+
+// Keep explicit symbol references so consumers know canonical research authority tool IDs.
+export const RESEARCH_AUTHORITY_CANONICAL_TOOLS = [
+  TOOL_RESEARCH_BACKTEST,
+  TOOL_PRICING_ANALYTICS,
+] as const;
 
 export const PLUGIN_ID = "pantheon-persona-tools";
 export const TOOL_RECALL = "persona_memory_recall";
@@ -131,6 +202,30 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "owner_approval_required",
   "cursor_binding_mismatch",
   "read_only_violation",
+  "activation_deferred",
+  "stub_worker_forbidden",
+  "forbidden_capability",
+  "research_worker_connector_disabled",
+  "research_backtest_connector_disabled",
+  "quantlib_pricing_connector_disabled",
+  "research_backtest_unconfigured",
+  "quantlib_pricing_unconfigured",
+  "research_authority_broker_unconfigured",
+  "strategy_spec_not_approved",
+  "strategy_spec_checksum_mismatch",
+  "strategy_spec_tenant_mismatch",
+  "approval_decision_required",
+  "exploratory_cannot_enter_formal_experiment",
+  "sample_dataset_forbidden",
+  "asset_scope_denied",
+  "market_scope_denied",
+  "sandbox_isolation_unavailable",
+  "worker_timeout",
+  "output_limit_exceeded",
+  "worker_canceled",
+  "idempotency_conflict",
+  "unknown_worker",
+  "missing_owner_receipt",
 ]);
 
 const NON_PERSONA_AGENT_REASONS = new Set([
@@ -814,7 +909,7 @@ export function createPlugin(deps: PluginDeps = {}) {
             // dynamically granted tools in known.tools, and any non-Pantheon tool on a cold
             // llm_input-observed Persona session (first call, cache clear, or post-restart)
             // always verify live owner/purpose/revocation authority through /authorize.
-            const canonicalTool = tool === TOOL_MARKET_DATA_SNAPSHOT_ALIAS ? TOOL_MARKET_DATA_SNAPSHOT : tool;
+            const canonicalTool = normalizeDynamicToolName(tool);
             const isDynamicGrantedTool = Boolean(known && (known.tools.has(tool) || known.tools.has(canonicalTool)));
             const isColdObservedPersona = !known && isObservedPersona;
             if (isNativeGoverned || isDynamicGrantedTool || isColdObservedPersona) {
@@ -892,7 +987,11 @@ export function createPlugin(deps: PluginDeps = {}) {
                   reason === "server_identity_mismatch" ||
                   reason === "tool_version_mismatch" ||
                   reason === "owner_approval_required" ||
-                  reason === "market_data_connector_disabled";
+                  reason === "market_data_connector_disabled" ||
+                  reason === "research_worker_connector_disabled" ||
+                  reason === "research_backtest_connector_disabled" ||
+                  reason === "quantlib_pricing_connector_disabled" ||
+                  reason === "activation_deferred";
                 if (SINGLE_TOOL_DENIAL_REASONS.has(reason) && (known || tool === "read") && (evictsToolFromCache || tool === "read")) {
                   const nextTools = known ? [...known.tools].filter((t) => t !== tool && t !== canonicalTool) : [];
                   const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];
