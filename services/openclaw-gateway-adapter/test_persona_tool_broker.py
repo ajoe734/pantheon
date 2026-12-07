@@ -6242,3 +6242,254 @@ def test_p1a_broker_tool_capability_request_validation_and_purpose_isolation(tmp
     rec = broker.run_record(run["run_ref"])
     assert rec is not None and len(rec["proposals"]) == 1
     assert rec["proposals"][0]["kind"] == "tool_capability_request"
+
+
+def test_p1b_broker_child_session_revocation_kill_switch_and_version_pin(tmp_path, monkeypatch):
+    """P1-B Step 4/5: new session uses granted tool on matching revision, old/child/new sessions all fail closed on revoke & kill switch."""
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+        build_governed_persona_tool_profile,
+    )
+    from persona_tool_broker import (
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        PERSONA_MEMORY_RECALL_TOOL,
+        PERSONA_MENTAL_MODEL_READ_TOOL,
+        PERSONA_PROPOSAL_TOOL,
+        PURPOSE_DAILY_CYCLE,
+    )
+
+    child_id = "persona-child-p1b"
+    rev_v2 = "ptp-alpha-r2:112233445566"
+    granted_profile = build_governed_persona_tool_profile(extra_granted_tools=["tool_search", "tool_describe"])
+    state = {
+        "revoked": False,
+        "gw_tool_version": "2026.7.1",
+    }
+
+    def agent_lookup(aid: str):
+        if aid == ALPHA:
+            return {
+                "id": ALPHA,
+                "tenant_id": "tenant-a",
+                "profile_revision": rev_v2,
+                "tools": granted_profile,
+                "pantheon_tool_grants": {
+                    "tool_search": {"governance_decision_id": "toolcap-1", "tool_version": "2026.7.1"},
+                    "tool_describe": {"governance_decision_id": "toolcap-1", "tool_version": "2026.7.1"},
+                },
+            }
+        if aid == child_id:
+            return {
+                "id": child_id,
+                "tenant_id": "tenant-a",
+                "tools": PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+            }
+        return None
+
+    def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id=None):
+        eff = [
+            "read",
+            PERSONA_MEMORY_RECALL_TOOL,
+            PERSONA_MENTAL_MODEL_READ_TOOL,
+            PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+            PERSONA_PROPOSAL_TOOL,
+        ]
+        revoked_tools: list[str] = []
+        if snapshot_id == "snap-r2" and not state["revoked"]:
+            eff.extend(["tool_search", "tool_describe"])
+        elif snapshot_id == "snap-r2" and state["revoked"]:
+            revoked_tools.extend(["tool_search", "tool_describe"])
+        return {
+            "persona_id": persona_id,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": run_purpose,
+            "snapshot_id": snapshot_id or "snap-r2",
+            "profile_revision": rev_v2 if snapshot_id == "snap-r2" else "ptp-alpha-r1:000000000000",
+            "effective_tools": eff,
+            "revoked_tools": revoked_tools,
+            "tool_pins": {
+                "tool_search": {
+                    "tool_version": "2026.7.1",
+                    "schema_digest": "sha256:" + "a" * 64,
+                    "server_id": "openclaw-gateway-core",
+                }
+            },
+        }
+
+    def gateway_catalog_get(persona_id: str, *, session_key: str):
+        return {
+            "status": "ok",
+            "runner": "embedded",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:gw",
+            "tools": [
+                {
+                    "name": "tool_search",
+                    "version": state["gw_tool_version"],
+                    "server_id": "openclaw-gateway-core",
+                    "schema_digest": "sha256:" + "a" * 64,
+                },
+            ],
+        }
+
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="tok", state_path=str(tmp_path / "p1b.sqlite")),
+        agent_lookup=agent_lookup,
+        memory_get=lambda *a, **kw: {},
+        capability_get=capability_get,
+        gateway_catalog_get=gateway_catalog_get,
+    )
+    auth = "Bearer tok"
+
+    # 1. Old session (bound to snap-r1) does NOT receive tool_search.
+    old_run = broker.register_run(
+        ALPHA, PURPOSE_DAILY_CYCLE, "u-old", tenant_id="tenant-a", snapshot_id="snap-r1",
+    )
+    old_try = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": ALPHA,
+            "run_id": "r-old",
+            "session_key": f"agent:{ALPHA}:openai-user:u-old",
+            "params": {"query": "events"},
+        },
+    )
+    assert old_try.status_code == 403 and old_try.body["reason"] == "tool_not_authorized_by_owner"
+
+    # 2. New session (bound to snap-r2) succeeds on matching revision and grant.
+    new_run = broker.register_run(
+        ALPHA, PURPOSE_DAILY_CYCLE, "u-new", tenant_id="tenant-a", snapshot_id="snap-r2",
+    )
+    new_try = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": ALPHA,
+            "run_id": "r-new",
+            "session_key": f"agent:{ALPHA}:openai-user:u-new",
+            "params": {"query": "events"},
+        },
+    )
+    assert new_try.status_code == 200
+    assert new_try.body["allowed"] is True
+    assert new_try.body["profile_revision"] == rev_v2
+
+    # 3. Registered child session linked to parent succeeds while grant is active.
+    broker.register_child_delegation(
+        new_run["run_ref"],
+        child_agent_id=child_id,
+        child_run_id="cr-1",
+        case_ref="case-1",
+    )
+    broker.register_run(
+        child_id,
+        "research_child",
+        "u-child",
+        tenant_id="tenant-a",
+        parent_persona_id=ALPHA,
+        parent_run_ref=new_run["run_ref"],
+        parent_snapshot_id="snap-r2",
+        child_run_id="cr-1",
+    )
+    child_ok = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": child_id,
+            "run_id": "r-child",
+            "session_key": f"agent:{child_id}:openai-user:u-child",
+            "params": {"query": "events"},
+        },
+    )
+    assert child_ok.status_code == 200 and child_ok.body["allowed"] is True
+
+    # 4. Version pin mismatch in capability_snapshot degrades tool_search fail-closed.
+    state["gw_tool_version"] = "2026.9.0-drifted"
+    snap_auth = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+            "agent_id": ALPHA,
+            "run_id": "r-new",
+            "session_key": f"agent:{ALPHA}:openai-user:u-new",
+            "tool_call_id": "tc-snap-1",
+            "params": {},
+        },
+    )
+    assert snap_auth.status_code == 200
+    snap_call = broker.handle(
+        authorization=auth,
+        authorize_only=False,
+        body={
+            "tool": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+            "agent_id": ALPHA,
+            "run_id": "r-new",
+            "session_key": f"agent:{ALPHA}:openai-user:u-new",
+            "tool_call_id": "tc-snap-1",
+            "params": {},
+        },
+    )
+    assert snap_call.status_code == 200
+    assert "tool_version_mismatch:tool_search" in snap_call.body["result"]["degraded_reasons"]
+    state["gw_tool_version"] = "2026.7.1"
+
+    # 5. Kill switch blocks dynamic tool_search immediately across sessions.
+    monkeypatch.setenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "true")
+    ks_try = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": ALPHA,
+            "run_id": "r-new",
+            "session_key": f"agent:{ALPHA}:openai-user:u-new",
+            "params": {"query": "events"},
+        },
+    )
+    assert ks_try.status_code == 403 and ks_try.body["reason"] == "capability_grant_kill_switch"
+    monkeypatch.delenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", raising=False)
+
+    # 6. Revoke in owner -> old session, child session, AND a brand-new session are ALL denied!
+    state["revoked"] = True
+    for aid, skey, rid in (
+        (ALPHA, f"agent:{ALPHA}:openai-user:u-new", "r-new"),
+        (child_id, f"agent:{child_id}:openai-user:u-child", "r-child"),
+    ):
+        denied = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={
+                "tool": "tool_search",
+                "agent_id": aid,
+                "run_id": rid,
+                "session_key": skey,
+                "params": {"query": "events"},
+            },
+        )
+        assert denied.status_code == 403 and denied.body["reason"] == "capability_access_revoked"
+    # Restart broker against same SQLite state -> child & parent remain denied!
+    broker_restarted = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="tok", state_path=str(tmp_path / "p1b.sqlite")),
+        agent_lookup=agent_lookup,
+        memory_get=lambda *a, **kw: {},
+        capability_get=capability_get,
+        gateway_catalog_get=gateway_catalog_get,
+    )
+    child_after_restart = broker_restarted.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": child_id,
+            "run_id": "r-child",
+            "session_key": f"agent:{child_id}:openai-user:u-child",
+            "params": {"query": "events"},
+        },
+    )
+    assert child_after_restart.status_code == 403 and child_after_restart.body["reason"] == "capability_access_revoked"

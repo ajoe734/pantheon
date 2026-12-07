@@ -657,6 +657,62 @@ class PersistentToolCapabilityRequestOwner:
         committed, latest = self.records.compare_and_set(current["request_id"], current, updated)
         return copy.deepcopy(updated if committed else (latest or self.records.get(current["request_id"])))
 
+    def record_apply_transition(
+        self,
+        *,
+        request_id: str,
+        status: str,
+        actor_id: str,
+        applied_revision_id: str | None = None,
+        effective_snapshot_id: str | None = None,
+        profile_changed: bool | None = None,
+        apply_last_error: str | None = None,
+        governance_decision_state: str | None = None,
+        governance_rationale: str | None = None,
+        persona_summary: str | None = None,
+    ) -> dict[str, Any] | None:
+        """CAS-update request lifecycle status during P1-B apply, sync/effective, apply_failed, or revoke."""
+        for _ in range(5):
+            current = self.records.get(request_id)
+            if not isinstance(current, Mapping):
+                return None
+            cur_dict = dict(current)
+            now_iso = _utc_now(self.now)
+            audit = list(cur_dict.get("audit") or [])
+            audit.append({
+                "action": f"profile_{status}",
+                "actor_id": actor_id,
+                "at": now_iso,
+                **({"applied_revision_id": applied_revision_id} if applied_revision_id else {}),
+                **({"effective_snapshot_id": effective_snapshot_id} if effective_snapshot_id else {}),
+                **({"apply_last_error": apply_last_error} if apply_last_error else {}),
+            })
+            changes: dict[str, Any] = {
+                "status": status,
+                "updated_at": now_iso,
+                "audit": audit[-50:],
+            }
+            if applied_revision_id is not None:
+                changes["applied_revision_id"] = applied_revision_id
+            if effective_snapshot_id is not None:
+                changes["effective_snapshot_id"] = effective_snapshot_id
+            if profile_changed is not None:
+                changes["profile_changed"] = bool(profile_changed)
+            changes["apply_last_error"] = apply_last_error
+            if governance_decision_state is not None:
+                changes["governance_decision_state"] = governance_decision_state
+            if governance_rationale is not None:
+                changes["governance_rationale"] = governance_rationale
+            if persona_summary is not None:
+                changes["persona_summary"] = persona_summary
+            updated = {**cur_dict, **changes}
+            committed, latest = self.records.compare_and_set(request_id, cur_dict, updated)
+            if committed:
+                return copy.deepcopy(updated)
+            if latest is None:
+                return None
+        return None
+
     def submit(
         self,
         *,

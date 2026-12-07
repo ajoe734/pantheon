@@ -22,6 +22,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -275,6 +276,16 @@ _FORBIDDEN_TOOL_MARKERS = (
     "order", "broker", "capital", "lifecycle", "runtime", "bind", "promote",
     "trade", "exec", "write", "edit", "patch", "process", "cron", "deploy",
 )
+_FORBIDDEN_TOOL_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"shell|exec|bash|sh|process|write|edit|apply_patch|patch|browser|web_fetch|web_search|cron|"
+    r"secret|secrets|token|credential|credentials|admin|administrator|"
+    r"order|orders|place_order|submit_order|trade|trading|broker|capital|capital_pool|"
+    r"capital_binding|runtime_binding|runtimebinding|lifecycle|lifecycle_promote|promote|deploy|"
+    r"live_execute|kill_switch|sandbox_escape|profile_patch"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
 _PERSONA_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS))
 _PERSONA_NATIVE_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS, *NATIVE_PERSONA_GOVERNED_TOOLS))
 _PERSONA_REQUIRED_DENY = frozenset(PERSONA_AGENT_TOOL_PROFILE["deny"])
@@ -282,6 +293,30 @@ _PERSONA_RESEARCH_READONLY_ALLOWED_TOOLS = frozenset(PERSONA_RESEARCH_READONLY_B
 _PERSONA_RESEARCH_READONLY_REQUIRED_DENY = frozenset(PERSONA_RESEARCH_READONLY_TOOL_PROFILE["deny"])
 _PERSONA_RESEARCH_CHILD_ALLOWED_SET = frozenset(PERSONA_RESEARCH_CHILD_ALLOWED_TOOLS)
 _PERSONA_RESEARCH_CHILD_REQUIRED_DENY = frozenset(PERSONA_RESEARCH_CHILD_TOOL_PROFILE["deny"])
+
+
+def is_forbidden_persona_tool(name: str) -> bool:
+    """True when a tool name touches shell/secrets/admin/trading/capital/runtime-binding or required deny."""
+    clean = str(name or "").strip()
+    if not clean:
+        return True
+    if clean in _PERSONA_REQUIRED_DENY:
+        return True
+    return bool(_FORBIDDEN_TOOL_TOKEN_RE.search(clean))
+
+
+def persona_tool_profile_config_digest(profile: Mapping[str, Any]) -> str:
+    """Return a deterministic SHA-256 hex digest of a normalized tool profile."""
+    allow = sorted(str(item) for item in profile.get("allow") or [])
+    deny = sorted(str(item) for item in profile.get("deny") or [])
+    exec_policy = dict(profile.get("exec")) if isinstance(profile.get("exec"), Mapping) else {}
+    tool_search = dict(profile.get("toolSearch")) if isinstance(profile.get("toolSearch"), Mapping) else None
+    payload: Dict[str, Any] = {"allow": allow, "deny": deny, "exec": exec_policy}
+    if tool_search is not None:
+        payload["toolSearch"] = tool_search
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def _is_research_readonly_profile_shape(allow: Sequence[str], deny: Sequence[str]) -> bool:
@@ -339,10 +374,12 @@ def assert_persona_agent_tool_profile(
     *,
     allow_legacy: bool = False,
     allow_native: bool = True,
+    extra_allowed_tools: Optional[Sequence[str]] = None,
 ) -> None:
     """Fail closed unless the profile allows only `read` plus the governed brokered
     Pantheon tools (and optional P0-A verified embedded native Tool Search/subagent
-    tools when ``allow_native=True``) and keeps every deny and the exec lock.
+    tools when ``allow_native=True``, plus explicitly Governance-granted safe tools
+    when ``extra_allowed_tools`` is supplied) and keeps every deny and the exec lock.
 
     With ``allow_legacy=True`` (used during rolling upgrade before agents re-sync),
     an already-synced 3-tool profile lacking ``persona_capability_snapshot`` is
@@ -352,7 +389,12 @@ def assert_persona_agent_tool_profile(
     allow = [str(item) for item in profile.get("allow") or []]
     if len(set(allow)) != len(allow):
         raise ValueError("persona_agent_tool_profile_duplicate_tool")
-    permitted = _PERSONA_NATIVE_ALLOWED_TOOLS if allow_native else _PERSONA_ALLOWED_TOOLS
+    permitted = set(_PERSONA_NATIVE_ALLOWED_TOOLS if allow_native else _PERSONA_ALLOWED_TOOLS)
+    for extra in extra_allowed_tools or ():
+        clean = str(extra or "").strip()
+        if not clean or is_forbidden_persona_tool(clean):
+            raise ValueError(f"persona_agent_tool_profile_forbidden_tool:{clean or 'empty'}")
+        permitted.add(clean)
     for tool in allow:
         if tool not in permitted:
             raise ValueError(f"persona_agent_tool_profile_forbidden_tool:{tool}")
@@ -375,6 +417,36 @@ def assert_persona_agent_tool_profile(
     if tool_search is not None:
         if not isinstance(tool_search, Mapping) or tool_search.get("mode") not in {"tools", "directory"}:
             raise ValueError("persona_agent_tool_profile_invalid_tool_search_mode")
+
+
+def build_governed_persona_tool_profile(
+    *,
+    extra_granted_tools: Optional[Sequence[str]] = None,
+    enable_native_search_and_subagent: bool = False,
+) -> Dict[str, Any]:
+    """Build and validate a governed ordinary persona tool profile with explicit Governance grants."""
+    base = PERSONA_NATIVE_AGENT_TOOL_PROFILE if enable_native_search_and_subagent else PERSONA_AGENT_TOOL_PROFILE
+    allow: List[str] = list(base["allow"])
+    extras: List[str] = []
+    for raw in extra_granted_tools or ():
+        clean = str(raw or "").strip()
+        if not clean:
+            continue
+        if is_forbidden_persona_tool(clean):
+            raise ValueError(f"persona_agent_tool_profile_forbidden_tool:{clean}")
+        if clean not in allow:
+            allow.append(clean)
+        if clean not in _PERSONA_NATIVE_ALLOWED_TOOLS:
+            extras.append(clean)
+    profile: Dict[str, Any] = {
+        "allow": allow,
+        "deny": list(PERSONA_AGENT_TOOL_PROFILE["deny"]),
+        "exec": {"security": "deny", "ask": "always"},
+    }
+    if any(t in NATIVE_TOOL_SEARCH_TOOLS for t in allow):
+        profile["toolSearch"] = {"mode": "tools"}
+    assert_persona_agent_tool_profile(profile, allow_native=True, extra_allowed_tools=extras)
+    return profile
 
 
 def assert_persona_research_child_tool_profile(profile: Mapping[str, Any]) -> None:
@@ -1062,3 +1134,128 @@ def _try_materialize_memory(
         })
         return
     report.memory_materialized.append(spec.persona_id)
+
+
+def readback_agent_tool_profile(
+    runner: Optional[CliRunner],
+    persona_id: str,
+) -> Dict[str, Any]:
+    """Read back a persona agent's persisted tool profile and revision from Gateway agents.list."""
+    run = runner or _default_runner
+    clean_id = str(persona_id or "").strip()
+    if not clean_id:
+        raise ValueError("persona_id_required")
+    with agent_registry_lock():
+        proc = run(["openclaw", "config", "get", "agents.list", "--json"])
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"gateway_readback_failed:{(proc.stderr or proc.stdout or 'config_get_failed')[:200]}"
+            )
+        try:
+            agents = json.loads((proc.stdout or "").strip())
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("gateway_readback_invalid_json") from exc
+        if not isinstance(agents, list):
+            raise RuntimeError("gateway_readback_not_list")
+        target = next(
+            (
+                item
+                for item in agents
+                if isinstance(item, Mapping) and str(item.get("id") or "") == clean_id
+            ),
+            None,
+        )
+        if target is None:
+            raise RuntimeError(f"gateway_readback_agent_missing:{clean_id}")
+        tools = target.get("tools")
+        if not isinstance(tools, Mapping):
+            raise RuntimeError(f"gateway_readback_tools_missing:{clean_id}")
+        tools_copy = json.loads(json.dumps(dict(tools)))
+        grants = (
+            json.loads(json.dumps(dict(target.get("pantheon_tool_grants"))))
+            if isinstance(target.get("pantheon_tool_grants"), Mapping)
+            else {}
+        )
+        return {
+            "agent_id": clean_id,
+            "tenant_id": str(target.get("tenant_id") or "").strip() or None,
+            "profile_revision": str(target.get("profile_revision") or "").strip() or persona_tool_profile_revision(tools_copy),
+            "computed_revision": persona_tool_profile_revision(tools_copy),
+            "config_digest": persona_tool_profile_config_digest(tools_copy),
+            "tools": tools_copy,
+            "pantheon_tool_grants": grants,
+        }
+
+
+def sync_and_verify_persona_tool_profile(
+    persona: Mapping[str, Any],
+    *,
+    tool_profile: Mapping[str, Any],
+    expected_revision: str,
+    tenant_id: str,
+    tool_grants: Optional[Mapping[str, Any]] = None,
+    runner: Optional[CliRunner] = None,
+    soul_writer: Optional[SoulWriter] = None,
+    memory_materializer: Optional[MemoryMaterializer] = None,
+    route_policy_resolver: Optional[Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """Atomically sync a governed persona tool profile under agent_registry_lock and read back config truth."""
+    pid = _persona_id(persona)
+    clean_tenant = str(tenant_id or "").strip()
+    clean_rev = str(expected_revision or "").strip()
+    if not pid or not clean_tenant or not clean_rev:
+        raise ValueError("persona_id, tenant_id, and expected_revision are required")
+    grants_dict = json.loads(json.dumps(dict(tool_grants or {})))
+    extra_tools = [
+        t for t in (tool_profile.get("allow") or [])
+        if str(t) not in _PERSONA_NATIVE_ALLOWED_TOOLS
+    ]
+    assert_persona_agent_tool_profile(
+        tool_profile,
+        allow_native=True,
+        extra_allowed_tools=extra_tools,
+    )
+    runtime_policy: Dict[str, Any] = {
+        "tools": json.loads(json.dumps(dict(tool_profile))),
+        "profile_revision": clean_rev,
+        "tenant_id": clean_tenant,
+        "pantheon_tool_grants": grants_dict,
+    }
+    run = runner or _default_runner
+    with agent_registry_lock():
+        report = _sync_persona_agents_locked(
+            [persona],
+            runner=run,
+            soul_writer=soul_writer,
+            memory_materializer=memory_materializer,
+            route_policy_resolver=route_policy_resolver,
+            runtime_policy=runtime_policy,
+            profile_scope="ordinary",
+        )
+        agent_failures = [
+            item for item in report.failed
+            if not str(item.get("error") or "").startswith("memory_materialization_failed")
+        ]
+        if agent_failures:
+            raise RuntimeError(f"gateway_sync_failed:{agent_failures[0].get('error', 'unknown')}")
+        readback = readback_agent_tool_profile(run, pid)
+        desired_digest = persona_tool_profile_config_digest(tool_profile)
+        if readback["config_digest"] != desired_digest:
+            raise RuntimeError("gateway_readback_profile_digest_mismatch")
+        if readback["profile_revision"] != clean_rev:
+            raise RuntimeError("gateway_readback_revision_mismatch")
+        if readback["tenant_id"] != clean_tenant:
+            raise RuntimeError("gateway_readback_tenant_mismatch")
+        if readback["pantheon_tool_grants"] != grants_dict:
+            raise RuntimeError("gateway_readback_grants_mismatch")
+        return {
+            "verified": True,
+            "agent_id": pid,
+            "tenant_id": clean_tenant,
+            "profile_revision": readback["profile_revision"],
+            "config_digest": readback["config_digest"],
+            "allowed_tools": sorted(str(t) for t in (readback["tools"].get("allow") or [])),
+            "denied_tools": sorted(str(t) for t in (readback["tools"].get("deny") or [])),
+            "pantheon_tool_grants": readback["pantheon_tool_grants"],
+            "sync_report": report.to_dict(),
+        }

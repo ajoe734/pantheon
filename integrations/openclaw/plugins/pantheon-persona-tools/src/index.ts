@@ -55,6 +55,7 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "tool_not_authorized_by_owner",
   "schema_digest_mismatch",
   "server_identity_mismatch",
+  "tool_version_mismatch",
   "invalid_parameters",
   "snapshot_binding_mismatch",
   "invalid_cursor",
@@ -746,8 +747,9 @@ export function createPlugin(deps: PluginDeps = {}) {
               (!sessionKey && aKey && observedPersonaAgents.has(aKey)) ||
                 (!agentId && sKey && observedPersonaSessionKeys.has(sKey)),
             );
+            const isObservedPersona = isObservedPersonaSession || isMissingIdentityForObservedPersona;
             const isNativeGoverned = NATIVE_GOVERNED_TOOLS.has(tool);
-            if (!known && !(isNativeGoverned && (isObservedPersonaSession || isMissingIdentityForObservedPersona))) {
+            if (!known && !isObservedPersona) {
               return undefined;
             }
             // Revocation, expiry, or owner/broker outage denials persist until trusted
@@ -758,11 +760,13 @@ export function createPlugin(deps: PluginDeps = {}) {
                 blockReason: `persona session denied (${known.deniedReason}): tool ${tool} is blocked until reauthorized`,
               };
             }
-            // Native governed tools (read, native Tool Search, native subagent spawn/yield)
-            // on known or llm_input-observed persona runs always verify current owner/purpose
-            // authority through /authorize so concurrent daily_cycle vs panel_interpretation
-            // sessions never cross-contaminate across cold or warm caches.
-            if (isNativeGoverned) {
+            // Native governed tools (read, native Tool Search, native subagent spawn/yield),
+            // dynamically granted tools in known.tools, and any non-Pantheon tool on a cold
+            // llm_input-observed Persona session (first call, cache clear, or post-restart)
+            // always verify live owner/purpose/revocation authority through /authorize.
+            const isDynamicGrantedTool = Boolean(known && known.tools.has(tool));
+            const isColdObservedPersona = !known && isObservedPersona;
+            if (isNativeGoverned || isDynamicGrantedTool || isColdObservedPersona) {
               if (tool === "read" && known && !known.allowNativeRead) {
                 return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
               }
@@ -819,6 +823,9 @@ export function createPlugin(deps: PluginDeps = {}) {
                 if (NATIVE_DYNAMIC_AUTH_TOOLS.has(tool) && !allowedNativeTools.includes(tool)) {
                   return { block: true, blockReason: `tool ${tool} is not allowed for this persona session` };
                 }
+                if (!isNativeGoverned && !allowedTools.includes(tool)) {
+                  return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
+                }
                 return undefined;
               } catch (error) {
                 const reason = recordSessionDenialFromError(agentId, sessionKey, error);
@@ -826,12 +833,13 @@ export function createPlugin(deps: PluginDeps = {}) {
                   clearObservedNonPersona(agentId, sessionKey);
                   return undefined;
                 }
-                if (SINGLE_TOOL_DENIAL_REASONS.has(reason)) {
+                if (SINGLE_TOOL_DENIAL_REASONS.has(reason) && (known || tool === "read")) {
+                  const nextTools = known ? [...known.tools].filter((t) => t !== tool) : [];
                   const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];
                   rememberSessionTools(
                     agentId,
                     sessionKey,
-                    known ? [...known.tools] : [],
+                    nextTools,
                     known?.purpose,
                     tool === "read" ? false : known?.allowNativeRead,
                     nextNative,
