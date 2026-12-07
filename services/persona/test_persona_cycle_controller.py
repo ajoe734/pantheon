@@ -4359,3 +4359,221 @@ def test_evaluate_participant_action_capability_consolidates_research_readonly_a
     assert revoked_bound_not_revived["executable"] is False
     assert revoked_bound_not_revived["snapshot_id"] == "cap-ro-revoked"
     assert revoked_bound_not_revived["current_snapshot_id"] == "cap-ro-shared-1"
+
+
+def test_tool_dev_a_controller_gap_classification_scoped_readback_and_boundary(tmp_path):
+    """TOOL-DEV-A: controller classifies 7 gaps, reads back scoped receipts after restart,
+    rejects cross-tenant/forged receipts, preserves revoked status, and keeps product free of bridge signing."""
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from services.persona import persona_cycle_controller as pcc
+
+    # 1. Product runtime boundary: persona_cycle_controller MUST NOT import development_bridge or supervisor.
+    src_path = Path(pcc.__file__).resolve()
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    imported_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_names.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_names.add(node.module)
+    for forbidden in ("development_bridge", "dev_bridge_signer", "dev_bridge_inbox", "supervisor"):
+        assert not any(forbidden in mod for mod in imported_names), f"forbidden product import: {forbidden}"
+
+    # 2. _execute_tool_capability_request attaches canonical 7-gap classification without mutating profile.
+    captured_records: list[dict] = []
+
+    class _FakeOwners:
+        def submit_tool_capability_request(self, persona, payload, *, idempotency_key):
+            rec = {
+                "request_id": f"tcr-{len(captured_records) + 1}",
+                "version": 1,
+                "tenant_id": persona["tenant_id"],
+                "persona_id": persona["persona_id"],
+                "content_digest": "d" * 64,
+                "status": "under_review",
+                "governance_decision_id": f"toolcap-{len(captured_records) + 1}",
+                "governance_decision_state": "proposed",
+                "governance_delivery_status": "submitted",
+                "profile_revision_at_submit": "rev-base-1",
+                "profile_changed": False,
+                "request": payload["request"],
+            }
+            captured_records.append(rec)
+            return rec
+
+    controller = pcc.PersonaCycleController(
+        registrar=None,  # type: ignore[arg-type]
+        owners=_FakeOwners(),
+        store_path=tmp_path / "ooda_packets.jsonl",
+    )
+    ordinary = {
+        "persona_id": "persona-alpha",
+        "tenant_id": "tenant-alpha",
+        "lifecycle_state": "paper_owner",
+        "status": "active",
+        "metadata": {"profile_revision": "rev-base-1"},
+    }
+
+    for gap_type, expected_eligible, expected_owner, expected_ingress in (
+        ("existing_tool_permission", False, "governance_persona_profile_owner", "not_applicable"),
+        ("worker_activation", False, "oss_worker_activation_owner", "not_applicable"),
+        ("source_or_entitlement_gap", False, "source_data_owner", "not_applicable"),
+        ("one_off_research_compute", False, "existing_sandbox_oss_adapter", "not_applicable"),
+        ("missing_mcp_facade", True, "research_worker_gateway_owner", "pending_governance_approval"),
+        ("adapter_gap", True, "existing_adapter_owner", "pending_governance_approval"),
+        ("underlying_oss_gap", True, "research_oss_owner", "pending_governance_approval"),
+    ):
+        proposal = SimpleNamespace(
+            kind="tool_capability_request",
+            reason="Bounded research tool gap",
+            evidence_refs=["casefile:cf-1"],
+            case_file_item_ids=["item-1"],
+            parameters={
+                "capability_gap_type": gap_type,
+                "research_question": "Test gap routing",
+                "requested_operation": f"research.op_{gap_type}",
+                "capability_tags": ["research"],
+                "why_existing_insufficient": "Not exposed in session",
+                "expected_input": "snapshot_ref",
+                "expected_output": "artifact_ref",
+                "data_classes": ["market_ohlcv"],
+                "min_data_scope": "TWSE 60d read_only",
+                "read_write_behavior": "read_only",
+                "budget": {"max_calls_per_run": 2, "max_latency_seconds": 30, "cost_cap_note": "bounded"},
+                "acceptance_cases": ["positive case", "negative case"],
+                "existing_adapter_ref": "services/research/adapters/statsmodels_adapter.py",
+                "underlying_oss_candidate": "statsmodels",
+                "alternatives": ["checked existing catalog"],
+            },
+        )
+        res = controller._execute_tool_capability_request(
+            ordinary,
+            {},
+            {"packet_id": "pkt-1"},
+            proposal,
+            0,
+            {"case_file_id": "cf-1"},
+            {"run_ref": "run-1"},
+        )
+        assert res["status"] == "capability_request_recorded"
+        assert res["engineering_eligible"] is expected_eligible
+        assert res["target_owner"] == expected_owner
+        assert res["engineering_ingress"] == expected_ingress
+        assert res["profile_changed"] is False
+
+    # 3. Scoped readback: rejects forged/cross-tenant receipts, preserves revoked status, and denies Consultation.
+    stored_rows = [
+        {
+            "request_id": "tcr-admitted",
+            "version": 1,
+            "tenant_id": "tenant-alpha",
+            "persona_id": "persona-alpha",
+            "content_digest": "a" * 64,
+            "status": "approved",
+            "case_file_id": "cf-alpha-1",
+            "governance_decision_id": "toolcap-1",
+            "governance_decision_state": "decided",
+            "persona_summary": "Approved thin wrapper",
+            "profile_changed": False,
+            "request": {"capability_gap_type": "missing_mcp_facade"},
+        },
+        {
+            "request_id": "tcr-revoked",
+            "version": 1,
+            "tenant_id": "tenant-alpha",
+            "persona_id": "persona-alpha",
+            "content_digest": "b" * 64,
+            "status": "revoked",
+            "case_file_id": "cf-alpha-2",
+            "governance_decision_id": "toolcap-2",
+            "governance_decision_state": "revoked",
+            "persona_summary": "Approval revoked",
+            "profile_changed": False,
+            "request": {"capability_gap_type": "adapter_gap"},
+        },
+        # Foreign tenant row injected to test defense-in-depth filtering.
+        {
+            "request_id": "tcr-foreign",
+            "version": 1,
+            "tenant_id": "tenant-beta",
+            "persona_id": "persona-alpha",
+            "content_digest": "c" * 64,
+            "status": "approved",
+            "request": {"capability_gap_type": "missing_mcp_facade"},
+        },
+    ]
+
+    class _FakeReqOwner:
+        def list_for_persona(self, *, persona_id, tenant_id, limit=20):
+            return list(stored_rows)
+
+    def _receipt_reader(*, tenant_id, persona_id, request_id, version):
+        if request_id == "tcr-admitted":
+            return {
+                "tenant_id": tenant_id,
+                "persona_id": persona_id,
+                "request_id": request_id,
+                "version": version,
+                "content_digest": "a" * 64,
+                "routing_outcome": "admitted_engineering_task",
+                "target_owner": "research_worker_gateway_owner",
+                "engineering_task_id": "PERSONA-TOOL-GAP-1234567890-V1",
+                "engineering_task_status": "todo",
+                "profile_changed": False,
+                "recorded_at": "2026-12-07T12:00:00Z",
+            }
+        if request_id == "tcr-revoked":
+            # Stale admitted receipt MUST NOT downgrade revoked status!
+            return {
+                "tenant_id": tenant_id,
+                "persona_id": persona_id,
+                "request_id": request_id,
+                "version": version,
+                "content_digest": "b" * 64,
+                "routing_outcome": "admitted_engineering_task",
+                "target_owner": "existing_adapter_owner",
+                "engineering_task_id": "PERSONA-TOOL-GAP-9999999999-V1",
+                "engineering_task_status": "todo",
+                "profile_changed": False,
+            }
+        return None
+
+    owners = pcc.CycleOwners(
+        persona_owner=None,
+        pool_store=None,
+        tool_capability_request_owner=_FakeReqOwner(),
+        tool_gap_receipt_reader=_receipt_reader,
+    )
+    items = owners.observe_tool_capability_requests(ordinary)
+    assert [item["request_id"] for item in items] == ["tcr-admitted", "tcr-revoked"]
+    assert items[0]["engineering_receipt"]["routing_outcome"] == "admitted_engineering_task"
+    assert items[0]["engineering_receipt"]["engineering_task_id"] == "PERSONA-TOOL-GAP-1234567890-V1"
+    # Revoked status preserved even when receipt reader returned stale admitted state!
+    assert items[1]["status"] == "revoked"
+    assert items[1]["engineering_receipt"]["routing_outcome"] == "revoked"
+
+    # Forged receipt with profile_changed=True or wrong digest is dropped fail-closed.
+    owners_forged = pcc.CycleOwners(
+        persona_owner=None,
+        pool_store=None,
+        tool_capability_request_owner=_FakeReqOwner(),
+        tool_gap_receipt_reader=lambda *, tenant_id, persona_id, request_id, version: {
+            "tenant_id": tenant_id,
+            "persona_id": persona_id,
+            "request_id": request_id,
+            "version": version,
+            "content_digest": "wrong" * 16,
+            "routing_outcome": "admitted_engineering_task",
+            "profile_changed": False,
+        },
+    )
+    forged_items = owners_forged.observe_tool_capability_requests(ordinary)
+    assert "engineering_receipt" not in forged_items[0]
+
+    # Consultation persona is strictly deny-all.
+    consult_persona = {**ordinary, "lifecycle_state": "consultable"}
+    assert owners.observe_tool_capability_requests(consult_persona) == []
+

@@ -1277,6 +1277,7 @@ class PersonaCycleController:
                     cursor = last.get("persona_cycle", {}).get("observe_bundle", {}).get("meeting_actions", {}).get("cursors", {})
                     observe["meeting_actions"] = self.owners.observe_meeting_actions(persona, cursor)
                 self._observe_prior_lessons(persona, observe, snapshots)
+                self._observe_tool_capability_requests(persona, observe, snapshots)
                 self._observe_regime(persona, observe, cycle, packet, snapshots, run)
                 self._harness_loop().observation(persona, observe, snapshots, packet_id)
                 cycle["observe_bundle"] = observe
@@ -1720,6 +1721,9 @@ class PersonaCycleController:
         ):
             return {"status": "unavailable", "reason": "owner_receipt_binding_mismatch", "idempotency_key": idempotency_key}
 
+        from services.governance.approval_targets import classify_tool_capability_gap
+
+        classification = classify_tool_capability_gap(validated_req.capability_gap_type)
         return {
             "status": "capability_request_recorded",
             "reason": "tool_capability_request_delivered_to_owner",
@@ -1727,6 +1731,15 @@ class PersonaCycleController:
             "version": receipt.get("version", 1),
             "content_digest": receipt["content_digest"],
             "capability_gap_type": validated_req.capability_gap_type,
+            "engineering_eligible": bool(classification["engineering_eligible"]),
+            "target_owner": classification["target_owner"],
+            "route_action": classification["route_action"],
+            "expected_decision_kind": classification["expected_decision_kind"],
+            "engineering_ingress": (
+                "pending_governance_approval"
+                if classification["engineering_eligible"]
+                else "not_applicable"
+            ),
             "owner_status": receipt.get("status"),
             "governance_decision_id": receipt["governance_decision_id"],
             "governance_decision_state": receipt.get("governance_decision_state"),
@@ -1737,6 +1750,25 @@ class PersonaCycleController:
             "profile_changed": False,
             "owner_receipt_ref": f"/api/personas/{persona_id}/tool-capability-requests/{receipt['request_id']}",
         }
+
+    def _observe_tool_capability_requests(
+        self,
+        persona: Mapping[str, Any],
+        observe: dict[str, Any],
+        snapshots: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        """Read back this ordinary persona's own scoped ToolCapabilityRequest receipts (advisory, never fails cycle)."""
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return
+        reader = getattr(self.owners, "observe_tool_capability_requests", None)
+        if not callable(reader):
+            return
+        try:
+            items = reader(persona, snapshots=snapshots)
+        except Exception:
+            return
+        if isinstance(items, list) and items:
+            observe["tool_capability_requests"] = items[:20]
 
     @staticmethod
     def _observe_prior_lessons(persona, observe, snapshots) -> None:
@@ -2069,13 +2101,191 @@ class AgentEnsureError(Exception):
 class CycleOwners:
     """Fixed product-owner ports. No caller/model-selected URLs or command routes."""
     def __init__(self, persona_owner: Any, pool_store: Any, env=None, *, telemetry_reader=None, feedback_owner=None,
-                 regime_transport=None, tool_capability_request_owner=None):
+                 regime_transport=None, tool_capability_request_owner=None, tool_gap_receipt_reader=None):
         self.persona_owner, self.pool_store = persona_owner, pool_store
         self.env = os.environ if env is None else env
         self.telemetry_reader = telemetry_reader
         self.feedback_owner = feedback_owner
         self.regime_transport = regime_transport
         self.tool_capability_request_owner = tool_capability_request_owner
+        self.tool_gap_receipt_reader = tool_gap_receipt_reader
+
+    def observe_tool_capability_requests(
+        self,
+        persona: Mapping[str, Any],
+        *,
+        snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Read-only, tenant+persona-scoped readback of this persona's own capability requests & receipts.
+
+        Product-data read only: never signs engineering packets, never triggers supervisor dispatch,
+        never leaks cross-tenant or cross-persona records, and preserves revoked/expired lifecycle state.
+        """
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return []
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return []
+        bounded_limit = max(1, min(int(limit), 50))
+        from services.governance.approval_targets import classify_tool_capability_gap
+        from services.service_token_file import configured_service_token
+
+        raw_records: list[Mapping[str, Any]] = []
+        if self.tool_capability_request_owner is not None:
+            try:
+                raw_records = list(
+                    self.tool_capability_request_owner.list_for_persona(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        limit=bounded_limit,
+                    )
+                )
+            except Exception:
+                raw_records = []
+        else:
+            base = (
+                self.env.get("PANTHEON_PERSONA_API_URL")
+                or self.env.get("PANTHEON_PERSONA_SERVICE_URL")
+                or ""
+            ).strip().rstrip("/")
+            token = ""
+            for key in ("PANTHEON_PERSONA_SERVICE_TOKEN", "PERSONA_SERVICE_TOKEN"):
+                try:
+                    candidate = configured_service_token(key, self.env)
+                except RuntimeError:
+                    candidate = ""
+                if candidate:
+                    token = candidate
+                    break
+            if base and token:
+                url = f"{base}/api/personas/{quote(persona_id, safe='')}/tool-capability-requests?limit={bounded_limit}"
+                try:
+                    payload = self._get(url, token, tenant_id)
+                    if isinstance(payload, Mapping) and isinstance(payload.get("requests"), list):
+                        raw_records = [r for r in payload["requests"] if isinstance(r, Mapping)]
+                except Exception:
+                    raw_records = []
+
+        # Fallback: reconstruct requester's own prior recorded decisions from durable cycle snapshots.
+        if not raw_records and isinstance(snapshots, Mapping):
+            seen_ids: set[str] = set()
+            for pkt in sorted(
+                snapshots.values(),
+                key=lambda p: str(p.get("updated_at") or p.get("created_at") or ""),
+                reverse=True,
+            ):
+                if (
+                    pkt.get("tenant_id") != tenant_id
+                    or pkt.get("persona_ids") != [persona_id]
+                ):
+                    continue
+                for dec in (pkt.get("persona_cycle") or {}).get("decisions") or []:
+                    if (
+                        not isinstance(dec, Mapping)
+                        or dec.get("kind") != "tool_capability_request"
+                        or dec.get("status") != "capability_request_recorded"
+                    ):
+                        continue
+                    rid = str(dec.get("request_id") or "").strip()
+                    if not rid or rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                    raw_records.append({
+                        "request_id": rid,
+                        "version": int(dec.get("version") or 1),
+                        "tenant_id": tenant_id,
+                        "persona_id": persona_id,
+                        "content_digest": str(dec.get("content_digest") or ""),
+                        "status": str(dec.get("owner_status") or "under_review"),
+                        "case_file_id": str(dec.get("case_file_id") or ""),
+                        "governance_decision_id": dec.get("governance_decision_id"),
+                        "governance_decision_state": dec.get("governance_decision_state"),
+                        "profile_changed": False,
+                        "request": {
+                            "capability_gap_type": str(dec.get("capability_gap_type") or ""),
+                        },
+                    })
+
+        projected: list[dict[str, Any]] = []
+        for row in raw_records[:bounded_limit]:
+            # Defense-in-depth strict tenant and persona isolation.
+            if (
+                str(row.get("tenant_id") or "") != tenant_id
+                or str(row.get("persona_id") or "") != persona_id
+            ):
+                continue
+            request_id = str(row.get("request_id") or "").strip()
+            version = int(row.get("version") or 1)
+            content_digest = str(row.get("content_digest") or "").strip()
+            req_obj = row.get("request") if isinstance(row.get("request"), Mapping) else {}
+            gap_type = str(req_obj.get("capability_gap_type") or "").strip()
+            if not request_id or not gap_type:
+                continue
+            try:
+                classification = classify_tool_capability_gap(gap_type)
+            except ValueError:
+                continue
+
+            effective_status = str(row.get("status") or "submitted").strip().lower()
+            eng_projection: dict[str, Any] | None = None
+            if callable(self.tool_gap_receipt_reader):
+                try:
+                    raw_receipt = self.tool_gap_receipt_reader(
+                        tenant_id=tenant_id,
+                        persona_id=persona_id,
+                        request_id=request_id,
+                        version=version,
+                    )
+                except Exception:
+                    raw_receipt = None
+                if (
+                    isinstance(raw_receipt, Mapping)
+                    and str(raw_receipt.get("tenant_id") or "") == tenant_id
+                    and str(raw_receipt.get("persona_id") or "") == persona_id
+                    and str(raw_receipt.get("request_id") or "") == request_id
+                    and int(raw_receipt.get("version") or 0) == version
+                    and (not content_digest or str(raw_receipt.get("content_digest") or "") == content_digest)
+                    and raw_receipt.get("profile_changed") is False
+                ):
+                    receipt_outcome = str(raw_receipt.get("routing_outcome") or "").strip().lower()
+                    # Preserve terminal revocation/expiry status lifecycle precedence.
+                    if effective_status in {"revoked", "expired"} and receipt_outcome not in {"revoked", "expired"}:
+                        receipt_outcome = effective_status
+                    elif receipt_outcome in {"revoked", "expired"}:
+                        effective_status = receipt_outcome
+                    eng_projection = {
+                        "routing_outcome": receipt_outcome,
+                        "target_owner": str(raw_receipt.get("target_owner") or classification["target_owner"]),
+                        "engineering_task_id": raw_receipt.get("engineering_task_id"),
+                        "engineering_task_status": raw_receipt.get("engineering_task_status"),
+                        "reused_existing_task": bool(raw_receipt.get("reused_existing_task", False)),
+                        "replayed_existing_signed_bytes": bool(
+                            raw_receipt.get("replayed_existing_signed_bytes", False)
+                        ),
+                        "recorded_at": raw_receipt.get("recorded_at"),
+                    }
+
+            entry: dict[str, Any] = {
+                "request_id": request_id,
+                "version": version,
+                "capability_gap_type": gap_type,
+                "engineering_eligible": bool(classification["engineering_eligible"]),
+                "target_owner": classification["target_owner"],
+                "route_action": classification["route_action"],
+                "status": effective_status,
+                "governance_decision_id": row.get("governance_decision_id"),
+                "governance_decision_state": row.get("governance_decision_state"),
+                "content_digest": content_digest,
+                "work_ref": str(row.get("case_file_id") or ""),
+                "persona_summary": str(row.get("persona_summary") or "")[:300],
+                "profile_changed": bool(row.get("profile_changed", False)),
+            }
+            if eng_projection is not None:
+                entry["engineering_receipt"] = eng_projection
+            projected.append(entry)
+        return projected
 
     def submit_tool_capability_request(
         self,
