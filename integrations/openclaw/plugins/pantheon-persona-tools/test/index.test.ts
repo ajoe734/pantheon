@@ -2166,3 +2166,68 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
   assert.match(readBlocked?.blockReason ?? "", /capability_access_revoked/);
   assert.equal(pluginRun.calls.length, callsAtRevoke);
 });
+
+test("P3-C: pre-delivery revoke quarantine and kill-switch immediately poison warm session cache", async () => {
+  const { TOOL_RESEARCH_BACKTEST } = await import("../src/index.js");
+  let stage: "allow" | "revoked_before_delivery" | "kill_switch" = "allow";
+  const run = harness({
+    respond: (call) => {
+      if (stage === "revoked_before_delivery" && call.url.endsWith("/call")) {
+        return {
+          status: 403,
+          body: {
+            error: "refused",
+            reason: "capability_access_revoked_before_delivery",
+            delivery_quarantined: true,
+            historical_evidence_preserved: true,
+          },
+        };
+      }
+      if (stage === "kill_switch") {
+        return {
+          status: 403,
+          body: { error: "refused", reason: "capability_grant_kill_switch" },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          purpose: "daily_cycle",
+          allowed_tools: [...PANTHEON_TOOLS, TOOL_RESEARCH_BACKTEST],
+          allowed_native_tools: ["tool_search"],
+          allow_native_read: true,
+          result: { ok: true },
+        },
+      };
+    },
+  });
+  const recallTool = (run.factory(HOOK_CTX) as any[]).find((t: any) => t.name === TOOL_RECALL)!;
+  assert.equal(await run.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p3c-1" }, HOOK_CTX), undefined);
+  // Pre-delivery revoke during /call must throw (no payload delivered) and poison the warm session cache.
+  stage = "revoked_before_delivery";
+  await assert.rejects(
+    () => recallTool.execute("tc-p3c-1", { query: "q" }),
+    /capability_access_revoked_before_delivery/,
+  );
+  const callsAfterQuarantine = run.calls.length;
+  const warmBlocked = await run.hook(
+    { toolName: TOOL_RESEARCH_BACKTEST, params: {}, toolCallId: "tc-p3c-2" },
+    HOOK_CTX,
+  );
+  assert.equal(warmBlocked?.block, true);
+  assert.match(warmBlocked?.blockReason ?? "", /capability_access_revoked_before_delivery/);
+  assert.equal(run.calls.length, callsAfterQuarantine);
+
+  // Separate warm session hitting kill_switch_active blocks immediately.
+  const killCtx = { ...HOOK_CTX, sessionKey: "agent:persona-alpha:openresponses-user:p3c-kill" };
+  stage = "allow";
+  assert.equal(await run.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p3c-3" }, killCtx), undefined);
+  stage = "kill_switch";
+  const ksBlocked = await run.hook(
+    { toolName: TOOL_RESEARCH_BACKTEST, params: {}, toolCallId: "tc-p3c-4" },
+    killCtx,
+  );
+  assert.equal(ksBlocked?.block, true);
+  assert.match(ksBlocked?.blockReason ?? "", /capability_grant_kill_switch/);
+});

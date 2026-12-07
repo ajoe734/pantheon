@@ -425,7 +425,7 @@ def _extract_effective_profile_grants(
     effective_grant_pins: dict[str, dict[str, Any]] = {}
     revoked_or_expired_tools: set[str] = set()
 
-    # Collect tools from any revoked or rolled-back revisions so old sessions lose them immediately.
+    # Collect tools from any revoked, replaced, or rolled-back revisions so old sessions lose them immediately.
     for rev in revisions:
         if not isinstance(rev, Mapping):
             continue
@@ -434,8 +434,11 @@ def _extract_effective_profile_grants(
         bid = str(binding.get("decision_id") or "").strip()
         delta = rev.get("approved_delta") if isinstance(rev.get("approved_delta"), Mapping) else {}
         added = [str(t).strip() for t in (delta.get("added_tools") or []) if str(t).strip()]
-        if rstate in {"revoked", "rolled_back"} or (bid and bid in revoked_decisions):
+        removed = [str(t).strip() for t in (delta.get("removed_tools") or []) if str(t).strip()]
+        if rstate in {"revoked", "rolled_back", "replaced"} or (bid and bid in revoked_decisions):
             revoked_or_expired_tools.update(added)
+        if removed:
+            revoked_or_expired_tools.update(removed)
 
     activation_state: str | None = None
     if active_rev is not None:
@@ -465,6 +468,11 @@ def _extract_effective_profile_grants(
                     continue
                 effective_granted_tools.add(tool_name)
                 effective_grant_pins[tool_name] = dict(pin)
+
+    # A tool re-granted by a brand-new, active, non-revoked, unexpired Governance decision in
+    # active_rev (post-revoke recovery or version replacement) is active on the new decision while
+    # historical snapshots bound to the old revoked decision remain stripped via revoked_decisions.
+    revoked_or_expired_tools -= effective_granted_tools
 
     return {
         "active_revision": active_rev_id,

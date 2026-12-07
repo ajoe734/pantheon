@@ -1194,6 +1194,7 @@ def sync_and_verify_persona_tool_profile(
     expected_revision: str,
     tenant_id: str,
     tool_grants: Optional[Mapping[str, Any]] = None,
+    must_exclude_tools: Optional[Sequence[str]] = None,
     runner: Optional[CliRunner] = None,
     soul_writer: Optional[SoulWriter] = None,
     memory_materializer: Optional[MemoryMaterializer] = None,
@@ -1206,6 +1207,15 @@ def sync_and_verify_persona_tool_profile(
     if not pid or not clean_tenant or not clean_rev:
         raise ValueError("persona_id, tenant_id, and expected_revision are required")
     grants_dict = json.loads(json.dumps(dict(tool_grants or {})))
+    excluded_set = {str(t).strip() for t in (must_exclude_tools or []) if str(t).strip()}
+    if excluded_set:
+        allow_set = {str(t).strip() for t in (tool_profile.get("allow") or []) if str(t).strip()}
+        leaked_allow = sorted(allow_set & excluded_set)
+        leaked_grants = sorted(set(grants_dict.keys()) & excluded_set)
+        if leaked_allow or leaked_grants:
+            raise ValueError(
+                f"revoked_or_replaced_tool_still_present:{','.join(sorted(set(leaked_allow) | set(leaked_grants)))}"
+            )
     extra_tools = [
         t for t in (tool_profile.get("allow") or [])
         if str(t) not in _PERSONA_NATIVE_ALLOWED_TOOLS
@@ -1248,14 +1258,19 @@ def sync_and_verify_persona_tool_profile(
             raise RuntimeError("gateway_readback_tenant_mismatch")
         if readback["pantheon_tool_grants"] != grants_dict:
             raise RuntimeError("gateway_readback_grants_mismatch")
+        rb_allow = {str(t).strip() for t in (readback["tools"].get("allow") or []) if str(t).strip()}
+        rb_grants = set(readback["pantheon_tool_grants"].keys())
+        if excluded_set and ((rb_allow & excluded_set) or (rb_grants & excluded_set)):
+            raise RuntimeError("gateway_readback_excluded_tool_still_present")
         return {
             "verified": True,
             "agent_id": pid,
             "tenant_id": clean_tenant,
             "profile_revision": readback["profile_revision"],
             "config_digest": readback["config_digest"],
-            "allowed_tools": sorted(str(t) for t in (readback["tools"].get("allow") or [])),
+            "allowed_tools": sorted(rb_allow),
             "denied_tools": sorted(str(t) for t in (readback["tools"].get("deny") or [])),
             "pantheon_tool_grants": readback["pantheon_tool_grants"],
+            "excluded_tools_verified": sorted(excluded_set),
             "sync_report": report.to_dict(),
         }
