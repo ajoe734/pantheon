@@ -560,6 +560,21 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
             assert replay_res["comparison"]["exact_digest_match"] is True
             assert replay_res["comparison"]["max_abs_diff"] == 0.0
 
+            # Replay omitting snapshot_id & dataset_manifest_digest must fall back cleanly
+            # from persisted domain_run.metadata.
+            replay_from_meta = verify_formal_experiment_replay(
+                authority=authority,
+                tenant_id="tenant-alpha",
+                authority_run_id=formal_res["authority_run_id"],
+                dataset=dataset,
+                strategy_params={"short_window": 5, "long_window": 18},
+                seed=42,
+            )
+            assert replay_from_meta["verified"] is True
+            assert replay_from_meta["artifact_digest_matched"] is True
+            assert replay_from_meta["comparison"]["exact_digest_match"] is True
+            assert replay_from_meta["comparison"]["max_abs_diff"] == 0.0
+
         # --- Executable read-only acceptance probe over live HTTP uvicorn ---
         probe_cli = subprocess.run(
             [sys.executable, str(WORKFLOW_CLI_PATH), "--probe", "--url", base_url],

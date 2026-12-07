@@ -486,6 +486,8 @@ def run_formal_experiment_workflow(
             "stub": False,
             "approval_decision_id": proof.approval_decision_id,
             "strategy_spec_checksum": proof.checksum,
+            "snapshot_id": backtest["snapshot_id"],
+            "dataset_manifest_digest": backtest["dataset_manifest_digest"],
             "backtest_run_id": backtest["backtest_run_id"],
             "input_digest": backtest["input_digest"],
             "result_digest": backtest["result_digest"],
