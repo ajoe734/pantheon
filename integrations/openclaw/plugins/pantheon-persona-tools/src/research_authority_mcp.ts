@@ -683,6 +683,16 @@ export function createResearchAuthorityMcpServer(
     try {
       payload = ((await response.json()) ?? {}) as Json;
     } catch {
+      if (response.status === 200) {
+        return {
+          status: 502,
+          body: {
+            error: "unavailable",
+            reason: "broker_invalid_json",
+            message: "persona tool broker returned non-RFC-8259 JSON payload",
+          },
+        };
+      }
       payload = {};
     }
     return { status: response.status, body: payload };
