@@ -66,18 +66,18 @@ Acceptance:
 - Every version row identifies source file, lock, image and runtime readback separately.
 - Missing evidence is marked unknown, not inferred.
 
-### WP-1 — Visualization OSS foundation (Agora)
+### WP-1 — Visualization OSS integration (Agora)
 
 **Owner domain:** execute-plans / Agora frontend.
 
 Scope:
 1. Preserve current ECharts 6.1.0 and Recharts 2.15.4 until migration evidence says otherwise.
-2. Build a benchmark harness for ECharts Custom Series using two representative bespoke visualizations:
+2. Implement the required bespoke visualizations using the existing ECharts Custom Series API; use the existing Dynamic UI and D1 pipeline. Performance tests are delivery acceptance, not a technology-feasibility prototype. Representative cases:
    - accumulation/flow heatmap;
    - volume-profile or financial range visualization.
 3. Define benchmark data volume, frame-time target, interaction latency, memory ceiling, accessibility and bundle budget before coding.
-4. Produce a Vega-Lite adapter spike against the existing ChartSpec/WidgetSpec contract.
-5. Test layered and concatenated views, synchronized selections and cross-highlighting.
+4. Where a real user requirement cannot be expressed cleanly with the existing ChartSpec/ECharts renderer, integrate Vega-Lite as a version-pinned, restricted Renderer Adapter against the existing WidgetSpec contract. Do not create a parallel Widget/Chart grammar.
+5. Implement the required layered/concatenated views, synchronized selections and cross-highlighting using Vega-Lite's existing grammar and runtime.
 6. Prove schema validation rejects arbitrary expressions, URLs, scripts, external data, unbounded transforms and oversized specs.
 7. Do not expose a general Plugin Renderer until D1's complete pipeline and security gates are implemented and accepted.
 
@@ -96,8 +96,8 @@ Acceptance:
 
 Scope:
 1. Reuse existing `WidgetPluginProposal`; do not create a parallel proposal model.
-2. Materialize D1 stages only after WP-1 demonstrates cases that cannot be expressed by existing ChartSpec/Vega-Lite/ECharts Custom Series.
-3. Build sandbox implementation and independent unit, visual, performance, privacy and accessibility tests.
+2. Reuse the already design-frozen D1 stages. Implement the Plugin Runtime only for requirements that cannot be represented by existing ChartSpec, Vega-Lite or ECharts Custom Series; do not build a parallel plugin framework.
+3. Implement the existing D1 sandbox, registry, version pinning, approval and controlled activation stages; add unit, visual, performance, privacy and accessibility acceptance tests.
 4. Add versioned registry candidate and controlled activation.
 5. Preserve personal/private, shared/approved and retired states.
 6. Define rollback and saved-recipe compatibility.
@@ -257,3 +257,21 @@ GitHub PR merged state is not a substitute for TaskStore acceptance state. Do no
 5. Consider vectorbt 1.2.2, QuantLib Python 1.44 and Qlib 0.9.8 only as separate candidate studies with the gates in section 3/4 of the addendum.
 
 No new tasks are opened by this document.
+
+
+## 10. Method correction — integration engineering, not technology invention (2026-12-07)
+
+The previous wording “prototype” or “technology feasibility validation” was too exploratory for this scope and is withdrawn.
+
+This program is ordinary product/system engineering using mature OSS and existing repository foundations. The team is not asked to invent a chart engine, statistical engine, backtester, plugin framework or new dashboard architecture.
+
+The correct method is:
+
+1. **Reuse first:** inspect existing source, schemas, adapters, OSS packages and frozen design decisions. Extend the existing implementation.
+2. **Implement the requirement:** use documented upstream APIs and existing product contracts. Do not create a proof-of-concept branch that duplicates production code.
+3. **Integrate through ownership boundaries:** Agora implements UI/Widget/Renderer and Workspace behavior; Pantheon supplies governed data, calculations, research and security capabilities.
+4. **Test the implementation:** unit, contract, integration, security, visual, performance and hosted acceptance tests are normal Definition-of-Done requirements. They are not a request to re-prove that ECharts, Vega-Lite, vectorbt or QuantLib can work.
+5. **Add a dependency only when required:** existing ECharts/Recharts and current research OSS are the default. Vega-Lite is an implementation choice only when the current ChartSpec/ECharts grammar cannot express a real required view. Do not add libraries just to experiment.
+6. **No greenfield rewrite:** retain Workspace Proposal, Widget Revision, ChartSpec, Widget Registry, D1 Plugin Proposal and current Research Worker adapters.
+
+Technology comparison or isolated compatibility work is justified only where a concrete integration constraint exists (for example, a breaking API, security migration, numerical regression, incompatible runtime or measured performance target). Do not turn routine integration into an open-ended R&D phase.
