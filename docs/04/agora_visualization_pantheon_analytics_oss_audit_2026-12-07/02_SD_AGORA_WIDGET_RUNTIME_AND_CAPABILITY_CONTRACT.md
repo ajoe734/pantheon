@@ -1,397 +1,254 @@
-# SD — Agora Widget Runtime & Pantheon Capability Contract
+# SD — Agora Widget Runtime, Data Resolution and Factor-Series Integration
 
-- Version: 1.0
+- Revision: 2.0 — implementation-aligned detailed design
 - Date: 2026-12-07
-- Status: proposed detailed design; requires implementation task decomposition and contract review
-- Parent: [SA](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md)
+- Parent: SA v2.0
+- Baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
+- Status: target contract for extending existing components; no new service/framework is authorized
 
-## 1. Logical architecture
+## 1. Binding design constraints
 
-```text
-Trader / Trader-facing Persona
-        |
-        v
-Agora Workspace + AI Workspace Designer
-        |
-        +--> Workspace Compiler
-        |       |
-        |       +--> Widget Catalog (product definitions)
-        |       +--> Widget SDK / Renderer Registry
-        |       +--> ChartSpec Renderer (ECharts / Recharts)
-        |       +--> Vega-Lite Adapter (candidate)
-        |       +--> Custom Widget proposal / release UI
-        |
-        +--> Typed Data Binding / Capability Request
-                    |
-                    v
-             Product-facing BFF contract
-                    |
-                    v
-       [internal routing hidden from Agora user]
-                    |
-                    v
-              Pantheon Capability layer
-                    |
-          +---------+----------+
-          |                    |
-     Data adapters       Research/Analytics
-          |                    |
-          |             isolated OSS workers
-          |                    |
-          +----------+---------+
-                     |
-            Versioned Artifact Store
-                     |
-            authorized typed response
-                     |
-                     v
-             Agora Renderer / Widget
-```
+- Existing A3 Widget Registry, WidgetSpec, ChartSpec and DashboardRecipe remain canonical.
+- Agora frontend Registry is a runtime projection, not a second authority.
+- Existing ChartSpecRenderer remains the chart rendering entry point.
+- Existing WorkspaceGridEditor remains the workspace composition surface.
+- Reuse WidgetSpec data_source_id and query; do not create a WidgetDataBinding registry.
+- Extend existing Workspace Proposal Generator/view_factory; do not create a generic Workspace Compiler service.
+- Existing Pantheon factor_rule_v1 AST remains the canonical calculation language.
+- Existing StrategyArtifact / Research Worker flow remains the formal research path.
+- Existing OpenClaw integration remains the agent runtime path; do not insert OpenClaw into normal chart refresh.
 
-The browser calls only Agora product APIs. Agora server-side services perform authorization and capability routing. The browser never calls an internal Worker, MCP server or research container directly.
+## 2. Existing components and extension points
 
-## 2. Core object model
-
-### 2.1 Widget Catalog Entry (Agora-owned)
-
-Minimum fields:
-
-```ts
-type WidgetCatalogEntry = {
-  widgetType: string;             // immutable canonical identifier
-  displayName: string;
-  description: string;
-  category: string;
-  rendererMode: "builtin" | "chart_spec" | "vega_lite" | "plugin";
-  rendererId: string;
-  widgetSpecSchemaVersion: string;
-  supportedChartKinds: string[];
-  supportedDataBindings: string[];
-  allowedInteractions: string[];
-  sensitivityCeiling: "public_market" | "user_private" | "broker_sensitive" | "restricted";
-  lifecycle: "draft" | "candidate" | "active" | "deprecated" | "retired";
-  pluginVersion?: string;
-  rendererDigest?: string;
-};
-```
-
-This catalog defines what the product can display and configure. It is not the authority for market-data entitlement or research execution.
-
-### 2.2 Workspace Recipe (Agora-owned)
-
-The recipe stores:
-- workspace and owner scope;
-- views and layout grid;
-- Widget instances and instance configuration;
-- ChartSpec/Vega-Lite spec version and digest;
-- Widget Catalog version;
-- per-instance data binding references;
-- presentation version and change log.
-
-The recipe must not contain credentials, raw private source payloads, unbounded user code, or Pantheon internal service URLs.
-
-### 2.3 Capability Catalog (Pantheon-owned)
-
-Minimum capability metadata:
-
-```ts
-type CapabilityDescriptor = {
-  capabilityId: string;
-  version: string;
-  inputSchemaRef: string;
-  outputSchemaRef: string;
-  requiredScopes: string[];
-  allowedTenantContext: "authenticated_tenant";
-  dataSensitivity: string;
-  freshnessPolicy: string;
-  pointInTimePolicy?: string;
-  resourceBudget: {
-    maxRows: number;
-    maxLookback: string;
-    timeoutMs: number;
-    maxMemoryMb?: number;
-  };
-  executionMode: "read" | "research";
-  activationState: "active" | "deferred" | "disabled";
-};
-```
-
-The capability identifier is internal. Agora maps it to a product-facing feature label. The browser must not receive internal service routing or internal tool names.
-
-### 2.4 Data Binding
-
-A Widget references an approved semantic data binding, not an arbitrary URL or SQL statement.
-
-```ts
-type WidgetDataBinding = {
-  bindingId: string;
-  outputSchemaVersion: string;
-  parameters: Record<string, string | number | boolean | string[]>;
-  requestedWindow?: {
-    start?: string;
-    end?: string;
-    interval?: string;
-  };
-};
-```
-
-The server resolves the binding against authenticated user/tenant context. The client cannot submit or override tenant ID, user ID, provider credentials, arbitrary BFF path, SQL, or raw Worker URL.
-
-## 3. Request and response envelope
-
-### 3.1 Capability request
-
-```json
-{
-  "request_id": "uuid",
-  "product_feature": "indicator_snapshot",
-  "contract_version": "1.0",
-  "binding_id": "approved-semantic-binding",
-  "parameters": {
-    "instrument": "2330",
-    "window": 20,
-    "interval": "1d"
-  },
-  "requested_at": "RFC3339"
-}
-```
-
-The product-facing feature name is mapped server-side to the internal capability. The browser must not be allowed to select arbitrary worker or MCP identifiers.
-
-### 3.2 Result envelope
-
-```json
-{
-  "request_id": "uuid",
-  "status": "ready",
-  "result_schema": "indicator_snapshot.v1",
-  "data": {},
-  "freshness": {
-    "as_of": "RFC3339",
-    "state": "fresh"
-  },
-  "lineage": {
-    "artifact_ref": "opaque-product-safe-reference",
-    "dataset_version": "opaque-version",
-    "calculation_version": "opaque-version"
-  },
-  "warnings": []
-}
-```
-
-Lineage shown to the trader is a product-safe reference. Privileged technical provenance remains in the internal audit/artifact store.
-
-### 3.3 Degraded/unavailable behavior
-
-- A missing or unauthorized data source returns an explicit unavailable/degraded state; never substitute mock data in strict live mode.
-- A stale result must carry freshness metadata and must not silently be presented as current.
-- Unsupported chart grammar returns a validation issue and a fallback or proposal path.
-- Internal exceptions are translated into user-safe error codes.
-- Retry behavior must be idempotent and bounded; research requests have stable request IDs and run IDs.
-
-## 4. Rendering architecture
-
-### 4.1 Renderer selection
-
-| Renderer | Use |
-|---|---|
-| Builtin | Existing fixed product Widgets |
-| ChartSpec | Existing constrained 13-kind chart grammar |
-| Vega-Lite Adapter | Candidate for declarative layered/faceted/concatenated analytical views |
-| ECharts Custom Series | First candidate for specialized visual marks not expressible in current grammar |
-| Plugin Renderer | Only after D1 proposal/review/release lifecycle is implemented and accepted |
-
-The existing renderer modes and code must be inspected before adding a new mode. Do not infer that the A3 design's `plugin` enum means a production Plugin Runtime already exists.
-
-### 4.2 Vega-Lite adapter rules
-
-Vega-Lite is a renderer adapter, not a replacement for WidgetSpec or the Capability layer.
-
-- Accept only a restricted schema subset.
-- Allowlist marks, encodings, transforms, scales, selections and composition operators.
-- Prohibit arbitrary expression strings, external data URLs, remote scripts, event handlers and unapproved data access.
-- Bind data only through an approved semantic binding.
-- Enforce maximum rows, marks, layers, facets, points and render time.
-- Store Vega-Lite version and normalized spec digest with the Widget version.
-- Run schema validation, security tests, visual tests and performance tests before release.
-- Provide a fallback or explicit unsupported state if the installed renderer cannot render a spec.
-
-Implementation should use Vega-Lite's documented grammar and runtime for the actual required views, with contract, security, visual and performance acceptance tests. Synthetic/historical fixtures are test inputs, not a separate technology-feasibility project. It must not be connected to live trading actions.
-
-### 4.3 ECharts Custom Series rules
-
-Before adding Lightweight Charts or Plotly.js, benchmark ECharts Custom Series on at least two representative trader requests:
-1. a specialized accumulation/flow heatmap;
-2. a custom financial range/volume-profile visualization.
-
-Record frame time, data preparation time, interaction latency, memory, bundle impact, accessibility and visual parity. If ECharts meets the agreed acceptance targets, do not add another renderer for the same use case.
-
-## 5. Indicator and calculation architecture
-
-### 5.1 Separate formula definition from execution
-
-A trader may create an indicator definition in Agora. The definition is a versioned, typed declarative object, not arbitrary Python or JavaScript.
-
-Example:
-
-```json
-{
-  "indicator_id": "user.private.flow_concentration",
-  "version": "0.1.0",
-  "inputs": [
-    {"name": "buy_volume", "type": "series<float>"},
-    {"name": "sell_volume", "type": "series<float>"}
-  ],
-  "parameters": [
-    {"name": "window", "type": "integer", "default": 20, "min": 2, "max": 250}
-  ],
-  "expression": {
-    "op": "divide",
-    "args": [
-      {"op": "rolling_sum", "input": "buy_volume", "window": "window"},
-      {"op": "add", "args": [
-        {"op": "rolling_sum", "input": "buy_volume", "window": "window"},
-        {"op": "rolling_sum", "input": "sell_volume", "window": "window"}
-      ]}
-    ]
-  },
-  "output": {"name": "concentration", "type": "series<float>"}
-}
-```
-
-This is illustrative; it is not an approved production schema yet.
-
-### 5.2 Execution tiers
-
-| Tier | Purpose | Execution |
+| Existing component | Current responsibility | Extension point |
 |---|---|---|
-| UI preview | Check parameters and visual shape with small synthetic/sample data | Agora client-side safe subset or mocked preview; never authoritative |
-| Personal research | Explore a formula against authorized historical data | Pantheon isolated research capability |
-| Formal strategy research | Produce reproducible evidence for a StrategySpec | Pantheon worker with frozen dataset, code/spec digest, parameters, calendar and cost model |
-| Production signal | Use in a monitored strategy path | Existing strategy approval and execution governance; not granted by Widget publication |
+| A3 canonical Widget Registry | Widget identity, supported chart/data/interaction metadata | Versioned release/checksum and generated/pinned consumer projections |
+| Pantheon WidgetSpec v2 | Widget instance source/query/chart/interactions/version | Additive schema evolution only for a concrete missing field |
+| Agora frontend registry.ts | Frontend renderer/Widget projection | Consume/pin canonical Registry release |
+| Agora ChartSpecRenderer.tsx | Render ChartSpec with existing renderers | Extend supported kinds/interactions |
+| Agora WorkspaceGridEditor.tsx | Workspace layout, rendering and current data selection | Replace hard-coded getWidgetData(widgetType, events) switch incrementally |
+| Pantheon Agora BFF / owner adapters | Product-facing API and domain owner routing | Add only missing typed read operation to existing owner |
+| OpenClaw workspace skill | Generate/validate Workspace Proposal | Generalize existing view_factory/templates |
+| Pantheon Factor Rule parser/evaluator | Canonical calculation expression and semantics | Expose chart-ready series read using existing AST/evaluator |
+| Research / StrategyArtifact | Formal research execution and lineage | Continue existing conversion/artifact path |
 
-### 5.3 OSS reuse
+## 3. Canonical object mapping
 
-- Use existing factor/indicator implementations where equivalent and validated.
-- Evaluate TA-Lib only after comparing formula definitions, warm-up, NaN policy, session reset, timezone, adjustment and numerical parity against existing indicators.
-- Use NumPy/Pandas/SciPy/statsmodels or existing dedicated workers where appropriate.
-- Do not add a generic new computation microservice for every new indicator.
-- Formal calculations must carry version, dataset lineage, parameter set, unit, frequency and missing-data policy.
-
-## 6. Custom Widget Plugin lifecycle
-
-The existing D1 pipeline remains the authority:
-
-```text
-WidgetPluginProposal
-  -> triage
-  -> UX/data/security review
-  -> sandbox implementation in execute-plans feature branch
-  -> unit/visual/performance/privacy tests
-  -> registry candidate
-  -> independent review/approval
-  -> versioned Widget Registry release
-  -> controlled activation
-  -> monitoring
-  -> deprecation/retirement
-```
-
-A proposal must include:
-- problem and target strategy lenses;
-- why existing WidgetSpec/ChartSpec/renderer cannot satisfy it;
-- required data sources and fields;
-- visual grammar and interactions;
-- sensitivity and tenant scope;
-- performance estimate and resource budget;
-- example fixture/mock and acceptance criteria;
-- owner, reviewer, rollback and compatibility plan.
-
-Security rules:
-- no arbitrary remote code or iframe;
-- no runtime eval/new Function;
-- no browser-provided backend path or source URL;
-- no hidden capability expansion;
-- no broker, order, capital or RuntimeBinding authority;
-- renderer follows Agora semantic tokens and accessibility;
-- max render budget, row/node/point caps and explicit cleanup.
-
-## 7. Capability gap classification
-
-Every unsupported request is classified once:
-
-| Gap type | Example | Owner and action |
+| Product concept | Canonical representation | Rule |
 |---|---|---|
-| Composition gap | Existing chart can do it but is not configured | Agora Workspace Compiler |
-| Grammar gap | Need a multi-view or special transform | Agora ChartSpec/Vega-Lite adapter |
-| Renderer gap | Need a unique visual primitive or interaction | Agora WidgetPluginProposal / Custom Series |
-| Data gap | Required field/provider is absent | Pantheon Source/Data owner |
-| Calculation gap | New indicator/statistical method is absent | Pantheon Research/Indicator owner |
-| Research engine gap | Existing OSS cannot support method/scale | Pantheon OSS/Worker owner |
-| Governance gap | Entitlement, privacy or permission not approved | Pantheon Governance; fail closed |
+| Widget type | A3 Registry entry / immutable type ID | One canonical definition |
+| Widget instance | Existing WidgetSpec v2 / workspace instance | Reuse schema and version behavior |
+| Data source | Existing data_source_id | Resolve through existing source/owner contract |
+| Data query | Existing query | Typed and validated; no second query language |
+| Chart description | Existing ChartSpec | No parallel Vega grammar at domain layer |
+| Layout | Existing DashboardRecipe / Trading Room workspace schema | Agora-owned |
+| Renderer selection | Existing frontend Registry renderer/mode | Current modes are builtin and chart_spec; do not claim plugin/Vega runtime exists |
+| Workspace change | Existing Proposal / Revision / Version | Preserve preview/apply/rollback |
+| Calculation definition | Pantheon factor_rule_v1 AST | UI editor compiles to canonical AST |
+| Calculated series | Narrow read result from existing Factor Rule owner | New result contract, not new calculation definition |
+| Formal research result | Existing ResearchArtifact / StrategyArtifact | Separate from interactive chart refresh |
 
-Do not create a new task for a symptom if an existing task or root-cause class already owns it. Attach the finding to the canonical owner.
+### 3.1 Registry release synchronization
 
-## 8. Versioning and compatibility
+A3 requires one Registry release/version/checksum for:
+1. Pantheon schema/contract validators;
+2. Agora frontend Registry/renderer;
+3. OpenClaw Workspace Proposal generator.
 
-- Widget type identifiers are immutable.
-- Widget/plugin versions use SemVer.
-- Workspace recipes pin Widget and renderer versions.
-- ChartSpec/Vega-Lite grammar versions are explicit.
-- Capability input/output schema versions are explicit.
-- Research artifacts pin calculation version, dataset version, parameters and runtime image digest.
-- Breaking changes require a new major version and a recipe/artifact migration plan.
-- Old recipes must either remain renderable through a compatibility adapter or be explicitly marked as requiring migration.
-- A renderer update must not mutate the meaning of a saved calculation.
+Requirements:
+- Registry metadata has one canonical release identity/checksum.
+- Frontend metadata is generated or pinned from that release.
+- Backend and OpenClaw consumers declare the same release identity/checksum.
+- Existing CI paths compare projections and reject drift.
+- Do not delete the frontend snapshot until generated/pinned replacement exists and imports have migrated.
 
-## 9. Security and privacy
+This is a release discipline, not a new Registry service.
 
-1. Tenant/user scope comes from authenticated server context, never editable Widget fields.
-2. Widget sensitivity cannot be lower than its source data sensitivity.
-3. Data-source field allowlists are enforced server-side.
-4. Query lookback, row count, joins, worker time and memory are bounded.
-5. Personal Widgets default to private.
-6. Shared Catalog publication requires review and explicit visibility selection.
-7. Private user data, prompts, raw broker records and secrets cannot be used to train cross-user artifacts without the existing privacy/consent gates.
-8. Internal service names and error traces are not exposed to trader-facing clients.
-9. Research artifacts are draft/non-executable by default.
-10. No chart or indicator path may directly create an order or grant capital authority.
+## 4. Agora Widget data resolution
 
-## 10. Observability
+### 4.1 Current gap
 
-Capture internally:
-- workspace and Widget version;
-- renderer and grammar version;
-- request/run IDs;
-- capability/schema version;
-- dataset and calculation lineage;
-- duration, row/point count, memory and failure class;
-- authorization decision and policy version;
-- artifact checksum and result freshness.
+The inspected WorkspaceGridEditor selects data through getWidgetData(widget.widgetType, workspaceEvents), a hard-coded Widget-type switch. It does not fully consume existing WidgetSpec source/query semantics as a generic runtime path.
 
-Trader-facing telemetry must be product-safe and must not reveal internal service identities. Operational telemetry is retained under existing storage and retention policies; do not add unbounded persistent writers.
+### 4.2 Target implementation
 
-## 11. API contract change policy
+Add a WidgetDataResolver module inside the existing Agora frontend/application package. It is a module, not a service and not a new authority.
 
-Do not add endpoints until a gap is proven against current Agora BFF and existing API contracts.
+Responsibilities:
+1. Accept a validated existing WidgetSpec instance and workspace context.
+2. Resolve existing data_source_id and query through existing product BFF client/operation mapping.
+3. Return typed data or typed unavailable/degraded state.
+4. Pass data to existing renderer.
+5. Preserve per-widget loading/error/empty states and request cancellation.
+6. Deduplicate identical in-flight requests only where existing client infrastructure supports it.
+7. Keep layout state separate from query/result state.
+8. Keep internal Pantheon service names, worker IDs, URLs and MCP identifiers out of browser recipes.
 
-Any additive contract change must:
-- be versioned and documented;
-- have OpenAPI and generated TypeScript parity;
-- include tenant-scope and sensitivity validation;
-- have idempotency and error mapping;
-- have contract tests on both repositories;
-- preserve current Workspace Proposal, Widget Revision and rollback behavior;
-- be accepted by both the Agora frontend owner and Pantheon BFF/capability owner.
+Do not create a WidgetDataBinding table/registry, new Data API service, second query language or generic plugin data API.
+
+### 4.3 Conceptual resolver interface
+
+This is a module interface, not a new persisted schema. Use actual existing generated types and product error enums:
+
+~~~ts
+type ResolveWidgetDataInput = {
+  widgetSpec: ExistingWidgetSpecV2;
+  workspaceContext: ExistingWorkspaceContext;
+  abortSignal?: AbortSignal;
+};
+
+type ResolveWidgetDataResult<T> =
+  | { status: "ready"; data: T; freshness?: ExistingFreshnessMetadata }
+  | { status: "empty"; reason?: "no_data" }
+  | { status: "stale"; data: T; asOf: string }
+  | { status: "unavailable"; reason: ExistingProductErrorCode };
+~~~
+
+### 4.4 Owner mapping and migration
+
+For each active Widget, the Registry data_source_id must map to one existing BFF operation/owner. Missing mappings are explicit; do not silently return undefined or fabricate values.
+
+Migration sequence:
+1. Inventory Registry entries and current switch cases.
+2. Map each active Widget to source/query and existing owner operation.
+3. Move current cases behind the resolver without behavior change.
+4. Add mappings only where owner operations exist.
+5. Mark unsupported entries explicitly unavailable/inactive under existing lifecycle.
+6. Remove old switch only after all active callers are migrated and contract tests pass.
+
+## 5. Chart-ready Factor Rule series
+
+### 5.1 Canonical calculation language
+
+Pantheon services/registry/factor_rule.py defines factor_rule_v1 and operator semantics. The UI may present a trader-friendly editor, but saved calculation definitions compile to this AST. No second Indicator DSL/evaluator.
+
+The UI compiler must emit only supported operators/node forms, preserve arity/window/reference semantics, reject unsupported expressions precisely, round-trip canonical AST where possible, and pin the AST digest/revision.
+
+A missing operator is a gap for the existing Factor Rule owner, not a frontend-only extension.
+
+### 5.2 Actual missing capability
+
+Existing evaluator scalar/strategy outputs are not equivalent to a complete chart-ready time-series result. The missing capability is a bounded read path over the existing Factor Rule and governed dataset, not a new Indicator Engine.
+
+Extend the existing calculation owner/API. Ordinary chart refresh must not create a Research Run or StrategyArtifact.
+
+### 5.3 Conceptual result shape
+
+Before implementation, map fields to existing common time-series/freshness/lineage types and reuse them. This is not a parallel general analytics envelope.
+
+~~~ts
+type FactorSeriesResult = {
+  ruleRef: string;
+  ruleVersion: string;
+  ruleDigest: string;
+  datasetRef: string;
+  datasetVersion: string;
+  instrument: string;
+  frequency: string;
+  unit: string;
+  points: Array<{ timestamp: string; value: number | null }>;
+  window: { start: string; end: string };
+  asOf: string;
+  warmupCount: number;
+  missingValuePolicy: string;
+};
+~~~
+
+Semantics:
+- Timestamp is the source owner's canonical market/session timestamp, not browser-local time.
+- Frequency, unit, adjustment and point-in-time behavior come from the bound source/dataset.
+- Warm-up and null/missing values are explicit; never silently convert to zero.
+- Include exact rule and dataset version/digest.
+- Bound query window and point count under existing owner policy.
+- Read-only; no order, broker or execution side effect.
+
+### 5.4 Formal research remains separate
+
+Promotion into formal research reuses existing StrategySpec / StrategyArtifact conversion and freezes dataset, rule AST/digest, parameters, calendar and cost assumptions. Research artifacts remain subject to existing governance. Do not turn each chart refresh into a research job.
+
+## 6. Workspace Proposal Generator
+
+The existing OpenClaw skill at integrations/openclaw/skills/agora/trading_room_workspace/skill.py is a proposal/validator with a view_factory seam. It is not a general-purpose compiler and should not become a new service.
+
+Extend it by:
+1. Preserving proposal schema, validation and persistence/API integration.
+2. Extracting Winner Branch-specific views behind strategy-lens/template factory.
+3. Adding other strategy templates by configuration, not duplicate proposal lifecycle.
+4. Validating generated Widgets against the same canonical Registry release/checksum.
+5. Returning a proposal for trader preview/edit/apply, not mutating active workspace directly.
+6. Using existing Revision / Version / Rollback after explicit apply.
+
+No new Workspace Compiler, recipe store or revision API.
+
+## 7. Trader-facing Servant and autonomous Persona
+
+| Concern | Agora Trader-facing Servant | Pantheon autonomous Persona / OpenClaw |
+|---|---|---|
+| User | Trader/front office | Internal autonomous agent identity |
+| Vocabulary | Agora product terms | Internal capability/tool terms |
+| Runtime | Existing Agora Servant/BFF interaction | OpenClaw agent/session/tool runtime |
+| Authority | Agora product experience | Pantheon Persona policy/capability |
+| Output | Product-safe data/proposals/explanations | Internal task evidence, product-safe projection when needed |
+
+Normal Widget reads use Agora application/BFF path. Persona reasoning, proposals and delegated research use agent runtime. Do not put OpenClaw between browser and every chart query.
+
+## 8. Renderer extension policy
+
+Current frontend Registry modes are builtin and chart_spec; ChartSpecRenderer uses existing ECharts/Recharts paths.
+
+Order:
+1. Express view in current ChartSpec.
+2. For missing visual primitive, use ECharts Custom Series inside existing renderer.
+3. Add Vega-Lite only if a required view cannot be expressed by ChartSpec/ECharts. It remains an Agora adapter, not a second Widget grammar.
+4. Use D1 pipeline for a genuinely new Widget component not expressible by current renderers.
+
+Do not add vega_lite/plugin production modes until implementation, Registry contract, generated types, runtime and compatibility behavior exist.
+
+## 9. Workspace interaction
+
+Cross-widget synchronization is a local Agora Workspace concern, not a new backend service. Reuse ChartSpec interactions where possible. If needed, define a small typed event in the existing Workspace runtime:
+
+~~~ts
+type WorkspaceInteraction =
+  | { type: "selection.changed"; sourceWidgetId: string; groupId: string; selection: { instrument?: string; start?: string; end?: string; keys?: string[] } }
+  | { type: "selection.cleared"; sourceWidgetId: string; groupId: string };
+~~~
+
+Events are scoped to a sync group. Receivers declare accepted fields. Unchanged events are not re-emitted. Highlight is distinct from re-query/recompute. Late responses are ignored if request identity no longer matches. If no current Widget needs synchronization, do not build a general event bus.
+
+## 10. Sharing and version semantics
+
+Reuse existing Workspace / Widget / Revision lifecycle:
+- Personal configuration remains private under current ownership semantics.
+- Sharing a Widget definition does not share owner's data entitlement/private data.
+- Imported definitions bind to recipient's own authorized source/query context.
+- Presentation revision and Factor Rule revision are independent.
+- A layout/color change does not change calculation meaning.
+- Factor Rule changes create a new rule revision/digest; historical artifacts retain old digest.
+- Registry/renderer changes preserve saved recipe compatibility or use existing migration/unavailable behavior.
+- Global Registry publication follows existing A3/D1 review/release.
+
+Social marketplace, subscriptions to author updates and advanced sharing UX are outside first implementation slice.
+
+## 11. OSS and dependency ownership
+
+ECharts/Recharts remain Agora renderers; Custom Series reuses ECharts. Vega-Lite is conditional. vectorbt/statsmodels/QuantLib/Qlib remain Pantheon worker dependencies. Python research libraries are not browser renderers. Agora npm dependencies belong to execute-plans/frontend maintainers; existing OSS-A evidence does not prove frontend npm lock coverage. Extend the existing inventory handoff, not a second scheduler.
 
 ## 12. Acceptance scenarios
 
-1. Trader creates a four-pane synchronized chart using existing authorized data; no new backend service is needed.
-2. Persona creates a constrained Vega-Lite proposal; validator rejects an unapproved URL/expression.
-3. Trader requests a bespoke heatmap; system creates WidgetPluginProposal rather than injecting code into the browser.
-4. Widget requests a missing market-data field; user sees a safe unavailable message while Pantheon internally routes a data-capability gap.
-5. New indicator is previewed, then executed in isolated research; artifact contains dataset/spec/parameter/runtime lineage.
-6. A Widget is shared; it does not expose its owner's private data or change its capability permissions.
-7. Revoking a data entitlement degrades the Widget and blocks further requests without leaking backend details.
-8. A renderer upgrade can still render an old saved recipe or explicitly requests migration.
-9. Research output remains non-executable and cannot create broker orders.
-10. User-facing pages, browser network calls and error messages contain no Pantheon service or infrastructure identity.
+1. Existing Widget renders through current Registry and ChartSpecRenderer.
+2. Active WidgetSpec data_source_id + query resolves through in-app resolver to existing BFF owner.
+3. Every active Registry entry has a mapping or explicit unavailable/inactive state.
+4. Frontend/backend/OpenClaw consumers declare identical Registry version/checksum.
+5. Two strategy-lens proposals use same view_factory and existing preview/apply/revision/version lifecycle.
+6. Trader-authored supported indicator compiles to factor_rule_v1.
+7. Factor series has correct timestamp, frequency, unit, warm-up, null and lineage semantics.
+8. Chart refresh creates no Research Run/StrategyArtifact.
+9. Formal research uses existing StrategySpec/StrategyArtifact.
+10. Normal Widget refresh invokes no OpenClaw/MCP/Persona OODA.
+11. Trader-facing UI/tool/error surfaces use Agora vocabulary only.
+12. Existing recipes load or enter explicit compatibility/migration state.
+
+## 13. Non-goals
+
+No new Widget Catalog/WidgetDataBinding registry, Workspace Compiler, Indicator DSL/evaluator, generic Capability Manager, Persona runtime, chart Research Worker, generic event bus, unconditional Vega-Lite/plugin runtime, social Widget marketplace, or change to broker/order/capital execution authority.
