@@ -94,16 +94,28 @@
     "cleanup": "ThreadPoolExecutor joins all 4 futures before each round completes; urlopen context managers close every socket; all transient in-memory objects are freed on process exit."
   },
   "source_commit": "220a69f0eb9eb5eefb16303df9a8ff556c2da3ab",
-  "dev_base": "1767531eb612f5d927f3699b5cbb564c8f28fdf4",
+  "dev_merge_commit": "c4ad58b5d2605ca0c9800c5e82d0ebe0f791c06f",
+  "dev_base": "7e8ef6acd67ccd4bef52a62f978ef8c9f0611274",
   "source_blobs": {
     "acceptance/probes/cockpit-roster-under-concurrent-reads": "4fc3530815efbe530ee6ea65403d3055315652ad",
     "acceptance/test_cockpit_roster_under_concurrent_reads.py": "ecb225ece1a16916e81a80431539031c14a61656"
   },
+  "ci_return_history": [
+    {
+      "generation": 1,
+      "pr": 8555,
+      "prior_head": "40f3b5edac8ac71b1ded4535acee448a682769bd",
+      "prior_review": "Approved by Claude at 2026-12-07T15:23:09Z (Pantheon canonical review gate SUCCESS).",
+      "failed_check": "Smoke acceptance (GitHub Actions run 47852659261, job 146747323983, shard 1)",
+      "failure_detail": "1 failed, 1261 passed in shard 1 (4140/4141 passed across 4 shards): FAILED services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py::test_failed_bootstrap_stage_line_records_attempts_wait_and_budget - assert 0.848 < (0.5 + 0.15). Unrelated to acceptance/probes/cockpit-roster-under-concurrent-reads.",
+      "remediation": "Merged origin/dev (7e8ef6acd67ccd4bef52a62f978ef8c9f0611274) into the task branch at c4ad58b5d2605ca0c9800c5e82d0ebe0f791c06f without altering the reviewed probe or probe test blobs, recorded the out-of-scope CI timing flake in residual_findings and handoff, re-ran local validation, and resubmitted for exact-head review and fresh CI."
+    }
+  ],
   "validation": [
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_cockpit_roster_under_concurrent_reads.py scripts/test_dev_acceptance_stage.py",
       "exit_code": 0,
-      "result": "122 passed, 1 warning in 22.79s (44 probe unit tests + 78 dev acceptance stage tests) on rebased source commit 220a69f0eb9eb5eefb16303df9a8ff556c2da3ab"
+      "result": "122 passed, 1 warning in 22.60s (44 probe unit tests + 78 dev acceptance stage tests) on dev-merged head c4ad58b5d2605ca0c9800c5e82d0ebe0f791c06f"
     },
     {
       "command": "python3 scripts/ci_test_inventory.py check",
@@ -113,7 +125,7 @@
     {
       "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto",
       "exit_code": 0,
-      "result": "[trailers] 220a69f0eb9eb5eefb16303df9a8ff556c2da3ab: delivery_class=product"
+      "result": "[trailers] c4ad58b5d2605ca0c9800c5e82d0ebe0f791c06f, 40f3b5edac8ac71b1ded4535acee448a682769bd, 220a69f0eb9eb5eefb16303df9a8ff556c2da3ab: delivery_class=product"
     },
     {
       "command": "git diff --check origin/dev..HEAD",
@@ -121,9 +133,14 @@
       "result": "clean (no whitespace issues)"
     },
     {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "result": "production +211/-33 (+178), test +470/-34 (+436)"
+    },
+    {
       "command": "in-process cross-check: probe.run() against calibrated_control_room_client (services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py)",
       "exit_code": 0,
-      "result": "REAL_BFF_EXIT_CODE: 0; round 1 overview/countdown/capital/roster passed (3 personas, 3 runtimes, 3 rankings) and default_cockpit passed"
+      "result": "REAL_BFF_EXIT_CODE: 0; round 1 overview/countdown/capital/roster passed (3 personas, 3 runtimes, 3 rankings) and default_cockpit passed (BFF cockpit routes unchanged between 1767531eb and 7e8ef6acd)"
     },
     {
       "command": "scripts.dev_acceptance_stage.discover_probes(Path('acceptance/probes'))",
@@ -140,5 +157,13 @@
     "status": "source_review_pending (not merged, not deployed, not accepted)",
     "merge_authority": "canonical supervisor integrator after independent exact-head review by Claude"
   },
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "scope": "outside_task_scope",
+      "location": "services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py:298 (test_failed_bootstrap_stage_line_records_attempts_wait_and_budget)",
+      "observed_in": "PR #8555 Branch CI Gate Smoke acceptance run 47852659261 job 146747323983 (shard 1, 2026-12-07T15:48:18Z)",
+      "symptom": "assert 0 < line['ddl_lock_wait_s'] < 0.5 + 0.15 failed with 0.848 < 0.65 under 4-shard parallel CI CPU/PostgreSQL contention.",
+      "disposition": "Recorded as residual finding for coordinator triage/problem-register classification; not modified by this task because services/source_ingestion is outside ACCEPTANCE-COCKPIT-ROSTER-PROBE-OVERVIEW-READS-20261206 scope."
+    }
+  ]
 }
