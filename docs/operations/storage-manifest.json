@@ -1757,17 +1757,17 @@
     "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
    },
    "bound_status": "bounded",
-   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=44 calls/run); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
+   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=44 calls/run; calls.measurement JSON capped at MAX_MEASUREMENT_BYTES = 8192); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
    "cleanup": "expired runs (expires_at <= now) and their calls deleted by _Store._prune_locked on register, find_for_session, and run_record; orphan calls deleted and oldest runs over MAX_RUNS or MAX_CALLS evicted atomically (runs + calls together, never deleting individual rows from a still-live run); active runs refuse fail-closed (call_store_cap_reached) if no older run can be evicted; authorizations deleted on first use and on TTL/cap at add_authorization",
-   "growth_driver": "registered persona daily_cycle, panel_interpretation, and research_child runs (including parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id child-lineage columns added by PERSONA-TOOL-P1-B-20261201), per-run tool calls, and one-time hook authorizations in SQLite (event-driven; 0 new recurring jobs)",
-   "growth_per_day": "about 3-10 runs/day (<=440 calls/day, <=45 authorizations/day) at hosted scale; <=5 KB/day incremental for 3 capability binding columns plus <=2 KB/day (~120 bytes/row on research_child runs, <=2 concurrent children/run) for child-lineage columns before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS",
+   "growth_driver": "registered persona daily_cycle, panel_interpretation, and research_child runs, per-run tool calls (including bounded calls.measurement JSON receipt added by PERSONA-TOOL-P3-A-20261201), and one-time hook authorizations in SQLite (event-driven; 0 new recurring jobs)",
+   "growth_per_day": "about 3-10 runs/day (<=440 calls/day, <=45 authorizations/day) at hosted scale; <=7 KB/day for run binding/child-lineage columns plus <= ~1.5 KB/call typical (<=8192 B hard cap, <= ~660 KB/day typical / <= 3.6 MB/day worst-case ceiling at 440 calls/day) for calls.measurement before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS",
    "kind": "sqlite_connect",
    "name": "services/openclaw-gateway-adapter/persona_tool_broker.py",
    "owner": "openclaw-gateway-adapter",
    "readers": [
     "services/openclaw-gateway-adapter/persona_tool_broker.py"
    ],
-   "task": "PERSONA-TOOL-P0-B-20261201, PERSONA-TOOL-P1-B-20261201"
+   "task": "PERSONA-TOOL-P0-B-20261201, PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-P3-A-20261201"
   },
   {
    "bound_status": "unreviewed",
@@ -3142,10 +3142,10 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "persona_tool_broker.py bounded by MAX_CALLS = 10000 and run TTL/MAX_RUNS cascade (PERSONA-TOOL-P0-B-20261201); memory_llm_bridge.py and hypothesis_card.py daily counter tables remain unreviewed under RC3 WP3.1",
+   "cap": "persona_tool_broker.py bounded by MAX_CALLS = 10000, MAX_MEASUREMENT_BYTES = 8192 per call measurement JSON (PERSONA-TOOL-P3-A-20261201), and run TTL/MAX_RUNS cascade (PERSONA-TOOL-P0-B-20261201); memory_llm_bridge.py and hypothesis_card.py daily counter tables remain unreviewed under RC3 WP3.1",
    "cleanup": "persona_tool_broker.py deletes calls when their run expires (run_ttl_seconds = 3600s) or is atomically evicted by MAX_RUNS = 500 / MAX_CALLS = 10000 (never deleting individual rows from a still-live run) and refuses fail-closed when active runs fill MAX_CALLS; memory_llm_bridge.py and hypothesis_card.py cleanup tracked under RC3 WP3.1",
    "growth_driver": "rows inserted by persona_tool_broker.py (per-run tool calls, <=44/run) plus daily counter rows in memory_llm_bridge.py and hypothesis_card.py",
-   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=440 calls/day) pruned within 3600s TTL and capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
+   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=440 calls/day, ~1.5 KB/call typical / <=8192 B hard cap for calls.measurement, <= ~660 KB/day typical before 3600s TTL pruning) capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
    "kind": "table",
    "name": "calls",
    "owner": "openclaw-gateway-adapter",
@@ -5657,17 +5657,18 @@
     "file": "services/persona/tool_profile_revisions.py"
    },
    "bound_status": "unreviewed",
-   "cap": "none verified in code for whole-table legacy persona row cardinality (tracked under RC3 WP3.1); incremental metadata.tool_profile_state written in place per persona via PersistentPersonaOwner.try_metadata_cas (PERSONA-TOOL-P1-B-20261201) is strictly bounded by MAX_PROFILE_REVISIONS_PER_PERSONA = 50, MAX_REVOKED_DECISIONS_PER_PERSONA = 200, and MAX_APPLIED_DECISIONS_PER_PERSONA = 200 (~2-4 KB/revision, <= 50 KB/persona steady-state typical, <= ~250 KB/persona absolute worst-case ceiling; blocked on direct POST/PATCH /api/personas and HarnessPatch)",
-   "cleanup": "none verified for whole-table legacy persona rows (tracked under RC3 WP3.1); synchronous write-time pruning in services/persona/tool_profile_revisions.py::_prune_bounded_state drops oldest superseded/revoked/rolled_back revisions above MAX_PROFILE_REVISIONS_PER_PERSONA = 50 while preserving baseline r1, active_revision, and pending_revision, and trims oldest revoked_decisions and applied_decisions entries above 200",
-   "growth_driver": "owner-store or SQL table rows written by the owner service; incremental metadata.tool_profile_state updates are event-driven on Governance tool_use_grant apply, Gateway sync/activation, revocation reconciliation, rollback, or operator freeze/kill-switch control change (PERSONA-TOOL-P1-B-20261201; 0 new recurring jobs, 0 new rows)",
-   "growth_per_day": "whole-table legacy rows unmeasured on hosted (RC3 WP3.3); incremental metadata.tool_profile_state growth at hosted dev scale (3 enrolled ordinary personas, <= 1-2 grant transitions/persona/week): ~1-2 KB/day across all 3 personas before compaction and 0 B/day net once steady-state caps (50 revisions / 200 decision tombstones per persona) are reached",
+   "cap": "none verified in code for whole-table legacy persona row cardinality (tracked under RC3 WP3.1); incremental metadata.tool_profile_state (PERSONA-TOOL-P1-B-20261201) bounded by 50/200/200; incremental metadata.tool_usage_measurements (PERSONA-TOOL-P3-A-20261201) bounded synchronously by MAX_RECEIPT_RECORDS_PER_PERSONA = 200, MAX_WORK_SUMMARIES_PER_PERSONA = 100, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100 (~1.5 KB/receipt, <= ~350 KB/persona steady-state cap; blocked on direct POST/PATCH /api/personas and HarnessPatch)",
+   "cleanup": "none verified for whole-table legacy persona rows (tracked under RC3 WP3.1); synchronous write-time compaction in tool_profile_revisions.py::_prune_bounded_state (50/200/200) and services/persona/tool_usage_measurements.py::_prune_bounded_measurement_state (drops oldest terminal receipts above 200, oldest replays above 100, and oldest terminal work summaries above 100 on every write)",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; incremental metadata.tool_profile_state (P1-B) and metadata.tool_usage_measurements (P3-A) updates are event-driven via atomic PersistentPersonaOwner.try_metadata_cas (0 new recurring jobs, 0 new rows)",
+   "growth_per_day": "whole-table legacy rows unmeasured on hosted (RC3 WP3.3); incremental metadata.tool_profile_state ~1-2 KB/day; incremental metadata.tool_usage_measurements at hosted dev scale (3 trading personas x 1-3 cycles/day x <=15 measured receipts/cycle x ~1.5 KB/receipt = ~68-200 KB/day before steady-state compaction and 0 B/day net once 200-receipt/100-work/100-replay caps per persona are reached)",
    "kind": "schema_table",
    "name": "persona.personas",
    "owner": "schema:persona",
    "readers": [
     "services/persona/write_owner.py",
     "services/persona/tool_profile_revisions.py",
-    "services/control-plane/persona/persona_policy_resolver.py"
+    "services/control-plane/persona/persona_policy_resolver.py",
+    "services/persona/tool_usage_measurements.py"
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
@@ -7314,26 +7315,26 @@
    }
   },
   {
-    "name": "Weekly OSS inventory CI artifact (oss-weekly-inventory-<ISO week>)",
-    "kind": "ci_artifact",
-    "owner": "security / dependency owners (OSS_INTEGRATION_CHECKLIST.md)",
-    "task": "PERSONA-TOOL-OSS-A-20261201",
-    "register_class": "RC3",
-    "bound_status": "bounded",
-    "writer": ".github/workflows/dependency-alert-reachability.yml job weekly-oss-inventory (scripts/security/oss_weekly_inventory.py)",
-    "cadence": "Tuesday 01:00 UTC (09:00 Asia/Taipei) schedule plus workflow_dispatch; dev ref only; concurrency group oss-weekly-inventory serializes runs; at most 3 manual dispatches per UTC day (step 'Bound manual reruns per day' fails the 4th before upload)",
-    "size": "one JSON file, at most 10485760 bytes measured on the exact written bytes (enforce_cap/serialize); measured 2026-12-03 with every lock/runner row evaluated (304 distinct PyPI lookups, default budget 400): 816706 bytes online (the hosted mode, deterministic injected fetch), 610041 bytes offline",
-    "count_at_hosted_scale": "one artifact per ISO week after supersession; at most 5 weeks live (MAX_LIVE_WEEKS); transiently one extra same-week artifact between upload and the supersede step of the same run",
-    "growth_per_day": "0 net after the first 5 weeks (one new week in, one week expired or deleted); about 0.82 MB/week before that",
-    "cap": "<= 5 live artifacts x <= 10 MiB = <= 50 MiB, plus one transient <= 10 MiB",
-    "cleanup": "step 'Supersede same-week and over-count artifacts' deletes older same-week artifacts, artifacts from non-dev branches and weeks beyond 5 via the artifacts API (plan_artifacts); 30-day retention-days expiry as backstop",
-    "readers": [
-      ".github/workflows/dependency-alert-reachability.yml steps 'Select previous weekly report' and 'Fail on missing or stale previous report' (staleness, > 8 days or missing/unreadable fails the job)"
-    ],
-    "bound_proof": {
-      "file": "scripts/security/oss_weekly_inventory.py",
-      "contains": "def plan_artifacts("
-    }
+   "name": "Weekly OSS inventory CI artifact (oss-weekly-inventory-<ISO week>)",
+   "kind": "ci_artifact",
+   "owner": "security / dependency owners (OSS_INTEGRATION_CHECKLIST.md)",
+   "task": "PERSONA-TOOL-OSS-A-20261201",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": ".github/workflows/dependency-alert-reachability.yml job weekly-oss-inventory (scripts/security/oss_weekly_inventory.py)",
+   "cadence": "Tuesday 01:00 UTC (09:00 Asia/Taipei) schedule plus workflow_dispatch; dev ref only; concurrency group oss-weekly-inventory serializes runs; at most 3 manual dispatches per UTC day (step 'Bound manual reruns per day' fails the 4th before upload)",
+   "size": "one JSON file, at most 10485760 bytes measured on the exact written bytes (enforce_cap/serialize); measured 2026-12-03 with every lock/runner row evaluated (304 distinct PyPI lookups, default budget 400): 816706 bytes online (the hosted mode, deterministic injected fetch), 610041 bytes offline",
+   "count_at_hosted_scale": "one artifact per ISO week after supersession; at most 5 weeks live (MAX_LIVE_WEEKS); transiently one extra same-week artifact between upload and the supersede step of the same run",
+   "growth_per_day": "0 net after the first 5 weeks (one new week in, one week expired or deleted); about 0.82 MB/week before that",
+   "cap": "<= 5 live artifacts x <= 10 MiB = <= 50 MiB, plus one transient <= 10 MiB",
+   "cleanup": "step 'Supersede same-week and over-count artifacts' deletes older same-week artifacts, artifacts from non-dev branches and weeks beyond 5 via the artifacts API (plan_artifacts); 30-day retention-days expiry as backstop",
+   "readers": [
+    ".github/workflows/dependency-alert-reachability.yml steps 'Select previous weekly report' and 'Fail on missing or stale previous report' (staleness, > 8 days or missing/unreadable fails the job)"
+   ],
+   "bound_proof": {
+    "file": "scripts/security/oss_weekly_inventory.py",
+    "contains": "def plan_artifacts("
+   }
   },
   {
    "name": "Official Taiwan corporate-action revision index",
@@ -7498,27 +7499,27 @@
     "contains": "def run_post_close_session"
    }
   },
- {
-  "name": "Pool drawdown ladder state (key drawdown_ladder inside the paper performance ledger file, plus one last-transition summary key)",
-  "task": "PAPER-POOL-DRAWDOWN-LADDER-20261205",
-  "register_class": "RC2",
-  "owner": "paper execution (ledger state) / telemetry (snapshot ladder_state and transition event)",
-  "writer": "PaperExecutionAlgorithm.advance_drawdown_ladder -> _persist_state (the existing atomic ledger write; no new file, table, queue or job); telemetry replays ladder_state from the retained snapshot rows in pool_risk_snapshot.finalize and logs one pool_drawdown_ladder_transition line per state change; the last transition is kept in the runtime summary key _pool_drawdown_ladder_last_transition",
-  "cadence": "Stepped at every order risk gate and every performance valuation (existing events); the ledger is rewritten only when state, peak, trigger peak, policy key or last event day changes (not per call); at most one transition event per pool per trading day",
-  "count_at_hosted_scale": "3 pools: one ladder dict (about 230 B) per paper account ledger and one last-transition dict (about 300 B) per runtime summary",
-  "size": "about 230 B in the ledger file; about 300 B in the summary; transition log line about 400 B",
-  "growth_per_day": "0 bytes/day persistent (both dicts are replaced in place); at most 3 log lines/day (one per pool) under the existing runtime logger retention",
-  "cap": "one ladder dict per account (inside the existing 8 MiB ledger cap) and one last-transition dict per summary; log lines capped by one per pool per trading day",
-  "cleanup": "replaced in place on every change; leaves with the ledger file or runtime summary; no separate cleanup job",
-  "readers": [
-   "services/execution/lean_runtime/paper_runtime.py",
-   "services/telemetry/pool_risk_snapshot.py",
-   "acceptance/probes/paper-pool-drawdown-ladder"
-  ],
-  "bound_proof": {
-   "file": "services/capital/risk_policy.py",
-   "contains": "def drawdown_ladder_step("
-  }
+  {
+   "name": "Pool drawdown ladder state (key drawdown_ladder inside the paper performance ledger file, plus one last-transition summary key)",
+   "task": "PAPER-POOL-DRAWDOWN-LADDER-20261205",
+   "register_class": "RC2",
+   "owner": "paper execution (ledger state) / telemetry (snapshot ladder_state and transition event)",
+   "writer": "PaperExecutionAlgorithm.advance_drawdown_ladder -> _persist_state (the existing atomic ledger write; no new file, table, queue or job); telemetry replays ladder_state from the retained snapshot rows in pool_risk_snapshot.finalize and logs one pool_drawdown_ladder_transition line per state change; the last transition is kept in the runtime summary key _pool_drawdown_ladder_last_transition",
+   "cadence": "Stepped at every order risk gate and every performance valuation (existing events); the ledger is rewritten only when state, peak, trigger peak, policy key or last event day changes (not per call); at most one transition event per pool per trading day",
+   "count_at_hosted_scale": "3 pools: one ladder dict (about 230 B) per paper account ledger and one last-transition dict (about 300 B) per runtime summary",
+   "size": "about 230 B in the ledger file; about 300 B in the summary; transition log line about 400 B",
+   "growth_per_day": "0 bytes/day persistent (both dicts are replaced in place); at most 3 log lines/day (one per pool) under the existing runtime logger retention",
+   "cap": "one ladder dict per account (inside the existing 8 MiB ledger cap) and one last-transition dict per summary; log lines capped by one per pool per trading day",
+   "cleanup": "replaced in place on every change; leaves with the ledger file or runtime summary; no separate cleanup job",
+   "readers": [
+    "services/execution/lean_runtime/paper_runtime.py",
+    "services/telemetry/pool_risk_snapshot.py",
+    "acceptance/probes/paper-pool-drawdown-ladder"
+   ],
+   "bound_proof": {
+    "file": "services/capital/risk_policy.py",
+    "contains": "def drawdown_ladder_step("
+   }
   },
   {
    "bound_proof": {
@@ -7584,6 +7585,48 @@
    "size": "<= ~120 bytes/row across the 4 TEXT columns on research_child rows (empty strings on non-child runs).",
    "task": "PERSONA-TOOL-P1-B-20261201",
    "writer": "PersonaToolBroker._Store.register_run populates parent_persona_id, parent_run_ref, parent_snapshot_id, and child_run_id on existing SQLite runs rows; no new table, file, queue, or background job."
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_RECEIPT_RECORDS_PER_PERSONA = 200",
+    "file": "services/persona/tool_usage_measurements.py"
+   },
+   "cadence": "Event-driven on verified owner receipt ingestion (POST /api/personas/{id}/tool-measurements/receipts) or independent replay attachment (POST /api/personas/{id}/tool-measurements/replays); 0 new recurring jobs.",
+   "cap": "MAX_RECEIPT_RECORDS_PER_PERSONA = 200 receipts, MAX_WORK_SUMMARIES_PER_PERSONA = 100 work summaries, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100 replay receipts, MAX_EVIDENCE_REFS_PER_RECEIPT = 16 refs per receipt (<= ~350 KB/persona steady-state cap; <= ~1.05 MB across 3 hosted personas); direct POST/PATCH /api/personas and HarnessPatch cannot write metadata.tool_usage_measurements.",
+   "cleanup": "Synchronous write-time compaction in services/persona/tool_usage_measurements.py::_prune_bounded_measurement_state evicts oldest terminal receipts above 200, oldest replays above 100, and oldest terminal work summaries above 100 on every write; PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED=false stops new writes immediately while preserving readback.",
+   "count_at_hosted_scale": "3 enrolled ordinary dev personas -> 1 in-place metadata.tool_usage_measurements object per persona row (~15-45 measured tool receipts/persona/day; 0 new rows).",
+   "growth_per_day": "~68-200 KB/day across all 3 enrolled personas prior to steady-state compaction; 0 B/day net persistent growth once per-persona caps (200 receipts / 100 works / 100 replays) are reached.",
+   "kind": "in_place_jsonb_metadata_state",
+   "name": "Persona tool_usage_measurements (key metadata.tool_usage_measurements inside persona.personas)",
+   "owner": "persona (services/persona/tool_usage_measurements.py)",
+   "readers": [
+    "services/persona/write_owner.py",
+    "services/persona/tool_usage_measurements.py"
+   ],
+   "size": "~1.2-1.8 KB per normalized receipt (no raw params/rows/secrets); <= ~350 KB/persona steady-state cap (<= ~1.05 MB across 3 personas).",
+   "task": "PERSONA-TOOL-P3-A-20261201",
+   "writer": "PersistentToolMeasurementOwner writes metadata.tool_usage_measurements in place on existing persona.personas rows via PersistentPersonaOwner.try_metadata_cas; no new table, file, queue, or recurring job."
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_MEASUREMENT_BYTES = 8192",
+    "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
+   },
+   "cadence": "Event-driven per brokered persona tool call recorded in PersonaToolBroker._Store.record; 0 new recurring jobs.",
+   "cap": "Bounded per call by MAX_MEASUREMENT_BYTES = 8192 bytes and globally by existing SQLite broker bounds: MAX_CALLS = 10000 rows, MAX_RUNS = 500 rows, run_ttl_seconds = 3600s (min 60s).",
+   "cleanup": "Existing _Store._prune_locked atomically deletes expired runs (expires_at <= now) together with their calls (including calls.measurement) and evicts whole oldest runs over MAX_RUNS / MAX_CALLS on register, find_for_session, and run_record; PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED=false stops populating calls.measurement immediately.",
+   "count_at_hosted_scale": "3 enrolled dev personas x ~1-3 runs/day x <=44 calls/run -> <=440 call rows/day (steady-state live rows bounded by 3600s TTL and MAX_CALLS = 10000).",
+   "growth_per_day": "~1.5 KB/call typical (<= 8192 B hard cap) -> <= ~660 KB/day typical (<= 3.6 MB/day worst-case) before 3600s TTL pruning; 0 B/day net steady-state.",
+   "kind": "sqlite_table_columns",
+   "name": "PersonaToolBroker calls.measurement column (bounded JSON receipt inside SQLite calls table)",
+   "owner": "openclaw-gateway-adapter (services/openclaw-gateway-adapter/persona_tool_broker.py)",
+   "readers": [
+    "services/openclaw-gateway-adapter/persona_tool_broker.py",
+    "services/persona/persona_cycle_controller.py"
+   ],
+   "size": "~1.2-1.8 KB/call typical (hard capped at MAX_MEASUREMENT_BYTES = 8192 bytes; empty string on legacy pre-P3-A rows or when projection disabled).",
+   "task": "PERSONA-TOOL-P3-A-20261201",
+   "writer": "PersonaToolBroker._Store.record populates calls.measurement on existing SQLite calls rows; no new table, file, queue, or recurring job."
   }
  ]
 }

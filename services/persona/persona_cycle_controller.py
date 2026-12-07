@@ -1569,6 +1569,40 @@ class PersonaCycleController:
                 for cid in (c.get("canonical_ids") or [])
                 if isinstance(cid, str) and cid.startswith("capability_snapshot:") and cid.split(":", 1)[1].strip()
             ))
+            measured_calls = [
+                c["measurement"]
+                for c in calls
+                if isinstance(c.get("measurement"), Mapping)
+            ]
+            if measured_calls:
+                outcome_breakdown: dict[str, int] = {}
+                work_refs_seen: set[str] = set()
+                metered_cost: dict[str, float] = {}
+                unknown_cost = 0
+                for m in measured_calls:
+                    oc = str(m.get("outcome_category") or "unknown")
+                    outcome_breakdown[oc] = outcome_breakdown.get(oc, 0) + 1
+                    wref = str(m.get("work_ref") or "").strip()
+                    if wref:
+                        work_refs_seen.add(wref)
+                    mc = m.get("cost") if isinstance(m.get("cost"), Mapping) else {}
+                    amt = mc.get("amount")
+                    if (
+                        isinstance(amt, (int, float))
+                        and not isinstance(amt, bool)
+                        and mc.get("billing_kind") == "owner_metered"
+                    ):
+                        curr = str(mc.get("currency") or "unknown")
+                        metered_cost[curr] = round(metered_cost.get(curr, 0.0) + float(amt), 8)
+                    else:
+                        unknown_cost += 1
+                tool_use["tool_measurements_summary"] = {
+                    "receipt_count": len(measured_calls),
+                    "work_count": len(work_refs_seen),
+                    "outcome_counts": outcome_breakdown,
+                    "owner_metered_cost_by_currency": metered_cost,
+                    "unknown_cost_attempts": unknown_cost,
+                }
         try:
             output, returned = output_from_tool_record(record, persona_id, run["run_ref"])
         except ToolRecordError as exc:
