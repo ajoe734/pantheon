@@ -2627,7 +2627,7 @@ def test_five_domain_trading_room_isolation_provenance_and_negative_tenant(
 
     accept_resp = c1.post(
         f"/bff/agora/strategies/strat-wb/trading-room/proposals/{proposal_id}/accept",
-        headers={**auth_headers_tenant_a, "Idempotency-Key": f"idem-accept-{uuid.uuid4()}"},
+        headers={**auth_headers_tenant_a, "Idempotency-Key": f"idem-accept-{uuid.uuid4()}", "If-Match": '"tr-workspace:none"'},
         json={"expectedStatus": "preview"},
     )
     assert accept_resp.status_code == 200, f"Expected 200 on proposal accept, got {accept_resp.status_code}: {accept_resp.text}"
