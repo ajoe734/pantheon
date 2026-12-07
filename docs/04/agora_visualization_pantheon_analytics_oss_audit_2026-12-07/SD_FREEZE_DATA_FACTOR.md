@@ -2,7 +2,7 @@
 
 - Task: `AGORA-VIZ-SD-DATA-FACTOR-20261207` (WP-0 / WP-1 / WP-4, Card 2 of [08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md))
 - Date: 2026-12-07
-- Contract labels (SD §14.1): **Data/Widget mapping = SPECIFIED**; **Factor-series request/result = SPECIFIED for shape, semantics and fixtures; OPEN for the three named owner decisions in §6**.
+- Contract labels (SD §14.1): **Data/Widget mapping = SPECIFIED, with open decisions D1–D3 that block WP-1 `widget_data` implementation (§6)**; **Factor-series request/result = SPECIFIED for shape, semantics and fixtures, with open decisions D1, D5–D7 that block WP-4 `factor_series` (§6)**; D4 is frozen.
 - Scope: documentation with an embedded frozen fixture and guard test. No application code is changed or deleted here; deletions below are WP-1 obligations.
 - Non-goals (binding): no second query service, no new DSL/evaluator, no chart-triggered Research Run/StrategyArtifact.
 
@@ -30,7 +30,8 @@ Response (`WidgetDataQueryResponse`) inside `AgoraEnvelope`: `widget_type`, `sta
 Verified gaps (TARGET_GAP):
 1. **No FE client exists**: `grep trading-data` over `execute-plans/src` finds nothing. The resolver needs a typed client in the existing `src/lib/bff-v1/agora/` client area (owner: FE integration owner), generated from the BE models, not hand-typed.
 2. The BE query is keyed by `widget_type`, not by `data_source_id`/query; the Registry `allowed_data_sources` are not an input. Contract decision D1 (§6).
-3. Default `TradingDataService()` registers adapters with `data_provider=None`; with no provider every adapter returns `unavailable` (`SOURCE_UNAVAILABLE`, or `LIVE_PROFILE_NO_FIXTURES` on live profiles). Wiring real providers is an owner task, not fabricated by the FE.
+3. Default `TradingDataService()` registers adapters with `data_provider=None`. Behavior differs by adapter (verified at base d541fac0b, `trading_data/adapters.py`): the 3 non-Registry adapters (`strategy_performance`, `account_positions`, `risk_metrics`) return `unavailable` (`SOURCE_UNAVAILABLE`, or `LIVE_PROFILE_NO_FIXTURES` on live profiles). The 4 Registry-mapped adapters (`signal_decision_queue`, `candidate_funnel`, `candidate_ranking_table`, `evidence_trace`, ~lines 387-690) instead fall back to the `trading_room`/`research` `_get_store()`, swallow exceptions silently (`except Exception`), and return `status=ok` with **empty collections** on non-live profiles (or `DATA_MISSING` when empty on live profiles). So an `ok` envelope with empty data does not prove a wired source; the resolver must treat empty-`ok` per lineage `record_count`, and WP-1 owners should replace the silent fallback with an explicit provider or `SOURCE_UNAVAILABLE`.
+4. **Verified authority gap (tenant isolation)**: `SignalDecisionQueueWidgetAdapter` (`adapters.py:398`) calls `tr_store.list_decision_events(strategy_id=strategy_id)` without `scope={tenant_id,user_id}`, although `TradingRoomStore.list_decision_events` (`trading_room/store.py:93-105`) supports scope filtering. In the store-fallback path events are therefore not tenant/user filtered. Residual finding for the trading-data owner; must be fixed (pass scope from the authenticated request) before the `signal_decision_queue` widget is considered live.
 
 ## 2. Widget → source/query → owner operation map (acceptance 1)
 
@@ -106,7 +107,7 @@ rule_ref: string            // saved rule id, required
 rule_digest: string         // sha256 of canonical AST; required; mismatch -> RULE_DIGEST_MISMATCH
 dataset_ref: string         // governed dataset id (catalogue dataset), required
 instrument: string          // exactly one symbol per request
-frequency: "1d"|"1m"|"5m"|"15m"|"30m"|"60m"   // ALLOWED_BAR_FREQUENCIES; must match dataset
+frequency: "1d"|"1m"|"5m"|"15m"|"30m"|"60m"   // ALLOWED_BAR_FREQUENCIES (source: services/registry/strategy_artifact.py:1428, mirrored in factor_rule.py:49-56); must match dataset
 window: { start: ISO-8601 UTC, end: ISO-8601 UTC }   // end exclusive of future; end <= cutoff
 cutoff?: ISO-8601 UTC       // PIT cutoff (existing request field); default now
 ```
