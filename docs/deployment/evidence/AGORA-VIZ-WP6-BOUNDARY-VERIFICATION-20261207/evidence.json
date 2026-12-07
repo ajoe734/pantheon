@@ -1,0 +1,32 @@
+{
+  "task_id": "AGORA-VIZ-WP6-BOUNDARY-VERIFICATION-20261207",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "delivery_state": "source_validated_pending_review",
+  "test_file": "services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py",
+  "test_result": "8 passed",
+  "acceptance_mapping": {
+    "ac1_no_openclaw_mcp_on_chart_library_paths": "Subprocess import-closure test proves loading trading_room + trading_data routers pulls in no openclaw_ops_client, MCP, persona_lab, personas, servant or assistant module (only the pure in-process trading_room_workspace factory skill). Call-trace tests patch socket.connect/create_connection and OpenClawOpsClient request methods to fail+record; repeated widget refresh (TradingDataService.query_widget_data) and Library create/get/search/collections/export + workspace read record zero crossings.",
+    "ac2_equal_validation_for_agent_proposals": "Agent revision-proposal route and manual widget-add route both run _validate_widget and return 422 with identical sensitivity/type schema errors for the same invalid spec; workspace proposal factory is injected the BFF's own _validate_widget; servant-flagged direct mutation is rejected (_reject_servant_direct_mutation); proposal creation without strategyVersion is rejected for any caller.",
+    "ac3_no_internal_identity_leak": "Regex sweep (openclaw, mcp, pantheon-worker, persona_id, servant_persona, ooda, services.control_plane, worker id) over workspace payload, Library create/search/collections responses and 404/422 error bodies finds zero hits; library scan_forbidden rejects those tokens in published payloads."
+  },
+  "residual_findings": [
+    {
+      "id": "WP6-RESIDUAL-SERVANT-CHAT-OPENCLAW",
+      "file": "services/control-plane/bff/agora/servant/research_proposal.py, tool_turn.py",
+      "owner_lane": "servant_owner",
+      "detail": "Servant chat/research-proposal paths intentionally call OpenClawOpsClient (outside chart/Library paths, not a bypass). tool_turn.py:622 emits error code OPENCLAW_UPSTREAM_DEGRADED to trader-facing responses: vendor name leaks through an error code. Recommend renaming to an Agora-neutral code (e.g. SERVANT_UPSTREAM_DEGRADED) in the owning servant slice; not changed here (existing contract/tests pin it)."
+    },
+    {
+      "id": "WP6-RESIDUAL-PAPER-BOOK-SERVANT-PERSONA-ID",
+      "file": "services/control-plane/bff/agora/trading_room/paper_book_readback.py",
+      "owner_lane": "backend_integration_owner",
+      "detail": "paper_book_readback imports servant.router and returns servant_persona_id / persona_capital_binding_id fields in readback payloads. Not on the router import path verified here; confirm these ids are Agora-scoped trader identifiers rather than Pantheon-internal persona ids."
+    },
+    {
+      "id": "WP6-RESIDUAL-WP3-SERVICE-WIRING",
+      "owner_lane": "backend_integration_owner",
+      "detail": "Carried from WP3: service.create_workspace_proposal does not yet forward strategyLens/installedTemplate; unchanged."
+    }
+  ]
+}
