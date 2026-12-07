@@ -1258,18 +1258,18 @@ class PersistentToolMeasurementOwner:
         persona_owner: Any,
         *,
         now_fn: Callable[[], datetime] | None = None,
-        max_cas_retries: int = 8,
+        max_cas_retries: int = 16,
     ) -> None:
         self._persona_owner = persona_owner
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._max_cas_retries = max(1, int(max_cas_retries))
 
     def _load_persona(self, persona_id: str, tenant_id: str) -> dict[str, Any]:
-        from services.persona.write_owner import PersonaNotFoundError
+        from services.persona.write_owner import PersonaNotFound
 
         try:
             persona = self._persona_owner.get(persona_id).model_dump(mode="json")
-        except PersonaNotFoundError as exc:
+        except PersonaNotFound as exc:
             raise ToolMeasurementError("persona_not_found", 404, f"Persona {persona_id!r} not found") from exc
         if str(persona.get("tenant_id") or "").strip() != str(tenant_id or "").strip():
             # Strict tenant isolation: cross-tenant readback never reveals existence or data.
@@ -1395,17 +1395,23 @@ class PersistentToolMeasurementOwner:
                     },
                 }
 
+            expected_state = copy.deepcopy(state)
             state["receipts"] = existing_receipts
             state["updated_at"] = _utc_now(self._now_fn)
             bounded = _prune_bounded_measurement_state(state)
-            meta[TOOL_MEASUREMENTS_METADATA_KEY] = bounded
 
-            if self._persona_owner.try_metadata_cas(
-                persona_id,
-                expected_metadata=expected_meta,
-                new_metadata=meta,
-                actor_id=actor_id,
-            ):
+            from services.persona.write_owner import PersonaConcurrentUpdate
+
+            try:
+                committed, _ = self._persona_owner.try_metadata_cas(
+                    persona_id,
+                    guard=lambda snap: self._extract_state(snap.model_dump(mode="json")) == expected_state,
+                    metadata_updates={TOOL_MEASUREMENTS_METADATA_KEY: bounded},
+                    actor_id=actor_id,
+                )
+            except PersonaConcurrentUpdate:
+                continue
+            if committed:
                 return {
                     "schema_version": TOOL_MEASUREMENTS_SCHEMA_VERSION,
                     "persona_id": persona_id,
@@ -1494,19 +1500,25 @@ class PersistentToolMeasurementOwner:
                     r_copy["reproducibility"] = repro
                 updated_receipts.append(r_copy)
 
+            expected_state = copy.deepcopy(state)
             existing_replays.append(norm_replay)
             state["receipts"] = updated_receipts
             state["replay_receipts"] = existing_replays
             state["updated_at"] = _utc_now(self._now_fn)
             bounded = _prune_bounded_measurement_state(state)
-            meta[TOOL_MEASUREMENTS_METADATA_KEY] = bounded
 
-            if self._persona_owner.try_metadata_cas(
-                persona_id,
-                expected_metadata=expected_meta,
-                new_metadata=meta,
-                actor_id=actor_id,
-            ):
+            from services.persona.write_owner import PersonaConcurrentUpdate
+
+            try:
+                committed, _ = self._persona_owner.try_metadata_cas(
+                    persona_id,
+                    guard=lambda snap: self._extract_state(snap.model_dump(mode="json")) == expected_state,
+                    metadata_updates={TOOL_MEASUREMENTS_METADATA_KEY: bounded},
+                    actor_id=actor_id,
+                )
+            except PersonaConcurrentUpdate:
+                continue
+            if committed:
                 return {
                     "schema_version": REPLAY_RECEIPT_SCHEMA_VERSION,
                     "persona_id": persona_id,

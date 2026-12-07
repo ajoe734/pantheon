@@ -408,3 +408,20 @@ def test_authority_rejects_exploratory_mutation_and_stub_run_and_verifies_artifa
     with pytest.raises(ResearchAuthorityError) as exc_iso:
         client.get_run_artifacts(run_receipt.authority_run_id, tenant_id="tenant-b")
     assert exc_iso.value.reason == "tenant_isolation_denied"
+
+    # 4. P3-A legacy run readback without owner_measurement returns explicit unknown/pending fields.
+    from services.research.experiment_orchestrator.persona_research_workflow import (
+        extract_authority_run_measurement,
+    )
+
+    legacy_meas = extract_authority_run_measurement(
+        authority=client,
+        tenant_id="tenant-a",
+        authority_run_id=run_receipt.authority_run_id,
+        persona_id="persona-a",
+    )
+    assert legacy_meas["legacy_run_without_measurement"] is True
+    assert legacy_meas["owner_measurement"]["cost"]["amount"] == "unknown"
+    assert legacy_meas["owner_measurement"]["cost"]["is_estimated"] is True
+    assert legacy_meas["owner_measurement"]["timing"]["monotonic_duration_ms"] == "unknown"
+    assert legacy_meas["owner_measurement"]["reproducibility"]["status"] == "unavailable"

@@ -3309,12 +3309,12 @@ class PersonaToolBroker:
             owner_meas.get("attempt_id")
             or receipt_obj.get("job_id")
             or receipt_obj.get("backtest_run_id")
-            or clean_tool_call_id
+            or tool_call_id
             or f"att-{uuid.uuid4().hex[:12]}",
             max_chars=160,
         )
         source_event_id = _sanitize_data_text(
-            f"broker:{run_ref}:{clean_tool_call_id or attempt_id}",
+            f"broker:{run_ref}:{tool_call_id or attempt_id}",
             max_chars=160,
         )
 
@@ -3461,7 +3461,7 @@ class PersonaToolBroker:
             "work_ref": work_ref,
             "run_ref": run_ref,
             "run_id": run_id,
-            "tool_call_id": clean_tool_call_id or None,
+            "tool_call_id": tool_call_id or None,
             "tenant_id": tenant_id,
             "persona_id": persona_id,
             "producer": producer,
