@@ -59,7 +59,9 @@ from persona_tool_broker import BrokerConfig, PersonaToolBroker  # noqa: E402
 
 
 JWT_SECRET = "test-p1b-jwt-secret-0123456789abcdef"
-NOW_T0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+# Anchor on the real wall clock: Governance validates expiry against real time, so a
+# hardcoded past instant makes expires_delta_hours approvals fail after it elapses.
+NOW_T0 = datetime.now(timezone.utc).replace(microsecond=0)
 
 
 class _InMemoryGovernanceCommandStore:

@@ -1,0 +1,17 @@
+{
+  "task_id": "PERSONA-TOOL-CI-REGRESSIONS-20261207",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "base_branch": "dev",
+  "problem_register": "docs/operations/problem-register.md (RC2 row)",
+  "changes": [
+    "services/persona/test_tool_profile_revisions.py: NOW_T0 = datetime.now(timezone.utc).replace(microsecond=0); negative expiry/revocation assertions unchanged",
+    "services/research/tests/test_p2c_backtest_experiment_workflow.py: PYTHONPATH (REPO_ROOT first) and cwd=REPO_ROOT on every subprocess.run"
+  ],
+  "production_code_changed": false,
+  "new_jobs_tables_or_writers": false,
+  "verification": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_profile_revisions.py services/research/tests/test_p2c_backtest_experiment_workflow.py",
+    "result": "12 passed, 0 failed"
+  }
+}
