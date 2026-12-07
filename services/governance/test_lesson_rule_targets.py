@@ -209,3 +209,117 @@ def test_tool_capability_grant_scope_separation_and_forbidden_surface():
             {**good_scope, "tool_version": "unknown"}, subject=base_subject
         )
     )
+
+
+def test_p3c_tool_replace_and_tool_revoke_grant_scope_contracts() -> None:
+    """P3-C: tool_replace enforces pinned replacement identity & non-widening; tool_revoke forbids granted_tools."""
+    from services.governance import approval_targets
+    base_subject = {
+        "request_id": "tcr-p3c-001",
+        "persona_id": "persona-alpha",
+        "capability_gap_type": "existing_tool_permission",
+        "requested_operation": "replace pricing tool v1 with v2",
+        "content_digest": "b" * 64,
+        "run_purpose": "daily_cycle",
+        "read_write_behavior": "read_only",
+        "data_classes": ["market_ohlcv", "yield_curves"],
+    }
+    good_replace = {
+        "decision_kind": "tool_replace",
+        "tenant_id": "tenant-alpha",
+        "persona_id": "persona-alpha",
+        "request_id": "tcr-p3c-001",
+        "request_version": "1",
+        "content_digest": "b" * 64,
+        "run_purpose": "daily_cycle",
+        "granted_tools": ["pricing_run_analytics"],
+        "tool_version": "2.0.0",
+        "schema_digest": "sha256:" + ("c" * 64),
+        "server_id": "pantheon-research-authority-mcp",
+        "data_classes": ["market_ohlcv"],
+        "read_write_behavior": "read_only",
+        "replaces_tool": "quant_research_run_diagnostics",
+        "replaces_version": "1.0.0",
+        "replaces_decision_id": "dec-old-1",
+        "canary_comparison_ref": "sha256:" + ("d" * 64),
+    }
+    assert approval_targets.grant_scope_errors(
+        good_replace,
+        subject=base_subject,
+        tenant_id="tenant-alpha",
+        persona_id="persona-alpha",
+        target_id="tcr-p3c-001",
+        target_version="1",
+        content_digest="b" * 64,
+    ) == []
+
+    # Same tool & same version replacement is rejected as no-op.
+    assert any(
+        "must change" in e
+        for e in approval_targets.grant_scope_errors(
+            {
+                **good_replace,
+                "granted_tools": ["quant_research_run_diagnostics"],
+                "tool_version": "1.0.0",
+                "replaces_tool": "quant_research_run_diagnostics",
+                "replaces_version": "1.0.0",
+            },
+            subject=base_subject,
+        )
+    )
+    # Missing replaces_decision_id or unknown replaces_version rejected.
+    assert any(
+        "replaces_decision_id" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_replace, "replaces_decision_id": ""}, subject=base_subject
+        )
+    )
+    assert any(
+        "replaces_version" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_replace, "replaces_version": "unknown"}, subject=base_subject
+        )
+    )
+    # Forbidden candidate tool rejected.
+    assert any(
+        "forbidden" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_replace, "granted_tools": ["broker_place_order"]}, subject=base_subject
+        )
+    )
+
+    # tool_revoke MUST have empty granted_tools (zero permission amplification) and non-empty revoked_tools + target_decision_id.
+    good_revoke = {
+        "decision_kind": "tool_revoke",
+        "tenant_id": "tenant-alpha",
+        "persona_id": "persona-alpha",
+        "request_id": "tcr-p3c-001",
+        "request_version": "1",
+        "content_digest": "b" * 64,
+        "run_purpose": "daily_cycle",
+        "granted_tools": [],
+        "revoked_tools": ["quant_research_run_diagnostics"],
+        "target_decision_id": "dec-old-1",
+        "revocation_reason": "reliability_below_threshold",
+    }
+    assert approval_targets.grant_scope_errors(
+        good_revoke,
+        subject=base_subject,
+        tenant_id="tenant-alpha",
+        persona_id="persona-alpha",
+        target_id="tcr-p3c-001",
+        target_version="1",
+        content_digest="b" * 64,
+    ) == []
+    assert any(
+        "granted_tools must be empty" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_revoke, "granted_tools": ["pricing_run_analytics"]}, subject=base_subject
+        )
+    )
+    assert any(
+        "target_decision_id" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_revoke, "target_decision_id": ""}, subject=base_subject
+        )
+    )

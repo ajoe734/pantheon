@@ -948,9 +948,15 @@ export function createPlugin(deps: PluginDeps = {}) {
                   rememberSessionDenied(agentId, sessionKey, "broker_not_allowed", known?.purpose);
                   return { block: true, blockReason: "broker did not allow the call" };
                 }
-                const allowedTools = Array.isArray(result["allowed_tools"])
+                const revokedSet = new Set(
+                  Array.isArray(result["revoked_tools"])
+                    ? (result["revoked_tools"] as unknown[]).map(String)
+                    : [],
+                );
+                const rawAllowedTools = Array.isArray(result["allowed_tools"])
                   ? (result["allowed_tools"] as unknown[]).map(String)
                   : (known ? [...known.tools] : []);
+                const allowedTools = rawAllowedTools.filter((t) => !revokedSet.has(t));
                 const allowedNativeTools = Array.isArray(result["allowed_native_tools"])
                   ? (result["allowed_native_tools"] as unknown[]).map(String)
                   : (known ? [...known.nativeTools] : []);
@@ -962,6 +968,10 @@ export function createPlugin(deps: PluginDeps = {}) {
                   typeof result["allow_native_read"] === "boolean"
                     ? result["allow_native_read"]
                     : purpose !== "research_readonly" && purpose !== "research_child";
+                if (result["kill_switch_active"] === true && !isNativeGoverned) {
+                  rememberSessionDenied(agentId, sessionKey, "capability_grant_kill_switch", purpose);
+                  return { block: true, blockReason: `persona tool blocked: capability_grant_kill_switch` };
+                }
                 rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead, allowedNativeTools);
                 if (tool === "read" && !allowNativeRead) {
                   return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
@@ -969,7 +979,7 @@ export function createPlugin(deps: PluginDeps = {}) {
                 if (NATIVE_DYNAMIC_AUTH_TOOLS.has(tool) && !allowedNativeTools.includes(tool)) {
                   return { block: true, blockReason: `tool ${tool} is not allowed for this persona session` };
                 }
-                if (!isNativeGoverned && !allowedTools.includes(canonicalTool)) {
+                if (!isNativeGoverned && (revokedSet.has(canonicalTool) || !allowedTools.includes(canonicalTool))) {
                   return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
                 }
                 return undefined;
