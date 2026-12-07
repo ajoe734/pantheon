@@ -1029,3 +1029,129 @@ def test_p2a_governed_market_snapshot_provenance_replay_correction_and_probe(tmp
     )
     assert pit_resp["missingness"]["bars_not_point_in_time"] == 1
     assert all(r["available_time"] <= pit_resp["as_of"] for r in pit_resp["rows"])
+
+
+def test_p2a_as_of_replay_is_deterministic_after_newer_days_arrive(tmp_path):
+    """Regression for P2A-02 PIT replay determinism: identical as_of reads (without end_date or snapshot_id)
+    must keep identical snapshot_id, manifest_digest, watermark, lineage, and bars_not_point_in_time
+    even after newer trading days arrive in the store."""
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    store = DailyBarsStore(tmp_path)
+    ds = trading_days(16)  # ends at 2026-11-24; NOW is 2026-11-25T06:00:00Z (settled_end_day == 2026-11-24)
+    for i, d in enumerate(ds):
+        store.write_day(
+            d,
+            [
+                {**row("2330.TW", d, 600.0 + i), "lineage_ref": f"hist-lin-{d}"},
+                {**row("2317.TW", d, 120.0 + i), "lineage_ref": f"hist-lin-{d}"},
+            ],
+            ingest_run_id=f"hist-{d}",
+            connector_id="collector-tw-twse-price-history",
+        )
+    persist_verified_actions(tmp_path, [])
+
+    before = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        purpose="pit_replay_before_future_days",
+        as_of=NOW,
+        window_days=16,
+        limit=50,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert before["watermark"]["window_end"] == ds[-1] == "2026-11-24"
+    assert before["missingness"]["bars_not_point_in_time"] == 0
+
+    # Newer days arrive: both same-UTC-day as NOW (2026-11-25, ingested at 11:00Z > 06:00Z) and next day (2026-11-26).
+    for future_day, base_px in (("2026-11-25", 700.0), ("2026-11-26", 710.0)):
+        store.write_day(
+            future_day,
+            [
+                {**row("2330.TW", future_day, base_px), "lineage_ref": f"future-lin-{future_day}"},
+                {**row("2317.TW", future_day, base_px / 5.0), "lineage_ref": f"future-lin-{future_day}"},
+            ],
+            ingest_run_id=f"future-{future_day}",
+            connector_id="collector-tw-twse-price-history",
+        )
+
+    # Replay with the exact same as_of (still without end_date or snapshot_id): must be byte-identical.
+    after = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        purpose="pit_replay_before_future_days",
+        as_of=NOW,
+        window_days=16,
+        limit=50,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert after["snapshot_id"] == before["snapshot_id"]
+    assert after["manifest_digest"] == before["manifest_digest"]
+    assert after["snapshot_version"] == before["snapshot_version"]
+    assert after["watermark"] == before["watermark"]
+    assert after["source"] == before["source"]
+    assert all("future-lin-" not in ref for ref in after["source"]["lineage_refs_sample"])
+    assert after["missingness"] == before["missingness"]
+    assert after["missingness"]["bars_not_point_in_time"] == 0
+    assert after["rows"] == before["rows"]
+
+    # Explicit end_date beyond settled_end_day(as_of) is also clamped to settled_end_day(as_of).
+    clamped = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        purpose="pit_clamped_end_date",
+        start_date=ds[0],
+        end_date="2026-11-26",
+        as_of=NOW,
+        limit=50,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert clamped["snapshot_id"] == before["snapshot_id"]
+    assert clamped["watermark"]["window_end"] == "2026-11-24"
+    assert clamped["missingness"]["bars_not_point_in_time"] == 0
+
+    # Pinned future snapshot_id beyond settled_end_day(as_of) fails closed.
+    future_snap = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        as_of=datetime(2026, 11, 27, 6, 0, tzinfo=timezone.utc),
+        root=tmp_path,
+        policy=SMALL,
+    )["snapshot_id"]
+    with pytest.raises(gmd.GovernedMarketDatasetError) as future_pin_err:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"],
+            tenant_id="tenant-a",
+            entitled_scopes=["market_daily"],
+            owner_approved=True,
+            snapshot_id=future_snap,
+            as_of=NOW,
+            root=tmp_path,
+            policy=SMALL,
+        )
+    assert future_pin_err.value.code == "invalid_date_range"
+
+    # Staleness guard still fires when unpinned as_of is well beyond the newest stored day.
+    with pytest.raises(gmd.GovernedMarketDatasetError) as stale_err:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"],
+            tenant_id="tenant-a",
+            entitled_scopes=["market_daily"],
+            owner_approved=True,
+            as_of=datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc),
+            root=tmp_path,
+            policy=SMALL,
+        )
+    assert stale_err.value.code == "daily_bars_store_stale"
+    assert stale_err.value.source_gap is True

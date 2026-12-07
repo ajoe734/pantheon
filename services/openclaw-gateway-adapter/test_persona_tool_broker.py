@@ -7294,3 +7294,224 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_p2a_regressions_cursor_pins_resolved_as_of_and_prohibited_scope_union(tmp_path):
+    """Regressions for PR #8529 review findings:
+    1. Pagination cursor pins resolved as_of when caller omits as_of, preventing page-2 drift
+       even when the clock advances and new bars/days arrive mid-pagination.
+    2. Prohibited/revoked scopes declared on EITHER owner tool_pin OR agent grant are denied (403)
+       before intersecting data_classes (never stripped by set intersection).
+    3. Dead BrokerConfig.market_data_api_url field is removed.
+    """
+    from datetime import date, datetime, timedelta, timezone
+
+    from integrations.openclaw.persona_agent_sync import build_governed_persona_tool_profile
+    from persona_tool_broker import (
+        MARKET_DATA_MCP_SERVER_ID,
+        MARKET_DATA_SCHEMA_DIGEST,
+        MARKET_DATA_TOOL_VERSION,
+        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+        PURPOSE_DAILY_CYCLE,
+        governed_market_data_get,
+    )
+    from services.research import governed_market_dataset as gmd
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    # 3. Verify dead config attribute is gone.
+    assert not hasattr(BrokerConfig, "market_data_api_url")
+    assert not hasattr(BrokerConfig.from_env(), "market_data_api_url")
+
+    # Seed store through 2026-11-24; last day has a late bar available at 2026-11-25T06:01:00Z
+    # (not yet available at Page-1 clock 2026-11-25T06:00:00Z, but available at Page-2 clock 06:02:00Z).
+    store_dir = tmp_path / "p2a_reg_store"
+    store = DailyBarsStore(store_dir)
+    days: list[str] = []
+    cur = date(2026, 11, 24)
+    while len(days) < 12:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    days.sort()
+
+    def _bar(sym: str, d: str, close: float, av: datetime) -> dict:
+        ohlcv = {
+            "open": close - 1.0,
+            "high": close + 1.0,
+            "low": close - 2.0,
+            "close": close,
+            "volume": 1000.0,
+            "adjusted": False,
+            "traded_value": 10_000_000.0,
+            "available_time": av,
+            "trading_status": "traded",
+        }
+        return {
+            "market": "TW",
+            "symbol": sym,
+            "trade_date": d,
+            **ohlcv,
+            "source_id": "collector-tw-twse-price-history",
+            "ingest_run_id": f"ing-{d}",
+            "lineage_ref": f"lin-{d}",
+            "content_hash": dbs._sha(
+                {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in ohlcv.items()}
+            ),
+        }
+
+    for i, d in enumerate(days):
+        av_2330 = (
+            datetime(2026, 11, 25, 6, 1, tzinfo=timezone.utc)
+            if d == days[-1]
+            else datetime.fromisoformat(d + "T11:00:00+00:00")
+        )
+        store.write_day(
+            d,
+            [_bar("2330.TW", d, 600.0 + i, av_2330)],
+            ingest_run_id=f"ing-{d}",
+            connector_id="collector-tw-twse-price-history",
+        )
+    persist_verified_actions(store_dir, [])
+
+    granted_profile = build_governed_persona_tool_profile(extra_granted_tools=[PERSONA_MARKET_DATA_SNAPSHOT_TOOL])
+    scope_state = {
+        "owner_scopes": ["market_daily", "official_reference"],
+        "agent_scopes": ["market_daily", "official_reference"],
+    }
+
+    def _pin(scopes: list[str]) -> dict:
+        return {
+            "governance_decision_id": "gov-dec-reg-1",
+            "tool_version": MARKET_DATA_TOOL_VERSION,
+            "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
+            "server_id": MARKET_DATA_MCP_SERVER_ID,
+            "data_classes": list(scopes),
+            "read_write_behavior": "read_only",
+            "expires_at": "2027-12-31T00:00:00Z",
+        }
+
+    def agent_lookup(aid: str):
+        if aid != ALPHA:
+            return None
+        return {
+            "id": ALPHA,
+            "tenant_id": "tenant-a",
+            "profile_revision": "ptp-alpha-reg:1",
+            "tools": granted_profile,
+            "pantheon_tool_grants": {PERSONA_MARKET_DATA_SNAPSHOT_TOOL: _pin(scope_state["agent_scopes"])},
+        }
+
+    def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id=None):
+        return {
+            "persona_id": persona_id,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": run_purpose,
+            "snapshot_id": snapshot_id or "snap-reg",
+            "profile_revision": "ptp-alpha-reg:1",
+            "effective_tools": [PERSONA_MARKET_DATA_SNAPSHOT_TOOL],
+            "revoked_tools": [],
+            "tool_pins": {PERSONA_MARKET_DATA_SNAPSHOT_TOOL: _pin(scope_state["owner_scopes"])},
+            "source_refs": ["persona:alpha:reg"],
+        }
+
+    current_now = [datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc)]
+    cfg = BrokerConfig(
+        enabled=True,
+        token="reg-tok",
+        state_path=str(tmp_path / "broker-reg.sqlite"),
+        registry_ttl_seconds=0.0,
+        market_data_connector_enabled=True,
+        market_data_store_root=str(store_dir),
+    )
+    base_reader = governed_market_data_get(cfg)
+    small_policy = gmd.MarketPolicy(window_days=30, min_history_days=5, liquidity_days=5, min_liquidity_observations=3)
+    broker = PersonaToolBroker(
+        cfg,
+        agent_lookup=agent_lookup,
+        memory_get=lambda *a, **k: {"items": []},
+        capability_get=capability_get,
+        market_data_get=lambda **kw: base_reader(policy=small_policy, now=lambda: current_now[0], **kw),
+        clock=lambda: current_now[0].timestamp(),
+    )
+    skey = f"agent:{ALPHA}:openai-user:u-reg"
+    broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-reg", tenant_id="tenant-a", snapshot_id="snap-reg")
+    auth_hdr = "Bearer reg-tok"
+
+    def _invoke(tc_id: str, params: dict):
+        a = broker.handle(
+            authorization=auth_hdr,
+            authorize_only=True,
+            body={
+                "tool": PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+                "agent_id": ALPHA,
+                "session_key": skey,
+                "run_id": "run-reg",
+                "tool_call_id": tc_id,
+                "params": params,
+            },
+        )
+        if a.status_code != 200:
+            return a
+        return broker.handle(
+            authorization=auth_hdr,
+            body={
+                "tool": PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+                "agent_id": ALPHA,
+                "session_key": skey,
+                "run_id": "run-reg",
+                "tool_call_id": tc_id,
+                "params": params,
+            },
+        )
+
+    # 1. Page 1 WITHOUT as_of at 2026-11-25T06:00:00Z -> only 11 PIT rows (2026-11-24 bar is at 06:01Z > 06:00Z).
+    p1 = _invoke("tc-p1", {"instruments": ["2330.TW"], "window_days": 12, "purpose": "cursor_as_of_pin", "limit": 6})
+    assert p1.status_code == 200, p1.body
+    r1 = p1.body["result"]
+    assert r1["as_of"] == "2026-11-25T06:00:00Z"
+    assert r1["pagination"]["total_rows"] == 11
+    assert r1["pagination"]["returned_rows"] == 6
+    cursor = r1["pagination"]["next_cursor"]
+    assert cursor
+
+    # Write a newer day 2026-11-25 and advance clock past 06:01Z to 06:02Z (still within 300s cursor TTL).
+    # Without cursor as_of pinning, Page 2 would see the 06:01Z bar (total_rows=12) and/or change as_of.
+    store.write_day(
+        "2026-11-25",
+        [_bar("2330.TW", "2026-11-25", 650.0, datetime(2026, 11, 25, 11, 0, tzinfo=timezone.utc))],
+        ingest_run_id="ing-2026-11-25",
+        connector_id="collector-tw-twse-price-history",
+    )
+    current_now[0] = datetime(2026, 11, 25, 6, 2, tzinfo=timezone.utc)
+    p2 = _invoke(
+        "tc-p2",
+        {"instruments": ["2330.TW"], "window_days": 12, "purpose": "cursor_as_of_pin", "cursor": cursor, "limit": 6},
+    )
+    assert p2.status_code == 200, p2.body
+    r2 = p2.body["result"]
+    assert r2["as_of"] == r1["as_of"] == "2026-11-25T06:00:00Z"
+    assert r2["snapshot_id"] == r1["snapshot_id"]
+    assert r2["manifest_digest"] == r1["manifest_digest"]
+    assert r2["pagination"]["total_rows"] == 11
+    assert r2["pagination"]["returned_rows"] == 5
+    assert r2["pagination"]["has_more"] is False
+    all_dates = [row["date"] for row in r1["rows"]] + [row["date"] for row in r2["rows"]]
+    assert len(all_dates) == len(set(all_dates)) == 11
+    assert days[-1] not in all_dates  # 06:01Z bar stayed excluded on Page 2!
+
+    # 2. One-sided prohibited / revoked scopes on EITHER owner pin OR agent grant must fail closed with 403!
+    for idx, (owner_s, agent_s) in enumerate([
+        (["market_daily", "revoked"], ["market_daily"]),
+        (["market_daily", "prohibited"], ["market_daily"]),
+        (["market_daily"], ["market_daily", "prohibited"]),
+        (["market_daily"], ["market_daily", "revoked"]),
+    ]):
+        scope_state["owner_scopes"] = owner_s
+        scope_state["agent_scopes"] = agent_s
+        broker.invalidate_registry_cache()
+        denied = _invoke(f"tc-prohib-{idx}", {"instruments": ["2330.TW"], "purpose": f"prohibited_one_side_{idx}"})
+        assert denied.status_code == 403, f"expected 403 for owner={owner_s} agent={agent_s}, got {denied}"
+        assert denied.body["reason"] == "data_entitlement_denied"

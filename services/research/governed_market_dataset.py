@@ -871,9 +871,19 @@ def read_governed_market_snapshot(
     if as_of is not None:
         as_of_utc = _parse_as_of_utc(as_of)
     elif snapshot_end is not None:
-        as_of_utc = datetime.fromisoformat(f"{snapshot_end}T23:59:59+00:00")
+        # Settled replay cutoff for a pinned snapshot_id: 23:59:59Z on snapshot_end + 1 day,
+        # so settled_end_day(as_of_utc) == snapshot_end and every settled bar through snapshot_end is visible.
+        settled_next_day = (date.fromisoformat(snapshot_end) + timedelta(days=1)).isoformat()
+        as_of_utc = datetime.fromisoformat(f"{settled_next_day}T23:59:59+00:00")
     else:
         as_of_utc = _as_of(now).astimezone(timezone.utc)
+
+    as_of_end = settled_end_day(as_of_utc)
+    if snapshot_end is not None and snapshot_end > as_of_end:
+        raise GovernedMarketDatasetError(
+            "invalid_date_range",
+            f"pinned snapshot date {snapshot_end} exceeds settled as_of date {as_of_end}",
+        )
 
     active_policy = policy or MarketPolicy()
     resolved_root = Path(root) if root is not None else store_root(env)
@@ -881,7 +891,12 @@ def read_governed_market_snapshot(
     resolved_trace_id = _sanitize_provenance_text(trace_id, max_chars=120) or f"mkt-{uuid.uuid4().hex[:20]}"
 
     try:
-        effective_manifest_end = snapshot_end or clean_end
+        if snapshot_end is not None:
+            effective_manifest_end = snapshot_end
+        elif clean_end is not None:
+            effective_manifest_end = min(clean_end, as_of_end)
+        else:
+            effective_manifest_end = as_of_end
         try:
             window, digests = _window_manifests(reader, effective_manifest_end, active_policy)
         except GovernedMarketDatasetError as exc:
@@ -895,11 +910,11 @@ def read_governed_market_snapshot(
             raise
 
         latest = window[-1]
-        age = (as_of_utc.date() - date.fromisoformat(latest)).days
-        if effective_manifest_end is None and age > active_policy.max_stale_calendar_days:
+        age = (date.fromisoformat(as_of_end) - date.fromisoformat(latest)).days
+        if snapshot_end is None and clean_end is None and age > active_policy.max_stale_calendar_days:
             raise GovernedMarketDatasetError(
                 "daily_bars_store_stale",
-                f"newest stored day {latest} is {age} days before {as_of_utc.date().isoformat()} "
+                f"newest stored day {latest} is {age} days before {as_of_end} "
                 f"(limit {active_policy.max_stale_calendar_days})",
                 source_gap=True,
                 recommended_gap_type="source_or_entitlement_gap",
@@ -1177,7 +1192,12 @@ def probe_persona_market_snapshot(
     resolved_root = Path(root) if root is not None else store_root()
     selected = list(instruments or ())
     if not selected:
-        boundary = build_market_boundary(resolved_root, policy=policy, now=as_of)
+        probe_end = (
+            "-".join(str(snapshot_id).split("-")[1:4])
+            if snapshot_id and len(str(snapshot_id).split("-")) == 5 and str(snapshot_id).startswith("gmd-")
+            else settled_end_day(_parse_as_of_utc(as_of) if as_of is not None else _as_of(None))
+        )
+        boundary = build_market_boundary(resolved_root, policy=policy, now=as_of, end_date=probe_end)
         selected = select_market_symbols(boundary, 2)
     first = read_governed_market_snapshot(
         instruments=selected,

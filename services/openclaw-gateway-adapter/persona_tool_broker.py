@@ -440,7 +440,6 @@ class BrokerConfig:
     max_calls: int = MAX_CALLS
     market_data_connector_enabled: bool = False
     market_data_store_root: str = ""
-    market_data_api_url: str = ""
 
     @classmethod
     def from_env(cls) -> "BrokerConfig":
@@ -485,7 +484,6 @@ class BrokerConfig:
                 or os.getenv("GOVERNED_MARKET_STORE_ROOT")
                 or ""
             ).strip(),
-            market_data_api_url=(os.getenv("PERSONA_TOOL_BROKER_MARKET_DATA_API_URL") or "").strip(),
         )
 
     def limit_for(self, tool: str) -> int:
@@ -2516,6 +2514,13 @@ class PersonaToolBroker:
 
         owner_scopes = _clean_scopes(owner_pin.get("data_classes")) if owner_pin is not None else None
         agent_scopes = _clean_scopes(agent_grant.get("data_classes"))
+        declared_scopes = (owner_scopes or set()) | (agent_scopes or set())
+        if declared_scopes & MARKET_DATA_PROHIBITED_SCOPES:
+            raise BrokerRefusal(
+                403,
+                "data_entitlement_denied",
+                "licensed data_classes entitlement contains a prohibited or revoked scope",
+            )
         if owner_scopes is not None and agent_scopes is not None:
             effective_scopes = owner_scopes & agent_scopes
         elif owner_scopes is not None:
@@ -2525,11 +2530,11 @@ class PersonaToolBroker:
         else:
             effective_scopes = set()
 
-        if not effective_scopes or (effective_scopes & MARKET_DATA_PROHIBITED_SCOPES):
+        if not effective_scopes:
             raise BrokerRefusal(
                 403,
                 "data_entitlement_denied",
-                "licensed data_classes entitlement is missing or prohibited",
+                "licensed data_classes entitlement is missing",
             )
         if not (effective_scopes & MARKET_DATA_REQUIRED_LICENSED_SCOPES):
             raise BrokerRefusal(
@@ -2559,6 +2564,7 @@ class PersonaToolBroker:
         persona_id: str,
         run_ref: str,
         snapshot_id: str,
+        as_of: str,
         profile_revision: str,
         query_digest: str,
     ) -> str:
@@ -2569,6 +2575,7 @@ class PersonaToolBroker:
                 "p": persona_id,
                 "r": run_ref,
                 "s": snapshot_id,
+                "a": as_of,
                 "v": profile_revision,
                 "q": query_digest,
             },
@@ -2577,6 +2584,19 @@ class PersonaToolBroker:
         ).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()[:32]
 
+    @staticmethod
+    def _normalize_as_of_iso(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except ValueError:
+            pass
+        return text
+
     def _encode_market_cursor(
         self,
         *,
@@ -2584,11 +2604,15 @@ class PersonaToolBroker:
         persona_id: str,
         run_ref: str,
         snapshot_id: str,
+        as_of: str,
         profile_revision: str,
         query_digest: str,
         offset: int,
         exp: float,
     ) -> str:
+        norm_as_of = self._normalize_as_of_iso(as_of)
+        if not norm_as_of:
+            raise BrokerRefusal(500, "cursor_encoding_overflow", "market data cursor missing resolved as_of")
         body = {
             "v": 1,
             "b": self._market_cursor_binding_digest(
@@ -2596,10 +2620,12 @@ class PersonaToolBroker:
                 persona_id=persona_id,
                 run_ref=run_ref,
                 snapshot_id=snapshot_id,
+                as_of=norm_as_of,
                 profile_revision=profile_revision,
                 query_digest=query_digest,
             ),
             "s": snapshot_id,
+            "a": norm_as_of,
             "o": offset,
             "e": int(exp),
         }
@@ -2624,7 +2650,8 @@ class PersonaToolBroker:
         expected_profile_revision: str,
         expected_query_digest: str,
         expected_snapshot_id: Optional[str] = None,
-    ) -> tuple[int, str]:
+        expected_as_of: Optional[str] = None,
+    ) -> tuple[int, str, str]:
         if not cursor or len(cursor) > MAX_MARKET_DATA_CURSOR_CHARS or "." not in cursor:
             raise BrokerRefusal(422, "invalid_cursor", "cursor is malformed")
         parts = cursor.split(".")
@@ -2650,13 +2677,19 @@ class PersonaToolBroker:
         cursor_snapshot = str(body.get("s") or "").strip()
         if not cursor_snapshot:
             raise BrokerRefusal(422, "invalid_cursor", "cursor missing snapshot binding")
+        cursor_as_of = str(body.get("a") or "").strip()
+        if not cursor_as_of:
+            raise BrokerRefusal(422, "invalid_cursor", "cursor missing as_of binding")
         if expected_snapshot_id and expected_snapshot_id != cursor_snapshot:
             raise BrokerRefusal(403, "cursor_binding_mismatch", "cursor snapshot does not match requested snapshot_id")
+        if expected_as_of and self._normalize_as_of_iso(expected_as_of) != self._normalize_as_of_iso(cursor_as_of):
+            raise BrokerRefusal(403, "cursor_binding_mismatch", "cursor as_of does not match requested as_of")
         expected_binding = self._market_cursor_binding_digest(
             tenant_id=expected_tenant,
             persona_id=expected_persona,
             run_ref=expected_run_ref,
             snapshot_id=cursor_snapshot,
+            as_of=cursor_as_of,
             profile_revision=expected_profile_revision,
             query_digest=expected_query_digest,
         )
@@ -2665,7 +2698,7 @@ class PersonaToolBroker:
         offset = body.get("o")
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise BrokerRefusal(422, "invalid_cursor", "cursor offset is invalid")
-        return offset, cursor_snapshot
+        return offset, cursor_snapshot, cursor_as_of
 
     def _market_data_snapshot(
         self,
@@ -2706,8 +2739,9 @@ class PersonaToolBroker:
 
         offset = 0
         pinned_snapshot_id = args.snapshot_id
+        pinned_as_of = args.as_of
         if args.cursor is not None and args.cursor != "":
-            offset, cursor_snapshot = self._decode_market_cursor(
+            offset, cursor_snapshot, cursor_as_of = self._decode_market_cursor(
                 args.cursor,
                 expected_tenant=tenant_id,
                 expected_persona=persona_id,
@@ -2715,8 +2749,10 @@ class PersonaToolBroker:
                 expected_profile_revision=profile_rev,
                 expected_query_digest=query_fingerprint,
                 expected_snapshot_id=pinned_snapshot_id,
+                expected_as_of=pinned_as_of,
             )
             pinned_snapshot_id = cursor_snapshot
+            pinned_as_of = cursor_as_of
 
         trace_id = f"mkt-{run['run_ref'][:12]}-{uuid.uuid4().hex[:12]}"
         try:
@@ -2730,7 +2766,7 @@ class PersonaToolBroker:
                 end_date=args.end_date,
                 window_days=args.window_days,
                 frequency=args.frequency,
-                as_of=args.as_of,
+                as_of=pinned_as_of,
                 fields=args.fields,
                 snapshot_id=pinned_snapshot_id,
                 adjustment_policy=args.adjustment_policy,
@@ -2804,12 +2840,15 @@ class PersonaToolBroker:
             raise BrokerRefusal(403, "tenant_mismatch", "owner response tenant_id mismatch")
 
         resolved_snapshot_id = _sanitize_data_text(owner_resp.get("snapshot_id"), max_chars=120)
+        resolved_as_of = _sanitize_data_text(owner_resp.get("as_of") or "", max_chars=64)
+        if not resolved_as_of:
+            raise MarketDataCallError(502, "market_data_owner_invalid_response", "owner response missing as_of")
         manifest_digest = _sanitize_data_text(owner_resp.get("manifest_digest"), max_chars=128)
         snapshot_ref = _sanitize_data_text(
             owner_resp.get("snapshot_ref") or f"daily_bars:{resolved_snapshot_id}", max_chars=160
         )
 
-        # Replace raw numeric next_offset with opaque HMAC-signed, session/tenant/query-bound cursor.
+        # Replace raw numeric next_offset with opaque HMAC-signed, session/tenant/query/as_of-bound cursor.
         raw_page = owner_resp.get("pagination") if isinstance(owner_resp.get("pagination"), Mapping) else {}
         has_more = bool(raw_page.get("has_more"))
         next_offset = raw_page.get("next_offset")
@@ -2820,6 +2859,7 @@ class PersonaToolBroker:
                 persona_id=persona_id,
                 run_ref=str(run["run_ref"]),
                 snapshot_id=resolved_snapshot_id,
+                as_of=resolved_as_of,
                 profile_revision=profile_rev,
                 query_digest=query_fingerprint,
                 offset=next_offset,
@@ -2835,7 +2875,7 @@ class PersonaToolBroker:
             "source_dataset_refs": [snapshot_ref],
             "source": owner_resp.get("source") if isinstance(owner_resp.get("source"), Mapping) else {},
             "timezone": owner_resp.get("timezone") if isinstance(owner_resp.get("timezone"), Mapping) else {},
-            "as_of": _sanitize_data_text(owner_resp.get("as_of") or "", max_chars=64),
+            "as_of": resolved_as_of,
             "frequency": _sanitize_data_text(owner_resp.get("frequency") or "1d", max_chars=20),
             "purpose": _sanitize_data_text(owner_resp.get("purpose") or args.purpose, max_chars=200),
             "fields": list(owner_resp.get("fields") or ()),
