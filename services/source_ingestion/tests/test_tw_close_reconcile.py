@@ -409,3 +409,36 @@ def test_official_cadence_accepts_when_both_receipts_are_past():
     actual, tcw = _official_stale_with_covers()
     actual["connectors"][1]["latest_source_record_receipt"]["finished_at"] = "2026-11-27T07:30:00Z"
     _run_official(actual, tcw)  # must return successfully (terminal acceptance)
+
+
+# --- TW-OFFICIAL-READBACK-PUBLISHED-SESSION-COVER-20261207: governed-calendar cover tests ---
+
+
+def test_official_cover_accepted_day_after_exchange_holiday():
+    # 2026-10-09 is an exchange holiday: on Monday 10-12 the latest closed session is Thursday 10-08.
+    actual, tcw = _official_stale_with_covers()
+    text = json.dumps(actual).replace("2026-11-27", "2026-10-08").replace("2026-11-26", "2026-10-07")
+    actual = json.loads(text)
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    actual["connectors"][2]["latest_source_record"]["metadata"]["calendar_evidence"] = (
+        governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-10-07")
+    )
+    actual["captured_at"] = "2026-10-12T01:00:00Z"
+    cs = actual["controller_state"]
+    kwargs = dict(
+        reconcile=tcw._collector_reconcile(TWSE, TPEX, OFFICIAL), schedule=tcw._schedule(), actual=actual,
+        expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
+        expected_deployment=cs["deployment"], collector_connector_ids=(TWSE, TPEX),
+    )
+    controller_worker._validate_terminal_readback(now=datetime(2026, 10, 12, 1, 0, tzinfo=timezone.utc), **kwargs)
+    # Tuesday morning the latest closed session moves to Monday, so the same cover is stale.
+    actual["captured_at"] = "2026-10-13T01:00:00Z"
+    with pytest.raises(controller_worker.ControllerTickError, match="freshness_outside_cadence"):
+        controller_worker._validate_terminal_readback(now=datetime(2026, 10, 13, 1, 0, tzinfo=timezone.utc), **kwargs)
+
+
+def test_official_cadence_invalid_interval_still_fails_closed_with_current_cover():
+    actual, tcw = _official_stale_with_covers()
+    actual["connectors"][2]["schedule"]["interval_seconds"] = 0
+    assert OFFICIAL + ":freshness_outside_cadence" in _official_tokens(actual, tcw)

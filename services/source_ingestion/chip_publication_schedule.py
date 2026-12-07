@@ -771,13 +771,31 @@ def finmind_fundamental_publication_fresh(
         return False
     if deadline is None:
         return False
-    return source_timestamp.astimezone(TAIPEI_TZ).date() >= deadline
+    stamp = source_timestamp.astimezone(TAIPEI_TZ).date()
+    max_deadline = finmind_fundamental_max_publication_date(dataset, now)
+    return stamp >= deadline and (max_deadline is not None and stamp <= max_deadline)
+
+
+def finmind_fundamental_max_publication_date(dataset: str, now: datetime) -> date | None:
+    """Latest statutory timestamp date a stored period may carry at ``now``.
+
+    An early-published period is the newest *closed* period (its statutory deadline may still be
+    in the future); a period that has not closed yet is not acceptable. ``None`` when unresolved.
+    """
+    from services.source_ingestion.feature_catalogue import statutory_available_date
+
+    try:
+        latest_closed = max(expected_finmind_fundamental_period_ends(dataset, now.astimezone(TAIPEI_TZ).date()))
+    except ValueError:
+        return None
+    return statutory_available_date(dataset, latest_closed)
 
 
 __all__ = [
     "FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS",
     "FINMIND_FUNDAMENTAL_PUBLICATION_GRACE_DAYS",
     "finmind_fundamental_publication_fresh",
+    "finmind_fundamental_max_publication_date",
     "CHIP_PUBLICATION_SCHEDULES",
     "ChipPublicationSchedule",
     "ChipPublicationVerdict",

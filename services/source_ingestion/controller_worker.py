@@ -1289,7 +1289,6 @@ def _validate_terminal_readback(
                     except ValueError:
                         cover_current = False
                     staleness_seconds = 0 if cover_current else None
-                    interval_seconds = max(interval_seconds, 1)
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
             if not isinstance(record, Mapping) or record.get("status") != "normalized":
@@ -1441,7 +1440,6 @@ def _validate_terminal_readback(
                         # An early-published newer period carries a future statutory timestamp;
                         # that is fresh, so only an implausibly far-future stamp is rejected.
                         available_at is None
-                        or (available_at - now_dt).total_seconds() > 45 * 86400
                         or not finmind_fundamental_publication_fresh(
                             FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS[connector_id],
                             available_at,

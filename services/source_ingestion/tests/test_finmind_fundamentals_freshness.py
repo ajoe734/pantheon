@@ -115,3 +115,18 @@ def test_other_connectors_unchanged(monkeypatch) -> None:
     monkeypatch.setattr(runtime_module, "FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS", {})
     before = snapshot()
     assert after == before
+
+
+@pytest.mark.parametrize(
+    ("ts", "stale"),
+    [
+        ("2026-12-10T10:00:00Z", False),  # early-published Nov revenue, statutory stamp ahead of now
+        ("2027-01-10T10:00:00Z", True),  # Dec month not closed: no early-publish credit
+        ("2026-10-10T10:00:00Z", True),  # required Oct period missing
+    ],
+)
+def test_early_published_monthly_revenue_window(ts, stale) -> None:
+    # Hosted run 47804056757 shape: 2026-12-07T10:50Z, stored newest period Nov (stamp 2026-12-10).
+    s = _summary(MONTHLY, ts, _utc(2026, 12, 7, 10, 50))
+    assert s["stale"] is stale
+    assert (s["status"] == "stale") is stale

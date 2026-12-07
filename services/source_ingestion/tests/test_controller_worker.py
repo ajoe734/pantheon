@@ -4935,3 +4935,46 @@ def test_official_cover_friday_accepted_monday_morning():
         expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
         expected_deployment=cs["deployment"], collector_connector_ids=(tcr.TWSE, tcr.TPEX),
         now=datetime(2026, 11, 30, 0, 30, tzinfo=timezone.utc))
+
+
+def _finmind_monthly_readback(available_time: str, now: datetime) -> dict[str, Any]:
+    actual = _actual_readback()
+    actual["captured_at"] = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    item = actual["connectors"][0]
+    cid = "tw-finmind-monthly-revenue"
+    item["connector_id"] = cid
+    item["connector"]["connector_id"] = cid
+    item["schedule"]["connector_id"] = cid
+    item["desired_state"]["dataset"] = "tw_monthly_revenue"
+    item["source_health"]["source_id"] = cid
+    rec = item["latest_source_record"]
+    rec["connector_id"] = cid
+    rec["provenance"]["available_time"] = available_time
+    rec["provenance"]["dataset"] = "tw_monthly_revenue"
+    return actual
+
+
+@pytest.mark.parametrize(
+    ("available_time", "stale"),
+    [
+        ("2026-12-10T10:00:00Z", False),  # early-published Nov revenue (newest closed month)
+        ("2026-11-10T10:00:00Z", False),  # required Oct revenue
+        ("2027-01-10T10:00:00Z", True),  # Dec revenue: month not closed yet
+        ("2026-10-10T10:00:00Z", True),  # required period missing
+    ],
+)
+def test_terminal_readback_finmind_monthly_revenue_publication_window(available_time: str, stale: bool) -> None:
+    now = datetime(2026, 12, 7, 10, 50, tzinfo=timezone.utc)
+    actual = _finmind_monthly_readback(available_time, now)
+    reconcile = _reconcile()
+    action = reconcile["results"][0]["actions"][0]
+    action.update(connector_id="tw-finmind-monthly-revenue", dataset="tw_monthly_revenue")
+    kwargs = dict(reconcile=reconcile, schedule=_schedule(), actual=actual, now=now)
+    try:
+        _validate_terminal_readback(**kwargs)
+        tokens = ""
+    except ControllerTickError as exc:
+        tokens = str(exc)
+    assert ("tw-finmind-monthly-revenue:source_data_stale" in tokens) is stale
+    if not stale:
+        assert tokens == ""  # fully accepted, not vacuously passing on another refusal

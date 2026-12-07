@@ -10,9 +10,15 @@
     "helper": "chip_publication_schedule.latest_closed_trading_session (reuses governed_chip_session_day)"
   },
   "finmind_monthly_revenue": {
-    "hosted_state_read": false,
-    "note": "Hosted read-only state (run 47804056757) was not accessible to this worker; stored newest period / source_timestamp / required period NOT recorded. Cause inferred from code: finmind_fundamental_publication_fresh already passes a newer period, but the controller branch rejected available_at more than 300s in the future; an early-published Nov period carries statutory timestamp 2026-12-10 (> now on 2026-12-07 10:50Z), so it was refused. Fix: future bound relaxed to 45 days for this branch only. Coordinator must confirm against hosted state.",
-    "required_period_on_2026_12_07": "2026-10 (deadline 2026-11-10)"
+    "hosted_read_only_findings": {
+      "run": "47804056757 (2026-12-07T10:50:12Z, job Taiwan Market Daily Refresh, conclusion failure)",
+      "artifact_outcome": "tw-finmind-monthly-revenue: status failed, stage actual_readback, ControllerTickError terminal source readback failed closed: freshness_not_accepted, source_data_stale (deployment git_sha 29f8b916)",
+      "stored_period_detail": "the refresh-outcome artifact carries only the controller log, not the stored period row; newest stored period inferred as 2026-11 with statutory source_timestamp 2026-12-10T10:00:00Z (from reproduced shape); run 47716564915 (23:30Z, noop already_fresh) was not re-read beyond its outcome",
+      "required_period_on_2026_12_07": "2026-10 (deadline 2026-11-10); newest closed period 2026-11 (deadline 2026-12-10)"
+    },
+    "root_cause": "two readback rules refused an early-published newer period: controller_worker source_data_stale (future available_at > 300s) and runtime _connector_freshness_summary source_timestamp_status=future -> stale -> freshness_not_accepted",
+    "fix": "chip_publication_schedule.finmind_fundamental_max_publication_date (statutory deadline of newest closed period from expected_finmind_fundamental_period_ends + statutory_available_date) bounds finmind_fundamental_publication_fresh from above; runtime treats a future stamp within that bound as valid; controller 45*86400 magic bound removed",
+    "hosted_proof_pending": "first refresh after deploy must show no FinMind monthly revenue freshness refusal"
   },
   "tests": {
     "test_chip_publication_schedule.py": "74 passed",
@@ -24,7 +30,13 @@
       "FinMind early-published fresh / missing required stale",
       "test_controller_worker: Friday cover accepted Monday morning at controller level (reuses test_tw_close_reconcile helpers); existing tests in test_tw_close_reconcile cover future venue receipt and missed-session cover"
     ],
-    "gap": "no controller-level day-after-holiday test (calendar-level only); FinMind hosted state still unread",
-    "combined_run": "323 passed (test_tw_close_reconcile, test_controller_worker, test_chip_publication_schedule)"
-  }
+    "gap": "hosted stored-period row not available to worker",
+    "combined_run": "323 passed (test_tw_close_reconcile, test_controller_worker, test_chip_publication_schedule)",
+    "added_r2": [
+      "runtime early-published/unclosed-future/missing-required (test_finmind_fundamentals_freshness)",
+      "_validate_terminal_readback FinMind publication window (test_controller_worker)",
+      "controller-level post-holiday cover 2026-10-12 + invalid interval (test_tw_close_reconcile)"
+    ]
+  },
+  "controller_interval": "removed interval_seconds = max(interval_seconds, 1); invalid <=0 intervals fail closed (test_official_cadence_invalid_interval_still_fails_closed_with_current_cover)"
 }
