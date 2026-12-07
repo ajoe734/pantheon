@@ -1,0 +1,21 @@
+{
+  "task_id": "PERSONA-POOL-OPEN-DEMAND-REQUIRED-SOURCES-TYPEERROR-20261207",
+  "status": "implemented_not_merged_not_deployed_not_accepted",
+  "fix": {
+    "file": "services/persona/pool_autonomy_cycle.py",
+    "dataset_ids": "normalises string or mapping(dataset) items; items without a dataset id are skipped and named as dataset_id_missing:item_N in the open_demand receipt reasons; never raises on shape",
+    "missing_datasets": "HttpPoolCyclePorts.missing_datasets compares normalised ids for persona required and member data_sources",
+    "open_demand_body": "missing_datasets is a sorted list of strings",
+    "learn_tried_families": "uses str(family)",
+    "failure_step": "result.step and reason prefix record observe|decide|act|discover|publish|learn plus exception type and message; apply_to_packet writes it into the pool-autonomy audit ref (no stack, no payload)"
+  },
+  "tests": "services/persona/test_pool_autonomy_cycle.py: 69 passed (existing 65 + 4 new: TW mapping shape with removed only member, str/non-str family, failure step). Full services/persona suite exceeded the 2 minute bounded batch and was not collected; not counted as passed.",
+  "empty_pool_behaviour_unchanged": {
+    "publisher": "services/control-plane/bff/persona_pool_publisher.py _build_envelope (about lines 752-757): zero live members builds an empty envelope from the previous approved envelope as empty_template (registry/portfolio_envelope.py build_portfolio_envelope, members == []); refuses with PoolPublishRefused('empty pool requires the previous approved envelope') if the previous envelope is missing or not approved. Pool cycle _publish treats it as live_membership_changed and requires the verified envelope_publication memo first (pool_autonomy_cycle._publish; pool_policy.publication_change). A refusal or failure keeps the previous envelope running and is retried next cycle.",
+    "paper_runtime": "Not verified from code in this task: what the paper runtime does with an envelope whose strategy_logic.members is empty (flatten vs hold) was not traced.",
+    "residual_for_persona_loop_owner": "Confirm empty-envelope runtime behaviour (flatten vs hold) and that a removed strategy cannot keep trading unrecorded when the empty publish is held at the memo gate. Not changed here."
+  },
+  "residual_not_fixed": "Evolution journal reweight entry says only 'paper pool reweight applied' and does not name the removal reason (own_high_water_drawdown) or measured drawdown.",
+  "runtime_budget": "no new writer, job or persisted state",
+  "delivery": "deployed when a Root serves it; accepted when the first daily cycle after deploy shows pool_autonomy completed (or a named non-TypeError outcome) for both 青禾 and 澄川 and 青禾 has an open research demand; aim for the Root before 2026-12-08T10:00Z"
+}
