@@ -33,6 +33,7 @@ from .chip_publication_schedule import (
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
+    latest_closed_trading_session,
 )
 from .connectors.collector_bundle import (
     COLLECTOR_REQUEST_READ_BUDGET_SECONDS,
@@ -1278,7 +1279,17 @@ def _validate_terminal_readback(
                     if cid in actual_connectors
                 ]
                 if len(venue_receipts) == len(cover_ids) and all(r is not None and r <= now_dt for r in venue_receipts):
-                    staleness_seconds = int((now_dt - collector_close_cover["receipt_at"]).total_seconds())
+                    # Judge the cover by the governed trading calendar, not its receipt age:
+                    # a Friday cover is current on Monday morning and after an exchange holiday.
+                    try:
+                        cover_current = (
+                            latest_closed_trading_session(now_dt).isoformat()
+                            == str(collector_close_cover["trade_date"])[:10]
+                        )
+                    except ValueError:
+                        cover_current = False
+                    staleness_seconds = 0 if cover_current else None
+                    interval_seconds = max(interval_seconds, 1)
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
             if not isinstance(record, Mapping) or record.get("status") != "normalized":
@@ -1427,8 +1438,10 @@ def _validate_terminal_readback(
                     # Slow FinMind fundamentals: age is decided by the statutory publication
                     # schedule (same rule as runtime freshness), not the generic cadence limit.
                     if (
+                        # An early-published newer period carries a future statutory timestamp;
+                        # that is fresh, so only an implausibly far-future stamp is rejected.
                         available_at is None
-                        or (available_at - now_dt).total_seconds() > 300
+                        or (available_at - now_dt).total_seconds() > 45 * 86400
                         or not finmind_fundamental_publication_fresh(
                             FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS[connector_id],
                             available_at,

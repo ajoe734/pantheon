@@ -1,0 +1,19 @@
+{
+  "task_id": "TW-OFFICIAL-READBACK-PUBLISHED-SESSION-COVER-20261207",
+  "official_market_cover": {
+    "change": "_validate_terminal_readback accepts the collector close cover when its trade_date equals latest_closed_trading_session(now) (governed calendar, 13:30 Taipei close) instead of comparing cover receipt age with interval_seconds",
+    "kept": ["each venue receipt <= now", "older cover fails closed", "no cover -> connector's own staleness rule"],
+    "helper": "chip_publication_schedule.latest_closed_trading_session (reuses governed_chip_session_day)"
+  },
+  "finmind_monthly_revenue": {
+    "hosted_state_read": false,
+    "note": "Hosted read-only state (run 47804056757) was not accessible to this worker; stored newest period / source_timestamp / required period NOT recorded. Cause inferred from code: finmind_fundamental_publication_fresh already passes a newer period, but the controller branch rejected available_at more than 300s in the future; an early-published Nov period carries statutory timestamp 2026-12-10 (> now on 2026-12-07 10:50Z), so it was refused. Fix: future bound relaxed to 45 days for this branch only. Coordinator must confirm against hosted state.",
+    "required_period_on_2026_12_07": "2026-10 (deadline 2026-11-10)"
+  },
+  "tests": {
+    "test_chip_publication_schedule.py": "74 passed",
+    "test_controller_worker.py": "224 passed",
+    "added": ["Monday morning Friday session", "day after holiday", "Tuesday-Saturday unchanged", "FinMind early-published fresh / missing required stale"],
+    "gap": "no controller-level test of the cover branch itself (future venue receipt / missed-session cover); logic unchanged for receipts, covered only by existing suite"
+  }
+}

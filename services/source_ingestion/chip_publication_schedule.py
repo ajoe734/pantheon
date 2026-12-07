@@ -389,6 +389,29 @@ def latest_published_chip_session(
     raise ValueError(f"no published chip session found for {resolved_id} within lookback window")
 
 
+def latest_closed_trading_session(
+    now: datetime,
+    *,
+    is_session_day: Callable[[date], bool] | None = None,
+    max_lookback_days: int = 20,
+) -> date:
+    """Latest Taiwan trading session whose 13:30 Taipei close is at or before ``now``.
+
+    Uses the governed calendar (``governed_chip_session_day``) unless ``is_session_day`` is given.
+    """
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    session_day = is_session_day or governed_chip_session_day
+    now_t = now.astimezone(TAIPEI_TZ)
+    cursor = now_t.date()
+    for _ in range(max_lookback_days):
+        if cursor.weekday() < 5 and session_day(cursor):
+            if now_t >= datetime(cursor.year, cursor.month, cursor.day, 13, 30, tzinfo=TAIPEI_TZ):
+                return cursor
+        cursor -= timedelta(days=1)
+    raise ValueError("no closed trading session found within lookback window")
+
+
 def governed_chip_session_day(day: date) -> bool:
     """Use the same governed Taiwan closures as bounded-refresh preflight/proof."""
     from .connectors.taiwan_official import governed_taiwan_calendar_evidence
@@ -767,6 +790,7 @@ __all__ = [
     "expected_finmind_fundamental_period_ends",
     "get_chip_publication_schedule",
     "latest_published_chip_session",
+    "latest_closed_trading_session",
 ]
 
 
