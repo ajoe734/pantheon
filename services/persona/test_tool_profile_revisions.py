@@ -59,7 +59,11 @@ from persona_tool_broker import BrokerConfig, PersonaToolBroker  # noqa: E402
 
 
 JWT_SECRET = "test-p1b-jwt-secret-0123456789abcdef"
-NOW_T0 = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _current_t0() -> datetime:
+    """Anchor test clock to current UTC second so Governance future-expiry validation stays deterministic across runs."""
+    return datetime.now(timezone.utc).replace(microsecond=0)
 
 
 class _InMemoryGovernanceCommandStore:
@@ -258,7 +262,8 @@ def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_AUDIENCE", "pantheon-test-aud")
     monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "gateway-reg.lock"))
 
-    clock = {"now": NOW_T0}
+    t0 = _current_t0()
+    clock = {"now": t0}
     now_fn = lambda: clock["now"]
 
     gov_store = _InMemoryGovernanceCommandStore()
@@ -352,7 +357,7 @@ def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             capabilities=["research_note"],
             effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
             effective_workflows=["persona_daily_cycle"],
-            generated_at=NOW_T0.isoformat().replace("+00:00", "Z"),
+            generated_at=t0.isoformat().replace("+00:00", "Z"),
             source_refs=[f"tool_profile_revision:{base_rev}"],
             metadata={"tenant_id": "tenant-alpha", "scope": "daily_cycle", "profile_revision": base_rev},
         )
@@ -388,6 +393,7 @@ def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
 
     return {
+        "t0": t0,
         "clock": clock,
         "gov_client": gov_client,
         "gov_store": gov_store,
@@ -848,10 +854,10 @@ def test_p1b_rejects_invalid_expired_revoked_superseded_conditional_and_wrong_sc
     assert _approve_in_governance(
         env, req_exp, grant_scope=_make_grant_scope(req_exp), expires_delta_hours=1,
     ).status_code == 200
-    env["clock"]["now"] = NOW_T0 + timedelta(hours=2)
+    env["clock"]["now"] = env["t0"] + timedelta(hours=2)
     r_exp = _apply(req_exp)
     assert r_exp.status_code == 409 and r_exp.json()["detail"]["reason"] == "approval_expired"
-    env["clock"]["now"] = NOW_T0
+    env["clock"]["now"] = env["t0"]
 
     # 5. Revoked decision -> 409 approval_revoked
     req_rev = _submit("neg-rev")
@@ -1299,7 +1305,7 @@ def test_p1b_reopen_regressions_expired_tool_strip_superseded_sync_and_unconfigu
     assert sync1.status_code == 200, sync1.text
 
     # Advance clock past req1's 1h expiry, then apply req2 for tool_search on top of r2.
-    env["clock"]["now"] = NOW_T0 + timedelta(hours=2)
+    env["clock"]["now"] = env["t0"] + timedelta(hours=2)
     req2 = p_client.post(
         "/api/personas/persona-alpha/tool-capability-requests",
         json=_valid_tcr_body(requested_op="tool_search", snapshot_id=sync1.json()["snapshot_id"]),
@@ -1339,7 +1345,7 @@ def test_p1b_reopen_regressions_expired_tool_strip_superseded_sync_and_unconfigu
 
     # --- Fix (4): Replaying /sync on a superseded revision MUST NOT downgrade active_revision ---
     # Rewind clock briefly so req1 is still unexpired in Governance — rejection must be due to superseded state!
-    env["clock"]["now"] = NOW_T0 + timedelta(minutes=30)
+    env["clock"]["now"] = env["t0"] + timedelta(minutes=30)
     gw_sets_before = env["gw"].set_calls
     superseded_sync = p_client.post(
         "/api/personas/persona-alpha/tool-profile/sync",
@@ -1353,7 +1359,7 @@ def test_p1b_reopen_regressions_expired_tool_strip_superseded_sync_and_unconfigu
     assert st_after["active_revision"] == r3_id
 
     # Idempotent replay on the current active effective revision r3 still succeeds without re-syncing Gateway.
-    env["clock"]["now"] = NOW_T0 + timedelta(hours=2)
+    env["clock"]["now"] = env["t0"] + timedelta(hours=2)
     idem_sync = p_client.post(
         "/api/personas/persona-alpha/tool-profile/sync",
         json={"revision_id": r3_id, "decision_id": req2["governance_decision_id"]},
