@@ -1,0 +1,653 @@
+"""WP-8A Library persistence, lifecycle, export/import, quotas and install atomicity."""
+from __future__ import annotations
+
+import copy
+import json
+import re
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import pytest
+
+from . import library_budgets as B
+from .library_service import redact, scan_forbidden
+from .library_test_support import Clock, h, idem, make_app, make_workspace, sample_view, sample_widget
+from .store import TradingRoomStore
+
+A = "/bff/agora/library"
+
+
+def K() -> Dict[str, str]:
+    return {"Idempotency-Key": idem()}
+
+
+@pytest.fixture()
+def env():
+    store = TradingRoomStore()
+    clock = Clock()
+    box = [None]
+    client = make_app(store, clock, entitlement_fn=lambda t, u: box[0](t, u) if box[0] else None)
+    client.entitlements = box  # type: ignore[attr-defined]
+    ws = make_workspace(client)
+    return client, store, clock, ws
+
+
+def create_widget(client, ws, user="u1", tenant="t1", title="My widget", **extra):
+    body = {"assetKind": "widget", "title": title, "payload": sample_widget(ws["workspace"]), **extra}
+    r = client.post(f"{A}/assets", headers=h(user, tenant, **K()), json=body)
+    assert r.status_code == 201, r.text
+    return r.json()["data"]["asset"], r.headers["etag"]
+
+
+def publish(client, asset, etag, visibility="tenant_published", user="u1", tenant="t1", **extra):
+    pre = client.post(f"{A}/assets/{asset['assetId']}/publish-preview", headers=h(user, tenant),
+                      json={"targetVisibility": visibility})
+    assert pre.status_code == 200, pre.text
+    p = pre.json()["data"]
+    r = client.post(f"{A}/assets/{asset['assetId']}/releases", headers=h(user, tenant, **{**K(), "If-Match": etag}),
+                    json={"targetVisibility": visibility, "confirmationToken": p["confirmationToken"],
+                          "previewDigest": p["previewDigest"], **extra})
+    return r
+
+
+def published(client, ws, visibility="tenant_published", **kw):
+    asset, etag = create_widget(client, ws, **kw)
+    r = publish(client, asset, etag, visibility)
+    assert r.status_code == 201, r.text
+    return asset, r.json()["data"]["release"], r.headers["etag"]
+
+
+# ------------------------------------------------------------------ assets / metadata
+
+def test_asset_lifecycle_with_if_match_and_private_masking(env):
+    client, store, _c, ws = env
+    asset, etag = create_widget(client, ws, description="d", tags=["a"], categories=["c"])
+    assert asset["visibility"] == "private" and asset["currentDraftRevisionId"].startswith("librev_")
+    other = client.get(f"{A}/assets/{asset['assetId']}", headers=h("u2"))
+    assert other.status_code == 404 and other.json()["detail"]["reason"] == "library_resource_not_found"
+    cross = client.get(f"{A}/assets/{asset['assetId']}", headers=h("u1", "t2"))
+    assert cross.status_code == 404
+    no_match = client.patch(f"{A}/assets/{asset['assetId']}", headers=h(**K()), json={"title": "x"})
+    assert no_match.status_code == 428 and no_match.json()["detail"]["reason"] == "missing_if_match"
+    stale = client.patch(f"{A}/assets/{asset['assetId']}", headers=h(**{**K(), "If-Match": '"nope"'}), json={"title": "x"})
+    assert stale.status_code == 412 and stale.json()["detail"]["reason"] == "library_asset_etag_mismatch"
+    ok = client.patch(f"{A}/assets/{asset['assetId']}", headers=h(**{**K(), "If-Match": etag}),
+                      json={"title": "renamed", "payload": sample_widget(ws["workspace"], 1)})
+    assert ok.status_code == 200 and ok.json()["data"]["asset"]["title"] == "renamed"
+    assert ok.headers["etag"] != etag
+    revs = [r for r in store.revisions.values() if r["asset_id"] == asset["assetId"]]
+    assert sorted(r["revision_number"] for r in revs) == [1, 2]
+    assert any(r["prunable_after"] for r in revs)
+
+
+def test_unreferenced_asset_hard_delete_and_published_tombstone(env):
+    client, store, _c, ws = env
+    a1, e1 = create_widget(client, ws)
+    d = client.delete(f"{A}/assets/{a1['assetId']}", headers=h(**{**K(), "If-Match": e1}))
+    assert d.status_code == 200 and d.json()["data"]["result"] == "deleted"
+    assert a1["assetId"] not in store.assets and not store.search_rows
+    asset, rel, _e = published(client, ws)
+    cur = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    d2 = client.delete(f"{A}/assets/{asset['assetId']}", headers=h(**{**K(), "If-Match": cur}))
+    assert d2.json()["data"]["result"] == "tombstoned"
+    row = store.assets[asset["assetId"]]
+    assert row["status"] == "deleted_tombstone" and row["current_draft_revision_id"] is None
+    assert rel["releaseId"] in store.releases and store.releases[rel["releaseId"]]["revision_id"] in store.revisions
+
+
+def test_metadata_budget_16kib_and_package_size(env):
+    client, _s, _c, ws = env
+    r = client.post(f"{A}/assets", headers=h(**K()), json={
+        "assetKind": "widget", "title": "t", "description": "x" * 2001, "payload": sample_widget(ws["workspace"])})
+    assert r.status_code == 422 and r.json()["detail"]["reason"] == "library_metadata_invalid"
+    big = sample_widget(ws["workspace"])
+    big["purpose"] = "y" * (B.LIBRARY_MAX_WIDGET_CONFIG_BYTES + 10)
+    r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": big})
+    assert r.status_code == 413 and r.json()["detail"]["reason"] == "library_package_too_large"
+
+
+# ------------------------------------------------------------------ publish / sanitize / pin
+
+def test_publish_requires_valid_confirmation_and_creates_sanitized_revision(env):
+    client, store, _c, ws = env
+    asset, etag = create_widget(client, ws)
+    pre = client.post(f"{A}/assets/{asset['assetId']}/publish-preview", headers=h(), json={"targetVisibility": "shared"}).json()["data"]
+    assert pre["sanitizationRequired"] is False and len(pre["previewDigest"]) == 64
+    bad = client.post(f"{A}/assets/{asset['assetId']}/releases", headers=h(**{**K(), "If-Match": etag}),
+                      json={"targetVisibility": "shared", "confirmationToken": pre["confirmationToken"] + "x",
+                            "previewDigest": pre["previewDigest"]})
+    assert bad.status_code == 409 and bad.json()["detail"]["reason"] == "library_publish_confirmation_invalid"
+    other_vis = client.post(f"{A}/assets/{asset['assetId']}/releases", headers=h(**{**K(), "If-Match": etag}),
+                            json={"targetVisibility": "tenant_published", "confirmationToken": pre["confirmationToken"],
+                                  "previewDigest": pre["previewDigest"]})
+    assert other_vis.status_code == 409
+    ok = client.post(f"{A}/assets/{asset['assetId']}/releases", headers=h(**{**K(), "If-Match": etag}),
+                     json={"targetVisibility": "shared", "confirmationToken": pre["confirmationToken"],
+                           "previewDigest": pre["previewDigest"]})
+    assert ok.status_code == 201
+    rel = ok.json()["data"]["release"]
+    row = store.releases[rel["releaseId"]]
+    assert store.revisions[row["revision_id"]]["revision_kind"] == "sanitized_publication"
+    assert row["revision_id"] != store.assets[asset["assetId"]]["current_draft_revision_id"]
+    assert rel["releaseVersion"] == "1.0.0" and rel["dependencyLock"]["registry"]["registry_checksum"].startswith("sha256:")
+    assert rel["dependencyLock"]["content"]["revision_id"] == row["revision_id"]
+    # a second release is monotonic and the first stays immutable
+    first_hash = row["content_sha256"]
+    e2 = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    r2 = publish(client, client.get(f"{A}/assets/{asset['assetId']}", headers=h()).json()["data"]["asset"], e2, "shared")
+    assert r2.json()["data"]["release"]["releaseNumber"] == 2
+    assert store.releases[rel["releaseId"]]["content_sha256"] == first_hash
+    dup = publish(client, client.get(f"{A}/assets/{asset['assetId']}", headers=h()).json()["data"]["asset"],
+                  client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"], "shared", releaseVersion="1.0.0")
+    assert dup.status_code == 409 and dup.json()["detail"]["reason"] == "library_release_version_exists"
+    unpinned = publish(client, client.get(f"{A}/assets/{asset['assetId']}", headers=h()).json()["data"]["asset"],
+                       client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"], "shared", releaseVersion="latest")
+    assert unpinned.status_code == 422 and unpinned.json()["detail"]["reason"] == "library_unpinned_dependency_rejected"
+
+
+def test_publish_preview_redacts_forbidden_content(env):
+    client, store, _c, ws = env
+    payload = sample_widget(ws["workspace"])
+    payload["query"] = {**payload["query"], "filters": {"account_id": "A-1", "note": "see https://internal.example"}}
+    r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": payload})
+    assert r.status_code == 201, r.text
+    aid = r.json()["data"]["asset"]["assetId"]
+    pre = client.post(f"{A}/assets/{aid}/publish-preview", headers=h(), json={"targetVisibility": "shared"}).json()["data"]
+    assert pre["sanitizationRequired"] is True
+    assert any("account_id" in f for f in pre["redactedFields"]) and any("note" in f for f in pre["redactedFields"])
+    assert "account_id" not in json.dumps(pre["sanitizedPayload"]) and "https://" not in json.dumps(pre["sanitizedPayload"])
+
+
+def test_scanner_and_redactor_unit():
+    node = {"rows": [1], "data": "scalar-ok", "x": ["place_order", "fine"], "y": {"token": "t", "z": "javascript:1"}}
+    hits = scan_forbidden(node)
+    assert any(".rows" in p for p in hits) and any("x[0]" in p for p in hits) and any(".y.token" in p for p in hits)
+    assert not any(p.endswith(".data") for p in hits)  # scalar `data` is not a result array
+    clean, red = redact(node)
+    assert scan_forbidden(clean) == [] and len(red) >= 4
+
+
+# ------------------------------------------------------------------ sharing / grants / search
+
+def test_grants_search_predicate_and_tenant_isolation(env):
+    client, store, _c, ws = env
+    asset, etag = create_widget(client, ws, title="alpha board")
+    rel = publish(client, asset, etag, "shared").json()["data"]["release"]
+    # invisible to other users until a grant exists; counts honour the predicate
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "alpha"}).json()["data"]["total"] == 0
+    assert client.get(f"{A}/releases/{rel['releaseId']}", headers=h("u2")).status_code == 404
+    etag = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    put = client.put(f"{A}/assets/{asset['assetId']}/grants", headers=h(**{**K(), "If-Match": etag}),
+                     json={"principalType": "user", "principalId": "u2", "permission": "view"})
+    assert put.status_code == 200
+    gid = put.json()["data"]["grant"]["grantId"]
+    s = client.get(f"{A}/search", headers=h("u2"), params={"q": "alpha", "scope": "shared"}).json()["data"]
+    assert s["total"] == 1 and s["items"][0]["releaseId"] == rel["releaseId"]
+    assert client.get(f"{A}/search", headers=h("u2", "t2"), params={"q": "alpha"}).json()["data"]["total"] == 0
+    assert client.get(f"{A}/releases/{rel['releaseId']}", headers=h("u3")).status_code == 404
+    # one shared row, never one per recipient
+    assert len([r for r in store.search_rows.values() if r["entry_kind"] == "shared_release"]) == 1
+    # grant removal takes effect immediately
+    d = client.delete(f"{A}/assets/{asset['assetId']}/grants/{gid}", headers=h(**K()))
+    assert d.status_code == 200
+    assert client.get(f"{A}/search", headers=h("u2"), params={"q": "alpha"}).json()["data"]["total"] == 0
+    # cross-tenant principals are rejected
+    etag = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    bad = client.put(f"{A}/assets/{asset['assetId']}/grants", headers=h(**{**K(), "If-Match": etag}),
+                     json={"principalType": "user", "principalId": "u9", "permission": "view", "tenantId": "t2"})
+    assert bad.status_code == 422 and bad.json()["detail"]["reason"] == "library_grant_cross_tenant"
+
+
+def test_view_only_grant_cannot_install_and_role_grant_works(env):
+    client, _s, _c, ws = env
+    asset, etag = create_widget(client, ws)
+    rel = publish(client, asset, etag, "shared").json()["data"]["release"]
+    etag = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    client.put(f"{A}/assets/{asset['assetId']}/grants", headers=h(**{**K(), "If-Match": etag}),
+               json={"principalType": "user", "principalId": "u2", "permission": "view"})
+    client.put(f"{A}/assets/{asset['assetId']}/grants",
+               headers=h(**{**K(), "If-Match": client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]}),
+               json={"principalType": "role", "principalId": "analyst", "permission": "install"})
+    ws2 = make_workspace(client, "u2")
+    pv = client.post(f"{A}/installations/preview", headers=h("u2", **K()),
+                     json={"releaseId": rel["releaseId"], "workspaceId": ws2["workspace"]["id"]})
+    assert pv.status_code == 403 and pv.json()["detail"]["reason"] == "library_install_permission_required"
+    ws4 = make_workspace(client, "u4")
+    pv = client.post(f"{A}/installations/preview", headers=h("u4", roles="analyst", **K()),
+                     json={"releaseId": rel["releaseId"], "workspaceId": ws4["workspace"]["id"]})
+    assert pv.status_code == 201, pv.text
+
+
+# ------------------------------------------------------------------ collections
+
+def test_collections_never_grant_access_and_mask_unavailable(env):
+    client, _s, _c, ws = env
+    asset, etag = create_widget(client, ws, title="secret title")
+    rel = publish(client, asset, etag, "shared").json()["data"]["release"]
+    etag = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    g = client.put(f"{A}/assets/{asset['assetId']}/grants", headers=h(**{**K(), "If-Match": etag}),
+                   json={"principalType": "user", "principalId": "u2", "permission": "view"}).json()["data"]["grant"]
+    denied = client.post(f"{A}/collections", headers=h("u3", **K()), json={"assetId": asset["assetId"]})
+    assert denied.status_code == 404
+    added = client.post(f"{A}/collections", headers=h("u2", **K()),
+                        json={"assetId": asset["assetId"], "releaseId": rel["releaseId"], "folderName": "f", "followUpdates": True})
+    assert added.status_code == 201
+    eid = added.json()["data"]["entry"]["entryId"]
+    dup = client.post(f"{A}/collections", headers=h("u2", **K()), json={"assetId": asset["assetId"]})
+    assert dup.status_code == 409
+    assert client.get(f"{A}/search", headers=h("u2"), params={"scope": "collection"}).json()["data"]["total"] == 1
+    client.delete(f"{A}/assets/{asset['assetId']}/grants/{g['grantId']}", headers=h(**K()))
+    entry = client.get(f"{A}/collections", headers=h("u2")).json()["data"]["entries"][0]
+    assert entry["accessStatus"] == "unavailable" and "title" not in entry
+    assert client.get(f"{A}/search", headers=h("u2"), params={"scope": "collection"}).json()["data"]["total"] == 0
+    assert client.patch(f"{A}/collections/{eid}", headers=h("u3", **K()), json={"folderName": "x"}).status_code == 404
+    assert client.patch(f"{A}/collections/{eid}", headers=h("u2", **K()), json={"folderName": "x"}).status_code == 200
+    assert client.delete(f"{A}/collections/{eid}", headers=h("u2", **K())).status_code == 200
+
+
+def test_update_available_badge_is_computed_at_read_time(env):
+    client, _s, _c, ws = env
+    asset, rel1, _e = published(client, ws)
+    client.post(f"{A}/collections", headers=h("u2", **K()), json={"assetId": asset["assetId"], "releaseId": rel1["releaseId"]})
+    assert client.get(f"{A}/collections", headers=h("u2")).json()["data"]["entries"][0]["updateAvailable"] is None
+    cur = client.get(f"{A}/assets/{asset['assetId']}", headers=h())
+    publish(client, cur.json()["data"]["asset"], cur.headers["etag"], "tenant_published")
+    badge = client.get(f"{A}/collections", headers=h("u2")).json()["data"]["entries"][0]["updateAvailable"]
+    assert badge["releaseVersion"] == "1.0.1"
+
+
+# ------------------------------------------------------------------ lifecycle
+
+def install(client, rel_id, ws, user="u1", ack=False):
+    pv = client.post(f"{A}/installations/preview", headers=h(user, **K()),
+                     json={"releaseId": rel_id, "workspaceId": ws["workspace"]["id"], "acknowledgeDeprecation": ack})
+    return pv
+
+
+def apply(client, preview_id, etag, user="u1", key=None, **extra):
+    return client.post(f"{A}/installations/apply", headers=h(user, **{"Idempotency-Key": key or idem(), "If-Match": etag}),
+                       json={"previewId": preview_id, **extra})
+
+
+def test_install_apply_is_atomic_cas_with_replay_and_pin(env):
+    client, store, _c, ws = env
+    asset, rel, _e = published(client, ws)
+    pv = install(client, rel["releaseId"], ws)
+    assert pv.status_code == 201, pv.text
+    pdata = pv.json()["data"]
+    assert pdata["canActivate"] and pdata["sourceKind"] == "library_install" and pdata["baseWorkspaceEtag"] == ws["etag"]
+    key = idem()
+    first = apply(client, pdata["previewId"], ws["etag"], key=key)
+    assert first.status_code == 200, first.text
+    data = first.json()["data"]
+    assert data["workspace"]["dashboardVersion"] == ws["workspace"]["dashboardVersion"] + 1
+    ins = data["installation"]
+    assert ins["status"] == "active" and ins["releaseId"] == rel["releaseId"] and ins["pinnedReleaseVersion"] == "1.0.0"
+    assert ins["workspaceVersionId"] == data["version"]["id"]
+    versions = len(store.list_workspace_version_records(ws["workspace"]["id"], tenant_id="t1", user_id="u1"))
+    audits = len(store.list_library_audit("t1"))
+    replay = apply(client, pdata["previewId"], ws["etag"], key=key)
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.headers["etag"] == first.headers["etag"]
+    assert replay.json()["data"]["installation"]["installationId"] == ins["installationId"]
+    assert len(store.list_workspace_version_records(ws["workspace"]["id"], tenant_id="t1", user_id="u1")) == versions
+    assert len(store.list_library_audit("t1")) == audits
+    assert len([i for i in store.installations.values()]) == 1
+    # same key, different payload -> conflict
+    clash = apply(client, pdata["previewId"], ws["etag"], key=key, acknowledgeDeprecation=True)
+    assert clash.status_code == 409 and clash.json()["detail"]["reason"] == "idempotency_payload_mismatch"
+    # stale ETag -> 412 and nothing changes
+    pv2 = install(client, rel["releaseId"], {"workspace": data["workspace"]}).json()["data"]
+    stale = apply(client, pv2["previewId"], ws["etag"])
+    assert stale.status_code == 412 and stale.json()["detail"]["reason"] == "workspace_etag_mismatch"
+    assert len(store.installations) == 1
+    no_if = client.post(f"{A}/installations/apply", headers=h(**K()), json={"previewId": pv2["previewId"]})
+    assert no_if.status_code == 428
+
+
+def test_unlist_between_preview_and_apply_blocks_and_leaves_workspace_untouched(env):
+    client, store, _c, ws = env
+    asset, rel, _e = published(client, ws, "shared")
+    etag = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    client.put(f"{A}/assets/{asset['assetId']}/grants", headers=h(**{**K(), "If-Match": etag}),
+               json={"principalType": "user", "principalId": "u2", "permission": "install"})
+    ws2 = make_workspace(client, "u2")
+    pv = install(client, rel["releaseId"], ws2, "u2").json()["data"]
+    before = copy.deepcopy(store.get_workspace_record(ws2["workspace"]["id"]))
+    un = client.post(f"{A}/releases/{rel['releaseId']}/unlist", headers=h(**K()))
+    assert un.status_code == 200 and un.json()["data"]["release"]["publicationState"] == "unlisted"
+    assert not [r for r in store.search_rows.values() if r["entry_kind"] == "shared_release"]
+    blocked = apply(client, pv["previewId"], ws2["etag"], "u2")
+    assert blocked.status_code == 409 and blocked.json()["detail"]["reason"] == "library_release_unlisted"
+    assert store.get_workspace_record(ws2["workspace"]["id"]) == before and not store.installations
+    direct = install(client, rel["releaseId"], ws2, "u2")
+    assert direct.status_code == 409 and direct.json()["detail"]["reason"] == "library_release_unlisted"
+    assert client.get(f"{A}/releases/{rel['releaseId']}", headers=h("u2")).status_code == 404
+    assert client.get(f"{A}/releases/{rel['releaseId']}", headers=h()).status_code == 200  # publisher keeps detail
+
+
+def test_deprecated_requires_acknowledgement_and_revoke_blocks_existing(env):
+    client, store, _c, ws = env
+    asset, rel, _e = published(client, ws)
+    dep = client.post(f"{A}/releases/{rel['releaseId']}/deprecate", headers=h(**K()), json={"reason": "old"})
+    assert dep.status_code == 200
+    assert client.post(f"{A}/releases/{rel['releaseId']}/deprecate", headers=h(**K()), json={}).status_code == 409
+    row = [r for r in store.search_rows.values() if r["entry_kind"] == "shared_release"][0]
+    assert row["compatibility_status"] == "deprecated"
+    no_ack = install(client, rel["releaseId"], ws)
+    assert no_ack.status_code == 409 and no_ack.json()["detail"]["code"] == "CONFIRMATION_REQUIRED"
+    assert no_ack.json()["detail"]["reason"] == "library_release_deprecated_ack_required"
+    pv = install(client, rel["releaseId"], ws, ack=True).json()["data"]
+    ok = apply(client, pv["previewId"], ws["etag"], acknowledgeDeprecation=True)
+    assert ok.status_code == 200
+    ins_id = ok.json()["data"]["installation"]["installationId"]
+    # only admins may revoke
+    assert client.post(f"{A}/releases/{rel['releaseId']}/revoke", headers=h(**K()), json={"reason": "bad"}).status_code == 403
+    rv = client.post(f"{A}/releases/{rel['releaseId']}/revoke", headers=h("admin1", roles="admin", **K()), json={"reason": "bad"})
+    assert rv.status_code == 200
+    got = client.get(f"{A}/installations/{ins_id}", headers=h()).json()["data"]["installation"]
+    assert got["status"] == "revoked_blocked"
+    assert not [r for r in store.search_rows.values() if r["entry_kind"] == "shared_release"]
+    after = install(client, rel["releaseId"], {"workspace": ok.json()["data"]["workspace"]}, ack=True)
+    assert after.status_code == 409 and after.json()["detail"]["reason"] == "library_release_revoked"
+    # revoked tombstones are never pruned
+    store.library_cleanup(now="2030-01-01T00:00:00Z")
+    assert store.releases[rel["releaseId"]]["publication_state"] == "revoked"
+
+
+def test_upgrade_rollback_and_uninstall_flow(env):
+    client, store, _c, ws = env
+    asset, rel1, _e = published(client, ws)
+    ws_etag = ws["etag"]
+    pv = install(client, rel1["releaseId"], ws).json()["data"]
+    a1 = apply(client, pv["previewId"], ws_etag)
+    d1 = a1.json()["data"]
+    ins1 = d1["installation"]["installationId"]
+    cur = client.get(f"{A}/assets/{asset['assetId']}", headers=h())
+    rel2 = publish(client, cur.json()["data"]["asset"], cur.headers["etag"], "tenant_published").json()["data"]["release"]
+    listed = client.get(f"{A}/installations", headers=h()).json()["data"]["installations"][0]
+    assert listed["updateAvailable"]["newerReleaseId"] == rel2["releaseId"]
+    up_pv = client.post(f"{A}/installations/{ins1}/upgrade-preview", headers=h(**K()), json={})
+    assert up_pv.status_code == 201 and up_pv.json()["data"]["toVersion"] == "1.0.1"
+    up = client.post(f"{A}/installations/{ins1}/upgrade-apply", headers=h(**{**K(), "If-Match": a1.headers["etag"]}),
+                     json={"previewId": up_pv.json()["data"]["previewId"]})
+    assert up.status_code == 200, up.text
+    ins2 = up.json()["data"]["installation"]
+    assert ins2["previousInstallationId"] == ins1 and ins2["pinnedReleaseVersion"] == "1.0.1"
+    assert store.installations[ins1]["status"] == "upgraded"
+    assert store.installations[ins1]["release_id"] == rel1["releaseId"]  # prior pin never mutated in place
+    rb_pv = client.post(f"{A}/installations/{ins2['installationId']}/rollback-preview", headers=h(**K()), json={})
+    assert rb_pv.status_code == 201, rb_pv.text
+    rb = client.post(f"{A}/installations/{ins2['installationId']}/rollback-apply", headers=h(**{**K(), "If-Match": up.headers["etag"]}),
+                     json={"previewId": rb_pv.json()["data"]["previewId"]})
+    assert rb.status_code == 200, rb.text
+    assert store.installations[ins1]["status"] == "active" and store.installations[ins2["installationId"]]["status"] == "rolled_back"
+    un_pv = client.post(f"{A}/installations/{ins1}/uninstall-preview", headers=h(**K()), json={})
+    assert un_pv.status_code == 201 and un_pv.json()["data"]["removesWidgets"]
+    un = client.post(f"{A}/installations/{ins1}/uninstall-apply", headers=h(**{**K(), "If-Match": rb.headers["etag"]}),
+                     json={"previewId": un_pv.json()["data"]["previewId"]})
+    assert un.status_code == 200, un.text
+    assert store.installations[ins1]["status"] == "uninstalled"
+    ws_now = un.json()["data"]["workspace"]
+    ids = {w["id"] for v in ws_now["views"] for w in v["widgets"]}
+    assert not ids & set(store.installations[ins1]["installed_widget_ids"])
+    assert client.get(f"{A}/installations/{ins1}", headers=h("u2")).status_code == 404
+
+
+def test_template_install_recipient_binding_and_unavailable_draft(env):
+    client, store, _c, ws = env
+    view = sample_view(ws["workspace"], 1)
+    first_widget = view["widgets"][0]["id"]
+    payload = {"views": [view], "parameter_slots": [
+        {"slot_id": "win", "widget_id": first_widget, "path": "query.window", "type": "string", "required": True}]}
+    r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "workspace_template", "title": "tpl", "payload": payload})
+    assert r.status_code == 201, r.text
+    asset, etag = r.json()["data"]["asset"], r.headers["etag"]
+    rel = publish(client, asset, etag, "tenant_published").json()["data"]["release"]
+    ws2 = make_workspace(client, "u2", strategy="strat-two")
+    missing = client.post(f"{A}/installations/preview", headers=h("u2", **K()),
+                          json={"releaseId": rel["releaseId"], "workspaceId": ws2["workspace"]["id"]})
+    assert missing.status_code == 422 and missing.json()["detail"]["reason"] == "library_slot_invalid"
+    pv = client.post(f"{A}/installations/preview", headers=h("u2", **K()),
+                     json={"releaseId": rel["releaseId"], "workspaceId": ws2["workspace"]["id"],
+                           "parameterBindings": {"win": "5d"}}).json()["data"]
+    assert pv["recipientBindings"]["slots"] == {"win": "5d"}
+    ok = apply(client, pv["previewId"], ws2["etag"], "u2")
+    assert ok.status_code == 200, ok.text
+    wsn = ok.json()["data"]["workspace"]
+    ins = ok.json()["data"]["installation"]
+    new_view = next(v for v in wsn["views"] if v["id"] in ins["installedViewIds"])
+    assert new_view["widgets"][0]["query"]["window"] == "5d"
+    assert "u1" not in json.dumps(ins) and "t1" not in json.dumps(ins["recipientBindings"])
+    # entitlement loss -> canActivate false, optional recipient draft, no installation claimed
+    client.entitlements[0] = lambda tenant, user: {"agora.strategy.summary"} if user == "u3" else None
+    ws3 = make_workspace(client, "u3", strategy="strat-three")
+    pv3 = client.post(f"{A}/installations/preview", headers=h("u3", **K()),
+                      json={"releaseId": rel["releaseId"], "workspaceId": ws3["workspace"]["id"],
+                            "parameterBindings": {"win": "5d"}, "saveUnavailableDraft": True})
+    d3 = pv3.json()["data"]
+    assert d3["canActivate"] is False and d3["missingDependencies"] and d3["savedDraftAssetId"]
+    draft = store.assets[d3["savedDraftAssetId"]]
+    assert draft["origin_type"] == "copied" and draft["owner_user_id"] == "u3" and draft["status"] == "draft"
+    cannot = apply(client, d3["previewId"], ws3["etag"], "u3")
+    assert cannot.status_code == 422 and cannot.json()["detail"]["reason"] == "library_source_entitlement_missing"
+    assert not [i for i in store.installations.values() if i["recipient_user_id"] == "u3"]
+
+
+# ------------------------------------------------------------------ export / import
+
+def test_export_import_round_trip_and_hardening(env):
+    client, store, _c, ws = env
+    asset, etag = create_widget(client, ws, canExport=True)
+    exp = client.post(f"{A}/assets/{asset['assetId']}/export", headers=h(**K()))
+    assert exp.status_code == 200, exp.text
+    pkg = exp.json()["data"]["package"]
+    assert pkg["package_schema"] == "agora.library.package.v1" and len(json.dumps(pkg).encode()) <= 262144
+    imp = client.post(f"{A}/import", headers=h("u2", **K()), json={"package": pkg})
+    assert imp.status_code == 201, imp.text
+    imported = imp.json()["data"]["asset"]
+    assert imported["originType"] == "imported" and imported["attributionVerified"] is False
+    assert imported["visibility"] == "private" and imported["publisherUserId"] == "u2"
+    # tampering / extra keys / forbidden content / size
+    tampered = {**pkg, "title": "evil"}
+    assert client.post(f"{A}/import", headers=h("u2", **K()), json=tampered).json()["detail"]["reason"] == "library_import_digest_mismatch"
+    extra = {**pkg, "surprise": 1}
+    assert client.post(f"{A}/import", headers=h("u2", **K()), json=extra).json()["detail"]["reason"] == "library_import_schema_invalid"
+    evil = copy.deepcopy(pkg)
+    evil["payload"]["purpose"] = "<script>alert(1)</script>"
+    import hashlib
+    from .library_models import canonical_json, sha256_hex
+    evil["content_sha256"] = sha256_hex(evil["payload"])
+    evil["package_sha256"] = sha256_hex({k: v for k, v in evil.items() if k != "package_sha256"})
+    bad = client.post(f"{A}/import", headers=h("u2", **K()), json=evil)
+    assert bad.status_code == 422 and bad.json()["detail"]["reason"] == "library_import_forbidden_content"
+    huge = {**pkg, "description": "x" * 270000}
+    big = client.post(f"{A}/import", headers=h("u2", **K()), json=huge)
+    assert big.status_code == 413 and big.json()["detail"]["reason"] == "library_package_too_large"
+    drafts = [a for a in store.assets.values() if a["owner_user_id"] == "u2"]
+    assert len(drafts) == 1  # rejected imports persisted nothing
+
+
+def test_import_attribution_verified_only_for_matching_local_release(env):
+    client, store, _c, ws = env
+    asset, etag = create_widget(client, ws, canExport=True)
+    rel = publish(client, asset, etag, "tenant_published").json()["data"]["release"]
+    exp = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **K()))
+    assert exp.status_code == 200, exp.text
+    pkg = exp.json()["data"]["package"]
+    assert pkg["origin_release_id"] == rel["releaseId"]
+    imp = client.post(f"{A}/import", headers=h("u2", **K()), json=pkg).json()["data"]["asset"]
+    assert imp["attributionVerified"] is True
+    # revoked origin -> import rejected
+    client.post(f"{A}/releases/{rel['releaseId']}/revoke", headers=h("adm", roles="admin", **K()))
+    revoked = client.post(f"{A}/import", headers=h("u2", **K()), json=pkg)
+    assert revoked.status_code == 409 and revoked.json()["detail"]["reason"] == "library_release_revoked"
+
+
+def test_export_permission_and_sensitivity_gates(env):
+    client, store, _c, ws = env
+    asset, etag = create_widget(client, ws)  # canExport false
+    denied = client.post(f"{A}/assets/{asset['assetId']}/export", headers=h(**K()))
+    assert denied.status_code == 403 and denied.json()["detail"]["reason"] == "library_export_not_permitted"
+    stranger = client.post(f"{A}/assets/{asset['assetId']}/export", headers=h("u2", **K()))
+    assert stranger.status_code == 404
+    asset2, etag2 = create_widget(client, ws, canExport=True)
+    store.revisions[store.assets[asset2["assetId"]]["current_draft_revision_id"]]["sensitivity"] = "restricted"
+    r = client.post(f"{A}/assets/{asset2['assetId']}/export", headers=h(**K()))
+    assert r.status_code == 403 and r.json()["detail"]["reason"] == "library_export_forbidden_by_sensitivity"
+    store.revisions[store.assets[asset2["assetId"]]["current_draft_revision_id"]]["sensitivity"] = "broker_sensitive"
+    assert client.post(f"{A}/assets/{asset2['assetId']}/export", headers=h(**K())).status_code == 403
+    # sensitivity can never be lowered below the registry minimum
+    sens = client.post(f"{A}/assets", headers=h(**K()), json={
+        "assetKind": "widget", "title": "t", "sensitivity": "public_market", "payload": {**sample_widget(ws["workspace"]), "sensitivity": "public_market"}})
+    assert sens.status_code == 422
+
+
+def test_view_grant_cannot_export_but_export_grant_can(env):
+    client, _s, _c, ws = env
+    asset, etag = create_widget(client, ws, canExport=True)
+    publish(client, asset, etag, "shared")
+    for perm, uid in (("view", "u2"), ("export", "u3")):
+        e = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+        client.put(f"{A}/assets/{asset['assetId']}/grants", headers=h(**{**K(), "If-Match": e}),
+                   json={"principalType": "user", "principalId": uid, "permission": perm})
+    assert client.post(f"{A}/assets/{asset['assetId']}/export", headers=h("u2", **K())).status_code == 403
+    assert client.post(f"{A}/assets/{asset['assetId']}/export", headers=h("u3", **K())).status_code == 200
+
+
+# ------------------------------------------------------------------ budgets / cleanup
+
+def test_daily_mutation_budget_and_replay_does_not_consume(env):
+    client, store, clock, ws = env
+    asset, etag = create_widget(client, ws)
+    k = idem()
+    body = {"assetId": asset["assetId"]}
+    first = client.post(f"{A}/collections", headers=h(**{"Idempotency-Key": k}), json=body)
+    assert first.status_code == 201
+    used = store.library_quota_snapshot("t1", "u1", "2026-06-22T10:00:00Z")["dailyMutations"]
+    replay = client.post(f"{A}/collections", headers=h(**{"Idempotency-Key": k}), json=body)
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert store.library_quota_snapshot("t1", "u1", "2026-06-22T10:00:00Z")["dailyMutations"] == used
+    entry = first.json()["data"]["entry"]["entryId"]
+    store._lib_quota["user:t1:u1"]["daily_mutations_count"] = B.LIBRARY_DAILY_MUTATIONS_PER_USER
+    r = client.patch(f"{A}/collections/{entry}", headers=h(**K()), json={"folderName": "z"})
+    assert r.status_code == 429 and r.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    clock.iso = "2026-06-23T00:00:01Z"  # UTC day rollover resets the counter
+    assert client.patch(f"{A}/collections/{entry}", headers=h(**K()), json={"folderName": "z"}).status_code == 200
+
+
+def test_daily_payload_write_budget(env):
+    client, store, _c, ws = env
+    create_widget(client, ws)
+    store._lib_quota["user:t1:u1"]["daily_payload_writes_count"] = B.LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER
+    r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
+    assert r.status_code == 429 and r.json()["detail"]["reason"] == "library_daily_quota_exceeded"
+    assert len(store.assets) == 1  # rejected before any write
+
+
+def test_user_payload_cap_tenant_cap_release_cap_and_asset_cap(env, monkeypatch):
+    client, store, _c, ws = env
+    one = len(json.dumps(sample_widget(ws["workspace"]), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", one + 10)
+    create_widget(client, ws)
+    r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
+    assert r.status_code == 429 and r.json()["detail"]["reason"] == "library_quota_reached"
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
+    monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", store.tenant_retained_bytes("t1") + 5)
+    r = client.post(f"{A}/assets", headers=h("u2", **K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
+    assert r.status_code == 429 and "tenant aggregate" in r.json()["detail"]["message"]
+    monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", 64 * 1024 ** 3)
+    monkeypatch.setattr(B, "LIBRARY_MAX_TENANT_RELEASES", 1)
+    asset, rel, _e = published(client, ws, "shared")
+    cur = client.get(f"{A}/assets/{asset['assetId']}", headers=h())
+    over = publish(client, cur.json()["data"]["asset"], cur.headers["etag"], "shared")
+    assert over.status_code == 429 and over.json()["detail"]["reason"] == "library_quota_reached"
+    monkeypatch.setattr(B, "LIBRARY_MAX_ASSETS_PER_USER", len([a for a in store.assets.values() if a["owner_user_id"] == "u1"]))
+    r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
+    assert r.status_code == 429
+
+
+def test_revision_cap_20_prunes_unreferenced_and_quota_cleanup(env):
+    client, store, clock, ws = env
+    asset, etag = create_widget(client, ws)
+    for i in range(22):
+        r = client.patch(f"{A}/assets/{asset['assetId']}", headers=h(**{**K(), "If-Match": etag}),
+                         json={"payload": {**sample_widget(ws["workspace"]), "title": f"v{i}"}})
+        assert r.status_code == 200, r.text
+        etag = r.headers["etag"]
+        store._lib_quota["user:t1:u1"]["daily_payload_writes_count"] = 0
+    assert len([r for r in store.revisions.values() if r["asset_id"] == asset["assetId"]]) <= B.LIBRARY_MAX_REVISIONS_PER_ASSET
+    assert store.revisions[store.assets[asset["assetId"]]["current_draft_revision_id"]]["canonical_payload"]["title"] == "v21"
+
+
+def test_daily_cleanup_prunes_only_unreferenced_expired_rows(env):
+    client, store, clock, ws = env
+    asset, rel, _e = published(client, ws)
+    etag = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    client.patch(f"{A}/assets/{asset['assetId']}", headers=h(**{**K(), "If-Match": etag}),
+                 json={"payload": {**sample_widget(ws["workspace"]), "title": "next"}})
+    published_rev = store.releases[rel["releaseId"]]["revision_id"]
+    stale = [r for r in store.revisions.values() if r["prunable_after"]]
+    assert stale
+    store.library_cleanup(now="2027-06-01T00:00:00Z")
+    assert published_rev in store.revisions  # referenced by a release
+    assert not [r for r in store.revisions.values() if r["prunable_after"]]
+    assert store.assets[asset["assetId"]]["current_draft_revision_id"] in store.revisions
+    assert not store.list_library_audit("t1")  # 30-day operational audit retention
+
+
+def test_idempotent_library_create_replays_exact_response(env):
+    client, store, _c, ws = env
+    k = idem()
+    body = {"assetKind": "widget", "title": "once", "payload": sample_widget(ws["workspace"])}
+    a = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k}), json=body)
+    b = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k}), json=body)
+    assert a.status_code == b.status_code == 201 and b.headers["Idempotency-Replayed"] == "true"
+    assert a.json()["data"]["asset"]["assetId"] == b.json()["data"]["asset"]["assetId"]
+    assert len(store.assets) == 1 and len(store.list_library_audit("t1")) == 1
+    c = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k}), json={**body, "title": "different"})
+    assert c.status_code == 409 and c.json()["detail"]["reason"] == "idempotency_payload_mismatch"
+    missing = client.post(f"{A}/assets", headers=h(), json=body)
+    assert missing.status_code == 400 and missing.json()["detail"]["reason"] == "missing_idempotency_key"
+
+
+def test_failed_library_mutation_rolls_back_quota_receipt_and_audit(env):
+    client, store, _c, ws = env
+    k = idem()
+    snap = copy.deepcopy((store.assets, store.revisions, store._lib_quota, store._idempotency_receipts, store._lib_audit))
+    bad = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k}), json={"assetKind": "widget", "title": "t", "payload": {"x": 1}})
+    assert bad.status_code == 422
+    assert (store.assets, store.revisions, store._idempotency_receipts, store._lib_audit) == (snap[0], snap[1], snap[3], snap[4])
+    # force a mid-commit failure after quota admission + writes
+    store._append_audit = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    with pytest.raises(RuntimeError):
+        client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k}), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
+    del store._append_audit
+    assert store.assets == snap[0] and store.revisions == snap[1] and store._idempotency_receipts == snap[3]
+    assert store._lib_quota.get("user:t1:u1") == snap[2].get("user:t1:u1")
+    ok = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k}), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
+    assert ok.status_code == 201 and "Idempotency-Replayed" not in ok.headers  # key was never poisoned
+
+
+# ------------------------------------------------------------------ scope guards
+
+def test_no_commercial_billing_surface():
+    root = Path(__file__).parent
+    banned = re.compile(r"\b(price|pricing|billing|invoice|payout|royalt|subscription|checkout|stripe|paywall)", re.I)
+    for name in ("library_service.py", "library_store.py", "library_models.py", "library_budgets.py", "routes/library.py"):
+        text = (root / name).read_text()
+        assert not banned.search(text), name
+
+
+def test_writers_registered_in_storage_manifest():
+    manifest = json.loads((Path(__file__).parents[5] / "docs/operations/storage-manifest.json").read_text())
+    entries = [e for e in manifest["runtime_budgets"] if "AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207" in str(e.get("task"))]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["register_class"] == "RC4"
+    for token in ("= 200", "= 20;", "16384", "262144", "32 MiB", "10000", "68719476736"):
+        assert token in entry["cap"], token
+    proof = entry["bound_proof"]
+    source = (Path(__file__).parents[5] / proof["file"]).read_text()
+    assert proof["contains"] in source
+    assert B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES == 68719476736
