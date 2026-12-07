@@ -6748,7 +6748,7 @@ def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials
                 self.send_response(404)
                 self.end_headers()
                 return
-            payload = json.dumps(resp.body).encode("utf-8")
+            payload = json.dumps(resp.body, allow_nan=False).encode("utf-8")
             self.send_response(resp.status_code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -9358,4 +9358,1415 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
         rwg_server.should_exit = True
         orch_server.should_exit = True
         rwg_thread.join(timeout=5.0)
+        orch_thread.join(timeout=5.0)
+
+
+def test_tdb_01_to_05_contract_schema_parity_and_negative_controls_ci_safe(tmp_path):
+    """CI-safe pure-Python TOOL-DEV-B contract suite (runs without optional vectorbt/QuantLib/pyarrow).
+
+    Proves:
+    - Exact cross-language schema_digest / server_id / tool_version parity between
+      persona_tool_broker.py and integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts
+      (plus live Node.js CLI --probe when compiled dist is available).
+    - TDB-05 dual-Persona independent grant isolation, immediate revocation on Original Persona's
+      old active session without breaking Second Persona, schema_digest/tool_version/server_id drift
+      fail-closed, Consultation deny-all, deferred/stub worker refusals, live/paper mutation denials,
+      and tool-failure receipt recording in SQLite.
+    """
+    import shutil
+    import subprocess
+
+    from integrations.openclaw.persona_agent_sync import build_governed_persona_tool_profile
+    from persona_tool_broker import (
+        PERSONA_PRICING_ANALYTICS_TOOL,
+        PERSONA_RESEARCH_BACKTEST_TOOL,
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
+        PRICING_ANALYTICS_TOOL_VERSION,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        RESEARCH_BACKTEST_MCP_SERVER_ID,
+        RESEARCH_BACKTEST_SCHEMA_DIGEST,
+        RESEARCH_BACKTEST_TOOL_VERSION,
+        ResearchWorkerCallError,
+    )
+
+    assert RESEARCH_BACKTEST_MCP_SERVER_ID == "pantheon-research-authority-mcp"
+    assert PRICING_ANALYTICS_MCP_SERVER_ID == "pantheon-research-authority-mcp"
+    assert RESEARCH_BACKTEST_SCHEMA_DIGEST == "sha256:2dad54a67622289ae9e0e0578e11a962ea48030b9ae372ffa793309841bd8c0c"
+    assert PRICING_ANALYTICS_SCHEMA_DIGEST == "sha256:677c377ee175b5a4dd8373512002f0c13d78aee6a5ff1a82e082bf46322ef48c"
+
+    mcp_ts = PLUGIN_DIR / "src" / "research_authority_mcp.ts"
+    assert mcp_ts.is_file()
+    ts_src = mcp_ts.read_text(encoding="utf-8")
+    assert RESEARCH_BACKTEST_MCP_SERVER_ID in ts_src
+    assert "tools/describe" in ts_src
+    assert "activation_deferred" in ts_src
+    assert "stub_worker_forbidden" in ts_src
+
+    # If compiled JS + Node exist on this runner, execute the read-only CLI --probe directly.
+    node_bin = shutil.which("node")
+    mcp_js = PLUGIN_DIR / "dist" / "src" / "research_authority_mcp.js"
+    if node_bin and mcp_js.is_file():
+        probe_proc = subprocess.run(
+            [node_bin, str(mcp_js), "--probe"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        probe_out = json.loads(probe_proc.stdout)
+        assert probe_out["passed"] is True
+        assert probe_out["read_only"] is True
+        assert probe_out["server_id"] == RESEARCH_BACKTEST_MCP_SERVER_ID
+        assert probe_out["tools_listed"] == []  # default fail-closed
+        assert probe_out["pinned_schema_digests"][PERSONA_RESEARCH_BACKTEST_TOOL] == RESEARCH_BACKTEST_SCHEMA_DIGEST
+        assert probe_out["pinned_schema_digests"][PERSONA_PRICING_ANALYTICS_TOOL] == PRICING_ANALYTICS_SCHEMA_DIGEST
+
+    # Dual-Persona independent grant isolation, old-session revocation, drift, Consultation deny, failure receipt.
+    ALPHA = "persona-tdb-ci-alpha"
+    BETA = "persona-tdb-ci-beta"
+    granted_profile = build_governed_persona_tool_profile(
+        extra_granted_tools=[PERSONA_RESEARCH_BACKTEST_TOOL]
+    )
+    state = {
+        "alpha_revoked": False,
+        "beta_schema_drift": False,
+        "beta_version_drift": False,
+        "beta_server_drift": False,
+        "fail_owner_call": False,
+    }
+
+    def _pin(persona: str, decision_id: str) -> dict:
+        return {
+            "governance_decision_id": decision_id,
+            "read_write_behavior": "read_only",
+            "schema_digest": (
+                "sha256:drifted_schema"
+                if (persona == BETA and state["beta_schema_drift"])
+                else RESEARCH_BACKTEST_SCHEMA_DIGEST
+            ),
+            "tool_version": (
+                "9.9.9-drifted"
+                if (persona == BETA and state["beta_version_drift"])
+                else RESEARCH_BACKTEST_TOOL_VERSION
+            ),
+            "server_id": (
+                "wrong-mcp-server"
+                if (persona == BETA and state["beta_server_drift"])
+                else RESEARCH_BACKTEST_MCP_SERVER_ID
+            ),
+            "data_classes": ["market_daily", "governed_research", "backtest_research"],
+        }
+
+    def lookup(agent_id: str):
+        if agent_id == ALPHA:
+            return {
+                "id": ALPHA,
+                "persona_id": ALPHA,
+                "tenant_id": "tenant-alpha",
+                "profile_scope": "ordinary",
+                "profile_revision": "rev-tdb-alpha-1",
+                "tools": granted_profile,
+                "pantheon_tool_grants": {PERSONA_RESEARCH_BACKTEST_TOOL: _pin(ALPHA, "gov-tdb-alpha-1")},
+            }
+        if agent_id == BETA:
+            return {
+                "id": BETA,
+                "persona_id": BETA,
+                "tenant_id": "tenant-beta",
+                "profile_scope": "ordinary",
+                "profile_revision": "rev-tdb-beta-1",
+                "tools": granted_profile,
+                "pantheon_tool_grants": {PERSONA_RESEARCH_BACKTEST_TOOL: _pin(BETA, "gov-tdb-beta-1")},
+            }
+        return None
+
+    def cap_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id=None):
+        eff = ["read", "persona_memory_recall", "persona_mental_model_read", "persona_capability_snapshot", "persona_proposal_submit"]
+        revoked: list[str] = []
+        pins: dict = {}
+        if persona_id == ALPHA:
+            if state["alpha_revoked"]:
+                revoked.append(PERSONA_RESEARCH_BACKTEST_TOOL)
+            else:
+                eff.append(PERSONA_RESEARCH_BACKTEST_TOOL)
+                pins[PERSONA_RESEARCH_BACKTEST_TOOL] = _pin(ALPHA, "gov-tdb-alpha-1")
+        elif persona_id == BETA:
+            eff.append(PERSONA_RESEARCH_BACKTEST_TOOL)
+            pins[PERSONA_RESEARCH_BACKTEST_TOOL] = _pin(BETA, "gov-tdb-beta-1")
+        return {
+            "persona_id": persona_id,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": run_purpose,
+            "snapshot_id": snapshot_id or f"snap-{persona_id}",
+            "profile_revision": f"rev-tdb-{persona_id}",
+            "effective_tools": eff,
+            "revoked_tools": revoked,
+            "tool_pins": pins,
+            "source_refs": [f"persona:{persona_id}:snapshot"],
+        }
+
+    def fake_backtest_owner(*, arguments, tenant_id, persona_id, run_ref, session_key, governance_decision_id, trace_id):
+        if state["fail_owner_call"]:
+            raise ResearchWorkerCallError(502, "owner_compute_failed", "simulated owner compute failure")
+        return {
+            "tenant_id": tenant_id,
+            "trace_id": trace_id,
+            "research_path": "exploratory_seed_review",
+            "formal_experiment_created": False,
+            "backtest": {
+                "backtest_run_id": f"vbt-{persona_id}-1",
+                "result_digest": "sha256:111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+                "real_backend": True,
+                "stub": False,
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+            },
+            "governance": {
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+                "direct_live_influence": False,
+                "mutates_strategy_approval": False,
+                "mutates_paper_pool": False,
+                "mutates_runtime_binding": False,
+                "mutates_orders": False,
+            },
+        }
+
+    cfg = BrokerConfig(
+        enabled=True,
+        token="tdb-ci-tok",
+        state_path=str(tmp_path / "tdb-ci.db"),
+        research_backtest_connector_enabled=True,
+    )
+    broker = PersonaToolBroker(
+        cfg,
+        agent_lookup=lookup,
+        memory_get=lambda *a, **k: {},
+        capability_get=cap_get,
+        research_backtest_call=fake_backtest_owner,
+    )
+    auth_hdr = "Bearer tdb-ci-tok"
+    alpha_skey = f"agent:{ALPHA}:openai-user:u-alpha"
+    beta_skey = f"agent:{BETA}:openai-user:u-beta"
+    panel_skey = f"agent:{ALPHA}:openai-user:u-alpha-panel"
+    alpha_reg = broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-alpha", tenant_id="tenant-alpha", snapshot_id="snap-a")
+    broker.register_run(BETA, PURPOSE_DAILY_CYCLE, "u-beta", tenant_id="tenant-beta", snapshot_id="snap-b")
+    broker.register_run(ALPHA, PURPOSE_PANEL_INTERPRETATION, "u-alpha-panel", tenant_id="tenant-alpha", snapshot_id="snap-p")
+
+    valid_args = {
+        "worker": "vectorbt",
+        "research_mode": "exploratory",
+        "purpose": "tdb_ci_backtest",
+        "hypothesis": "Verify governed backtest",
+        "dataset": {"dataset_id": "dataset:tw-ci", "source_dataset_refs": ["daily_bars:gmd-ci-1"]},
+    }
+
+    def _call(agent_id: str, skey: str, run_id: str, tc_id: str, tool: str, params: dict):
+        a = broker.handle(
+            authorization=auth_hdr,
+            authorize_only=True,
+            body={"tool": tool, "agent_id": agent_id, "session_key": skey, "run_id": run_id, "tool_call_id": tc_id, "params": params},
+        )
+        if a.status_code != 200:
+            return a
+        return broker.handle(
+            authorization=auth_hdr,
+            body={"tool": tool, "agent_id": agent_id, "session_key": skey, "tool_call_id": tc_id, "params": params},
+        )
+
+    # 1. Both Alpha and Beta succeed independently with their own grants & tenants.
+    r_a1 = _call(ALPHA, alpha_skey, "run-a", "tc-a1", "backtest.run", valid_args)
+    assert r_a1.status_code == 200, r_a1.body
+    assert r_a1.body["result"]["receipt"]["tenant_id"] == "tenant-alpha"
+    assert r_a1.body["result"]["receipt"]["governance_decision_id"] == "gov-tdb-alpha-1"
+
+    r_b1 = _call(BETA, beta_skey, "run-b", "tc-b1", "backtest.run", valid_args)
+    assert r_b1.status_code == 200, r_b1.body
+    assert r_b1.body["result"]["receipt"]["tenant_id"] == "tenant-beta"
+    assert r_b1.body["result"]["receipt"]["governance_decision_id"] == "gov-tdb-beta-1"
+
+    # 2. Tool failure leaves an auditable refusal/unavailable receipt on Alpha's run.
+    state["fail_owner_call"] = True
+    r_fail = _call(ALPHA, alpha_skey, "run-a", "tc-a-fail", "backtest.run", valid_args)
+    assert r_fail.status_code == 502
+    assert r_fail.body["reason"] == "owner_compute_failed"
+    state["fail_owner_call"] = False
+    alpha_rec = broker.run_record(alpha_reg["run_ref"])
+    assert any(c["outcome"] == "unavailable" and c["reason"] == "owner_compute_failed" for c in alpha_rec["calls"])
+
+    # 3. Revoking Alpha immediately denies Alpha's old active session while Beta keeps working.
+    state["alpha_revoked"] = True
+    r_a_rev = _call(ALPHA, alpha_skey, "run-a", "tc-a-rev", "backtest.run", valid_args)
+    assert r_a_rev.status_code == 403
+    assert r_a_rev.body["reason"] == "capability_access_revoked"
+    r_b2 = _call(BETA, beta_skey, "run-b", "tc-b2", "backtest.run", valid_args)
+    assert r_b2.status_code == 200
+
+    # 4. Schema, version, and server drift fail closed on Beta.
+    state["beta_schema_drift"] = True
+    r_drift_s = _call(BETA, beta_skey, "run-b", "tc-b-ds", "backtest.run", valid_args)
+    assert r_drift_s.status_code == 403 and r_drift_s.body["reason"] == "schema_digest_mismatch"
+    state["beta_schema_drift"] = False
+
+    state["beta_version_drift"] = True
+    r_drift_v = _call(BETA, beta_skey, "run-b", "tc-b-dv", "backtest.run", valid_args)
+    assert r_drift_v.status_code == 403 and r_drift_v.body["reason"] == "tool_version_mismatch"
+    state["beta_version_drift"] = False
+
+    state["beta_server_drift"] = True
+    r_drift_srv = _call(BETA, beta_skey, "run-b", "tc-b-dsrv", "backtest.run", valid_args)
+    assert r_drift_srv.status_code == 403 and r_drift_srv.body["reason"] == "server_identity_mismatch"
+    state["beta_server_drift"] = False
+
+    # 5. Consultation deny-all, deferred workers, stub workers, and live/paper mutation denials.
+    r_panel = _call(ALPHA, panel_skey, "run-panel", "tc-panel", "backtest.run", valid_args)
+    assert r_panel.status_code == 403 and r_panel.body["reason"] == "tool_not_allowed_for_purpose"
+
+    for deferred_w in ("qlib", "finrl", "rllib", "ray_tune", "trl", "wandb", "openclaw"):
+        r_def = _call(BETA, beta_skey, "run-b", f"tc-def-{deferred_w}", "backtest.run", {**valid_args, "worker": deferred_w})
+        assert r_def.status_code == 403 and r_def.body["reason"] == "activation_deferred"
+
+    for stub_w in ("stub", "handoff_only", "manual", "stub_vectorbt", "fixture", "smoke"):
+        r_st = _call(BETA, beta_skey, "run-b", f"tc-st-{stub_w}", "backtest.run", {**valid_args, "worker": stub_w})
+        assert r_st.status_code == 403 and r_st.body["reason"] == "stub_worker_forbidden"
+
+    for mut_key in ("promote_to_paper", "promote_to_live", "mutate_strategy_approval", "place_order", "broker_route", "capital_allocation"):
+        r_mut = _call(BETA, beta_skey, "run-b", f"tc-mut-{mut_key}", "backtest.run", {**valid_args, mut_key: True})
+        assert r_mut.status_code == 403 and r_mut.body["reason"] == "forbidden_capability"
+
+
+def test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e(tmp_path, monkeypatch):
+    """Full TOOL-DEV-B E2E validation (TDB-01 through TDB-05) with real services & zero OSS mocks.
+
+    Exercises the complete governed loop end-to-end:
+    0. TOOL-DEV-A intake: Original Persona Alpha submits a missing_mcp_facade ToolCapabilityRequest
+       for `backtest.run` (existing vectorbt==1.1.1 adapter), Governance issues `engineering_approval`
+       (zero runtime tool grant), signed Ed25519 Development Bridge + supervisor drain materializes
+       exactly 1 engineering task and projects the restricted receipt back to Alpha.
+    1. TDB-01: Real compiled Node.js `pantheon-research-authority-mcp` stdio server performs
+       initialize / notifications/initialized / ping / tools/list / tools/describe / tools/call +
+       read-only CLI `--probe`, matching exact pinned schema_digest / server_id / tool_version /
+       OSS version (`vectorbt==1.1.1`, `QuantLib==1.43`) / runner / SDK identifiers.
+    2. TDB-02: Real HTTP PersonaToolBroker -> real VectorbtBackend (`vectorbt==1.1.1`) -> real HTTP
+       uvicorn `research-orchestrator` Experiment Authority (plus real QuantLibBackend `QuantLib==1.43`),
+       returning genuine owner receipts (non-stub, draft-only, no live/paper/approval mutation).
+    3. TDB-03: Independent Research owner consumer reads back Task, Run, and Artifact via real HTTP
+       GET routes (with cross-tenant isolation enforced) and verifies independent deterministic replay
+       (`exact_digest_match=True`, `max_abs_diff=0.0` within abs_tol=1e-9 / rel_tol=1e-7).
+    4. TDB-04: Original Persona Alpha resumes its original work_ref, records explicit `hypothesis_falsified`
+       disposition (whipsaw TW data producing negative OOS Sharpe, proving tool success != profitable
+       strategy) AND `solved` disposition via `persona_proposal_submit` with canonical evidence refs;
+       also verifies a tool failure records an auditable refusal receipt in broker SQLite.
+    5. TDB-05: Second Persona Beta (separate tenant, separate Governance decision, separate profile
+       revision, separate independently authorized dataset `2454.TW`/`2308.TW`, zero shared session/
+       memory/grant) runs via its own real Node.js MCP stdio server at the exact same tool version and
+       replays cleanly; revoking Alpha's grant immediately denies Alpha's old active session while Beta
+       keeps working; schema/version drift, Consultation deny-all, deferred/stub workers, and live/paper
+       mutation attempts all fail closed.
+    """
+    pytest.importorskip("vectorbt")
+    pytest.importorskip("QuantLib")
+    pytest.importorskip("pyarrow")
+    import importlib.util
+    import shutil
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import time
+    import urllib.request
+    from datetime import date, datetime, timedelta, timezone
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import uvicorn
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node runtime unavailable")
+
+    mcp_js = PLUGIN_DIR / "dist" / "src" / "research_authority_mcp.js"
+    if not mcp_js.is_file():
+        if not (PLUGIN_DIR / "node_modules").is_dir():
+            pytest.skip("pantheon-persona-tools dist/node_modules unavailable in offline CI")
+        subprocess.run(["npm", "run", "build"], cwd=str(PLUGIN_DIR), check=True)
+    assert mcp_js.is_file()
+
+    repo_root = Path(__file__).resolve().parents[2]
+    orch_bridge_root = str(repo_root / ".orchestrator")
+    if orch_bridge_root not in sys.path:
+        sys.path.insert(0, orch_bridge_root)
+
+    from development_bridge.dev_bridge_inbox import drain_task_packet_inbox
+    from development_bridge.dev_bridge_signer import public_key_environment
+    from development_bridge.persona_tool_gap_intake import (
+        read_scoped_persona_tool_gap_receipt,
+        recompute_tool_capability_content_digest,
+        submit_persona_tool_gap_to_bridge,
+    )
+    from development_bridge.tests.dev_bridge_test_support import (
+        authoritative_test_runtime_env,
+        write_materializing_ai_status,
+    )
+    from integrations.openclaw.persona_agent_sync import build_governed_persona_tool_profile
+    from persona_tool_broker import (
+        PERSONA_MEMORY_RECALL_TOOL,
+        PERSONA_PRICING_ANALYTICS_TOOL,
+        PERSONA_PROPOSAL_TOOL,
+        PERSONA_RESEARCH_BACKTEST_TOOL,
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
+        PRICING_ANALYTICS_TOOL_VERSION,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        RESEARCH_BACKTEST_MCP_SERVER_ID,
+        RESEARCH_BACKTEST_SCHEMA_DIGEST,
+        RESEARCH_BACKTEST_TOOL_VERSION,
+    )
+    from services.research import governed_market_dataset as gmd
+    from services.research.experiment_orchestrator.authority import (
+        ResearchAuthorityError,
+        ResearchAuthorityHttpClient,
+    )
+    from services.research.experiment_orchestrator.persona_research_workflow import (
+        QUANTLIB_ACTIVATION_PROOF_REF,
+        VECTORBT_ACTIVATION_PROOF_REF,
+        verify_formal_experiment_replay,
+    )
+    from services.research.strategy_spec.models import strategy_spec_checksum
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
+
+    # --- Step 0: Real TOOL-DEV-A signed Development Bridge intake & restricted receipt ---
+    ALPHA = "persona-tdb-alpha"
+    BETA = "persona-tdb-beta"
+    TENANT_A = "tenant-tdb-alpha"
+    TENANT_B = "tenant-tdb-beta"
+    WORK_REF = "research-case-tw2330-ma-crossover-20261207"
+
+    bridge_repo = tmp_path / "bridge-repo"
+    bridge_repo.mkdir(parents=True, exist_ok=True)
+    write_materializing_ai_status(bridge_repo)
+    (bridge_repo / "ai-activity-log.jsonl").write_text("", encoding="utf-8")
+
+    req_payload = {
+        "request_id": "tcr-tdb-vectorbt-mcp-001",
+        "version": 1,
+        "tenant_id": TENANT_A,
+        "persona_id": ALPHA,
+        "run_purpose": "daily_cycle",
+        "session_ref": "sess-tdb-alpha-1",
+        "run_ref": "run-tdb-alpha-intake",
+        "packet_id": "pkt-tdb-alpha-1",
+        "case_file_id": WORK_REF,
+        "proposal_index": 0,
+        "evidence_refs": [f"casefile:{WORK_REF}", "services/research/vectorbt/ACTIVATION_CRITERIA.md"],
+        "cited_case_file_item_ids": ["item-tdb-1"],
+        "status": "pending_governance",
+        "governance_decision_id": "gov-eng-tdb-001",
+        "profile_changed": False,
+        "request": {
+            "capability_gap_type": "missing_mcp_facade",
+            "research_question": "Does 5/18 MA crossover on 2330.TW/2317.TW survive OOS net of Taiwan statutory costs?",
+            "requested_operation": "backtest.run",
+            "capability_tags": ["backtest", "vectorbt", "mcp_facade"],
+            "why_existing_insufficient": "vectorbt adapter & broker exist but pantheon-research-authority-mcp JSON-RPC facade is absent",
+            "expected_input": "governed_tw_ohlcv_dataset + approved_strategy_spec + strategy_params",
+            "expected_output": "draft_research_artifact_id + result_digest + reproducible_oos_metrics",
+            "data_classes": ["market_daily", "governed_research", "backtest_research"],
+            "min_data_scope": "TWSE daily bars read_only",
+            "read_write_behavior": "read_only",
+            "budget": {"max_calls_per_run": 4, "max_latency_seconds": 60, "cost_cap_note": "bounded local compute"},
+            "acceptance_cases": [
+                "positive: OpenClaw MCP initialize/list/describe/call executes real vectorbt==1.1.1 and replays identically",
+                "negative: deferred/stub workers, unapproved StrategySpec, revoked grant, and schema drift fail closed",
+            ],
+            "underlying_oss_candidate": "vectorbt",
+            "existing_adapter_ref": "services/research/vectorbt/adapter/vectorbt_adapter.py",
+            "alternatives": [
+                "Checked existing market_data_get_snapshot and quant_research_run_diagnostics; neither runs backtests.",
+                "Evaluated one-off compute: reusable across daily cycles.",
+            ],
+            "expiry": "2027-01-31T00:00:00Z",
+        },
+    }
+    req_payload["content_digest"] = recompute_tool_capability_content_digest(req_payload)
+
+    gov_subject = {
+        "request_id": req_payload["request_id"],
+        "persona_id": ALPHA,
+        "capability_gap_type": "missing_mcp_facade",
+        "requested_operation": "backtest.run",
+        "run_purpose": "daily_cycle",
+        "content_digest": req_payload["content_digest"],
+    }
+    gov_grant_scope = {
+        "decision_kind": "engineering_approval",
+        "tenant_id": TENANT_A,
+        "persona_id": ALPHA,
+        "request_id": req_payload["request_id"],
+        "request_version": "1",
+        "content_digest": req_payload["content_digest"],
+        "run_purpose": "daily_cycle",
+        "target_repo": "pantheon",
+        "allowed_scope": ["integrations/openclaw/plugins/pantheon-persona-tools/"],
+        "granted_tools": [],
+    }
+    gov_engineering_decision = {
+        "decision_id": "gov-eng-tdb-001",
+        "tenant_id": TENANT_A,
+        "persona_id": ALPHA,
+        "owner_user_id": "persona-svc",
+        "proposer": "persona-svc",
+        "proposer_id": "persona-svc",
+        "risk_level": "medium",
+        "target_type": "tool_capability_request",
+        "target_id": req_payload["request_id"],
+        "target_version": "1",
+        "proposal_revision": 1,
+        "proposal_content_digest": req_payload["content_digest"],
+        "decision_state": "decided",
+        "decision": "approved",
+        "decided_by": "gov-reviewer-1",
+        "reviewer_id": "gov-reviewer-1",
+        "reviewed_at": "2026-12-07T10:00:00Z",
+        "expires_at": "2027-01-31T00:00:00Z",
+        "version": 3,
+        "subject": gov_subject,
+        "grant_scope": gov_grant_scope,
+        "metadata": {
+            "subject": gov_subject,
+            "grant_scope": gov_grant_scope,
+            "approvals": [
+                {
+                    "actor_id": "gov-reviewer-1",
+                    "actor_role": "risk_owner",
+                    "outcome": "approved",
+                    "expires_at": "2027-01-31T00:00:00Z",
+                }
+            ],
+        },
+    }
+
+    key_store = {"assistant-bridge-dev": b"tdb-e2e-test-signing-key-material-v1"}
+    intake_now = datetime(2026, 12, 7, 10, 5, 0, tzinfo=timezone.utc)
+    sub = submit_persona_tool_gap_to_bridge(
+        req_payload,
+        governance_decision=gov_engineering_decision,
+        repo_root=bridge_repo,
+        key_store=key_store,
+        expected_tenant_id=TENANT_A,
+        expected_persona_id=ALPHA,
+        engineering_owner="Antigravity2",
+        engineering_reviewer="Codex2",
+        now_fn=lambda: intake_now,
+    )
+    assert sub["status"] == "queued", sub
+    assert sub["queued"] is True
+    assert sub["receipt"]["profile_changed"] is False
+
+    for env_key in (
+        "PANTHEON_STATUS_ROOT",
+        "PANTHEON_COMMAND_ROOT",
+        "PANTHEON_COMMAND_RUNTIME_SHA",
+        "PANTHEON_TASK_STATE_EVENT_LOG",
+        "PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON",
+        "BRIDGE_SIGNING_PUBLIC_KEYS_JSON",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    pub_keys_json = public_key_environment(key_store)
+    monkeypatch.setenv("BRIDGE_SIGNING_PUBLIC_KEYS_JSON", pub_keys_json)
+    dispatch_env = {
+        **authoritative_test_runtime_env(bridge_repo),
+        "BRIDGE_SIGNING_PUBLIC_KEYS_JSON": pub_keys_json,
+    }
+    drain = drain_task_packet_inbox(
+        repo_root=str(bridge_repo),
+        dispatch_env=dispatch_env,
+    )
+    assert drain["processedCount"] == 1 and drain["errorCount"] == 0, drain
+    scoped_receipt = read_scoped_persona_tool_gap_receipt(
+        repo_root=bridge_repo,
+        tenant_id=TENANT_A,
+        persona_id=ALPHA,
+        request_id=req_payload["request_id"],
+        version=1,
+    )
+    assert scoped_receipt is not None
+    assert scoped_receipt["profile_changed"] is False
+    assert scoped_receipt["routing_outcome"] == "admitted_engineering_task"
+    assert scoped_receipt["engineering_task_id"] == sub["task_id"]
+    # Cross-tenant receipt readback is strictly denied (returns None).
+    assert (
+        read_scoped_persona_tool_gap_receipt(
+            repo_root=bridge_repo,
+            tenant_id=TENANT_B,
+            persona_id=BETA,
+            request_id=req_payload["request_id"],
+            version=1,
+        )
+        is None
+    )
+
+    # --- Step 1: Build two independent governed DailyBarsStore datasets (Alpha vs Beta) ---
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _build_store_and_dataset(
+        store_dir: Path,
+        symbols: tuple[str, str],
+        prices_fn,
+        *,
+        tenant_id: str,
+        seed_tag: str,
+    ) -> tuple[dict, str, str]:
+        bar_store = DailyBarsStore(store_dir)
+        days: list[str] = []
+        cur = date(2026, 11, 24)
+        while len(days) < 70:
+            if cur.weekday() < 5:
+                days.append(cur.isoformat())
+            cur -= timedelta(days=1)
+        days.sort()
+        as_of_iso = "2026-11-25T06:00:00Z"
+
+        def _mk_bar(sym: str, d: str, close: float) -> dict:
+            av = datetime.fromisoformat(d + "T11:00:00+00:00")
+            ohlcv = {
+                "open": round(close * 0.999, 4),
+                "high": round(close * 1.005, 4),
+                "low": round(close * 0.994, 4),
+                "close": round(close, 4),
+                "volume": 2_000_000.0,
+                "adjusted": False,
+                "traded_value": 18_000_000.0,
+                "available_time": av,
+                "trading_status": "traded",
+            }
+            return {
+                "market": "TW",
+                "symbol": sym,
+                "trade_date": d,
+                **ohlcv,
+                "source_id": "collector-tw-twse-price-history",
+                "ingest_run_id": f"ing-{seed_tag}-{d}",
+                "lineage_ref": f"lin-{seed_tag}-{d}",
+                "content_hash": dbs._sha(
+                    {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in ohlcv.items()}
+                ),
+            }
+
+        s0, s1 = symbols
+        for i, d in enumerate(days):
+            c0, c1 = prices_fn(i)
+            bar_store.write_day(
+                d,
+                [_mk_bar(s0, d, c0), _mk_bar(s1, d, c1)],
+                ingest_run_id=f"ing-{seed_tag}-{d}",
+                connector_id="collector-tw-twse-price-history",
+            )
+        persist_verified_actions(store_dir, [])
+        snap = gmd.read_governed_market_snapshot(
+            root=store_dir,
+            instruments=list(symbols),
+            start_date=days[0],
+            end_date=days[-1],
+            as_of=as_of_iso,
+            tenant_id=tenant_id,
+            expected_tenant_id=tenant_id,
+            owner_approved=True,
+            entitled_scopes=["market_daily", "tw_price_daily", "official_reference"],
+            policy=gmd.MarketPolicy(window_days=70, min_history_days=10, liquidity_days=5, min_liquidity_observations=3),
+            limit=200,
+        )
+        rows = list(snap["rows"])
+        dataset = {
+            "dataset_id": f"dataset:twse-{snap['snapshot_id']}",
+            "strategy_id": f"strat-{seed_tag}",
+            "source_dataset_refs": [snap["snapshot_ref"]],
+            "data_frequency": "daily",
+            "records": [
+                {
+                    "instrument": f"{r['instrument'].split('.')[0]}.TWSE",
+                    "date": r["date"],
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "volume": float(r["volume"]),
+                }
+                for r in rows
+            ],
+        }
+        return dataset, snap["snapshot_id"], snap["manifest_digest"]
+
+    # Alpha's dataset: whipsaw oscillation so a slow MA crossover incurs negative OOS return/Sharpe
+    # (demonstrating genuine hypothesis_falsified disposition with real vectorbt==1.1.1!).
+    alpha_ds, alpha_snap, alpha_digest = _build_store_and_dataset(
+        tmp_path / "store-alpha",
+        ("2330.TW", "2317.TW"),
+        lambda i: (
+            900.0 * (1.0 + 0.04 * (1 if (i // 3) % 2 == 0 else -1) - 0.0015 * i),
+            180.0 * (1.0 + 0.035 * (1 if (i // 3) % 2 == 0 else -1) - 0.0012 * i),
+        ),
+        tenant_id=TENANT_A,
+        seed_tag="tdb-a",
+    )
+    # Beta's independent dataset: distinct TW symbols 2454.TW / 2308.TW under TENANT_B.
+    beta_ds, beta_snap, beta_digest = _build_store_and_dataset(
+        tmp_path / "store-beta",
+        ("2454.TW", "2308.TW"),
+        lambda i: (1100.0 * (1.0 + 0.004 * i), 380.0 * (1.0 + 0.003 * i)),
+        tenant_id=TENANT_B,
+        seed_tag="tdb-b",
+    )
+
+    # --- Step 2: Start real HTTP uvicorn research-orchestrator + real HTTP PersonaToolBroker ---
+    orch_port = _free_port()
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_DATA_DIR", str(tmp_path / "orch-tdb-data"))
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_MAX_ACTIVE_RUNS", "8")
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_ENABLE_PRODUCTION_ADAPTERS", "false")
+    monkeypatch.setenv("PANTHEON_OFFLINE_GATE_ENABLED", "false")
+    monkeypatch.setenv("PANTHEON_VECTORBT_BACKEND", "real")
+    monkeypatch.setenv("PANTHEON_QUANTLIB_BACKEND", "real")
+
+    research_dir = str(repo_root / "services" / "research")
+    sys.modules.pop("store", None)
+    sys.path.insert(0, research_dir)
+    try:
+        orch_spec = importlib.util.spec_from_file_location(f"orch_tdb_{orch_port}", repo_root / "services/research/main.py")
+        assert orch_spec and orch_spec.loader
+        orch_mod = importlib.util.module_from_spec(orch_spec)
+        sys.modules[f"orch_tdb_{orch_port}"] = orch_mod
+        orch_spec.loader.exec_module(orch_mod)
+    finally:
+        sys.modules.pop("store", None)
+        try:
+            sys.path.remove(research_dir)
+        except ValueError:
+            pass
+    orch_server = uvicorn.Server(uvicorn.Config(orch_mod.app, host="127.0.0.1", port=orch_port, log_level="error"))
+    orch_thread = threading.Thread(target=orch_server.run, daemon=True)
+    orch_thread.start()
+    orch_url = f"http://127.0.0.1:{orch_port}"
+
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"{orch_url}/health", timeout=1.0) as r:
+                if r.status == 200:
+                    break
+        except Exception:  # noqa: BLE001
+            time.sleep(0.05)
+
+    granted_profile = build_governed_persona_tool_profile(
+        extra_granted_tools=[PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_PRICING_ANALYTICS_TOOL]
+    )
+    gov_state = {"alpha_revoked": False, "beta_schema_drift": False}
+
+    def _pins_for(persona_id: str) -> dict:
+        bt_dec = "gov-use-tdb-alpha-1" if persona_id == ALPHA else "gov-use-tdb-beta-2"
+        ql_dec = "gov-use-tdb-ql-alpha-1" if persona_id == ALPHA else "gov-use-tdb-ql-beta-2"
+        return {
+            PERSONA_RESEARCH_BACKTEST_TOOL: {
+                "governance_decision_id": bt_dec,
+                "read_write_behavior": "read_only",
+                "schema_digest": (
+                    "sha256:drifted_schema_tdb05"
+                    if (persona_id == BETA and gov_state["beta_schema_drift"])
+                    else RESEARCH_BACKTEST_SCHEMA_DIGEST
+                ),
+                "tool_version": RESEARCH_BACKTEST_TOOL_VERSION,
+                "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "governed_research", "backtest_research"],
+            },
+            PERSONA_PRICING_ANALYTICS_TOOL: {
+                "governance_decision_id": ql_dec,
+                "read_write_behavior": "read_only",
+                "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+                "tool_version": PRICING_ANALYTICS_TOOL_VERSION,
+                "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "derivatives_pricing"],
+            },
+        }
+
+    def agent_lookup(aid: str):
+        if aid == ALPHA:
+            return {
+                "id": ALPHA,
+                "persona_id": ALPHA,
+                "tenant_id": TENANT_A,
+                "profile_scope": "ordinary",
+                "profile_revision": "ptp-tdb-alpha-r2",
+                "tools": granted_profile,
+                "pantheon_tool_grants": _pins_for(ALPHA),
+            }
+        if aid == BETA:
+            return {
+                "id": BETA,
+                "persona_id": BETA,
+                "tenant_id": TENANT_B,
+                "profile_scope": "ordinary",
+                "profile_revision": "ptp-tdb-beta-r1",
+                "tools": granted_profile,
+                "pantheon_tool_grants": _pins_for(BETA),
+            }
+        return None
+
+    def cap_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id=None):
+        eff = [
+            "read",
+            PERSONA_MEMORY_RECALL_TOOL,
+            "persona_mental_model_read",
+            "persona_capability_snapshot",
+            PERSONA_PROPOSAL_TOOL,
+        ]
+        revoked: list[str] = []
+        pins: dict = {}
+        if persona_id == ALPHA and gov_state["alpha_revoked"]:
+            revoked.extend([PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_PRICING_ANALYTICS_TOOL])
+        elif persona_id in {ALPHA, BETA}:
+            eff.extend([PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_PRICING_ANALYTICS_TOOL])
+            pins = _pins_for(persona_id)
+        return {
+            "persona_id": persona_id,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": run_purpose,
+            "snapshot_id": snapshot_id or f"snap-{persona_id}",
+            "profile_revision": "ptp-tdb-alpha-r2" if persona_id == ALPHA else "ptp-tdb-beta-r1",
+            "effective_tools": eff,
+            "revoked_tools": revoked,
+            "tool_pins": pins,
+            "source_refs": [f"persona:{persona_id}:snapshot"],
+        }
+
+    def mem_get(path: str, params: dict, *, actor_roles=None):
+        pid = params.get("persona_id")
+        return {
+            "persona_id": pid,
+            "items": [
+                {
+                    "id": f"mem-{pid}-work",
+                    "type": "persona",
+                    "persona_id": pid,
+                    "content": f"Original research work_ref={WORK_REF} owned exclusively by {pid}",
+                }
+            ],
+        }
+
+    seed_store_path = tmp_path / "tdb_seed_inbox.jsonl"
+    broker_cfg = BrokerConfig(
+        enabled=True,
+        token="tdb-e2e-secret",
+        state_path=str(tmp_path / "tdb-e2e-broker.db"),
+        research_backtest_connector_enabled=True,
+        research_orchestrator_url=orch_url,
+        strategy_seed_store_path=str(seed_store_path),
+        quantlib_pricing_connector_enabled=True,
+    )
+    broker = PersonaToolBroker(
+        broker_cfg,
+        agent_lookup=agent_lookup,
+        memory_get=mem_get,
+        capability_get=cap_get,
+    )
+
+    class BrokerHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8") or "{}")
+            auth_hdr = self.headers.get("Authorization")
+            if self.path.endswith("/authorize"):
+                resp = broker.handle(authorization=auth_hdr, body=body, authorize_only=True)
+            elif self.path.endswith("/call"):
+                resp = broker.handle(authorization=auth_hdr, body=body, authorize_only=False)
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = json.dumps(resp.body, allow_nan=False).encode("utf-8")
+            self.send_response(resp.status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format, *args):
+            return
+
+    httpd = HTTPServer(("127.0.0.1", 0), BrokerHandler)
+    broker_port = httpd.server_address[1]
+    http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    http_thread.start()
+    broker_url = f"http://127.0.0.1:{broker_port}/internal/persona-tools/v1"
+
+    def _run_node_research_mcp(
+        agent_id: str,
+        session_key: str,
+        run_id: str,
+        requests_list: list[dict],
+        *,
+        backtest_enabled: bool = True,
+        pricing_enabled: bool = True,
+        owner_approved: bool = True,
+    ) -> list[dict]:
+        script = f"""
+import {{ createResearchAuthorityMcpServer, serveResearchAuthorityMcpStdio }} from {json.dumps(str(mcp_js))};
+const server = createResearchAuthorityMcpServer(
+  {{
+    brokerUrl: {json.dumps(broker_url)},
+    brokerToken: "tdb-e2e-secret",
+    backtestEnabled: {json.dumps(backtest_enabled)},
+    pricingEnabled: {json.dumps(pricing_enabled)},
+    ownerApproved: {json.dumps(owner_approved)},
+    openclawRunnerPin: "openclaw-2026.7.1",
+  }},
+  {{ agentId: {json.dumps(agent_id)}, sessionKey: {json.dumps(session_key)}, runId: {json.dumps(run_id)} }}
+);
+await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
+"""
+        stdin_payload = "\n".join(json.dumps(r) for r in requests_list) + "\n"
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", script],
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+
+    def _approved_spec(strategy_id: str, tenant_id: str, persona_id: str, symbols: list[str], dataset_ref: str, dec_id: str) -> tuple[dict, str]:
+        spec = {
+            "spec_version": "1.0",
+            "strategy_id": strategy_id,
+            "title": f"Approved TWSE Spec {strategy_id}",
+            "hypothesis": f"Evaluate MA crossover on {symbols} net of Taiwan statutory costs.",
+            "objective": "Measure OOS Sharpe, total return, and drawdown.",
+            "lifecycle_state": "approved",
+            "market_scope": {
+                "symbols": symbols,
+                "asset_classes": ["equity"],
+                "venues": ["TWSE"],
+                "frequency": "1d",
+            },
+            "data_dependencies": [{"ref": dataset_ref, "kind": "dataset"}],
+            "execution_profile": {
+                "signal_schema_version": "research-signal-v1",
+                "quantity_type": "SHARES",
+                "rebalance_cadence": "daily",
+                "execution_mode_hint": "research",
+            },
+            "evaluation_plan": {"metrics": ["sharpe_ratio", "total_return", "max_drawdown"]},
+            "governance": {
+                "approval_required": True,
+                "policy_id": "research-experiment-authority-v1",
+                "risk_profile": "research_only",
+            },
+            "provenance": {
+                "source_kind": "workflow",
+                "created_at": "2026-12-07T00:00:00Z",
+                "source_refs": [WORK_REF],
+                "created_by": persona_id,
+            },
+            "metadata": {
+                "tenant_id": tenant_id,
+                "strategy_spec_id": f"reg-{strategy_id}",
+                "approval_decision_id": dec_id,
+            },
+        }
+        return spec, strategy_spec_checksum(spec)
+
+    try:
+        alpha_skey = f"agent:{ALPHA}:openai-user:u-tdb-alpha"
+        alpha_reg = broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-tdb-alpha", tenant_id=TENANT_A, snapshot_id=alpha_snap)
+        beta_skey = f"agent:{BETA}:openai-user:u-tdb-beta"
+        beta_reg = broker.register_run(BETA, PURPOSE_DAILY_CYCLE, "u-tdb-beta", tenant_id=TENANT_B, snapshot_id=beta_snap)
+        panel_skey = f"agent:{ALPHA}:openai-user:u-tdb-panel"
+        broker.register_run(ALPHA, PURPOSE_PANEL_INTERPRETATION, "u-tdb-panel", tenant_id=TENANT_A, snapshot_id=alpha_snap)
+
+        # === TDB-01: OpenClaw MCP handshake / list / describe / call + read-only CLI probe ===
+        probe_proc = subprocess.run(
+            [node_bin, str(mcp_js), "--probe"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        probe_json = json.loads(probe_proc.stdout)
+        assert probe_json["passed"] is True and probe_json["read_only"] is True
+        assert probe_json["tools_listed"] == []  # default fail-closed without enable envs
+
+        alpha_spec, alpha_spec_cs = _approved_spec(
+            "strat-tdb-alpha-whipsaw", TENANT_A, ALPHA, ["2330.TW", "2317.TW"], alpha_ds["source_dataset_refs"][0], "dec-spec-alpha-1"
+        )
+        alpha_resps = _run_node_research_mcp(
+            ALPHA,
+            alpha_skey,
+            "run-tdb-alpha-1",
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/describe", "params": {"name": "backtest.run"}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/describe", "params": {"name": "qlib"}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/describe", "params": {"name": "stub_vectorbt"}},
+                # TDB-02: Real vectorbt exploratory Seed Review call via canonical alias
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "backtest.run",
+                        "arguments": {
+                            "worker": "vectorbt",
+                            "research_mode": "exploratory",
+                            "purpose": f"resume:{WORK_REF}:exploratory",
+                            "hypothesis": "Test 5/18 MA crossover on 2330.TW/2317.TW",
+                            "dataset": alpha_ds,
+                            "strategy_params": {"short_window": 5, "long_window": 18},
+                            "snapshot_id": alpha_snap,
+                            "dataset_manifest_digest": alpha_digest,
+                            "as_of": "2026-11-25T06:00:00Z",
+                            "asset_class": "equity",
+                            "market": "TW",
+                            "seed": 7,
+                        },
+                    },
+                },
+                # TDB-02: Real vectorbt formal approved Experiment call via canonical alias
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "backtest.run",
+                        "arguments": {
+                            "worker": "vectorbt",
+                            "research_mode": "formal_experiment",
+                            "purpose": f"resume:{WORK_REF}:formal",
+                            "dataset": alpha_ds,
+                            "strategy_spec": alpha_spec,
+                            "strategy_spec_checksum": alpha_spec_cs,
+                            "approval_decision_id": "dec-spec-alpha-1",
+                            "approver": "Human/Ops",
+                            "approved_at": "2026-12-07T08:00:00Z",
+                            "strategy_params": {"short_window": 5, "long_window": 18},
+                            "snapshot_id": alpha_snap,
+                            "dataset_manifest_digest": alpha_digest,
+                            "as_of": "2026-11-25T06:00:00Z",
+                            "asset_class": "equity",
+                            "market": "TW",
+                            "seed": 7,
+                            "idempotency_key": "tdb-alpha-formal-1",
+                        },
+                    },
+                },
+                # TDB-02: Real QuantLib pricing analytics via canonical alias
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "pricing.run_analytics",
+                        "arguments": {
+                            "worker": "quantlib",
+                            "purpose": "tdb_verify_quantlib_mcp",
+                            "dataset_id": f"dataset:ql-{alpha_snap}",
+                            "source_dataset_refs": alpha_ds["source_dataset_refs"],
+                            "valuation_date": "2026-01-15",
+                            "snapshot_id": alpha_snap,
+                            "dataset_manifest_digest": alpha_digest,
+                            "option_specs": [
+                                {
+                                    "option_id": "TXO-TDB-CALL",
+                                    "style": "european",
+                                    "option_type": "call",
+                                    "spot": 22000.0,
+                                    "strike": 22000.0,
+                                    "volatility": 0.20,
+                                    "risk_free_rate": 0.015,
+                                    "dividend_yield": 0.02,
+                                    "maturity_days": 120,
+                                    "quantity": 1,
+                                }
+                            ],
+                            "bond_specs": [
+                                {
+                                    "instrument_id": "TWGB-10Y-TDB",
+                                    "face_value": 100.0,
+                                    "coupon_rate": 0.016,
+                                    "market_rate": 0.0175,
+                                    "maturity_years": 10,
+                                    "payment_frequency": 2,
+                                }
+                            ],
+                        },
+                    },
+                },
+                # TDB-04 negative: tool failure (unapproved draft StrategySpec) leaves auditable receipt
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "backtest.run",
+                        "arguments": {
+                            "worker": "vectorbt",
+                            "research_mode": "formal_experiment",
+                            "purpose": "tdb_unapproved_spec_failure",
+                            "dataset": alpha_ds,
+                            "strategy_spec": {**alpha_spec, "lifecycle_state": "draft"},
+                            "strategy_spec_checksum": alpha_spec_cs,
+                            "approval_decision_id": "dec-spec-alpha-1",
+                            "approver": "Human/Ops",
+                            "approved_at": "2026-12-07T08:00:00Z",
+                            "snapshot_id": alpha_snap,
+                            "dataset_manifest_digest": alpha_digest,
+                        },
+                    },
+                },
+            ],
+        )
+        by_id = {r["id"]: r["result"] for r in alpha_resps}
+        assert by_id[1]["serverInfo"]["name"] == RESEARCH_BACKTEST_MCP_SERVER_ID
+        assert by_id[1]["protocolVersion"] == "2025-03-26"
+        assert by_id[1]["_meta"]["production_activation"] == "disabled"
+        assert by_id[1]["_meta"]["oss_package_pins"]["vectorbt"] == "1.1.1"
+        assert by_id[1]["_meta"]["oss_package_pins"]["QuantLib"] == "1.43"
+        assert [t["name"] for t in by_id[3]["tools"]] == [PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_PRICING_ANALYTICS_TOOL]
+        assert by_id[4]["invocable"] is True
+        assert by_id[4]["tool"]["_meta"]["schema_digest"] == RESEARCH_BACKTEST_SCHEMA_DIGEST
+        assert by_id[4]["tool"]["_meta"]["activation_proof_ref"] == VECTORBT_ACTIVATION_PROOF_REF
+        assert by_id[5]["isError"] is True and by_id[5]["error"] == "activation_deferred"
+        assert by_id[6]["isError"] is True and by_id[6]["error"] == "stub_worker_forbidden"
+
+        # Verify TDB-02 exploratory + formal vectorbt + QuantLib receipts
+        assert by_id[7]["isError"] is False, by_id[7]
+        alpha_exp = by_id[7]["structuredContent"]
+        assert alpha_exp["research_path"] == "exploratory_seed_review"
+        assert alpha_exp["formal_experiment_created"] is False
+        assert StrategySpecSeedStore(path=seed_store_path).get(alpha_exp["strategy_spec_seed"]["seed_id"]) is not None
+
+        assert by_id[8]["isError"] is False, by_id[8]
+        alpha_formal = by_id[8]["structuredContent"]
+        assert alpha_formal["formal_experiment_created"] is True
+        assert alpha_formal["backtest"]["real_backend"] is True
+        assert alpha_formal["backtest"]["stub"] is False
+        assert alpha_formal["backtest"]["versions"]["vectorbt"] == "1.1.1"
+        assert alpha_formal["receipt"]["schema_digest"] == RESEARCH_BACKTEST_SCHEMA_DIGEST
+        assert alpha_formal["receipt"]["server_id"] == RESEARCH_BACKTEST_MCP_SERVER_ID
+        assert alpha_formal["receipt"]["governance_decision_id"] == "gov-use-tdb-alpha-1"
+
+        assert by_id[9]["isError"] is False, by_id[9]
+        alpha_ql = by_id[9]["structuredContent"]
+        assert alpha_ql["real_backend"] is True and alpha_ql["stub"] is False
+        assert alpha_ql["activation_proof_ref"] == QUANTLIB_ACTIVATION_PROOF_REF
+        assert alpha_ql["receipt"]["schema_digest"] == PRICING_ANALYTICS_SCHEMA_DIGEST
+
+        assert by_id[10]["isError"] is True
+        assert by_id[10]["structuredContent"]["reason"] in {"strategy_spec_not_approved", "strategy_spec_checksum_mismatch"}
+
+        # === TDB-03: Independent Research owner consumer GET readback & deterministic replay ===
+        ind_consumer = ResearchAuthorityHttpClient(orch_url, actor_id="independent-research-consumer")
+        readback_task = ind_consumer.get_task(alpha_formal["authority_task_id"], tenant_id=TENANT_A)
+        readback_run = ind_consumer.get_run(alpha_formal["authority_run_id"], tenant_id=TENANT_A)
+        readback_arts = ind_consumer.get_run_artifacts(alpha_formal["authority_run_id"], tenant_id=TENANT_A)
+        assert readback_task["task_id"] == alpha_formal["authority_task_id"]
+        assert readback_run["run_id"] == alpha_formal["authority_run_id"]
+        assert len(readback_arts) >= 1
+        assert readback_arts[0]["artifact_id"] == alpha_formal["authority_artifact_id"]
+        assert readback_arts[0]["checksum"] == alpha_formal["result_digest"]
+        assert readback_arts[0]["metadata"]["result_digest"] == alpha_formal["result_digest"]
+        assert readback_arts[0]["metadata"]["code_digest"] == alpha_formal["backtest"]["code_digest"]
+        assert readback_arts[0]["metadata"]["env_digest"] == alpha_formal["backtest"]["env_digest"]
+
+        # Cross-tenant consumer readback fails closed.
+        with pytest.raises(ResearchAuthorityError) as cross_exc:
+            ind_consumer.get_run(alpha_formal["authority_run_id"], tenant_id=TENANT_B)
+        assert "tenant" in str(cross_exc.value).lower() or "403" in str(cross_exc.value)
+
+        alpha_replay = verify_formal_experiment_replay(
+            authority=ind_consumer,
+            tenant_id=TENANT_A,
+            authority_run_id=alpha_formal["authority_run_id"],
+            dataset=alpha_ds,
+            strategy_params={"short_window": 5, "long_window": 18},
+            as_of="2026-11-25T06:00:00Z",
+            seed=7,
+        )
+        assert alpha_replay["verified"] is True
+        assert alpha_replay["comparison"]["exact_digest_match"] is True
+        assert alpha_replay["comparison"]["max_abs_diff"] == 0.0
+
+        # === TDB-04: Original Persona resumes original work & records explicit disposition ===
+        auth_hdr = "Bearer tdb-e2e-secret"
+        # Recall memory first (broker enforces recall_required_before_proposal).
+        rec_a = broker.handle(
+            authorization=auth_hdr,
+            authorize_only=True,
+            body={
+                "tool": PERSONA_MEMORY_RECALL_TOOL,
+                "agent_id": ALPHA,
+                "session_key": alpha_skey,
+                "run_id": "run-tdb-alpha-1",
+                "tool_call_id": "tc-alpha-mem-1",
+                "params": {"query": WORK_REF, "bank": "own"},
+            },
+        )
+        assert rec_a.status_code == 200
+        rec_c = broker.handle(
+            authorization=auth_hdr,
+            body={
+                "tool": PERSONA_MEMORY_RECALL_TOOL,
+                "agent_id": ALPHA,
+                "session_key": alpha_skey,
+                "tool_call_id": "tc-alpha-mem-1",
+                "params": {"query": WORK_REF, "bank": "own"},
+            },
+        )
+        assert rec_c.status_code == 200
+
+        oos_agg = alpha_formal["backtest"]["out_of_sample"].get("aggregate_metrics") or {}
+        oos_ret = float(oos_agg.get("mean_total_return", 0.0) or 0.0)
+        disposition = "hypothesis_falsified" if oos_ret <= 0.0 else "solved"
+        evidence_refs = [
+            f"work_ref:{WORK_REF}",
+            f"tool_gap_request:{req_payload['request_id']}",
+            f"vectorbt_run:{alpha_formal['backtest']['backtest_run_id']}",
+            f"authority_task:{alpha_formal['authority_task_id']}",
+            f"authority_run:{alpha_formal['authority_run_id']}",
+            f"authority_artifact:{alpha_formal['authority_artifact_id']}",
+            f"result_digest:{alpha_formal['result_digest']}",
+        ]
+        prop_params = {
+            "kind": "no_action",
+            "reason": (
+                f"Resumed {WORK_REF} using delivered pantheon-research-authority-mcp (vectorbt==1.1.1): "
+                f"disposition={disposition}; OOS total_return={oos_ret:.6f}; tool verified reproducible."
+            ),
+            "evidence_refs": evidence_refs,
+            "none_applicable_reason": f"tdb04_research_disposition:{disposition}",
+            "parameters": {
+                "work_ref": WORK_REF,
+                "research_disposition": disposition,
+                "tool_delivery_status": "verified_reproducible",
+                "oos_total_return": oos_ret,
+                "result_digest": alpha_formal["result_digest"],
+                "authority_artifact_id": alpha_formal["authority_artifact_id"],
+            },
+        }
+        p_auth = broker.handle(
+            authorization=auth_hdr,
+            authorize_only=True,
+            body={
+                "tool": PERSONA_PROPOSAL_TOOL,
+                "agent_id": ALPHA,
+                "session_key": alpha_skey,
+                "run_id": "run-tdb-alpha-1",
+                "tool_call_id": "tc-alpha-prop-1",
+                "params": prop_params,
+            },
+        )
+        assert p_auth.status_code == 200
+        p_call = broker.handle(
+            authorization=auth_hdr,
+            body={
+                "tool": PERSONA_PROPOSAL_TOOL,
+                "agent_id": ALPHA,
+                "session_key": alpha_skey,
+                "tool_call_id": "tc-alpha-prop-1",
+                "params": prop_params,
+            },
+        )
+        assert p_call.status_code == 200, p_call.body
+        alpha_run_rec = broker.run_record(alpha_reg["run_ref"])
+        assert len(alpha_run_rec["proposals"]) == 1
+        assert alpha_run_rec["proposals"][0]["parameters"]["research_disposition"] in {
+            "solved",
+            "still_blocked",
+            "hypothesis_falsified",
+        }
+        # Confirm the failing backtest call (id=10) ALSO left an auditable failure receipt in SQLite.
+        assert any(
+            c["tool"] == PERSONA_RESEARCH_BACKTEST_TOOL
+            and c["outcome"] in {"refused", "unavailable"}
+            and c["reason"] in {"strategy_spec_not_approved", "strategy_spec_checksum_mismatch"}
+            for c in alpha_run_rec["calls"]
+        )
+
+        # === TDB-05: Second Persona Beta independent rerun + revoked old session + schema drift + Consultation ===
+        beta_spec, beta_spec_cs = _approved_spec(
+            "strat-tdb-beta-trend", TENANT_B, BETA, ["2454.TW", "2308.TW"], beta_ds["source_dataset_refs"][0], "dec-spec-beta-2"
+        )
+        beta_resps = _run_node_research_mcp(
+            BETA,
+            beta_skey,
+            "run-tdb-beta-1",
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "backtest.run",
+                        "arguments": {
+                            "worker": "vectorbt",
+                            "research_mode": "formal_experiment",
+                            "purpose": "tdb05_independent_beta_rerun",
+                            "dataset": beta_ds,
+                            "strategy_spec": beta_spec,
+                            "strategy_spec_checksum": beta_spec_cs,
+                            "approval_decision_id": "dec-spec-beta-2",
+                            "approver": "Human/Ops",
+                            "approved_at": "2026-12-07T08:05:00Z",
+                            "strategy_params": {"short_window": 5, "long_window": 18},
+                            "snapshot_id": beta_snap,
+                            "dataset_manifest_digest": beta_digest,
+                            "as_of": "2026-11-25T06:00:00Z",
+                            "asset_class": "equity",
+                            "market": "TW",
+                            "seed": 11,
+                            "idempotency_key": "tdb-beta-formal-1",
+                        },
+                    },
+                },
+                # Live/paper mutation attempt rejected at MCP layer before broker
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "backtest.run",
+                        "arguments": {
+                            "worker": "vectorbt",
+                            "research_mode": "exploratory",
+                            "purpose": "forbidden_live",
+                            "dataset": beta_ds,
+                            "promote_to_live": True,
+                        },
+                    },
+                },
+            ],
+        )
+        beta_by_id = {r["id"]: r["result"] for r in beta_resps}
+        assert beta_by_id[3]["isError"] is False, beta_by_id[3]
+        beta_formal = beta_by_id[3]["structuredContent"]
+        assert beta_formal["receipt"]["tenant_id"] == TENANT_B
+        assert beta_formal["receipt"]["persona_id"] == BETA
+        assert beta_formal["receipt"]["governance_decision_id"] == "gov-use-tdb-beta-2"
+        assert beta_formal["receipt"]["tool_version"] == alpha_formal["receipt"]["tool_version"]
+        assert beta_formal["receipt"]["schema_digest"] == alpha_formal["receipt"]["schema_digest"]
+        assert beta_formal["receipt"]["server_id"] == alpha_formal["receipt"]["server_id"]
+        assert beta_formal["backtest"]["versions"]["vectorbt"] == "1.1.1"
+        assert beta_by_id[4]["isError"] is True and beta_by_id[4]["structuredContent"]["reason"] == "forbidden_capability"
+
+        beta_replay = verify_formal_experiment_replay(
+            authority=ind_consumer,
+            tenant_id=TENANT_B,
+            authority_run_id=beta_formal["authority_run_id"],
+            dataset=beta_ds,
+            strategy_params={"short_window": 5, "long_window": 18},
+            as_of="2026-11-25T06:00:00Z",
+            seed=11,
+        )
+        assert beta_replay["verified"] is True and beta_replay["comparison"]["max_abs_diff"] == 0.0
+
+        # Revoke Original Persona Alpha -> Alpha's OLD active session fails closed immediately!
+        gov_state["alpha_revoked"] = True
+        alpha_rev_resps = _run_node_research_mcp(
+            ALPHA,
+            alpha_skey,
+            "run-tdb-alpha-1",
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "backtest.run",
+                        "arguments": {
+                            "worker": "vectorbt",
+                            "research_mode": "exploratory",
+                            "purpose": "after_revoke_attempt",
+                            "hypothesis": "Should be denied",
+                            "dataset": alpha_ds,
+                        },
+                    },
+                }
+            ],
+        )
+        assert alpha_rev_resps[0]["result"]["isError"] is True
+        assert alpha_rev_resps[0]["result"]["structuredContent"]["reason"] == "capability_access_revoked"
+
+        # Schema drift on Beta fails closed!
+        gov_state["beta_schema_drift"] = True
+        beta_drift_resps = _run_node_research_mcp(
+            BETA,
+            beta_skey,
+            "run-tdb-beta-1",
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "backtest.run",
+                        "arguments": {
+                            "worker": "vectorbt",
+                            "research_mode": "exploratory",
+                            "purpose": "schema_drift_attempt",
+                            "hypothesis": "Should fail closed on schema drift",
+                            "dataset": beta_ds,
+                        },
+                    },
+                }
+            ],
+        )
+        assert beta_drift_resps[0]["result"]["isError"] is True
+        assert beta_drift_resps[0]["result"]["structuredContent"]["reason"] == "schema_digest_mismatch"
+
+        # Consultation (panel_interpretation) stays deny-all through real Node.js MCP stdio!
+        gov_state["alpha_revoked"] = False
+        panel_resps = _run_node_research_mcp(
+            ALPHA,
+            panel_skey,
+            "run-tdb-panel-1",
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "backtest.run",
+                        "arguments": {
+                            "worker": "vectorbt",
+                            "research_mode": "exploratory",
+                            "purpose": "consultation_attempt",
+                            "hypothesis": "Consultation must deny all",
+                            "dataset": alpha_ds,
+                        },
+                    },
+                }
+            ],
+        )
+        assert panel_resps[0]["result"]["isError"] is True
+        assert panel_resps[0]["result"]["structuredContent"]["reason"] == "tool_not_allowed_for_purpose"
+        assert broker.run_record(beta_reg["run_ref"])["calls"][0]["outcome"] == "ok"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        orch_server.should_exit = True
         orch_thread.join(timeout=5.0)

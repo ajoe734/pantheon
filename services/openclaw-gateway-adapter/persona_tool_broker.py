@@ -1721,6 +1721,21 @@ def _sanitize_data_text(raw: Any, *, max_chars: int = 300) -> str:
     return text[:max_chars]
 
 
+def _sanitize_rfc8259_json(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf/-Inf) with None for strict RFC-8259 JSON."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_rfc8259_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_rfc8259_json(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_rfc8259_json(v) for v in value]
+    return value
+
+
 def _is_forbidden_capability(name: str, extra: str = "") -> bool:
     combined = f"{name} {extra}".lower()
     return any(marker in combined for marker in _FORBIDDEN_CAPABILITY_MARKERS)
@@ -3931,7 +3946,7 @@ class PersonaToolBroker:
             evb = owner_resp.get("evidence_bundle")
             if isinstance(evb, Mapping) and evb.get("evidence_bundle_id"):
                 canonical_ids.append(f"evidence_bundle:{evb['evidence_bundle_id']}")
-        return (projected, canonical_ids, None)
+        return (_sanitize_rfc8259_json(projected), canonical_ids, None)
 
     def _pricing_run_analytics(
         self,
@@ -4028,7 +4043,7 @@ class PersonaToolBroker:
             f"quantlib_artifact:{artifact_id}",
             f"result_digest:{result_digest}",
         ]
-        return (projected, canonical_ids, None)
+        return (_sanitize_rfc8259_json(projected), canonical_ids, None)
 
     @staticmethod
     def _reject_forged_market_params(params: Mapping[str, Any]) -> None:
