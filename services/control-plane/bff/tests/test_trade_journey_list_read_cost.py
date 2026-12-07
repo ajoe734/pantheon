@@ -54,6 +54,9 @@ ids = ROWS[4]["current_identity_summary"]["identifiers"]
 FILTER_CASES = {
     "default": {},
     "status": {"status": "completed"},
+    "status_variance": {"status": "completed_with_variance"},
+    "status_unreconciled": {"status": "unreconciled"},
+    "status_persona": {"status": "completed", "persona_id": REAL_PERSONAS[0]},
     "date_from": {"date_from": "2026-11-24T00:00:00Z"},
     "stage": {"stage": "order_submission"},
     "attention": {"attention": "attention"},

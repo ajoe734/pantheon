@@ -229,6 +229,13 @@ def test_hosted_scale_plans_use_event_indexes(recorded_reader):
                 report = cur.fetchone()[0][0]
                 total_reports["total_" + name] = report
                 assert not any("Seq Scan" in n["Node Type"] and n.get("Relation Name") == "journeys" for n in walk(report["Plan"])), [(n["Node Type"], n.get("Relation Name"), n.get("Index Name")) for n in walk(report["Plan"])]
+                if name == "status":
+                    filters_text = " ".join(str(n.get("Filter") or "") for n in walk(report["Plan"]))
+                    # The planner may serve the containment ORs from the GIN index (Recheck/Index Cond)
+                    # and leave only the cheap ?| test as Filter; if both are filters, ?| comes first.
+                    assert "?|" in filters_text, filters_text
+                    if "@>" in filters_text:
+                        assert filters_text.index("?|") < filters_text.index("@>"), filters_text
                 cur.execute(sql, sql_params)
                 new_total = cur.fetchone()[0]
                 cur.execute(f"SELECT COUNT(*) FROM {reader.schema}.journeys WHERE {' AND '.join(clauses)}", params)
