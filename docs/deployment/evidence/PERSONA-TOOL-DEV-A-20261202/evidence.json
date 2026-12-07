@@ -4,10 +4,11 @@
   "reviewer": "Antigravity",
   "review_independence_note": "Assigned reviewer is Antigravity (same model family as owner Antigravity2) during current cross-family quota exhaustion (claude1/claude2 and codex1/lupinchen; see RES-P1B-001 recorded 2026-12-07T04:39:18Z). Tracked as residual finding RES-TDA-001 for Human/Ops cross-family reassignment or canonical capacity exception.",
   "base_branch": "dev",
-  "base_dev_sha": "f71deaeace20cfe6b48b6b524931582d8bf04fc1",
-  "source_head": "f10c66707b83f903a059b81056c9e7210d337e7f",
+  "base_dev_sha": "0442a249031c8c707d12f1ddcd330dff0cf5414c",
+  "source_head": "86d992702ae83928a9ec1a5f4e4abe0dc458670a",
   "reopen_remediation_note": "Addressed all 3 reproduced findings from PR #8530 reopen (head de9aac84edad6582452e88f14aa7b20617ed4952) plus standalone probe CLI sys.path import for clean-env execution without PYTHONPATH.",
-  "manifest_note": "source_head records the verified code+test+probe commit immediately preceding this evidence-manifest commit; PR handoff freezes the exact PR head containing this manifest.",
+  "ci_red_remediation_note": "Addressed auto-integrator ci-red return on PR #8530 (head ecbc92f86e60d661ab6de2ff94f211075d137346; Service suites (misc) failed test_return_feedback_budget_at_full_runnable_page and test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history) by merging current origin/dev (0442a249031c8c707d12f1ddcd330dff0cf5414c, PR #8531 PERSONA-OODA-PROMPT-BUDGET-REGRESSION-20261207 under RC3) into task/PERSONA-TOOL-DEV-A-20261202 (merge commit 86d992702ae83928a9ec1a5f4e4abe0dc458670a), keeping PR #8530 strictly within TOOL-DEV-A scope per AGENTS.md One Problem, One Class and re-verifying the full services/persona suite (874 passed, 2 skipped, 0 failed) and all bridge/governance/BFF/manifest checks.",
+  "manifest_note": "source_head records the verified merged code+test+probe commit immediately preceding this evidence-manifest commit; PR handoff freezes the exact PR head containing this manifest.",
   "design_prs": [
     8268
   ],
@@ -241,39 +242,44 @@
   "verification": {
     "service_integration_and_e2e_tests": [
       {
-        "command": "env -u PANTHEON_STATUS_ROOT -u PANTHEON_COMMAND_ROOT -u PANTHEON_COMMAND_RUNTIME_SHA -u PANTHEON_TASK_STATE_EVENT_LOG -u PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON -u BRIDGE_SIGNING_PUBLIC_KEYS_JSON TMPDIR=/tmp PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-bridge-clean -q .orchestrator/development_bridge/tests/",
-        "result": "156 passed, 0 failed (exit 0 on clean source_head f10c66707b83f903a059b81056c9e7210d337e7f; includes all 10 service-bound E2E/regression tests in test_persona_tool_gap_intake.py plus full dev_bridge, inbox, materialize, CLI, and 59-test reliability suites)",
+        "command": "env -u PANTHEON_STATUS_ROOT -u PANTHEON_COMMAND_ROOT -u PANTHEON_COMMAND_RUNTIME_SHA -u PANTHEON_TASK_STATE_EVENT_LOG -u PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON -u BRIDGE_SIGNING_PUBLIC_KEYS_JSON TMPDIR=/tmp PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-bridge -q .orchestrator/development_bridge/tests/",
+        "result": "156 passed, 0 failed (exit 0 on clean merged source_head 86d992702ae83928a9ec1a5f4e4abe0dc458670a; includes all 10 service-bound E2E/regression tests in test_persona_tool_gap_intake.py plus full dev_bridge, inbox, materialize, CLI, and 59-test reliability suites)",
         "proves": "Real Persona FastAPI + real Governance FastAPI + real CycleOwners + Ed25519 bridge + real dev_bridge_inbox drain + ai_status.py materialization: 7-gap classification, TDA-01/02/04/one-off negative routing (0 engineering tasks), TDA-03 thin-wrapper intake + supervisor receipt + post-restart scoped readback + cross-tenant/cross-persona/Consultation isolation + probe pass, TDA-05 adapter/OSS gap byte-preserving retry (exact signed_bytes_sha256 & emitted_at) + conflicting digest fail-closed, existing-leaf fail-closed enforcement (tampered payload with same claimed digest, mismatched expected_tenant_id/expected_persona_id, governance_decision=None, wrong-target revoked decision, failed queue_state without revokedBeforeAdmission), exact disk persistence of expired/stale pending leaves across restart, expanded repo-wide forbidden engineering scope prefix & parent/wildcard blocking, active task overlap reuse, and zero regression across all 146 pre-existing development_bridge tests."
+      },
+      {
+        "command": "COMPOSE_PROFILES=core TMPDIR=/tmp/pytest-tda-m5-persona/tmp EVOLUTION_DATA_DIR=/tmp/pytest-tda-m5-persona/evo INCIDENT_DATA_DIR=/tmp/pytest-tda-m5-persona/inc .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --basetemp=/tmp/pytest-tda-m5-persona/base services/persona/test_meeting_action_execution.py services/persona/test_persona_cycle_controller.py && COMPOSE_PROFILES=core TMPDIR=/tmp/pytest-tda-m5-other/tmp EVOLUTION_DATA_DIR=/tmp/pytest-tda-m5-other/evo INCIDENT_DATA_DIR=/tmp/pytest-tda-m5-other/inc .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider --basetemp=/tmp/pytest-tda-m5-other/base --ignore=services/persona/test_meeting_action_execution.py --ignore=services/persona/test_persona_cycle_controller.py services/persona",
+        "result": "274 passed, 1 skipped, 0 failed (exit 0) + 600 passed, 1 skipped, 0 failed (exit 0) = 874 passed, 2 skipped, 0 failed across full services/persona on clean merged source_head 86d992702ae83928a9ec1a5f4e4abe0dc458670a",
+        "proves": "Both previously failing Service suites (misc) CI tests (test_return_feedback_budget_at_full_runnable_page and test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history) plus all 874 persona tests pass cleanly after merging origin/dev 0442a2490 (PR #8531)."
       }
     ],
     "unit_and_contract_regression_suites": [
       {
-        "command": "env -u PANTHEON_STATUS_ROOT -u PANTHEON_COMMAND_ROOT -u PANTHEON_COMMAND_RUNTIME_SHA -u PANTHEON_TASK_STATE_EVENT_LOG -u PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON -u BRIDGE_SIGNING_PUBLIC_KEYS_JSON TMPDIR=/tmp PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-sup-v3 -q .orchestrator/test_supervisor.py -k 'tool_gap or drain_assistant_dev_packet'",
-        "result": "1 passed, 0 failed (exit 0)"
+        "command": "env -u PANTHEON_STATUS_ROOT -u PANTHEON_COMMAND_ROOT -u PANTHEON_COMMAND_RUNTIME_SHA -u PANTHEON_TASK_STATE_EVENT_LOG -u PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON -u BRIDGE_SIGNING_PUBLIC_KEYS_JSON TMPDIR=/tmp PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-sup -q .orchestrator/test_supervisor.py -k 'tool_gap or drain_assistant_dev_packet'",
+        "result": "1 passed, 0 failed (exit 0; also -k 'tool_gap or dev_bridge or bridge': 3 passed, 0 failed)"
       },
       {
-        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-p1-v3 -q services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py services/governance/test_lesson_rule_targets.py",
-        "result": "38 passed, 0 failed (exit 0)"
+        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-p1 -q services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py services/governance/test_lesson_rule_targets.py scripts/test_check_storage_manifest.py",
+        "result": "49 passed, 0 failed (exit 0)"
       },
       {
-        "command": "TMPDIR=/tmp PYTHONPATH=\"$PWD/services/control-plane/governance\" .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-govtargets-v3 -q services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey'",
-        "result": "92 passed, 4 deselected (PG-DSN-only tests verified by CI Service suites postgres), 0 failed (exit 0)"
+        "command": "TMPDIR=/tmp PYTHONPATH=\"$PWD/services/control-plane/governance\" .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-extra -q integrations/openclaw/test_persona_ooda_runtime.py services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey'",
+        "result": "139 passed, 4 deselected (PG-DSN-only tests verified by CI Service suites postgres), 0 failed (exit 0)"
       },
       {
-        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-harness-v3 -q services/persona/test_harness.py services/control-plane/persona/test_persona_policy_resolver.py",
+        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-harness -q services/persona/test_harness.py services/control-plane/persona/test_persona_policy_resolver.py",
         "result": "86 passed, 0 failed (exit 0)"
       },
       {
-        "command": "npm_config_cache=/tmp/npm-cache-tda TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-pcc-v3 -q services/persona/test_persona_cycle_controller.py -k 'test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker or test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history or test_tool_dev_a'",
-        "result": "3 passed, 0 failed (exit 0)"
+        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-sync -q services/persona/test_lesson_rule_proposals.py integrations/openclaw/test_persona_agent_sync.py && TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-broker -q services/openclaw-gateway-adapter/test_persona_tool_broker.py && TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-accept -q scripts/test_dev_acceptance_stage.py",
+        "result": "55 passed (exit 0) + 56 passed, 4 skipped (exit 0) + 78 passed (exit 0)"
       },
       {
-        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-bff-v3 -q services/control-plane/bff/tests/test_persona_governance_caller_contract.py services/control-plane/bff/test_bff_approvals_decide_contract.py",
+        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-m5-bff -q services/control-plane/bff/tests/test_persona_governance_caller_contract.py services/control-plane/bff/test_bff_approvals_decide_contract.py",
         "result": "153 passed, 0 failed (exit 0)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-manifest-v3 -q scripts/test_check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
-        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; test_check_storage_manifest 11 passed; ci_stage0 validate passed; diff_budget exit 0: production +2886/-53 net +2833, test +1597/-0 net +1597; commit trailers passed)"
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; ci_stage0 validate passed; diff_budget exit 0: production +2886/-53 net +2833, test +1597/-0 net +1597; commit trailers passed)"
       },
       {
         "command": "env -i PATH=\"/usr/bin:/bin\" /usr/bin/python3 .orchestrator/development_bridge/probe_persona_tool_gap_intake.py",
@@ -370,9 +376,17 @@
       "id": "RES-TDA-004",
       "category": "pre_existing_dev_ci_regression",
       "severity": "high",
-      "status": "open_outside_scope",
-      "summary": "Pre-existing Branch CI Gate 'Service suites (misc)' failure already present on base origin/dev commit f71deaeace20cfe6b48b6b524931582d8bf04fc1 (PR #8526 PERSONA-TOOL-P1-B-20261201, CI run 47756776988): services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page fails with turn_input_budget_exceeded and services/persona/test_persona_cycle_controller.py::test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history fails in full misc suite with KeyError: 'excerpt_truncated'. Outside TOOL-DEV-A scope (our observe_tool_capability_requests omits the key when empty -> 0 prompt bytes added); coordinator must attach to a problem-register class / prompt-budget follow-up so dev CI turns green for merge.",
-      "recommended_owner": "Persona prompt-budget / P1-B coordinator"
+      "status": "resolved_by_pr_8531_0442a2490",
+      "summary": "Pre-existing Branch CI Gate 'Service suites (misc)' failure on prior origin/dev f71deaeac (test_return_feedback_budget_at_full_runnable_page and test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history) was fixed on dev by PR #8531 (PERSONA-OODA-PROMPT-BUDGET-REGRESSION-20261207, merge commit 0442a249031c8c707d12f1ddcd330dff0cf5414c, RC3) and merged into task/PERSONA-TOOL-DEV-A-20261202 at 86d992702ae83928a9ec1a5f4e4abe0dc458670a. Both tests and the full 874-test services/persona suite now pass cleanly.",
+      "recommended_owner": "Persona prompt-budget / RC3 owner"
+    },
+    {
+      "id": "RES-TDA-005",
+      "category": "prompt_budget_hardening_outside_scope",
+      "severity": "low",
+      "status": "open_outside_scope_rc3",
+      "summary": "During CI-red root-cause diagnosis, three secondary RC3 prompt-budget hardening items outside TOOL-DEV-A scope were observed: (1) services/persona/persona_cycle_controller.py::_compact_action_snapshot_fields omits popping 'excerpt_offset_bytes' and 'continuation_hint' when setting prior['excerpts_omitted']=True (unlike _bound_action_source_excerpts, leaving ~9 KB of dead continuation metadata on omitted prior refs); (2) telemetry pool_risk_snapshots emitted after 13:30+08:00 duplicate all nulls_base keys verbatim inside nulls (~2.4 KB total per null snapshot); (3) services/persona/test_persona_cycle_controller.py::_seed_decision_lessons posts 5 distinct duplicate lesson pairs into the module-scoped memory_service fixture (+3.3 KB cross-test prompt bloat for later tests). Recorded per AGENTS.md Findings Outside Scope for RC3 coordinator attachment.",
+      "recommended_owner": "Persona prompt-budget / RC3 owner"
     }
   ]
 }
