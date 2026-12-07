@@ -110,3 +110,19 @@ def test_registered_default_is_fail_closed_and_creates_nothing():
     r = svc.query_widget_data(_req(case), "t", "u", utc_now=CUT)
     assert r.status == "unavailable" and r.unavailable_reason == "SOURCE_UNAVAILABLE"
     assert {"widget_type": "factor_series", "source_name": "agora.factor.series"} in svc.list_allowlist()
+
+
+class LimitData(Data):
+    """Conformant provider that honors ``limit`` by truncating the window."""
+
+    def get_inputs(self, **kw):
+        out = super().get_inputs(**kw)
+        n = kw["limit"]
+        out["timestamps"] = out["timestamps"][:n]
+        out["inputs"] = {"close": out["inputs"]["close"][:n]}
+        return out
+
+
+def test_limit_honoring_provider_cannot_hide_over_limit_window():
+    _, r = _run("real_ts_mean_3", data=LimitData(), max_points=5)
+    assert r.status == "unavailable" and r.unavailable_reason == "WINDOW_TOO_LARGE"

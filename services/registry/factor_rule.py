@@ -2020,7 +2020,9 @@ def evaluate_factor_series(
     )
     tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
                  for k, seq in env.items()}
-    series, _ = _eval_node_series(parsed, tuple_env, parameters)
+    series, is_scalar = _eval_node_series(parsed, tuple_env, parameters)
+    if is_scalar and len(series) == 1:
+        series = series * len(timestamps)
     if len(series) > len(timestamps):
         raise FactorRuleValidationError("series longer than its timestamp axis")
     head = len(timestamps) - len(series)

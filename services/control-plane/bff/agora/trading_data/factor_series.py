@@ -133,7 +133,7 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
                 tenant_id=request.tenant_id, user_id=request.user_id,
                 dataset_ref=p.dataset_ref, instrument=p.instrument, frequency=p.frequency,
                 start=start.isoformat(), end=end.isoformat(), cutoff=cut.isoformat(),
-                warmup_bars=warmup_bars, limit=self._max_points + warmup_bars,
+                warmup_bars=warmup_bars, limit=self._max_points + warmup_bars + 1,
             )
         except PermissionError:
             return self._unavailable(now, cutoff, R.DATASET_NOT_ENTITLED)
@@ -151,7 +151,7 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
             return self._unavailable(now, cutoff, R.WINDOW_TOO_LARGE)
 
         try:
-            points, _ = fr.evaluate_factor_series(expression, ds["inputs"], params, stamps)
+            points, _ = fr.evaluate_factor_series(expression, ds.get("inputs") or {}, params, stamps)
         except fr.FactorRuleValidationError:
             return self._unavailable(now, cutoff, R.INVALID_RULE)
 

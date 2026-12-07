@@ -35,3 +35,11 @@ def test_digest_is_stable_and_parameter_sensitive():
     e = {"op": "ts_mean", "args": [{"ref": "close"}, {"const_param": "w"}]}
     assert fr.factor_rule_digest(e, {"w": 3}) == fr.factor_rule_digest(e, {"w": 3})
     assert fr.factor_rule_digest(e, {"w": 3}) != fr.factor_rule_digest(e, {"w": 4})
+
+
+def test_scalar_only_expression_broadcasts_across_timestamps():
+    points, warmup = fr.evaluate_factor_series(
+        {"const_param": "k"}, {"close": _CLOSES}, {"k": 2.5}, _STAMPS
+    )
+    assert [t for t, _ in points] == _STAMPS
+    assert all(v == 2.5 for _, v in points) and warmup == 0
