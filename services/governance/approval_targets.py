@@ -99,6 +99,8 @@ TOOL_CAPABILITY_GAP_ROUTING: dict[str, dict[str, Any]] = {
 }
 TOOL_CAPABILITY_DECISION_KINDS = frozenset({
     'tool_use_grant',
+    'tool_replace',
+    'tool_revoke',
     'engineering_approval',
     'worker_activation',
     'data_entitlement',
@@ -171,6 +173,16 @@ _GRANT_SCOPE_ALLOWED_KEYS = frozenset({
     'allowed_scope',
     'prototype_ref',
     'existing_capability_ref',
+    # P3-C tool lifecycle governance fields (replacement & revocation)
+    'replaces_tool',
+    'replaces_version',
+    'replaces_decision_id',
+    'canary_comparison_ref',
+    'revoked_tools',
+    'target_decision_id',
+    'revocation_scope',
+    'revocation_reason',
+    'lifecycle_action',
 })
 # The dedicated dev paper gate subject (services/governance/paper_approval_scope.DEV_PAPER_PROVISIONER_SUBJECT).
 # Its authority is bound to dev/paper/capital scale 0 by authorization_scope, so a pool risk decision decided
@@ -343,13 +355,13 @@ def grant_scope_errors(
         errors.append('grant_scope.run_purpose must be daily_cycle')
 
     raw_tools = grant_scope.get('granted_tools')
-    if decision_kind == 'tool_use_grant':
+    if decision_kind in ('tool_use_grant', 'tool_replace'):
         if subj and str(subj.get('capability_gap_type') or '').strip() != 'existing_tool_permission':
             errors.append(
-                'grant_scope.decision_kind=tool_use_grant requires subject.capability_gap_type=existing_tool_permission'
+                f'grant_scope.decision_kind={decision_kind} requires subject.capability_gap_type=existing_tool_permission'
             )
         if not isinstance(raw_tools, list) or not raw_tools:
-            errors.append('grant_scope.granted_tools must be a non-empty list for tool_use_grant')
+            errors.append(f'grant_scope.granted_tools must be a non-empty list for {decision_kind}')
         else:
             seen_tools: set[str] = set()
             for item in raw_tools:
@@ -366,6 +378,27 @@ def grant_scope_errors(
             val = str(grant_scope.get(req_field) or '').strip()
             if not val or val.lower() == 'unknown':
                 errors.append(f'grant_scope.{req_field} is required and cannot be unknown')
+        if decision_kind == 'tool_replace':
+            rep_tool = str(grant_scope.get('replaces_tool') or '').strip()
+            rep_ver = str(grant_scope.get('replaces_version') or '').strip()
+            rep_dec = str(grant_scope.get('replaces_decision_id') or '').strip()
+            if not rep_tool:
+                errors.append('grant_scope.replaces_tool is required for tool_replace')
+            elif is_forbidden_grant_tool(rep_tool):
+                errors.append(f'grant_scope.replaces_tool contains forbidden capability: {rep_tool}')
+            if not rep_ver or rep_ver.lower() == 'unknown':
+                errors.append('grant_scope.replaces_version is required and cannot be unknown for tool_replace')
+            if not rep_dec:
+                errors.append('grant_scope.replaces_decision_id is required for tool_replace')
+            if (
+                rep_tool
+                and isinstance(raw_tools, list)
+                and len(raw_tools) == 1
+                and str(raw_tools[0]).strip() == rep_tool
+                and rep_ver
+                and rep_ver == str(grant_scope.get('tool_version') or '').strip()
+            ):
+                errors.append('grant_scope.tool_replace must change either tool_id or tool_version')
         rw = str(grant_scope.get('read_write_behavior') or '').strip()
         if rw not in _GRANT_SCOPE_READ_WRITE:
             errors.append('grant_scope.read_write_behavior must be read_only or staged_artifact_write')
@@ -396,6 +429,27 @@ def grant_scope_errors(
                         pval = str(pin.get(pfield) or '').strip()
                         if not pval or pval.lower() == 'unknown':
                             errors.append(f'grant_scope.tool_pins.{tname}.{pfield} is required and cannot be unknown')
+    elif decision_kind == 'tool_revoke':
+        if raw_tools not in (None, []):
+            errors.append('grant_scope.granted_tools must be empty for decision_kind=tool_revoke')
+        revoked_tools = grant_scope.get('revoked_tools')
+        if not isinstance(revoked_tools, list) or not revoked_tools:
+            errors.append('grant_scope.revoked_tools must be a non-empty list for tool_revoke')
+        else:
+            seen_rev: set[str] = set()
+            for item in revoked_tools:
+                if not isinstance(item, str) or not item.strip():
+                    errors.append('grant_scope.revoked_tools entries must be non-blank strings')
+                    continue
+                clean = item.strip()
+                if clean in seen_rev:
+                    errors.append(f'grant_scope.revoked_tools contains duplicate tool: {clean}')
+                seen_rev.add(clean)
+        if not str(grant_scope.get('target_decision_id') or '').strip():
+            errors.append('grant_scope.target_decision_id is required for tool_revoke')
+        rev_reason = grant_scope.get('revocation_reason')
+        if rev_reason is not None and (not isinstance(rev_reason, str) or len(rev_reason.strip()) > 500):
+            errors.append('grant_scope.revocation_reason must be a string <= 500 chars')
     elif decision_kind in TOOL_CAPABILITY_DECISION_KINDS:
         if raw_tools not in (None, []):
             errors.append(f'grant_scope.granted_tools must be empty for decision_kind={decision_kind}')
