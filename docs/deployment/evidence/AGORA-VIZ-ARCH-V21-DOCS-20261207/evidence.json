@@ -1,0 +1,18 @@
+{
+  "task_id": "AGORA-VIZ-ARCH-V21-DOCS-20261207",
+  "delivery_mode": "operator_exact_head",
+  "source_pr": 8536,
+  "source_branch": "docs/agora-architecture-consolidation-20261207",
+  "source_commit": "975f608ca37c5a72c99acb49f2562cae2f25327d",
+  "scope": "documentation_only",
+  "byte_identical_sha256": {
+    "00_INDEX.md": "c5fe022867ed569f1179a3a41ff09618cf3ea60d5a03197604a04b9b6900333f",
+    "01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md": "0fb5a07043a2a1bfd5c3624bf93b6f504dc0d61348e48d00a5013d98777f7d44",
+    "02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md": "04363bf5dcf5d6cdcdf133062645eff2d0dfc3b2cdeeeb57f170cd8396a1d2d9",
+    "03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md": "218149a55cc6e7babfd8ae2203da94d61f1e304b75d3fd9e1922cb00982f6d70",
+    "04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md": "dfc640e15c02ea30889517fca5ded245be9b9bffd35b17fbfa0baf90cf939ada",
+    "05_ARCHITECTURE_DEEP_RESEARCH.md": "6f34290bf0d856bf35f195febc5b02925e280c85335b361484c75a5f37b66066",
+    "06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md": "a281596552edb4739db2a2c319a2712a0f6e4c97c5fec6fc53dddc57c0ab93d6",
+    "README.md": "d5144b4ad767fa688ea7be63a71216e550bb390bcbfb0251a775f48f647594e9"
+  }
+}
