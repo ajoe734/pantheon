@@ -267,3 +267,427 @@ def _apply_layout_ops(recipe: dict, operations: List[dict]) -> dict:
 
     recipe["views"] = views
     return recipe
+
+
+# ── Registry releases (v1 / v2) ─────────────────────────────────────────────
+# WP-2: version-aware loader. A record pins its registry release; nothing reads
+# "latest". v1 loaders above stay untouched for WidgetSpec 2.0 readers.
+
+_SPECS_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "specs", "agora"))
+
+REGISTRY_RELEASE_FILES: Dict[str, str] = {
+    "widget_registry.v1": os.path.join(_SPECS_DIR, "widget_registry.v1.json"),
+    "widget_registry.v2": os.path.join(_SPECS_DIR, "widget_registry.v2.json"),
+}
+DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS = "widget_registry.v2"
+_RELEASE_MANIFEST_PATH = os.path.join(_SPECS_DIR, "widget_registry.release.json")
+
+SUPPORTED_WIDGET_SPEC_VERSIONS = frozenset({"2.0", "2.1"})
+SUPPORTED_CHART_SPEC_VERSIONS = frozenset({"1.0", "2.0"})
+
+MAX_CHART_DEPTH = 4
+MAX_CHART_LEAVES = 8
+MAX_WIDGET_BYTES = 128 * 1024
+
+_SCHEMA_FILES = {
+    "chart_v2": os.path.join(_SPECS_DIR, "v3_1", "chart_spec_v2.schema.json"),
+    "widget_v2_1": os.path.join(_SPECS_DIR, "v3_1", "widget_spec_v2_1.schema.json"),
+    "registry_v2": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v2.schema.json"),
+}
+
+
+def registry_file_checksum(version: str) -> str:
+    """``sha256:<hex>`` of the exact bytes of the pinned release file."""
+    path = REGISTRY_RELEASE_FILES.get(version)
+    if path is None:
+        raise KeyError(version)
+    with open(path, "rb") as f:
+        return "sha256:" + hashlib.sha256(f.read()).hexdigest()
+
+
+def load_registry(version: str) -> Tuple[Dict[str, Any], str]:
+    """Load exactly the pinned release. Returns (entries by widget_type, checksum).
+
+    Raises KeyError for an unknown version (never falls back to latest).
+    """
+    path = REGISTRY_RELEASE_FILES.get(version)
+    if path is None:
+        raise KeyError(version)
+    with open(path, "rb") as f:
+        raw = f.read()
+    data = json.loads(raw.decode("utf-8"))
+    entries = {e["widget_type"]: e for e in data.get("entries", [])}
+    return entries, "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+_schema_cache: Dict[str, Any] = {}
+
+
+def _schema(key: str) -> dict:
+    if key not in _schema_cache:
+        with open(_SCHEMA_FILES[key]) as f:
+            _schema_cache[key] = json.load(f)
+    return _schema_cache[key]
+
+
+def _rewrite_refs(node: Any, mapping) -> Any:
+    if isinstance(node, dict):
+        return {k: (mapping(v) if k == "$ref" and isinstance(v, str) else _rewrite_refs(v, mapping)) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_rewrite_refs(v, mapping) for v in node]
+    return node
+
+
+def _bundled_schema(key: str) -> dict:
+    """Return a self-contained schema (cross-file refs inlined) so validation
+    does not depend on any jsonschema ref-resolver implementation."""
+    root = _schema(key)
+    if key != "widget_v2_1":
+        return root
+    chart = _schema("chart_v2")
+    chart_defs = {f"chart_{k}": _rewrite_refs(v, lambda r: "#/definitions/chart_" + r.split("/")[-1]) for k, v in chart["definitions"].items()}
+    chart_root = {k: v for k, v in chart.items() if k not in ("definitions", "$id", "$schema")}
+    chart_defs["chart_root"] = _rewrite_refs(chart_root, lambda r: "#/definitions/chart_" + r.split("/")[-1])
+
+    def widget_map(r: str) -> str:
+        if r == "chart_spec_v2.schema.json":
+            return "#/definitions/chart_root"
+        if r.startswith("chart_spec_v2.schema.json#/definitions/"):
+            return "#/definitions/chart_" + r.split("/")[-1]
+        return r
+
+    out = _rewrite_refs(root, widget_map)
+    out["definitions"] = {**out["definitions"], **chart_defs}
+    return out
+
+
+_validator_cache: Dict[str, Any] = {}
+
+
+def _schema_validator(key: str):
+    import jsonschema
+
+    if key not in _validator_cache:
+        _validator_cache[key] = jsonschema.Draft7Validator(_bundled_schema(key))
+    return _validator_cache[key]
+
+
+def _err(code: str, path: str, message: str) -> dict:
+    return {"code": code, "path": path, "message": message}
+
+
+def _schema_errors(key: str, instance: Any) -> List[dict]:
+    out: List[dict] = []
+    from jsonschema.exceptions import best_match
+
+    def _unwrap(err):
+        # oneOf/anyOf wrap the real cause; descend into the branch whose
+        # discriminator (node_type / kind) matched, else the most relevant error.
+        while err.validator in ("oneOf", "anyOf") and err.context:
+            by_branch: Dict[Any, list] = {}
+            for c in err.context:
+                by_branch.setdefault(c.schema_path[0], []).append(c)
+            viable = [
+                errs for errs in by_branch.values()
+                if not any(c.validator in ("const", "enum") and list(c.absolute_path)[-1:] in (["node_type"], ["kind"]) for c in errs)
+            ]
+            pool = [c for errs in (viable or by_branch.values()) for c in errs]
+            err = best_match(pool) or err
+        return err
+
+    for e in sorted((_unwrap(x) for x in _schema_validator(key).iter_errors(instance)), key=lambda x: list(map(str, x.absolute_path))):
+        path = ".".join(str(p) for p in e.absolute_path)
+        if e.validator == "additionalProperties":
+            code = "SCHEMA_ADDITIONAL_PROPERTY"
+        elif e.validator == "required":
+            code = "SCHEMA_REQUIRED"
+        else:
+            code = "SCHEMA_INVALID"
+        out.append(_err(code, path, e.message[:300]))
+    return out
+
+
+_FORBIDDEN_STRING_PATTERNS = ("http://", "https://", "<script", "javascript:", "data:text/html", "datum.", "function(", "=>")
+_FORBIDDEN_KEYS = frozenset({"expr", "expression", "callback", "formatter", "signal", "signals", "on", "$schema", "usermeta"})
+
+
+def _scan_forbidden(node: Any, path: str, out: List[dict]) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in _FORBIDDEN_KEYS and path != "":
+                out.append(_err("CHART_FORBIDDEN_EXPRESSION", f"{path}.{k}", f"forbidden key '{k}'"))
+            _scan_forbidden(v, f"{path}.{k}" if path else k, out)
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            _scan_forbidden(v, f"{path}[{i}]", out)
+    elif isinstance(node, str):
+        low = node.lower()
+        for pat in _FORBIDDEN_STRING_PATTERNS:
+            if pat in low:
+                out.append(_err("CHART_FORBIDDEN_EXPRESSION", path, f"forbidden content '{pat}'"))
+                break
+
+
+def _walk_chart(node: dict, depth: int, ids: List[str], leaves: List[dict], max_depth: List[int]) -> None:
+    if not isinstance(node, dict):
+        return
+    max_depth[0] = max(max_depth[0], depth)
+    if isinstance(node.get("node_id"), str):
+        ids.append(node["node_id"])
+    nt = node.get("node_type")
+    if nt == "leaf":
+        leaves.append(node)
+    elif nt == "facet":
+        _walk_chart(node.get("child"), depth + 1, ids, leaves, max_depth)
+    elif nt in ("layer", "concat"):
+        for c in node.get("children") or []:
+            _walk_chart(c, depth + 1, ids, leaves, max_depth)
+
+
+def _leaf_fields(leaf: dict) -> set:
+    return {enc.get("field") for enc in (leaf.get("encodings") or {}).values() if isinstance(enc, dict)}
+
+
+def validate_chart_spec_v2(chart_spec: Any, entry: Optional[dict] = None) -> List[dict]:
+    """Validate a ChartSpec 2.0 document; optionally against a registry entry."""
+    if not isinstance(chart_spec, dict):
+        return [_err("SCHEMA_INVALID", "chart_spec", "chart_spec must be an object")]
+    ver = chart_spec.get("spec_version")
+    if ver not in SUPPORTED_CHART_SPEC_VERSIONS:
+        return [_err("SPEC_VERSION_UNSUPPORTED", "chart_spec.spec_version", f"unsupported chart spec_version {ver!r}")]
+    if ver != "2.0":
+        return [_err("CHART_VERSION_MISMATCH", "chart_spec.spec_version", f"expected ChartSpec 2.0, got {ver!r}; migrate first")]
+    errors = _schema_errors("chart_v2", chart_spec)
+    _scan_forbidden(chart_spec, "", errors)
+    if errors:
+        return errors
+
+    ids: List[str] = []
+    leaves: List[dict] = []
+    max_depth = [0]
+    _walk_chart(chart_spec["chart"], 1, ids, leaves, max_depth)
+    if max_depth[0] > MAX_CHART_DEPTH:
+        errors.append(_err("CHART_DEPTH_EXCEEDED", "chart", f"depth {max_depth[0]} exceeds {MAX_CHART_DEPTH}"))
+    if len(leaves) > MAX_CHART_LEAVES:
+        errors.append(_err("CHART_LEAF_LIMIT_EXCEEDED", "chart", f"{len(leaves)} leaves exceeds {MAX_CHART_LEAVES}"))
+    if len(set(ids)) != len(ids):
+        errors.append(_err("CHART_NODE_ID_DUPLICATE", "chart", "node_id values must be unique"))
+
+    all_fields = set().union(*[_leaf_fields(l) for l in leaves]) if leaves else set()
+    for i, sel in enumerate(chart_spec.get("selections") or []):
+        if not set(sel["fields"]) & all_fields:
+            errors.append(_err("SELECTION_FIELD_UNKNOWN", f"selections[{i}].fields", "selection fields are not encoded by any leaf"))
+
+    if entry is not None:
+        comp = entry.get("allowed_composition") or {}
+        kinds = entry.get("allowed_chart_kinds") or []
+        allowed_ops = set(entry.get("allowed_transforms") or [])
+        allowed_fields = set(entry.get("required_fields") or []) | set(entry.get("optional_fields") or [])
+        used: set = set()
+
+        def visit(n: dict) -> None:
+            nt = n.get("node_type")
+            if nt in ("layer", "facet", "concat") and not comp.get(nt):
+                errors.append(_err("COMPOSITION_NOT_ALLOWED", f"chart.{n.get('node_id')}", f"composition '{nt}' not allowed for this widget"))
+            if nt == "facet":
+                used.add(n["facet"]["field"])
+                visit(n["child"])
+            elif nt in ("layer", "concat"):
+                for c in n["children"]:
+                    visit(c)
+            elif nt == "leaf":
+                if kinds and n["kind"] not in kinds:
+                    errors.append(_err("CHART_KIND_NOT_ALLOWED", f"chart.{n['node_id']}.kind", f"kind '{n['kind']}' not allowed; allowed: {kinds}"))
+                for t in n.get("transforms") or []:
+                    if allowed_ops and t["type"] not in allowed_ops:
+                        errors.append(_err("TRANSFORM_NOT_ALLOWED", f"chart.{n['node_id']}.transforms", f"transform '{t['type']}' not allowed"))
+                used.update(_leaf_fields(n))
+
+        visit(chart_spec["chart"])
+        if allowed_fields:
+            for f in sorted(used - allowed_fields):
+                errors.append(_err("FIELD_NOT_REGISTERED", "chart", f"field '{f}' is not in the registry entry's fields"))
+        allowed_sel = entry.get("allowed_selections") or []
+        for i, sel in enumerate(chart_spec.get("selections") or []):
+            if not any(a["type"] == sel["type"] and sel["resolve"] in a["resolve"] and set(sel["fields"]) <= set(a["fields"]) for a in allowed_sel):
+                errors.append(_err("SELECTION_NOT_ALLOWED", f"selections[{i}]", "selection not allowed by registry entry"))
+    return errors
+
+
+def _check_interactions(widget: dict, entry: dict, errors: List[dict]) -> None:
+    allowed = set(entry.get("allowed_interactions") or [])
+    for i, it in enumerate(widget.get("interactions") or []):
+        kind = it.get("kind", "") if isinstance(it, dict) else ""
+        if kind in _FORBIDDEN_INTERACTIONS:
+            errors.append(_err("INTERACTION_FORBIDDEN", f"interactions[{i}]", f"Interaction kind '{kind}' is forbidden"))
+        elif allowed and kind not in allowed:
+            errors.append(_err("INTERACTION_NOT_ALLOWED", f"interactions[{i}]", f"Interaction kind '{kind}' not allowed"))
+
+
+def validate_widget_spec_v21(widget: Any) -> dict:
+    """Validate a WidgetSpec 2.1 record against its pinned registry release."""
+    errors: List[dict] = []
+
+    def result(reg_version: Optional[str] = None, checksum: Optional[str] = None) -> dict:
+        return {
+            "valid": not errors,
+            "errors": errors,
+            "warnings": [],
+            "registry_version": reg_version,
+            "schema_hash": checksum,
+        }
+
+    if not isinstance(widget, dict):
+        errors.append(_err("SCHEMA_INVALID", "", "widget must be an object"))
+        return result()
+    if widget.get("spec_version") != "2.1":
+        errors.append(_err("SPEC_VERSION_UNSUPPORTED", "spec_version", f"unsupported spec_version {widget.get('spec_version')!r}"))
+        return result()
+    reg_version = widget.get("registry_version")
+    if reg_version not in REGISTRY_RELEASE_FILES:
+        errors.append(_err("REGISTRY_VERSION_UNSUPPORTED", "registry_version", f"unsupported registry_version {reg_version!r}"))
+        return result()
+    if len(json.dumps(widget, sort_keys=True).encode()) > MAX_WIDGET_BYTES:
+        errors.append(_err("WIDGET_SIZE_EXCEEDED", "", f"widget exceeds {MAX_WIDGET_BYTES} bytes"))
+        return result(reg_version)
+
+    errors.extend(_schema_errors("widget_v2_1", widget))
+    # Nested chart_spec: report explicit chart errors (version mismatch, forbidden content).
+    if "chart_spec" in widget:
+        errors = [e for e in errors if not e["path"].startswith("chart_spec")]
+        errors.extend(
+            {**e, "path": e["path"] if e["path"].startswith("chart_spec") else "chart_spec." + e["path"].lstrip(".")}
+            for e in validate_chart_spec_v2(widget["chart_spec"])
+        )
+    if errors:
+        return result(reg_version)
+
+    entries, checksum = load_registry(reg_version)
+    if widget["registry_checksum"] != checksum:
+        errors.append(_err("REGISTRY_CHECKSUM_MISMATCH", "registry_checksum", "registry_checksum does not match the pinned release file"))
+    pins = widget["dependency_pins"]
+    if pins["registry"]["version"] != reg_version or pins["registry"]["checksum"] != widget["registry_checksum"]:
+        errors.append(_err("PIN_MISMATCH", "dependency_pins.registry", "dependency_pins.registry must equal registry_version/registry_checksum"))
+    if errors:
+        return result(reg_version, checksum)
+
+    entry = entries.get(widget["widget_type"])
+    if entry is None:
+        errors.append(_err("WIDGET_TYPE_NOT_FOUND", "widget_type", f"Widget type '{widget['widget_type']}' not found in {reg_version}"))
+        return result(reg_version, checksum)
+    if entry.get("status") != "active":
+        errors.append(_err("WIDGET_TYPE_NOT_ACTIVE", "widget_type", f"status is '{entry.get('status')}'"))
+    if widget["data_source_id"] not in (entry.get("allowed_data_sources") or []):
+        errors.append(_err("DATA_SOURCE_NOT_ALLOWED", "data_source_id", f"Data source '{widget['data_source_id']}' not allowed"))
+    if _SENSITIVITY_RANK.get(widget["sensitivity"], -1) < _SENSITIVITY_RANK.get(entry.get("sensitivity", ""), 0):
+        errors.append(_err("SENSITIVITY_DOWNGRADED", "sensitivity", "sensitivity lower than registry minimum"))
+    _check_interactions(widget, entry, errors)
+
+    mode = widget["render_mode"]
+    if mode != entry.get("renderer"):
+        errors.append(_err("RENDERER_MISMATCH", "render_mode", f"render_mode '{mode}' != registry renderer '{entry.get('renderer')}'"))
+        return result(reg_version, checksum)
+
+    adapter = widget.get("renderer_adapter")
+    adapters = entry.get("allowed_renderer_adapters")
+    if adapter is not None and adapters is not None and adapter not in adapters:
+        errors.append(_err("ADAPTER_NOT_ALLOWED", "renderer_adapter", f"adapter '{adapter}' not allowed; allowed: {adapters}"))
+    if adapter == "vega_lite" and "vega" not in pins:
+        errors.append(_err("PIN_MISMATCH", "dependency_pins.vega", "vega_lite adapter requires dependency_pins.vega"))
+
+    desc = entry.get("plugin")
+    if mode == "plugin":
+        plugin = widget.get("plugin")
+        if plugin is None:
+            errors.append(_err("SCHEMA_REQUIRED", "plugin", "plugin is required for render_mode 'plugin'"))
+        elif desc is None:
+            errors.append(_err("PLUGIN_NOT_REGISTERED", "plugin", "registry entry has no plugin descriptor"))
+        else:
+            for k in ("plugin_id", "plugin_version", "host_api_version"):
+                if plugin[k] != desc[k]:
+                    errors.append(_err("PLUGIN_PIN_MISMATCH", f"plugin.{k}", f"{k} differs from registry release"))
+            if plugin["artifact_digest"] != desc["artifact_digest"]:
+                errors.append(_err("PLUGIN_DIGEST_MISMATCH", "plugin.artifact_digest", "artifact_digest differs from registry release"))
+            pin = pins.get("plugin")
+            if pin is None or any(pin.get(k) != plugin[k] for k in ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")):
+                errors.append(_err("PIN_MISMATCH", "dependency_pins.plugin", "dependency_pins.plugin must match plugin"))
+            try:
+                import jsonschema
+
+                for e in jsonschema.Draft7Validator(desc["config_schema"]).iter_errors(plugin["config"]):
+                    errors.append(_err("PLUGIN_CONFIG_INVALID", "plugin.config", e.message[:200]))
+            except Exception as exc:  # malformed descriptor must not pass silently
+                errors.append(_err("PLUGIN_CONFIG_INVALID", "plugin.config", f"config_schema unusable: {exc}"))
+        if "chart_spec" in widget and not (desc or {}).get("accepts_chart_spec"):
+            errors.append(_err("PLUGIN_CHART_SPEC_NOT_DECLARED", "chart_spec", "plugin does not declare accepts_chart_spec"))
+    else:
+        if "plugin" in widget or "plugin" in pins:
+            errors.append(_err("PLUGIN_NOT_ALLOWED", "plugin", "plugin pins only valid for render_mode 'plugin'"))
+        if mode == "chart_spec":
+            if "chart_spec" not in widget:
+                errors.append(_err("SCHEMA_REQUIRED", "chart_spec", "chart_spec is required for render_mode 'chart_spec'"))
+            else:
+                errors.extend(validate_chart_spec_v2(widget["chart_spec"], entry))
+        elif "chart_spec" in widget:
+            errors.append(_err("SCHEMA_ADDITIONAL_PROPERTY", "chart_spec", "chart_spec not allowed for builtin render_mode"))
+    return result(reg_version, checksum)
+
+
+def validate_widget_spec_any(widget: Any) -> dict:
+    """Dispatch by spec_version: 2.0 -> legacy validator (unchanged), 2.1 -> new; else explicit rejection."""
+    ver = widget.get("spec_version") if isinstance(widget, dict) else None
+    if ver == "2.1":
+        return validate_widget_spec_v21(widget)
+    if ver == "2.0" or ver is None:
+        return _validate_widget_spec(widget if isinstance(widget, dict) else {})
+    return {
+        "valid": False,
+        "errors": [_err("SPEC_VERSION_UNSUPPORTED", "spec_version", f"unsupported spec_version {ver!r}")],
+        "warnings": [],
+        "registry_version": None,
+        "schema_hash": None,
+    }
+
+
+# ── Release manifest / drift ────────────────────────────────────────────────
+
+def build_release_manifest() -> dict:
+    releases = []
+    for ver, path in REGISTRY_RELEASE_FILES.items():
+        with open(path) as f:
+            created = json.load(f)["created_at"]
+        releases.append({
+            "registry_version": ver,
+            "file": os.path.basename(path),
+            "sha256": registry_file_checksum(ver),
+            "state": "active",
+            "created_at": created,
+        })
+    return {"releases": releases}
+
+
+def check_registry_drift() -> List[str]:
+    """Return drift problems (empty when manifest, files and descriptors agree)."""
+    problems: List[str] = []
+    try:
+        with open(_RELEASE_MANIFEST_PATH) as f:
+            manifest = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"release manifest unreadable: {exc}"]
+    if manifest != build_release_manifest():
+        problems.append("widget_registry.release.json differs from regenerated manifest (checksum drift)")
+    v1, _ = load_registry("widget_registry.v1")
+    v2, _ = load_registry("widget_registry.v2")
+    for wt in v1:
+        if wt not in v2:
+            problems.append(f"v2 drops v1 widget_type '{wt}'")
+    with open(REGISTRY_RELEASE_FILES["widget_registry.v2"]) as f:
+        raw = json.load(f)
+    if len(v2) != len(raw["entries"]):
+        problems.append("duplicate widget_type in v2")
+    for wt, e in v2.items():
+        if e.get("status") != (e.get("release") or {}).get("state"):
+            problems.append(f"{wt}: status != release.state")
+    errs = _schema_errors("registry_v2", raw)
+    problems.extend(f"registry schema: {e['path']}: {e['message']}" for e in errs)
+    return problems

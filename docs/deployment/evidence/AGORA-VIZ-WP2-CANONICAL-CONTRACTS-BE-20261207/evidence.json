@@ -1,0 +1,17 @@
+{
+  "task_id": "AGORA-VIZ-WP2-CANONICAL-CONTRACTS-BE-20261207",
+  "contract_label": "IMPLEMENTED_BE_ONLY",
+  "artifacts": [
+    "services/control-plane/specs/agora/v3_1/chart_spec_v2.schema.json",
+    "services/control-plane/specs/agora/v3_1/widget_spec_v2_1.schema.json",
+    "services/control-plane/specs/agora/v3_1/widget_registry_v2.schema.json",
+    "services/control-plane/specs/agora/widget_registry.v2.json",
+    "services/control-plane/specs/agora/widget_registry.release.json",
+    "services/control-plane/bff/agora/widget_registry.py",
+    "scripts/agora/registry_release.py"
+  ],
+  "registry_v2_sha256": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+  "registry_v2_entries": 42,
+  "tests": "services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py: 35 passed; trading_room + locale tests passed",
+  "not_claimed": ["FE consumer integration / generated types", "plugin entries in v2 release (plugin mode tested via fixture registry)", "common.py/skill.py still emit registry.v1 (creation gate not opened)"]
+}
