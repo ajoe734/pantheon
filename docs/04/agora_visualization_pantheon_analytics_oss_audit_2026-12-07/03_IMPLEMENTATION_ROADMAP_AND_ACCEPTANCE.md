@@ -1,277 +1,167 @@
-# Implementation Roadmap & Acceptance — Agora Visualization / Pantheon Analytics OSS
+# Implementation Roadmap & Acceptance — Agora Architecture Consolidation
 
-- Version: 1.0
+- Revision: 2.0
 - Date: 2026-12-07
-- Status: proposed sequencing; task IDs and owners must be resolved against canonical TaskStore before dispatch
-- Rule: no duplicate task fleet; no package upgrade until compatibility and owner checks pass
+- Parent: SA v2.0 and SD v2.0
+- Baselines: Pantheon 29f8b9161e163bf97c978645ef150d42a787be9e; execute-plans 3a082b207e9fdb615501d25099a1f3c6036f8f85
+- Status: implementation plan; does not itself create tasks, change code or authorize deployment
 
-## 1. First principle: audit before implementation
+## 1. Delivery principle
 
-The repository already contains:
-- Dynamic UI Workspace Proposal, Widget Revision, versioning and rollback foundations.
-- A3 Widget Registry and ChartSpec grammar.
-- 42 registered Widgets in the inspected frontend registry.
-- Existing ECharts and Recharts dependencies and renderers.
-- D1 Custom Widget Plugin Pipeline design.
-- Pantheon research adapters/workers for vectorbt, statsmodels, QuantLib and Qlib.
-- OSS-A weekly dependency inventory and compatibility workflow design/evidence.
+This is integration and consolidation using existing components. Do not create a new framework or deployment unit where a module, adapter, schema extension or template in an existing owner is sufficient.
 
-Do not recreate these capabilities. The implementation work begins with exact current-dev/task/worker/hosted evidence and root-cause ownership.
+Order: map existing behavior/owners → converge contracts → extend existing runtime path → remove obsolete hard-coded paths after parity → perform normal tests/release. Testing is Definition of Done, not a technology-feasibility research phase.
 
-## 2. Corrections and evidence caveats
+## 2. Work packages
 
-### 2.1 OSS-A already exists
+### WP-0 — Contract and ownership inventory
 
-The existing `PERSONA-TOOL-OSS-A-20261201` work owns the recurring OSS inventory, weekly schedule, dependency-alert pagination, artifact retention and storage-manifest entry. Its evidence says the change is not the same as a completed compatibility upgrade for every component.
+**Owners:** Agora frontend and Pantheon control-plane contract owners.
 
-Do not create a second weekly OSS workflow. Reuse OSS-A and its existing follow-up process.
+1. Inventory active A3 Registry entries and map each to frontend renderer, WidgetSpec, data source/query and existing BFF owner operation.
+2. Record implemented, proposal-only, inactive or missing-owner states.
+3. Confirm exact Registry release/checksum consumed by frontend, backend validators and OpenClaw workspace skill.
+4. Map getWidgetData() cases and all callers.
+5. Map Workspace Proposal Generator view_factory, validator and persistence/revision calls.
+6. Map Factor Rule parser/evaluator output forms and existing time-series owner operations.
+7. Record source SHAs and distinguish source presence from hosted activation.
 
-### 2.2 Research runtime vs isolated framework candidate images
+**Acceptance:** one inventory table; no new domain model; unknown deployment state remains explicitly unknown.
 
-A prior first-pass audit compared some framework-specific Dockerfiles/locks and inferred that they represented the active Research runtime. That inference is not safe.
+### WP-1 — Agora Widget data path consolidation
 
-The OSS-A evidence contains a correction: the active Research orchestrator image observed on 2026-12-02 was Python 3.11.18, NumPy 2.4.6, vectorbt 1.1.1, Numba 0.68.0 and was built from `services/research/Dockerfile` with `dependencies/locks/services-research.txt`. The isolated `services-research-vectorbt.txt` lock was a Python 3.12 candidate/framework lock, not the active runner. The corresponding evidence also records that a Numba 0.68.1 candidate was solver-compatible, but a complete acceptance/canary/rollback conclusion must be read from its exact task and current deployment state.
+**Owner:** execute-plans / Agora frontend.
 
-Therefore:
-- do not label framework-specific lock files as deployed runtime truth without image readback;
-- do not claim a service is deployed because a requirements file or lock exists;
-- use current image digest, Docker build input, runtime readback and task evidence;
-- reconcile current OSS-A and Numba candidate work before opening a new dependency task.
+1. Add an in-application WidgetDataResolver module using existing WidgetSpec data_source_id + query semantics and existing BFF client operations.
+2. Move existing getWidgetData() switch cases behind the resolver without behavior change.
+3. Add mappings only for active Widgets whose owner operation exists.
+4. Make missing mappings explicit (development validation plus product-safe unavailable state); do not return silent undefined or fabricated data.
+5. Keep renderer components data-source agnostic; they receive typed data and render it.
+6. Keep workspace layout state separate from query/result state.
+7. Remove legacy switch only after active consumers migrate and parity tests pass.
 
-### 2.3 Historical integration docs are not current runtime truth
+**Acceptance:**
+- Existing Widget visual behavior remains unchanged for migrated cases.
+- Every active Widget has a declared owner operation or explicit unavailable/inactive state.
+- Loading, empty, stale, error and cancellation behavior is consistent.
+- No new service, registry, query language or data-binding store.
 
-Some integration prose still describes old pins while service requirements and lock files have since changed. Treat the manifest/lock/image/readback as separate evidence sources. Reconcile them in a scoped documentation task; do not mass-edit historical evidence or silently rewrite prior task outcomes.
+### WP-2 — Canonical Registry/schema release synchronization
 
-### 2.4 Release version claims
+**Owners:** Pantheon contract owner + execute-plans frontend owner + OpenClaw integration owner.
 
-The accompanying OSS audit records upstream versions observed on 2026-12-07, with links to official release pages. A “latest upstream” version is not an upgrade recommendation. Compatibility, Python/Node target, ABI, numerical parity, license, real backend and hosted image evidence still govern admission.
+1. Reuse A3's single Registry version/checksum rule.
+2. Generate or pin frontend Registry projection from canonical Registry release.
+3. Ensure backend WidgetSpec/ChartSpec validators and OpenClaw workspace proposal generator consume same release identity/checksum.
+4. Add drift detection to existing CI paths.
+5. Keep generated types/snapshots synchronized.
+6. Do not remove current local snapshot/imports until replacement generation is proven.
 
-## 3. Work packages
+**Acceptance:** one canonical Registry release; three consumers declare identical version/checksum; CI detects drift; no second Catalog service or hand-maintained duplicate authority.
 
-### WP-0 — Canonical state and evidence reconciliation
+### WP-3 — Workspace proposal template generalization
 
-**Owner domain:** Pantheon supervisor / OSS-A / Research; frontend owner for execute-plans.
+**Owner:** Pantheon OpenClaw integration / Agora product contract owner.
 
-Tasks:
-1. Read current canonical TaskStore and supervisor state for OSS-A, Numba candidate, vectorbt, statsmodels, QuantLib, Qlib, and relevant Agora Dynamic UI work.
-2. Read current PR states and exact merged heads; do not rely on archived task search alone.
-3. Confirm current execute-plans dev SHA, package lock and active deployed frontend SHA.
-4. Confirm current Research image digest and actual imported versions for the active worker.
-5. Reconcile old integration docs with actual manifest/lock/image evidence.
-6. Record residual findings against existing root-cause classes.
+1. Extend existing integrations/openclaw/skills/agora/trading_room_workspace/skill.py.
+2. Preserve proposal schema, validator and persistence/revision API.
+3. Extract Winner Branch-specific views behind existing view_factory seam.
+4. Add other strategy-lens templates through same factory/proposal lifecycle.
+5. Validate generated Widgets against canonical Registry release/checksum.
+6. Preserve trader preview/edit/apply and existing revision/version/rollback.
 
-Acceptance:
-- One evidence table distinguishes merged, deployed, accepted, activation-gated and deferred.
-- No duplicate tasks are opened.
-- Every version row identifies source file, lock, image and runtime readback separately.
-- Missing evidence is marked unknown, not inferred.
+**Acceptance:** at least two strategy-lens proposals use the same generator lifecycle; no new Workspace Compiler service, proposal store or revision API; existing Winner Branch behavior remains compatible.
 
-### WP-1 — Visualization OSS integration (Agora)
+### WP-4 — Factor Rule chart-series read extension
 
-**Owner domain:** execute-plans / Agora frontend.
+**Owner:** existing Pantheon Factor Rule/calculation owner.
 
-Scope:
-1. Preserve current ECharts 6.1.0 and Recharts 2.15.4 until migration evidence says otherwise.
-2. Implement the required bespoke visualizations using the existing ECharts Custom Series API; use the existing Dynamic UI and D1 pipeline. Performance tests are delivery acceptance, not a technology-feasibility prototype. Representative cases:
-   - accumulation/flow heatmap;
-   - volume-profile or financial range visualization.
-3. Define benchmark data volume, frame-time target, interaction latency, memory ceiling, accessibility and bundle budget before coding.
-4. Where a real user requirement cannot be expressed cleanly with the existing ChartSpec/ECharts renderer, integrate Vega-Lite as a version-pinned, restricted Renderer Adapter against the existing WidgetSpec contract. Do not create a parallel Widget/Chart grammar.
-5. Implement the required layered/concatenated views, synchronized selections and cross-highlighting using Vega-Lite's existing grammar and runtime.
-6. Prove schema validation rejects arbitrary expressions, URLs, scripts, external data, unbounded transforms and oversized specs.
-7. Do not expose a general Plugin Renderer until D1's complete pipeline and security gates are implemented and accepted.
+1. Reuse factor_rule_v1 parser, AST and evaluator semantics.
+2. Do not create a second Indicator DSL/evaluator.
+3. Map current evaluator outputs and identify narrow missing chart-ready time-series read capability.
+4. Extend existing calculation owner/API to return bounded typed series over an authorized existing dataset.
+5. Reuse existing common time-series/freshness/lineage types; include rule/dataset version or digest, timestamp, frequency, unit, warm-up and missing-value semantics.
+6. Keep chart refresh read-only and separate from Research Run creation.
+7. Preserve StrategySpec/StrategyArtifact conversion for formal research.
 
-Acceptance:
-- Existing 42 Widget registry coverage remains intact.
-- Existing ChartSpec renderers retain visual parity.
-- Two ECharts Custom Series prototypes meet agreed performance/accessibility targets or record a measured failure.
-- Vega-Lite prototype is version-pinned and isolated behind an adapter.
-- No arbitrary code execution or external data fetch is possible.
-- Bundle impact and browser performance are measured.
-- Tests cover malicious and oversized specifications.
+**Acceptance:** supported UI expression compiles to canonical Factor Rule AST; same frozen input/rule produces matching chart-series and evaluator values on overlapping samples; time/unit/warm-up/null semantics are explicit; no new calculation service, AST, DSL or Research Worker.
 
-### WP-2 — Widget Plugin pipeline materialization (Agora)
+### WP-5 — Renderer extension only for concrete missing views
 
-**Owner domain:** Agora frontend/product engineering with Pantheon security/capability review.
+**Owner:** Agora frontend.
 
-Scope:
-1. Reuse existing `WidgetPluginProposal`; do not create a parallel proposal model.
-2. Reuse the already design-frozen D1 stages. Implement the Plugin Runtime only for requirements that cannot be represented by existing ChartSpec, Vega-Lite or ECharts Custom Series; do not build a parallel plugin framework.
-3. Implement the existing D1 sandbox, registry, version pinning, approval and controlled activation stages; add unit, visual, performance, privacy and accessibility acceptance tests.
-4. Add versioned registry candidate and controlled activation.
-5. Preserve personal/private, shared/approved and retired states.
-6. Define rollback and saved-recipe compatibility.
+1. First use existing ChartSpec and ECharts/Recharts.
+2. For a missing visual primitive, use ECharts Custom Series inside existing renderer.
+3. Add Vega-Lite only if a required view cannot be represented by current ChartSpec/ECharts and the requirement is documented.
+4. Keep any Vega-Lite integration as an Agora renderer adapter, not a second canonical Widget grammar.
+5. Materialize D1 plugin runtime only when an actual Widget cannot be expressed through current renderers and the D1 process requires it.
 
-Acceptance:
-- A user request produces a proposal, not executable browser code.
-- Plugin cannot access arbitrary network, browser storage, filesystem, secrets, other tenants or internal services.
-- Plugin version and digest are pinned by Widget Registry and saved recipe.
-- Only active, approved plugins can render.
-- Revocation and rollback are tested.
+**Acceptance:** no renderer package is added solely for exploration; existing WidgetSpec/ChartSpec remain canonical; every renderer extension has a concrete target Widget and saved-recipe compatibility; no generic plugin runtime is claimed to exist before implementation.
 
-### WP-3 — Indicator/Analytics capability alignment (Pantheon)
+### WP-6 — OpenClaw and Servant boundary
 
-**Owner domain:** Research / Source / Governance.
+**Owners:** Pantheon Persona/OpenClaw integration + Agora Servant.
 
-Scope:
-1. Inventory current factor/indicator definitions and formula semantics.
-2. Compare TA-Lib candidate indicators with existing implementations.
-3. Check warm-up periods, session resets, timezone, corporate-action adjustment, NaN policy, units and point-in-time semantics.
-4. Define a restricted declarative Indicator DSL only if existing typed factor/indicator contracts cannot express the needed formulas.
-5. Route formal calculations through existing research adapters/workers.
-6. Preserve dataset, code/spec, parameter, calendar, cost model and runtime image lineage.
+1. Keep Agora Trader-facing Servant product tools separate from autonomous Pantheon Persona tools.
+2. Keep OpenClaw as agent runtime for autonomous Persona sessions, tool wiring and agentic delegation.
+3. Ensure normal Widget refresh calls existing product BFF/data path, not OpenClaw/MCP.
+4. Ensure workspace proposal generation enters existing proposal flow.
+5. Do not add a new Persona runtime, generic capability manager or tool broker.
+6. Keep Pantheon identifiers internal; map user-facing status/errors to Agora vocabulary.
 
-Acceptance:
-- No duplicate indicator is admitted without a parity report.
-- Formula definition is deterministic and versioned.
-- Inputs are authorized and point-in-time correct.
-- Real-backend execution is evidenced separately from stub tests.
-- Artifact is draft/non-executable and contains full lineage.
-- No order route or capital authority is introduced.
+**Acceptance:** call graph demonstrates separate normal data and agentic reasoning paths; no new runtime/deployment unit; no Pantheon/MCP/worker identifiers in trader-facing surface.
 
-### WP-4 — Data and research OSS capability gaps (Pantheon)
+## 3. Dependency order
 
-**Owner domain:** Source / Research / OSS.
-
-Candidates:
-- vectorbt 1.2.2 vs currently observed active runner vectorbt 1.1.1;
-- QuantLib 1.44 vs service pin 1.43;
-- statsmodels 0.15.0 (current service pin; verify exact deployed image);
-- Qlib 0.9.7 (current service pin; activation remains a separate gate);
-- Polars / DuckDB only if measured profiling or query workloads justify adoption.
-
-Acceptance:
-- Every candidate uses the real target Python/platform and correct active image lineage.
-- Full transitive lock and hashes are regenerated.
-- Clean image build succeeds.
-- API/ABI and old-artifact compatibility pass.
-- Same-input numerical regression compares baseline and candidate.
-- Independent reviewer and owner sign off.
-- Canary and rollback receipts are present before marking accepted.
-
-### WP-5 — Cross-repository capability contract
-
-**Owner domain:** Agora BFF + Pantheon Capability/BFF.
-
-Scope:
-1. Reuse current Agora BFF contracts wherever possible.
-2. Define product-safe capability request and typed result envelopes only for proven gaps.
-3. Bind tenant/user from authenticated server context.
-4. Add schema version, freshness, sensitivity and lineage metadata.
-5. Map internal service errors to user-safe Agora error codes.
-6. Add cross-repo OpenAPI/TypeScript contract-drift tests.
-7. Ensure browser network traces do not reveal internal Pantheon service identity.
-
-Acceptance:
-- Frontend uses only Agora product-facing API.
-- No browser-to-Worker/MCP direct calls.
-- Contract tests prove both sides agree on schema and error semantics.
-- Tenant and sensitivity validation fail closed.
-- Pantheon names, internal URLs, task IDs and raw backend errors do not leak to trader-facing pages.
-
-## 4. Dependency order
-
-```text
-WP-0 Canonical state and evidence reconciliation
+~~~text
+WP-0 contract/owner inventory
   |
-  +--> WP-1 Visualization OSS foundation
-          |
-          +--> WP-2 Widget Plugin pipeline (only if needed)
-          |
-          +--> WP-5 Product-facing capability contract
-                    |
-                    +--> WP-3 Indicator/Analytics alignment
-                    |
-                    +--> WP-4 Research OSS gap work
-```
+  +--> WP-2 Registry/schema release synchronization
+  |       |
+  |       +--> WP-1 WidgetDataResolver migration
+  |       +--> WP-3 Workspace view_factory generalization
+  |
+  +--> WP-4 Factor Rule series extension
+  |
+  +--> WP-6 Servant/OpenClaw boundary cleanup (parallel where independent)
+  |
+  +--> WP-5 renderer extensions only if concrete view gap remains
+~~~
 
-WP-3 and WP-4 may be parallelized by distinct owners after WP-0 confirms existing task ownership and runtime truth. WP-2 must not be started merely because D1 exists as a design document.
+WP-1 and WP-3 depend on Registry contract pinning. WP-4 can proceed independently after existing evaluator and data owner are mapped. WP-5 is not a prerequisite for data resolution or workspace generalization.
 
-## 5. Task dispatch rules
+## 4. Consolidation and retirement order
 
-Before creating any task:
-1. Search canonical TaskStore, active worker assignments and PRs using the current supervisor workflow.
-2. Identify the owning root-cause class in `docs/operations/problem-register.md`.
-3. Attach the work to an existing task if one already owns the obligation.
-4. Create a new task only for a genuinely new gap/class.
-5. Keep one owner and an independent reviewer; avoid splitting a single contract across workers without a parent integrator.
-6. State files owned, files not to touch, dependencies, tests, evidence artifacts and exact acceptance conditions.
-7. Do not assign frontend files to Pantheon repository workers or copy execute-plans into Pantheon.
-8. Preserve the Magic Ring rule in every product-facing task.
+1. Do not create generic Workspace Compiler; extend existing proposal generator.
+2. Do not create WidgetDataBinding model; resolve existing WidgetSpec source/query.
+3. Replace frontend data switch incrementally; retain until parity is proven.
+4. Do not create Indicator DSL; compile UI authoring to Factor Rule.
+5. Do not create Capability Manager; reuse current Persona policy, tool broker and owner adapters.
+6. Do not route chart refresh through OpenClaw/MCP.
+7. Do not delete frontend Registry projection before generated/pinned replacement and import migration.
+8. Do not introduce Vega-Lite or general Plugin Runtime without concrete requirement.
 
-## 6. Explicit non-goals
+## 5. Cross-repository delivery sequence
 
-- No package upgrade in this design pack.
-- No Python/Node global dependency upgrade.
-- No Docker image build/deploy.
-- No new MCP registration.
-- No new Capability permission or Persona tool scope.
-- No production/live execution changes.
-- No second OSS weekly scheduler.
-- No greenfield rewrite of Dynamic UI, ChartSpec, Widget Registry or existing Research adapters.
+- Pantheon: Registry/schema release and owner API changes where needed.
+- execute-plans: generated Registry projection, WidgetDataResolver and renderer/workspace changes.
+- Pantheon OpenClaw integration: proposal generator template generalization.
+- Existing CI: verify Registry checksum, schema compatibility and generated type parity.
 
-## 7. Final acceptance for the overall architecture
+Avoid one oversized cross-repository PR. Each change has one owning repository and small contract dependency PR where required. Integrator records compatible SHAs.
 
-The architecture is considered implemented only when:
-- Trader can create and maintain highly individualized workspaces through Agora.
-- Existing Widgets and declarative chart grammar cover normal customization.
-- New visual primitives use the approved Plugin pipeline, not arbitrary code injection.
-- Missing data/calculation/research capabilities route to the correct Pantheon owner.
-- Formal calculations and research are reproducible and governed.
-- Widget, renderer, capability and artifact versions are independently traceable.
-- Internal Pantheon identity remains invisible to trader-facing users.
-- All OSS dependencies are pinned, reproducible and supported by current compatibility evidence.
-- No duplicate task fleet or duplicated OSS scheduler has been introduced.
+## 6. Normal engineering Definition of Done
 
+- Unit tests for resolver, mappings and view factory.
+- Contract tests for WidgetSpec / ChartSpec / Factor Rule series.
+- Frontend component/visual tests for existing and new Widget cases.
+- Integration test from WidgetSpec through existing BFF owner to renderer.
+- Frozen-input parity test for Factor Rule chart series.
+- Workspace proposal preview/apply/version/rollback regression tests.
+- CI check for Registry/schema checksum drift.
+- Call-path test proving normal chart refresh does not invoke OpenClaw/MCP.
+- Build/dependency tests in each owning repository.
 
-## 8. Updated existing-work reconciliation (2026-12-07)
+## 7. Explicit non-goals
 
-This section is based on the current `dev` evidence and GitHub PR state checked on 2026-12-07. It is not a substitute for reading the canonical TaskStore before dispatch.
-
-| Existing work | GitHub/source state | Acceptance interpretation | Action |
-|---|---|---|---|
-| PERSONA-TOOL-OSS-A-20261201 | PR #8239 merged 2026-12-03 | OSS inventory workflow source is merged; whole dev release acceptance remains separately failed on unrelated probes in the evidence | Reuse this owner; wait for first post-merge scheduled artifact and verify by run ID; no duplicate scheduler |
-| RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202 | PR #8243 and evidence PR #8303 merged | Candidate evidence marks functional/hosted candidate tracks done; whole dev release state remains distinct and was reported deployed-not-accepted | Do not reopen or duplicate Numba bump; inspect evidence for any new runtime regression |
-| Existing vectorbt adapter | Governed adapter/worker exists; active runner evidence used vectorbt 1.1.1 | Latest upstream 1.2.2 is only a candidate; no acceptance inferred | Candidate compatibility study only after canonical task/owner check |
-| Existing statsmodels adapter | Governed adapter/worker exists; service pin 0.15.0 | Upstream pin aligns; deployed image still requires readback | No version bump; reconcile docs and actual runner |
-| Existing QuantLib adapter | Governed adapter/worker exists; service pin 1.43 | PyPI QuantLib 1.44 is a candidate; package/source tag distinction applies | Candidate compatibility study only after canonical task/owner check |
-| Existing Qlib adapter | Adapter/worker exists; service pin 0.9.7; activation gated | Upstream 0.9.8 has trust/security migration changes | Review migration and activation evidence; do not activate by version bump |
-
-### 8.1 TaskStore dispatch gate
-
-Before creating or dispatching any work package:
-- read the currently bound canonical TaskStore and supervisor status;
-- search active, blocked, review and completed tasks for the same obligation;
-- inspect Worker lease and exact PR head;
-- attach residual findings to the existing root-cause class where applicable;
-- open a new task only for a genuinely unowned obligation.
-
-GitHub PR merged state is not a substitute for TaskStore acceptance state. Do not infer a task's final state from its archive file or PR alone.
-
-## 9. Updated next sequence
-
-1. Verify the first post-merge OSS-A weekly artifact after the Tuesday 2026-12-08 09:00 Asia/Taipei run. Check the actual artifact by run ID and confirm it reads current lock/runner versions.
-2. Reconcile any OSS-A follow-up and Research Numba candidate state in canonical TaskStore; do not create duplicate tasks.
-3. If no existing owner covers it, create a scoped documentation reconciliation for stale vectorbt/statsmodels/QuantLib/Qlib integration prose.
-4. Run ECharts Custom Series benchmark and Vega-Lite prototype only through the existing Agora Dynamic UI / D1 ownership path after current task reconciliation.
-5. Consider vectorbt 1.2.2, QuantLib Python 1.44 and Qlib 0.9.8 only as separate candidate studies with the gates in section 3/4 of the addendum.
-
-No new tasks are opened by this document.
-
-
-## 10. Method correction — integration engineering, not technology invention (2026-12-07)
-
-The previous wording “prototype” or “technology feasibility validation” was too exploratory for this scope and is withdrawn.
-
-This program is ordinary product/system engineering using mature OSS and existing repository foundations. The team is not asked to invent a chart engine, statistical engine, backtester, plugin framework or new dashboard architecture.
-
-The correct method is:
-
-1. **Reuse first:** inspect existing source, schemas, adapters, OSS packages and frozen design decisions. Extend the existing implementation.
-2. **Implement the requirement:** use documented upstream APIs and existing product contracts. Do not create a proof-of-concept branch that duplicates production code.
-3. **Integrate through ownership boundaries:** Agora implements UI/Widget/Renderer and Workspace behavior; Pantheon supplies governed data, calculations, research and security capabilities.
-4. **Test the implementation:** unit, contract, integration, security, visual, performance and hosted acceptance tests are normal Definition-of-Done requirements. They are not a request to re-prove that ECharts, Vega-Lite, vectorbt or QuantLib can work.
-5. **Add a dependency only when required:** existing ECharts/Recharts and current research OSS are the default. Vega-Lite is an implementation choice only when the current ChartSpec/ECharts grammar cannot express a real required view. Do not add libraries just to experiment.
-6. **No greenfield rewrite:** retain Workspace Proposal, Widget Revision, ChartSpec, Widget Registry, D1 Plugin Proposal and current Research Worker adapters.
-
-Technology comparison or isolated compatibility work is justified only where a concrete integration constraint exists (for example, a breaking API, security migration, numerical regression, incompatible runtime or measured performance target). Do not turn routine integration into an open-ended R&D phase.
+No product code changes in this design PR; no new microservice, event bus, registry, capability manager, compiler or calculation engine; no unconditional Vega-Lite dependency; no general Plugin Runtime in first implementation slice; no new Persona runtime/OpenClaw fork; no replacement of Dynamic UI, A3, D1, Factor Rule, StrategyArtifact or existing Research Workers; no order execution/broker/capital permission changes.
