@@ -9,8 +9,15 @@
     "note": "Cross-family independent review: owner=Antigravity and reviewer=Claude belong to distinct model families."
   },
   "base_branch": "dev",
-  "base_dev_sha": "e948a534013c8b04c508695107c82dc6e5702049",
-  "source_head": "ef9764d7f5e7b11b14d7cceb0b1facd04eeeeffa",
+  "base_dev_sha": "d541fac0b7c7268667c5cff8138fa8fa42e3a6f9",
+  "source_head": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+  "ci_red_repair": {
+    "prior_pr_head": "bbe5aa9fce0253c2676255022fa661a444f4855e",
+    "prior_ci_run_id": 47860670277,
+    "root_cause": "services/persona/tool_lifecycle_governance.py imported integrations.* and services.* at top level without adding the repository root to sys.path under __main__, causing direct CLI probe execution with stripped env (env -i PATH=/usr/bin:/bin) on CI's non-editable Python interpreter in Service suites (misc) to exit 1 with ModuleNotFoundError: No module named 'integrations' instead of exit 77.",
+    "fix_commit": "a0706f2b5ba6b4ca27817ffa17b2b34102a566b3",
+    "merge_dev_commit": "4676c72eccbfd8c644f6413c82f2133de275bde5"
+  },
   "design_prs": [8196],
   "prerequisite_tasks": [
     "PERSONA-TOOL-P3-B-20261201",
@@ -206,32 +213,38 @@
     "post_rebase_exact_head_verification": [
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py services/control-plane/persona/test_persona_policy_resolver.py integrations/openclaw/test_persona_agent_sync.py services/governance/test_lesson_rule_targets.py",
-        "head_sha": "ef9764d7f5e7b11b14d7cceb0b1facd04eeeeffa",
-        "result": "97 passed, 0 failed in 12.74s (exit 0)",
-        "proves": "Full P3-C HTTP E2E lifecycle suite (retain/deprioritise + next OODA selection, 5-context revoke + quarantine + SLA + separate service rollback + recovery, bounded replacement canary + blocked candidate + approved fallback + cross-tenant isolation, new connector approved/rejected + consultable deny-all + live read-only HTTP probe) plus P1-B revisions, policy resolver, agent sync, and Governance approval target contracts on exact rebased head."
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "97 passed, 0 failed in 23.09s (exit 0)",
+        "proves": "Full P3-C HTTP E2E lifecycle suite (retain/deprioritise + next OODA selection, 5-context revoke + quarantine + SLA + separate service rollback + recovery, bounded replacement canary + blocked candidate + approved fallback + cross-tenant isolation, new connector approved/rejected + consultable deny-all + live read-only HTTP probe) plus P1-B revisions, policy resolver, agent sync, and Governance approval target contracts on exact merged head."
+      },
+      {
+        "command": "PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/persona/test_tool_lifecycle_governance.py",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "4 passed, 0 failed in 6.42s (exit 0)",
+        "proves": "Exact CI Service suites (misc) non-editable Python interpreter simulation passes including direct script CLI probe invocation with stripped env."
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_receipt or test_p3c_pre_delivery_revoke_quarantine_child_announce_quarantine_and_work_reconciliation'",
-        "head_sha": "ef9764d7f5e7b11b14d7cceb0b1facd04eeeeffa",
-        "result": "2 passed, 69 deselected in 15.23s (exit 0)",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "2 passed, 69 deselected in 26.33s (exit 0)",
         "proves": "P3-C broker pre-delivery revoke quarantine, child-announce quarantine, queued authorization cancellation, and reconciliation work alongside full P2-C 3-tool-type real E2E replay & late-receipt suite."
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
-        "head_sha": "ef9764d7f5e7b11b14d7cceb0b1facd04eeeeffa",
-        "result": "passed (exit 0; storage manifest failures=[], ci_stage0 validate passed)"
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && git diff --check origin/dev...HEAD",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "passed (exit 0; storage manifest failures=[], ci_stage0 validate passed, git diff --check clean)"
       },
       {
-        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm test",
-        "head_sha": "ef9764d7f5e7b11b14d7cceb0b1facd04eeeeffa",
-        "result": "37 passed, 0 failed (exit 0)",
+        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm ci --no-audit --no-fund && npm test",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "37 passed, 0 failed in 335ms (exit 0)",
         "proves": "Plugin TypeScript build, revoked_tools cache filtering, kill_switch_active blocking, and immediate warm-session poisoning on pre-delivery quarantine."
       },
       {
-        "command": "env -i PATH='/usr/bin:/bin' .venv-pantheon/bin/python3 services/persona/tool_lifecycle_governance.py --probe",
-        "head_sha": "ef9764d7f5e7b11b14d7cceb0b1facd04eeeeffa",
+        "command": "env -i PATH='/usr/bin:/bin' \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe (from both repo root and /tmp)",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
         "result": "exit 77 (skipped with missing_env JSON)",
-        "proves": "Read-only CLI acceptance probe fails closed with standard skip exit code 77 when hosted env vars are unset."
+        "proves": "Read-only CLI acceptance probe bootstraps repository root under __main__ and fails closed with standard skip exit code 77 even on a non-editable interpreter with stripped environment and foreign cwd."
       }
     ],
     "broader_regression_and_ci_simulation_suites": [
@@ -349,6 +362,14 @@
       "status": "ci_verification",
       "summary": "4 PostgreSQL-DSN-only tests in services/governance/test_approval_targets.py (test_scheduled_paper_candidacy_inbox_decision_journey) were deselected in the local SQLite/in-memory worker environment while the remaining 92 tests passed; CI Service suites with PostgreSQL verify the PG-DSN cases.",
       "recommended_owner": "CI Service suites / Governance owner"
+    },
+    {
+      "id": "RES-P3C-004",
+      "category": "outside_scope_ci_flake",
+      "severity": "medium",
+      "status": "open_outside_scope",
+      "summary": "PR #8557 CI run 47860670277 job Test sweep (shard 0) (146774554986) failed on services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[inbox_short_deadline_only] with KeyError: 'summary'. PR #8557 does not touch services/control-plane/bff/; the same test passed 11/11 locally in 1.92s (.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py). Coordinator must attach this BFF cockpit deadline flake to its owning problem-register class or open one before closing the chain.",
+      "recommended_owner": "BFF / Control-plane owner (coordinator register triage)"
     }
   ]
 }
