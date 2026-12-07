@@ -835,3 +835,35 @@ def test_brokered_prompt_budget_headroom_regression_four_returns_keep_nonempty_t
             assert full_excerpt.startswith(ref["excerpt"])
             kept_refs += 1
     assert kept_refs == 32
+
+
+def test_brokered_prompt_includes_tool_experience_guidance_only_when_present_and_preserves_budget():
+    persona = {"persona_id": "persona-crypto", "mandate": "trend following"}
+    without_exp = rt.build_brokered_cycle_prompt(persona, {"pool": {"digest": "d-1"}})
+    assert "Tool experience:" not in without_exp
+    assert len(without_exp.encode("utf-8")) <= 6000
+
+    with_exp = rt.build_brokered_cycle_prompt(
+        persona,
+        {
+            "pool": {"digest": "d-1"},
+            "tool_experiences": [
+                {
+                    "canonical_ref": "persona_memory:pmem-123",
+                    "tool_id": "research.statsmodels.ols",
+                    "tool_version": "1.0.0",
+                    "profile_revision": "rev-1",
+                    "outcome": "hurt",
+                    "reread_capability_snapshot_required": True,
+                    "drift_reasons": ["tool_version_changed"],
+                    "source_refs": ["work:w-1"],
+                    "summary": "OLS timed out on TW daily dataset.",
+                }
+            ],
+        },
+    )
+    assert "Tool experience:" in with_exp
+    assert "reread_capability_snapshot_required=true" in with_exp
+    assert "tool_experience_disposition" in with_exp
+    assert "persona_memory:pmem-123" in with_exp
+    assert len(with_exp.encode("utf-8")) < rt.TURN_INPUT_BYTES_BUDGET
