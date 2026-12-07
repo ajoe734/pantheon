@@ -1522,3 +1522,65 @@ test("persona_proposal_submit schema advertises tool_capability_request kind (P1
   const kindEnum = (proposalSpec!.parameters as any).properties.kind.enum as string[];
   assert.ok(kindEnum.includes("tool_capability_request"));
 });
+
+test("P1-B: dynamically granted tool re-verifies live authority on warm cache and blocks immediately on revoke", async () => {
+  let revoked = false;
+  let versionMismatch = false;
+  const { hook, calls } = harness({
+    respond: (call) => {
+      const b = call.body;
+      if (b.tool === "corporate_events_read") {
+        if (versionMismatch) {
+          return { status: 403, body: { error: "refused", reason: "tool_version_mismatch" } };
+        }
+        if (revoked) {
+          return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+        }
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            purpose: "daily_cycle",
+            allowed_tools: [...PANTHEON_TOOLS, "corporate_events_read"],
+            allowed_native_tools: ["tool_search"],
+            allow_native_read: true,
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          purpose: "daily_cycle",
+          allowed_tools: [...PANTHEON_TOOLS, "corporate_events_read"],
+          allowed_native_tools: ["tool_search"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+
+  // Prime warm session cache with TOOL_RECALL.
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p1b-1" }, HOOK_CTX), undefined);
+  // First call to dynamically granted tool hits /authorize and succeeds.
+  const before = calls.length;
+  assert.equal(await hook({ toolName: "corporate_events_read", params: {}, toolCallId: "tc-p1b-2" }, HOOK_CTX), undefined);
+  assert.equal(calls.length, before + 1);
+
+  // tool_version_mismatch blocks only that single tool without poisoning the rest of the session.
+  versionMismatch = true;
+  const mismatch = await hook({ toolName: "corporate_events_read", params: {}, toolCallId: "tc-p1b-3" }, HOOK_CTX);
+  assert.equal(mismatch?.block, true);
+  assert.match(mismatch?.blockReason ?? "", /tool_version_mismatch/);
+  // Re-establish grant via recall, then revoke: warm cache must re-query /authorize and fail closed session-wide!
+  versionMismatch = false;
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q2" }, toolCallId: "tc-p1b-4" }, HOOK_CTX), undefined);
+  revoked = true;
+  const denied = await hook({ toolName: "corporate_events_read", params: {}, toolCallId: "tc-p1b-5" }, HOOK_CTX);
+  assert.equal(denied?.block, true);
+  assert.match(denied?.blockReason ?? "", /capability_access_revoked/);
+  // Subsequent native read on the same session is also blocked because capability_access_revoked is session-wide.
+  const followUp = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-p1b-6" }, HOOK_CTX);
+  assert.equal(followUp?.block, true);
+  assert.match(followUp?.blockReason ?? "", /capability_access_revoked/);
+});

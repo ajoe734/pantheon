@@ -123,3 +123,89 @@ def test_tool_capability_request_target_validation_and_human_authority():
     assert any("run_purpose" in e for e in main.tool_capability_request_proposal_errors(bad_purpose))
     bad_digest = valid.model_copy(update={"subject": {**valid.subject, "content_digest": "f" * 64}})
     assert any("content_digest" in e for e in main.tool_capability_request_proposal_errors(bad_digest))
+
+
+def test_tool_capability_grant_scope_separation_and_forbidden_surface():
+    from services.governance import approval_targets
+
+    digest = "a" * 64
+    base_subject = {
+        "request_id": "tcr-abc123",
+        "persona_id": "p1",
+        "capability_gap_type": "existing_tool_permission",
+        "requested_operation": "tool_search",
+        "content_digest": digest,
+        "run_purpose": "daily_cycle",
+        "read_write_behavior": "read_only",
+        "data_classes": ["market_ohlcv"],
+    }
+    good_scope = {
+        "decision_kind": "tool_use_grant",
+        "tenant_id": "t1",
+        "persona_id": "p1",
+        "request_id": "tcr-abc123",
+        "request_version": "1",
+        "content_digest": digest,
+        "run_purpose": "daily_cycle",
+        "granted_tools": ["tool_search", "tool_describe"],
+        "tool_version": "2026.7.1",
+        "schema_digest": "sha256:" + "b" * 64,
+        "server_id": "openclaw-gateway-core",
+        "data_classes": ["market_ohlcv"],
+        "read_write_behavior": "read_only",
+    }
+    assert approval_targets.grant_scope_errors(
+        good_scope,
+        subject=base_subject,
+        tenant_id="t1",
+        persona_id="p1",
+        target_id="tcr-abc123",
+        target_version="1",
+        content_digest=digest,
+    ) == []
+
+    # Engineering / worker_activation / data_entitlement decisions cannot carry granted_tools.
+    eng_subject = {**base_subject, "capability_gap_type": "adapter_gap"}
+    assert approval_targets.grant_scope_errors(
+        {**good_scope, "decision_kind": "engineering_approval", "granted_tools": []},
+        subject=eng_subject,
+        tenant_id="t1",
+        persona_id="p1",
+        target_id="tcr-abc123",
+        target_version="1",
+        content_digest=digest,
+    ) == []
+    assert any(
+        "must be empty" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_scope, "decision_kind": "engineering_approval"},
+            subject=eng_subject,
+        )
+    )
+    assert any(
+        "existing_tool_permission" in e
+        for e in approval_targets.grant_scope_errors(good_scope, subject=eng_subject)
+    )
+
+    # Forbidden tools, unknown version/digest, scope widening, and mismatched persona/tenant fail closed.
+    for bad_tool in ("exec", "shell_run", "place_order", "runtime_binding_write", "admin_secret"):
+        errs = approval_targets.grant_scope_errors({**good_scope, "granted_tools": [bad_tool]}, subject=base_subject)
+        assert any("forbidden capability" in e for e in errs)
+    assert any(
+        "cannot widen read_only" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_scope, "read_write_behavior": "staged_artifact_write"}, subject=base_subject
+        )
+    )
+    assert any(
+        "cannot widen beyond" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_scope, "data_classes": ["market_ohlcv", "private_secrets"]}, subject=base_subject
+        )
+    )
+    assert any(
+        "tool_version" in e
+        for e in approval_targets.grant_scope_errors(
+            {**good_scope, "tool_version": "unknown"}, subject=base_subject
+        )
+    )

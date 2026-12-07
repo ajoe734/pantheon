@@ -55,6 +55,7 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "tool_not_authorized_by_owner",
   "schema_digest_mismatch",
   "server_identity_mismatch",
+  "tool_version_mismatch",
   "invalid_parameters",
   "snapshot_binding_mismatch",
   "invalid_cursor",
@@ -758,11 +759,11 @@ export function createPlugin(deps: PluginDeps = {}) {
                 blockReason: `persona session denied (${known.deniedReason}): tool ${tool} is blocked until reauthorized`,
               };
             }
-            // Native governed tools (read, native Tool Search, native subagent spawn/yield)
-            // on known or llm_input-observed persona runs always verify current owner/purpose
-            // authority through /authorize so concurrent daily_cycle vs panel_interpretation
-            // sessions never cross-contaminate across cold or warm caches.
-            if (isNativeGoverned) {
+            // Native governed tools (read, native Tool Search, native subagent spawn/yield) AND any
+            // dynamically granted tool in known.tools always verify live owner/purpose/revocation
+            // authority through /authorize so revocations take immediate effect even on warm caches.
+            const isDynamicGrantedTool = Boolean(known && known.tools.has(tool));
+            if (isNativeGoverned || isDynamicGrantedTool) {
               if (tool === "read" && known && !known.allowNativeRead) {
                 return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
               }
@@ -819,6 +820,9 @@ export function createPlugin(deps: PluginDeps = {}) {
                 if (NATIVE_DYNAMIC_AUTH_TOOLS.has(tool) && !allowedNativeTools.includes(tool)) {
                   return { block: true, blockReason: `tool ${tool} is not allowed for this persona session` };
                 }
+                if (isDynamicGrantedTool && !isNativeGoverned && !allowedTools.includes(tool)) {
+                  return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
+                }
                 return undefined;
               } catch (error) {
                 const reason = recordSessionDenialFromError(agentId, sessionKey, error);
@@ -827,11 +831,12 @@ export function createPlugin(deps: PluginDeps = {}) {
                   return undefined;
                 }
                 if (SINGLE_TOOL_DENIAL_REASONS.has(reason)) {
+                  const nextTools = known ? [...known.tools].filter((t) => t !== tool) : [];
                   const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];
                   rememberSessionTools(
                     agentId,
                     sessionKey,
-                    known ? [...known.tools] : [],
+                    nextTools,
                     known?.purpose,
                     tool === "read" ? false : known?.allowNativeRead,
                     nextNative,

@@ -195,6 +195,7 @@ _HARNESS_PERMISSION_KEYS = frozenset({
     "tool_allow",
     "tool_profile",
     "tool_profile_id",
+    "tool_profile_state",
     "allowlist",
     "deny",
     "profile_patch",

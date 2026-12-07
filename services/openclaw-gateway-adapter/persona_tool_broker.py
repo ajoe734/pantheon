@@ -474,7 +474,15 @@ class _Store:
             if "bank" not in call_cols:
                 self._db.execute("ALTER TABLE calls ADD COLUMN bank TEXT NOT NULL DEFAULT ''")
             run_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(runs)").fetchall()}
-            for col in ("tenant_id", "snapshot_id", "profile_revision"):
+            for col in (
+                "tenant_id",
+                "snapshot_id",
+                "profile_revision",
+                "parent_persona_id",
+                "parent_run_ref",
+                "parent_snapshot_id",
+                "child_run_id",
+            ):
                 if col not in run_cols:
                     self._db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
             auth_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(authorizations)").fetchall()}
@@ -573,6 +581,10 @@ class _Store:
         tenant_id: str = "",
         snapshot_id: str = "",
         profile_revision: str = "",
+        parent_persona_id: str = "",
+        parent_run_ref: str = "",
+        parent_snapshot_id: str = "",
+        child_run_id: str = "",
     ) -> None:
         with self._lock, self._db:
             self._prune_locked(now)
@@ -583,9 +595,11 @@ class _Store:
                 raise BrokerRefusal(409, "session_user_already_registered")
             self._db.execute(
                 "INSERT INTO runs(run_ref, persona_id, purpose, session_user, registered_at, expires_at, "
-                "tenant_id, snapshot_id, profile_revision) VALUES(?,?,?,?,?,?,?,?,?)",
+                "tenant_id, snapshot_id, profile_revision, parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_ref, persona_id, purpose, session_user, _utc_now(), expires_at,
-                 tenant_id, snapshot_id, profile_revision),
+                 tenant_id, snapshot_id, profile_revision,
+                 parent_persona_id, parent_run_ref, parent_snapshot_id, child_run_id),
             )
             self._prune_locked(now)
 
@@ -791,6 +805,14 @@ class _Store:
                 if isinstance(payload, dict):
                     events.append({"kind": r["tool"], "outcome": r["outcome"], "at": r["at"], "payload": payload})
         return events
+
+    def is_child_revoked(self, parent_run_ref: str, child_run_id: str) -> bool:
+        if not parent_run_ref or not child_run_id:
+            return False
+        for ev in self.list_child_events_for_run(parent_run_ref):
+            if ev["kind"] == _CHILD_REVOKE_MARKER and str(ev["payload"].get("child_run_id") or "") == child_run_id:
+                return True
+        return False
 
     def list_child_events_for_case(
         self,
@@ -1072,6 +1094,13 @@ class PersonaToolBroker:
         return hmac.compare_digest(presented.strip().encode(), self.config.token.encode())
 
     # -- persona agent registry --
+    def invalidate_registry_cache(self, agent_id: Optional[str] = None) -> None:
+        with self._registry_lock:
+            if agent_id:
+                self._registry_cache.pop(agent_id, None)
+            else:
+                self._registry_cache.clear()
+
     def resolve_agent(self, agent_id: str) -> Dict[str, Any]:
         """The registered persona agent and its tool profile, or a refusal.
 
@@ -1092,9 +1121,19 @@ class PersonaToolBroker:
         if not isinstance(entry, Mapping) or str(entry.get("id") or "") != agent_id:
             raise BrokerRefusal(403, "unregistered_agent")
         profile = entry.get("tools") if isinstance(entry.get("tools"), Mapping) else {}
+        tool_grants = (
+            dict(entry.get("pantheon_tool_grants"))
+            if isinstance(entry.get("pantheon_tool_grants"), Mapping)
+            else {}
+        )
         profile_scope = "ordinary"
         try:
-            assert_persona_agent_tool_profile(profile, allow_legacy=True, allow_native=True)
+            assert_persona_agent_tool_profile(
+                profile,
+                allow_legacy=True,
+                allow_native=True,
+                extra_allowed_tools=list(tool_grants.keys()) or None,
+            )
         except ValueError as ordinary_exc:
             try:
                 assert_persona_research_child_tool_profile(profile)
@@ -1105,11 +1144,13 @@ class PersonaToolBroker:
                     profile_scope = PURPOSE_RESEARCH_READONLY
                 except ValueError:
                     raise BrokerRefusal(403, "not_a_persona_agent", str(ordinary_exc)) from ordinary_exc
+        entry_rev = str(entry.get("profile_revision") or "").strip()
         resolved: Dict[str, Any] = {
             "persona_id": agent_id,
             "profile": dict(profile),
-            "profile_revision": persona_tool_profile_revision(profile),
+            "profile_revision": entry_rev or persona_tool_profile_revision(profile),
             "profile_scope": profile_scope,
+            "pantheon_tool_grants": tool_grants,
         }
         if isinstance(entry.get("tenant_id"), str) and entry["tenant_id"].strip():
             resolved["tenant_id"] = entry["tenant_id"].strip()
@@ -1215,8 +1256,16 @@ class PersonaToolBroker:
         if payload.get("can_mutate_trading_state") is True:
             raise BrokerRefusal(403, "daily_cycle_not_authorized", "owner_trading_mutation_authority_present")
         eff_tools = {str(t).strip() for t in (payload.get("effective_tools") or []) if str(t).strip()}
+        revoked_tools = {str(t).strip() for t in (payload.get("revoked_tools") or []) if str(t).strip()}
+        kill_switch = bool(payload.get("kill_switch_active") is True)
         pin_conflicts = PersonaToolBroker._owner_pin_conflicts(payload)
         if required_tool is not None:
+            if required_tool in revoked_tools:
+                raise BrokerRefusal(
+                    403,
+                    "capability_grant_kill_switch" if kill_switch else "capability_access_revoked",
+                    f"tool {required_tool} was revoked or kill-switched by owner",
+                )
             if required_tool not in eff_tools:
                 raise BrokerRefusal(
                     403,
@@ -1229,7 +1278,7 @@ class PersonaToolBroker:
                     pin_conflicts[required_tool],
                     f"tool {required_tool} has conflicting owner pin: {pin_conflicts[required_tool]}",
                 )
-        callable_eff_tools = eff_tools - set(pin_conflicts)
+        callable_eff_tools = eff_tools - set(pin_conflicts) - revoked_tools
         return resolved_snapshot, str(payload.get("profile_revision") or "").strip(), callable_eff_tools
 
     def _fetch_owner_capability(
@@ -1272,6 +1321,15 @@ class PersonaToolBroker:
         purpose = str(run.get("purpose") or "")
         bound_tenant = str(run.get("tenant_id") or "").strip()
         bound_snapshot = str(run.get("snapshot_id") or "").strip()
+        env_kill = os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        if env_kill and tool not in {"read", *PERSONA_BROKERED_TOOLS}:
+            raise BrokerRefusal(
+                403,
+                "capability_grant_kill_switch",
+                f"tool {tool} blocked by persona tool grants kill switch",
+            )
         if purpose == PURPOSE_RESEARCH_READONLY:
             if not bound_tenant or not bound_snapshot:
                 raise BrokerRefusal(403, "research_readonly_not_authorized", "session_binding_missing")
@@ -1294,6 +1352,30 @@ class PersonaToolBroker:
                 if str(t).strip() and str(t).strip() not in pin_conflicts
             }
             return raw_owner, eff_tools
+        if purpose == PURPOSE_RESEARCH_CHILD:
+            parent_run_ref = str(run.get("parent_run_ref") or "").strip()
+            child_run_id = str(run.get("child_run_id") or "").strip()
+            if parent_run_ref and child_run_id and self._store.is_child_revoked(parent_run_ref, child_run_id):
+                raise BrokerRefusal(403, "capability_access_revoked", "child delegation has been revoked")
+            parent_persona_id = str(run.get("parent_persona_id") or "").strip()
+            parent_snapshot_id = str(run.get("parent_snapshot_id") or "").strip()
+            if bound_tenant and self._capability_get is not None and (parent_persona_id or bound_snapshot):
+                check_persona = parent_persona_id or persona_id
+                check_snapshot = parent_snapshot_id or bound_snapshot
+                raw_owner = self._fetch_owner_capability(
+                    check_persona,
+                    tenant_id=bound_tenant,
+                    run_purpose=PURPOSE_DAILY_CYCLE,
+                    snapshot_id=check_snapshot or None,
+                )
+                _, _, eff_tools = self._verify_daily_cycle_owner_payload(
+                    check_persona,
+                    raw_owner,
+                    expected_snapshot_id=check_snapshot,
+                    required_tool=tool,
+                )
+                return raw_owner, eff_tools & RESEARCH_CHILD_ALLOWED_TOOLS
+            return None, None
         if purpose == PURPOSE_DAILY_CYCLE and bound_tenant and self._capability_get is not None:
             raw_owner = self._fetch_owner_capability(
                 persona_id,
@@ -1327,6 +1409,10 @@ class PersonaToolBroker:
         tenant_id: Optional[str] = None,
         snapshot_id: Optional[str] = None,
         profile_revision: Optional[str] = None,
+        parent_persona_id: Optional[str] = None,
+        parent_run_ref: Optional[str] = None,
+        parent_snapshot_id: Optional[str] = None,
+        child_run_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if purpose not in PURPOSES:
             raise BrokerRefusal(422, "invalid_purpose", f"purpose must be one of {', '.join(PURPOSES)}")
@@ -1414,6 +1500,10 @@ class PersonaToolBroker:
             tenant_id=bound_tenant,
             snapshot_id=bound_snapshot,
             profile_revision=bound_revision,
+            parent_persona_id=str(parent_persona_id or "").strip(),
+            parent_run_ref=str(parent_run_ref or "").strip(),
+            parent_snapshot_id=str(parent_snapshot_id or "").strip(),
+            child_run_id=str(child_run_id or "").strip(),
         )
         out: Dict[str, Any] = {"run_ref": run_ref, "persona_id": persona_id, "purpose": purpose}
         if bound_tenant:
@@ -1755,7 +1845,16 @@ class PersonaToolBroker:
             persona_id = agent["persona_id"]
             is_native_read_auth = authorize_only and tool == "read"
             is_native_governed_auth = authorize_only and tool in NATIVE_GOVERNED_TOOLS
-            if (tool not in PERSONA_BROKERED_TOOLS and not is_native_governed_auth) or not self._profile_allows(agent["profile"], tool):
+            is_granted_tool_auth = (
+                authorize_only
+                and tool in (agent.get("pantheon_tool_grants") or {})
+                and not _is_forbidden_capability(tool)
+            )
+            if (
+                tool not in PERSONA_BROKERED_TOOLS
+                and not is_native_governed_auth
+                and not is_granted_tool_auth
+            ) or not self._profile_allows(agent["profile"], tool):
                 raise BrokerRefusal(403, "tool_outside_profile")
             run = self._store.find_for_session(persona_id, session_key, self._clock())
             if run is None:
@@ -1880,7 +1979,7 @@ class PersonaToolBroker:
                     active_children=self._active_child_count(run["run_ref"]),
                 )
             if authorize_only:
-                if not is_native_governed_auth and isinstance(tool_call_id, str) and tool_call_id.strip():
+                if not is_native_governed_auth and not is_granted_tool_auth and isinstance(tool_call_id, str) and tool_call_id.strip():
                     runtime_meta = (
                         _serialize_plugin_runtime(body_plugin_runtime)
                         if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL
@@ -1891,9 +1990,10 @@ class PersonaToolBroker:
                         self._clock(), AUTHORIZATION_TTL_SECONDS, MAX_AUTHORIZATIONS,
                         runtime_meta=runtime_meta,
                     )
+                granted_set = set((agent.get("pantheon_tool_grants") or {}).keys())
                 allowed_tools = [
                     t for t in agent["profile"]["allow"]
-                    if t in PERSONA_BROKERED_TOOLS
+                    if (t in PERSONA_BROKERED_TOOLS or (t in granted_set and not _is_forbidden_capability(t)))
                     and self._profile_allows(agent["profile"], t)
                     and (run["purpose"] != PURPOSE_PANEL_INTERPRETATION or t in PANEL_ALLOWED_TOOLS)
                     and (run["purpose"] != PURPOSE_RESEARCH_READONLY or t in RESEARCH_READONLY_ALLOWED_TOOLS)
@@ -1914,10 +2014,16 @@ class PersonaToolBroker:
                     and self._profile_allows(agent["profile"], "read")
                     and (owner_eff_tools is None or "read" in owner_eff_tools)
                 )
+                effective_rev = (
+                    str((prefetched_owner_data or {}).get("profile_revision") or "").strip()
+                    or str(run.get("profile_revision") or "").strip()
+                    or str(agent.get("profile_revision") or "").strip()
+                )
                 auth_resp: Dict[str, Any] = {
                     "allowed": True,
                     "persona_id": persona_id,
                     "purpose": run["purpose"],
+                    "profile_revision": effective_rev,
                     "allowed_tools": allowed_tools,
                     "allowed_native_tools": allowed_native_tools,
                     "allow_native_read": allow_native_read,
@@ -2490,11 +2596,17 @@ class PersonaToolBroker:
             str(t) for t in (profile.get("allow") or [])
             if self._profile_allows(profile, str(t)) and not _is_forbidden_capability(str(t))
         }
-        purpose_allowed = (
-            set(RESEARCH_READONLY_PURPOSE_ALLOWED)
-            if run.get("purpose") == PURPOSE_RESEARCH_READONLY
-            else {"read", *PERSONA_BROKERED_TOOLS}
-        )
+        if run.get("purpose") == PURPOSE_RESEARCH_READONLY:
+            purpose_allowed = set(RESEARCH_READONLY_PURPOSE_ALLOWED)
+        elif run.get("purpose") == PURPOSE_RESEARCH_CHILD:
+            purpose_allowed = set(RESEARCH_CHILD_ALLOWED_TOOLS)
+        else:
+            purpose_allowed = {
+                "read",
+                *PERSONA_BROKERED_TOOLS,
+                *NATIVE_PERSONA_GOVERNED_TOOLS,
+                *{t for t in owner_tools if not _is_forbidden_capability(t)},
+            }
 
         effective_items: List[Dict[str, Any]] = []
         requestable_items: List[Dict[str, Any]] = []
@@ -2559,6 +2671,7 @@ class PersonaToolBroker:
                 gw_digest = str(gw_entry.get("schema_digest") or "").strip()
                 pin_server = str(pin.get("server_id") or "").strip()
                 gw_server = str(gw_entry.get("server_id") or "").strip()
+                pin_version = str(pin.get("tool_version") or pin.get("version") or "").strip()
                 gw_version = str(gw_entry.get("version") or "").strip()
                 if pin_digest and gw_digest != pin_digest:
                     entry, summary = self._build_tool_entry(
@@ -2589,6 +2702,21 @@ class PersonaToolBroker:
                     unknown_items.append(entry)
                     _index_schema(entry, summary)
                     degraded_reasons.append(f"server_identity_mismatch:{tool_name}")
+                    continue
+                if pin_version and gw_version != pin_version:
+                    entry, summary = self._build_tool_entry(
+                        tool_name,
+                        category="unknown_or_degraded",
+                        invocable=False,
+                        discoverable=True,
+                        availability_status="degraded",
+                        reason="tool_version_mismatch",
+                        gateway_entry=gw_entry,
+                        run_ref=str(run["run_ref"]),
+                    )
+                    unknown_items.append(entry)
+                    _index_schema(entry, summary)
+                    degraded_reasons.append(f"tool_version_mismatch:{tool_name}")
                     continue
                 if (
                     gw_server.lower() in {"", "unknown"}
@@ -2628,22 +2756,29 @@ class PersonaToolBroker:
                 for t in ((owner_data.get("narrowed_tools") if owner_data else None) or [])
                 if str(t).strip()
             ]
-            for tool_name in sorted(set(narrowed_from_owner) & purpose_allowed):
+            revoked_from_owner = [
+                str(t).strip()
+                for t in ((owner_data.get("revoked_tools") if owner_data else None) or [])
+                if str(t).strip()
+            ]
+            for tool_name in sorted((set(narrowed_from_owner) | set(revoked_from_owner)) & purpose_allowed):
                 if tool_name in seen_ids or _is_forbidden_capability(tool_name):
                     continue
+                is_explicit_revoke = tool_name in revoked_from_owner
+                revoke_reason = "capability_access_revoked" if is_explicit_revoke else "capability_narrowed_by_current_owner"
                 entry, summary = self._build_tool_entry(
                     tool_name,
                     category="unknown_or_degraded",
                     invocable=False,
                     discoverable=True,
                     availability_status="revoked",
-                    reason="capability_narrowed_by_current_owner",
+                    reason=revoke_reason,
                     gateway_entry=gateway_tools.get(tool_name),
                     run_ref=str(run["run_ref"]),
                 )
                 unknown_items.append(entry)
                 _index_schema(entry, summary)
-                degraded_reasons.append(f"capability_narrowed_by_current_owner:{tool_name}")
+                degraded_reasons.append(f"{revoke_reason}:{tool_name}")
         else:
             # Never mark cached or profile tools as effective when owner or gateway is unavailable/revoked.
             fallback_candidates = sorted(

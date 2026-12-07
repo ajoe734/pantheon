@@ -28,6 +28,40 @@ TOOL_CAPABILITY_GAP_TYPES = frozenset({
     'underlying_oss_gap',
     'one_off_research_compute',
 })
+TOOL_CAPABILITY_DECISION_KINDS = frozenset({
+    'tool_use_grant',
+    'engineering_approval',
+    'worker_activation',
+    'data_entitlement',
+})
+_FORBIDDEN_GRANT_TOOL_TOKEN_RE = re.compile(
+    r'(?:^|[^a-z0-9])('
+    r'shell|exec|bash|sh|process|write|edit|apply_patch|patch|browser|web_fetch|web_search|cron|'
+    r'secret|secrets|token|credential|credentials|admin|administrator|'
+    r'order|orders|place_order|submit_order|trade|trading|broker|capital|capital_pool|'
+    r'capital_binding|runtime_binding|runtimebinding|lifecycle|lifecycle_promote|promote|deploy|'
+    r'live_execute|kill_switch|sandbox_escape|profile_patch'
+    r')(?:$|[^a-z0-9])',
+    re.I,
+)
+_GRANT_SCOPE_READ_WRITE = frozenset({'read_only', 'staged_artifact_write'})
+_GRANT_SCOPE_ALLOWED_KEYS = frozenset({
+    'decision_kind',
+    'tenant_id',
+    'persona_id',
+    'request_id',
+    'request_version',
+    'content_digest',
+    'run_purpose',
+    'granted_tools',
+    'tool_version',
+    'schema_digest',
+    'server_id',
+    'data_classes',
+    'read_write_behavior',
+    'connector_review_ref',
+    'tool_pins',
+})
 # The dedicated dev paper gate subject (services/governance/paper_approval_scope.DEV_PAPER_PROVISIONER_SUBJECT).
 # Its authority is bound to dev/paper/capital scale 0 by authorization_scope, so a pool risk decision decided
 # by it alone (the P-4 paper automated gate) is complete without a second human decider.
@@ -111,10 +145,126 @@ def subject_errors(target_type: Any, metadata: Optional[Mapping[str, Any]]) -> L
     return errors
 
 
+def is_forbidden_grant_tool(name: str) -> bool:
+    clean = str(name or '').strip()
+    if not clean:
+        return True
+    return bool(_FORBIDDEN_GRANT_TOOL_TOKEN_RE.search(clean))
+
+
+def grant_scope_of(metadata: Optional[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    raw = (metadata or {}).get('grant_scope')
+    return raw if isinstance(raw, Mapping) else None
+
+
+def grant_scope_errors(
+    grant_scope: Any,
+    *,
+    subject: Optional[Mapping[str, Any]] = None,
+    tenant_id: Optional[str] = None,
+    persona_id: Optional[str] = None,
+    target_id: Optional[str] = None,
+    target_version: Optional[str] = None,
+    content_digest: Optional[str] = None,
+) -> List[str]:
+    """Validate locked grant_scope metadata for a tool_capability_request decision."""
+    if not isinstance(grant_scope, Mapping):
+        return ['grant_scope must be an object']
+    errors: List[str] = []
+    extra = sorted(str(k) for k in grant_scope.keys() if str(k) not in _GRANT_SCOPE_ALLOWED_KEYS)
+    if extra:
+        errors.append('grant_scope contains unsupported keys: ' + ','.join(extra))
+    decision_kind = str(grant_scope.get('decision_kind') or '').strip()
+    if decision_kind not in TOOL_CAPABILITY_DECISION_KINDS:
+        errors.append(
+            'grant_scope.decision_kind must be one of ' + ','.join(sorted(TOOL_CAPABILITY_DECISION_KINDS))
+        )
+    subj = subject if isinstance(subject, Mapping) else {}
+    if tenant_id and str(grant_scope.get('tenant_id') or '').strip() != tenant_id:
+        errors.append('grant_scope.tenant_id must match decision tenant_id')
+    if persona_id and str(grant_scope.get('persona_id') or '').strip() != persona_id:
+        errors.append('grant_scope.persona_id must match decision persona_id')
+    if target_id and str(grant_scope.get('request_id') or '').strip() != target_id:
+        errors.append('grant_scope.request_id must match target_id')
+    if target_version and str(grant_scope.get('request_version') or '').strip() != str(target_version):
+        errors.append('grant_scope.request_version must match target_version')
+    if content_digest and str(grant_scope.get('content_digest') or '').strip() != content_digest:
+        errors.append('grant_scope.content_digest must match proposal_content_digest')
+    if subj.get('persona_id') and str(grant_scope.get('persona_id') or '').strip() != str(subj.get('persona_id')):
+        errors.append('grant_scope.persona_id must match subject.persona_id')
+    if subj.get('request_id') and str(grant_scope.get('request_id') or '').strip() != str(subj.get('request_id')):
+        errors.append('grant_scope.request_id must match subject.request_id')
+    if subj.get('content_digest') and str(grant_scope.get('content_digest') or '').strip() != str(subj.get('content_digest')):
+        errors.append('grant_scope.content_digest must match subject.content_digest')
+    if str(grant_scope.get('run_purpose') or '').strip() != 'daily_cycle':
+        errors.append('grant_scope.run_purpose must be daily_cycle')
+
+    raw_tools = grant_scope.get('granted_tools')
+    if decision_kind == 'tool_use_grant':
+        if subj and str(subj.get('capability_gap_type') or '').strip() != 'existing_tool_permission':
+            errors.append(
+                'grant_scope.decision_kind=tool_use_grant requires subject.capability_gap_type=existing_tool_permission'
+            )
+        if not isinstance(raw_tools, list) or not raw_tools:
+            errors.append('grant_scope.granted_tools must be a non-empty list for tool_use_grant')
+        else:
+            seen_tools: set[str] = set()
+            for item in raw_tools:
+                if not isinstance(item, str) or not item.strip():
+                    errors.append('grant_scope.granted_tools entries must be non-blank strings')
+                    continue
+                clean = item.strip()
+                if clean in seen_tools:
+                    errors.append(f'grant_scope.granted_tools contains duplicate tool: {clean}')
+                seen_tools.add(clean)
+                if is_forbidden_grant_tool(clean):
+                    errors.append(f'grant_scope.granted_tools contains forbidden capability: {clean}')
+        for req_field in ('tool_version', 'schema_digest', 'server_id'):
+            val = str(grant_scope.get(req_field) or '').strip()
+            if not val or val.lower() == 'unknown':
+                errors.append(f'grant_scope.{req_field} is required and cannot be unknown')
+        rw = str(grant_scope.get('read_write_behavior') or '').strip()
+        if rw not in _GRANT_SCOPE_READ_WRITE:
+            errors.append('grant_scope.read_write_behavior must be read_only or staged_artifact_write')
+        elif subj.get('read_write_behavior') == 'read_only' and rw != 'read_only':
+            errors.append('grant_scope.read_write_behavior cannot widen read_only request')
+        dc = grant_scope.get('data_classes')
+        if not isinstance(dc, list) or not dc or any(not isinstance(x, str) or not x.strip() for x in dc):
+            errors.append('grant_scope.data_classes must be a non-empty list of strings')
+        elif isinstance(subj.get('data_classes'), list) and subj.get('data_classes'):
+            requested_dc = {str(x).strip() for x in subj['data_classes'] if str(x).strip()}
+            granted_dc = {str(x).strip() for x in dc if str(x).strip()}
+            if not granted_dc <= requested_dc:
+                errors.append('grant_scope.data_classes cannot widen beyond requested subject.data_classes')
+        pins = grant_scope.get('tool_pins')
+        if pins is not None:
+            if not isinstance(pins, Mapping):
+                errors.append('grant_scope.tool_pins must be an object')
+            else:
+                allowed_set = {str(t).strip() for t in (raw_tools or []) if isinstance(t, str) and t.strip()}
+                for tname, pin in pins.items():
+                    if str(tname).strip() not in allowed_set:
+                        errors.append(f'grant_scope.tool_pins contains ungranted tool: {tname}')
+                        continue
+                    if not isinstance(pin, Mapping):
+                        errors.append(f'grant_scope.tool_pins.{tname} must be an object')
+                        continue
+                    for pfield in ('tool_version', 'schema_digest', 'server_id'):
+                        pval = str(pin.get(pfield) or '').strip()
+                        if not pval or pval.lower() == 'unknown':
+                            errors.append(f'grant_scope.tool_pins.{tname}.{pfield} is required and cannot be unknown')
+    elif decision_kind in TOOL_CAPABILITY_DECISION_KINDS:
+        if raw_tools not in (None, []):
+            errors.append(f'grant_scope.granted_tools must be empty for decision_kind={decision_kind}')
+    return errors
+
+
 def evidence_errors(target_type: Any, metadata: Optional[Mapping[str, Any]], proposer: Any,
                     risk_level: Any, expires_at: Any, now: datetime) -> List[str]:
     """Errors that make a decided approval unusable for its action target."""
     errors = subject_errors(target_type, metadata)
+    if target_name(target_type) == 'tool_capability_request' and isinstance(metadata, Mapping) and 'grant_scope' in metadata:
+        errors.extend(grant_scope_errors(metadata.get('grant_scope'), subject=subject_of(metadata)))
     votes, risk = approvals(metadata), target_name(risk_level)
     bad = [v for v in votes if not (isinstance(v, Mapping) and isinstance(v.get('actor_id'), str)
                                     and v['actor_id'].strip() and is_authorized_to_decide(v.get('actor_role'), risk))]
