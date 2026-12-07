@@ -17,7 +17,8 @@ INPUTS = DraftInputs(
     budget=100000, currency="TWD", instruments=("2317.TW",), mandate="steady TW large caps",
     evidence=("2026-11-19 buy 452 x 2317 @ 221 would use 100,034 TWD cash",),
     policy_id="rp-pool-persona-paper-x", version="2.0",
-    bounds={"gross_limit": 2.0, "max_leverage": 2.0, "max_single_name_weight": 0.20, "min_cash_reserve_pct": 0.10},
+    bounds={"gross_limit": 2.0, "max_leverage": 2.0, "max_single_name_weight": 0.20, "min_cash_reserve_pct": 0.10,
+            "drawdown_warn": 0.05, "drawdown_risk_off": 0.10},
 )
 
 GOOD = {"gross_limit": 0.8, "net_limit": 0.8, "max_leverage": 1.0, "max_single_name_weight": 0.15,
@@ -25,6 +26,7 @@ GOOD = {"gross_limit": 0.8, "net_limit": 0.8, "max_leverage": 1.0, "max_single_n
         "max_sector_exposure": 0.35,
         "turnover_limit": 1.2,
         "liquidity_constraints": {"min_avg_daily_volume": 500000, "max_order_pct_adv": 0.05},
+        "drawdown_actions": {"warn": 0.04, "risk_off": 0.08},
         "rationale": "low profile on a 100000 TWD pool trading 2317.TW; the 452-share cash rejection shows a full position is unsafe"}
 
 
@@ -63,6 +65,13 @@ def test_valid_draft_carries_risk_officer_provenance_and_inputs_in_prompt() -> N
     ({"min_cash_reserve_pct": 0.0}, "not_positive"),
     ({"gross_limit": None}, "missing_or_non_numeric:gross_limit"),
     ({"max_leverage": "2"}, "missing_or_non_numeric:max_leverage"),
+    ({"drawdown_actions": None}, "missing_limit:drawdown_actions"),
+    ({"drawdown_actions": {"warn": 0.04}}, "missing_or_non_numeric:drawdown_actions.risk_off"),
+    ({"drawdown_actions": {"warn": 0.06, "risk_off": 0.08}}, "outside_bounds:drawdown_actions.warn=0.06 exceeds low bound 0.05"),
+    ({"drawdown_actions": {"warn": 0.04, "risk_off": 0.12}}, "outside_bounds:drawdown_actions.risk_off=0.12 exceeds low bound 0.1"),
+    ({"drawdown_actions": {"warn": 0.08, "risk_off": 0.04}}, "drawdown_order"),
+    ({"drawdown_actions": {"warn": 0.0, "risk_off": 0.08}}, "not_positive:drawdown_actions.warn"),
+    ({"drawdown_actions": {"warn": 5, "risk_off": 10}}, "drawdown_not_a_fraction:drawdown_actions.warn=5"),
     ({"rationale": "ok"}, "rationale_missing"),
     ({"rationale": "a perfectly fine but unrelated explanation text"}, "rationale_cites_no_input"),
 ])
@@ -114,7 +123,14 @@ def test_capital_validator_and_configured_bounds() -> None:
     assert validate_drafted_pool_risk_policy({**base, "max_single_name_weight": 1.0}, profile="high")[0] is None
     assert validate_drafted_pool_risk_policy({**base, "min_cash_reserve_pct": None}, profile="high")[0] is None
     assert profile_outer_bounds({})["low"] == {"gross_limit": 2.0, "max_leverage": 2.0,
-                                               "max_single_name_weight": 0.2, "min_cash_reserve_pct": 0.1}
+                                               "max_single_name_weight": 0.2, "min_cash_reserve_pct": 0.1,
+                                               "drawdown_warn": 0.05, "drawdown_risk_off": 0.1}
+    # no engineering default is ever filled in for the ladder, whatever the profile
+    for profile in ("low", "high"):
+        assert validate_drafted_pool_risk_policy({k: v for k, v in base.items() if k != "drawdown_actions"},
+                                                 profile=profile) == (None, "risk_policy_draft_missing_limit:drawdown_actions")
+        assert validate_drafted_pool_risk_policy({**base, "drawdown_actions": {"warn": 0.04}},
+                                                 profile=profile)[1] == "risk_policy_draft_missing_limit:drawdown_actions"
     # exactly at the bound passes
     at = {**base, "gross_limit": 2.0, "net_limit": 1.0, "max_leverage": 2.0, "max_single_name_weight": 0.2,
           "min_cash_reserve_pct": 0.1}
@@ -339,3 +355,22 @@ def test_blueprint_limits_draft_values_explicit_omission_with_reason_and_outer_b
     res_exceeds_sector = draft_pool_risk_policy(bounded_inputs, turn_runner=_runner(GOOD))
     assert not res_exceeds_sector.ok and "outside_bounds:max_sector_exposure" in res_exceeds_sector.reason
 
+
+
+def test_prompt_states_the_drawdown_unit_and_a_unit_confused_draft_is_retried_once() -> None:
+    prompt = build_prompt(INPUTS)
+    assert "drawdown_actions" in prompt and "FRACTIONS of the pool's peak equity" in prompt
+    assert "0.05 = a 5% drawdown from peak; 5 is wrong" in prompt
+    assert "drawdown_risk_off at most 0.1 of peak equity" in prompt
+    calls: list = []
+    answers = iter([{**GOOD, "drawdown_actions": {"warn": 5, "risk_off": 10}}, GOOD])
+
+    def run(pid, prompt, **kwargs):
+        calls.append(prompt)
+        return SimpleNamespace(persona_id=RISK_PERSONA_ID, status="completed", decision=json.dumps(next(answers)),
+                               model="m", model_used="mu", provider="p", error=None)
+
+    result = draft_pool_risk_policy(INPUTS, turn_runner=run)
+    assert result.ok and len(calls) == 2
+    assert "drawdown_not_a_fraction" in calls[1]
+    assert result.policy["drawdown_actions"] == {"warn": 0.04, "risk_off": 0.08}

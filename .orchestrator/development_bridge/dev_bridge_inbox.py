@@ -1386,6 +1386,28 @@ def drain_task_packet_inbox(
                 receipt["status"] = "failed"
             else:
                 receipt["status"] = "dry_run" if dry_run else "processed"
+            if (
+                getattr(packet, "tool_capability_intake", None) is not None
+                or (
+                    isinstance(packet.model_extra, Mapping)
+                    and (
+                        "tool_capability_intake" in packet.model_extra
+                        or "toolCapabilityIntake" in packet.model_extra
+                    )
+                )
+            ):
+                from .persona_tool_gap_intake import project_receipt_from_drained_packet
+
+                projected_gap_receipt = project_receipt_from_drained_packet(
+                    packet,
+                    drain_status=str(receipt.get("status") or "failed"),
+                    task_ids=[rec.task_id for rec in result.task_records],
+                    replayed=bool(receipt.get("recoveredFromReplay")),
+                    reason="; ".join(result.errors)[:240] if result.errors else None,
+                    recorded_at=receipt["drainedAt"],
+                )
+                if projected_gap_receipt is not None:
+                    receipt["personaToolGapReceipt"] = projected_gap_receipt
         except Exception as exc:
             receipt["status"] = "error"
             receipt["error"] = str(exc)

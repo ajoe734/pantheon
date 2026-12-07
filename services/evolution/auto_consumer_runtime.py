@@ -10,11 +10,22 @@ from __future__ import annotations
 import os
 import hashlib
 import json
+import urllib.error
 from typing import Any, Callable, Mapping
 
 from services.evolution.auto_consumer import AutoConsumer, ConsumerReport, JsonlEvidenceSink
 from services.evolution.governed_execution_approval import GovernedExecutionApproval
 from services.evolution.governed_persona_lifecycle import Transport, urllib_transport
+from services.service_token_file import configured_service_token
+
+
+class PersonaBindingAttributionError(ValueError):
+    """Fail-closed error when authoritative Capital binding attribution cannot be verified."""
+
+    def __init__(self, reason: str, message: str, *, status_code: int = 422) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
 
 class HttpDecisionPort:
     def __init__(self, base_url: str, token: Callable[[], str | None], transport: Transport | None = None,
@@ -74,10 +85,12 @@ class PoolOwner:
 
     def call(self, owner, method, path, body=None, *, optional=False):
         base = self.env.get(f"AUTO_CONSUMER_{owner}_URL", "").rstrip("/")
-        token = self.env.get(f"AUTO_CONSUMER_{owner}_TOKEN", "")
         if owner == "GOVERNANCE":
             gate = method == "POST" and (path.endswith("/review") or path.endswith("/decide"))
-            token = self.env.get("AUTO_CONSUMER_GATE_TOKEN" if gate else "AUTO_CONSUMER_PROPOSER_TOKEN", "")
+            token = configured_service_token(
+                "AUTO_CONSUMER_GATE_TOKEN" if gate else "AUTO_CONSUMER_PROPOSER_TOKEN",
+                self.env,
+            )
         elif owner == "MEMORY":
             base = (
                 base
@@ -86,10 +99,12 @@ class PoolOwner:
                 or self.env.get("MEMORY_SVC_URL", "")
             ).rstrip("/")
             token = (
-                token
-                or self.env.get("PANTHEON_MEMORY_AUTH_TOKEN", "")
-                or self.env.get("RESEARCH_MEMORY_SERVICE_TOKEN", "")
+                configured_service_token("AUTO_CONSUMER_MEMORY_TOKEN", self.env)
+                or configured_service_token("PANTHEON_MEMORY_AUTH_TOKEN", self.env)
+                or configured_service_token("RESEARCH_MEMORY_SERVICE_TOKEN", self.env)
             )
+        else:
+            token = configured_service_token(f"AUTO_CONSUMER_{owner}_TOKEN", self.env)
         if not base or not token:
             raise RuntimeError(f"AUTO_CONSUMER_{owner}_URL and TOKEN are required")
         status, payload = self.send(method, base + path,
@@ -100,6 +115,152 @@ class PoolOwner:
         if status >= 400:
             raise RuntimeError(f"{owner} {method} {path} -> {status}")
         return payload
+
+    @classmethod
+    def has_capital_binding_reader(cls, env: Mapping[str, str] | None = None) -> bool:
+        """Return True when the existing Capital binding reader env/file boundary is configured."""
+        source = os.environ if env is None else env
+        return any(
+            str(source.get(key) or "").strip()
+            for key in (
+                "AUTO_CONSUMER_CAPITAL_URL",
+                "AUTO_CONSUMER_CAPITAL_TOKEN",
+                "AUTO_CONSUMER_CAPITAL_TOKEN_FILE",
+            )
+        )
+
+    def resolve_binding_persona(
+        self,
+        binding_id: str,
+        *,
+        tenant_id: str | None = None,
+        capital_pool_id: str | None = None,
+        expected_persona_id: str | None = None,
+        require_capital_pool: bool = True,
+    ) -> dict[str, str]:
+        """Resolve verified Persona attribution from the same-tenant Capital binding owner.
+
+        Calls the existing ``GET /api/bindings/{binding_id}`` route under the
+        configured ``AUTO_CONSUMER_CAPITAL_TOKEN(_FILE)`` boundary. Never infers
+        a Persona from the binding identifier string and fails closed on missing,
+        revoked, non-active, cross-tenant, wrong-pool, or conflicting rows.
+        """
+        from urllib.parse import quote
+
+        binding_key = str(binding_id or "").strip()
+        if not binding_key:
+            raise PersonaBindingAttributionError(
+                "missing_binding_id",
+                "persona_capital_binding_id is required for verified Persona attribution",
+                status_code=422,
+            )
+        expected_tenant = str(tenant_id if tenant_id is not None else self.tenant).strip()
+        if not expected_tenant or expected_tenant != self.tenant:
+            raise PersonaBindingAttributionError(
+                "binding_tenant_mismatch",
+                f"requested tenant {expected_tenant!r} does not match binding owner scope {self.tenant!r}",
+                status_code=422,
+            )
+        expected_pool = str(capital_pool_id or "").strip()
+        if require_capital_pool and not expected_pool:
+            raise PersonaBindingAttributionError(
+                "missing_capital_pool_id",
+                "capital_pool_id is required for verified Persona binding attribution",
+                status_code=422,
+            )
+
+        try:
+            row = self.call(
+                "CAPITAL",
+                "GET",
+                f"/api/bindings/{quote(binding_key, safe='')}",
+                optional=True,
+            )
+        except (RuntimeError, OSError, urllib.error.URLError, ValueError) as exc:
+            raise PersonaBindingAttributionError(
+                "binding_owner_unavailable",
+                f"Capital binding owner lookup failed for {binding_key!r}: {exc}",
+                status_code=503,
+            ) from exc
+
+        if row is None:
+            raise PersonaBindingAttributionError(
+                "binding_not_found",
+                f"PersonaCapitalBinding not found for binding_id={binding_key!r}",
+                status_code=422,
+            )
+        if not isinstance(row, Mapping):
+            raise PersonaBindingAttributionError(
+                "binding_payload_invalid",
+                f"Capital binding owner returned malformed payload for binding_id={binding_key!r}",
+                status_code=422,
+            )
+
+        actual_binding_id = str(row.get("binding_id") or "").strip()
+        if actual_binding_id != binding_key:
+            raise PersonaBindingAttributionError(
+                "binding_key_mismatch",
+                f"Capital binding key mismatch: expected {binding_key!r}, got {actual_binding_id!r}",
+                status_code=422,
+            )
+        actual_tenant_id = str(row.get("tenant_id") or "").strip()
+        if actual_tenant_id != expected_tenant:
+            raise PersonaBindingAttributionError(
+                "binding_tenant_mismatch",
+                f"Capital binding tenant mismatch for {binding_key!r}: expected {expected_tenant!r}, got {actual_tenant_id!r}",
+                status_code=422,
+            )
+        actual_pool_id = str(row.get("capital_pool_id") or "").strip()
+        if not actual_pool_id:
+            raise PersonaBindingAttributionError(
+                "binding_pool_missing",
+                f"Capital binding {binding_key!r} is missing capital_pool_id",
+                status_code=422,
+            )
+        if expected_pool and actual_pool_id != expected_pool:
+            raise PersonaBindingAttributionError(
+                "binding_pool_mismatch",
+                f"Capital binding pool mismatch for {binding_key!r}: expected {expected_pool!r}, got {actual_pool_id!r}",
+                status_code=422,
+            )
+
+        status = str(row.get("status") or "").strip().lower()
+        if status == "revoked":
+            raise PersonaBindingAttributionError(
+                "binding_revoked",
+                f"Capital binding {binding_key!r} is revoked and cannot attribute Persona",
+                status_code=422,
+            )
+        if status != "active":
+            raise PersonaBindingAttributionError(
+                "binding_not_active",
+                f"Capital binding {binding_key!r} status is {status!r}; only 'active' bindings can attribute Persona",
+                status_code=422,
+            )
+
+        verified_persona_id = str(row.get("persona_id") or "").strip()
+        if not verified_persona_id:
+            raise PersonaBindingAttributionError(
+                "binding_persona_missing",
+                f"Capital binding {binding_key!r} has no non-empty persona_id",
+                status_code=422,
+            )
+
+        claimed = str(expected_persona_id or "").strip()
+        if claimed and claimed != verified_persona_id:
+            raise PersonaBindingAttributionError(
+                "persona_attribution_conflict",
+                f"Conflicting Persona attribution for binding {binding_key!r}: claimed {claimed!r}, owner verified {verified_persona_id!r}",
+                status_code=409,
+            )
+
+        return {
+            "binding_id": actual_binding_id,
+            "tenant_id": actual_tenant_id,
+            "capital_pool_id": actual_pool_id,
+            "persona_id": verified_persona_id,
+            "status": status,
+        }
 
     def pool(self, pid):
         from urllib.parse import quote

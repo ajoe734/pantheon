@@ -1,0 +1,7 @@
+{
+  "fixture": "4 returned tickets x (8 issuing + 8 reviewer + 8 prior) refs; 2000 CJK reason",
+  "observe_bytes": 126881,
+  "case_bytes": 65521,
+  "prompt_bytes": 63725,
+  "consultation_reads": 8
+}

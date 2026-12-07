@@ -81,6 +81,13 @@ RATE_LIMIT_FALLBACK_WAIT_SECONDS = 60.0
 RATE_LIMIT_RESET_SLACK_SECONDS = 1.0
 FETCH_MAX_ATTEMPTS = 3
 FETCH_BACKOFF_SECONDS = 1.0
+TRANSIENT_TRANSPORT_ERRORS = (
+    http.client.HTTPException,
+    ConnectionError,
+    TimeoutError,
+    urllib.error.URLError,
+)
+RUN_DISCOVERY_LOOKBACK_SECONDS = 120
 
 
 def rate_limit_wait_seconds(
@@ -324,12 +331,7 @@ def fetch_url_json(
             if exc.code < 500:
                 raise
             last = exc
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            ConnectionError,
-            http.client.HTTPException,
-        ) as exc:
+        except TRANSIENT_TRANSPORT_ERRORS as exc:
             last = exc
         else:
             return json.loads(raw.decode("utf-8"))
@@ -733,12 +735,6 @@ class ExpectedRun:
 
 
 TRANSIENT_HTTP_STATUS_CODES = frozenset({502, 503, 504})
-TRANSIENT_TRANSPORT_ERRORS = (
-    http.client.RemoteDisconnected,
-    ConnectionResetError,
-    TimeoutError,
-    urllib.error.URLError,
-)
 GET_RETRY_MAX_ATTEMPTS = 4
 GET_RETRY_BASE_DELAY_SECONDS = 0.5
 
@@ -869,10 +865,17 @@ class GitHubClient:
                 f"GitHub API {method} {path} returned invalid JSON"
             ) from exc
 
-    def list_runs(self, workflow: str, *, branch: str = FRONTEND_BRANCH) -> list[dict[str, Any]]:
-        query = urllib.parse.urlencode(
-            {"branch": branch, "event": "workflow_dispatch", "per_page": 100}
-        )
+    def list_runs(
+        self, workflow: str, *, branch: str = FRONTEND_BRANCH,
+        created: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "branch": branch, "event": "workflow_dispatch", "per_page": 100,
+        }
+        if created is not None:
+            params["created"] = created
+        query = urllib.parse.urlencode(params)
+        print(f"GitHub workflow run listing: {workflow}?{query}", file=sys.stderr)
         payload = self.request(
             "GET",
             f"/repos/{self.repository}/actions/workflows/{workflow}/runs?{query}",
@@ -964,9 +967,15 @@ def dispatch_and_wait(
     poll_seconds: float,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
+    # Fix the lower bound before the baseline read so it covers both existing
+    # runs and the dispatch, including a small allowance for clock skew. Keep
+    # the page capacity to preserve detection of simultaneous matching runs.
+    created = ">=" + (
+        datetime.now(UTC) - timedelta(seconds=RUN_DISCOVERY_LOOKBACK_SECONDS)
+    ).isoformat(timespec="seconds").replace("+00:00", "Z")
     existing_ids = {
         run.get("id")
-        for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH)
+        for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH, created=created)
         if run.get("id")
     }
     # Workflow definitions are dispatched from the trusted execute-plans/dev
@@ -979,7 +988,7 @@ def dispatch_and_wait(
     while time.monotonic() < deadline:
         matches = [
             run
-            for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH)
+            for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH, created=created)
             if run.get("id") not in existing_ids
             and str(run.get("display_title") or "") == expected.title
         ]
@@ -1059,6 +1068,49 @@ def served_frontend_compatible(
     if issues:
         return False, "; ".join(issues)
     return True, "manifest states the served frontend is compatible with the candidate backend"
+
+
+def tolerate_unchanged_frontend_failure(
+    exc: "GateFailure",
+    *,
+    environment: str,
+    candidate_profile: str,
+    predecessor_fe_sha: str | None,
+    frontend_sha: str,
+    backend_sha: str,
+    served_manifest: dict[str, Any] | None,
+    compatibility_manifest_path: str | Path | None,
+    compatibility_manifest_sha256: str,
+) -> str:
+    """Return the compatibility reason when a dev failure may keep the backend.
+
+    Dev only: the frontend equals the one already served, the served frontend
+    deployment profile equals the candidate profile (a profile change is never
+    tolerated, so read-only and operator-live are treated alike) and the
+    compatibility manifest states the pair is compatible.  Otherwise raise the
+    original failure (or a not-tolerated error naming the reason).
+    """
+
+    if not (
+        environment == "dev"
+        and predecessor_fe_sha is not None
+        and predecessor_fe_sha == frontend_sha
+    ):
+        raise exc
+    served_profile = str((served_manifest or {}).get("profile") or "read-only")
+    if served_profile != candidate_profile:
+        raise ControllerError(
+            f"{exc}; not tolerated: served frontend profile {served_profile} != candidate profile {candidate_profile}"
+        ) from exc
+    compatible, reason = served_frontend_compatible(
+        compatibility_manifest_path,
+        manifest_sha256=compatibility_manifest_sha256,
+        backend_sha=backend_sha,
+        frontend_sha=frontend_sha,
+    )
+    if not compatible:
+        raise ControllerError(f"{exc}; not tolerated: {reason}") from exc
+    return reason
 
 
 def coordinate_release(
@@ -1191,22 +1243,17 @@ def coordinate_release(
             # the one the hosted stack already serves and the compatibility
             # manifest states it is compatible with this backend, a failure
             # is not evidence against the backend.  Anything else is rejected.
-            unchanged = (
-                environment == "dev"
-                and candidate_profile == "read-only"
-                and predecessor_fe_sha is not None
-                and predecessor_fe_sha == frontend_sha
-            )
-            if not unchanged:
-                raise
-            compatible, reason = served_frontend_compatible(
-                compatibility_manifest_path,
-                manifest_sha256=compatibility_manifest_sha256,
-                backend_sha=backend_sha,
+            reason = tolerate_unchanged_frontend_failure(
+                exc,
+                environment=environment,
+                candidate_profile=candidate_profile,
+                predecessor_fe_sha=predecessor_fe_sha,
                 frontend_sha=frontend_sha,
+                backend_sha=backend_sha,
+                served_manifest=(pre_dispatch_verification or {}).get("served_manifest"),
+                compatibility_manifest_path=compatibility_manifest_path,
+                compatibility_manifest_sha256=compatibility_manifest_sha256,
             )
-            if not compatible:
-                raise ControllerError(f"{exc}; not tolerated: {reason}") from exc
             try:
                 failed_names = client.failed_job_names(int(exc.run["id"]))
             except Exception:
@@ -1261,23 +1308,70 @@ def coordinate_release(
             # Workflow code may advance while the gate runs; the admitted payload
             # and authenticated gate artifact remain pinned to the original pair.
             controller_sha = client.get_ref("heads/dev")
-            deploy = dispatch_and_wait(
-                client,
-                expected=ExpectedRun(
-                    workflow=DEPLOY_WORKFLOW,
-                    title=deploy_title,
-                    head_sha=controller_sha,
-                    head_branch=FRONTEND_BRANCH,
-                ),
-                inputs=deploy_inputs,
-                timeout_seconds=deploy_timeout_seconds,
-                poll_seconds=poll_seconds,
-                sleep=sleep,
-            )
+            deploy_failed: GateFailure | None = None
+            try:
+                deploy = dispatch_and_wait(
+                    client,
+                    expected=ExpectedRun(
+                        workflow=DEPLOY_WORKFLOW,
+                        title=deploy_title,
+                        head_sha=controller_sha,
+                        head_branch=FRONTEND_BRANCH,
+                    ),
+                    inputs=deploy_inputs,
+                    timeout_seconds=deploy_timeout_seconds,
+                    poll_seconds=poll_seconds,
+                    sleep=sleep,
+                )
+            except GateFailure as exc:
+                # Dev, unchanged frontend: a failed frontend deploy that never
+                # reached its switch leaves the served pair untouched, so the
+                # healthy candidate backend is kept.  Failure during/after the
+                # switch (served pair moved) or any other case is rejected.
+                if not fe_base_url:
+                    raise
+                reason = tolerate_unchanged_frontend_failure(
+                    exc,
+                    environment=environment,
+                    candidate_profile=candidate_profile,
+                    predecessor_fe_sha=predecessor_fe_sha,
+                    frontend_sha=frontend_sha,
+                    backend_sha=backend_sha,
+                    served_manifest=(pre_dispatch_verification or {}).get("served_manifest"),
+                    compatibility_manifest_path=compatibility_manifest_path,
+                    compatibility_manifest_sha256=compatibility_manifest_sha256,
+                )
+                try:
+                    post_switch_verification = verify_served_identity(
+                        bff_base_url=bff_base_url,
+                        expected_candidate=candidate,
+                        fe_base_url=fe_base_url,
+                        fetch_fn=fetch_fn,
+                        expected_fe_sha=predecessor_fe_sha,
+                        expected_bff_manifest_sha=predecessor_bff_sha,
+                        require_pair_id=False,
+                    )
+                except ControllerError as verify_exc:
+                    raise exc from verify_exc
+                before_pair = (pre_dispatch_verification or {}).get("observed_pair_id")
+                if before_pair != post_switch_verification.get("observed_pair_id"):
+                    raise exc
+                try:
+                    failed_names = client.failed_job_names(int(exc.run["id"]))
+                except Exception:
+                    failed_names = []
+                gate_failure = {
+                    "failed_gates": failed_names or ["unknown"],
+                    "compatibility": reason,
+                }
+                deploy_failed = exc
+                deploy = exc.run
             deploy_run = deploy
+            if deploy_failed is not None:
+                gate_failure["frontend_deploy_run_id"] = str(deploy["id"])
 
             # 2. Post-switch verification: verify served FE, BFF, and pair identity after atomic deploy switch
-            if fe_base_url:
+            if fe_base_url and deploy_failed is None:
                 post_switch_verification = verify_served_identity(
                     bff_base_url=bff_base_url,
                     expected_candidate=candidate,
@@ -1344,6 +1438,14 @@ def coordinate_release(
                     "failed_gates": gate_failure["failed_gates"],
                     "gate_run_id": str(gate_run["id"]),
                     "compatibility": gate_failure["compatibility"],
+                    **(
+                        {
+                            "frontend_deploy_run_id": gate_failure["frontend_deploy_run_id"],
+                            "failed_frontend_deploy_jobs": gate_failure["failed_gates"],
+                        }
+                        if "frontend_deploy_run_id" in gate_failure
+                        else {}
+                    ),
                 }
             }
             if gate_failure is not None

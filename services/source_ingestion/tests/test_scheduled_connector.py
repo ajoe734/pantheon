@@ -2,18 +2,149 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import os
 import shutil
 import sys
 import tempfile
+import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from services.source_ingestion.scheduler import JsonlIngestScheduleStore
+
+
+_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS = 30.0
+
+
+def _is_within_dir(path: Any, root: Path) -> bool:
+    if path is None:
+        return False
+    try:
+        Path(path).resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _quiesce_runtime_for_tempdir(runtime: Any, tempdir: Path, errors: list[str]) -> None:
+    if runtime is None:
+        return
+    data_dir = getattr(runtime, "DATA_DIR", None)
+    if data_dir is not None and not _is_within_dir(data_dir, tempdir):
+        return
+
+    universe = getattr(runtime, "snapshot_universe", None)
+    if universe is not None:
+        stop_sweeps = getattr(universe, "stop_background_sweeps", None)
+        if callable(stop_sweeps):
+            atexit.unregister(stop_sweeps)
+            try:
+                stop_sweeps()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"snapshot_universe.stop_background_sweeps failed: {exc!r}")
+        sweep_thread = getattr(universe, "_sweep_thread", None)
+        if sweep_thread is not None and sweep_thread.is_alive():
+            errors.append(f"snapshot-universe-sweep thread still alive: {sweep_thread.name}")
+
+    queue = getattr(runtime, "distillation_job_queue", None)
+    integrity_thread = getattr(queue, "_integrity_thread", None)
+    if integrity_thread is not None:
+        integrity_thread.join(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+        if integrity_thread.is_alive():
+            errors.append(f"distillation-queue-quick-check thread still alive: {integrity_thread.name}")
+
+    snapshot_store = getattr(runtime, "latest_market_snapshot_store", None)
+    export_lock = getattr(snapshot_store, "_export_lock", None)
+    if export_lock is not None:
+        acquired = export_lock.acquire(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+        if acquired:
+            export_lock.release()
+        else:
+            errors.append("latest_market_snapshot_store export thread still active")
+
+    evidence_repo = getattr(runtime, "evidence_repository", None)
+    close_repo = getattr(evidence_repo, "close", None)
+    if callable(close_repo):
+        try:
+            close_repo()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"evidence_repository.close failed: {exc!r}")
+
+    try:
+        from services.source_ingestion.runtime import register_instrument_authority_summary
+
+        storage_root = getattr(runtime, "MARKET_DATA_STORAGE_ROOT", None)
+        if storage_root is not None:
+            register_instrument_authority_summary(storage_root, None)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from services.source_ingestion.security_listing import hosted_listing, set_hosted_listing
+
+        if hosted_listing() is getattr(runtime, "hosted_listing", None):
+            set_hosted_listing(None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _quiesce_tempdir_threads(tempdir: Path, errors: list[str]) -> None:
+    """Stop and join any fixture-owned daemon threads still targeting ``tempdir``.
+
+    Covers setup interruptions inside ``SourceIngestionRuntime.__init__`` / ``create_app``
+    (before ``module.runtime`` is returned) and tests that call ``importlib.reload(module)``
+    more than once.
+    """
+    current = threading.current_thread()
+    for thread in list(threading.enumerate()):
+        if thread is current or not thread.is_alive():
+            continue
+        target = getattr(thread, "_target", None)
+        if target is None:
+            continue
+        if thread.name == "distillation-queue-quick-check":
+            owner = getattr(target, "__self__", None)
+            if _is_within_dir(getattr(owner, "path", None), tempdir):
+                thread.join(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+                if thread.is_alive():
+                    errors.append(f"orphaned distillation-queue-quick-check thread still alive: {thread.name}")
+        elif thread.name == "snapshot-universe-sweep":
+            for cell in getattr(target, "__closure__", None) or ():
+                try:
+                    value = cell.cell_contents
+                except ValueError:
+                    continue
+                if isinstance(value, weakref.ReferenceType):
+                    universe = value()
+                    if universe is not None and _is_within_dir(getattr(universe, "state_path", None), tempdir):
+                        stop_sweeps = getattr(universe, "stop_background_sweeps", None)
+                        if callable(stop_sweeps):
+                            atexit.unregister(stop_sweeps)
+                            try:
+                                stop_sweeps()
+                            except Exception as exc:  # noqa: BLE001
+                                errors.append(f"orphaned snapshot_universe.stop_background_sweeps failed: {exc!r}")
+                        if thread.is_alive():
+                            errors.append(f"orphaned snapshot-universe-sweep thread still alive: {thread.name}")
+                        break
+        elif thread.name == "snapshot-compat-export":
+            owner = getattr(target, "__self__", None)
+            if _is_within_dir(getattr(owner, "path", None), tempdir):
+                thread.join(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+                if thread.is_alive():
+                    errors.append(f"orphaned snapshot-compat-export thread still alive: {thread.name}")
+        elif thread.name == "daily-bars-completion":
+            owner = getattr(target, "__self__", None)
+            if _is_within_dir(getattr(owner, "root", None), tempdir):
+                thread.join(timeout=_TEARDOWN_THREAD_JOIN_TIMEOUT_SECONDS)
+                if thread.is_alive():
+                    errors.append(f"orphaned daily-bars-completion thread still alive: {thread.name}")
 
 
 def _read_headers(tenant: str = "tenant-a") -> dict[str, str]:
@@ -29,6 +160,7 @@ def _read_headers(tenant: str = "tenant-a") -> dict[str, str]:
 @pytest.fixture()
 def client():
     tempdir = tempfile.mkdtemp(prefix="source_ingest_scheduled_")
+    tempdir_path = Path(tempdir)
     env_backup = {
         "SOURCE_INGEST_DATA_DIR": os.environ.get("SOURCE_INGEST_DATA_DIR"),
         "SOURCE_INGEST_MAX_RECORDS": os.environ.get("SOURCE_INGEST_MAX_RECORDS"),
@@ -37,26 +169,56 @@ def client():
         "SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS": os.environ.get("SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS"),
         "PANTHEON_RUNTIME_JWT_SECRET": os.environ.get("PANTHEON_RUNTIME_JWT_SECRET"),
     }
-    os.environ["SOURCE_INGEST_DATA_DIR"] = tempdir
-    os.environ["SOURCE_INGEST_MAX_RECORDS"] = "10"
-    os.environ["SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY"] = "1"
-    os.environ["SOURCE_INGEST_FRONTIER_MAX_ATTEMPTS"] = "2"
-    os.environ["SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS"] = "300"
-    os.environ["PANTHEON_RUNTIME_JWT_SECRET"] = "source-test-secret"
-
-    sys.modules.pop("services.source_ingestion.main", None)
-    module = importlib.import_module("services.source_ingestion.main")
-    module = importlib.reload(module)
+    module: Any = None
+    initial_runtime: Any = None
+    test_client: TestClient | None = None
 
     try:
-        yield TestClient(module.app, headers=_read_headers()), Path(tempdir), module
+        os.environ["SOURCE_INGEST_DATA_DIR"] = tempdir
+        os.environ["SOURCE_INGEST_MAX_RECORDS"] = "10"
+        os.environ["SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY"] = "1"
+        os.environ["SOURCE_INGEST_FRONTIER_MAX_ATTEMPTS"] = "2"
+        os.environ["SOURCE_INGEST_FRONTIER_BACKOFF_SECONDS"] = "300"
+        os.environ["PANTHEON_RUNTIME_JWT_SECRET"] = "source-test-secret"
+
+        sys.modules.pop("services.source_ingestion.main", None)
+        module = importlib.import_module("services.source_ingestion.main")
+        initial_runtime = getattr(module, "runtime", None)
+        test_client = TestClient(module.app, headers=_read_headers())
+        yield test_client, tempdir_path, module
     finally:
-        shutil.rmtree(tempdir, ignore_errors=True)
-        for key, value in env_backup.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        cleanup_errors: list[str] = []
+        try:
+            if test_client is not None:
+                try:
+                    test_client.close()
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_errors.append(f"TestClient.close failed: {exc!r}")
+
+            runtimes: list[Any] = []
+            seen_runtime_ids: set[int] = set()
+            for candidate in (initial_runtime, getattr(module, "runtime", None)):
+                if candidate is not None and id(candidate) not in seen_runtime_ids:
+                    seen_runtime_ids.add(id(candidate))
+                    runtimes.append(candidate)
+            for runtime in runtimes:
+                _quiesce_runtime_for_tempdir(runtime, tempdir_path, cleanup_errors)
+
+            _quiesce_tempdir_threads(tempdir_path, cleanup_errors)
+
+            if tempdir_path.exists():
+                shutil.rmtree(tempdir_path)
+
+            if cleanup_errors:
+                raise RuntimeError(
+                    f"client fixture teardown failed for {tempdir_path}: {'; '.join(cleanup_errors)}"
+                )
+        finally:
+            for key, value in env_backup.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 def _connector(**overrides):
@@ -859,9 +1021,11 @@ def test_replay_failed_entry_can_be_retried_to_terminal_recovery(client) -> None
     assert first_replay.status_code == 200, first_replay.text
     assert first_replay.json()["summary"]["failed"] == 1
     after_failure = test_client.get("/api/source-ingest/dlq").json()
-    assert after_failure["unresolved_count"] == 2
+    # Same starting watermark/error remains one unresolved failure even when
+    # an explicit replay fails; replay status transitions still persist.
+    assert after_failure["unresolved_count"] == 1
     assert after_failure["status_counts"]["replay_failed"] == 1
-    assert after_failure["status_counts"]["pending"] == 1
+    assert after_failure["status_counts"]["pending"] == 0
 
     second_replay = test_client.post(
         "/api/source-ingest/dlq/replay",
@@ -869,10 +1033,10 @@ def test_replay_failed_entry_can_be_retried_to_terminal_recovery(client) -> None
     )
     assert second_replay.status_code == 200, second_replay.text
     assert second_replay.json()["summary"]["applied"] == 1
-    assert second_replay.json()["summary"]["correlated_resolution_count"] == 2
+    assert second_replay.json()["summary"]["correlated_resolution_count"] == 1
     terminal = test_client.get("/api/source-ingest/dlq").json()
     assert terminal["unresolved_count"] == 0
-    assert terminal["status_counts"]["replayed"] == 2
+    assert terminal["status_counts"]["replayed"] == 1
 
 
 def test_completed_frontier_sweep_repairs_crash_before_dlq_resolution(
@@ -2031,11 +2195,28 @@ def _admission_bundle_files(source_ids, *, item_counts=None):
         base = f"bundles/{cid}/{date}/{run_id}"
         manifest_items, rows = [], []
         for n, item_id in enumerate(f"i{n:03d}" for n in range((item_counts or {}).get(source_id, 2))):
-            body = f"<html>{cid} {item_id}</html>".encode()
+            is_corp_action = stype == "market" and collector["dataset"] == "tw_corporate_action"
+            if is_corp_action:
+                symbol, eff = f"23{30 + n}", f"2024-11-{12 + n:02d}"
+                item_url = (
+                    f"https://www.twse.com.tw/rwd/zh/split/TWTCAU"
+                    f"?startDate=202411{12 + n:02d}&endDate=202411{12 + n:02d}&response=json"
+                )
+                body = json.dumps(
+                    {"stat": "OK", "data": [[f"113/11/{12 + n:02d}", symbol, f"Stock {n}", "分割",
+                                             f"{100.0 + n:.2f}", f"{(100.0 + n) / 2.0:.2f}"]]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                ext = "json"
+            else:
+                item_url = f"https://example.test/{cid}/{item_id}"
+                body = f"<html>{cid} {item_id}</html>".encode()
+                ext = "html"
             sha = hashlib.sha256(body).hexdigest()
-            manifest_items.append({"item_id": item_id, "url": f"https://example.test/{cid}/{item_id}", "http_status": 200,
-                                   "content_sha256": sha, "raw_path": f"raw/{sha}.html", "bytes": len(body)})
-            row = {"id": item_id, "url": f"https://example.test/{cid}/{item_id}", "fetched_at": "2026-11-10T02:00:00Z",
+            raw_path = f"raw/{sha}.{ext}"
+            manifest_items.append({"item_id": item_id, "url": item_url, "http_status": 200,
+                                   "content_sha256": sha, "raw_path": raw_path, "bytes": len(body)})
+            row = {"id": item_id, "url": item_url, "fetched_at": "2026-11-10T02:00:00Z",
                    "text": f"text {cid} {item_id}", "lang": "zh-TW", "title": f"t {item_id}", "metrics": {"likes": 1}}
             if stype == "market" and collector["dataset"] == "tw_index_daily":
                 # Index rows are keyed by index name (no symbol); the TAIEX history source emits its own row dataset.
@@ -2049,6 +2230,18 @@ def _admission_bundle_files(source_ids, *, item_counts=None):
                     row.update(is_closed=True, holiday_name=f"holiday {n}")
                 else:
                     row.update(symbol=f"23{30 + n}", suspended_date=f"2024-11-{12 + n}")
+            elif is_corp_action:
+                # SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202: valid corporate-action observation with matching raw digest and official provenance.
+                row.update(
+                    dataset="tw_corporate_action", venue="TWSE", exchange="TWSE", symbol=symbol,
+                    action_type="split", effective_date=eff, trade_date=eff,
+                    action_id=f"TWSE:{symbol}:split:{eff}", published_at="2026-11-10T01:00:00Z",
+                    halt_start=f"2024-11-{10 + n:02d}", halt_end_inclusive=f"2024-11-{11 + n:02d}", resume_date=eff,
+                    previous_close=100.0 + n, reference_price=(100.0 + n) / 2.0,
+                    ratio_as_published="1:2", price_factor=0.5, quantity_factor=2.0, adjustment_eligible=True,
+                    api_endpoint=item_url, response_sha256=sha,
+                    provenance=[{"endpoint": item_url, "response_sha256": sha}],
+                )
             elif stype == "market":
                 row.update(symbol=f"23{30 + n}", trade_date=f"2024-11-{12 + n}", close=100.0 + n, dataset=collector["dataset"])
             else:
@@ -2056,7 +2249,7 @@ def _admission_bundle_files(source_ids, *, item_counts=None):
             if stype == "social":
                 row["hashed_author"] = "hmac-abc"
             rows.append(row)
-            files[f"{base}/raw/{sha}.html"] = body
+            files[f"{base}/{raw_path}"] = body
         manifest = {
             "schema_version": "collector_bundle.v1", "source_id": cid, "run_id": run_id, "collector_version": "1.0.0",
             "started_at": "2026-11-10T02:00:00Z", "finished_at": finished, "fetch_policy_hash": "fph",
@@ -2958,6 +3151,259 @@ def test_host_offering_readback_skips_without_failure_or_dlq_and_recovers(steady
     selected, resumed = _steady_step(_steady_reconcile([source]))
     assert selected == [source] and resumed["summary"]["total_failed"] == 0
     assert resumed["ran"][0]["receipt"]["normalized_count"] == 2
+
+
+def test_not_installed_collector_source_makes_zero_frontiers_and_dlq_then_readmits(steady_stack, monkeypatch):
+    import json
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+
+    http, module, _ = steady_stack
+    spec = _INTAKE_SIZES[2]
+    source = spec[0]
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"], count=2)
+    full_index = files["bundles/index.json"]
+    full_status = json.loads(files["status.json"])
+
+    files["bundles/index.json"] = json.dumps({"bundles": []}).encode()
+    files["status.json"] = json.dumps(
+        {
+            "collector_version": "1.0.0",
+            "sources": {
+                "collector-other-installed": {
+                    "status": "complete",
+                    "offered": True,
+                    "offered_reason": None,
+                }
+            },
+        }
+    ).encode()
+
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(source)).status_code == 201
+    assert http.put(
+        f"/api/source-ingest/connectors/{source}/schedule",
+        json={"enabled": True, "interval_seconds": 86400},
+    ).status_code == 200
+
+    actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    item = next(i for i in actual["connectors"] if i["connector_id"] == source)
+    assert item["collector_offering"] == {"offered": False, "reason": "collector_source_not_installed"}
+    assert item["freshness"]["status"] == "never_ingested"
+    assert item["source_health"] is None
+    assert cw.select_collector_pull_connectors(actual, _steady_reconcile([source])) == []
+
+    for _ in range(3):
+        sweep = http.post("/api/source-ingest/run-scheduled")
+        assert sweep.status_code == 200, sweep.text
+        body = sweep.json()
+        assert body["summary"]["total_enqueued"] == 0
+        assert body["summary"]["total_ran"] == 0
+        assert body["summary"]["total_failed"] == 0
+        assert source in body["skipped"]
+        tick = cw.run_schedule_tick(
+            api_url="http://source-ingest.test:8097",
+            max_concurrency=1,
+            exclusive_connector_ids=[source],
+            force_connector_ids=[],
+            controller_token=module.runtime.controller_token,
+        )
+        assert tick["summary"]["total_enqueued"] == 0
+        assert tick["summary"]["total_ran"] == 0
+        assert tick["summary"]["total_failed"] == 0
+
+    assert module.runtime.store.list_frontier() == []
+    assert module.runtime.store.list_runs() == []
+    assert module.runtime.store.list_receipts() == []
+    assert module.runtime.dead_letter_queue.entries() == []
+    assert module.runtime.source_health_store.get(source) is None
+
+    # Direct/manual pull retains the fail-closed empty-outcome rule.
+    with pytest.raises(SourceEvidenceError, match="collector empty outcome is not verified no-new-data:.*collector_status_missing_source"):
+        module.runtime.configured_fetcher.fetch_batch(source, None, trace_id="manual-direct-pull")
+
+    # Adding the source to status.json re-admits it on the next snapshot without a restart.
+    files["bundles/index.json"] = full_index
+    files["status.json"] = json.dumps(full_status).encode()
+    resumed_actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    resumed_item = next(i for i in resumed_actual["connectors"] if i["connector_id"] == source)
+    assert resumed_item["collector_offering"] == {"offered": True, "reason": None}
+    selected, resumed = _steady_step(_steady_reconcile([source]))
+    assert selected == [source]
+    assert resumed["summary"]["total_failed"] == 0
+    assert resumed["ran"][0]["receipt"]["normalized_count"] == 2
+
+
+@pytest.mark.parametrize("prior_state", ["watermark", "completed_receipt", "fetch_request_cursor", "fetch_state_cursor"])
+def test_missing_collector_source_after_prior_consumption_still_fails_closed(steady_stack, monkeypatch, prior_state):
+    import json
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.scheduler import IngestReceipt, SourceWatermark
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+
+    http, module, _ = steady_stack
+    spec = _INTAKE_SIZES[2]
+    source = spec[0]
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"], count=2)
+    files["bundles/index.json"] = json.dumps({"bundles": []}).encode()
+    files["status.json"] = json.dumps(
+        {"sources": {"collector-other-installed": {"status": "complete", "offered": True, "offered_reason": None}}}
+    ).encode()
+
+    cfg_payload = _intake_config(source)
+    if prior_state == "fetch_request_cursor":
+        cfg_payload["fetch"] = {
+            **cfg_payload["fetch"],
+            "request": {**cfg_payload["fetch"].get("request", {}), "cursor": "2024-11-12T00:00:00Z#run1"},
+        }
+    assert http.post("/api/source-ingest/connectors", json=cfg_payload).status_code == 201
+    assert http.put(
+        f"/api/source-ingest/connectors/{source}/schedule",
+        json={"enabled": True, "interval_seconds": 86400},
+    ).status_code == 200
+
+    if prior_state == "watermark":
+        module.runtime.store.update_watermark(
+            SourceWatermark(
+                connector_id=source,
+                source_type="market",
+                value="2024-11-12T00:00:00Z#run1",
+                updated_at="2020-01-01T00:00:00Z",
+                last_ingest_run_id="ingest-prior-wm",
+            )
+        )
+    elif prior_state == "completed_receipt":
+        module.runtime.store.upsert_receipt(
+            IngestReceipt(
+                ingest_run_id="ingest-prior-completed",
+                connector_id=source,
+                status="completed",
+                trigger_type="scheduled",
+                trace_id="trace-prior",
+                started_at="2020-01-01T00:00:00Z",
+                finished_at="2020-01-01T00:00:05Z",
+                created_at="2020-01-01T00:00:05Z",
+                source_timestamp="2020-01-01T00:00:00Z",
+                source_timestamp_status="valid",
+                raw_count=1,
+                normalized_count=1,
+                rejected_count=0,
+                watermark=None,
+                evidence_refs={},
+            )
+        )
+    elif prior_state == "fetch_state_cursor":
+        module.runtime.connector_store.record_fetch_attempt(
+            source,
+            success=False,
+            error="prior partial",
+            collector_outcome={"next_cursor": "2024-11-12T00:00:00Z#run1"},
+        )
+
+    actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    item = next(i for i in actual["connectors"] if i["connector_id"] == source)
+    assert item["collector_offering"] == {"offered": None, "reason": "collector_offering_unverified"}
+    assert cw.select_collector_pull_connectors(actual, _steady_reconcile([source])) == [source]
+
+    sweep = http.post("/api/source-ingest/run-scheduled")
+    assert sweep.status_code == 200, sweep.text
+    body = sweep.json()
+    assert body["summary"]["total_enqueued"] == 1
+    assert body["summary"]["total_failed"] == 1
+    assert "collector_status_missing_source" in body["failed"][0]["error"]
+    assert len(module.runtime.store.list_frontier()) == 1
+    assert len(module.runtime.dead_letter_queue.entries()) == 1
+
+
+@pytest.mark.parametrize("bad_status", ["missing_file", "invalid_json", "missing_sources_key", "entry_without_offered"])
+def test_unreadable_or_malformed_collector_status_still_fails_closed(steady_stack, monkeypatch, bad_status):
+    import json
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+
+    http, module, _ = steady_stack
+    spec = _INTAKE_SIZES[2]
+    source = spec[0]
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"], count=2)
+    files["bundles/index.json"] = json.dumps({"bundles": []}).encode()
+    if bad_status == "missing_file":
+        files.pop("status.json", None)
+    elif bad_status == "invalid_json":
+        files["status.json"] = b"{not-json"
+    elif bad_status == "missing_sources_key":
+        files["status.json"] = json.dumps({"collector_version": "1.0.0"}).encode()
+    elif bad_status == "entry_without_offered":
+        files["status.json"] = json.dumps({"sources": {source: {"status": "ok"}}}).encode()
+
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(source)).status_code == 201
+    assert http.put(
+        f"/api/source-ingest/connectors/{source}/schedule",
+        json={"enabled": True, "interval_seconds": 86400},
+    ).status_code == 200
+
+    actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    item = next(i for i in actual["connectors"] if i["connector_id"] == source)
+    assert item["collector_offering"] == {"offered": None, "reason": "collector_offering_unverified"}
+    assert cw.select_collector_pull_connectors(actual, _steady_reconcile([source])) == [source]
+
+    sweep = http.post("/api/source-ingest/run-scheduled")
+    assert sweep.status_code == 200, sweep.text
+    body = sweep.json()
+    assert body["summary"]["total_enqueued"] == 1
+    assert body["summary"]["total_failed"] == 1
+    assert len(module.runtime.store.list_frontier()) == 1
+    assert len(module.runtime.dead_letter_queue.entries()) == 1
+
+
+def test_not_installed_collector_with_prior_failed_attempts_only_stops_growth_and_keeps_accumulated_dlq(
+    steady_stack, monkeypatch
+):
+    import json
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+
+    http, module, _ = steady_stack
+    spec = _INTAKE_SIZES[2]
+    source = spec[0]
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"], count=2)
+    files["bundles/index.json"] = json.dumps({"bundles": []}).encode()
+    # First sweep with unreadable status produces one failed frontier and one accumulated DLQ entry.
+    files.pop("status.json", None)
+
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(source)).status_code == 201
+    assert http.put(
+        f"/api/source-ingest/connectors/{source}/schedule",
+        json={"enabled": True, "interval_seconds": 86400},
+    ).status_code == 200
+
+    initial = http.post("/api/source-ingest/run-scheduled")
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["summary"]["total_failed"] == 1
+    frontiers_before = len(module.runtime.store.list_frontier())
+    runs_before = len(module.runtime.store.list_runs())
+    dlq_before = len(module.runtime.dead_letter_queue.entries())
+    assert frontiers_before == 1 and runs_before == 1 and dlq_before == 1
+
+    # Once status.json is readable without the source (and still no watermark/completed receipt),
+    # further sweeps create zero new frontiers/runs/DLQ while leaving accumulated rows untouched.
+    files["status.json"] = json.dumps(
+        {"sources": {"collector-other-installed": {"status": "complete", "offered": True, "offered_reason": None}}}
+    ).encode()
+    actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    item = next(i for i in actual["connectors"] if i["connector_id"] == source)
+    assert item["collector_offering"] == {"offered": False, "reason": "collector_source_not_installed"}
+    assert item["source_health"]["status"] == "failed"
+
+    for _ in range(3):
+        sweep = http.post("/api/source-ingest/run-scheduled")
+        assert sweep.status_code == 200, sweep.text
+        assert sweep.json()["summary"]["total_enqueued"] == 0
+        assert sweep.json()["summary"]["total_ran"] == 0
+        assert sweep.json()["summary"]["total_failed"] == 0
+
+    assert len(module.runtime.store.list_frontier()) == frontiers_before
+    assert len(module.runtime.store.list_runs()) == runs_before
+    assert len(module.runtime.dead_letter_queue.entries()) == dlq_before
 
 
 def test_real_controller_real_size_backfill_fits_timeout_and_shared_48h_budget(steady_stack, monkeypatch, tmp_path):

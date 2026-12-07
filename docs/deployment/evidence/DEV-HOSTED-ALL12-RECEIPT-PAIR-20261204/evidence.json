@@ -1,0 +1,347 @@
+{
+  "task_id": "DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204",
+  "title": "Bind original hosted all-12 receipts to exact pair and loop set",
+  "register_class": "RC1",
+  "work_package": "WP1.2",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery_state": "source_ready_for_review",
+  "hosted_acceptance_note": "Source fix and synthetic regressions only. Real exact-pair 12-loop hosted chain execution remains with the deployment coordinator; this worker executed zero hosted phases, VM/SSH actions, provider calls, credentials, approvals, releases, cleanups, or capital actions.",
+  "follow_up_of": [
+    "HOSTED-ALL12-STIMULUS-PHASES-20261023 (#6743)",
+    "HOSTED-ALL12-WORKFLOW-INTEGRATION-20261023 (#6748)",
+    "DEV-DEPLOY-ACCEPTANCE-STAGE-20261117 (#7531)"
+  ],
+  "source_baseline": {
+    "target_branch": "origin/dev",
+    "base_commit_sha": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+    "merge_commit_sha": "e1f30149d297987fbff4c0a6620e1cddd7818d26",
+    "prior_approved_head_sha": "fc6b3b20c54f56c8ad8a813c5b0a5a956cca6ab5",
+    "prior_approved_base_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
+    "prior_harness_blob": "bb25fa2b11a4f8e73a289eae70dc32a4766f5c1a",
+    "updated_harness_blob": "debcd6acdb3e6ca3ed5c01ecf5e38cd722397a90",
+    "updated_workflow_blob": "37f9f5b7ce64d9dc24f08682104aa12ba5a47bd1",
+    "updated_storage_manifest_blob": "3c6fb9f30f1c6ed96139e4e088cc9ff8dd67a2a0"
+  },
+  "review": {
+    "status": "pending",
+    "manifest_role": "owner evidence for independent exact-head review by Codex on PR #8425 after DEC04_8425_RESUME_AFTER_AGORA_CI_FIX: clean normal merge of current origin/dev (3e3795c610c0f691399ecfef6e462b2076b4b4ae, which merged PR #8444 CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204 head 8fb5e1c7efcec50a810d09fddddc5bb290a344ab at 2026-12-04T15:30:38Z after exact-head Branch CI 47358198629 passed shard 0 440/0 and Agora module 13/0) via merge commit e1f30149d297987fbff4c0a6620e1cddd7818d26, and full bounded revalidation while preserving byte-identical harness, workflow, storage-manifest, and problem-register scope",
+    "prior_exact_approval_history": {
+      "latest_prior_approval": {
+        "reviewer": "Codex",
+        "pr_number": 8425,
+        "approved_head_sha": "fc6b3b20c54f56c8ad8a813c5b0a5a956cca6ab5",
+        "frozen_base_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
+        "evidence_blob_sha": "505696821d3c20835a81bff926f5d5041c39d891",
+        "resume_marker": "DEC04_8425_RESUME_AFTER_AGORA_CI_FIX",
+        "return_reason": "Unrelated deterministic origin/dev CI-red in Test sweep (shard 0): PR #8425 CI run 47355111037 job 145120518693 (439 passed / 1 failed) passed all task tests and failed solely on services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py (2 hardcoded 2026-11-27 fixture-clock failures crossing 7-day purge on 2026-12-04). Fixed independently by CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204 (PR #8444 head 8fb5e1c7efcec50a810d09fddddc5bb290a344ab, merged to dev as 3e3795c610c0f691399ecfef6e462b2076b4b4ae). Merged current origin/dev (3e3795c610c0f691399ecfef6e462b2076b4b4ae) cleanly (e1f30149d297987fbff4c0a6620e1cddd7818d26) without rewriting published history; harness, workflow, storage-manifest, and problem-register scope remain byte-identical.",
+        "historical_note": "Retained as historical record only; prior approval does not carry to a changed head, so this new head requires fresh independent Codex approval and green required CI."
+      },
+      "earlier_codex_approval": {
+        "reviewer": "Codex",
+        "pr_number": 8425,
+        "approved_head_sha": "188b316e33aaa630eff2e37b7c01514bf8422613",
+        "frozen_base_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
+        "evidence_blob_sha": "be6196db9e940a710bd6e0a4adc0a26a56a2c5c6",
+        "return_reason": "Auto-integrator source-owned return (ci-red): PR #8425 CI run 47298984907 job 144930119666 (Service suites (misc)) failed unchanged registry benchmark services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families (63.9% vs >=70% CPU reduction; PR touches zero registry files). Merged current origin/dev (9a93a991e35404be1baeb18b7304736506ed10e5) cleanly (a00a1cc0693f880e341374d96d189207ecbf7046) to publish a fresh head and trigger a new CI run; harness, workflow, and storage-manifest blobs remain byte-identical.",
+        "historical_note": "Retained as historical record only; superseded by later exact-head merges."
+      },
+      "earlier_codex2_approval": {
+        "reviewer": "Codex2",
+        "pr_number": 8425,
+        "approved_head_sha": "09d3d4c32360153a5dbe38af660110b6320c166e",
+        "frozen_base_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
+        "evidence_blob_sha": "fef06691009f384f49501d15af4fc85e96779647",
+        "conflict_reopen_marker": "DEC04_8425_STORAGE_MANIFEST_MERGE_CONFLICT",
+        "owner_resume_marker": "DEC04_8425_MANIFEST_CONFLICT_OWNER_RESUME",
+        "resolution": "Merged current protected origin/dev (b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8) normally into published branch without rewriting published history; resolved only docs/operations/storage-manifest.json runtime_budgets by retaining both 'Telemetry durable paper account history read-failure diagnostic emitter & rate-limit state' (TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204) and 'Hosted all-12 causal-chain segment artifacts, runner temp, and VM scratch (hosted-all12-chain-phase)' (DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204) under their original IDs. docs/operations/problem-register.md merged cleanly; harness and workflow blobs are byte-identical to 09d3d4c32360153a5dbe38af660110b6320c166e."
+      }
+    },
+    "addressed_review_findings": {
+      "prior_reopened_head_round1": "0a6e548a7a5c2029d2667363929aab93f4f63561",
+      "prior_reopened_head_round2": "b61ee2f940fbc0712b3143474a9976f6bc23fced",
+      "prior_reopened_head_round3": "cffb3dafa868d0c9420d7c7773bd24b7da82d657",
+      "prior_reopened_head_round4": "788b878f0b9ee7357244279a24f5bf568c034cd1",
+      "codex2_p1_missing_historical_phase_provenance": {
+        "defect": "HostedChainRunner.__init__ restamped current accepted_identity onto prior phases lacking accepted_identity, and _validate_prior_pair_identity skipped phases without accepted_identity, allowing A-D all missing identities or only-D identified to pass E_close and segment-result.json.",
+        "fix": "Removed phase restamping in HostedChainRunner.__init__; enforced explicit valid per-phase accepted_identity matching current_identity on every prior phase in _validate_prior_pair_identity and nonprod-deploy.yml Fetch prior segment receipt hint; enforced all 5 completed phases carry exact matching accepted_identity in nonprod-deploy.yml segment-result.json; preserved proven same-pair pause/resume and safe 3-write owner-verified E_close cleanup without claim."
+      },
+      "dec04_p1_emitted_receipt_retry_loses_loop_set_errors": {
+        "defect": "With 12 canonical loops plus 1 duplicate, first E_close denied all12 and recorded loop_set_errors, but emitted 12 normalized canonical loops; feeding that emitted receipt into a second E_close dropped loop_set_errors and falsely reported all12_passed=true, all12_claim_allowed=true, and all12_natural=true.",
+        "fix": "Added HostedChainRunner._load_prior_loop_errors to propagate prior hosted.loop_set_errors across retries (and reject tainted prior receipts in progression), propagated prior pair_identity_verified=false / pair_identity_mismatch in _validate_prior_pair_identity, and enforced empty/absent loop_set_errors in nonprod-deploy.yml Fetch and segment-result.json. Legitimate retry of a valid paused 12-loop E_close still passes."
+      },
+      "dec04_p2_malformed_unhashable_deployment_state_typeerror": {
+        "defect": "Prior accepted-identity carrying an array (or dict) for deployment_state raised TypeError: unhashable type: 'list' during set membership check before E_close verified cleanup or receipt emission.",
+        "fix": "Added strict isinstance(..., str) guards before membership/equality checks in _parse_accepted_pair and all nonprod-deploy.yml pair parsers plus defensive Mapping/dict guards on E_close, ensuring malformed identity denies the claim cleanly while executing all 3 owner-verified cleanup writes and writing the receipt."
+      },
+      "dec04_reopen_qualifying_loop_receipt_shape": {
+        "evidence_ref": "/tmp/pantheon-delivery-audit-20261201/root60-original-delivery.vaCbtYbd/8425-b61-imported-loop-shape-exact.json",
+        "defect": "Same-pair same-chain fixture E_close and exact workflow final classifier reported natural 12/12 with (a) all 12 rows containing only loop_id, (b) one missing next_receipt, or (c) one empty authority_readback because _load_prior_loops, _loop_set_problems, and nonprod-deploy.yml only checked canonical loop_id membership and uniqueness without verifying the existing _normalize_case loop receipt shape.",
+        "fix": "Added validate_normalized_loop_receipt and qualify_hosted_loop_receipts reusing the exact _normalize_case receipt shape (canonical loop_id, non-empty string domain, non-empty string or object trigger and terminal_output, and non-empty object authority_readback, next_receipt, and owner_observation), enforced at predecessor admission, HostedChainRunner E_close, and workflow final classification."
+      },
+      "dec04_8425_shared_qualification_review_p2": {
+        "defect": "nonprod-deploy.yml hard-coded two canonical-loop inventories and two AST-identical qualifying_loop_errors implementations (plus duplicate pair parsing and phase tuples) while test_stimulus_cross_loop_deployed_e2e.py separately owned CANONICAL_LOOP_IDS and normalized-receipt validation, duplicating acceptance authority at three call sites.",
+        "fix": "Consolidated canonical loop IDs (CANONICAL_LOOP_IDS), phase order (HOSTED_PHASES), accepted FE/BFF pair parsing (parse_accepted_pair), and normalized-payload loop qualification (validate_normalized_loop_receipt and qualify_hosted_loop_receipts) into the single shared existing authority tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py (with a stdlib-only pytest.mark.skipif fallback when pytest is absent on bare ubuntu-latest python3). Both nonprod-deploy.yml Fetch prior segment receipt hint and segment-result.json final classification now import and call this exact shared authority with zero hard-coded loop IDs, zero copied qualifying_loop_errors definitions, and zero AST-identical helper functions; HostedChainRunner._load_prior_loops and _loop_set_problems drive from the same shared helpers while retaining all pair/provenance/baseline/retry checks and 3 owner-verified E_close cleanup writes."
+      },
+      "codex2_p2_runtime_budget_acceptance": {
+        "defect": "hosted-all12-chain-phase now writes prior-accepted-identity.json in runner evidence and wheels/VM scratch (nonprod-deploy.yml lines 4958-4970, 5421-5422, 5506-5509) and changes uploaded receipt.json/segment-result.json metadata, but boundaries_and_runtime_budget only asserted new_recurring_job_or_persistent_writer_added=false and docs/operations/storage-manifest.json had no entry covering this writer.",
+        "fix": "Registered the changed hosted-all12-chain-phase writer under RC1 WP1.2 in docs/operations/storage-manifest.json (runtime_budgets entry 'Hosted all-12 causal-chain segment artifacts, runner temp, and VM scratch (hosted-all12-chain-phase)'), documented exact numerical incremental and full-writer budgets plus actual invoked runner/VM/harness/artifact cleanup in boundaries_and_runtime_budget below, explicitly distinguished measured (repo/synthetic) vs estimated vs unbounded-in-code limits without inventing hosted actions or broad cleanup, recorded pre-existing unbounded workflow/log/VM-orphan limits as an RC1/RC3 residual finding, and coordinated the Human/Ops artifact-contract addition of docs/operations/storage-manifest.json."
+      }
+    }
+  },
+  "defects_repaired": {
+    "cross_pair_same_chain_replay": {
+      "root_cause": "HostedChainRunner.__init__ checked only hosted.chain_id when loading prior_receipt and never checked accepted_backend_sha or accepted_frontend_sha against the current hosted accepted-identity.json sidecar or per-phase provenance; Fetch prior segment receipt hint in nonprod-deploy.yml likewise checked only chain_id and did not transport accepted-identity.json or prior-accepted-identity.json to run_phase.py.",
+      "repair": "Added strict type-safe 40-char lowercase hex FE/BFF pair parsing and cross-consistency verification (_parse_accepted_pair, _validate_prior_pair_identity) in HostedChainRunner and run_hosted_phase_from_env, plus sidecar and per-phase validation and transport in nonprod-deploy.yml hosted-all12-chain-phase. Progression phases (A_research, B_learning, C_promote, D_observe) fail closed before admitting a prior receipt whose backend SHA, frontend SHA, per-phase accepted_identity, or sidecar is missing, malformed (including unhashable list/dict fields), or mismatched. Missing historical per-phase provenance is never restamped. E_close preserves safe owner-verified cleanup of earlier chain resources while refusing to admit cross-pair, missing-identity, missing-phase-provenance, or malformed-identity phases/loops toward all12_passed/all12_natural/all12_claim_allowed. Legitimate same-version pause/resumption and owner rereads are preserved."
+    },
+    "noncanonical_duplicate_or_nonqualifying_loop_receipts": {
+      "root_cause": "HostedChainRunner.__init__ folded hosted.loops via a dict comprehension (silently deduplicating duplicate loop receipts, admitting arbitrary noncanonical keys, and accepting ID-only or incomplete loop dicts lacking _normalize_case evidence), and HostedChainRunner._receipt checked only len(self.loops) == len(CANONICAL_LOOP_IDS).",
+      "repair": "Added public shared authority helpers (parse_accepted_pair, validate_normalized_loop_receipt, qualify_hosted_loop_receipts) alongside CANONICAL_LOOP_IDS and HOSTED_PHASES in tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py (importable under bare stdlib-only python3 without pytest), and drove all three acceptance call sites from that single shared authority: nonprod-deploy.yml Fetch prior segment receipt hint (progression admission), HostedChainRunner (_load_prior_loops / _loop_set_problems / _phase_pair_problems), and nonprod-deploy.yml segment-result.json final classification. All three enforce the exact 12 canonical loop IDs with at most one qualifying normalized receipt per loop (matching _normalize_case: non-empty domain, trigger, terminal_output, authority_readback, next_receipt, and owner_observation), zero noncanonical substitutions, zero unresolved prior loop_set_errors across retries, verified E_close baseline_fleet_check == 'verified', and verified exact FE/BFF pair across every contributing phase. Labelled operator_test_stimulus passes continue to set all12_natural=false."
+    }
+  },
+  "scoped_artifacts": [
+    "tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
+    ".github/workflows/nonprod-deploy.yml",
+    "docs/operations/problem-register.md",
+    "docs/operations/storage-manifest.json",
+    "docs/deployment/evidence/DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204/evidence.json"
+  ],
+  "boundaries_and_runtime_budget": {
+    "regular_dev_staging_prod_paths_preserved": true,
+    "pinned_lease_controller_unchanged": "a4b0cdca261b714c386341534b07fc43badd1a7e",
+    "workflow_dispatch_input_count": 25,
+    "new_service_added": false,
+    "new_workflow_added": false,
+    "new_credential_or_role_added": false,
+    "new_recurring_job_added": false,
+    "new_hosted_data_volume_or_db_writer_added": false,
+    "changed_existing_workflow_and_temp_writer": true,
+    "worker_hosted_actions_executed": false,
+    "storage_manifest_registration": {
+      "file": "docs/operations/storage-manifest.json",
+      "section": "runtime_budgets",
+      "entry_name": "Hosted all-12 causal-chain segment artifacts, runner temp, and VM scratch (hosted-all12-chain-phase)",
+      "register_class": "RC1",
+      "work_package": "WP1.2",
+      "task": "DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204",
+      "existing_covering_entry_before_this_task": false
+    },
+    "incremental_changes_by_this_task": {
+      "runner_evidence_dir_prior_sidecar": {
+        "path": "${RUNNER_TEMP}/hosted-all12-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/prior-accepted-identity.json",
+        "workflow_lines": ".github/workflows/nonprod-deploy.yml:4958-4970",
+        "when_written": "Only when inputs.chain_prior_receipt_run_id != ''",
+        "uploaded_to_github_artifact": false,
+        "measured_bytes_synthetic": {
+          "valid_compact_progression_copy": 348,
+          "valid_pretty_e_close_copy": 362,
+          "missing_sidecar_e_close_sentinel": 89
+        }
+      },
+      "runner_wheels_and_vm_scratch_sidecars": {
+        "paths": [
+          "${RUNNER_TEMP}/hosted-all12-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/accepted-identity.json",
+          "${RUNNER_TEMP}/hosted-all12-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/prior-accepted-identity.json",
+          "/tmp/pantheon-hosted-all12-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/accepted-identity.json",
+          "/tmp/pantheon-hosted-all12-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/prior-accepted-identity.json"
+        ],
+        "workflow_lines": ".github/workflows/nonprod-deploy.yml:5421-5422,5506-5509",
+        "measured_bytes_synthetic": {
+          "accepted_identity_json_typical": 362,
+          "prior_accepted_identity_json": "0 B (when no prior run id) or 89-362 B"
+        }
+      },
+      "staged_harness_size_delta": {
+        "path": "tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
+        "measured_bytes_repo": {
+          "origin_dev": 114698,
+          "head": 199196,
+          "delta": 84498,
+          "all_three_staged_harness_files_total": 370199
+        }
+      },
+      "uploaded_artifact_metadata_delta": {
+        "receipt_json_measured_synthetic_e_close_5phase_12loop": {
+          "baseline_bytes": 5770,
+          "updated_bytes": 7289,
+          "delta_bytes": 1519,
+          "added_fields": [
+            "hosted.accepted_identity",
+            "hosted.pair_identity_verified",
+            "hosted.pair_identity_mismatch",
+            "hosted.loop_set_errors",
+            "hosted.phases[*].accepted_identity"
+          ]
+        },
+        "segment_result_json_measured_synthetic_e_close": {
+          "baseline_bytes": 1181,
+          "updated_bytes_clean": 1274,
+          "delta_bytes_clean": 93,
+          "delta_bytes_with_pair_and_loop_errors": 412,
+          "added_fields": [
+            "loop_set_errors",
+            "pair_identity_mismatch",
+            "pair_identity_verified"
+          ]
+        }
+      }
+    },
+    "full_writer_runtime_budget": {
+      "cadence": {
+        "trigger": "Manual workflow_dispatch only (environment=dev, hosted_all12_chain=true, restore_accepted_baseline_run_id=''); no cron/schedule trigger.",
+        "concurrency_and_lease": "Serialized to <=1 active run by concurrency group pantheon-nonprod-deploy-dev (cancel-in-progress: false); mutating phases (A_research, B_learning, C_promote, E_close) also acquire the shared dev qualification lease; D_observe runs read-only without lease.",
+        "hosted_scale_rate": "0 runs/day outside explicit operator qualification campaigns; 1 complete 5-phase chain = 5 dispatches plus any pause/resume retries.",
+        "limit_classification": "unbounded in code (no per-day manual dispatch count cap enforced in workflow code; operator-throttled)."
+      },
+      "count_at_hosted_scale": {
+        "per_run_runner_temp": "1 evidence dir (<=9 files including optional prior-accepted-identity.json), 0-1 prior download dir (<=5 files), 1 wheels staging dir (12 wheels + pins.txt + run_phase.py + 3 harness .py files + 2-4 JSON inputs), plus pre-existing ssh/trusted-bin/lease temp dirs.",
+        "per_run_vm_scratch": "1 private dir /tmp/pantheon-hosted-all12-<run_id>-<attempt> during execution; 0 steady-state files after normal completion.",
+        "per_run_github_artifact": "1 uploaded artifact hosted-all12-<chain_id>-<phase>-<run_id>-<attempt> containing <=5 files (receipt.json, segment-result.json, segment-meta.json, accepted-identity.json, phase.log; prior-accepted-identity.json is NOT uploaded).",
+        "live_artifacts_within_30d_retention": "5 artifacts per complete 5-phase chain; unbounded in code (scales with operator dispatch count; no artifact-count supersession)."
+      },
+      "size_classification": {
+        "measured_repo_and_synthetic": "accepted-identity.json 362 B; prior-accepted-identity.json 89-362 B; synthetic 5-phase 12-loop E_close receipt.json 7,289 B; segment-result.json 1,274 B; 3 staged harness .py files 370,199 B total.",
+        "enforced_code_input_cap": "chain-input.json <=20,000 B (enforced in nonprod-deploy.yml validate step).",
+        "estimated_not_measured_on_hosted": "segment-meta.json ~1-2 KiB; runner wheels + VM private venv ~20-35 MiB per run (12 binary wheels + extracted venv).",
+        "unbounded_in_code_and_unmeasured_on_hosted": "phase.log, runner phase-console.txt, live-hosted receipt.json with real owner payloads, and arbitrary malformed loop_set_errors lists have no explicit byte cap in workflow code (bounded only by 8,100 s pytest / 8,400 s SSH / 150 min step timeouts and GitHub Actions artifact limits)."
+      },
+      "growth_per_day": {
+        "hosted_vm_data_and_db": "0 B/day (0 persistent VM /data or DB writers added or modified).",
+        "hosted_vm_tmp": "0 net B/day on normal runs (deleted per run); ~20-35 MiB (estimated) per orphaned scratch dir only if the always() SSH cleanup fails.",
+        "github_actions_artifacts": "0 B/day outside manual qualification runs; incremental metadata from this task adds ~1.6 KiB/phase (~8 KiB per 5-phase chain) inside existing 30-day artifacts; total active-day artifact growth is N_runs x (receipt.json + segment-result.json + segment-meta.json + accepted-identity.json + phase.log), operator-driven and unbounded in code until 30-day retention expiry reaches steady state."
+      },
+      "caps": {
+        "enforced_in_code": [
+          "CHAIN_INPUT_JSON <=20,000 bytes (nonprod-deploy.yml:4752)",
+          "actions/upload-artifact retention-days: 30 (nonprod-deploy.yml:5860)",
+          "concurrency group pantheon-nonprod-deploy-dev serializes to <=1 active run (nonprod-deploy.yml:153-155)",
+          "job timeout-minutes: 240, phase step timeout-minutes: 150, SSH timeout 8,400 s, pytest timeout 8,100 s (nonprod-deploy.yml:4658,5128,5487,5564)"
+        ],
+        "unbounded_in_code": [
+          "No per-day manual workflow_dispatch count cap or artifact-count supersession within the 30-day window",
+          "No explicit byte cap on phase.log, runner phase-console.txt, or live-hosted receipt.json",
+          "No periodic VM /tmp reaper if the always() SSH scratch cleanup fails on unreachable SSH or hard runner termination"
+        ]
+      },
+      "cleanup_actually_invoked": {
+        "runner_secret_bundle": "${EVIDENCE_DIR}/.stdin-bundle.json deleted via rm -f after SSH exec (nonprod-deploy.yml:5567) and EXIT trap cleanup_bundle (nonprod-deploy.yml:5156-5157); never uploaded.",
+        "runner_temp_directories": "${RUNNER_TEMP}/hosted-all12-*, hosted-all12-prior-*, and hosted-all12-wheels-* (including prior-accepted-identity.json) are discarded automatically when GitHub Actions destroys the ephemeral ubuntu-latest runner (no explicit runner rm -rf step).",
+        "vm_scratch_directory": "/tmp/pantheon-hosted-all12-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} is cleared prior to bootstrap (rm -rf -- ${scratch_q}, nonprod-deploy.yml:5512) and removed unconditionally after the phase by step 'Remove private VM scratch' (if: always() && steps.runtime.outcome == 'success', timeout-minutes: 5, running scripts/dev_vm_ssh.sh exec 'rm -rf -- ${scratch_q}', nonprod-deploy.yml:5713-5724; logs a warning without failing the job if SSH cleanup errors).",
+        "harness_temp_files": "HostedChainRunner._write_receipt uses mkstemp + os.replace with unlink on error (test_stimulus_cross_loop_deployed_e2e.py:265-279) and tempfile.TemporaryDirectory(prefix='pantheon-l12-hosted-') auto-removed on context exit.",
+        "github_actions_artifact": "hosted-all12-<chain_id>-<phase>-<run_id>-<attempt> automatically expired and deleted by GitHub Actions after retention-days: 30 (nonprod-deploy.yml:5860)."
+      }
+    }
+  },
+  "validation": {
+    "interpreter": ".venv-pantheon/bin/python3 (provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON) plus bare /usr/bin/python3 (stdlib-only, no pytest)",
+    "runs": [
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -v tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
+        "exit_code": 0,
+        "result": "9 passed, 2 skipped in 20.33s (the 2 skipped tests are the opt-in live-hosted gates; verifies single shared authority import across workflow Fetch + segment-result.json with zero hard-coded loop IDs and zero copied qualifying_loop_errors, bare /usr/bin/python3 stdlib-only workflow execution, cross-pair/missing/malformed/unhashable/phase-provenance rejections, same-pair pause/resume, self-alias isolation, E_close exact canonical 12-loop / 11+unknown / duplicate-12 / duplicate-13 + emitted-receipt retry / 12+unknown + emitted-receipt retry / wrong-order / valid paused E_close retry / missing-baseline / operator-stimulus / safe-cleanup, qualifying loop receipt shape regressions, and run_hosted_phase_from_env)"
+      },
+      {
+        "command": "offline synthetic reproduction of 8425-b61-imported-loop-shape-exact.json (actual HostedChainRunner E_close + bare /usr/bin/python3 actual nonprod-deploy.yml segment-result.json classifier)",
+        "exit_code": 0,
+        "result": "normalized_control passed (cleanup_writes=3, emitted_loops=12, all12_passed=true, claim_allowed=true, natural=true); id_only_all_loops (emitted_loops=0), single_missing_consumer_receipt (emitted_loops=11), and single_empty_authority_readback (emitted_loops=11) all executed 3 owner-verified cleanup writes and returned all12_passed=false, claim_allowed=false, natural=false"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py tests/unit/l12/test_hosted_stimulus_contract.py tests/unit/l12/test_hosted_domain_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_ci_docs_only_change.py",
+        "exit_code": 0,
+        "result": "241 passed, 2 skipped in 57.98s"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_isolated_l12_provider_workflow.py -k 'not (test_tempgit_multipayload_fetch_and_mismatch_guard or test_hosted_mode_is_explicit_and_mutually_exclusive or test_hosted_validation_guard_script)'",
+        "exit_code": 0,
+        "result": "22 passed, 3 deselected in 2.87s"
+      },
+      {
+        "command": "git diff --check && bare /usr/bin/python3 stdlib+AST+single-authority check && YAML/input-limit check && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-rb.json && reader-inventory check && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "git diff --check clean; bare /usr/bin/python3 stdlib import + AST duplicate check passed (0 copied functions, 0 hard-coded loop IDs in nonprod-deploy.yml); YAML OK, workflow_dispatch inputs=25; storage-manifest JSON + bound_proof cross-check OK; 11 storage-manifest unit tests OK; storage manifest check passed (389 entries, 0 failures); reader-inventory touched-file errors=0 (3 pre-existing unrelated errors on origin/dev)"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py scripts/test_acceptance_workflows_truthful.py scripts/test_ci_docs_only_change.py scripts/test_measure_hosted_storage.py",
+        "exit_code": 0,
+        "result": "74 passed, 2 skipped in 15.14s (prior approved head 09d3d4c32 post runtime-budget registration; the 2 skipped tests are the opt-in live-hosted gates)"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py tests/unit/l12/test_hosted_stimulus_contract.py tests/unit/l12/test_hosted_domain_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_ci_docs_only_change.py scripts/test_measure_hosted_storage.py",
+        "exit_code": 0,
+        "result": "272 passed, 2 skipped in 66.65s on merged head 2ac87a87f54cc0f85924e6af77fbcba9f5a71aa1 against current origin/dev b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8 (the 2 skipped tests are the opt-in live-hosted gates)"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_isolated_l12_provider_workflow.py -k 'not (test_tempgit_multipayload_fetch_and_mismatch_guard or test_hosted_mode_is_explicit_and_mutually_exclusive or test_hosted_validation_guard_script)'",
+        "exit_code": 0,
+        "result": "22 passed, 3 deselected in 1.99s on merged head 2ac87a87f54cc0f85924e6af77fbcba9f5a71aa1"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-b2f.json && bare /usr/bin/python3 stdlib+manifest-rows check && YAML/input-limit + single-authority workflow check && git diff --check origin/dev..HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "11 storage-manifest unit tests OK (3.444s); check_storage_manifest.py passed (389 entries, 0 failures); both preserved runtime_budgets rows verified with passing bound_proof (45 runtime_budgets entries total); bare /usr/bin/python3 stdlib import OK (12 canonical loops, 5 hosted phases); YAML OK (workflow_dispatch inputs=25); single-authority workflow check OK; git diff --check clean; all branch commits pass check_commit_trailers.py; merged diff_budget identical to approved 09d3d4c32 prior to evidence refresh (production +210/-12 net +198, test +1853/-17 net +1836, docs/evidence +278/-0 net +278)"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py tests/unit/l12/test_hosted_stimulus_contract.py tests/unit/l12/test_hosted_domain_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_ci_docs_only_change.py scripts/test_measure_hosted_storage.py",
+        "exit_code": 0,
+        "result": "272 passed, 2 skipped in 39.48s on merged head a00a1cc0693f880e341374d96d189207ecbf7046 against current origin/dev 9a93a991e35404be1baeb18b7304736506ed10e5 (the 2 skipped tests are the opt-in live-hosted gates)"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_isolated_l12_provider_workflow.py -k 'not (test_tempgit_multipayload_fetch_and_mismatch_guard or test_hosted_mode_is_explicit_and_mutually_exclusive or test_hosted_validation_guard_script)'",
+        "exit_code": 0,
+        "result": "22 passed, 3 deselected in 1.19s on merged head a00a1cc0693f880e341374d96d189207ecbf7046"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_strategy_summary_page_bounded.py -k test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+        "exit_code": 0,
+        "result": "1 passed, 30 deselected in 11.36s locally (confirming the CI run 47298984907 job 144930119666 failure at 63.9% vs >=70% CPU reduction was runner timing noise on an unchanged registry test; Service suites (misc) also passed on origin/dev CI run 47352967328)"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-9a9.json && bare /usr/bin/python3 stdlib+manifest check && YAML/input-limit check && git diff --check origin/dev..HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "11 storage-manifest unit tests OK (3.421s); check_storage_manifest.py passed (389 entries, 0 failures); bare /usr/bin/python3 stdlib import OK (12 canonical loops, 5 hosted phases, 45 runtime_budgets); YAML OK (workflow_dispatch inputs=25); git diff --check clean; all 11 branch commits pass check_commit_trailers.py; harness/workflow/storage-manifest blobs byte-identical to prior Codex-approved head 188b316e33aaa630eff2e37b7c01514bf8422613; diff_budget prior to evidence refresh: production +210/-12 net +198, test +1853/-17 net +1836, docs/evidence +308/-0 net +308"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+        "exit_code": 0,
+        "result": "13 passed, 3 warnings in 13.92s on merged head e1f30149d297987fbff4c0a6620e1cddd7818d26 against current origin/dev 3e3795c610c0f691399ecfef6e462b2076b4b4ae (verifying the PR #8444 Agora fixture-clock fix is present and green locally)"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py tests/unit/l12/test_hosted_stimulus_contract.py tests/unit/l12/test_hosted_domain_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_ci_docs_only_change.py scripts/test_measure_hosted_storage.py",
+        "exit_code": 0,
+        "result": "272 passed, 2 skipped in 38.94s on merged head e1f30149d297987fbff4c0a6620e1cddd7818d26 against current origin/dev 3e3795c610c0f691399ecfef6e462b2076b4b4ae (the 2 skipped tests are the opt-in live-hosted gates)"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_isolated_l12_provider_workflow.py -k 'not (test_tempgit_multipayload_fetch_and_mismatch_guard or test_hosted_mode_is_explicit_and_mutually_exclusive or test_hosted_validation_guard_script)'",
+        "exit_code": 0,
+        "result": "22 passed, 3 deselected in 1.18s on merged head e1f30149d297987fbff4c0a6620e1cddd7818d26"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-3e3.json && bare /usr/bin/python3 stdlib+manifest check && YAML/input-limit check && git diff --check origin/dev..HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "11 storage-manifest unit tests OK (3.747s); check_storage_manifest.py passed (389 entries, 0 failures); bare /usr/bin/python3 stdlib import OK (12 canonical loops, 5 hosted phases, 45 runtime_budgets); YAML OK (workflow_dispatch inputs=25); git diff --check clean; all 13 branch commits pass check_commit_trailers.py; harness/workflow/storage-manifest blobs byte-identical to prior Codex-approved head fc6b3b20c54f56c8ad8a813c5b0a5a956cca6ab5; diff_budget prior to evidence refresh: production +210/-12 net +198, test +1853/-17 net +1836, docs/evidence +343/-0 net +343"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "surface": "services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "register_class": "RC1 / RC3",
+      "description": "CI run 47298984907 Service suites (misc), job 144930119666, failed this unchanged registry CPU-timing benchmark at 63.9% CPU reduction vs >=70% threshold (legacy=491.10ms, bounded=177.33ms) on PR #8425 head 188b316e33aaa630eff2e37b7c01514bf8422613. PR #8425 touches zero registry files; the test passed locally (11.36s) and Service suites (misc) passed on origin/dev run 47352967328. Recorded for coordinator RC1/RC3 disposition."
+    },
+    {
+      "surface": "scripts/test_isolated_l12_provider_workflow.py",
+      "register_class": "RC1",
+      "description": "3 pre-existing failures on origin/dev (test_tempgit_multipayload_fetch_and_mismatch_guard, test_hosted_mode_is_explicit_and_mutually_exclusive, test_hosted_validation_guard_script) because nonprod-deploy.yml already references COMPENSATION_DRILL / inputs.compensation_drill while that test file has not been updated to supply COMPENSATION_DRILL or exempt the rejection check from the forbidden 'compensation' substring scan. Out of declared scope for DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204; unchanged by this PR."
+    },
+    {
+      "surface": "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "register_class": "RC1",
+      "description": "3 pre-existing unaudited reader-inventory errors on origin/dev in unrelated files (deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, services/source_ingestion/survivorship_attestation.py:371). Our modified files (.github/workflows/nonprod-deploy.yml and tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py) have zero reader-site fingerprint drift."
+    },
+    {
+      "surface": ".github/workflows/nonprod-deploy.yml (hosted-all12-chain-phase pre-existing unbounded writer limits)",
+      "register_class": "RC1 / RC3",
+      "description": "Pre-existing workflow design (from #6748) has no code-enforced per-day manual dispatch count cap or artifact-count supersession within the 30-day retention window, no explicit byte cap on phase.log / runner phase-console.txt / live receipt.json, and no periodic VM /tmp reaper if the always() SSH scratch cleanup fails on unreachable SSH or hard runner termination. Registered transparently in docs/operations/storage-manifest.json (runtime_budgets) rather than inventing out-of-scope broad cleanup or hosted actions."
+    }
+  ]
+}

@@ -1,0 +1,287 @@
+{
+  "task_id": "TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "generated_at": "2026-12-04T18:37:00Z",
+  "scope": "Source and offline validation only: carry independently identified same-session collector-pending Taiwan cash symbols from existing ordinary official cash preflight (including calendar-evidence and snapshot-missing recovery paths) into the existing bounded official request parameters; zero hosted mutation, zero live provider calls, zero trading or cloud/VM writes.",
+  "review_state": "merged origin/dev 316d51359 (PR #8459 CI-PYTHON-OPENTELEMETRY-COMPAT-20261204) after ci-red return on approved head f25b62112; all 6 code/test artifacts byte-identical; submitted for fresh independent exact-head review; no approval claimed",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "publication": "task PR #8458; exact PR/head/manifest frozen by governed handoff"
+  },
+  "root_cause_class": "RC2 same-day close / next-morning official reconciliation; resolves residual finding filed by TW-OFFICIAL-CASH-TWO-VENUE-BOUNDED-SELECTION-20261204 (#8448)",
+  "composes_with": [
+    "TW-OFFICIAL-CASH-TWO-VENUE-BOUNDED-SELECTION-20261204 / PR #8448 (fbff61385)",
+    "TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 / PR #7479",
+    "TW-REFRESH-LATEST-SESSION-ALL-ACTIVE-R2-20261102 / PR #6907",
+    "CI-PYTHON-OPENTELEMETRY-COMPAT-20261204 / PR #8459 (316d51359)"
+  ],
+  "branch_lineage": {
+    "branch": "task/TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204",
+    "dev_base_incorporated": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+    "anchor_commit": "626a75539e867e96c1ebcf493c54fb92ff8ab8e0",
+    "prior_dev_merge_commit": "17767d2e98504bbd8df72638b978ea661d9e1e86",
+    "dev_merge_commit": "e1731c5c58908bcf74e874265a45e16c75281de5",
+    "prior_reopened_head": "4fa81d8dd4a213e2177ee62330833b123baad0a2",
+    "prior_ci_red_approved_head": "f25b6211219c246bbc973c476907c2aa61af86dc",
+    "ci_red_root_cause": "PR #8458 run 47395591607 (Smoke acceptance, Service suites heavy installs/runtime) and run 47395591741 (Persona provisioning owner contracts) failed on upstream FastAPI 0.165.1 + opentelemetry-api 1.46.0 get_logger() positional-argument TypeError; resolved on origin/dev by PR #8459 (CI-PYTHON-OPENTELEMETRY-COMPAT-20261204, merge commit 316d5135913de32c0bdb2f4cc2b990ef34741f49). Zero source or test code changes from approved head f25b62112."
+  },
+  "reviewed_source_sha256": {
+    "scripts/deploy_nonprod_vm.sh": "a54e9c8f2a781dd1a3d0fd7e43bb0bdae73c693e86eae910cc656164472e1fc4",
+    "services/source_ingestion/provider_adapters.py": "7920edfc8070d74d953628831f038a6b2a6524214b654113b511f2246310f1c9",
+    "scripts/test_tw_official_reconcile_after_collector.py": "eca94b8b181c045e4a3f6560b724762acb3b5370e4cb7ff8bfdb70290886a5d7",
+    "scripts/test_dev_tw_market_refresh.py": "41a6236721898425de74d0f148687796f20a2c922b95044a7e00404b223784e4",
+    "services/source_ingestion/tests/test_taiwan_official_connectors.py": "9611b121473c8dcabc2aa8f44c46d09fe9061d5623d2dc7800a50e509933df5a",
+    "services/source_ingestion/tests/test_controller_worker.py": "55c5a2ccb062f8d44c7ac66b5e235f853f2495e91550b8747947eefffa7e164c",
+    "docs/operations/problem-register.md": "2c934840513d072b5bcb16b30d22a64407b40374d0fd1c3e30d6be267d0b470a"
+  },
+  "binding_contract": [
+    "Ordinary official cash preflight (scripts/deploy_nonprod_vm.sh) reads already-governed SnapshotUniverse members (<SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH>.universe.json, schema source_ingest_snapshot_universe.v1) strictly read-only (indexed SQLite mode=ro query in sqlite/dual modes; LOCK_SH file read in journal mode; never instantiates LatestMarketSnapshotStore, never touches universe recency, never seeds, never scans non-members).",
+    "Preflight preserves the 07:00 Asia/Taipei next-morning official publication cutoff and 7-day lookback, emitting exact canonical same-session pending_session_symbols strictly for entry_date == session_date while reporting older due dates separately under prior_session_pending so historical pending rows never displace current-session symbols or rewrite row dates.",
+    "Every official-cash proceed recovery path (calendar_evidence_refresh_needed for missing or corrupt active calendar evidence, snapshot_missing, forced proceed, closed_session_missing, and official_rows_missing_collector_only) preserves both the selected governed session_date (via local digest-verified governed_taiwan_calendar_evidence plus validated snapshot holidays; zero provider calls) and independently discovered pending_session_symbols without weakening calendar validation or widening active Paper history.",
+    "When pending_session_symbols is non-empty for tw-twse-tpex-official-market / tw_price_daily, prepare_bounded_source_refresh_dataset binds them through the existing POST /api/source-ingest/active-universe/schedule endpoint (single bounded frontier item, max_symbols_per_run=SOURCE_INGEST_MAX_RECORDS) without modifying SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS, re-registering connectors, writing desired_state.json, or adding history fetches.",
+    "services/source_ingestion/provider_adapters._attach_run_metadata preserves per-row authoritative dates on tw_price_daily records instead of stamping job_parameters['run_date'] into metadata['as_of_date'], preventing historical priority bars or older official rows from being date-keyed as run_date.",
+    "Unrelated non-cash profiles (TAIFEX, FinMind, chip) never read monitored cash snapshots or invoke cash pending binding. Missing/suspended requested same-session pending symbols raise typed SourceEvidenceError; older-dated official rows keep their own date and leave current-session collector_close truthfully pending."
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_provider_queries": 0,
+    "new_endpoints": 0,
+    "new_user_facing_settings": 0,
+    "new_persisted_queues": 0,
+    "storage_manifest_registration_needed": false,
+    "read_only_preflight_overhead": "One bounded read-only read of SnapshotUniverse membership (<SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH>.universe.json) and indexed/filtered member rows during ordinary official cash preflight only; zero disk growth, zero mtime mutation, zero universe recency refresh."
+  },
+  "offline_control": {
+    "method": "Real scripts/deploy_nonprod_vm.sh --refresh-only caller preflight + active-universe/schedule capture fed through build_active_universe_job_fanout into execute_provider_owned_adapter (unbound job_parameters=None vs bound job_parameters=captured) across both venue orders, cap 100, >100 preceding TPEx rows, and real LatestMarketSnapshotStore reload; live provider methods forbidden.",
+    "active_paper_symbols_preserved": [
+      "2330.TWSE",
+      "2317.TWSE",
+      "0050.TWSE"
+    ],
+    "monitored_same_session_pending_symbols_bound": [
+      "4563.TPEX",
+      "6488.TPEX",
+      "8069.TPEX"
+    ],
+    "older_prior_session_symbol_excluded_from_same_session_request": "8299.TPEX (2026-06-21)",
+    "unmonitored_non_universe_symbol_excluded": "9999.TPEX (2026-06-10)",
+    "universe_json_untouched_read_only": true,
+    "cases": [
+      {
+        "venues": [
+          "TWSE",
+          "TPEx"
+        ],
+        "max_records": 100,
+        "preceding_unrelated_tpex_rows": 104,
+        "unbound": {
+          "row_count": 100,
+          "retained_pending_tpex": [],
+          "priority_counts": {
+            "0050.TWSE": 33,
+            "2317.TWSE": 33,
+            "2330.TWSE": 33
+          }
+        },
+        "bound": {
+          "row_count": 100,
+          "retained_pending_tpex": [
+            "4563.TPEX",
+            "6488.TPEX",
+            "8069.TPEX"
+          ],
+          "priority_counts": {
+            "0050.TWSE": 32,
+            "2317.TWSE": 32,
+            "2330.TWSE": 32
+          },
+          "reconciled_readback": {
+            "4563.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            },
+            "6488.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            },
+            "8069.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            }
+          }
+        }
+      },
+      {
+        "venues": [
+          "TPEx",
+          "TWSE"
+        ],
+        "max_records": 100,
+        "preceding_unrelated_tpex_rows": 104,
+        "unbound": {
+          "row_count": 100,
+          "retained_pending_tpex": [],
+          "priority_counts": {
+            "0050.TWSE": 33,
+            "2317.TWSE": 33,
+            "2330.TWSE": 33
+          }
+        },
+        "bound": {
+          "row_count": 100,
+          "retained_pending_tpex": [
+            "4563.TPEX",
+            "6488.TPEX",
+            "8069.TPEX"
+          ],
+          "priority_counts": {
+            "0050.TWSE": 32,
+            "2317.TWSE": 32,
+            "2330.TWSE": 32
+          },
+          "reconciled_readback": {
+            "4563.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            },
+            "6488.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            },
+            "8069.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "calendar_evidence_recovery_control": {
+    "reopen_finding_addressed": "Codex [P2] on 4fa81d8dd: scripts/deploy_nonprod_vm.sh calendar_evidence_refresh_needed emitted proceed without session_date or pending_session_symbols, skipping official request binding.",
+    "paired_preflight_control_2026_06_10": {
+      "clock_utc": "2026-06-10T23:30:00Z",
+      "active_symbol": "2330.TWSE",
+      "monitored_pending_symbol": "4563.TPEX",
+      "valid_calendar": {"status": "proceed", "reason": "official_rows_missing_collector_only", "session_date": "2026-06-10", "pending_session_symbols": ["4563.TPEX"]},
+      "missing_calendar": {"status": "proceed", "reason": "calendar_evidence_refresh_needed", "session_date": "2026-06-10", "pending_session_symbols": ["4563.TPEX"]},
+      "corrupt_checksum_calendar": {"status": "proceed", "reason": "calendar_evidence_refresh_needed", "session_date": "2026-06-10", "pending_session_symbols": ["4563.TPEX"]},
+      "snapshot_missing_and_forced": {"status": "proceed", "session_date": "2026-06-10", "pending_session_symbols": ["4563.TPEX"]},
+      "governed_holiday_walkback_2026_10_26_taipei": {"status": "proceed", "reason": "calendar_evidence_refresh_needed", "session_date": "2026-10-22", "pending_session_symbols": ["4563.TPEX"]}
+    },
+    "real_ordinary_caller_capture_regressions": [
+      "scripts/test_dev_tw_market_refresh.py::test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_calendar_evidence[missing]",
+      "scripts/test_dev_tw_market_refresh.py::test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_calendar_evidence[corrupt_checksum]"
+    ]
+  },
+  "validation": [
+    {
+      "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check",
+      "exit_code": 0,
+      "summary": "syntax check and whitespace/diff hygiene clean"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_tw_official_reconcile_after_collector.py services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_tw_close_reconcile.py services/source_ingestion/tests/test_controller_worker.py",
+      "exit_code": 0,
+      "summary": "327 passed, 1 skipped (opt-in live smoke), 0 failed in 102.04s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py",
+      "exit_code": 0,
+      "summary": "195 passed, 0 failed in 381.22s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"preflight or shared_tw_refresh or taiwan\"",
+      "exit_code": 0,
+      "summary": "22 passed, 281 deselected, 0 failed in 78.39s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"chip or finmind or broker\"",
+      "exit_code": 0,
+      "summary": "58 passed, 245 deselected, 0 failed in 157.70s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_*.py",
+      "exit_code": 0,
+      "summary": "215 passed, 0 failed in 47.67s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_market_data_foundation.py services/source_ingestion/tests/test_snapshot_universe.py",
+      "exit_code": 0,
+      "summary": "18 passed, 0 failed in 17.15s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution -k \"market_snapshot_admission or taiwan_calendar\"",
+      "exit_code": 0,
+      "summary": "27 passed, 1161 deselected, 0 failed in 18.52s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests -k \"active_universe or provider_adapter\"",
+      "exit_code": 0,
+      "summary": "17 passed, 3931 deselected, 0 failed in 41.44s"
+    }
+  ],
+  "post_merge_validation": [
+    {
+      "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev...HEAD",
+      "exit_code": 0,
+      "summary": "syntax check and whitespace/diff hygiene clean after merging origin/dev 316d51359"
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "summary": "commit trailers valid; diff_budget production +542/-48 (net +494), test +1105/-3 (net +1102), docs/evidence +262/-1 (net +261)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_tw_official_reconcile_after_collector.py services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_tw_close_reconcile.py services/source_ingestion/tests/test_controller_worker.py",
+      "exit_code": 0,
+      "summary": "327 passed, 1 skipped (opt-in live smoke), 0 failed in 68.17s on merged tree e1731c5c5"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"pending or calendar_evidence\"",
+      "exit_code": 0,
+      "summary": "7 passed, 188 deselected, 0 failed in 29.84s on merged tree e1731c5c5"
+    }
+  ],
+  "hosted_acceptance_boundary": {
+    "parent_task_id": "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112",
+    "hosted_mutation_performed": false,
+    "live_provider_calls_performed": false,
+    "note": "Natural post-deploy hosted dev acceptance (next-morning per-symbol two-venue official reconciliation and same-binding Paper resumption) remains owned by TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112."
+  },
+  "residual_findings": []
+}

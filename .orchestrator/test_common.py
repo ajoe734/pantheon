@@ -1108,7 +1108,7 @@ class ClaudeAuthTests(unittest.TestCase):
         ):
             self.assertTrue(common.claude_auth_ready("claude", env=env))
 
-        refresh.assert_called_once_with(env, account_lock_key=None)
+        refresh.assert_called_once_with(env, account_lock_key=None, cli_binary="claude")
         run_command.assert_not_called()
         self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-new")
 
@@ -1210,7 +1210,7 @@ class ClaudeAuthTests(unittest.TestCase):
             mock.patch.object(common, "refresh_claude_oauth_tokens", return_value=refreshed_oauth) as refresh,
         ):
             self.assertTrue(common.claude_auth_ready("claude", env=env))
-        refresh.assert_called_once_with(env, account_lock_key=None)
+        refresh.assert_called_once_with(env, account_lock_key=None, cli_binary="claude")
 
     def test_claude_auth_ready_fails_when_refresh_of_expired_oauth_fails(self) -> None:
         status = mock.Mock(returncode=0, stdout=json.dumps({"loggedIn": True}))
@@ -1296,6 +1296,127 @@ class ClaudeAuthTests(unittest.TestCase):
                 refreshed = common.refresh_claude_oauth_tokens({"HOME": tmpdir})
 
             self.assertIsNone(refreshed)
+
+    def _write_expired_lane(self, tmpdir: str) -> tuple[Path, dict]:
+        credentials_path = Path(tmpdir) / ".claude" / ".credentials.json"
+        credentials_path.parent.mkdir(parents=True)
+        payload = {
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "expiresAt": 1780000000000,
+                "scopes": ["user:profile"],
+            }
+        }
+        credentials_path.write_text(json.dumps(payload), encoding="utf-8")
+        return credentials_path, payload
+
+    def test_failed_refresh_leaves_credential_file_unchanged(self) -> None:
+        for code in (429, 503, 400, 401):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmpdir:
+                path, _ = self._write_expired_lane(tmpdir)
+                before = path.read_bytes()
+                with mock.patch.object(
+                    common.urllib.request, "urlopen",
+                    side_effect=HTTPError(common.CLAUDE_OAUTH_TOKEN_URL, code, "x", hdrs=None, fp=None),
+                ):
+                    if code in (429, 503):
+                        with self.assertRaises(common.ClaudeAuthRetry):
+                            common.refresh_claude_oauth_tokens({"HOME": tmpdir})
+                    else:
+                        self.assertIsNone(common.refresh_claude_oauth_tokens({"HOME": tmpdir}))
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_429_recovers_lane_through_installed_cli_and_is_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path, payload = self._write_expired_lane(tmpdir)
+            common._CLAUDE_CLI_REFRESH_LAST_ATTEMPT.clear()
+
+            def fake_cli(command, **kwargs):
+                self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", kwargs["env"])
+                payload["claudeAiOauth"]["accessToken"] = "cli-access"
+                payload["claudeAiOauth"]["expiresAt"] = int(time.time() * 1000) + 3600_000
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="ok", stderr="")
+
+            env = {"HOME": tmpdir, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-stale"}
+            with (
+                mock.patch.object(
+                    common.urllib.request, "urlopen",
+                    side_effect=HTTPError(common.CLAUDE_OAUTH_TOKEN_URL, 429, "x", hdrs=None, fp=None),
+                ),
+                mock.patch.object(common, "run_command", side_effect=fake_cli) as run,
+            ):
+                refreshed = common.refresh_claude_oauth_tokens(env, cli_binary="/bin/claude")
+                self.assertEqual(refreshed["accessToken"], "cli-access")
+                self.assertTrue(common.claude_auth_ready(
+                    "/bin/claude", env={"HOME": tmpdir}, auth_status_payload={"loggedIn": True}
+                ))
+                # Expire again: second attempt inside the interval must not respawn the CLI.
+                payload["claudeAiOauth"]["expiresAt"] = 1780000000000
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaises(common.ClaudeAuthRetry):
+                    common.refresh_claude_oauth_tokens(env, cli_binary="/bin/claude")
+            self.assertEqual(run.call_count, 1)
+
+    def test_cli_recovery_failure_keeps_credentials_and_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path, _ = self._write_expired_lane(tmpdir)
+            common._CLAUDE_CLI_REFRESH_LAST_ATTEMPT.clear()
+            before = path.read_bytes()
+            with (
+                mock.patch.object(
+                    common.urllib.request, "urlopen",
+                    side_effect=HTTPError(common.CLAUDE_OAUTH_TOKEN_URL, 429, "x", hdrs=None, fp=None),
+                ),
+                mock.patch.object(common, "run_command", return_value=mock.Mock(returncode=1)),
+                self.assertRaises(common.ClaudeAuthRetry),
+            ):
+                common.refresh_claude_oauth_tokens({"HOME": tmpdir}, cli_binary="/bin/claude")
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_direct_refresh_request_matches_installed_client_shape(self) -> None:
+        self.assertEqual(set(common.CLAUDE_OAUTH_REFRESH_HEADERS), {"Content-Type", "User-Agent"})
+        self.assertIn("user:plugins", common.CLAUDE_OAUTH_SCOPES)
+        self.assertNotIn("org:create_api_key", common.CLAUDE_OAUTH_SCOPES)
+        self.assertEqual(
+            common._claude_refresh_scopes({"scopes": ["user:projects:a", "user:profile"]})[-1],
+            "user:projects:a",
+        )
+
+    def test_claude_auth_ready_config_dir_lane_recovers_via_cli_on_429_and_5xx(self) -> None:
+        for code in (429, 503):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmpdir:
+                common._CLAUDE_CLI_REFRESH_LAST_ATTEMPT.clear()
+                self.addCleanup(common._CLAUDE_CLI_REFRESH_LAST_ATTEMPT.clear)
+                lane = Path(tmpdir) / "lane2"
+                lane.mkdir()
+                path = lane / ".credentials.json"
+                payload = {"claudeAiOauth": {"accessToken": "old", "refreshToken": "r", "expiresAt": 1780000000000}}
+                path.write_text(json.dumps(payload), encoding="utf-8")
+
+                def fake_cli(command, **kwargs):
+                    self.assertIn("--no-session-persistence", command)
+                    self.assertEqual(kwargs["env"]["CLAUDE_CONFIG_DIR"], str(lane))
+                    payload["claudeAiOauth"]["accessToken"] = "new"
+                    payload["claudeAiOauth"]["expiresAt"] = int(time.time() * 1000) + 3600_000
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    return mock.Mock(returncode=0, stdout="ok", stderr="")
+
+                with (
+                    mock.patch.object(
+                        common.urllib.request, "urlopen",
+                        side_effect=HTTPError(common.CLAUDE_OAUTH_TOKEN_URL, code, "x", hdrs=None, fp=None),
+                    ),
+                    mock.patch.object(common, "run_command", side_effect=fake_cli) as run,
+                ):
+                    ready = common.claude_auth_ready(
+                        "/bin/claude",
+                        env={"HOME": tmpdir, "CLAUDE_CONFIG_DIR": str(lane)},
+                        auth_status_payload={"loggedIn": True},
+                    )
+                self.assertTrue(ready)
+                self.assertEqual(run.call_count, 1)
 
     def test_temporary_oauth_failures_preserve_retry_not_auth_rejection(self) -> None:
         oauth = {"accessToken": "expired-secret", "refreshToken": "refresh-secret", "expiresAt": 1}
@@ -4045,6 +4166,334 @@ class LogicalActivityReaderTests(unittest.TestCase):
                         [event_id],
                     )
                 build_snapshot.assert_not_called()
+
+    def test_task_scoped_stream_omits_unrelated_payloads_and_keeps_all_metadata(self):
+        target_task = "TARGET-TASK-001"
+        unrelated_sentinel = "UNRELATED-LARGE-PAYLOAD-" + ("X" * 2048)
+
+        # Spread 15 target events across two rotated archives and the active tail
+        # (exceeding any small recent-event window) interleaved with unrelated tasks
+        # and rows lacking task_id.
+        batch1 = [
+            {
+                "event_id": f"other-a-{idx}",
+                "task_id": f"OTHER-{idx % 4}",
+                "message": unrelated_sentinel,
+            }
+            for idx in range(40)
+        ] + [
+            {
+                "event_id": f"target-{idx}",
+                "task_id": target_task,
+                "message": f"target event {idx}",
+            }
+            for idx in range(5)
+        ] + [{"event_id": "no-task-a", "message": unrelated_sentinel}]
+        batch2 = [
+            {
+                "event_id": f"other-b-{idx}",
+                "task_id": f"OTHER-B-{idx % 3}",
+                "message": unrelated_sentinel,
+            }
+            for idx in range(40)
+        ] + [
+            {
+                "event_id": f"target-{idx}",
+                "task_id": f" {target_task} " if idx == 7 else target_task,
+                "message": f"target event {idx}",
+            }
+            for idx in range(5, 10)
+        ]
+        active_batch = [
+            {
+                "event_id": f"other-c-{idx}",
+                "task_id": "OTHER-ACTIVE",
+                "message": unrelated_sentinel,
+            }
+            for idx in range(40)
+        ] + [
+            {
+                "event_id": f"target-{idx}",
+                "task_id": target_task,
+                "message": f"target event {idx}",
+            }
+            for idx in range(10, 15)
+        ]
+
+        self._append_and_rotate(batch1)
+        self._append_and_rotate(batch2)
+        self._append_active(active_batch)
+
+        total_events = len(batch1) + len(batch2) + len(active_batch)
+        inspected: list[dict[str, object]] = []
+        created_paths: list[str] = []
+        original_replay = common._replay_logical_activity_snapshot
+        original_tempfile = common.tempfile.NamedTemporaryFile
+
+        def tracking_tempfile(*args, **kwargs):
+            handle = original_tempfile(*args, **kwargs)
+            if str(kwargs.get("prefix") or "").startswith(
+                "pantheon-activity-snapshot-"
+            ):
+                created_paths.append(handle.name)
+            return handle
+
+        def inspecting_replay(conn, on_collapse):
+            logical_rows = conn.execute(
+                "SELECT payload FROM logical_entries ORDER BY sequence"
+            ).fetchall()
+            seen_count = conn.execute("SELECT COUNT(*) FROM seen_events").fetchone()[0]
+            source_count = conn.execute(
+                "SELECT COUNT(*) FROM source_events"
+            ).fetchone()[0]
+            page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+            page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+            inspected.append(
+                {
+                    "conn": conn,
+                    "logical_payloads": [row[0] for row in logical_rows],
+                    "seen_count": seen_count,
+                    "source_count": source_count,
+                    "db_bytes": page_count * page_size,
+                    "paths_unlinked": all(
+                        not os.path.exists(path) for path in created_paths
+                    ),
+                }
+            )
+            yield from original_replay(conn, on_collapse)
+
+        with (
+            mock.patch.object(
+                common.tempfile,
+                "NamedTemporaryFile",
+                side_effect=tracking_tempfile,
+            ),
+            mock.patch.object(
+                common,
+                "_replay_logical_activity_snapshot",
+                side_effect=inspecting_replay,
+            ),
+        ):
+            full_rows = list(common.stream_logical_activity(self.log_path))
+            scoped_rows = list(
+                common.stream_logical_activity(self.log_path, task_id=target_task)
+            )
+
+        expected_rows = [
+            row
+            for row in full_rows
+            if str(row[0].get("task_id") or "").strip() == target_task
+        ]
+        self.assertEqual(len(expected_rows), 15)
+        self.assertEqual(scoped_rows, expected_rows)
+
+        self.assertEqual(len(inspected), 2)
+        full_info, scoped_info = inspected
+        self.assertEqual(len(full_info["logical_payloads"]), total_events)
+        self.assertEqual(len(scoped_info["logical_payloads"]), 15)
+        self.assertEqual(scoped_info["seen_count"], total_events)
+        self.assertEqual(scoped_info["source_count"], total_events)
+        self.assertTrue(scoped_info["paths_unlinked"])
+        self.assertTrue(all(not os.path.exists(path) for path in created_paths))
+        self.assertLess(scoped_info["db_bytes"], full_info["db_bytes"])
+        for payload in scoped_info["logical_payloads"]:
+            self.assertNotIn("UNRELATED-LARGE-PAYLOAD", payload)
+            self.assertNotIn("OTHER-", payload)
+            self.assertNotIn("no-task-a", payload)
+
+        with self.assertRaises(sqlite3.ProgrammingError):
+            scoped_info["conn"].execute("SELECT 1")
+
+    def test_task_scoped_stream_validates_all_unrelated_data_before_yielding(self):
+        target_task = "TARGET-VALIDATE-001"
+        cases = (
+            ("bad_json_in_unrelated_active", "Bad JSON"),
+            ("duplicate_json_key_in_unrelated_active", "duplicate JSON key is forbidden"),
+            ("duplicate_event_id_within_unrelated_source", "duplicate activity event_id"),
+            ("conflicting_event_id_across_unrelated_sources", "activity event_id payload mismatch"),
+        )
+        for case_name, expected_pattern in cases:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as case_tmp:
+                case_root = Path(case_tmp)
+                case_log = case_root / "ai-activity-log.jsonl"
+                with common.activity_audit_lock_file(case_log, shared=False):
+                    common.append_activity_log_entries_unlocked(
+                        case_log,
+                        [
+                            {
+                                "event_id": "target-1",
+                                "task_id": target_task,
+                                "message": "valid target event in rotated archive",
+                            },
+                            {
+                                "event_id": "unrelated-shared",
+                                "task_id": "UNRELATED-001",
+                                "message": "original unrelated payload",
+                            },
+                        ],
+                    )
+                    archive = common.rotate_activity_log_unlocked(
+                        case_log,
+                        max_bytes=1,
+                    )
+                self.assertIsNotNone(archive)
+
+                if case_name == "bad_json_in_unrelated_active":
+                    with case_log.open("ab") as handle:
+                        handle.write(b'{"task_id":"UNRELATED-999","broken":\n')
+                elif case_name == "duplicate_json_key_in_unrelated_active":
+                    with case_log.open("ab") as handle:
+                        handle.write(
+                            b'{"event_id":"dup-key","task_id":"UNRELATED-999","a":1,"a":2}\n'
+                        )
+                elif case_name == "duplicate_event_id_within_unrelated_source":
+                    with common.activity_audit_lock_file(case_log, shared=False):
+                        common.append_activity_log_entries_unlocked(
+                            case_log,
+                            [
+                                {
+                                    "event_id": "unrelated-dup-local",
+                                    "task_id": "UNRELATED-999",
+                                    "message": "first",
+                                },
+                                {
+                                    "event_id": "unrelated-dup-local",
+                                    "task_id": "UNRELATED-999",
+                                    "message": "second",
+                                },
+                            ],
+                        )
+                elif case_name == "conflicting_event_id_across_unrelated_sources":
+                    with common.activity_audit_lock_file(case_log, shared=False):
+                        common.append_activity_log_entries_unlocked(
+                            case_log,
+                            [
+                                {
+                                    "event_id": "unrelated-shared",
+                                    "task_id": "UNRELATED-001",
+                                    "message": "mutated unrelated payload",
+                                }
+                            ],
+                        )
+
+                yielded = []
+                with self.assertRaisesRegex(RuntimeError, expected_pattern):
+                    for row in common.stream_logical_activity(
+                        case_log,
+                        task_id=target_task,
+                    ):
+                        yielded.append(row)
+                self.assertEqual(yielded, [])
+
+    def test_task_scoped_stream_preserves_legacy_overlap_and_final_validation(self):
+        target_task = "TARGET-OVERLAP-001"
+        entries1 = [
+            {
+                "event_id": f"ov-{idx}",
+                "task_id": target_task if idx in (10, 700, 1490) else "OTHER-OV",
+                "message": f"msg-{idx}",
+            }
+            for idx in range(1500)
+        ]
+        entries2 = [
+            {
+                "event_id": f"ov-{idx}",
+                "task_id": target_task if idx in (10, 700, 1490, 1900) else "OTHER-OV",
+                "message": f"msg-{idx}",
+            }
+            for idx in range(500, 2000)
+        ]
+        f1 = self.archive_dir / "ai-activity-log.jsonl-2026-07-16T0358Z.gz"
+        f2 = self.archive_dir / "ai-activity-log.jsonl-2026-07-16T1130Z.gz"
+        self._write_gz(f1, entries1)
+        self._write_gz(f2, entries2)
+
+        full_collapses: list[tuple[str | None, str, int, int, str]] = []
+        scoped_collapses: list[tuple[str | None, str, int, int, str]] = []
+
+        full_rows = [
+            row
+            for row in common.stream_logical_activity(
+                self.log_path,
+                on_collapse=lambda prev, nxt, lines, nbytes, digest: full_collapses.append(
+                    (str(prev) if prev else None, str(nxt), lines, nbytes, digest)
+                ),
+            )
+            if str(row[0].get("task_id") or "").strip() == target_task
+        ]
+
+        real_final_validation = common._assert_activity_sources_stable_unlocked
+        with mock.patch.object(
+            common,
+            "_assert_activity_sources_stable_unlocked",
+            wraps=real_final_validation,
+        ) as final_validation:
+            stream = common.stream_logical_activity(
+                self.log_path,
+                on_collapse=lambda prev, nxt, lines, nbytes, digest: scoped_collapses.append(
+                    (str(prev) if prev else None, str(nxt), lines, nbytes, digest)
+                ),
+                task_id=target_task,
+            )
+            first_row = next(stream)
+            final_validation.assert_called_once()
+            scoped_rows = [first_row, *list(stream)]
+
+        self.assertEqual(scoped_rows, full_rows)
+        self.assertEqual(
+            [entry["event_id"] for entry, _src, _ln in scoped_rows],
+            ["ov-10", "ov-700", "ov-1490", "ov-1900"],
+        )
+        self.assertEqual(scoped_collapses, full_collapses)
+
+        # Invalid 999-line overlap on unrelated data must still fail closed.
+        self._write_gz(f2, entries2[1:])
+        with self.assertRaisesRegex(RuntimeError, "Invalid overlap length 999"):
+            list(common.stream_logical_activity(self.log_path, task_id=target_task))
+
+    def test_task_scoped_stream_rejects_noncanonical_task_id_and_invalid_args(self):
+        self._write_active([{"event_id": "e1", "task_id": "T1", "message": "ok"}])
+        for bad_task_id in ("", " T1", "T1 ", " T1 ", 42):
+            with (
+                self.subTest(task_id=bad_task_id),
+                mock.patch.object(
+                    common,
+                    "_build_logical_activity_snapshot_unlocked",
+                ) as build_snapshot,
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "requested activity task_id is not canonical",
+                ):
+                    list(
+                        common.stream_logical_activity(
+                            self.log_path,
+                            task_id=bad_task_id,  # type: ignore[arg-type]
+                        )
+                    )
+                build_snapshot.assert_not_called()
+
+        with common.activity_audit_lock_file(self.log_path, shared=True):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "task-scoped activity snapshot query is invalid",
+            ):
+                common._build_logical_activity_snapshot_unlocked(
+                    self.log_path,
+                    capture_logical_entries=False,
+                    task_id="T1",
+                )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "task-scoped activity snapshot query is invalid",
+            ):
+                common._build_logical_activity_snapshot_unlocked(
+                    self.log_path,
+                    capture_logical_entries=False,
+                    recent_task_id="T1",
+                    recent_limit=5,
+                    task_id="T1",
+                )
 
 
 class CanonicalCommitSubjectPrefixTests(unittest.TestCase):

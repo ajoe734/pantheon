@@ -40,6 +40,7 @@
         "paper_order_simulated",
         "paper_fill_simulated",
         "paper_futures_settled",
+        "paper_corporate_action_adjusted",
         "paper_margin_call",
         "paper_forced_liquidation",
         "persona_instrument_counterfactual",
