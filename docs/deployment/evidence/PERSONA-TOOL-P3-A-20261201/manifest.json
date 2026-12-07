@@ -1,8 +1,10 @@
 {
   "task_id": "PERSONA-TOOL-P3-A-20261201",
   "owner": "Antigravity",
-  "reviewer": "Antigravity2",
-  "review_independence_note": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family. Per AGENTS.md Review Independence, Human/Ops formally recorded the cross-family capacity exception at 2026-12-07T03:13:20Z (event human-ops-task-reassigned-a6461a1ccd78ebdb0a2483bdf069be7efdcf6eeb59df5a402066349e8ec3bbed; Claude/Codex/Copilot/Piastra had zero available capacity in runtime_snapshot; tracked in RES-P3A-001).",
+  "reviewer": "Claude",
+  "review_independence_note": "Cross-family independent review restored: owner=Antigravity and reviewer=Claude belong to distinct model families. Human/Ops formally restored reviewer=Claude at 2026-12-07T12:08:03Z (resolving the temporary 2026-12-07T03:13:20Z same-family capacity exception when Antigravity2 was assigned; tracked in RES-P3A-001).",
+  "pr_number": 8534,
+  "artifact_contract_revision": "Human/Ops added docs/operations/storage-manifest.json to the task artifact contract at 2026-12-07T12:07:57Z so changed persistent writers are registered per AGENTS.md Runtime Budget.",
   "base_branch": "dev",
   "base_dev_sha": "484c8e55c63be1d9f2d6c353258a67adb6ebccb2",
   "source_head": "b2807dd5b55677e93266f3355b33a91a1effe11f",
@@ -265,8 +267,8 @@
       "id": "RES-P3A-001",
       "category": "review_independence",
       "severity": "governance_policy",
-      "status": "exception_recorded",
-      "summary": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family. Per AGENTS.md Review Independence, Human/Ops formally recorded the cross-family capacity exception at 2026-12-07T03:13:20Z (event human-ops-task-reassigned-a6461a1ccd78ebdb0a2483bdf069be7efdcf6eeb59df5a402066349e8ec3bbed; Claude/Codex/Copilot/Piastra had zero available capacity).",
+      "status": "resolved",
+      "summary": "Resolved at 2026-12-07T12:08:03Z: Human/Ops restored cross-family independent reviewer=Claude (claude1 healthy), replacing the temporary 2026-12-07T03:13:20Z same-family capacity exception (Antigravity2).",
       "recommended_owner": "Human/Ops / Supervisor coordinator"
     },
     {
