@@ -9,10 +9,78 @@
     "dependency_track": "functional"
   },
   "delivery": {
-    "source": "PR #8124 refreshed with dev 9a6ad75a5 and Collector repair #8125; Claude's AC6 health regression return addressed in anchor e1954f854; fresh exact-head Claude review and required GitHub checks remain mandatory before supervisor integration",
+    "source": "Original R2 PR #8124 merged at 1a245a5ab60cb0a36406088d2dafc9a7dbc47c21 from Claude-approved eb33876db8c3535d82e740a31626b9838d087c26. Generation 3 corrects the original post-retirement non-release terminal path; fresh exact-head Claude review and required GitHub checks remain mandatory before supervisor integration.",
     "hosted": "pending deployment and first natural publication after switch",
     "no_hosted_mutation_performed": true,
     "pr": "https://github.com/ajoe734/pantheon/pull/8124"
+  },
+  "dec03_post_retirement_terminalization": {
+    "register_class": "RC2; existing persona-loop binding-retirement instance, original R2 acceptance 4 and 9",
+    "base_commit": "3b181ca6baa900a53f6ab7a31c77b84702cf8f57",
+    "anchor_commit": "7cb8b53aa",
+    "dispatch_evidence": {
+      "root_run": "47182018543",
+      "frontend": "c3e036c5a1b462a501679b81a518a51c3c15dd82",
+      "backend": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+      "read_only_receipts": "/tmp/pantheon-delivery-audit-20261201/root56-new-hosted-probe-inputs.tgVwFa6w/",
+      "decisions": [
+        "dec-rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4-c3eee1f688f911fd6b7a19be",
+        "dec-rb-eb74118dd3ca4b169496b1c239087512-10f5edf925c6ee395c123d29"
+      ],
+      "observation": "Supplied 2026-12-03 readbacks show post-retirement targets without settlement/enqueue despite active verified successors. Each successor has a same-open missing-price wait. These are pre-fix incident receipts supplied by the coordinator, not post-fix hosted acceptance."
+    },
+    "root_cause": "tick sorted shared-queue candidates by target open then binding id and broke on the first decision without a settlement. That break also skipped later retired candidates whose target was at/after retirement, even though superseded_by_publication needs no price or runtime mark. Equal targets therefore depended on arbitrary binding-id order; a later terminal target was always skipped.",
+    "change": "After the existing paused-successor hold and verified shared-successor admission, discovery closes/retries retired targets at/after retired_at with the existing _supersede_one before adding price-dependent candidates to the release schedule. Remaining releases keep their original ascending target-open order and missing-price barrier.",
+    "preserved": [
+      "Original settlement SET NX, immutable pending/terminal records, park journey, causal parent, deterministic expiry event id, accepted-event sent markers and retries.",
+      "No price read, fill, queue admission or counterfactual grade for superseded targets. Terminal decisions do not count as releases or later member marks.",
+      "Verified runtime/pool/tenant/persona successor lineage, retired discovery bounds and servant exclusions.",
+      "Operator and market paused-successor holds run before terminalization. Current decision generation, pre-retirement price-dependent release ordering, risk, grading and runtime idempotency remain on their existing paths.",
+      "No hosted mutation, state rewrite, paper_runtime admission change, publication change, ledger change or member-book change."
+    ],
+    "regression": {
+      "fixture": "Existing retirement_r2_case with full recorded pending envelope and RecordedDecisionTelemetry builder. Test-only replacement_id parameter varies lexical ordering without changing runtime/pool/lineage.",
+      "cases": "Eight cases: both binding-id orders, both discovery orders, target equal to or later than retirement, blocked by same-open/earlier active missing price. Each verifies immutable zero-fill terminalization, telemetry failure/retry and no duplicate records/events on a third pass; no enqueue or grade; active decision stays pending and is the only price read. Two more cases preserve operator/market pause with no writes or strategy/price reads.",
+      "before_fix": "Focused tests against unchanged producer: exit 1, 6 failed and 4 passed, 181 deselected in 2.48s. Six failures assert the missing superseded settlement; the two retired-first equal-target controls and two pause controls passed.",
+      "after_fix": "Focused tests: exit 0, 10 passed, 181 deselected in 1.99s."
+    },
+    "runtime_budget": {
+      "registration": "Existing task runtime budget in docs/operations/storage-manifest.json; unchanged record schema, writer families and retention.",
+      "cadence": "Existing 60-second producer tick and PENDING_DISCOVERY_DAYS=45; no additional recurring job, emitter or discovery pass.",
+      "count_and_size_at_hosted_scale": "Three paper personas with daily decisions. For each eligible parked decision, reuse at most one existing SET NX settlement, one journey and the existing park/expiry receipts/events; zero enqueues for this path. Existing decision-envelope-sized records; no added fields or byte growth per record.",
+      "growth_per_day_and_cap": "No new writer or retention growth relative to the existing supersession path; previously skipped outcomes can now write their already-budgeted records. Count bounded by indexed parked decisions within the existing 45-day discovery window, once per decision; existing 30-day Redis TTL. Telemetry retries reuse deterministic event ids and sent markers.",
+      "cleanup": "Existing Redis TTL without refresh on reads and existing lifecycle retention; no new files, queue, cache, temporary-directory writer or cleanup mechanism in product runtime."
+    },
+    "validation": [
+      {
+        "command": "timeout 120 python3 scripts/dev/provision_python_distribution.py",
+        "exit_code": 0,
+        "result": "Checkout-scoped .venv-pantheon installed and foreign-cwd import ownership verified; dependencies from supervisor-selected worker-test-python."
+      },
+      {
+        "command": "env TMPDIR=<isolated mktemp root> TMP=<same> TEMP=<same> timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py -k r2_post_retirement --basetemp=<same>/pytest --disable-warnings --tb=short",
+        "exit_code": 0,
+        "result": "10 passed, 181 deselected in 1.99s"
+      },
+      {
+        "command": "env TMPDIR=<isolated mktemp root> TMP=<same> TEMP=<same> timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_paper_parked_operator_pause.py --basetemp=<same>/pytest --disable-warnings --maxfail=3 --tb=short",
+        "exit_code": 0,
+        "result": "480 passed, 47 warnings, 118 subtests passed in 101.57s; includes real runtime/member-book integration, pause and original R2 ordering proofs"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed=true; 389 entries, 4 waivers, failures=[]; original R2 runtime budget remains registered"
+      },
+      {
+        "command": "git diff --check; python3 -m json.tool docs/deployment/evidence/PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130/evidence.json",
+        "exit_code": 0,
+        "result": "Whitespace and JSON validation passed."
+      }
+    ],
+    "delivery_state": "Source validated; independent Claude review, required CI, canonical integration and post-deploy hosted acceptance remain pending.",
+    "hosted_acceptance": "Use existing retirement-acceptance and original AC9 read-only readback after an exact release serves this correction. Name each decision, immutable superseded outcome and lifecycle receipt. Pre-retirement releases still require official-open and shared-runtime execution/no-trade proof. No post-fix hosted result is claimed.",
+    "residual_findings": "No new outside-scope defect found. Existing RC2 predecessor probe/configuration and RC3 temp lifetime/member-observation-cap residuals below remain with their recorded owners; prior receipts and completion obligations are retained."
   },
   "behavior": [
     "Only explicit publication-successor lineage with matching nonempty runtime_id/capital_pool_id and tenant/persona identity can forward a retired paper decision.",

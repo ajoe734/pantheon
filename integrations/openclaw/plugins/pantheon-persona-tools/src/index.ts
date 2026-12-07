@@ -1,14 +1,14 @@
 /**
- * Pantheon persona tools (design H9).
+ * Pantheon persona tools (design H9 / P0-B).
  *
- * Registers three agent tools - persona_memory_recall, persona_mental_model_read,
- * persona_proposal_submit - and forwards every call, with the host-provided agent
- * id, run id and session key, to the Pantheon adapter broker over the internal
- * network. The broker (not this plugin) resolves the persona, enforces the tool
- * profile and run purpose, reads memory and records the call. This plugin holds
- * only the broker secret from its own plugin config: no memory or persona-service
- * credential, no Hindsight path, no write path. There is no reflect tool; the
- * persona reasons itself.
+ * Registers four agent tools - persona_memory_recall, persona_mental_model_read,
+ * persona_capability_snapshot, persona_proposal_submit - and forwards every call,
+ * with the host-provided agent id, run id and session key, to the Pantheon adapter
+ * broker over the internal network. The broker (not this plugin) resolves the
+ * persona, enforces the tool profile and run purpose, reads memory or capability
+ * snapshots and records the call. This plugin holds only the broker secret from
+ * its own plugin config: no memory or persona-service credential, no Hindsight
+ * path, no write path. There is no reflect tool; the persona reasons itself.
  *
  * A before_tool_call hook (same plugin) asks the broker to authorize each
  * Pantheon tool call and blocks on any refusal, handler error or timeout, so a
@@ -19,16 +19,124 @@
  * plugin entry object, so it loads from a path without dependency resolution.
  */
 
+import { createHash } from "node:crypto";
+import {
+  TOOL_MARKET_DATA_SNAPSHOT,
+  TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+} from "./market_data_mcp.js";
+
+export {
+  TOOL_MARKET_DATA_SNAPSHOT,
+  TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+  MARKET_DATA_MCP_SERVER_ID,
+  MARKET_DATA_TOOL_VERSION,
+  MARKET_DATA_MCP_PROTOCOL_VERSION,
+  MAX_MARKET_DATA_CURSOR_CHARS,
+  MAX_MARKET_DATA_INSTRUMENTS,
+  MAX_MARKET_DATA_PAGE_LIMIT,
+  ENV_MARKET_DATA_MCP_ENABLED,
+  FORBIDDEN_MARKET_PARAM_KEYS,
+  MARKET_DATA_SNAPSHOT_PARAMETERS,
+  MARKET_DATA_SCHEMA_DIGEST,
+  MARKET_DATA_TOOL_SPEC,
+  findForbiddenMarketParamKey,
+  createMarketDataMcpServer,
+  serveMarketDataMcpStdio,
+  type MarketDataMcpConfig,
+  type MarketDataHostContext,
+  type MarketDataMcpDeps,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+} from "./market_data_mcp.js";
+
 export const PLUGIN_ID = "pantheon-persona-tools";
 export const TOOL_RECALL = "persona_memory_recall";
 export const TOOL_MENTAL_MODEL = "persona_mental_model_read";
+export const TOOL_CAPABILITY_SNAPSHOT = "persona_capability_snapshot";
 export const TOOL_PROPOSAL = "persona_proposal_submit";
-export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_PROPOSAL] as const;
+export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL] as const;
 export type PantheonTool = (typeof PANTHEON_TOOLS)[number];
+export const NATIVE_TOOL_SEARCH_TOOLS = ["tool_search", "tool_describe", "tool_call"] as const;
+export const NATIVE_SUBAGENT_TOOLS = ["sessions_spawn", "sessions_yield"] as const;
+export const NATIVE_GOVERNED_TOOLS = new Set<string>([
+  "read",
+  ...NATIVE_TOOL_SEARCH_TOOLS,
+  ...NATIVE_SUBAGENT_TOOLS,
+]);
+const NATIVE_DYNAMIC_AUTH_TOOLS = new Set<string>([
+  ...NATIVE_TOOL_SEARCH_TOOLS,
+  ...NATIVE_SUBAGENT_TOOLS,
+]);
+// Mirrored with broker MAX_CAPABILITY_CURSOR_CHARS (constant-length HMAC-bound cursor <= ~240 ASCII chars).
+export const MAX_CAPABILITY_CURSOR_CHARS = 512;
+export const PLUGIN_RUNTIME_TTL_MS = 300_000;
+const MAX_RUNTIME_SCHEMA_BYTES = 16_384;
 
 const DEFAULT_AUTHORIZE_TIMEOUT_MS = 5_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
-const PERSONA_CACHE_TTL_MS = 60_000;
+export const PERSONA_CACHE_TTL_MS = 60_000;
+const PERSONA_SESSION_CACHE_MAX = 500;
+
+const SINGLE_TOOL_DENIAL_REASONS = new Set([
+  "tool_outside_profile",
+  "tool_not_allowed_for_purpose",
+  "tool_not_authorized_by_owner",
+  "schema_digest_mismatch",
+  "server_identity_mismatch",
+  "tool_version_mismatch",
+  "invalid_parameters",
+  "snapshot_binding_mismatch",
+  "invalid_cursor",
+  "expired_cursor",
+  "cursor_encoding_overflow",
+  "run_call_limit_exceeded",
+  "call_store_cap_reached",
+  "call_not_authorized_by_hook",
+  "unknown_tool",
+  "recall_required_before_proposal",
+  "body_not_object",
+  "identity_fields_required",
+  "memory_api_unconfigured",
+  "memory_credential_unavailable",
+  "memory_unreachable",
+  "memory_unavailable",
+  "persona_mismatch",
+  "tool_call_target_required",
+  "forbidden_tool_target",
+  "spawn_target_not_approved_research_child",
+  "cross_tenant_spawn_forbidden",
+  "child_depth_limit_exceeded",
+  "child_concurrency_limit_exceeded",
+  "child_tool_outside_intersection",
+  "child_scope_intersection_empty",
+  "data_entitlement_denied",
+  "forged_identity_parameter",
+  "source_gap_missing_fields",
+  "bars_available_time_missing",
+  "daily_bars_store_missing",
+  "daily_bars_store_stale",
+  "symbols_not_in_store",
+  "snapshot_not_reproducible",
+  "snapshot_id_unknown",
+  "unsupported_frequency",
+  "unsupported_adjustment_policy",
+  "invalid_date_range",
+  "invalid_as_of",
+  "invalid_pagination",
+  "dataset_symbols_missing",
+  "dataset_symbols_over_limit",
+  "dataset_records_missing",
+  "market_data_connector_disabled",
+  "market_data_source_unconfigured",
+  "owner_approval_required",
+  "cursor_binding_mismatch",
+  "read_only_violation",
+]);
+
+const NON_PERSONA_AGENT_REASONS = new Set([
+  "not_a_persona_agent",
+  "unregistered_agent",
+]);
 
 export interface PluginConfig {
   brokerUrl: string;
@@ -117,6 +225,34 @@ const recallParameters = {
 
 const mentalModelParameters = { type: "object", additionalProperties: false, properties: {} } as const;
 
+const capabilitySnapshotParameters = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    query: {
+      type: "string",
+      maxLength: 200,
+      description: "Optional keyword filter over capabilities visible to this registered session.",
+    },
+    cursor: {
+      type: "string",
+      maxLength: MAX_CAPABILITY_CURSOR_CHARS,
+      description: "Opaque pagination cursor returned by a prior call for this exact session and snapshot.",
+    },
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: 50,
+      description: "Page size (default 20, maximum 50).",
+    },
+    include_schema_ref: {
+      type: "string",
+      maxLength: 200,
+      description: "Optional capability_id or schema_ref to retrieve its bounded schema summary.",
+    },
+  },
+} as const;
+
 const proposalParameters = {
   type: "object",
   additionalProperties: false,
@@ -127,6 +263,7 @@ const proposalParameters = {
       enum: [
         "demand", "admit", "reweight", "mutate_request", "remove",
         "widen_universe", "consult_request", "harness_patch", "no_action", "meeting_action",
+        "tool_capability_request",
       ],
     },
     reason: { type: "string", minLength: 1, maxLength: 4000 },
@@ -162,6 +299,15 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     parameters: mentalModelParameters,
   },
   {
+    name: TOOL_CAPABILITY_SNAPSHOT,
+    label: "Persona capability snapshot",
+    description:
+      "Read this session's bound capability snapshot separating effective (invocable now), " +
+      "requestable (discoverable for this tenant), and unknown or degraded capabilities. " +
+      "Read-only; authorized daily-cycle or research-readonly runs only; subject and tenant are bound by the host.",
+    parameters: capabilitySnapshotParameters,
+  },
+  {
     name: TOOL_PROPOSAL,
     label: "Persona proposal submit",
     description:
@@ -171,6 +317,50 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
   },
 ];
 
+// --- deterministic canonical JSON + SHA-256 schema digest (matches Python broker) --------
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    const entry = record[key];
+    if (entry === undefined) continue;
+    parts.push(`${JSON.stringify(key)}:${canonicalJson(entry)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+export function computeSchemaDigest(schema: object): string {
+  return `sha256:${createHash("sha256").update(canonicalJson(schema), "utf8").digest("hex")}`;
+}
+
+const REGISTERED_SPEC_DIGESTS = new Map<PantheonTool, string>(
+  TOOL_SPECS.map((spec) => [spec.name, computeSchemaDigest(spec.parameters)]),
+);
+
+function sanitizeSchemaObject(raw: unknown): Json | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(raw);
+  } catch {
+    return null;
+  }
+  if (!serialized || Buffer.byteLength(serialized, "utf8") > MAX_RUNTIME_SCHEMA_BYTES) return null;
+  const cloned = JSON.parse(serialized) as unknown;
+  if (!cloned || typeof cloned !== "object" || Array.isArray(cloned)) return null;
+  const obj = cloned as Json;
+  if (obj["type"] !== "object") return null;
+  return obj;
+}
+
 // --- minimal structural types for the parts of the OpenClaw plugin API used ---------------
 
 type Json = Record<string, unknown>;
@@ -179,9 +369,32 @@ type FetchLike = (url: string, init: { method: string; headers: Record<string, s
   json(): Promise<unknown>;
 }>;
 
+interface ActiveModelContext {
+  provider?: string;
+  modelId?: string;
+  modelRef?: string;
+}
+
 interface ToolContext {
   agentId?: string;
   sessionKey?: string;
+  sessionId?: string;
+  activeModel?: ActiveModelContext;
+}
+
+interface LlmInputEvent {
+  runId?: string;
+  sessionId?: string;
+  provider?: string;
+  model?: string;
+  tools?: unknown[];
+}
+
+interface LlmInputContext {
+  agentId?: string;
+  sessionKey?: string;
+  sessionId?: string;
+  runId?: string;
 }
 
 interface HookEvent {
@@ -197,6 +410,21 @@ interface HookContext {
   runId?: string;
 }
 
+interface ObservedToolRuntime {
+  name: PantheonTool;
+  description?: string;
+  parameters: Json;
+  schema_digest: string;
+  schema_transformed?: boolean;
+}
+
+interface ObservedLlmRuntime {
+  observedAtMs: number;
+  provider?: string;
+  model?: string;
+  tools: ObservedToolRuntime[];
+}
+
 interface AgentTool {
   name: string;
   label: string;
@@ -206,6 +434,8 @@ interface AgentTool {
 }
 
 export interface PluginApi {
+  id?: string;
+  version?: string;
   pluginConfig?: unknown;
   logger?: { warn?(message: string): void; error?(message: string): void; info?(message: string): void };
   registerTool(
@@ -215,6 +445,11 @@ export interface PluginApi {
   on(
     name: "before_tool_call",
     handler: (event: HookEvent, ctx: HookContext) => Promise<{ block?: boolean; blockReason?: string } | undefined>,
+    options?: { priority?: number },
+  ): void;
+  on(
+    name: "llm_input",
+    handler: (event: LlmInputEvent, ctx: LlmInputContext) => Promise<void> | void,
     options?: { priority?: number },
   ): void;
 }
@@ -234,15 +469,48 @@ class BrokerRefused extends Error {
   }
 }
 
+function addBoundedKey(target: Set<string>, key: string | null): void {
+  if (!key) return;
+  target.delete(key);
+  target.add(key);
+  while (target.size > PERSONA_SESSION_CACHE_MAX) {
+    const oldest = target.values().next().value;
+    if (oldest === undefined) break;
+    target.delete(oldest);
+  }
+}
+
 export function createPlugin(deps: PluginDeps = {}) {
   const doFetch: FetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<FetchLike>);
   const now = deps.now ?? Date.now;
   const env = deps.env ?? process.env;
+  // Shared across register(api) calls on this plugin module (OpenClaw may invoke llm_input,
+  // before_tool_call, and tool execute across boot vs pre-warmed runtime registries), keyed by
+  // host plugin id+version plus session/run identity so different versions, sessions, or runs
+  // never cross-contaminate while call-time revocations reach the active hook registry.
+  const observedLlmTools = new Map<string, ObservedLlmRuntime>();
+  // Session/identity Persona classification kept strictly separate from schema-observation TTL
+  // (PLUGIN_RUNTIME_TTL_MS) and run-specific lookup so cold llm_input-observed Persona sessions
+  // never become "unknown" on missing run_id or after observation expiry.
+  const observedPersonaSessions = new Set<string>();
+  const observedPersonaAgents = new Set<string>();
+  const observedPersonaSessionKeys = new Set<string>();
+  const personaSessions = new Map<
+    string,
+    {
+      tools: Set<string>;
+      nativeTools: Set<string>;
+      purpose?: string;
+      allowNativeRead: boolean;
+      deniedReason?: string;
+      at: number;
+    }
+  >();
 
   return {
     id: PLUGIN_ID,
     name: "Pantheon Persona Tools",
-    description: "Brokered persona agent tools: memory recall, standing-question read, proposal submit.",
+    description: "Brokered persona agent tools: memory recall, standing-question read, capability snapshot read, proposal submit.",
     configSchema: { safeParse: parseConfig, jsonSchema: CONFIG_JSON_SCHEMA },
     register(api: PluginApi): void {
       // Shipped as a stock plugin (enabled by default, no entry in openclaw.json) so the gateway config
@@ -263,8 +531,168 @@ export function createPlugin(deps: PluginDeps = {}) {
       if (!config) {
         api.logger?.error?.(`${PLUGIN_ID}: invalid plugin config; every Pantheon persona tool call will be blocked`);
       }
-      // agent id -> tools its broker run allows, learned from authorize responses.
-      const personaAgents = new Map<string, { tools: Set<string>; at: number }>();
+      // Host-provided plugin identity from OpenClawPluginApi (never synthesized from constants).
+      const hostPluginId = typeof api.id === "string" && api.id.trim() !== "" ? api.id.trim() : undefined;
+      const hostPluginVersion = typeof api.version === "string" && api.version.trim() !== "" ? api.version.trim() : undefined;
+
+      // (hostPluginId|hostPluginVersion|agentId|sessionKey) -> tools and purpose its broker run
+      // allows, learned from /authorize and invalidated by session-wide /authorize or /call denials.
+      // Scoped per session so a daily_cycle run's cache cannot widen a concurrent panel_interpretation
+      // or research_readonly session for the same persona agent (V02).
+      function agentScopeKey(agentId: string | undefined): string | null {
+        const clean = typeof agentId === "string" ? agentId.trim() : "";
+        if (!clean) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${clean}`;
+      }
+
+      function sessionOnlyScopeKey(sessionKey: string | undefined): string | null {
+        const clean = typeof sessionKey === "string" ? sessionKey.trim() : "";
+        if (!clean) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${clean}`;
+      }
+
+      function sessionCacheKey(agentId: string | undefined, sessionKey: string | undefined): string | null {
+        const cleanAgent = typeof agentId === "string" ? agentId.trim() : "";
+        const cleanSession = typeof sessionKey === "string" ? sessionKey.trim() : "";
+        if (!cleanAgent || !cleanSession) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanAgent}|${cleanSession}`;
+      }
+
+      function llmRunCacheKey(agentId: string | undefined, sessionKey: string | undefined, runId: string | undefined): string | null {
+        const cleanAgent = typeof agentId === "string" ? agentId.trim() : "";
+        const cleanSession = typeof sessionKey === "string" ? sessionKey.trim() : "";
+        const cleanRun = typeof runId === "string" ? runId.trim() : "";
+        if (!cleanAgent || !cleanSession || !cleanRun) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanAgent}|${cleanSession}|${cleanRun}`;
+      }
+
+      function rememberObservedPersona(agentId: string | undefined, sessionKey: string | undefined): void {
+        addBoundedKey(observedPersonaSessions, sessionCacheKey(agentId, sessionKey));
+        addBoundedKey(observedPersonaAgents, agentScopeKey(agentId));
+        addBoundedKey(observedPersonaSessionKeys, sessionOnlyScopeKey(sessionKey));
+      }
+
+      function clearObservedNonPersona(agentId: string | undefined, sessionKey: string | undefined): void {
+        const cacheKey = sessionCacheKey(agentId, sessionKey);
+        if (cacheKey) observedPersonaSessions.delete(cacheKey);
+        const sessionOnlyKey = sessionOnlyScopeKey(sessionKey);
+        if (sessionOnlyKey) observedPersonaSessionKeys.delete(sessionOnlyKey);
+        const aKey = agentScopeKey(agentId);
+        if (aKey) {
+          const prefix = `${aKey}|`;
+          let hasOtherSession = false;
+          for (const k of personaSessions.keys()) {
+            if (k.startsWith(prefix)) {
+              hasOtherSession = true;
+              break;
+            }
+          }
+          if (!hasOtherSession) {
+            for (const k of observedPersonaSessions) {
+              if (k.startsWith(prefix)) {
+                hasOtherSession = true;
+                break;
+              }
+            }
+          }
+          if (!hasOtherSession) observedPersonaAgents.delete(aKey);
+        }
+      }
+
+      function rememberSessionTools(
+        agentId: string,
+        sessionKey: string,
+        tools: string[],
+        purpose?: string,
+        allowNativeRead?: boolean,
+        nativeTools?: string[],
+      ): void {
+        const key = sessionCacheKey(agentId, sessionKey);
+        if (!key) return;
+        rememberObservedPersona(agentId, sessionKey);
+        const nativeReadAllowed =
+          typeof allowNativeRead === "boolean"
+            ? allowNativeRead
+            : purpose !== "research_readonly" && purpose !== "research_child";
+        personaSessions.delete(key);
+        personaSessions.set(key, {
+          tools: new Set(tools),
+          nativeTools: new Set(nativeTools ?? []),
+          ...(purpose ? { purpose } : {}),
+          allowNativeRead: nativeReadAllowed,
+          at: now(),
+        });
+        while (personaSessions.size > PERSONA_SESSION_CACHE_MAX) {
+          const oldest = personaSessions.keys().next().value;
+          if (oldest === undefined) break;
+          personaSessions.delete(oldest);
+        }
+      }
+
+      function rememberSessionDenied(
+        agentId: string,
+        sessionKey: string,
+        reason: string,
+        purpose?: string,
+      ): void {
+        const key = sessionCacheKey(agentId, sessionKey);
+        if (!key) return;
+        rememberObservedPersona(agentId, sessionKey);
+        personaSessions.delete(key);
+        personaSessions.set(key, {
+          tools: new Set(),
+          nativeTools: new Set(),
+          ...(purpose ? { purpose } : {}),
+          allowNativeRead: false,
+          deniedReason: reason,
+          at: now(),
+        });
+        while (personaSessions.size > PERSONA_SESSION_CACHE_MAX) {
+          const oldest = personaSessions.keys().next().value;
+          if (oldest === undefined) break;
+          personaSessions.delete(oldest);
+        }
+      }
+
+      function recordSessionDenialFromError(
+        agentId: string | undefined,
+        sessionKey: string | undefined,
+        error: unknown,
+      ): string {
+        const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+        const cacheKey = sessionCacheKey(agentId, sessionKey);
+        const existing = cacheKey ? personaSessions.get(cacheKey) : undefined;
+        const isKnownPersonaSession = Boolean(existing);
+        if (
+          cacheKey &&
+          agentId &&
+          sessionKey &&
+          !SINGLE_TOOL_DENIAL_REASONS.has(reason) &&
+          (isKnownPersonaSession || !NON_PERSONA_AGENT_REASONS.has(reason))
+        ) {
+          // Revocation, expiry, or owner/broker outage learned at /authorize or /call persists
+          // until trusted reauthorization, including after cache TTL expiry and on cold sessions.
+          rememberSessionDenied(agentId, sessionKey, reason, existing?.purpose);
+        }
+        return reason;
+      }
+
+      function rememberObservedLlmTools(
+        agentId: string,
+        sessionKey: string,
+        runId: string,
+        entry: ObservedLlmRuntime,
+      ): void {
+        const key = llmRunCacheKey(agentId, sessionKey, runId);
+        if (!key) return;
+        observedLlmTools.delete(key);
+        observedLlmTools.set(key, entry);
+        while (observedLlmTools.size > PERSONA_SESSION_CACHE_MAX) {
+          const oldest = observedLlmTools.keys().next().value;
+          if (oldest === undefined) break;
+          observedLlmTools.delete(oldest);
+        }
+      }
 
       async function post(path: "authorize" | "call", body: Json, timeoutMs: number): Promise<Json> {
         if (!config) throw new BrokerRefused(503, "plugin_config_invalid");
@@ -286,24 +714,206 @@ export function createPlugin(deps: PluginDeps = {}) {
         return payload;
       }
 
+      // Register llm_input before before_tool_call so legacy single-hook test doubles that capture
+      // the last api.on() callback still receive before_tool_call.
+      api.on(
+        "llm_input",
+        (event, ctx) => {
+          const agentId = typeof ctx?.agentId === "string" ? ctx.agentId.trim() : "";
+          const sessionKey = typeof ctx?.sessionKey === "string" ? ctx.sessionKey.trim() : "";
+          const runId = typeof event?.runId === "string" && event.runId.trim()
+            ? event.runId.trim()
+            : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
+          if (!Array.isArray(event?.tools)) {
+            return;
+          }
+          const observedTools: ObservedToolRuntime[] = [];
+          const seen = new Set<string>();
+          let sawPantheonTool = false;
+          for (const rawTool of event.tools) {
+            if (!rawTool || typeof rawTool !== "object" || Array.isArray(rawTool)) continue;
+            const rec = rawTool as Record<string, unknown>;
+            const name = typeof rec["name"] === "string" ? rec["name"].trim() : "";
+            // Strictly attest only tools owned by this plugin; core/MCP/foreign tools stay unknown.
+            if (!name || seen.has(name) || !(PANTHEON_TOOLS as readonly string[]).includes(name)) continue;
+            sawPantheonTool = true;
+            const parameters = sanitizeSchemaObject(rec["parameters"]);
+            if (!parameters) continue;
+            seen.add(name);
+            const toolName = name as PantheonTool;
+            const digest = computeSchemaDigest(parameters);
+            const registeredDigest = REGISTERED_SPEC_DIGESTS.get(toolName);
+            const description = typeof rec["description"] === "string" && rec["description"].trim()
+              ? rec["description"].trim().slice(0, 400)
+              : undefined;
+            observedTools.push({
+              name: toolName,
+              ...(description ? { description } : {}),
+              parameters,
+              schema_digest: digest,
+              schema_transformed: registeredDigest !== undefined && digest !== registeredDigest,
+            });
+          }
+          if (sawPantheonTool) {
+            // Session Persona classification stays separate from schema-observation freshness and
+            // run-specific lookup so cold Persona sessions still fail closed on missing host
+            // identity and enforce live native-read authority after PLUGIN_RUNTIME_TTL_MS elapses.
+            rememberObservedPersona(agentId, sessionKey);
+          }
+          if (!agentId || !sessionKey || !runId) {
+            return;
+          }
+          const provider = typeof event.provider === "string" && event.provider.trim() ? event.provider.trim() : undefined;
+          const model = typeof event.model === "string" && event.model.trim() ? event.model.trim() : undefined;
+          rememberObservedLlmTools(agentId, sessionKey, runId, {
+            observedAtMs: now(),
+            ...(provider ? { provider } : {}),
+            ...(model ? { model } : {}),
+            tools: observedTools,
+          });
+        },
+        { priority: 100 },
+      );
+
       api.on(
         "before_tool_call",
         async (event, ctx) => {
           const tool = event.toolName;
           const isPantheon = (PANTHEON_TOOLS as readonly string[]).includes(tool);
+          const agentId = typeof ctx?.agentId === "string" ? ctx.agentId.trim() : "";
+          const sessionKey = typeof ctx?.sessionKey === "string" ? ctx.sessionKey.trim() : "";
+          const runId = typeof event?.runId === "string" && event.runId.trim()
+            ? event.runId.trim()
+            : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
           if (!isPantheon) {
-            // Defense in depth for agents already known as persona agents: the agent's own
+            // Defense in depth for sessions already known as persona runs: the agent's own
             // tools.allow/deny stays the primary control, this only narrows further.
-            const known = ctx.agentId ? personaAgents.get(ctx.agentId) : undefined;
-            if (known && now() - known.at <= PERSONA_CACHE_TTL_MS && tool !== "read" && !known.tools.has(tool)) {
+            const cacheKey = sessionCacheKey(agentId, sessionKey);
+            const known = cacheKey ? personaSessions.get(cacheKey) : undefined;
+            const isObservedPersonaSession = Boolean(cacheKey && observedPersonaSessions.has(cacheKey));
+            const aKey = agentScopeKey(agentId);
+            const sKey = sessionOnlyScopeKey(sessionKey);
+            const isMissingIdentityForObservedPersona = Boolean(
+              (!sessionKey && aKey && observedPersonaAgents.has(aKey)) ||
+                (!agentId && sKey && observedPersonaSessionKeys.has(sKey)),
+            );
+            const isObservedPersona = isObservedPersonaSession || isMissingIdentityForObservedPersona;
+            const isNativeGoverned = NATIVE_GOVERNED_TOOLS.has(tool);
+            if (!known && !isObservedPersona) {
+              return undefined;
+            }
+            // Revocation, expiry, or owner/broker outage denials persist until trusted
+            // reauthorization, including after PERSONA_CACHE_TTL_MS has elapsed.
+            if (known?.deniedReason) {
+              return {
+                block: true,
+                blockReason: `persona session denied (${known.deniedReason}): tool ${tool} is blocked until reauthorized`,
+              };
+            }
+            // Native governed tools (read, native Tool Search, native subagent spawn/yield),
+            // dynamically granted tools in known.tools, and any non-Pantheon tool on a cold
+            // llm_input-observed Persona session (first call, cache clear, or post-restart)
+            // always verify live owner/purpose/revocation authority through /authorize.
+            const canonicalTool = tool === TOOL_MARKET_DATA_SNAPSHOT_ALIAS ? TOOL_MARKET_DATA_SNAPSHOT : tool;
+            const isDynamicGrantedTool = Boolean(known && (known.tools.has(tool) || known.tools.has(canonicalTool)));
+            const isColdObservedPersona = !known && isObservedPersona;
+            if (isNativeGoverned || isDynamicGrantedTool || isColdObservedPersona) {
+              if (tool === "read" && known && !known.allowNativeRead) {
+                return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
+              }
+              const missing = [
+                !agentId ? "agent_id" : "",
+                !sessionKey ? "session_key" : "",
+                !runId ? "run_id" : "",
+              ].filter(Boolean);
+              if (missing.length > 0 || !agentId || !sessionKey || !runId) {
+                api.logger?.warn?.(`${PLUGIN_ID}: ${tool} blocked, missing host identity: ${missing.join(",")}`);
+                return {
+                  block: true,
+                  blockReason: `persona_tools_blocked:missing_host_identity:${missing.join(",")} (missing host identity: agent, session or run id)`,
+                };
+              }
+              try {
+                const authBody: Json = {
+                  tool: canonicalTool,
+                  params: event.params ?? {},
+                  agent_id: agentId,
+                  run_id: runId,
+                  session_key: sessionKey,
+                  ...(typeof event.toolCallId === "string" && event.toolCallId.trim()
+                    ? { tool_call_id: event.toolCallId.trim() }
+                    : {}),
+                };
+                const result = await post(
+                  "authorize",
+                  authBody,
+                  config?.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS,
+                );
+                if (result["allowed"] !== true) {
+                  rememberSessionDenied(agentId, sessionKey, "broker_not_allowed", known?.purpose);
+                  return { block: true, blockReason: "broker did not allow the call" };
+                }
+                const allowedTools = Array.isArray(result["allowed_tools"])
+                  ? (result["allowed_tools"] as unknown[]).map(String)
+                  : (known ? [...known.tools] : []);
+                const allowedNativeTools = Array.isArray(result["allowed_native_tools"])
+                  ? (result["allowed_native_tools"] as unknown[]).map(String)
+                  : (known ? [...known.nativeTools] : []);
+                const purpose =
+                  typeof result["purpose"] === "string" && result["purpose"].trim()
+                    ? result["purpose"].trim()
+                    : known?.purpose;
+                const allowNativeRead =
+                  typeof result["allow_native_read"] === "boolean"
+                    ? result["allow_native_read"]
+                    : purpose !== "research_readonly" && purpose !== "research_child";
+                rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead, allowedNativeTools);
+                if (tool === "read" && !allowNativeRead) {
+                  return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
+                }
+                if (NATIVE_DYNAMIC_AUTH_TOOLS.has(tool) && !allowedNativeTools.includes(tool)) {
+                  return { block: true, blockReason: `tool ${tool} is not allowed for this persona session` };
+                }
+                if (!isNativeGoverned && !allowedTools.includes(canonicalTool)) {
+                  return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
+                }
+                return undefined;
+              } catch (error) {
+                const reason = recordSessionDenialFromError(agentId, sessionKey, error);
+                if (!known && NON_PERSONA_AGENT_REASONS.has(reason)) {
+                  clearObservedNonPersona(agentId, sessionKey);
+                  return undefined;
+                }
+                const evictsToolFromCache =
+                  reason === "tool_outside_profile" ||
+                  reason === "tool_not_allowed_for_purpose" ||
+                  reason === "tool_not_authorized_by_owner" ||
+                  reason === "schema_digest_mismatch" ||
+                  reason === "server_identity_mismatch" ||
+                  reason === "tool_version_mismatch" ||
+                  reason === "owner_approval_required" ||
+                  reason === "market_data_connector_disabled";
+                if (SINGLE_TOOL_DENIAL_REASONS.has(reason) && (known || tool === "read") && (evictsToolFromCache || tool === "read")) {
+                  const nextTools = known ? [...known.tools].filter((t) => t !== tool && t !== canonicalTool) : [];
+                  const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];
+                  rememberSessionTools(
+                    agentId,
+                    sessionKey,
+                    nextTools,
+                    known?.purpose,
+                    tool === "read" ? false : known?.allowNativeRead,
+                    nextNative,
+                  );
+                }
+                return { block: true, blockReason: `persona tool blocked: ${reason}` };
+              }
+            }
+            if (!known || !known.tools.has(tool)) {
               return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
             }
             return undefined;
           }
-          const agentId = ctx.agentId;
-          const sessionKey = ctx.sessionKey;
-          const runId = event.runId ?? ctx.runId;
-          const toolCallId = event.toolCallId;
+          const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId.trim() : "";
           const missing = [
             !agentId ? "agent_id" : "",
             !sessionKey ? "session_key" : "",
@@ -319,20 +929,56 @@ export function createPlugin(deps: PluginDeps = {}) {
             };
           }
           try {
+            const authBody: Json = {
+              tool,
+              params: event.params ?? {},
+              agent_id: agentId,
+              run_id: runId,
+              session_key: sessionKey,
+              tool_call_id: toolCallId,
+            };
+            if (tool === TOOL_CAPABILITY_SNAPSHOT) {
+              const llmKey = llmRunCacheKey(agentId, sessionKey, runId);
+              const obs = llmKey ? observedLlmTools.get(llmKey) : undefined;
+              if (obs && now() - obs.observedAtMs <= PLUGIN_RUNTIME_TTL_MS) {
+                authBody["plugin_runtime"] = {
+                  ...(hostPluginId ? { plugin_id: hostPluginId } : {}),
+                  ...(hostPluginVersion ? { plugin_version: hostPluginVersion } : {}),
+                  provenance: "llm_input_observed",
+                  agent_id: agentId,
+                  session_key: sessionKey,
+                  run_id: runId,
+                  observed_at_ms: obs.observedAtMs,
+                  ...(obs.provider ? { provider: obs.provider } : {}),
+                  ...(obs.model ? { model: obs.model } : {}),
+                  tools: obs.tools,
+                };
+              }
+            }
             const result = await post(
               "authorize",
-              { tool, params: event.params ?? {}, agent_id: agentId, run_id: runId, session_key: sessionKey, tool_call_id: toolCallId },
+              authBody,
               config?.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS,
             );
             if (result["allowed"] !== true) {
+              const cacheKey = sessionCacheKey(agentId, sessionKey);
+              if (cacheKey) {
+                rememberSessionDenied(agentId, sessionKey, "broker_not_allowed", personaSessions.get(cacheKey)?.purpose);
+              }
               return { block: true, blockReason: "broker did not allow the call" };
             }
             const allowedTools = Array.isArray(result["allowed_tools"]) ? (result["allowed_tools"] as unknown[]).map(String) : [];
-            personaAgents.set(agentId, { tools: new Set(allowedTools), at: now() });
+            const allowedNativeTools = Array.isArray(result["allowed_native_tools"])
+              ? (result["allowed_native_tools"] as unknown[]).map(String)
+              : [];
+            const purpose = typeof result["purpose"] === "string" && result["purpose"].trim() ? result["purpose"].trim() : undefined;
+            const allowNativeRead =
+              typeof result["allow_native_read"] === "boolean" ? result["allow_native_read"] : undefined;
+            rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead, allowedNativeTools);
             return undefined;
           } catch (error) {
             // Handler error, timeout, refusal and unreachable broker all block (fail closed).
-            const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+            const reason = recordSessionDenialFromError(agentId, sessionKey, error);
             return { block: true, blockReason: `persona tool blocked: ${reason}` };
           }
         },
@@ -343,6 +989,25 @@ export function createPlugin(deps: PluginDeps = {}) {
         (ctx) => {
           // Without a host-provided agent and session there is no identity to forward.
           if (!ctx.agentId || !ctx.sessionKey) return null;
+          const activeModel = ctx.activeModel && typeof ctx.activeModel === "object"
+            ? {
+                ...(typeof ctx.activeModel.provider === "string" && ctx.activeModel.provider.trim()
+                  ? { provider: ctx.activeModel.provider.trim() }
+                  : {}),
+                ...(typeof ctx.activeModel.modelId === "string" && ctx.activeModel.modelId.trim()
+                  ? { model_id: ctx.activeModel.modelId.trim() }
+                  : {}),
+                ...(typeof ctx.activeModel.modelRef === "string" && ctx.activeModel.modelRef.trim()
+                  ? { model_ref: ctx.activeModel.modelRef.trim() }
+                  : {}),
+              }
+            : undefined;
+          const sessionToolSummaries: ObservedToolRuntime[] = TOOL_SPECS.map((spec) => ({
+            name: spec.name,
+            description: spec.description,
+            parameters: spec.parameters as Json,
+            schema_digest: REGISTERED_SPEC_DIGESTS.get(spec.name) ?? computeSchemaDigest(spec.parameters),
+          }));
           return TOOL_SPECS.map((spec): AgentTool => ({
             name: spec.name,
             label: spec.label,
@@ -353,11 +1018,36 @@ export function createPlugin(deps: PluginDeps = {}) {
               // here), not in this plugin instance: OpenClaw may run the tool from another instance than the hook.
               // The broker refuses with call_not_authorized_by_hook when none was recorded for this agent,
               // session and tool call id.
-              const result = await post(
-                "call",
-                { tool: spec.name, params: params ?? {}, agent_id: ctx.agentId, session_key: ctx.sessionKey, tool_call_id: toolCallId },
-                config?.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
-              );
+              const callBody: Json = {
+                tool: spec.name,
+                params: params ?? {},
+                agent_id: ctx.agentId,
+                session_key: ctx.sessionKey,
+                tool_call_id: toolCallId,
+              };
+              if (spec.name === TOOL_CAPABILITY_SNAPSHOT) {
+                callBody["plugin_runtime"] = {
+                  ...(hostPluginId ? { plugin_id: hostPluginId } : {}),
+                  ...(hostPluginVersion ? { plugin_version: hostPluginVersion } : {}),
+                  provenance: "tool_factory_registered",
+                  agent_id: ctx.agentId,
+                  session_key: ctx.sessionKey,
+                  observed_at_ms: now(),
+                  ...(activeModel && Object.keys(activeModel).length > 0 ? { active_model: activeModel } : {}),
+                  tools: sessionToolSummaries,
+                };
+              }
+              let result: Json;
+              try {
+                result = await post(
+                  "call",
+                  callBody,
+                  config?.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
+                );
+              } catch (error) {
+                recordSessionDenialFromError(ctx.agentId, ctx.sessionKey, error);
+                throw error;
+              }
               const body = result["result"] ?? {};
               return { content: [{ type: "text", text: JSON.stringify(body) }], details: body };
             },

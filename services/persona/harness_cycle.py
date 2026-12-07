@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 
 from services.persona.harness import (
     EvidenceReference, HarnessError, ObservationRequest, PersistentHarnessOwner, PersonaPatch,
+    validate_harness_learning_change,
 )
 
 PROVIDER_REASONS = ("provider_unavailable", "deny_all_provider_unverified")
@@ -196,6 +197,11 @@ class HarnessLoop:
                     base_version=state["active_version"], rollback_target=state["active_version"],
                     patch_type=params.get("patch_type"), proposed_change=params.get("proposed_change") or {},
                     evidence_refs=refs, expected_effect=str(params.get("expected_effect") or proposal.get("reason")))
+                learning_reasons = validate_harness_learning_change(patch.patch_type, patch.proposed_change)
+                if "use_tool_capability_request" in learning_reasons:
+                    raise HarnessError("use_tool_capability_request", 422)
+                if learning_reasons:
+                    raise HarnessError(",".join(learning_reasons), 422)
                 self.harness.propose(persona_id, patch, "persona-cycle")
                 decision.update(status="patch_recorded", patch_id=patch.patch_id, reason="harness_patch_recorded")
             except Exception as exc:  # pydantic validation or owner refusal: readable, not silent

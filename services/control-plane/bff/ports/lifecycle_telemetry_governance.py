@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from services.control_plane.bff.core.owner_reads import cached_owner_call, selected_tenant
+from services.control_plane.bff.core.owner_reads import cached_owner_call, selected_tenant, cockpit_read_reuse
 from services.control_plane.bff.trade_journey_projection_store import (
     configured_projection_reader,
 )
@@ -516,7 +516,7 @@ class DomainIncidentPort:
             p = dict(q)
             try:
                 path = f"/api/incidents{('?' + urllib.parse.urlencode(p)) if p else ''}"
-                # Request-scoped only: a Cockpit pass lists incidents several times.
+                # Request single-flight; opted-in cockpit/shell GETs also reuse by scope.
                 fetched = cached_owner_call(
                     ("incidents_list", id(self), self._incidents_api_url, path, selected_tenant.get()),
                     lambda: self._http_json(path),
@@ -1805,6 +1805,13 @@ class DomainTelemetryPort:
 
     @staticmethod
     def _copy_json_value(value: Any) -> Any:
+        # Projection callers own the row, and borrow its nested read-only facts.
+        if cockpit_read_reuse.get():
+            if isinstance(value, dict):
+                return dict(value)
+            if isinstance(value, list):
+                return list(value)
+            return value
         if isinstance(value, dict):
             return {k: DomainTelemetryPort._copy_json_value(v) for k, v in value.items()}
         if isinstance(value, list):

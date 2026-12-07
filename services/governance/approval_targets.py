@@ -16,7 +16,162 @@ SUBJECT_FIELDS = {
     'paper_canary_candidacy': ('persona_id', 'from_stage', 'to_stage', 'quarter',
                               'ranking_snapshot_id', 'proposal_content_digest'),
     'evolution_execute': ('proposal_id', 'proposal_content_digest'),
+    'tool_capability_request': ('request_id', 'persona_id', 'capability_gap_type',
+                                'requested_operation', 'content_digest', 'run_purpose'),
 }
+TOOL_CAPABILITY_GAP_TYPES = frozenset({
+    'existing_tool_permission',
+    'worker_activation',
+    'missing_mcp_facade',
+    'adapter_gap',
+    'source_or_entitlement_gap',
+    'underlying_oss_gap',
+    'one_off_research_compute',
+})
+ENGINEERING_CAPABILITY_GAP_TYPES = frozenset({
+    'missing_mcp_facade',
+    'adapter_gap',
+    'underlying_oss_gap',
+})
+NON_ENGINEERING_CAPABILITY_GAP_TYPES = frozenset({
+    'existing_tool_permission',
+    'worker_activation',
+    'source_or_entitlement_gap',
+    'one_off_research_compute',
+})
+TOOL_CAPABILITY_GAP_ROUTING: dict[str, dict[str, Any]] = {
+    'existing_tool_permission': {
+        'gap_type': 'existing_tool_permission',
+        'engineering_eligible': False,
+        'target_owner': 'governance_persona_profile_owner',
+        'route_action': 'route_to_p1_tool_use_grant',
+        'expected_decision_kind': 'tool_use_grant',
+        'engineering_mode': None,
+    },
+    'worker_activation': {
+        'gap_type': 'worker_activation',
+        'engineering_eligible': False,
+        'target_owner': 'oss_worker_activation_owner',
+        'route_action': 'route_to_worker_activation_gate',
+        'expected_decision_kind': 'worker_activation',
+        'engineering_mode': None,
+    },
+    'source_or_entitlement_gap': {
+        'gap_type': 'source_or_entitlement_gap',
+        'engineering_eligible': False,
+        'target_owner': 'source_data_owner',
+        'route_action': 'route_to_source_entitlement_owner',
+        'expected_decision_kind': 'data_entitlement',
+        'engineering_mode': None,
+    },
+    'one_off_research_compute': {
+        'gap_type': 'one_off_research_compute',
+        'engineering_eligible': False,
+        'target_owner': 'existing_sandbox_oss_adapter',
+        'route_action': 'route_to_one_off_research_compute',
+        'expected_decision_kind': None,
+        'engineering_mode': None,
+    },
+    'missing_mcp_facade': {
+        'gap_type': 'missing_mcp_facade',
+        'engineering_eligible': True,
+        'target_owner': 'research_worker_gateway_owner',
+        'route_action': 'admit_thin_mcp_wrapper_engineering_task',
+        'expected_decision_kind': 'engineering_approval',
+        'engineering_mode': 'thin_mcp_wrapper',
+    },
+    'adapter_gap': {
+        'gap_type': 'adapter_gap',
+        'engineering_eligible': True,
+        'target_owner': 'existing_adapter_owner',
+        'route_action': 'admit_adapter_extension_engineering_task',
+        'expected_decision_kind': 'engineering_approval',
+        'engineering_mode': 'extend_existing_adapter',
+    },
+    'underlying_oss_gap': {
+        'gap_type': 'underlying_oss_gap',
+        'engineering_eligible': True,
+        'target_owner': 'research_oss_owner',
+        'route_action': 'admit_underlying_oss_gap_engineering_task',
+        'expected_decision_kind': 'engineering_approval',
+        'engineering_mode': 'underlying_oss_extension_or_adoption',
+    },
+}
+TOOL_CAPABILITY_DECISION_KINDS = frozenset({
+    'tool_use_grant',
+    'engineering_approval',
+    'worker_activation',
+    'data_entitlement',
+})
+_FORBIDDEN_ENGINEERING_SCOPE_PREFIXES = (
+    # Execution / LEAN / trading / broker / capital / promotion surfaces
+    'services/execution/',
+    'services/broker/',
+    'services/capital/',
+    'services/trade_journey/',
+    'services/promotion/',
+    'services/paper_fleet_reconciler/',
+    'services/reconciliation-drift/',
+    'lean/',
+    # Governance / permissions / auth / principal / service-token surfaces
+    'services/governance/',
+    'services/control-plane/governance/',
+    'services/control-plane/permissions/',
+    'services/control-plane/internal/',
+    'services/control_plane/internal/',
+    'services/auth/',
+    'services/dev-paper-principal-issuer/',
+    'services/runtime_auth.py',
+    'services/runtime_auth_inbound.py',
+    'services/service_token_file.py',
+    'services/external_egress.py',
+    # BFF / RuntimeBinding / runtime-manager / deployment control surfaces
+    'services/control-plane/bff/',
+    'services/bff/',
+    'services/runtime-manager/',
+    'services/runtime_manager/',
+    'services/deployment/',
+    'services/loop-control/',
+    # Repository / CI / orchestrator / secrets / deploy infrastructure
+    '.git/',
+    '.github/',
+    '.orchestrator/',
+    'secrets/',
+    'deploy/',
+    'env/',
+)
+_FORBIDDEN_GRANT_TOOL_TOKEN_RE = re.compile(
+    r'(?:^|[^a-z0-9])('
+    r'shell|exec|bash|sh|process|write|edit|apply_patch|patch|browser|web_fetch|web_search|cron|'
+    r'secret|secrets|token|credential|credentials|admin|administrator|'
+    r'order|orders|place_order|submit_order|trade|trading|broker|capital|capital_pool|'
+    r'capital_binding|runtime_binding|runtimebinding|lifecycle|lifecycle_promote|promote|deploy|'
+    r'live_execute|kill_switch|sandbox_escape|profile_patch'
+    r')(?:$|[^a-z0-9])',
+    re.I,
+)
+_GRANT_SCOPE_READ_WRITE = frozenset({'read_only', 'staged_artifact_write'})
+_GRANT_SCOPE_ALLOWED_KEYS = frozenset({
+    'decision_kind',
+    'tenant_id',
+    'persona_id',
+    'request_id',
+    'request_version',
+    'content_digest',
+    'run_purpose',
+    'granted_tools',
+    'tool_version',
+    'schema_digest',
+    'server_id',
+    'data_classes',
+    'read_write_behavior',
+    'connector_review_ref',
+    'tool_pins',
+    'target_repo',
+    'allowed_scope',
+    'prototype_ref',
+    'existing_capability_ref',
+})
 # The dedicated dev paper gate subject (services/governance/paper_approval_scope.DEV_PAPER_PROVISIONER_SUBJECT).
 # Its authority is bound to dev/paper/capital scale 0 by authorization_scope, so a pool risk decision decided
 # by it alone (the P-4 paper automated gate) is complete without a second human decider.
@@ -90,6 +245,193 @@ def subject_errors(target_type: Any, metadata: Optional[Mapping[str, Any]]) -> L
             errors.append('subject.quarter must be YYYY-Q1..Q4')
         if not re.fullmatch(r'[0-9a-f]{64}', str(subject.get('proposal_content_digest') or '')):
             errors.append('subject.proposal_content_digest must be SHA256')
+    if target_name(target_type) == 'tool_capability_request':
+        if subject.get('capability_gap_type') not in TOOL_CAPABILITY_GAP_TYPES:
+            errors.append('subject.capability_gap_type must be one of the seven governed capability gap categories')
+        if subject.get('run_purpose') != 'daily_cycle':
+            errors.append('subject.run_purpose must be daily_cycle')
+        if not re.fullmatch(r'[0-9a-f]{64}', str(subject.get('content_digest') or '')):
+            errors.append('subject.content_digest must be SHA256')
+    return errors
+
+
+def classify_tool_capability_gap(gap_type: Any) -> dict[str, Any]:
+    """Return the canonical routing metadata for one of the seven documented capability gap types."""
+    clean = str(gap_type or '').strip()
+    if clean not in TOOL_CAPABILITY_GAP_ROUTING:
+        raise ValueError('capability_gap_type must be one of the seven governed capability gap categories')
+    return dict(TOOL_CAPABILITY_GAP_ROUTING[clean])
+
+
+def is_forbidden_engineering_scope_path(path: str) -> bool:
+    """Reject traversal, wildcards, absolute paths, and capital/trading/auth/BFF/RuntimeBinding/bridge surfaces."""
+    clean = str(path or '').strip()
+    if not clean or clean.startswith('/') or clean.startswith('\\'):
+        return True
+    if any(ch in clean for ch in ('*', '?', '[', ']')):
+        return True
+    normalized = clean.replace('\\', '/')
+    parts = [part for part in normalized.split('/') if part]
+    if not parts or any(part in {'.', '..'} for part in parts):
+        return True
+    lowered = '/'.join(parts).lower()
+    if lowered in {'ai-status.json', 'current-work.md'} or lowered.startswith('ai-activity-log.'):
+        return True
+    for prefix in _FORBIDDEN_ENGINEERING_SCOPE_PREFIXES:
+        norm_prefix = prefix.rstrip('/')
+        if (
+            lowered == norm_prefix
+            or lowered.startswith(norm_prefix + '/')
+            or norm_prefix.startswith(lowered + '/')
+        ):
+            return True
+    return False
+
+
+def is_forbidden_grant_tool(name: str) -> bool:
+    clean = str(name or '').strip()
+    if not clean:
+        return True
+    return bool(_FORBIDDEN_GRANT_TOOL_TOKEN_RE.search(clean))
+
+
+def grant_scope_of(metadata: Optional[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    raw = (metadata or {}).get('grant_scope')
+    return raw if isinstance(raw, Mapping) else None
+
+
+def grant_scope_errors(
+    grant_scope: Any,
+    *,
+    subject: Optional[Mapping[str, Any]] = None,
+    tenant_id: Optional[str] = None,
+    persona_id: Optional[str] = None,
+    target_id: Optional[str] = None,
+    target_version: Optional[str] = None,
+    content_digest: Optional[str] = None,
+) -> List[str]:
+    """Validate locked grant_scope metadata for a tool_capability_request decision."""
+    if not isinstance(grant_scope, Mapping):
+        return ['grant_scope must be an object']
+    errors: List[str] = []
+    extra = sorted(str(k) for k in grant_scope.keys() if str(k) not in _GRANT_SCOPE_ALLOWED_KEYS)
+    if extra:
+        errors.append('grant_scope contains unsupported keys: ' + ','.join(extra))
+    decision_kind = str(grant_scope.get('decision_kind') or '').strip()
+    if decision_kind not in TOOL_CAPABILITY_DECISION_KINDS:
+        errors.append(
+            'grant_scope.decision_kind must be one of ' + ','.join(sorted(TOOL_CAPABILITY_DECISION_KINDS))
+        )
+    subj = subject if isinstance(subject, Mapping) else {}
+    if tenant_id and str(grant_scope.get('tenant_id') or '').strip() != tenant_id:
+        errors.append('grant_scope.tenant_id must match decision tenant_id')
+    if persona_id and str(grant_scope.get('persona_id') or '').strip() != persona_id:
+        errors.append('grant_scope.persona_id must match decision persona_id')
+    if target_id and str(grant_scope.get('request_id') or '').strip() != target_id:
+        errors.append('grant_scope.request_id must match target_id')
+    if target_version and str(grant_scope.get('request_version') or '').strip() != str(target_version):
+        errors.append('grant_scope.request_version must match target_version')
+    if content_digest and str(grant_scope.get('content_digest') or '').strip() != content_digest:
+        errors.append('grant_scope.content_digest must match proposal_content_digest')
+    if subj.get('persona_id') and str(grant_scope.get('persona_id') or '').strip() != str(subj.get('persona_id')):
+        errors.append('grant_scope.persona_id must match subject.persona_id')
+    if subj.get('request_id') and str(grant_scope.get('request_id') or '').strip() != str(subj.get('request_id')):
+        errors.append('grant_scope.request_id must match subject.request_id')
+    if subj.get('content_digest') and str(grant_scope.get('content_digest') or '').strip() != str(subj.get('content_digest')):
+        errors.append('grant_scope.content_digest must match subject.content_digest')
+    if str(grant_scope.get('run_purpose') or '').strip() != 'daily_cycle':
+        errors.append('grant_scope.run_purpose must be daily_cycle')
+
+    raw_tools = grant_scope.get('granted_tools')
+    if decision_kind == 'tool_use_grant':
+        if subj and str(subj.get('capability_gap_type') or '').strip() != 'existing_tool_permission':
+            errors.append(
+                'grant_scope.decision_kind=tool_use_grant requires subject.capability_gap_type=existing_tool_permission'
+            )
+        if not isinstance(raw_tools, list) or not raw_tools:
+            errors.append('grant_scope.granted_tools must be a non-empty list for tool_use_grant')
+        else:
+            seen_tools: set[str] = set()
+            for item in raw_tools:
+                if not isinstance(item, str) or not item.strip():
+                    errors.append('grant_scope.granted_tools entries must be non-blank strings')
+                    continue
+                clean = item.strip()
+                if clean in seen_tools:
+                    errors.append(f'grant_scope.granted_tools contains duplicate tool: {clean}')
+                seen_tools.add(clean)
+                if is_forbidden_grant_tool(clean):
+                    errors.append(f'grant_scope.granted_tools contains forbidden capability: {clean}')
+        for req_field in ('tool_version', 'schema_digest', 'server_id'):
+            val = str(grant_scope.get(req_field) or '').strip()
+            if not val or val.lower() == 'unknown':
+                errors.append(f'grant_scope.{req_field} is required and cannot be unknown')
+        rw = str(grant_scope.get('read_write_behavior') or '').strip()
+        if rw not in _GRANT_SCOPE_READ_WRITE:
+            errors.append('grant_scope.read_write_behavior must be read_only or staged_artifact_write')
+        elif subj.get('read_write_behavior') == 'read_only' and rw != 'read_only':
+            errors.append('grant_scope.read_write_behavior cannot widen read_only request')
+        dc = grant_scope.get('data_classes')
+        if not isinstance(dc, list) or not dc or any(not isinstance(x, str) or not x.strip() for x in dc):
+            errors.append('grant_scope.data_classes must be a non-empty list of strings')
+        elif isinstance(subj.get('data_classes'), list) and subj.get('data_classes'):
+            requested_dc = {str(x).strip() for x in subj['data_classes'] if str(x).strip()}
+            granted_dc = {str(x).strip() for x in dc if str(x).strip()}
+            if not granted_dc <= requested_dc:
+                errors.append('grant_scope.data_classes cannot widen beyond requested subject.data_classes')
+        pins = grant_scope.get('tool_pins')
+        if pins is not None:
+            if not isinstance(pins, Mapping):
+                errors.append('grant_scope.tool_pins must be an object')
+            else:
+                allowed_set = {str(t).strip() for t in (raw_tools or []) if isinstance(t, str) and t.strip()}
+                for tname, pin in pins.items():
+                    if str(tname).strip() not in allowed_set:
+                        errors.append(f'grant_scope.tool_pins contains ungranted tool: {tname}')
+                        continue
+                    if not isinstance(pin, Mapping):
+                        errors.append(f'grant_scope.tool_pins.{tname} must be an object')
+                        continue
+                    for pfield in ('tool_version', 'schema_digest', 'server_id'):
+                        pval = str(pin.get(pfield) or '').strip()
+                        if not pval or pval.lower() == 'unknown':
+                            errors.append(f'grant_scope.tool_pins.{tname}.{pfield} is required and cannot be unknown')
+    elif decision_kind in TOOL_CAPABILITY_DECISION_KINDS:
+        if raw_tools not in (None, []):
+            errors.append(f'grant_scope.granted_tools must be empty for decision_kind={decision_kind}')
+        gap_type = str(subj.get('capability_gap_type') or '').strip()
+        if gap_type:
+            if decision_kind == 'engineering_approval' and gap_type not in ENGINEERING_CAPABILITY_GAP_TYPES:
+                errors.append(
+                    'grant_scope.decision_kind=engineering_approval requires subject.capability_gap_type in '
+                    + ','.join(sorted(ENGINEERING_CAPABILITY_GAP_TYPES))
+                )
+            elif decision_kind == 'worker_activation' and gap_type != 'worker_activation':
+                errors.append(
+                    'grant_scope.decision_kind=worker_activation requires subject.capability_gap_type=worker_activation'
+                )
+            elif decision_kind == 'data_entitlement' and gap_type != 'source_or_entitlement_gap':
+                errors.append(
+                    'grant_scope.decision_kind=data_entitlement requires subject.capability_gap_type=source_or_entitlement_gap'
+                )
+        if decision_kind == 'engineering_approval':
+            if 'target_repo' in grant_scope and grant_scope.get('target_repo') is not None:
+                repo = str(grant_scope.get('target_repo') or '').strip()
+                if not repo or not re.fullmatch(r'[A-Za-z0-9._-]+', repo):
+                    errors.append('grant_scope.target_repo must be a valid repository name')
+            if 'allowed_scope' in grant_scope and grant_scope.get('allowed_scope') is not None:
+                scope = grant_scope.get('allowed_scope')
+                if not isinstance(scope, list) or not scope or len(scope) > 32:
+                    errors.append('grant_scope.allowed_scope must be a non-empty bounded list of paths')
+                else:
+                    for item in scope:
+                        if not isinstance(item, str) or is_forbidden_engineering_scope_path(item):
+                            errors.append(f'grant_scope.allowed_scope contains forbidden or invalid path: {item!r}')
+            for opt_ref in ('prototype_ref', 'existing_capability_ref'):
+                if opt_ref in grant_scope and grant_scope.get(opt_ref) is not None:
+                    val = str(grant_scope.get(opt_ref) or '').strip()
+                    if not val or len(val) > 300:
+                        errors.append(f'grant_scope.{opt_ref} must be a non-blank string <= 300 chars')
     return errors
 
 
@@ -97,6 +439,8 @@ def evidence_errors(target_type: Any, metadata: Optional[Mapping[str, Any]], pro
                     risk_level: Any, expires_at: Any, now: datetime) -> List[str]:
     """Errors that make a decided approval unusable for its action target."""
     errors = subject_errors(target_type, metadata)
+    if target_name(target_type) == 'tool_capability_request' and isinstance(metadata, Mapping) and 'grant_scope' in metadata:
+        errors.extend(grant_scope_errors(metadata.get('grant_scope'), subject=subject_of(metadata)))
     votes, risk = approvals(metadata), target_name(risk_level)
     bad = [v for v in votes if not (isinstance(v, Mapping) and isinstance(v.get('actor_id'), str)
                                     and v['actor_id'].strip() and is_authorized_to_decide(v.get('actor_role'), risk))]

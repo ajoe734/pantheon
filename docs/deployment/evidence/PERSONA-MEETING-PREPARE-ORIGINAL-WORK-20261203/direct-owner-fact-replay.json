@@ -1,0 +1,104 @@
+{
+  "scope": "Local controlled broker input and stand-in data owners; real registered broker paths, recorded proposal, controller output, meeting trigger, persisted Consultation/Workflow stores, restarted owner read and normal operator BFF shape. No hosted opening and no actual model decision.",
+  "source_files": {
+    "acceptance/persona_day.py": "603b3deab0c6ca011a95ccbea6afa9087cda794f4734f36b97608d533350f8c0",
+    "services/control-plane/bff/meetings/client.py": "ae7e5005727f5a90651ec35e0f8d531fffbf58077b03cd32f13829e25be435a4",
+    "integrations/openclaw/persona_ooda_runtime.py": "e6c6f7875a83fd3144aac94ad4f211eb85624439158dab4ea3d686e5e76c7b49"
+  },
+  "cases": [
+    {
+      "control": "supporting_direct_owner_fact",
+      "source_kind": "strategy_pool",
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": true,
+      "unproven": [],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "empty",
+      "proposal_source": {
+        "kind": "strategy_pool",
+        "source_owner": "persona",
+        "source_id": "persona-alpha@6",
+        "retrieval_mode": "owner_read"
+      },
+      "recorded_question": true
+    },
+    {
+      "control": "supporting_searched_article",
+      "source_kind": "search_excerpt",
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": true,
+      "unproven": [],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "ok",
+      "proposal_source": {
+        "kind": "search_excerpt",
+        "source_owner": "search",
+        "source_id": "s1",
+        "retrieval_mode": "hybrid"
+      },
+      "recorded_question": true
+    },
+    {
+      "control": "unassessed_retrieval",
+      "source_kind": "search_excerpt",
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": null,
+      "unproven": [
+        "relevance_unproven:persona_assessed_same_question_and_item"
+      ],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "ok",
+      "proposal_source": {
+        "kind": "search_excerpt",
+        "source_owner": "search",
+        "source_id": "s1",
+        "retrieval_mode": "hybrid"
+      },
+      "recorded_question": true
+    },
+    {
+      "control": "unresolved_retrieval",
+      "source_kind": "search_excerpt",
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": null,
+      "unproven": [
+        "relevance_unproven:persona_assessed_same_question_and_item"
+      ],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "ok",
+      "proposal_source": {
+        "kind": "search_excerpt",
+        "source_owner": "search",
+        "source_id": "s1",
+        "retrieval_mode": "hybrid"
+      },
+      "recorded_question": true
+    },
+    {
+      "control": "independent_pool_fact_while_search_unavailable",
+      "source_kind": "strategy_pool",
+      "origin": "persona_consult_request",
+      "delivered": true,
+      "positive": true,
+      "unproven": [],
+      "actual_opening_receipt": "meeting_opened",
+      "bound_broker_call_count": 2,
+      "search_result": "unavailable",
+      "proposal_source": {
+        "kind": "strategy_pool",
+        "source_owner": "persona",
+        "source_id": "persona-alpha@6",
+        "retrieval_mode": "owner_read"
+      },
+      "recorded_question": true
+    }
+  ]
+}
