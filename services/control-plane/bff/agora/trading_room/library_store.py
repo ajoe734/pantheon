@@ -314,7 +314,7 @@ class LibraryStoreMixin:
         total += sum(json_bytes(r) for r in self._lib_grants.values() if r.get("tenant_id") == tenant_id)
         total += sum(json_bytes(r) for r in self._lib_audit if r.get("tenant_id") == tenant_id)
         prefix = f"{tenant_id}|"
-        total += sum(json_bytes(r) for k, r in itertools.chain(self._lib_receipts.items(), self._idempotency_receipts.items()) if k.startswith(prefix))
+        total += sum(json_bytes(r) for k, r in itertools.chain(self._lib_receipts.items(), () if self._library_only else self._idempotency_receipts.items()) if k.startswith(prefix))
         return total
 
     def tenant_release_count(self, tenant_id: str) -> int:
@@ -674,14 +674,17 @@ class LibraryStoreMixin:
         if not proposal_update:
             return
         new = proposal_update["proposal"]
-        pid = str(new.get("proposalId") or "")
-        if new.get("status") == "preview" or not pid:
+        if new.get("status") == "preview":
             return  # not an accept/reject transition
-        if proposal_update["kind"] == "workspace_proposal":
-            rec = self.get_workspace_proposal_record(pid)
-        else:
-            rec = self.get_widget_revision_proposal_record(pid)
-        if rec is not None and (rec.get("proposal") or {}).get("status") != "preview":
+        is_workspace = proposal_update["kind"] == "workspace_proposal"
+        # WorkspaceProposal uses ``proposalId``; WidgetRevisionProposal uses ``id``.
+        pid = str((new.get("proposalId") or new.get("id")) if is_workspace else (new.get("id") or new.get("proposalId")) or "")
+        if not pid:
+            raise WorkspaceCasConflictError(
+                "proposal_not_pending", current_etag=None, current_version=None,
+                current_workspace_id=str(workspace.get("id") or "") or None)
+        rec = self.get_workspace_proposal_record(pid) if is_workspace else self.get_widget_revision_proposal_record(pid)
+        if rec is None or (rec.get("proposal") or {}).get("status") != "preview":
             raise WorkspaceCasConflictError(
                 "proposal_not_pending", current_etag=None, current_version=None,
                 current_workspace_id=str(workspace.get("id") or "") or None)

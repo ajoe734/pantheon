@@ -808,6 +808,12 @@ def test_deselected_widget_is_excluded_not_installed(env):
     assert ok.status_code == 200, ok.text
     installed = [w["id"] for v in ok.json()["data"]["workspace"]["views"] for w in v["widgets"]]
     assert not any(i.startswith(f"{drop}_lib_") for i in installed)
+    # partial selection => recipient-owned copy, no active installation pinned to the original release
+    body = ok.json()["data"]
+    assert body["mode"] == "copied" and body["installationId"] is None
+    assert not [i for i in store.installations.values() if i["recipient_user_id"] == "u2" and i["release_id"] == rel["releaseId"]]
+    copy_asset = store.assets[body["draftAssetId"]]
+    assert copy_asset["origin_type"] == "copied" and copy_asset["owner_user_id"] == "u2" and copy_asset["visibility"] == "private"
     bad = client.post(f"{A}/installations/preview", headers=h("u2", **K()),
                       json={"releaseId": rel["releaseId"], "workspaceId": ws2["workspace"]["id"],
                             "deselectedOptionalWidgetIds": ["nope"]})
@@ -858,3 +864,64 @@ def test_publish_metadata_is_scanned_and_import_lock_type_is_422(env):
         pkg["dependency_lock"] = ["not", "a", "dict"]
         imp = client.post(f"{A}/import", headers=h(**K()), json={"package": pkg})
         assert imp.status_code == 422, imp.text
+
+
+# ------------------------------------------------------------------ round-3 review regressions
+
+@pytest.mark.parametrize("kind", ["workspace_proposal", "widget_revision_proposal"])
+def test_accept_after_reject_is_blocked_at_commit_lock_for_both_proposal_kinds(kind):
+    from .library_models import WorkspaceCasConflictError
+    store = TradingRoomStore()
+    id_key = "proposalId" if kind == "workspace_proposal" else "id"
+    rejected = {id_key: "p-1", "status": "rejected", "workspaceId": "w1"}
+    if kind == "workspace_proposal":
+        store.upsert_workspace_proposal({**rejected, "status": "rejected"}, tenant_id="t1", user_id="u1") \
+            if hasattr(store, "upsert_workspace_proposal") else store._workspace_proposals.update(
+                {"p-1": {"tenant_id": "t1", "user_id": "u1", "proposal": rejected, "trigger_meta": {}}})
+    else:
+        store.upsert_widget_revision_proposal(rejected, tenant_id="t1", user_id="u1")
+    accept = {"kind": kind, "proposal": {id_key: "p-1", "status": "accepted", "workspaceId": "w1"}}
+    with pytest.raises(WorkspaceCasConflictError) as exc:
+        store._assert_proposal_pending(accept, {"id": "w1"})
+    assert exc.value.reason == "proposal_not_pending"
+    # a still-pending proposal passes; a proposal with no resolvable id fails closed
+    store.upsert_widget_revision_proposal({"id": "p-2", "status": "preview", "workspaceId": "w1"}, tenant_id="t1", user_id="u1")
+    if kind == "widget_revision_proposal":
+        store._assert_proposal_pending({"kind": kind, "proposal": {"id": "p-2", "status": "accepted"}}, {"id": "w1"})
+    with pytest.raises(WorkspaceCasConflictError):
+        store._assert_proposal_pending({"kind": kind, "proposal": {"status": "accepted"}}, {"id": "w1"})
+
+
+def test_lifecycle_previews_load_workspace_outside_library_commit_on_fresh_postgres_instances():
+    import os
+    import uuid
+    from . import store as store_module
+    dsn = os.getenv("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("TEST_DATABASE_URL is not set")
+    schema = f"agora_lib_{uuid.uuid4().hex[:12]}"
+
+    def fresh():
+        return make_app(store_module.PostgresTradingRoomStore(dsn=dsn, schema=schema), Clock())
+
+    client = fresh()
+    ws = make_workspace(client)
+    asset, rel1, _e = published(client, ws)
+    pv = install(fresh(), rel1["releaseId"], ws).json()["data"]
+    a1 = apply(fresh(), pv["previewId"], ws["etag"])
+    assert a1.status_code == 200, a1.text
+    ins1 = a1.json()["data"]["installation"]["installationId"]
+    for kind in ("uninstall", "upgrade"):
+        r = fresh().post(f"{A}/installations/{ins1}/{kind}-preview", headers=h(**K()), json={})
+        assert r.status_code in (201, 409), r.text  # never 404 workspace_not_found on a cold instance
+        if r.status_code == 201:
+            assert r.json()["data"]["baseWorkspaceEtag"] == a1.headers["etag"]
+
+
+def test_lifecycle_preview_base_etag_matches_normalized_workspace_etag(env):
+    client, store, _c, ws = env
+    _a, rel, _e = published(client, ws)
+    a1 = apply(client, install(client, rel["releaseId"], ws).json()["data"]["previewId"], ws["etag"])
+    ins = a1.json()["data"]["installation"]["installationId"]
+    un = client.post(f"{A}/installations/{ins}/uninstall-preview", headers=h(**K()), json={})
+    assert un.status_code == 201 and un.json()["data"]["baseWorkspaceEtag"] == a1.headers["etag"]

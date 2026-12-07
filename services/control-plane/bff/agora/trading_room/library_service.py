@@ -1661,7 +1661,7 @@ class LibraryService:
                      now: str, **extra: Any) -> Dict[str, Any]:
         return {
             "preview_id": _short("libprev"), "tenant_id": caller["tenant_id"], "user_id": caller["user_id"], "kind": kind,
-            "release_id": release_id, "workspace_id": workspace["id"], "base_workspace_etag": _workspace_etag(workspace),
+            "release_id": release_id, "workspace_id": workspace["id"], "base_workspace_etag": self._etag_of(workspace),
             "status": "preview", "created_at": now, **extra,
         }
 
@@ -1708,11 +1708,16 @@ class LibraryService:
                                           "workspace_id": workspace["id"], "summary": {"canActivate": can_activate}})
 
         return self._commit(caller, op="library.install.preview", op_type="install_preview", idem=idem, fn=fn,
-                            metadata_bytes=json_bytes(body))
+                            payload_write=bool(body.get("saveUnavailableDraft")), metadata_bytes=json_bytes(body))
 
     def _save_unavailable_draft(self, tx: Any, caller: Dict[str, Any], rel: Dict[str, Any], rev: Dict[str, Any],
                                 missing: List[Dict[str, Any]], now: str) -> str:
         """Recipient-owned private draft (origin 'copied'); never an active installation."""
+        return self._save_copied_draft(tx, caller, rel, rev, rev["canonical_payload"], now,
+                                       import_report={"missingDependencies": missing, "unavailableSources": []})
+
+    def _save_copied_draft(self, tx: Any, caller: Dict[str, Any], rel: Dict[str, Any], rev: Dict[str, Any],
+                           payload: Dict[str, Any], now: str, *, import_report: Dict[str, Any]) -> str:
         if self._user_asset_count(tx, caller) >= B.LIBRARY_MAX_ASSETS_PER_USER:
             raise quota_error("library_quota_reached", "Saved asset limit (50 per user) reached")
         src = tx.assets[rel["asset_id"]]
@@ -1725,10 +1730,10 @@ class LibraryService:
             "current_draft_revision_id": None, "latest_release_id": None, "latest_release_number": 0,
             "sensitivity": rev["sensitivity"], "can_export": False, "origin_type": "copied", "origin_ref": rel["release_id"],
             "attribution_verified": True, "metadata_bytes": json_bytes(meta), "created_at": now, "updated_at": now,
-            "deleted_at": None, "etag_rev": 1, "import_report": {"missingDependencies": missing, "unavailableSources": []},
+            "deleted_at": None, "etag_rev": 1, "import_report": import_report,
         }
         tx.assets[asset_id] = asset
-        draft = self._new_revision(tx, caller, asset, kind=src["asset_kind"], payload=rev["canonical_payload"],
+        draft = self._new_revision(tx, caller, asset, kind=src["asset_kind"], payload=payload,
                                    revision_kind="private_draft", sensitivity=rev["sensitivity"],
                                    slots=rev["parameter_slots"], now=now, can_export=False)
         asset["current_draft_revision_id"] = draft["revision_id"]
@@ -1815,6 +1820,32 @@ class LibraryService:
             new_ws, views, widgets = self._materialize(ws, rel, rev, prev["bindings"], target_view_id=prev.get("target_view_id"),
                                                        now=now, exclude=desel)
             new_ws = _touch_workspace(new_ws, now=now, generated_by="user_modified")
+            if desel:
+                # Doc 06 §5 / SD freeze §3.4: a partial selection is a recipient-owned copy, never a pin of the original release.
+                payload = copy.deepcopy(rev["canonical_payload"])
+                for v in payload.get("views") or []:
+                    v["widgets"] = [w for w in v.get("widgets") or [] if str(w.get("id")) not in desel]
+                draft_id = self._save_copied_draft(tx, caller, rel, rev, payload, now,
+                                                   import_report={"missingDependencies": [], "unavailableSources": [],
+                                                                  "deselectedWidgetIds": sorted(desel)})
+                ins = {"installation_id": None, "asset_id": draft_id}
+                prev["status"] = "applied"
+                return {
+                    "workspace": new_ws,
+                    "version_kwargs": {"created_at": now, "change_summary": f"copied Library release {rel['release_version']} (partial selection)",
+                                       "generated_by": "user_modified", "changed_by": caller["user_id"],
+                                       "reason": "library install", "affected_views": views, "affected_widgets": widgets},
+                    "decision_entry": {"proposalId": preview_id, "proposalKind": "library_install", "workspaceId": ws["id"],
+                                       "strategyId": ws.get("strategyId"), "strategyVersion": ws.get("strategyVersion"),
+                                       "trigger": "library_install", "proposer": "library", "decidedBy": caller["user_id"],
+                                       "decidedAt": now, "status": "accepted", "reason": "library install (copy)",
+                                       "changeSummary": f"copied {rel['listing_title']}", "effectEvaluation": "not_evaluated",
+                                       "rollbackAvailable": False},
+                    "audit": {"asset_id": rel["asset_id"], "release_id": rel["release_id"], "installation_id": None,
+                              "summary": {"kind": "install_copy", "draftAssetId": draft_id}},
+                    "body": {"installationId": None, "draftAssetId": draft_id, "mode": "copied"},
+                    "ref": {"assetId": draft_id}, "installation": None,
+                }
             ins = self._new_installation(tx, caller, rel, rev, workspace_id=ws["id"],
                                          version_id=f"trdv_{ws['id']}_v{new_ws['dashboardVersion']}", bindings=prev["bindings"],
                                          views=views, widgets=widgets, previous=None, source=preview_id, now=now,
@@ -1916,13 +1947,16 @@ class LibraryService:
 
     def _lifecycle_preview(self, installation_id: str, body: Dict[str, Any], identity: Any, key: Optional[str], *, kind: str) -> AtomicCommitResult:
         caller = self._caller(identity)
+        pre = self.store.library_read(lambda tx: dict(self._own_installation(tx, installation_id, caller)))
+        ws = self._load_workspace(pre["workspace_id"], identity)  # load outside the library-only commit (Postgres)
         idem = self._idem(key, op=f"library.install.{kind}_preview", resource=installation_id, method="POST",
                           path=f"/bff/agora/library/installations/{installation_id}/{kind}-preview", if_match=None, body=body)
 
         def fn(tx: Any) -> LibraryOpResult:
             now = self._now()
             ins = self._own_installation(tx, installation_id, caller)
-            ws = self._load_workspace(ins["workspace_id"], identity)
+            if ins["workspace_id"] != ws["id"]:
+                raise conflict("library_installation_state_invalid", "Installation workspace changed; retry")
             if kind == "uninstall":
                 if ins["status"] not in ("active", "revoked_blocked"):
                     raise conflict("library_installation_state_invalid", f"Installation is {ins['status']}")
@@ -1953,7 +1987,10 @@ class LibraryService:
                     raise conflict("library_release_revoked", "The rollback target release was revoked")
                 if self._release_permission(tx, prel, caller) < PERM_RANK["install"]:
                     raise not_found("library release")
-                self._assert_entitled(caller, prel["dependency_lock"], set(ins["recipient_bindings"].get("deselectedWidgetIds") or []))
+                _e, _cs, _v = self._registry(prel["dependency_lock"]["registry"]["registry_version"])
+                if prel["dependency_lock"]["registry"]["registry_checksum"] != _cs:
+                    raise validation("library_schema_or_registry_incompatible", "Registry checksum drift; rollback blocked")
+                self._assert_entitled(caller, prel["dependency_lock"], set(prev["recipient_bindings"].get("deselectedWidgetIds") or []))
                 target_release = prel["release_id"]
                 detail = {"toInstallationId": prev["installation_id"], "toVersion": prev["pinned_release_version"]}
             row = self._preview_row(caller, kind=kind, release_id=target_release, workspace=ws, now=now,
