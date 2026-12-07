@@ -121,7 +121,7 @@ A user request must be classified before implementation. Do not create a new bac
 |---|---|---|
 | Apache ECharts | Existing complex 2D visualizations, heatmap, graph/network, sankey, custom series | Retain as primary advanced renderer |
 | Recharts | Existing ordinary React charts | Retain for existing simple charts |
-| Vega-Lite | Declarative, AI-authored layered/faceted/concatenated and interactive views | Prototype as a restricted adapter |
+| Vega-Lite | Declarative, AI-authored layered/faceted/concatenated and interactive views | Integrate as a restricted adapter only where existing ChartSpec/ECharts cannot express a required view |
 | Vega runtime | Runtime/compiler dependency required by Vega-Lite integration | Include only as needed by the adapter |
 | Lightweight Charts | Specialized high-performance financial time series and chart plugins | Benchmark only if ECharts fails a defined finance-chart acceptance target |
 | Plotly.js | Specialized scientific/3D visualization | Defer until a concrete user requirement proves a gap |
