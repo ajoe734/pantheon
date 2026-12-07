@@ -1,6 +1,6 @@
 {
   "task_id": "AGORA-VIZ-SD-DATA-FACTOR-20261207",
-  "scope": "documentation_and_frozen_fixture_only",
+  "scope": "documentation_only",
   "base_commit": "d541fac0b7c7268667c5cff8138fa8fa42e3a6f9",
   "frontend_inspected_commit": "4fd6088d5478d32911029628d5047b5e37c6bbdf",
   "frontend_note": "07 evidence commit 3a082b20 is not an ancestor of this head; FE rows re-read at this head",
@@ -21,13 +21,11 @@
     "|| 0 (expected_value)"
   ],
   "artifacts_sha256": {
-    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md": "eb607eabf0603ce828211069dfc10387164892ed8d096d87fd0a807553a588b0",
-    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/fixtures/factor_series_parity.v1.json": "c5fc14f06804e7e90987c7dc19155c1128e1140508154ccde3d89be3a9030096",
-    "services/registry/tests/test_factor_series_contract_fixture.py": "9f4b6a72f253f2ff35d5d473499faf0717ec9463c20c148fc19a12705f3d075a"
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md": "dc7e27dd5ed0ed1d8bd528920e319b2fcd2ee75775eb7bea3643f0b0c26f16dc"
   },
   "verification": {
-    "command": "pytest services/registry/tests/test_factor_series_contract_fixture.py services/control-plane/bff/agora/trading_data",
+    "command": "one-off pytest of the embedded guard test against the embedded fixture at base d541fac0b (5 cases) and trading_data suite (6 tests)",
     "result": "11 passed",
-    "note": "fixture inputs synthetic; not governed-dataset or live evidence; no hosted/runtime acceptance claimed"
+    "note": "fixture inputs synthetic; not governed-dataset or live evidence; guard test/fixture are embedded in the SD doc, not committed as files; no hosted/runtime acceptance claimed"
   }
 }

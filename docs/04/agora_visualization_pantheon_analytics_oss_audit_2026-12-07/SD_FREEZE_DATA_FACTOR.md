@@ -3,7 +3,7 @@
 - Task: `AGORA-VIZ-SD-DATA-FACTOR-20261207` (WP-0 / WP-1 / WP-4, Card 2 of [08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md))
 - Date: 2026-12-07
 - Contract labels (SD §14.1): **Data/Widget mapping = SPECIFIED**; **Factor-series request/result = SPECIFIED for shape, semantics and fixtures; OPEN for the three named owner decisions in §6**.
-- Scope: documentation + one frozen fixture + one parity test. No application code is changed or deleted here; deletions below are WP-1 obligations.
+- Scope: documentation with an embedded frozen fixture and guard test. No application code is changed or deleted here; deletions below are WP-1 obligations.
 - Non-goals (binding): no second query service, no new DSL/evaluator, no chart-triggered Research Run/StrategyArtifact.
 
 ## 0. Source identities inspected
@@ -137,7 +137,7 @@ This maps 1:1 onto the SD §5.3 conceptual shape; `asOf` is the envelope `as_of`
 
 ### 4.4 Frozen fixtures (executable)
 
-`fixtures/factor_series_parity.v1.json` (generated from `services/registry/factor_rule.py:_eval_node_series` at base `d541fac0b`; 8 synthetic daily closes, `2026-11-02…11` UTC). Guard test: `services/registry/tests/test_factor_series_contract_fixture.py` (5 cases, `pytest.approx` abs 1e-9, plus warm-up count and `evaluate_factor_expression` last-value parity).
+Fixture `factor_series_parity.v1` (embedded verbatim below; generated from `services/registry/factor_rule.py:_eval_node_series` at base `d541fac0b`; 8 synthetic daily closes, `2026-11-02…11` UTC). The artifact contract for this task allows only this document and the evidence manifest, so the fixture and its guard test are carried here for the WP-4 owner to commit as files (suggested paths: `services/registry/tests/fixtures/factor_series_parity.v1.json`, `services/registry/tests/test_factor_series_contract_fixture.py`). Verification run at base: the guard below, 5 cases, `pytest.approx` abs 1e-9, plus warm-up count and `evaluate_factor_expression` last-value parity, all passed.
 
 | Case | Expression | Parameters | `warmup_count` | Points (`null` = JSON null) |
 |---|---|---|---|---|
@@ -170,3 +170,373 @@ Inputs are synthetic and prove evaluator parity only; they are **not** evidence 
 | D7 | Governed-dataset snapshot fixture and `dataset_version`/entitlement source symbols | data owner | WP-4 integrated cases |
 
 Per SD §14.1 the Widget-data map and Factor shape/fixtures are frozen at revision `1`; changes increment the revision and notify WP-1/WP-4 consumers.
+
+## 7. Appendix — frozen fixture JSON
+
+```json
+{
+ "fixture_id": "factor_series_parity.v1",
+ "source": "services/registry/factor_rule.py:_eval_node_series via parse_factor_expression",
+ "inputs": {
+  "close": [
+   {
+    "timestamp": "2026-11-02T05:30:00Z",
+    "value": 100.0
+   },
+   {
+    "timestamp": "2026-11-03T05:30:00Z",
+    "value": 102.0
+   },
+   {
+    "timestamp": "2026-11-04T05:30:00Z",
+    "value": 101.0
+   },
+   {
+    "timestamp": "2026-11-05T05:30:00Z",
+    "value": 105.0
+   },
+   {
+    "timestamp": "2026-11-06T05:30:00Z",
+    "value": 103.0
+   },
+   {
+    "timestamp": "2026-11-09T05:30:00Z",
+    "value": 99.0
+   },
+   {
+    "timestamp": "2026-11-10T05:30:00Z",
+    "value": 104.0
+   },
+   {
+    "timestamp": "2026-11-11T05:30:00Z",
+    "value": 108.0
+   }
+  ],
+  "input_name": "close",
+  "note": "synthetic frozen inputs; unit-level canonical-evaluator parity only, not a governed-dataset claim"
+ },
+ "cases": {
+  "real_ts_mean_3": {
+   "expression": {
+    "op": "ts_mean",
+    "args": [
+     {
+      "ref": "close"
+     },
+     {
+      "const_param": "w"
+     }
+    ]
+   },
+   "parameters": {
+    "w": 3
+   },
+   "expected_points": [
+    {
+     "timestamp": "2026-11-02T05:30:00Z",
+     "value": null
+    },
+    {
+     "timestamp": "2026-11-03T05:30:00Z",
+     "value": null
+    },
+    {
+     "timestamp": "2026-11-04T05:30:00Z",
+     "value": 101.0
+    },
+    {
+     "timestamp": "2026-11-05T05:30:00Z",
+     "value": 102.666666666667
+    },
+    {
+     "timestamp": "2026-11-06T05:30:00Z",
+     "value": 103.0
+    },
+    {
+     "timestamp": "2026-11-09T05:30:00Z",
+     "value": 102.333333333333
+    },
+    {
+     "timestamp": "2026-11-10T05:30:00Z",
+     "value": 102.0
+    },
+    {
+     "timestamp": "2026-11-11T05:30:00Z",
+     "value": 103.666666666667
+    }
+   ],
+   "warmup_count": 2,
+   "evaluate_factor_expression_last": 103.66666666666667
+  },
+  "warmup_pct_change_1": {
+   "expression": {
+    "op": "pct_change",
+    "args": [
+     {
+      "ref": "close"
+     },
+     {
+      "const_param": "k"
+     }
+    ]
+   },
+   "parameters": {
+    "k": 1
+   },
+   "expected_points": [
+    {
+     "timestamp": "2026-11-02T05:30:00Z",
+     "value": null
+    },
+    {
+     "timestamp": "2026-11-03T05:30:00Z",
+     "value": 0.02
+    },
+    {
+     "timestamp": "2026-11-04T05:30:00Z",
+     "value": -0.009803921569
+    },
+    {
+     "timestamp": "2026-11-05T05:30:00Z",
+     "value": 0.039603960396
+    },
+    {
+     "timestamp": "2026-11-06T05:30:00Z",
+     "value": -0.019047619048
+    },
+    {
+     "timestamp": "2026-11-09T05:30:00Z",
+     "value": -0.038834951456
+    },
+    {
+     "timestamp": "2026-11-10T05:30:00Z",
+     "value": 0.050505050505
+    },
+    {
+     "timestamp": "2026-11-11T05:30:00Z",
+     "value": 0.038461538462
+    }
+   ],
+   "warmup_count": 1,
+   "evaluate_factor_expression_last": 0.038461538461538464
+  },
+  "warmup_ts_zscore_3": {
+   "expression": {
+    "op": "ts_zscore",
+    "args": [
+     {
+      "ref": "close"
+     },
+     {
+      "const_param": "w"
+     }
+    ]
+   },
+   "parameters": {
+    "w": 3
+   },
+   "expected_points": [
+    {
+     "timestamp": "2026-11-02T05:30:00Z",
+     "value": null
+    },
+    {
+     "timestamp": "2026-11-03T05:30:00Z",
+     "value": null
+    },
+    {
+     "timestamp": "2026-11-04T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-05T05:30:00Z",
+     "value": 1.372812945967
+    },
+    {
+     "timestamp": "2026-11-06T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-09T05:30:00Z",
+     "value": -1.336306209562
+    },
+    {
+     "timestamp": "2026-11-10T05:30:00Z",
+     "value": 0.925820099773
+    },
+    {
+     "timestamp": "2026-11-11T05:30:00Z",
+     "value": 1.176964698553
+    }
+   ],
+   "warmup_count": 2,
+   "evaluate_factor_expression_last": 1.1769646985527396
+  },
+  "null_log_nonpositive": {
+   "expression": {
+    "op": "log",
+    "args": [
+     {
+      "op": "sub",
+      "args": [
+       {
+        "ref": "close"
+       },
+       {
+        "const_param": "floor"
+       }
+      ]
+     }
+    ]
+   },
+   "parameters": {
+    "floor": 100
+   },
+   "expected_points": [
+    {
+     "timestamp": "2026-11-02T05:30:00Z",
+     "value": null
+    },
+    {
+     "timestamp": "2026-11-03T05:30:00Z",
+     "value": 0.69314718056
+    },
+    {
+     "timestamp": "2026-11-04T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-05T05:30:00Z",
+     "value": 1.609437912434
+    },
+    {
+     "timestamp": "2026-11-06T05:30:00Z",
+     "value": 1.098612288668
+    },
+    {
+     "timestamp": "2026-11-09T05:30:00Z",
+     "value": null
+    },
+    {
+     "timestamp": "2026-11-10T05:30:00Z",
+     "value": 1.38629436112
+    },
+    {
+     "timestamp": "2026-11-11T05:30:00Z",
+     "value": 2.07944154168
+    }
+   ],
+   "warmup_count": 1,
+   "evaluate_factor_expression_last": 2.0794415416798357
+  },
+  "div_zero_denominator_is_zero_not_null": {
+   "expression": {
+    "op": "div",
+    "args": [
+     {
+      "ref": "close"
+     },
+     {
+      "op": "sub",
+      "args": [
+       {
+        "ref": "close"
+       },
+       {
+        "ref": "close"
+       }
+      ]
+     }
+    ]
+   },
+   "parameters": {},
+   "expected_points": [
+    {
+     "timestamp": "2026-11-02T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-03T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-04T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-05T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-06T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-09T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-10T05:30:00Z",
+     "value": 0.0
+    },
+    {
+     "timestamp": "2026-11-11T05:30:00Z",
+     "value": 0.0
+    }
+   ],
+   "warmup_count": 0,
+   "evaluate_factor_expression_last": 0.0
+  }
+ }
+}
+```
+
+## 8. Appendix — guard test (fixture path adjusted by the committing owner)
+
+```python
+"""Frozen parity fixture for the Agora Factor-series contract (AGORA-VIZ-SD-DATA-FACTOR-20261207).
+
+Pins the canonical evaluator's per-bar series (NaN warm-up/invalid -> JSON null) so a future
+bounded series read path must match ``factor_rule._eval_node_series`` and never coerce null to 0.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pytest
+
+from services.registry import factor_rule as fr
+
+_FIXTURE = (
+    Path(__file__).resolve().parents[3]
+    / "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/fixtures/factor_series_parity.v1.json"
+)
+_DOC = json.loads(_FIXTURE.read_text())
+_CLOSES = tuple(p["value"] for p in _DOC["inputs"]["close"])
+
+
+@pytest.mark.parametrize("case_id", sorted(_DOC["cases"]))
+def test_series_matches_frozen_fixture(case_id):
+    case = _DOC["cases"][case_id]
+    parsed = fr.parse_factor_expression(
+        case["expression"], allow_cross_sectional=False, allow_literal_constants=False
+    )
+    series, _ = fr._eval_node_series(parsed, {"close": _CLOSES}, case["parameters"])
+    expected = case["expected_points"]
+    assert len(series) == len(expected) == len(_CLOSES)
+    for value, point in zip(series, expected):
+        if point["value"] is None:
+            assert not math.isfinite(value)
+        else:
+            assert value == pytest.approx(point["value"], abs=1e-9)
+    warmup = 0
+    for point in expected:
+        if point["value"] is not None:
+            break
+        warmup += 1
+    assert warmup == case["warmup_count"]
+    last = case["evaluate_factor_expression_last"]
+    assert fr.evaluate_factor_expression(case["expression"], {"close": _CLOSES}, case["parameters"]) == pytest.approx(last)
+```
