@@ -962,7 +962,7 @@ def verify_formal_experiment_replay(
         "tenant_id": str(tenant_id or "").strip(),
         "persona_id": orig_persona,
         "verifier": "verifier:research-experiment-authority-replay",
-        "status": "verified" if comparison.get("reproducible") else "diverged",
+        "status": "verified" if comparison.get("verified") is True else "diverged",
         "replayed_at": replayed_at,
         "input_digest": str(replay.get("input_digest") or "unknown"),
         "result_digest": str(replay.get("result_digest") or "unknown"),

@@ -10770,3 +10770,206 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
         httpd.server_close()
         orch_server.should_exit = True
         orch_thread.join(timeout=5.0)
+
+def test_p3a_broker_call_measurements_child_receipts_legacy_rows_isolation_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Pure-Python P3-A broker tests: persisted measurements, child correlation, legacy rows, isolation, rollback."""
+    import sqlite3
+
+    from persona_tool_broker import (
+        PERSONA_MEMORY_RECALL_TOOL,
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+        PURPOSE_DAILY_CYCLE,
+        BrokerRefusal,
+        MemoryCallError,
+    )
+
+    monkeypatch.setenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "true")
+    ALPHA = "persona-p3a-broker"
+    CHILD = "persona-p3a-child"
+    db_path = tmp_path / "broker-p3a.sqlite3"
+    agents = {
+        ALPHA: {
+            "id": ALPHA,
+            "tenant_id": "tenant-p3a",
+            "profile_revision": "rev-p3a-1",
+            "tools": {
+                **PERSONA_AGENT_TOOL_PROFILE,
+                "allow": list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+                "deny": list(PERSONA_AGENT_TOOL_PROFILE["deny"]),
+            },
+        },
+        CHILD: {
+            "id": CHILD,
+            "tenant_id": "tenant-p3a",
+            "profile_revision": "rev-child-1",
+            "tools": dict(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+    }
+
+    call_idx = {"n": 0}
+
+    def fake_memory_get(path: str, params: dict, *, actor_roles=None):
+        call_idx["n"] += 1
+        if call_idx["n"] == 2:
+            raise MemoryCallError(504, "memory_timeout")
+        return {
+            "hits": [
+                {
+                    "type": "persona",
+                    "source_id": f"m-{call_idx['n']}",
+                    "canonical_ref": f"persona:m-{call_idx['n']}",
+                    "text": "PRIVATE_MEMORY_TEXT_MUST_NOT_LEAK_INTO_MEASUREMENT",
+                }
+            ]
+        }
+
+    cfg = BrokerConfig(enabled=True, token="tok-p3a", state_path=str(db_path))
+    broker = PersonaToolBroker(cfg, agent_lookup=lambda a: agents.get(a), memory_get=fake_memory_get)
+    reg = broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-p3a", tenant_id="tenant-p3a", snapshot_id="snap-p3a-1")
+    skey = f"agent:{ALPHA}:openai-user:u-p3a"
+
+    def _call_recall(tc_id: str, query: str):
+        a = broker.handle(
+            authorization="Bearer tok-p3a",
+            authorize_only=True,
+            body={
+                "tool": PERSONA_MEMORY_RECALL_TOOL,
+                "agent_id": ALPHA,
+                "session_key": skey,
+                "run_id": "run-p3a-1",
+                "tool_call_id": tc_id,
+                "params": {"query": query, "bank": "own"},
+            },
+        )
+        assert a.status_code == 200, a.body
+        return broker.handle(
+            authorization="Bearer tok-p3a",
+            authorize_only=False,
+            body={
+                "tool": PERSONA_MEMORY_RECALL_TOOL,
+                "agent_id": ALPHA,
+                "session_key": skey,
+                "run_id": "run-p3a-1",
+                "tool_call_id": tc_id,
+                "params": {"query": query, "bank": "own"},
+            },
+        )
+
+    # 1. Real success (call 1), real timeout (call 2), controlled retry (call 3) on same query!
+    r1 = _call_recall("tc-ok-1", "SECRET_QUERY_TEXT_NEVER_IN_MEASUREMENT")
+    assert r1.status_code == 200
+    r2 = _call_recall("tc-timeout-2", "retry-work-query")
+    assert r2.status_code == 503
+    r3 = _call_recall("tc-retry-ok-3", "retry-work-query")
+    assert r3.status_code == 200
+
+    # 2. Register verified child delegations: one pending, one announced, one revoked.
+    broker.register_child_delegation(
+        reg["run_ref"], child_agent_id=CHILD, child_run_id="ch-pending", case_ref="case-1", question="q1"
+    )
+    broker.register_child_delegation(
+        reg["run_ref"], child_agent_id=CHILD, child_run_id="ch-done", case_ref="case-2", question="q2"
+    )
+    broker.record_child_announce(
+        reg["run_ref"],
+        child_run_id="ch-done",
+        result_id="res-ch-done",
+        case_ref="case-2",
+        artifact_id="art-ch-done",
+        checksum="sha256:" + "a" * 64,
+    )
+    broker.register_child_delegation(
+        reg["run_ref"], child_agent_id=CHILD, child_run_id="ch-rev", case_ref="case-3", question="q3"
+    )
+    broker.revoke_child_delegation(reg["run_ref"], child_run_id="ch-rev", reason="grant_revoked")
+
+    # 3. Inject a legacy pre-P3-A call row directly with empty measurement='' to verify backward compatibility.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO calls(run_ref, run_id, tool, persona_id, param_digest, canonical_ids, outcome, reason, proposal, at, bank, measurement) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                reg["run_ref"],
+                "run-p3a-1",
+                PERSONA_MEMORY_RECALL_TOOL,
+                ALPHA,
+                "legacy_digest_1234567890",
+                "[]",
+                "ok",
+                "",
+                None,
+                "2026-12-01T00:00:00Z",
+                "own",
+                "",
+            ),
+        )
+        conn.commit()
+
+    # 4. Restart broker on same SQLite DB & verify persistence, privacy, legacy readback, and tenant isolation.
+    restarted = PersonaToolBroker(cfg, agent_lookup=lambda a: agents.get(a), memory_get=fake_memory_get)
+    with pytest.raises(BrokerRefusal) as exc_tenant:
+        restarted.extract_receipt_measurements(reg["run_ref"], tenant_id="tenant-other")
+    assert exc_tenant.value.status_code == 403
+
+    receipts = restarted.extract_receipt_measurements(reg["run_ref"], tenant_id="tenant-p3a", persona_id=ALPHA)
+    serialized = json.dumps(receipts)
+    assert "SECRET_QUERY_TEXT_NEVER_IN_MEASUREMENT" not in serialized
+    assert "PRIVATE_MEMORY_TEXT_MUST_NOT_LEAK_INTO_MEASUREMENT" not in serialized
+
+    # Calls 2 & 3 share the same work_ref (same query digest) but have distinct attempt_ids!
+    timeout_rec = next(r for r in receipts if r.get("tool_call_id") == "tc-timeout-2")
+    retry_rec = next(r for r in receipts if r.get("tool_call_id") == "tc-retry-ok-3")
+    assert timeout_rec["work_ref"] == retry_rec["work_ref"]
+    assert timeout_rec["attempt_id"] != retry_rec["attempt_id"]
+    assert timeout_rec["outcome_category"] == "timeout"
+    assert timeout_rec["timing"]["retryable"] is True
+    assert retry_rec["outcome_category"] == "success"
+    # Absent owner cost stays "unknown" (never silently coerced to 0).
+    assert retry_rec["cost"]["amount"] == "unknown"
+    assert retry_rec["cost"]["is_estimated"] is True
+
+    # Legacy row read back with explicit unknown cost/duration.
+    legacy_rec = next(r for r in receipts if str(r.get("source_event_id") or "").startswith("broker_legacy:"))
+    assert legacy_rec["cost"]["amount"] == "unknown"
+    assert legacy_rec["timing"]["monotonic_duration_ms"] == "unknown"
+
+    # Verified child receipts correlated accurately (pending, success, refused).
+    child_by_att = {r["attempt_id"]: r for r in receipts if r.get("source_kind") == "child_announce_receipt"}
+    assert child_by_att["ch-pending"]["outcome_category"] == "pending"
+    assert child_by_att["ch-pending"]["timing"]["terminal"] is False
+    assert child_by_att["ch-done"]["outcome_category"] == "success"
+    assert child_by_att["ch-rev"]["outcome_category"] == "refused"
+
+    # 5. Rollback flag disables new measurement projection while keeping calls & existing records intact.
+    monkeypatch.setenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "false")
+    a_rb = restarted.handle(
+        authorization="Bearer tok-p3a",
+        authorize_only=True,
+        body={
+            "tool": PERSONA_MEMORY_RECALL_TOOL,
+            "agent_id": ALPHA,
+            "session_key": skey,
+            "run_id": "run-p3a-1",
+            "tool_call_id": "tc-rb-4",
+            "params": {"query": "rollback-check", "bank": "own"},
+        },
+    )
+    assert a_rb.status_code == 200
+    r_rb = restarted.handle(
+        authorization="Bearer tok-p3a",
+        authorize_only=False,
+        body={
+            "tool": PERSONA_MEMORY_RECALL_TOOL,
+            "agent_id": ALPHA,
+            "session_key": skey,
+            "run_id": "run-p3a-1",
+            "tool_call_id": "tc-rb-4",
+            "params": {"query": "rollback-check", "bank": "own"},
+        },
+    )
+    assert r_rb.status_code == 200
+    rec_after_rb = restarted.run_record(reg["run_ref"])
+    assert "measurement" not in rec_after_rb["calls"][-1]
+    assert "measurement" in rec_after_rb["calls"][0]
