@@ -303,7 +303,7 @@ class ResearchAuthorityHttpClient:
         artifact_type: str,
         artifact_family: str,
         title: str,
-        storage_ref: Mapping[str, Any],
+        storage_ref: str | Mapping[str, Any],
         checksum: str,
         idempotency_key: str,
         tenant_id: str,
@@ -316,6 +316,14 @@ class ResearchAuthorityHttpClient:
         clean_checksum = _required_text(checksum, "checksum")
         clean_tenant = _required_text(tenant_id, "tenant_id")
         clean_key = _required_text(idempotency_key, "idempotency_key")
+        if isinstance(storage_ref, Mapping):
+            sb = str(storage_ref.get("backend") or "object_store").strip()
+            sp = str(storage_ref.get("path") or "").strip().lstrip("/")
+            if not sp:
+                raise ResearchAuthorityError("storage_ref.path is required")
+            storage_ref_str = f"{sb}://{sp}"
+        else:
+            storage_ref_str = _required_text(storage_ref, "storage_ref")
         meta = dict(metadata or {})
         _reject_exploratory_or_mutation_metadata(meta, label="ResearchArtifact", allow_exploratory_flag=False)
         meta["tenant_id"] = clean_tenant
@@ -323,7 +331,7 @@ class ResearchAuthorityHttpClient:
             "artifact_type": _required_text(artifact_type, "artifact_type"),
             "artifact_family": _required_text(artifact_family, "artifact_family"),
             "title": _required_text(title, "title"),
-            "storage_ref": dict(storage_ref),
+            "storage_ref": storage_ref_str,
             "checksum": clean_checksum,
             "registry_hints": {
                 "artifact_type": _required_text(artifact_type, "artifact_type"),

@@ -3281,11 +3281,24 @@ def _vectorbt_runtime_versions() -> dict[str, str]:
     return versions
 
 
+def _sanitize_json_numbers(value: Any) -> Any:
+    """Convert non-finite floats (NaN/Inf) to None so outputs are strict RFC-8259 JSON across HTTP readback."""
+    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {k: _sanitize_json_numbers(v) for k, v in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_sanitize_json_numbers(v) for v in value]
+    return value
+
+
 def _deterministic_window_metrics(summary: Mapping[str, Any]) -> dict[str, Any]:
     """Strip ephemeral run_id from a window summary for deterministic digesting."""
     cleaned = copy.deepcopy(dict(summary))
     cleaned.pop("run_id", None)
-    return cleaned
+    return _sanitize_json_numbers(cleaned)
 
 
 def run_governed_persona_backtest(
@@ -3452,9 +3465,13 @@ def run_governed_persona_backtest(
             "IS/OOS slices must execute on the real vectorbt backend",
         )
 
-    is_summary = _summarize_window_result(is_dataset, is_result, window_fraction=float(in_sample_fraction))
-    oos_summary = _summarize_window_result(
-        oos_dataset, oos_result, window_fraction=round(1.0 - float(in_sample_fraction), 4)
+    is_summary = _sanitize_json_numbers(
+        _summarize_window_result(is_dataset, is_result, window_fraction=float(in_sample_fraction))
+    )
+    oos_summary = _sanitize_json_numbers(
+        _summarize_window_result(
+            oos_dataset, oos_result, window_fraction=round(1.0 - float(in_sample_fraction), 4)
+        )
     )
 
     canonical_input = {
@@ -3493,10 +3510,12 @@ def run_governed_persona_backtest(
         "backend": PRIMARY_BACKEND,
         "framework": "vectorbt",
         "framework_version": VECTORBT_VERSION_PIN,
-        "full": {
-            "aggregate_metrics": copy.deepcopy(full_workflow.backtest_result.aggregate_metrics),
-            "per_instrument_metrics": copy.deepcopy(full_workflow.backtest_result.per_instrument_metrics),
-        },
+        "full": _sanitize_json_numbers(
+            {
+                "aggregate_metrics": copy.deepcopy(full_workflow.backtest_result.aggregate_metrics),
+                "per_instrument_metrics": copy.deepcopy(full_workflow.backtest_result.per_instrument_metrics),
+            }
+        ),
         "in_sample": _deterministic_window_metrics(is_summary),
         "out_of_sample": _deterministic_window_metrics(oos_summary),
     }

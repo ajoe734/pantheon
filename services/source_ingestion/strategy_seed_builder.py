@@ -570,6 +570,7 @@ def build_exploratory_research_seed(
         citation_refs=citation_refs,
         license_scope="internal_governed_research",
         access_scope=("research", "strategy_seed"),
+        created_by=clean_persona,
         entitlement_tags=("governed_market_snapshot", "exploratory_research"),
         confidence=_bounded_confidence(confidence),
         trace_refs=trace_refs,

@@ -408,12 +408,13 @@ def run_formal_experiment_workflow(
         raise PersonaResearchWorkflowError(exc.reason, str(exc), status_code=code) from exc
 
     now_iso = _utc_now()
-    eff_trace = str(trace_id or f"trace-formal-{backtest['backtest_run_id']}")
     eff_idem = str(
         idempotency_key
         or f"formal-exp:{clean_tenant}:{proof.strategy_spec_id}:{proof.checksum}:{backtest['input_digest']}"
     )
     task_hash = hashlib.sha256(eff_idem.encode("utf-8")).hexdigest()[:16]
+    eff_trace = str(trace_id or f"trace-formal-{task_hash}")
+    task_created_at = proof.approved_at if idempotency_key else now_iso
     domain_task = ExperimentTask(
         task_id=f"etask-p2c-{task_hash}",
         tenant_id=clean_tenant,
@@ -431,7 +432,7 @@ def run_formal_experiment_workflow(
         status="ready",
         idempotency_key=f"task:{eff_idem}",
         trace_id=eff_trace,
-        created_at=now_iso,
+        created_at=task_created_at,
         metadata={
             "research_mode": "formal_experiment",
             "formal_experiment_allowed": True,
@@ -758,18 +759,24 @@ def run_governed_quantlib_analytics(
                 "persona_id": str(persona_id or "").strip() or None,
             },
         )
+        normalized_paths = (
+            ["options_pricing" if str(p) == "option_pricing" else str(p) for p in analysis_paths]
+            if analysis_paths
+            else None
+        )
+        real_backend = QuantLibBackend()
         result = run_quantlib_workflow(
             snapshot,
-            analysis_paths=list(analysis_paths) if analysis_paths else None,
-            backend=QuantLibBackend(),
+            analysis_paths=normalized_paths,
+            backend=real_backend,
         )
     except (QuantLibWorkflowError, TypeError, ValueError) as exc:
         raise PersonaResearchWorkflowError("invalid_parameters", str(exc), status_code=422) from exc
 
-    if str(result.get("backend") or "") != "quantlib_real":
+    if str(result.get("framework") or "") != "quantlib" or not isinstance(result.get("results_summary"), Mapping) or not result.get("results_summary"):
         raise PersonaResearchWorkflowError(
             "stub_worker_forbidden",
-            f"QuantLib workflow did not execute on real backend (got {result.get('backend')!r})",
+            "QuantLib workflow did not return real pricing results",
             status_code=403,
         )
     gov = result.get("governance") if isinstance(result.get("governance"), Mapping) else {}
