@@ -1,13 +1,15 @@
 # Research Addendum — Upstream Releases, OSS-A State & Adoption Decisions
 
 - Date: 2026-12-07
-- Branch: docs/oss-visualization-analytics-audit-20261207
+- Current revision: 2.1 — scope alignment; original release observations retained
+- Delivery branch: docs/agora-architecture-consolidation-20261207
+- Original audit branch: docs/oss-visualization-analytics-audit-20261207
 - Scope: official upstream release verification and read-only GitHub task/PR/evidence reconciliation
 - No package upgrades, worker changes, deployment, or task dispatch performed
 
 ## 1. Corrections to the first audit
 
-This addendum supersedes only the affected release/status statements in the first audit. It does not change the architectural ownership decisions in the SA/SD.
+Release and task observations below are the recorded audit snapshot, not a fresh claim of latest package or hosted state. Revision 2.1 changes the adoption direction to match the approved product scope in the [SA](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md) and [scope decision](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md). It does not change package pins or existing architectural ownership. Implementation must read back exact current locks and upstream compatibility before choosing the dependency tuple.
 
 ### 1.1 Verified upstream release state as of 2026-12-07
 
@@ -15,7 +17,7 @@ This addendum supersedes only the affected release/status statements in the firs
 |---|---|---|---|
 | Apache ECharts | execute-plans lock: 6.1.0 | 6.1.0 shown in official releases | Keep; benchmark Custom Series |
 | Recharts | execute-plans lock: 2.15.4 | 3.11.3 latest, released Nov 29 | Do not major-upgrade without migration and visual regression evidence |
-| Vega-Lite | Not installed | 6.5.0, released Oct 8 | Integrate only when an actual required view exceeds current ChartSpec/ECharts capability; use a constrained adapter |
+| Vega-Lite | Not installed | 6.5.0, released Oct 8 | Required integration through the versioned ChartSpec/renderer adapter; pin a compatible Vega-Lite/Vega/interpreter set during implementation |
 | Lightweight Charts | Not installed | 5.3.0, released Nov 10 | Benchmark only if ECharts misses a defined finance-chart target |
 | vectorbt | Active Research runner evidence: 1.1.1 | 1.2.2, released Nov 28 | Candidate compatibility study; do not upgrade based on release number alone |
 | statsmodels | Service requirements: 0.15.0 | 0.15.0, released Aug 27 | Version aligns; verify actual runner/image separately |
@@ -94,13 +96,15 @@ Source of truth for this reconciliation:
 ### 3.1 Visualization
 
 1. Keep ECharts 6.1.0 and Recharts 2.15.4 as the existing renderers.
-2. Integrate Vega-Lite 6.5.0 as a restricted declarative adapter only when an actual required view cannot be expressed with the current ChartSpec/ECharts implementation. Do not add arbitrary expression execution, remote data URLs, scripts or external sources.
+2. Integrate Vega-Lite as a required declarative adapter in the existing Agora ChartSpecRenderer. The recorded candidate is 6.5.0; implementation selects and locks a compatible Vega-Lite/Vega/interpreter tuple with regression evidence. Integration is not conditional on ECharts failing a requirement. The SD defines allowed composition, interaction, expression compilation, data loading and CSP behavior; user-authored arbitrary execution and remote data loading are not supported.
 3. Benchmark ECharts Custom Series for:
    - accumulation / flow heatmap;
    - volume profile or custom financial range visualization.
 4. Only evaluate Lightweight Charts 5.3.0 if benchmark evidence shows ECharts fails agreed finance-chart latency, pane, interaction or rendering targets.
 5. Do not add Plotly.js merely because Python vectorbt uses Plotly for plotting extras; that does not establish a browser-side Agora requirement.
-6. Keep Recharts 3.11.3 as a major migration candidate, not an immediate update.
+6. Keep Recharts 3.11.3 as a recorded major migration candidate, not an immediate update.
+7. Implement Widget Plugin Runtime through existing A3/D1 and Workspace owners, with reviewed shipped module pins, host lifecycle and resource cleanup. Extend the existing OSS-A frontend inventory handoff to cover its dependency/release manifest.
+8. Deliver Widget / Workspace Template Library with personal/private collection, search, publication/sharing, install/reuse, export/import and exact version pins. These product flows do not require commercial marketplace billing. Payments, commissions, settlement and paid billing/subscriptions remain deferred.
 
 ### 3.2 Research
 
