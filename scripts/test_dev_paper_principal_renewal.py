@@ -296,3 +296,46 @@ def test_governance_binding_reader_files_rotate_and_are_removed_on_withdrawal(tm
     revoke_files(tmp_path, {**env, "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})
     assert not any((tmp_path / "governance" / n).exists() for n in names)
     assert (tmp_path / "governance" / "grant").read_text() == "revoked"
+
+
+def test_search_reader_grant_claims_are_checked_by_healthy_files_and_reach_consultation(tmp_path):
+    import base64
+    import json as _json
+    from scripts.issue_dev_paper_principals import SEARCH_ENTITLEMENTS, SEARCH_LICENSE_SCOPES, issue_environment
+    env = configured()
+    refresh_files(tmp_path, env, now=NOW)
+    variable = "PERSONA_SEARCH_SERVICE_TOKEN"
+    claims_of = lambda path: _json.loads(base64.urlsafe_b64decode(
+        path.read_text().split(".")[1] + "=="))
+    # Both consumers (persona daily cycle, consultation-svc meetings) get the same granted claims.
+    for consumer in ("persona", "consultation-svc"):
+        claims = claims_of(tmp_path / consumer / variable)
+        assert claims["license_scopes"] == SEARCH_LICENSE_SCOPES and claims["entitlements"] == SEARCH_ENTITLEMENTS
+    assert healthy_files(tmp_path, env, now=NOW + 1)
+    # A file issued before the grant (no claims) is not healthy, so the next pass reissues it.
+    values = issue_environment(env, now=NOW)
+    legacy = issue_environment(env, now=NOW)  # fresh token, then strip the grant claims by re-signing
+    import hashlib, hmac
+    secret = env["PANTHEON_DEV_BFF_JWT_SECRET"].strip().encode()
+    header, payload, _ = values[variable].split(".")
+    decoded = _json.loads(base64.urlsafe_b64decode(payload + "=="))
+    decoded.pop("license_scopes"); decoded.pop("entitlements")
+    enc = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+    new_payload = enc(_json.dumps(decoded, sort_keys=True, separators=(",", ":")).encode())
+    sig = enc(hmac.new(secret, (header + "." + new_payload).encode(), hashlib.sha256).digest())
+    path = tmp_path / "consultation-svc" / variable
+    path.write_text(header + "." + new_payload + "." + sig)
+    path.chmod(0o600)
+    assert not healthy_files(tmp_path, env, now=NOW + 1)
+    refresh_files(tmp_path, env, now=NOW + 2)
+    assert healthy_files(tmp_path, env, now=NOW + 3)
+    assert legacy  # keep the fresh issuance referenced
+
+
+def test_consultation_svc_search_token_is_the_rotating_file_not_the_env_value():
+    compose = yaml.safe_load(Path("docker-compose.yml").read_text())
+    environment = compose["services"]["consultation-svc"]["environment"]
+    assert environment["PANTHEON_SEARCH_SERVICE_TOKEN_FILE"].endswith("/run/pantheon-principals/PERSONA_SEARCH_SERVICE_TOKEN}")
+    assert environment["PERSONA_SEARCH_SERVICE_TOKEN_FILE"].endswith("/run/pantheon-principals/PERSONA_SEARCH_SERVICE_TOKEN}")
+    # configured_service_token prefers the file over the deploy-written env value.
+    assert "dev-paper-consultation-tokens:/run/pantheon-principals:ro" in compose["services"]["consultation-svc"]["volumes"]

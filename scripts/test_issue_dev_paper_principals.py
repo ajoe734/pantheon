@@ -504,6 +504,9 @@ def test_persona_cycle_owner_port_principals_are_dedicated_least_privilege_and_m
     assert search_claims["sub"] == "persona_cycle_controller"
     assert search_claims["roles"] == ["researcher", "persona_session"]
     assert search_claims["access_scopes"] == ["operator", "research", "public"]
+    assert search_claims["license_scopes"] == ["internal", "open", "collector_public_web"]
+    assert search_claims["entitlements"] == [
+        "news-research", "social-research", "macro-research", "paper-research", "collector-research"]
 
     memory_claims = verify(values["PERSONA_MEMORY_SERVICE_TOKEN"])
     assert memory_claims["sub"] == "persona_cycle_controller"

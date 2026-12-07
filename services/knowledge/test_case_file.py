@@ -1440,3 +1440,35 @@ class CaseFileSearchCitationResolutionTests(unittest.TestCase):
         self.assertEqual(eev["status"], "empty")
         self.assertFalse(eev["truncated"])
         self.assertEqual(eev["unavailable"], [])
+
+
+def _issued_search_token(tmp_path, consumer):
+    """The persona Search principal as each case-file reader receives it from the dev issuer's rotating file."""
+    from scripts.issue_dev_paper_principals import refresh_files
+    env = {
+        "PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": "tenant-dev",
+        "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true",
+        "PANTHEON_DEV_BFF_JWT_SECRET": "case-file-grant-secret-0123456789abcdef",
+        "PANTHEON_DEV_BFF_JWT_ISSUER": "dev-issuer", "PANTHEON_DEV_BFF_JWT_AUDIENCE": "dev-aud",
+    }
+    refresh_files(tmp_path, env)
+    return tmp_path / consumer / "PERSONA_SEARCH_SERVICE_TOKEN"
+
+
+def test_both_case_file_readers_present_the_granted_search_claims(tmp_path):
+    from services.knowledge import case_file as cf
+    persona_file = _issued_search_token(tmp_path, "persona")
+    meeting_file = tmp_path / "consultation-svc" / "PERSONA_SEARCH_SERVICE_TOKEN"
+    base = {"PANTHEON_SEARCH_API_URL": "http://search-svc:8098"}
+    persona_env = {**base, "PERSONA_SEARCH_SERVICE_TOKEN_FILE": str(persona_file),
+                   "PANTHEON_SEARCH_SERVICE_TOKEN_FILE": str(persona_file)}
+    # consultation-svc: stale deploy-written env value is overridden by the rotating file.
+    meeting_env = {**base, "PANTHEON_SEARCH_SERVICE_TOKEN": "stale.env.value",
+                   "PANTHEON_SEARCH_SERVICE_TOKEN_FILE": str(meeting_file)}
+    granted = (["operator", "research", "public"], ["internal", "open", "collector_public_web"],
+               ["news-research", "social-research", "macro-research", "paper-research", "collector-research"])
+    assert cf._search_caller_grants(cf.search_owner_from_env(persona_env, persona_reader=True)) == granted
+    assert cf._search_caller_grants(cf.Owners.from_env(meeting_env).search) == granted
+    # Without a token (or without the claims) the reader stays on the legacy internal/open ceiling.
+    assert cf._search_caller_grants(cf.OwnerEndpoint("http://search-svc:8098", "")) == (
+        ["operator", "research", "public"], ["internal", "open"], [])
