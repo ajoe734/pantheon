@@ -4,9 +4,9 @@
   "reviewer": "Antigravity2",
   "review_independence_note": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family; recorded as open residual finding RES-P2A-001 pending Human/Ops cross-family capacity check or formal capacity exception per AGENTS.md Review Independence (claude1/claude2 and codex1/lupinchen were in quota_terminal during prior task PERSONA-TOOL-P1-B-20261201).",
   "base_branch": "dev",
-  "base_dev_sha": "f71deaeace20cfe6b48b6b524931582d8bf04fc1",
-  "source_head": "4299347f426d7cb0e8832ec171197a03ec0c13be",
-  "manifest_note": "source_head records the verified code+test commit immediately preceding this evidence-manifest commit (incorporating PR #8529 round-1 and round-2 review fixes: PIT settled_end_day determinism, pagination cursor resolved as_of pinning, union prohibited-scope enforcement, dead config removal, pyarrow-free runtime-CI broker regression split with pytest.importorskip('pyarrow') on the Parquet integration regression, and probe_persona_market_snapshot string as_of parsing when instruments=None); PR handoff freezes the exact PR head containing this manifest.",
+  "base_dev_sha": "0442a249031c8c707d12f1ddcd330dff0cf5414c",
+  "source_head": "8f3cd22cadd8cffc2ce85d0f0a671f984d212929",
+  "manifest_note": "source_head records the clean origin/dev merge commit (8f3cd22cadd8cffc2ce85d0f0a671f984d212929) incorporating PR #8531 (PERSONA-OODA-PROMPT-BUDGET-REGRESSION-20261207, dev merge 0442a249031c8c707d12f1ddcd330dff0cf5414c) to clear the pre-existing Service suites (misc) CI failure after auto-integrator source-owned return, on top of previously approved P2-A source commit 4299347f426d7cb0e8832ec171197a03ec0c13be (round-1 and round-2 review fixes: PIT settled_end_day determinism, pagination cursor resolved as_of pinning, union prohibited-scope enforcement, dead config removal, pyarrow-free runtime-CI broker regression split with pytest.importorskip('pyarrow') on Parquet tests, and probe_persona_market_snapshot string as_of parsing when instruments=None); PR handoff freezes the exact PR head containing this manifest.",
   "design_prs": [8196, 8268],
   "prerequisite_tasks": ["PERSONA-TOOL-P1-B-20261201", "PERSONA-TOOL-P0-C-20261201"],
   "requirements": [
@@ -215,6 +215,10 @@
         "result": "9 passed, 46 deselected, 0 failed (exit 0)"
       },
       {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page services/persona/test_persona_cycle_controller.py::test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history integrations/openclaw/test_persona_ooda_runtime.py",
+        "result": "49 passed, 0 failed (exit 0; confirms PR #8531 merge into task branch clears both formerly failing Service suites (misc) tests)"
+      },
+      {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
         "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; ci_stage0 validate passed)"
       }
@@ -294,9 +298,9 @@
       "id": "RES-P2A-005",
       "category": "preexisting_dev_ci_failure",
       "severity": "medium",
-      "status": "open_for_coordinator",
-      "summary": "Out-of-scope pre-existing dev CI failure observed in Branch CI Gate / Service suites (misc) on base dev commit f71deaeace20cfe6b48b6b524931582d8bf04fc1 (dev workflow run 47756776988): services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page (AssertionError: 'turn_input_budget_exceeded' is not None) and services/persona/test_persona_cycle_controller.py::test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history (KeyError: 'excerpt_truncated'). Unrelated to PERSONA-TOOL-P2-A-20261201 (which does not modify services/persona/); attach to the owning persona cycle/meeting register class so Branch CI Gate / Service suites can turn green on dev.",
-      "recommended_owner": "Persona cycle/meeting owner / Coordinator"
+      "status": "resolved_in_base_dev",
+      "summary": "Pre-existing dev CI failure observed in Branch CI Gate / Service suites (misc) on prior base dev commit f71deaeace20cfe6b48b6b524931582d8bf04fc1 (services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page and services/persona/test_persona_cycle_controller.py::test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history) was fixed on dev by PR #8531 (PERSONA-OODA-PROMPT-BUDGET-REGRESSION-20261207, merge commit 0442a249031c8c707d12f1ddcd330dff0cf5414c) and merged into task/PERSONA-TOOL-P2-A-20261201 at 8f3cd22cadd8cffc2ce85d0f0a671f984d212929; both tests plus test_persona_ooda_runtime.py now pass locally (49/49).",
+      "recommended_owner": "Persona cycle/meeting owner / Coordinator (resolved by PR #8531)"
     }
   ]
 }
