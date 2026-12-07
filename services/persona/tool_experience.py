@@ -966,7 +966,7 @@ def read_canonical_tool_experiences_http(
         ("scope", "persona"),
         ("persona_id", persona_id),
         ("session_persona_id", persona_id),
-        ("actor_id", actor_id or f"reader:{persona_id}"),
+        ("actor_id", actor_id or _jwt_sub_hint(token) or f"reader:{persona_id}"),
         ("session_id", session_id),
         ("tags", TOOL_EXPERIENCE_KIND),
         ("limit", str(max(1, min(int(limit), 50)))),
@@ -1252,7 +1252,11 @@ def evaluate_tool_experience_decisions(
                 disposition = "adopted"
             reason = explicit_reason or f"Persona {disposition} experience {cref}."
 
-        snapshot_drift_respected = (not reread_required) or reread_snapshot_performed or (disposition != "adopted")
+        snapshot_drift_respected = (
+            (not reread_required)
+            or reread_snapshot_performed
+            or (disposition not in {"adopted", "stale_unverified_ignored"})
+        )
         records.append({
             "memory_id": mem_id,
             "canonical_ref": cref,
@@ -1505,6 +1509,20 @@ def register_tool_experience_routes(
     return exp_owner
 
 
+def _jwt_sub_hint(token: str) -> str:
+    """Best-effort extract JWT 'sub' claim for actor_id query binding (never used for trust)."""
+    import base64
+    parts = str(token or "").strip().split(".")
+    if len(parts) != 3:
+        return ""
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        return str(claims.get("sub") or "").strip() if isinstance(claims, Mapping) else ""
+    except Exception:
+        return ""
+
+
 def probe_p3b_tool_experience(
     *,
     persona_url: str,
@@ -1513,6 +1531,7 @@ def probe_p3b_tool_experience(
     tenant_id: str,
     persona_auth_token: str = "",
     memory_reader_token: str = "",
+    memory_reader_actor_id: str = "",
     other_persona_id: str = "",
     other_persona_token: str = "",
     timeout_seconds: float = 5.0,
@@ -1544,11 +1563,12 @@ def probe_p3b_tool_experience(
     m_headers: dict[str, str] = {"Accept": "application/json", "X-Tenant-Id": tenant_id}
     if memory_reader_token:
         m_headers["Authorization"] = f"Bearer {memory_reader_token}"
+    reader_actor = str(memory_reader_actor_id or "").strip() or _jwt_sub_hint(memory_reader_token) or f"probe:{persona_id}"
     own_query = urllib.parse.urlencode([
         ("scope", "persona"),
         ("persona_id", persona_id),
         ("session_persona_id", persona_id),
-        ("actor_id", f"probe:{persona_id}"),
+        ("actor_id", reader_actor),
         ("actor_roles", "persona_memory_reader"),
         ("session_id", "p3b-readonly-probe"),
         ("tags", TOOL_EXPERIENCE_KIND),
@@ -1561,7 +1581,7 @@ def probe_p3b_tool_experience(
 
     inst_query = urllib.parse.urlencode([
         ("scope", "institutional"),
-        ("actor_id", f"probe:{persona_id}"),
+        ("actor_id", reader_actor),
         ("actor_roles", "persona_memory_reader"),
         ("session_id", "p3b-readonly-probe-inst"),
         ("tags", TOOL_EXPERIENCE_KIND),
@@ -1643,6 +1663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--tenant-id", default="", help="Authenticated tenant ID.")
     parser.add_argument("--persona-auth-token", default="", help="Optional bearer token for Persona owner.")
     parser.add_argument("--memory-reader-token", default="", help="Optional bearer token for Memory owner.")
+    parser.add_argument("--memory-reader-actor-id", default="", help="Optional actor_id matching Memory reader token sub.")
     parser.add_argument("--other-persona-id", default="", help="Optional second Persona ID for isolation check.")
     parser.add_argument("--other-persona-token", default="", help="Optional bearer token for second Persona.")
     parser.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout seconds.")
@@ -1658,6 +1679,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tenant_id=args.tenant_id,
             persona_auth_token=args.persona_auth_token,
             memory_reader_token=args.memory_reader_token,
+            memory_reader_actor_id=args.memory_reader_actor_id,
             other_persona_id=args.other_persona_id,
             other_persona_token=args.other_persona_token,
             timeout_seconds=args.timeout,
