@@ -10,7 +10,7 @@
   "prior_source_reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "design_v2_pr": "https://github.com/ajoe734/pantheon/pull/8268",
-  "base_dev_sha": "85b1f1191623319216ed1d800ff80e03f4445ec0",
+  "base_dev_sha": "794ae82fae6193c3d91bea133e4478ad7be88eff",
   "shared_ci_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8459",
   "shared_ci_prereq_merge_commit": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
   "shared_ci_prereq_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47391172960",
@@ -123,7 +123,7 @@
     "served_release": {
       "release_sha": "29f8b9161e163bf97c978645ef150d42a787be9e",
       "bff_build_timestamp": "2026-12-07T09:14:23Z",
-      "git_ancestry_verified": "Both PR #8451 merge commit 2ed7aac9a2a14b56d55e5a278acc9956d3bf0727 and served release 29f8b9161e163bf97c978645ef150d42a787be9e are verified ancestors of origin/dev 85b1f1191623319216ed1d800ff80e03f4445ec0.",
+      "git_ancestry_verified": "Both PR #8451 merge commit 2ed7aac9a2a14b56d55e5a278acc9956d3bf0727 and served release 29f8b9161e163bf97c978645ef150d42a787be9e are verified ancestors of origin/dev 794ae82fae6193c3d91bea133e4478ad7be88eff.",
       "container_sha256_verification": {
         "containers": [
           "pantheon-persona-1",
