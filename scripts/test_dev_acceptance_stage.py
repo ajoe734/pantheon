@@ -152,6 +152,10 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
             "PANTHEON_TELEMETRY_URL", "PANTHEON_TELEMETRY_API_URL",
             "PANTHEON_TELEMETRY_SERVICE_TOKEN", "SIGNAL_STORE_URL",
             "SOURCE_INGEST_API_URL",
+            "PANTHEON_PERSONA_API_URL", "PANTHEON_PERSONA_READ_TOKEN",
+            "PANTHEON_GOVERNANCE_API_URL", "PANTHEON_GOVERNANCE_READ_TOKEN",
+            "PANTHEON_PROBE_TENANT_ID", "PANTHEON_PROBE_PERSONA_ID",
+            "PANTHEON_PROBE_REQUEST_ID",
         }
     }
     container_services_seen = []
@@ -195,6 +199,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:persona-member-book-official-open",
         "probe:persona-pool-member-rules",
         "probe:persona-risk-profile-change",
+        "probe:persona-tool-capability-request-readback",
         "probe:trade-journey-parked-expired",
         "probe:trade-journey-quantity-adjustment",
         "probe:trade-journey-readable",
@@ -215,10 +220,15 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
                      "probe:paper-pool-drawdown-ladder", "probe:paper-producer-functional",
                      "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
                      "probe:persona-member-book-official-open",
-                     "probe:persona-risk-profile-change", "probe:trade-journey-parked-expired",
+                     "probe:persona-risk-profile-change",
+                     "probe:persona-tool-capability-request-readback",
+                     "probe:trade-journey-parked-expired",
                      "probe:trade-journey-quantity-adjustment"):
         risk_probe = next(r for r in results if r["id"] == probe_id)
         assert risk_probe["status"] == "skipped" and risk_probe["exit_code"] == 77
+    tcr_probe = next(r for r in results if r["id"] == "probe:persona-tool-capability-request-readback")
+    assert tcr_probe["owner"] == "PERSONA-TOOL-P1-A-20261201"
+    assert "probe_env_incomplete" in tcr_probe["detail"]
     ca_probe = next(r for r in results if r["id"] == "probe:paper-corporate-action-quantity")
     assert ca_probe["owner"] == "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202"
     ledger_probe = next(r for r in results if r["id"] == "probe:paper-ledger-carry-across-bindings")

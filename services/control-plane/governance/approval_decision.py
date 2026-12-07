@@ -71,6 +71,7 @@ class TargetType(str, Enum):
     LESSON_GATE_CHECK_PROPOSAL = "lesson_gate_check_proposal"
     POOL_POLICY_PARAMETER_PROPOSAL = "pool_policy_parameter_proposal"
     TRADE_LESSON_CANDIDATE = "trade_lesson_candidate"
+    TOOL_CAPABILITY_REQUEST = "tool_capability_request"
 
 
 class RiskLevel(str, Enum):
@@ -532,6 +533,20 @@ class ApprovalDecision:
                     errors.append("subject.reflection_version must match target_version")
                 if subject.get("persona_id") is not None and str(subject.get("persona_id")).strip() != str(self.persona_id or ""):
                     errors.append("subject.persona_id must match persona_id")
+
+        if approval_targets.target_name(self.target_type) == "tool_capability_request":
+            if not isinstance(self.persona_id, str) or not self.persona_id.strip():
+                errors.append("persona_id is required for tool_capability_request")
+            if approval_targets.target_name(self.risk_level) not in ("medium", "high", "critical"):
+                errors.append("risk_level must be medium, high, or critical for tool_capability_request")
+            errors.extend(approval_targets.subject_errors(self.target_type, self.metadata))
+            subject = approval_targets.subject_of(self.metadata)
+            if (subject.get("request_id") != self.target_id
+                    or subject.get("persona_id") != str(self.persona_id or "")
+                    or subject.get("content_digest") != self.proposal_content_digest):
+                errors.append("tool_capability_request subject must match target, persona and proposal content digest")
+            if self.proposal_id is not None and self.proposal_id != self.target_id:
+                errors.append("tool_capability_request proposal_id must match target_id")
 
         # Structural scope check plus the dedicated paper subject binding:
         # that subject can never hold an unscoped or broadened decision.

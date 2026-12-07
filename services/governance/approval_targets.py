@@ -16,7 +16,18 @@ SUBJECT_FIELDS = {
     'paper_canary_candidacy': ('persona_id', 'from_stage', 'to_stage', 'quarter',
                               'ranking_snapshot_id', 'proposal_content_digest'),
     'evolution_execute': ('proposal_id', 'proposal_content_digest'),
+    'tool_capability_request': ('request_id', 'persona_id', 'capability_gap_type',
+                                'requested_operation', 'content_digest', 'run_purpose'),
 }
+TOOL_CAPABILITY_GAP_TYPES = frozenset({
+    'existing_tool_permission',
+    'worker_activation',
+    'missing_mcp_facade',
+    'adapter_gap',
+    'source_or_entitlement_gap',
+    'underlying_oss_gap',
+    'one_off_research_compute',
+})
 # The dedicated dev paper gate subject (services/governance/paper_approval_scope.DEV_PAPER_PROVISIONER_SUBJECT).
 # Its authority is bound to dev/paper/capital scale 0 by authorization_scope, so a pool risk decision decided
 # by it alone (the P-4 paper automated gate) is complete without a second human decider.
@@ -90,6 +101,13 @@ def subject_errors(target_type: Any, metadata: Optional[Mapping[str, Any]]) -> L
             errors.append('subject.quarter must be YYYY-Q1..Q4')
         if not re.fullmatch(r'[0-9a-f]{64}', str(subject.get('proposal_content_digest') or '')):
             errors.append('subject.proposal_content_digest must be SHA256')
+    if target_name(target_type) == 'tool_capability_request':
+        if subject.get('capability_gap_type') not in TOOL_CAPABILITY_GAP_TYPES:
+            errors.append('subject.capability_gap_type must be one of the seven governed capability gap categories')
+        if subject.get('run_purpose') != 'daily_cycle':
+            errors.append('subject.run_purpose must be daily_cycle')
+        if not re.fullmatch(r'[0-9a-f]{64}', str(subject.get('content_digest') or '')):
+            errors.append('subject.content_digest must be SHA256')
     return errors
 
 

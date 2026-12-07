@@ -1375,6 +1375,18 @@ class PersonaCycleController:
                             result.update(status="deterministic_risk_only", result=cycle["risk_result"])
                         elif proposal.kind == "meeting_action":
                             result.update(self._execute_meeting_action(persona, observe, packet, proposal))
+                        elif proposal.kind == "tool_capability_request":
+                            result.update(
+                                self._execute_tool_capability_request(
+                                    persona,
+                                    observe,
+                                    packet,
+                                    proposal,
+                                    index,
+                                    proposal_cases.get(index) or cycle_case,
+                                    tool_use,
+                                )
+                            )
                         cycle["decisions"].append(result)
                     # Candidates the agent proposed become governed lesson candidates (never canonical memory);
                     # a proposal that cites endorsed lessons goes to the existing rule-proposal owner route.
@@ -1386,8 +1398,17 @@ class PersonaCycleController:
                     packet["decide"]["sponsor_persona_id"] = persona["persona_id"]
                     packet["status"] = "decided"
                     risk = cycle["risk_result"]
+                    cap_receipts = [
+                        f"tool_capability_request:{d['request_id']}"
+                        for d in cycle["decisions"]
+                        if d.get("kind") == "tool_capability_request"
+                        and d.get("status") == "capability_request_recorded"
+                        and d.get("request_id")
+                    ]
                     if risk.get("receipt_ref"):
-                        packet["act"]["command_receipt_refs"] = [risk["receipt_ref"]]
+                        packet["act"]["command_receipt_refs"] = [risk["receipt_ref"], *cap_receipts]
+                    elif cap_receipts:
+                        packet["act"]["command_receipt_refs"] = cap_receipts
                     else:
                         # This is a receipt for staging/no-op, not an execution
                         # receipt or fabricated downstream owner acknowledgement.
@@ -1531,11 +1552,22 @@ class PersonaCycleController:
             raise ToolRecordError("tool_record_ambiguous")
         if tool_use is not None and isinstance(record, Mapping):
             tool_use.update(run_ref=run["run_ref"], run_id=record.get("run_id"))
+            for key in ("tenant_id", "snapshot_id", "profile_revision"):
+                val = str(record.get(key) or reg_kwargs.get(key) or "").strip()
+                if val:
+                    tool_use[key] = val
             calls = [c for c in (record.get("calls") or []) if isinstance(c, Mapping)]
             tool_use["memory_recall_ok"] = tool_use.get("memory_recall_ok", 0) + sum(
                 1 for c in calls if c.get("tool") == "persona_memory_recall" and c.get("outcome") == "ok")
             tool_use["proposals_recorded"] = tool_use.get("proposals_recorded", 0) + sum(
                 1 for c in calls if c.get("tool") == "persona_proposal_submit" and c.get("outcome") == "recorded")
+            tool_use["capability_snapshot_ids"] = list(dict.fromkeys(
+                cid.split(":", 1)[1]
+                for c in calls
+                if c.get("tool") == "persona_capability_snapshot" and c.get("outcome") == "ok"
+                for cid in (c.get("canonical_ids") or [])
+                if isinstance(cid, str) and cid.startswith("capability_snapshot:") and cid.split(":", 1)[1].strip()
+            ))
         try:
             output, returned = output_from_tool_record(record, persona_id, run["run_ref"])
         except ToolRecordError as exc:
@@ -1579,6 +1611,132 @@ class PersonaCycleController:
         plan["result"] = result
         append_ooda_packet(self.path, packet)
         return result
+
+    def _execute_tool_capability_request(
+        self,
+        persona: Mapping[str, Any],
+        observe: Mapping[str, Any],
+        packet: Mapping[str, Any],
+        proposal: Any,
+        proposal_index: int,
+        proposal_case: Mapping[str, Any] | None,
+        tool_use: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Route a daily-cycle ToolCapabilityRequest to the Persona owner and record its receipt."""
+        from services.persona.tool_capability_requests import (
+            CreateToolCapabilityRequestBody,
+            ToolCapabilityRequestError,
+            validate_tool_capability_proposal_parameters,
+        )
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return {"status": "rejected", "reason": "purpose_not_allowed"}
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return {"status": "rejected", "reason": "persona_tenant_binding_missing"}
+        try:
+            validated_req = validate_tool_capability_proposal_parameters(proposal.parameters)
+        except ValueError as exc:
+            return {"status": "rejected", "reason": str(exc)[:240]}
+
+        tu = tool_use if isinstance(tool_use, Mapping) else {}
+        bound_snapshot = str(tu.get("snapshot_id") or "").strip() or None
+        queried_snapshots = [str(s).strip() for s in (tu.get("capability_snapshot_ids") or []) if str(s).strip()]
+        if validated_req.snapshot_id:
+            if bound_snapshot and validated_req.snapshot_id != bound_snapshot:
+                return {"status": "rejected", "reason": "snapshot_binding_mismatch"}
+            if queried_snapshots and validated_req.snapshot_id not in queried_snapshots:
+                return {"status": "rejected", "reason": "snapshot_not_queried_in_run"}
+        effective_snapshot = bound_snapshot or validated_req.snapshot_id or (queried_snapshots[-1] if queried_snapshots else None)
+        persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+        profile_rev = (
+            str(tu.get("profile_revision") or persona_meta.get("profile_revision") or "").strip() or None
+        )
+        evidence_refs = list(dict.fromkeys(
+            ref.strip()
+            for ref in [*list(proposal.evidence_refs or []), *list(proposal.case_file_item_ids or [])]
+            if isinstance(ref, str) and ref.strip()
+        ))
+        if effective_snapshot and f"capability_snapshot:{effective_snapshot}" not in evidence_refs:
+            evidence_refs.append(f"capability_snapshot:{effective_snapshot}")
+        if not evidence_refs:
+            return {"status": "rejected", "reason": "authorized_evidence_refs_required"}
+
+        case_file_id = str((proposal_case or {}).get("case_file_id") or "").strip()
+        if not case_file_id:
+            return {"status": "rejected", "reason": "case_file_binding_missing"}
+        packet_id = str(packet.get("packet_id") or "").strip()
+        run_ref = str(tu.get("run_ref") or packet_id).strip()
+        try:
+            body = CreateToolCapabilityRequestBody(
+                run_purpose="daily_cycle",
+                session_ref=packet_id,
+                run_ref=run_ref,
+                packet_id=packet_id,
+                case_file_id=case_file_id,
+                proposal_index=int(proposal_index),
+                snapshot_id=effective_snapshot,
+                profile_revision=profile_rev,
+                evidence_refs=evidence_refs,
+                cited_case_file_item_ids=list(proposal.case_file_item_ids or []),
+                reason=proposal.reason,
+                request=validated_req,
+            )
+        except Exception as exc:
+            return {"status": "rejected", "reason": f"invalid_capability_request:{type(exc).__name__}"}
+
+        idem_seed = json.dumps(
+            [tenant_id, persona_id, packet_id, int(proposal_index), validated_req.model_dump(mode="json")],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        idempotency_key = "tcr-" + hashlib.sha256(idem_seed).hexdigest()[:32]
+        if not hasattr(self.owners, "submit_tool_capability_request"):
+            return {"status": "unavailable", "reason": "capability_request_owner_unconfigured"}
+        try:
+            receipt = self.owners.submit_tool_capability_request(
+                persona,
+                body.model_dump(mode="json"),
+                idempotency_key=idempotency_key,
+            )
+        except ToolCapabilityRequestError as exc:
+            if exc.status_code == 409:
+                return {"status": "conflict", "reason": exc.reason, "idempotency_key": idempotency_key}
+            if exc.status_code in {403, 404, 422}:
+                return {"status": "rejected", "reason": exc.reason, "idempotency_key": idempotency_key}
+            return {"status": "unavailable", "reason": exc.reason, "idempotency_key": idempotency_key}
+        except Exception as exc:
+            reason = str(getattr(exc, "reason", None) or type(exc).__name__)[:120]
+            return {"status": "unavailable", "reason": reason, "idempotency_key": idempotency_key}
+
+        if (
+            not isinstance(receipt, Mapping)
+            or receipt.get("persona_id") != persona_id
+            or receipt.get("tenant_id") != tenant_id
+            or not receipt.get("request_id")
+            or not receipt.get("content_digest")
+            or not receipt.get("governance_decision_id")
+        ):
+            return {"status": "unavailable", "reason": "owner_receipt_binding_mismatch", "idempotency_key": idempotency_key}
+
+        return {
+            "status": "capability_request_recorded",
+            "reason": "tool_capability_request_delivered_to_owner",
+            "request_id": receipt["request_id"],
+            "version": receipt.get("version", 1),
+            "content_digest": receipt["content_digest"],
+            "capability_gap_type": validated_req.capability_gap_type,
+            "owner_status": receipt.get("status"),
+            "governance_decision_id": receipt["governance_decision_id"],
+            "governance_decision_state": receipt.get("governance_decision_state"),
+            "governance_delivery_status": receipt.get("governance_delivery_status"),
+            "idempotency_key": idempotency_key,
+            "idempotent_replay": bool(receipt.get("idempotent_replay", False)),
+            "profile_revision_at_submit": receipt.get("profile_revision_at_submit"),
+            "profile_changed": False,
+            "owner_receipt_ref": f"/api/personas/{persona_id}/tool-capability-requests/{receipt['request_id']}",
+        }
 
     @staticmethod
     def _observe_prior_lessons(persona, observe, snapshots) -> None:
@@ -1911,12 +2069,84 @@ class AgentEnsureError(Exception):
 class CycleOwners:
     """Fixed product-owner ports. No caller/model-selected URLs or command routes."""
     def __init__(self, persona_owner: Any, pool_store: Any, env=None, *, telemetry_reader=None, feedback_owner=None,
-                 regime_transport=None):
+                 regime_transport=None, tool_capability_request_owner=None):
         self.persona_owner, self.pool_store = persona_owner, pool_store
         self.env = os.environ if env is None else env
         self.telemetry_reader = telemetry_reader
         self.feedback_owner = feedback_owner
         self.regime_transport = regime_transport
+        self.tool_capability_request_owner = tool_capability_request_owner
+
+    def submit_tool_capability_request(
+        self,
+        persona: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        *,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Submit a validated ToolCapabilityRequest to the Persona owner HTTP API (or wired owner port)."""
+        from urllib.error import HTTPError
+        from services.persona.tool_capability_requests import (
+            CreateToolCapabilityRequestBody,
+            ToolCapabilityRequestError,
+        )
+        from services.service_token_file import configured_service_token
+
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            raise ToolCapabilityRequestError("persona_tenant_binding_missing", 403)
+        if self.tool_capability_request_owner is not None:
+            body = CreateToolCapabilityRequestBody.model_validate(dict(payload))
+            record, _ = self.tool_capability_request_owner.submit(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                body=body,
+                idempotency_key=idempotency_key,
+                actor_id="persona-cycle-controller",
+            )
+            return record
+
+        base = (
+            self.env.get("PANTHEON_PERSONA_API_URL")
+            or self.env.get("PANTHEON_PERSONA_SERVICE_URL")
+            or ""
+        ).strip().rstrip("/")
+        token = ""
+        for key in ("PANTHEON_PERSONA_SERVICE_TOKEN", "PERSONA_SERVICE_TOKEN"):
+            try:
+                candidate = configured_service_token(key, self.env)
+            except RuntimeError:
+                candidate = ""
+            if candidate:
+                token = candidate
+                break
+        if not base or not token:
+            raise ToolCapabilityRequestError("capability_request_owner_unconfigured", 503)
+
+        url = f"{base}/api/personas/{quote(persona_id, safe='')}/tool-capability-requests"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Tenant-Id": tenant_id,
+            "Idempotency-Key": idempotency_key,
+            "Content-Type": "application/json",
+        }
+        req = Request(url, data=json.dumps(dict(payload)).encode("utf-8"), headers=headers, method="POST")
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return json.load(resp)
+        except HTTPError as exc:
+            reason = f"persona_owner_http_{exc.code}"
+            try:
+                err_body = json.loads(exc.read().decode("utf-8") or "{}")
+                detail = err_body.get("detail")
+                if isinstance(detail, Mapping) and detail.get("reason"):
+                    reason = str(detail["reason"])
+            except Exception:
+                pass
+            raise ToolCapabilityRequestError(reason, exc.code) from exc
+        except Exception as exc:
+            raise ToolCapabilityRequestError("capability_request_owner_unavailable", 503) from exc
 
     def personas(self):
         return self.persona_owner.list_json()

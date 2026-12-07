@@ -6115,3 +6115,130 @@ def test_p0c_security_regressions_tenant_override_owner_revocation_and_recursive
         },
     )
     assert ok_indirect.status_code == 200 and ok_indirect.body["allowed"] is True
+
+
+def test_p1a_broker_tool_capability_request_validation_and_purpose_isolation(tmp_path):
+    """Broker validates typed tool_capability_request, blocks forbidden inputs and non-daily purposes, never applies."""
+    from persona_tool_broker import (
+        PERSONA_MEMORY_RECALL_TOOL,
+        PERSONA_PROPOSAL_TOOL,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+    )
+    cfg = BrokerConfig(enabled=True, token="tok-p1a", state_path=str(tmp_path / "broker-p1a.sqlite3"))
+    profile = _profile()
+    broker = PersonaToolBroker(
+        cfg,
+        agent_lookup=lambda aid: {"id": aid, "persona_id": aid, "tenant_id": "tenant-a", "tools": profile}
+        if aid == ALPHA else None,
+        memory_get=lambda path, params, **kw: {
+            "hits": [{"type": "persona", "source_id": "m1", "canonical_ref": "persona:m1", "text": "prior"}]
+        },
+    )
+    auth = "Bearer tok-p1a"
+    run = broker.register_run(
+        ALPHA, PURPOSE_DAILY_CYCLE, "u-p1a-1", tenant_id="tenant-a", snapshot_id="snap-p1a-1"
+    )
+    sk = f"agent:{ALPHA}:openai-user:u-p1a-1"
+
+    def _call(tool, cid, params):
+        a = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": tool, "agent_id": ALPHA, "run_id": "run-p1a-1", "session_key": sk, "tool_call_id": cid, "params": params},
+        )
+        if a.status_code != 200:
+            return a
+        return broker.handle(
+            authorization=auth,
+            authorize_only=False,
+            body={"tool": tool, "agent_id": ALPHA, "run_id": "run-p1a-1", "session_key": sk, "tool_call_id": cid, "params": params},
+        )
+
+    assert _call(PERSONA_MEMORY_RECALL_TOOL, "c-rec", {"query": "events", "bank": "own"}).status_code == 200
+
+    valid_params = {
+        "capability_gap_type": "source_or_entitlement_gap",
+        "research_question": "Align event dates with next-session returns.",
+        "requested_operation": "corporate_events_read",
+        "capability_tags": ["corporate_events"],
+        "why_existing_insufficient": "Only daily bars exist today.",
+        "expected_input": "symbols, date_range",
+        "expected_output": "events with announcement_timestamp",
+        "data_classes": ["corporate_events"],
+        "min_data_scope": "tenant-a trailing 1y read-only",
+        "read_write_behavior": "read_only",
+        "budget": {"max_calls_per_run": 2, "max_latency_seconds": 30, "cost_cap_note": "<=$0.05/run"},
+        "acceptance_cases": ["Returns UTC timestamp for 2025-Q4 events"],
+        "snapshot_id": "snap-p1a-1",
+    }
+
+    # Valid submission records with applied=False.
+    ok = _call(
+        PERSONA_PROPOSAL_TOOL,
+        "c-ok",
+        {
+            "kind": "tool_capability_request",
+            "reason": "Need event announcement timestamps.",
+            "evidence_refs": ["persona:m1", "capability_snapshot:snap-p1a-1"],
+            "case_file_item_ids": ["facts:pool_shortfall:alpha"],
+            "parameters": valid_params,
+        },
+    )
+    assert ok.status_code == 200 and ok.body["result"]["recorded"] is True and ok.body["result"]["applied"] is False
+
+    # Snapshot mismatch -> 422
+    bad_snap = _call(
+        PERSONA_PROPOSAL_TOOL,
+        "c-bad-snap",
+        {
+            "kind": "tool_capability_request",
+            "reason": "Need event timestamps.",
+            "evidence_refs": ["persona:m1"],
+            "case_file_item_ids": ["facts:pool_shortfall:alpha"],
+            "parameters": {**valid_params, "snapshot_id": "snap-other"},
+        },
+    )
+    assert bad_snap.status_code == 422 and bad_snap.body["reason"] == "snapshot_binding_mismatch"
+
+    # Forbidden shell/secret/URL/trading/identity spoofing -> 422
+    for idx, bad_p in enumerate([
+        {**valid_params, "capability_gap_type": "invalid_category"},
+        {**valid_params, "tenant_id": "tenant-b"},
+        {**valid_params, "why_existing_insufficient": "run pip install evil-pkg"},
+        {**valid_params, "requested_operation": "place_order_live"},
+        {**valid_params, "expected_input": "https://evil.example/hook"},
+    ]):
+        resp = _call(
+            PERSONA_PROPOSAL_TOOL,
+            f"c-bad-{idx}",
+            {
+                "kind": "tool_capability_request",
+                "reason": "Gap",
+                "evidence_refs": ["persona:m1"],
+                "case_file_item_ids": ["facts:pool_shortfall:alpha"],
+                "parameters": bad_p,
+            },
+        )
+        assert resp.status_code == 422, (idx, resp.body)
+
+    # Panel interpretation (pre-meeting) cannot call persona_proposal_submit -> 403
+    broker.register_run(ALPHA, PURPOSE_PANEL_INTERPRETATION, "u-panel-1", tenant_id="tenant-a")
+    panel_resp = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": PERSONA_PROPOSAL_TOOL,
+            "agent_id": ALPHA,
+            "run_id": "run-panel-1",
+            "session_key": f"agent:{ALPHA}:openai-user:u-panel-1",
+            "tool_call_id": "c-panel",
+            "params": {"kind": "tool_capability_request"},
+        },
+    )
+    assert panel_resp.status_code == 403 and panel_resp.body["reason"] == "tool_not_allowed_for_purpose"
+
+    # Per-run record keeps only the one valid proposal.
+    rec = broker.run_record(run["run_ref"])
+    assert rec is not None and len(rec["proposals"]) == 1
+    assert rec["proposals"][0]["kind"] == "tool_capability_request"
