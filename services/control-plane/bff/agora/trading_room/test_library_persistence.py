@@ -775,3 +775,86 @@ def test_postgres_adapter_cas_serializes_concurrent_writers(pg_stores):
         t.join(timeout=20)
     assert sorted(r.status_code for r in out) == [200, 412]
     assert db.rows["trading-room-v1"]["_workspaces"][w["id"]]["workspace"]["dashboardVersion"] == 2
+
+
+# ------------------------------------------------------------------ review round 2 fixes
+
+def _template(client, ws):
+    view = sample_view(ws["workspace"], 1)
+    assert len(view["widgets"]) >= 2
+    payload = {"views": [view], "parameter_slots": []}
+    r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "workspace_template", "title": "tpl2", "payload": payload})
+    assert r.status_code == 201, r.text
+    asset, etag = r.json()["data"]["asset"], r.headers["etag"]
+    return view, publish(client, asset, etag, "tenant_published").json()["data"]["release"]
+
+
+def test_deselected_widget_is_excluded_not_installed(env):
+    client, store, _c, ws = env
+    view, rel = _template(client, ws)
+    drop = view["widgets"][0]["id"]
+    lock = store.releases[rel["releaseId"]]["dependency_lock"]
+    sources = {c["widget_slot_id"]: d["data_source_id"] for c, d in zip(lock["constituent_widgets"], lock["data_requirements"])}
+    keep_sources = {s for w, s in sources.items() if w != drop}
+    client.entitlements[0] = lambda t, u: set(keep_sources) if u == "u2" else None
+    ws2 = make_workspace(client, "u2", strategy="strat-two")
+    if sources[drop] in keep_sources:
+        pytest.skip("template widgets share a data source")
+    pv = client.post(f"{A}/installations/preview", headers=h("u2", **K()),
+                     json={"releaseId": rel["releaseId"], "workspaceId": ws2["workspace"]["id"],
+                           "deselectedOptionalWidgetIds": [drop]}).json()["data"]
+    assert pv["canActivate"] is True
+    ok = apply(client, pv["previewId"], ws2["etag"], "u2")
+    assert ok.status_code == 200, ok.text
+    installed = [w["id"] for v in ok.json()["data"]["workspace"]["views"] for w in v["widgets"]]
+    assert not any(i.startswith(f"{drop}_lib_") for i in installed)
+    bad = client.post(f"{A}/installations/preview", headers=h("u2", **K()),
+                      json={"releaseId": rel["releaseId"], "workspaceId": ws2["workspace"]["id"],
+                            "deselectedOptionalWidgetIds": ["nope"]})
+    assert bad.status_code == 422
+
+
+def test_previews_ttl_cap_prune_and_tenant_bytes_cover_all_tables(env):
+    client, store, clock, ws = env
+    _a, rel, _e = published(client, ws)
+    for _ in range(B.LIBRARY_MAX_PENDING_PREVIEWS_PER_USER + 5):
+        r = client.post(f"{A}/installations/preview", headers=h(**K()),
+                        json={"releaseId": rel["releaseId"], "workspaceId": ws["workspace"]["id"]})
+        assert r.status_code == 201, r.text
+    assert len(store.previews) <= B.LIBRARY_MAX_PENDING_PREVIEWS_PER_USER
+    before = store.tenant_retained_bytes("t1")
+    assert before >= sum(len(json.dumps(p)) for p in store.previews.values()) // 2
+    store.library_cleanup(now="2026-06-22T12:00:00Z")
+    assert not store.previews
+
+
+def test_revoked_grants_and_retired_installations_are_pruned(env):
+    client, store, _c, ws = env
+    store._lib_grants["g1"] = {"grant_id": "g1", "tenant_id": "t1", "asset_id": "a", "revoked_at": "2026-01-01T00:00:00Z"}
+    store._lib_grants["g2"] = {"grant_id": "g2", "tenant_id": "t1", "asset_id": "a", "revoked_at": None}
+    store._lib_installations["i1"] = {"installation_id": "i1", "tenant_id": "t1", "status": "uninstalled",
+                                      "uninstalled_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                                      "release_id": "r", "installed_revision_id": "rv", "record_bytes": 10}
+    removed = store.library_cleanup(now="2026-06-22T00:00:00Z")
+    assert "g1" not in store._lib_grants and "g2" in store._lib_grants
+    assert "i1" not in store._lib_installations and removed["grants"] == 1 and removed["installations"] == 1
+
+
+def test_publish_metadata_is_scanned_and_import_lock_type_is_422(env):
+    client, store, _c, ws = env
+    asset, etag = create_widget(client, ws)
+    pre = client.post(f"{A}/assets/{asset['assetId']}/publish-preview", headers=h(),
+                      json={"targetVisibility": "tenant_published", "listingSummary": "see https://evil.example/x?token=abc"})
+    assert pre.status_code == 200
+    assert any("listingSummary" in p for p in pre.json()["data"]["redactedFields"])
+    p = pre.json()["data"]
+    r = client.post(f"{A}/assets/{asset['assetId']}/releases", headers=h(**{**K(), "If-Match": etag}),
+                    json={"targetVisibility": "tenant_published", "confirmationToken": p["confirmationToken"],
+                          "previewDigest": p["previewDigest"], "listingSummary": "see https://evil.example/x?token=abc"})
+    assert r.status_code == 422, r.text
+    exp = client.post(f"{A}/assets/{asset['assetId']}/export", headers=h(**K()))
+    if exp.status_code == 200:
+        pkg = exp.json()["data"]["package"]
+        pkg["dependency_lock"] = ["not", "a", "dict"]
+        imp = client.post(f"{A}/import", headers=h(**K()), json={"package": pkg})
+        assert imp.status_code == 422, imp.text

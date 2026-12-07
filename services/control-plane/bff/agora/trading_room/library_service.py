@@ -80,6 +80,10 @@ _PACKAGE_KEYS = {
 }
 
 
+def _iso_after(now: str, seconds: int) -> str:
+    return _iso(_parse(now) + timedelta(seconds=seconds))
+
+
 def _short(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
@@ -819,6 +823,35 @@ class LibraryService:
         sig = hmac.new(self._token_secret(), msg.encode(), hashlib.sha256).hexdigest()
         return f"{expires}.{sig}"
 
+    @staticmethod
+    def _sanitize_meta(fields: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+        """Scan free-text metadata. List members that are forbidden are dropped; scalar strings are reported."""
+        clean: Dict[str, Any] = {}
+        hits: List[str] = []
+        for key, value in fields.items():
+            if isinstance(value, list):
+                kept = []
+                for i, item in enumerate(value):
+                    if isinstance(item, str) and (_forbidden_string(item) or scan_forbidden({"v": item})):
+                        hits.append(f"$.{key}[{i}]")
+                    else:
+                        kept.append(item)
+                clean[key] = kept
+            else:
+                if isinstance(value, str) and (_forbidden_string(value) or scan_forbidden({"v": value})):
+                    hits.append(f"$.{key}")
+                clean[key] = value
+        return clean, hits
+
+    def _listing_fields(self, asset: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "title": asset["title"], "description": asset["description"],
+            "listingTitle": body.get("listingTitle") or asset["title"],
+            "listingSummary": body.get("listingSummary") or asset["description"],
+            "categories": list(body.get("categories", asset["categories"]) or []),
+            "tags": list(body.get("tags", asset["tags"]) or []),
+        }
+
     def _preview(self, tx: Any, asset: Dict[str, Any], caller: Dict[str, Any], body: Dict[str, Any]) -> Dict[str, Any]:
         visibility = str(body.get("targetVisibility") or "")
         if visibility not in VISIBILITIES:
@@ -828,6 +861,10 @@ class LibraryService:
             raise conflict("library_no_draft", "Asset has no draft revision to publish")
         sanitized, redacted = redact(draft["canonical_payload"])
         _min, slotinfo, widgets = self._validate_payload(asset["asset_kind"], sanitized, declared_sensitivity=draft["sensitivity"])
+        _meta, meta_hits = self._sanitize_meta(self._listing_fields(asset, body))
+        slots_clean, slot_red = redact(slotinfo["slots"], "$.parameter_slots")
+        slotinfo = {**slotinfo, "slots": slots_clean}
+        redacted = list(redacted) + [f"$.metadata{h[1:]}" for h in meta_hits] + slot_red
         digest = sha256_hex({
             "asset_id": asset["asset_id"], "draft_revision_id": draft["revision_id"], "visibility": visibility,
             "content_sha256": sha256_hex(sanitized), "redacted": redacted,
@@ -892,6 +929,12 @@ class LibraryService:
             summary = str(body.get("listingSummary") or asset["description"])
             categories = self._clean_list(body.get("categories", asset["categories"]), limit=8, field="categories")
             tags = self._clean_list(body.get("tags", asset["tags"]), limit=16, field="tags")
+            _clean, meta_hits = self._sanitize_meta(
+                {"title": asset["title"], "description": asset["description"], "listingTitle": title,
+                 "listingSummary": summary, "categories": categories, "tags": tags})
+            if meta_hits:
+                raise validation("library_publish_forbidden_metadata",
+                                 "Listing metadata contains forbidden content", paths=meta_hits[:20])
             if not (1 <= len(title) <= 160) or len(summary) > 2000:
                 raise validation("library_metadata_invalid", "listing title/summary out of bounds")
             rev = self._new_revision(
@@ -979,6 +1022,40 @@ class LibraryService:
             return None
         allowed = self.entitlement_fn(caller["tenant_id"], caller["user_id"])
         return None if allowed is None else set(allowed)
+
+    def _missing_source_widgets(self, caller: Dict[str, Any], lock: Dict[str, Any],
+                                deselected: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
+        """Widgets of ``lock`` whose data source the recipient is not entitled to (deselected ones excluded)."""
+        allowed = self._allowed_sources(caller)
+        if allowed is None:
+            return []
+        deselected = deselected or set()
+        return [
+            {"widgetId": c["widget_slot_id"], "reason": "library_source_entitlement_missing"}
+            for c, d in zip(lock.get("constituent_widgets", []), lock.get("data_requirements", []))
+            if d["data_source_id"] not in allowed and c["widget_slot_id"] not in deselected
+        ]
+
+    def _assert_entitled(self, caller: Dict[str, Any], lock: Dict[str, Any], deselected: Optional[Set[str]] = None) -> None:
+        if self._missing_source_widgets(caller, lock, deselected):
+            raise LibraryError(422, "BUSINESS_RULE_VIOLATION", "library_source_entitlement_missing",
+                               "Required data sources are not available to the recipient")
+
+    def _put_preview(self, tx: Any, row: Dict[str, Any], now: str) -> None:
+        """Store a preview row with TTL; evict the oldest pending previews of the user beyond the cap."""
+        row["expires_at"] = _iso_after(now, B.LIBRARY_PREVIEW_TTL_SECONDS)
+        mine = sorted(
+            (p for p in tx.previews.values()
+             if p["tenant_id"] == row["tenant_id"] and p["user_id"] == row["user_id"]),
+            key=lambda p: str(p.get("created_at") or ""))
+        overflow = len(mine) - (B.LIBRARY_MAX_PENDING_PREVIEWS_PER_USER - 1)
+        for old in mine[:max(overflow, 0)]:
+            tx.previews.pop(old["preview_id"], None)
+        tx.previews[row["preview_id"]] = row
+
+    @staticmethod
+    def _preview_live(prev: Dict[str, Any], now: str) -> bool:
+        return not prev.get("expires_at") or str(prev["expires_at"]) > now
 
     # ------------------------------------------------------------------
     # release lifecycle (deprecate / unlist / revoke)
@@ -1283,6 +1360,14 @@ class LibraryService:
         if not rev["can_export"] and not asset["can_export"]:
             raise LibraryError(403, "FORBIDDEN", "library_export_not_permitted", "This asset is not marked exportable")
         payload, redacted = redact(rev["canonical_payload"])
+        meta_clean, meta_hits = self._sanitize_meta(
+            {"title": title, "description": desc, "categories": list(asset["categories"]), "tags": list(asset["tags"])})
+        if any(h in ("$.title", "$.description") for h in meta_hits):
+            raise validation("library_export_forbidden_metadata", "Title or description contains forbidden content",
+                             paths=meta_hits[:20])
+        redacted = list(redacted) + [f"$.metadata{h[1:]}" for h in meta_hits]
+        slots_clean, slot_red = redact(copy.deepcopy(rev["parameter_slots"]), "$.parameter_slots")
+        redacted += slot_red
         if not lock:
             _m, _s, widgets = self._validate_payload(asset["asset_kind"], payload)
             lock = self._build_lock(asset["asset_kind"], payload, widgets, revision_id="export", content_sha=sha256_hex(payload))
@@ -1290,9 +1375,9 @@ class LibraryService:
         lock.setdefault("content", {})["content_sha256"] = content_sha
         envelope = {
             "package_schema": PACKAGE_SCHEMA, "asset_kind": asset["asset_kind"], "title": title, "description": desc,
-            "categories": list(asset["categories"]), "tags": list(asset["tags"]),
+            "categories": meta_clean["categories"], "tags": meta_clean["tags"],
             "canonical_schema_id": rev["canonical_schema_id"], "payload": payload, "content_sha256": content_sha,
-            "dependency_lock": lock, "parameter_slots": copy.deepcopy(rev["parameter_slots"]),
+            "dependency_lock": lock, "parameter_slots": slots_clean,
             "sensitivity": sensitivity, "can_export": True, "origin_release_id": origin,
         }
         envelope["package_sha256"] = sha256_hex(envelope)
@@ -1343,11 +1428,15 @@ class LibraryService:
         if hits:
             raise validation("library_import_forbidden_content", "Package contains forbidden content", paths=hits[:20])
         # 5. canonical validation + pinning + no sensitivity downgrade
-        self._assert_pinned(pkg["dependency_lock"]) if isinstance(pkg["dependency_lock"], dict) else None
+        if not isinstance(pkg["dependency_lock"], dict):
+            raise validation("library_import_schema_invalid", "dependency_lock must be an object")
+        self._assert_pinned(pkg["dependency_lock"])
         minimum, slotinfo, widgets = self._validate_payload(pkg["asset_kind"], pkg["payload"], declared_sensitivity=pkg["sensitivity"])
         meta = self._metadata({"title": pkg["title"], "description": pkg.get("description", ""),
                                "categories": pkg.get("categories"), "tags": pkg.get("tags")})
         lock_registry = (pkg["dependency_lock"].get("registry") or {})
+        if not isinstance(lock_registry, dict):
+            raise validation("library_import_schema_invalid", "dependency_lock.registry must be an object")
         try:
             _e, checksum, _v = self._registry(str(lock_registry.get("registry_version") or ""))
         except KeyError:
@@ -1489,7 +1578,8 @@ class LibraryService:
         return bindings
 
     def _materialize(self, workspace: Dict[str, Any], rel: Dict[str, Any], rev: Dict[str, Any], bindings: Dict[str, Any],
-                     *, target_view_id: Optional[str], now: str) -> Tuple[Dict[str, Any], List[str], List[str]]:
+                     *, target_view_id: Optional[str], now: str,
+                     exclude: Optional[Set[str]] = None) -> Tuple[Dict[str, Any], List[str], List[str]]:
         """Return (new workspace, installed view ids, installed widget ids) — author scope is never copied."""
         suffix = uuid.uuid4().hex[:6]
         payload = copy.deepcopy(rev["canonical_payload"])
@@ -1499,9 +1589,12 @@ class LibraryService:
         views_in = payload["views"] if rel["dependency_lock"]["content"]["canonical_schema_id"] == TEMPLATE_SCHEMA_ID else None
         installed_views: List[str] = []
         installed_widgets: List[str] = []
+        exclude = exclude or set()
         if views_in is None:
             widgets_in = [payload]
         else:
+            for v in views_in:  # deselected widgets never reach the recipient workspace
+                v["widgets"] = [w for w in v.get("widgets") or [] if str(w.get("id")) not in exclude]
             widgets_in = [w for v in views_in for w in v.get("widgets") or []]
         id_map: Dict[str, str] = {}
         for widget in widgets_in:
@@ -1583,16 +1676,18 @@ class LibraryService:
             rel = self._check_installable(tx, str(body.get("releaseId") or ""), caller, ack=bool(body.get("acknowledgeDeprecation")))
             rev = tx.revisions[rel["revision_id"]]
             bindings = self._bind_slots(rev.get("parameter_slots") or [], body.get("parameterBindings") or {})
-            allowed = self._allowed_sources(caller)
-            missing_sources = sorted(
-                d["data_source_id"] for d in rel["dependency_lock"].get("data_requirements", [])
-                if allowed is not None and d["data_source_id"] not in allowed)
-            deselected = set(body.get("deselectedOptionalWidgetIds") or [])
-            missing = [
-                {"widgetId": c["widget_slot_id"], "reason": "library_source_entitlement_missing"}
-                for c, d in zip(rel["dependency_lock"].get("constituent_widgets", []), rel["dependency_lock"].get("data_requirements", []))
-                if d["data_source_id"] in missing_sources and c["widget_slot_id"] not in deselected
-            ]
+            raw_desel = body.get("deselectedOptionalWidgetIds") or []
+            if not isinstance(raw_desel, list) or not all(isinstance(x, str) for x in raw_desel):
+                raise validation("library_slot_invalid", "deselectedOptionalWidgetIds must be a list of strings")
+            known_widgets = {c["widget_slot_id"] for c in rel["dependency_lock"].get("constituent_widgets", [])}
+            if set(raw_desel) - known_widgets:
+                raise validation("library_slot_invalid", "deselectedOptionalWidgetIds contains unknown widgets")
+            deselected = set(raw_desel)
+            if deselected and known_widgets <= deselected:
+                raise validation("library_slot_invalid", "At least one widget must remain selected")
+            if deselected and rel["dependency_lock"]["content"]["canonical_schema_id"] != TEMPLATE_SCHEMA_ID:
+                raise validation("library_slot_invalid", "A single widget release has no optional widgets to deselect")
+            missing = self._missing_source_widgets(caller, rel["dependency_lock"], deselected)
             can_activate = not missing
             draft_id = None
             if not can_activate and body.get("saveUnavailableDraft"):
@@ -1600,9 +1695,10 @@ class LibraryService:
             row = self._preview_row(
                 caller, kind="install", release_id=rel["release_id"], workspace=workspace, now=now,
                 bindings=bindings, target_view_id=body.get("targetViewId"), can_activate=can_activate,
+                deselected_widget_ids=sorted(deselected),
                 resolved_sources=sorted({d["data_source_id"] for d in rel["dependency_lock"].get("data_requirements", [])}),
                 installation_id=None)
-            tx.previews[row["preview_id"]] = row
+            self._put_preview(tx, row, now)
             out = {"previewId": row["preview_id"], "releaseId": rel["release_id"], "canActivate": can_activate,
                    "missingDependencies": missing, "baseWorkspaceEtag": row["base_workspace_etag"],
                    "acceptanceMode": "replace", "recipientBindings": {"slots": bindings, "resolvedSources": row["resolved_sources"]},
@@ -1673,7 +1769,8 @@ class LibraryService:
 
     def _new_installation(self, tx: Any, caller: Dict[str, Any], rel: Dict[str, Any], rev: Dict[str, Any], *, workspace_id: str,
                           version_id: str, bindings: Dict[str, Any], views: List[str], widgets: List[str],
-                          previous: Optional[str], source: str, now: str) -> Dict[str, Any]:
+                          previous: Optional[str], source: str, now: str,
+                          deselected: Optional[List[str]] = None) -> Dict[str, Any]:
         active = [i for i in tx.installations.values() if i["tenant_id"] == caller["tenant_id"]
                   and i["recipient_user_id"] == caller["user_id"] and i["status"] in ("active", "revoked_blocked")]
         if len(active) >= B.LIBRARY_MAX_ACTIVE_INSTALLATIONS_PER_USER and previous is None:
@@ -1684,7 +1781,7 @@ class LibraryService:
             "release_id": rel["release_id"], "installed_revision_id": rel["revision_id"],
             "asset_kind": tx.assets[rel["asset_id"]]["asset_kind"], "pinned_release_number": rel["release_number"],
             "pinned_release_version": rel["release_version"], "dependency_lock": copy.deepcopy(rel["dependency_lock"]),
-            "recipient_bindings": {"slots": bindings}, "installed_view_ids": views, "installed_widget_ids": widgets,
+            "recipient_bindings": {"slots": bindings, "deselectedWidgetIds": list(deselected or [])}, "installed_view_ids": views, "installed_widget_ids": widgets,
             "status": "active", "previous_installation_id": previous, "source_proposal_id": source,
             "installed_at": now, "updated_at": now, "uninstalled_at": None,
         }
@@ -1703,8 +1800,8 @@ class LibraryService:
             prev = tx.previews.get(preview_id)
             if prev is None or prev["tenant_id"] != caller["tenant_id"] or prev["user_id"] != caller["user_id"] or prev["kind"] != "install":
                 raise not_found("install preview")
-            if prev["status"] != "preview":
-                raise conflict("library_preview_consumed", "This install preview was already applied")
+            if prev["status"] != "preview" or not self._preview_live(prev, now):
+                raise conflict("library_preview_consumed", "This install preview was already applied or expired")
             if prev["workspace_id"] != ws["id"]:
                 raise validation("library_install_target_missing", "Preview belongs to a different workspace")
             if not prev.get("can_activate"):
@@ -1713,11 +1810,15 @@ class LibraryService:
             rel = self._check_installable(tx, prev["release_id"], caller,
                                           ack=bool(body.get("acknowledgeDeprecation") or prev.get("ack")))
             rev = tx.revisions[rel["revision_id"]]
-            new_ws, views, widgets = self._materialize(ws, rel, rev, prev["bindings"], target_view_id=prev.get("target_view_id"), now=now)
+            desel = set(prev.get("deselected_widget_ids") or [])
+            self._assert_entitled(caller, rel["dependency_lock"], desel)
+            new_ws, views, widgets = self._materialize(ws, rel, rev, prev["bindings"], target_view_id=prev.get("target_view_id"),
+                                                       now=now, exclude=desel)
             new_ws = _touch_workspace(new_ws, now=now, generated_by="user_modified")
             ins = self._new_installation(tx, caller, rel, rev, workspace_id=ws["id"],
                                          version_id=f"trdv_{ws['id']}_v{new_ws['dashboardVersion']}", bindings=prev["bindings"],
-                                         views=views, widgets=widgets, previous=None, source=preview_id, now=now)
+                                         views=views, widgets=widgets, previous=None, source=preview_id, now=now,
+                                         deselected=sorted(desel))
             prev["status"] = "applied"
             return {
                 "workspace": new_ws,
@@ -1838,6 +1939,7 @@ class LibraryService:
                         raise conflict("library_no_upgrade_available", "No newer eligible release")
                     target_release = newer["release_id"]
                 trel = self._check_installable(tx, target_release, caller, ack=bool(body.get("acknowledgeDeprecation")))
+                self._assert_entitled(caller, trel["dependency_lock"], set(ins["recipient_bindings"].get("deselectedWidgetIds") or []))
                 if trel["asset_id"] != ins["asset_id"] or trel["release_number"] <= ins["pinned_release_number"]:
                     raise validation("library_upgrade_target_invalid", "Target must be a newer release of the same asset")
                 detail = {"fromVersion": ins["pinned_release_version"], "toVersion": trel["release_version"],
@@ -1851,12 +1953,14 @@ class LibraryService:
                     raise conflict("library_release_revoked", "The rollback target release was revoked")
                 if self._release_permission(tx, prel, caller) < PERM_RANK["install"]:
                     raise not_found("library release")
+                self._assert_entitled(caller, prel["dependency_lock"], set(ins["recipient_bindings"].get("deselectedWidgetIds") or []))
                 target_release = prel["release_id"]
                 detail = {"toInstallationId": prev["installation_id"], "toVersion": prev["pinned_release_version"]}
             row = self._preview_row(caller, kind=kind, release_id=target_release, workspace=ws, now=now,
                                     installation_id=installation_id, bindings=ins["recipient_bindings"].get("slots", {}),
-                                    target_view_id=None, can_activate=True, ack=bool(body.get("acknowledgeDeprecation")))
-            tx.previews[row["preview_id"]] = row
+                                    target_view_id=None, can_activate=True, ack=bool(body.get("acknowledgeDeprecation")),
+                                    deselected_widget_ids=list(ins["recipient_bindings"].get("deselectedWidgetIds") or []))
+            self._put_preview(tx, row, now)
             out = {"previewId": row["preview_id"], "installationId": installation_id, "kind": kind,
                    "baseWorkspaceEtag": row["base_workspace_etag"], "canActivate": True, **detail}
             return LibraryOpResult(status=201, etag=row["base_workspace_etag"], body=out, ref={"previewId": row["preview_id"]},
@@ -1886,8 +1990,8 @@ class LibraryService:
             if (prev is None or prev["tenant_id"] != caller["tenant_id"] or prev["user_id"] != caller["user_id"]
                     or prev["kind"] != kind or prev["installation_id"] != installation_id):
                 raise not_found("install preview")
-            if prev["status"] != "preview":
-                raise conflict("library_preview_consumed", "This preview was already applied")
+            if prev["status"] != "preview" or not self._preview_live(prev, now):
+                raise conflict("library_preview_consumed", "This preview was already applied or expired")
             ins = self._own_installation(tx, installation_id, caller)
             audit: Dict[str, Any] = {"asset_id": ins["asset_id"], "installation_id": installation_id, "summary": {"kind": kind}}
             if kind == "uninstall":
@@ -1902,14 +2006,18 @@ class LibraryService:
                     raise conflict("library_installation_state_invalid", f"Installation is {ins['status']}")
                 rel = self._check_installable(tx, prev["release_id"], caller, ack=bool(body.get("acknowledgeDeprecation") or prev.get("ack")))
                 rev = tx.revisions[rel["revision_id"]]
+                desel = set(prev.get("deselected_widget_ids") or [])
+                self._assert_entitled(caller, rel["dependency_lock"], desel)
                 base = self._remove_installed(ws, ins)
-                new_ws, views, widgets = self._materialize(base, rel, rev, prev["bindings"], target_view_id=None, now=now)
+                new_ws, views, widgets = self._materialize(base, rel, rev, prev["bindings"], target_view_id=None, now=now,
+                                                           exclude=desel)
                 new_ws = _touch_workspace(new_ws, now=now)
                 ins.update(status="upgraded", updated_at=now)  # prior pin is never mutated in place beyond its state
                 current = self._new_installation(tx, caller, rel, rev, workspace_id=ws["id"],
                                                  version_id=f"trdv_{ws['id']}_v{new_ws['dashboardVersion']}",
                                                  bindings=prev["bindings"], views=views, widgets=widgets,
-                                                 previous=installation_id, source=preview_id, now=now)
+                                                 previous=installation_id, source=preview_id, now=now,
+                                                 deselected=sorted(desel))
                 summary, rollback_of = f"upgraded Library release to {rel['release_version']}", None
                 audit["release_id"] = rel["release_id"]
             else:  # rollback -> restore the workspace version recorded by the previous installation
@@ -1919,6 +2027,13 @@ class LibraryService:
                 orel = tx.releases.get(old["release_id"])
                 if orel is None or orel["publication_state"] == "revoked":
                     raise conflict("library_release_revoked", "The rollback target release was revoked")
+                if self._release_permission(tx, orel, caller) < PERM_RANK["install"]:
+                    raise not_found("library release")
+                _e, checksum, _v = self._registry(orel["dependency_lock"]["registry"]["registry_version"])
+                if orel["dependency_lock"]["registry"]["registry_checksum"] != checksum:
+                    raise validation("library_schema_or_registry_incompatible", "Registry checksum drift; rollback blocked")
+                self._assert_entitled(caller, orel["dependency_lock"],
+                                      set(old["recipient_bindings"].get("deselectedWidgetIds") or []))
                 version = self.store.get_workspace_version_record(
                     ws["id"], old["workspace_version_id"], tenant_id=caller["tenant_id"], user_id=caller["user_id"])
                 if version is None:

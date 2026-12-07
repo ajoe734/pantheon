@@ -601,6 +601,12 @@ class TradingRoomService:
                 "Trading Room workspace not found",
                 "workspace_not_found",
             )
+        if exc.reason == "proposal_not_pending":
+            return self.bff_error(
+                409, ErrorCode.RESOURCE_CONFLICT,
+                "The proposal is no longer pending; it was already accepted, rejected or superseded.",
+                "workspace_proposal_not_preview",
+            )
         message = (
             "A workspace already exists for this strategy; refresh and review before replacing it."
             if exc.reason == "workspace_already_exists"
@@ -2226,7 +2232,7 @@ class TradingRoomService:
             base_ws = base_record["workspace"]
             gen_meta["acceptanceMode"] = "replace"
             gen_meta["baseWorkspaceId"] = base_ws["id"]
-            gen_meta["baseWorkspaceEtag"] = _workspace_etag(base_ws)
+            gen_meta["baseWorkspaceEtag"] = _normalized_workspace_etag(base_ws)
             gen_meta["baseDashboardVersion"] = int(base_ws.get("dashboardVersion") or 0)
         else:
             gen_meta["acceptanceMode"] = "create"
@@ -2305,7 +2311,7 @@ class TradingRoomService:
         ErrorCode = self._error_code_enum()
         supplied = str(if_match or "").strip()
         current_etag = (
-            _workspace_etag(existing_ws_record["workspace"]) if replace_mode else WORKSPACE_NONE_ETAG
+            _normalized_workspace_etag(existing_ws_record["workspace"]) if replace_mode else WORKSPACE_NONE_ETAG
         )
         if not supplied:
             raise self.bff_error(

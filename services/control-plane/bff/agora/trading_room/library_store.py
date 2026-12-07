@@ -15,6 +15,7 @@ decision + Library + audit + idempotency receipt commit together or not at all.
 from __future__ import annotations
 
 import copy
+import itertools
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -43,6 +44,7 @@ LIBRARY_ATTRS = (
     "_lib_search",
     "_lib_audit",
     "_lib_quota",
+    "_lib_receipts",
 )
 
 # Methods that touch the Library state row (loaded/locked by the Postgres adapter).
@@ -52,6 +54,8 @@ LIBRARY_MUTATORS = frozenset({
     "library_cleanup",
 })
 LIBRARY_READERS = frozenset({"library_read"})
+# Operations that only touch the library-v1 row (never lock/write trading-room-v1).
+LIBRARY_ONLY_METHODS = frozenset({"library_commit", "library_cleanup", "library_read"})
 
 
 def _parse(ts: str) -> datetime:
@@ -92,6 +96,15 @@ class LibraryOpResult:
 
 
 class LibraryStoreMixin:
+    # Backends whose physical layout cannot hold the full business cap set this (bytes);
+    # the effective tenant cap is then min(business cap, ceiling) so admission fails closed.
+    LIBRARY_PHYSICAL_CEILING_BYTES: Optional[int] = None
+
+    def effective_tenant_cap_bytes(self) -> int:
+        ceiling = self.LIBRARY_PHYSICAL_CEILING_BYTES
+        cap = B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES
+        return cap if ceiling is None else min(cap, ceiling)
+
     # ------------------------------------------------------------------
     # state
     # ------------------------------------------------------------------
@@ -108,6 +121,8 @@ class LibraryStoreMixin:
         self._lib_audit: List[Dict[str, Any]] = []
         self._lib_quota: Dict[str, Dict[str, Any]] = {}
         self._idempotency_receipts: Dict[str, Dict[str, Any]] = {}
+        self._lib_receipts: Dict[str, Dict[str, Any]] = {}
+        self._library_only = False
         self._atomic_lock = threading.RLock()
 
     @property
@@ -176,18 +191,23 @@ class LibraryStoreMixin:
     # idempotency receipts (doc 07 §4 gap 3)
     # ------------------------------------------------------------------
 
+    @property
+    def _rcpt(self) -> Dict[str, Dict[str, Any]]:
+        """Receipt table for the current commit: Library-only ops live in library-v1, workspace ops in trading-room-v1."""
+        return self._lib_receipts if self._library_only else self._idempotency_receipts
+
     @staticmethod
     def _receipt_key(tenant_id: str, user_id: str, ctx: IdempotencyContext) -> str:
         return "|".join((tenant_id, user_id, ctx.operation_id, ctx.resource_scope_id, ctx.idempotency_key))
 
     def _purge_expired_receipts(self, now: str) -> None:
-        stale = [
-            key
-            for key, row in self._idempotency_receipts.items()
-            if row.get("state") == "completed" and str(row.get("expires_at") or "") <= now
-        ]
-        for key in stale:
-            del self._idempotency_receipts[key]
+        for table in (self._lib_receipts, self._idempotency_receipts):
+            stale = [
+                key for key, row in table.items()
+                if row.get("state") == "completed" and str(row.get("expires_at") or "") <= now
+            ]
+            for key in stale:
+                del table[key]
 
     def idempotency_replay(
         self, tenant_id: str, user_id: str, ctx: Optional[IdempotencyContext], now: str
@@ -196,11 +216,11 @@ class LibraryStoreMixin:
             return None
         now = _norm(now)
         key = self._receipt_key(tenant_id, user_id, ctx)
-        row = self._idempotency_receipts.get(key)
+        row = self._rcpt.get(key)
         if row is None:
             return None
         if row.get("state") == "completed" and str(row.get("expires_at") or "") <= now:
-            del self._idempotency_receipts[key]
+            del self._rcpt[key]
             return None
         if row["request_sha256"] != ctx.request_sha256:
             raise IdempotencyPayloadMismatchError(
@@ -230,7 +250,7 @@ class LibraryStoreMixin:
         self._purge_expired_receipts(now)
         retained = sum(
             1
-            for key in self._idempotency_receipts
+            for key in self._rcpt
             if key.startswith(f"{tenant_id}|{user_id}|")
         )
         if retained >= B.IDEMPOTENCY_MAX_RETAINED_PER_USER:
@@ -238,7 +258,7 @@ class LibraryStoreMixin:
         stored = body
         if json_bytes(body) > B.LIBRARY_MAX_IDEMPOTENCY_BODY_BYTES:
             stored = {"_truncated": True, "_ref": copy.deepcopy(ref)}
-        self._idempotency_receipts[self._receipt_key(tenant_id, user_id, ctx)] = {
+        self._rcpt[self._receipt_key(tenant_id, user_id, ctx)] = {
             "request_sha256": ctx.request_sha256,
             "state": "completed",
             "response_status": status,
@@ -249,7 +269,7 @@ class LibraryStoreMixin:
         }
 
     def idempotency_receipt_count(self, tenant_id: str, user_id: str) -> int:
-        return sum(1 for key in self._idempotency_receipts if key.startswith(f"{tenant_id}|{user_id}|"))
+        return sum(1 for key in self._rcpt if key.startswith(f"{tenant_id}|{user_id}|"))
 
     # ------------------------------------------------------------------
     # quota / budgets (doc 06 §10)
@@ -290,6 +310,11 @@ class LibraryStoreMixin:
             int(i.get("record_bytes") or 0) for i in self._lib_installations.values() if i["tenant_id"] == tenant_id
         )
         total += sum(json_bytes(r["projection_json"]) for r in self._lib_search.values() if r["tenant_id"] == tenant_id)
+        total += sum(json_bytes(r) for r in self._lib_previews.values() if r.get("tenant_id") == tenant_id)
+        total += sum(json_bytes(r) for r in self._lib_grants.values() if r.get("tenant_id") == tenant_id)
+        total += sum(json_bytes(r) for r in self._lib_audit if r.get("tenant_id") == tenant_id)
+        prefix = f"{tenant_id}|"
+        total += sum(json_bytes(r) for k, r in itertools.chain(self._lib_receipts.items(), self._idempotency_receipts.items()) if k.startswith(prefix))
         return total
 
     def tenant_release_count(self, tenant_id: str) -> int:
@@ -313,7 +338,7 @@ class LibraryStoreMixin:
                 > B.LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER
             ):
                 raise quota_error("library_quota_reached", "Library payload quota (32 MiB per user) reached")
-        if self.tenant_retained_bytes(tenant_id) + add_bytes > B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES:
+        if self.tenant_retained_bytes(tenant_id) + add_bytes > self.effective_tenant_cap_bytes():
             raise quota_error("library_quota_reached", "Library tenant aggregate storage cap reached")
 
     def _admit_mutation(
@@ -357,7 +382,7 @@ class LibraryStoreMixin:
             "retainedPayloadBytes": self.user_retained_payload_bytes(tenant_id, user_id),
             "retainedPayloadLimitBytes": B.LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER,
             "tenantRetainedBytes": self.tenant_retained_bytes(tenant_id),
-            "tenantCapBytes": B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES,
+            "tenantCapBytes": self.effective_tenant_cap_bytes(),
             "tenantReleaseCount": self.tenant_release_count(tenant_id),
             "tenantReleaseLimit": B.LIBRARY_MAX_TENANT_RELEASES,
         }
@@ -401,16 +426,47 @@ class LibraryStoreMixin:
                     continue
                 del self._lib_releases[rel_id]
                 removed["releases"] += 1
+        removed["previews"] = removed["grants"] = removed["installations"] = 0
+        for pid, prev in list(self._lib_previews.items()):
+            if tenant_id and prev.get("tenant_id") != tenant_id:
+                continue
+            exp = prev.get("expires_at")
+            if not exp or _parse(exp) <= now_dt:
+                del self._lib_previews[pid]
+                removed["previews"] += 1
+        grant_cut = now_dt - timedelta(seconds=B.REVOKED_GRANT_PRUNE_SECONDS)
+        for gid, grant in list(self._lib_grants.items()):
+            if tenant_id and grant.get("tenant_id") != tenant_id:
+                continue
+            if grant.get("revoked_at") and _parse(grant["revoked_at"]) <= grant_cut:
+                del self._lib_grants[gid]
+                removed["grants"] += 1
+        ins_cut = now_dt - timedelta(seconds=B.INSTALLATION_RETIRED_PRUNE_SECONDS)
+        rollback_targets = {
+            i.get("previous_installation_id") for i in self._lib_installations.values()
+            if i["status"] in ("active", "revoked_blocked") and i.get("previous_installation_id")
+        }
+        pending_targets = {p.get("installation_id") for p in self._lib_previews.values() if p.get("installation_id")}
+        for iid, ins in list(self._lib_installations.items()):
+            if tenant_id and ins["tenant_id"] != tenant_id:
+                continue
+            if ins["status"] not in ("uninstalled", "upgraded", "rolled_back", "retired"):
+                continue
+            if iid in rollback_targets or iid in pending_targets:
+                continue
+            if _parse(ins.get("uninstalled_at") or ins.get("updated_at") or now) <= ins_cut:
+                del self._lib_installations[iid]
+                removed["installations"] += 1
         before = len(self._lib_audit)
         self._lib_audit = [a for a in self._lib_audit if str(a.get("expires_at") or "") > now]
         removed["audit"] = before - len(self._lib_audit)
-        before_r = len(self._idempotency_receipts)
+        before_r = len(self._lib_receipts) + len(self._idempotency_receipts)
         self._purge_expired_receipts(now)
-        removed["receipts"] = before_r - len(self._idempotency_receipts)
+        removed["receipts"] = before_r - len(self._lib_receipts) - len(self._idempotency_receipts)
         return removed
 
     def library_cleanup(self, *, now: str) -> Dict[str, int]:
-        with self._atomic():
+        with self._atomic(), self._library_only_scope():
             return self._prune(_norm(now))
 
     # ------------------------------------------------------------------
@@ -433,7 +489,7 @@ class LibraryStoreMixin:
     ) -> AtomicCommitResult:
         """Replay-or-run ``fn`` atomically with quota, audit and receipt."""
         now = _norm(now)
-        with self._atomic():
+        with self._atomic(), self._library_only_scope():
             replay = self.idempotency_replay(tenant_id, user_id, idempotency, now)
             if replay is not None:
                 return replay
@@ -461,6 +517,14 @@ class LibraryStoreMixin:
                 etag=result.etag,
                 response_body=copy.deepcopy(result.body),
             )
+
+    @contextmanager
+    def _library_only_scope(self) -> Iterator[None]:
+        prev, self._library_only = self._library_only, True
+        try:
+            yield
+        finally:
+            self._library_only = prev
 
     def library_read(self, fn: Callable[["LibraryStoreMixin"], Any]) -> Any:
         return fn(self)
@@ -605,6 +669,23 @@ class LibraryStoreMixin:
             )
         return version
 
+    def _assert_proposal_pending(self, proposal_update: Optional[Dict[str, Any]], workspace: Dict[str, Any]) -> None:
+        """Re-verify, inside the commit lock, that the proposal being accepted is still ``preview``."""
+        if not proposal_update:
+            return
+        new = proposal_update["proposal"]
+        pid = str(new.get("proposalId") or "")
+        if new.get("status") == "preview" or not pid:
+            return  # not an accept/reject transition
+        if proposal_update["kind"] == "workspace_proposal":
+            rec = self.get_workspace_proposal_record(pid)
+        else:
+            rec = self.get_widget_revision_proposal_record(pid)
+        if rec is not None and (rec.get("proposal") or {}).get("status") != "preview":
+            raise WorkspaceCasConflictError(
+                "proposal_not_pending", current_etag=None, current_version=None,
+                current_workspace_id=str(workspace.get("id") or "") or None)
+
     def commit_workspace_mutation(
         self,
         *,
@@ -635,6 +716,7 @@ class LibraryStoreMixin:
                 create_if_absent=create_if_absent,
                 etag_of=etag_of,
             )
+            self._assert_proposal_pending(proposal_update, workspace)
             version = self._apply_workspace_commit(
                 workspace=workspace,
                 tenant_id=tenant_id,

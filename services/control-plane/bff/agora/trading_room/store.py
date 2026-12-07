@@ -16,7 +16,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from .library_store import (
-    LIBRARY_ATTRS,
+    LIBRARY_ATTRS, LIBRARY_ONLY_METHODS,
     LIBRARY_MUTATORS,
     LIBRARY_READERS,
     LibraryStoreMixin,
@@ -939,6 +939,10 @@ class PostgresTradingRoomStore(TradingRoomStore):
     # grow with Library payloads (SD freeze §1.1); lock order is always
     # trading-room-v1 first, library-v1 second.
     _LIBRARY_STATE_ID = "library-v1"
+    # library-v1 is ONE JSONB cell (PostgreSQL hard limit 1 GiB); the 64 GiB business cap is not
+    # physically reachable there, so admission fails closed at 512 MiB until normalized
+    # agora.library_* tables land (storage-manifest.json records the deviation).
+    LIBRARY_PHYSICAL_CEILING_BYTES = 512 * 1024 * 1024
     _LIBRARY_ATTRS = LIBRARY_ATTRS
 
     def __init__(self, *, dsn: str, schema: str = DEFAULT_SCHEMA) -> None:
@@ -1012,13 +1016,18 @@ class PostgresTradingRoomStore(TradingRoomStore):
 
     def _call(self, method: str, *args: Any, write: bool = False, **kwargs: Any) -> Any:
         uses_library = method in LIBRARY_MUTATORS or method in LIBRARY_READERS
+        # Library-only operations (library_commit / library_cleanup / library_read) never touch
+        # the trading-room-v1 row: no lock, no rewrite (SD_FREEZE §1.1). Only
+        # commit_library_workspace_operation spans both rows (lock order: trading-room-v1, library-v1).
+        library_only = method in LIBRARY_ONLY_METHODS
         with self._connect() as conn:
             suffix = " FOR UPDATE" if write else ""
-            row = conn.execute(
-                f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
-                (self._STATE_ID,),
-            ).fetchone()
-            self._load_payload(row[0] if row else {})
+            if not library_only:
+                row = conn.execute(
+                    f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
+                    (self._STATE_ID,),
+                ).fetchone()
+                self._load_payload(row[0] if row else {})
             if uses_library:
                 lib_row = conn.execute(
                     f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
@@ -1032,10 +1041,11 @@ class PostgresTradingRoomStore(TradingRoomStore):
                 self._inside_persisted_call = False
             if write:
                 from psycopg.types.json import Jsonb  # type: ignore[import]
-                conn.execute(
-                    f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
-                    (Jsonb(self._payload()), self._STATE_ID),
-                )
+                if not library_only:
+                    conn.execute(
+                        f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
+                        (Jsonb(self._payload()), self._STATE_ID),
+                    )
                 if uses_library:
                     conn.execute(
                         f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
