@@ -1517,35 +1517,6 @@ class TradingRoomRouteContext:
     def _require_workspace_etag(self, if_match: Optional[str], workspace: Dict[str, Any]) -> str:
         return self.service.require_workspace_etag(if_match, workspace)
 
-    def _record_workspace_version(
-        self,
-        workspace: Dict[str, Any],
-        *,
-        scope: Dict[str, str],
-        change_summary: str,
-        generated_by: Optional[str] = None,
-        changed_by: Optional[str] = None,
-        reason: Optional[str] = None,
-        affected_views: Optional[List[str]] = None,
-        affected_widgets: Optional[List[str]] = None,
-        effect_evaluation: Optional[str] = None,
-        source_revision_proposal_id: Optional[str] = None,
-        rollback_of_version_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        return self.service.record_workspace_version(
-            workspace,
-            scope=scope,
-            change_summary=change_summary,
-            generated_by=generated_by,
-            changed_by=changed_by,
-            reason=reason,
-            affected_views=affected_views,
-            affected_widgets=affected_widgets,
-            effect_evaluation=effect_evaluation,
-            source_revision_proposal_id=source_revision_proposal_id,
-            rollback_of_version_id=rollback_of_version_id,
-        )
-
     def _persist_workspace_with_version(
         self,
         workspace: Dict[str, Any],
@@ -1608,7 +1579,6 @@ class TradingRoomRouteContext:
     load_workspace_for_identity = _load_workspace_for_identity
     load_revision_proposal_for_identity = _load_revision_proposal_for_identity
     require_workspace_etag = _require_workspace_etag
-    record_workspace_version = _record_workspace_version
     persist_workspace_with_version = _persist_workspace_with_version
     affected_widgets_from_operations = _affected_widgets_from_operations
     handoff_stage_rule = _handoff_stage_rule

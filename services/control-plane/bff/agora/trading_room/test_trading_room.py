@@ -802,7 +802,7 @@ def _create_proposal(client: TestClient) -> dict:
 def _accept_workspace(client: TestClient, proposal: dict) -> tuple[dict, str]:
     resp = client.post(
         f"/bff/agora/strategies/strat-wb/trading-room/proposals/{proposal['proposalId']}/accept",
-        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-accept-{uuid.uuid4()}"},
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-accept-{uuid.uuid4()}", "If-Match": '"tr-workspace:none"'},
         json={"expectedStatus": "preview"},
     )
     assert resp.status_code == 200, resp.text
@@ -2833,7 +2833,7 @@ def test_wp3_second_lens_and_installed_template_reuse_canonical_preview_accept_r
 
     accept_resp = client.post(
         "/bff/agora/strategies/strat-mom/trading-room/proposals/trp_mom_001/accept",
-        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-{uuid.uuid4()}"},
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-{uuid.uuid4()}", "If-Match": '"tr-workspace:none"'},
         json={"expectedStatus": "preview"},
     )
     assert accept_resp.status_code == 200, accept_resp.text
@@ -2943,7 +2943,7 @@ def test_wp3_second_lens_and_installed_template_reuse_canonical_preview_accept_r
     # Explicit accept applies template proposal as dashboardVersion 2.
     accept_tpl = client.post(
         "/bff/agora/strategies/strat-mom/trading-room/proposals/trp_tpl_001/accept",
-        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-{uuid.uuid4()}"},
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-{uuid.uuid4()}", "If-Match": etag_v1},
         json={"expectedStatus": "preview"},
     )
     assert accept_tpl.status_code == 200, accept_tpl.text
