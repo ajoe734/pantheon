@@ -7,8 +7,9 @@
   "artifact_contract_revision": "Human/Ops added docs/operations/storage-manifest.json to the task artifact contract at 2026-12-07T12:07:57Z so changed persistent writers are registered per AGENTS.md Runtime Budget.",
   "base_branch": "dev",
   "base_dev_sha": "a8d7e44057345e2ce4b0cc9f3becd0cedb60dde4",
-  "source_head": "62e5451a1b5cde0f25672c5661ce6a60a39b63bc",
+  "source_head": "6dad903438a722e93345d556a6f8aa3c0e538c65",
   "rebase_note": "Rebased onto origin/dev a8d7e44057345e2ce4b0cc9f3becd0cedb60dde4 (incorporating PR #8535 PERSONA-TOOL-DEV-B-20261202 at 41e154d3f1b6 and evidence-only PR #8537 at a8d7e4405734) to resolve the append conflict in services/openclaw-gateway-adapter/test_persona_tool_broker.py, preserving both PR #8535 (_sanitize_rfc8259_json + test_tdb_01_to_05_*) and all P3-A runtime/test coverage.",
+  "ci_red_repair_note": "Auto-integrator returned PR #8534 (prior head dbbeacd0b138) on ci-red from Service suites (misc) (run 47825523108 / job 146651328414): two pre-existing P1-B tests in services/persona/test_tool_profile_revisions.py failed after 2026-12-07T13:00:00Z because hardcoded NOW_T0=2026-12-07T12:00:00Z + expires_delta_hours=1 drifted behind real Governance expires_at > now validation (services/governance/main.py:1745). Anchored the test clock via _current_t0() in commit 6dad903438a722e93345d556a6f8aa3c0e538c65 (zero production changes; within services/persona/ artifact scope; tracked in RES-P3A-005).",
   "design_prs": [8196, 8268],
   "prerequisite_tasks": [
     "PERSONA-TOOL-P2-C-20261201"
@@ -93,6 +94,9 @@
       "test_outcome_taxonomy_strategy_alpha_separation_and_privacy_guards",
       "test_http_dedup_retry_concurrency_restart_legacy_isolation_rollback_and_caps",
       "test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe"
+    ],
+    "services/persona/test_tool_profile_revisions.py": [
+      "_current_t0 (replaces hardcoded NOW_T0=2026-12-07T12:00:00Z with dynamic current-UTC test clock anchor env['t0'] so real Governance expires_at > now validation stays deterministic across runs; test-only CI-red repair)"
     ],
     "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
       "test_p3a_broker_call_measurements_child_receipts_legacy_rows_isolation_and_rollback"
@@ -184,29 +188,29 @@
     ],
     "service_integration_and_e2e_tests": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_usage_measurements.py services/research/experiment_orchestrator/ services/research/tests/test_p2c_backtest_experiment_workflow.py services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'not compiled_plugin and not real_http_node_e2e'",
-        "result": "80 passed, 5 skipped, 3 deselected, 0 failed (exit 0)",
-        "proves": "Real end-to-end 3-producer reconciliation across live HTTP uvicorn Persona owner + live HTTP uvicorn Research Authority (real vectorbt formal Experiment + independent GET readback + independent deterministic replay) + SQLite PersonaToolBroker (1 real success + 1 real 504 timeout + 1 controlled real retry + duplicate replay deduplication + cross-tenant isolation) + live read-only CLI --probe + all P0/P1/P2-A/P2-B/P2-C/DEV-B regression suites."
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_profile_revisions.py && .venv-pantheon/bin/python3 -m pytest -q services/research/experiment_orchestrator/ services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'not compiled_plugin and not real_http_node_e2e' && .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_p2c_backtest_experiment_workflow.py",
+        "result": "test_tool_profile_revisions.py: 6 passed; orchestrator+broker: 70 passed, 5 skipped, 3 deselected; P2-C backtest workflow: 6 passed (0 failed, exit 0)",
+        "proves": "Real end-to-end 3-producer reconciliation across live HTTP uvicorn Persona owner + live HTTP uvicorn Research Authority (real vectorbt formal Experiment + independent GET readback + independent deterministic replay) + SQLite PersonaToolBroker (1 real success + 1 real 504 timeout + 1 controlled real retry + duplicate replay deduplication + cross-tenant isolation) + live read-only CLI --probe + P1-B wall-clock-safe Governance E2E + all P0/P1/P2-A/P2-B/P2-C/DEV-B regression suites."
       }
     ],
     "ci_environment_simulation": [
       {
-        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, statsmodels, QuantLib>; pytest.main([\"-v\", \"services/persona/test_tool_usage_measurements.py\", \"services/research/experiment_orchestrator/test_authority.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"(p3a or authority or cost_zero or outcome_taxonomy or http_dedup or tdb_01_to_05_contract) and not compiled_plugin\"])'",
-        "result": "11 passed, 1 skipped, 67 deselected, 0 failed (exit 0)",
-        "proves": "Simulates pure-Python CI jobs without vectorbt/statsmodels/QuantLib installed: all 11 pure-Python P3-A, Authority, Broker, and DEV-B contract tests pass cleanly while the 1 real-vectorbt E2E test skips via pytest.importorskip."
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, statsmodels, QuantLib>; pytest.main([\"-q\", \"services/persona/test_tool_usage_measurements.py\", \"services/persona/test_tool_profile_revisions.py\", \"services/research/experiment_orchestrator/test_authority.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"(p3a or p1b or authority or cost_zero or outcome_taxonomy or http_dedup or tdb_01_to_05_contract) and not compiled_plugin\"])'",
+        "result": "18 passed, 1 skipped, 66 deselected, 0 failed (exit 0)",
+        "proves": "Simulates pure-Python CI jobs without vectorbt/statsmodels/QuantLib installed: all 18 pure-Python P3-A, P1-B, Authority, Broker, and DEV-B contract tests pass cleanly while the 1 real-vectorbt E2E test skips via pytest.importorskip."
       }
     ],
     "regression_suites": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_harness.py services/persona/test_tool_profile_revisions.py services/persona/test_tool_capability_requests.py services/persona/test_persona_cycle_controller.py -k 'not plugin'",
-        "result": "209 passed, 4 deselected, 0 failed (exit 0)"
+        "command": "TMPDIR=... EVOLUTION_DATA_DIR=... INCIDENT_DATA_DIR=... COMPOSE_PROFILES=core .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona",
+        "result": "878 passed, 2 skipped, 0 failed in 445.59s (exit 0; exact Service suites (misc) persona command)"
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
         "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; 11 storage manifest unittests OK; ci_stage0 validate passed)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m py_compile <all 10 modified/added Python files> && git diff --check origin/dev",
+        "command": ".venv-pantheon/bin/python3 -m py_compile services/persona/test_tool_profile_revisions.py services/persona/tool_usage_measurements.py services/persona/test_tool_usage_measurements.py services/openclaw-gateway-adapter/persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_tool_broker.py services/research/experiment_orchestrator/persona_research_workflow.py && git diff --check origin/dev",
         "result": "passed (exit 0)"
       }
     ],
@@ -295,6 +299,14 @@
       "status": "owned_by_p3b_p3c",
       "summary": "OODA cycle experience writeback (day N -> day N+1 readback, paired shadow evaluation) is scoped to downstream task PERSONA-TOOL-P3-B-20261201, and tool lifecycle retention/deprioritization/revocation/replacement governance is scoped to PERSONA-TOOL-P3-C-20261201; P3-A provides the reconciled per-attempt and work-level measurement substrate they consume.",
       "recommended_owner": "PERSONA-TOOL-P3-B-20261201 / PERSONA-TOOL-P3-C-20261201"
+    },
+    {
+      "id": "RES-P3A-005",
+      "category": "ci_required_check_wall_clock_test_drift",
+      "severity": "medium",
+      "status": "repaired_in_pr_for_register_attachment",
+      "summary": "Pre-existing P1-B test file services/persona/test_tool_profile_revisions.py (merged on dev via PERSONA-TOOL-P1-B-20261201 commit 6cdc1f114) hardcoded NOW_T0=datetime(2026,12,7,12,0,0,tzinfo=timezone.utc) while calling real Governance POST /api/governance/approvals/{did}/decide, which enforces expires_at > datetime.now(timezone.utc). After 2026-12-07T13:00:00Z, expires_delta_hours=1 failed deterministically with HTTP 400 in Service suites (misc) (run 47825523108/job 146651328414). Repaired in this PR within declared services/persona/ scope by anchoring the test clock to _current_t0() (commit 6dad903438a722e93345d556a6f8aa3c0e538c65, zero production changes). Coordinator should attach this instance to the existing problem-register class for CI required checks / wall-clock test drift.",
+      "recommended_owner": "Coordinator / Persona test owner (register class attachment)"
     }
   ]
 }
