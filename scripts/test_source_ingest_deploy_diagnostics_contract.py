@@ -33,12 +33,29 @@ from pathlib import Path
 
 args = sys.argv[1:]
 components = json.loads(os.getenv('COMPONENTS', '{}'))
+postup = json.loads(os.getenv('POSTUP', '{}'))
 with open(os.environ['DOCKER_CALLS'], 'a') as stream:
     stream.write(json.dumps(args) + '\\n')
+if args[:1] == ['ps']:
+    for svc in postup:
+        print('pu-' + svc + ' ' + svc)
+    sys.exit(0)
+if args[:1] == ['logs'] and args[-1].startswith('pu-'):
+    assert not Path(os.environ['RESTORE_MARKER']).exists()
+    print('postup-log ' + args[-1][3:])
+    sys.exit(0)
+if args[:1] == ['inspect'] and args[-1].startswith('pu-'):
+    assert not Path(os.environ['RESTORE_MARKER']).exists()
+    fmt = args[2]
+    assert '.Config' not in fmt and '{{json .State}}' not in fmt
+    print(postup[args[-1][3:]] if fmt.startswith('status=') else '[]')
+    sys.exit(0)
 if args[:1] == ['compose']:
     if args[-4:-1] == ['ps', '-a', '-q']:
         service = args[-1]
-        if service in components:
+        if service in postup:
+            print('pu-' + service)
+        elif service in components:
             if components[service] != 'missing':
                 print('named-' + service)
                 if components[service] == 'duplicate':
@@ -128,8 +145,8 @@ sys.exit(91)
     deploy = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     redact_start = deploy.index("redact_bounded_refresh_log() {")
     redact_end = deploy.index("\n}\n", redact_start) + 2
-    rollback_start = deploy.index("rollback_dev_bff_on_failure() {")
-    rollback_end = deploy.index("\n}\n", rollback_start) + 2
+    rollback_start = deploy.index("# Fixed map from a post-up stage")
+    rollback_end = deploy.index("\n}\n", deploy.index("rollback_dev_bff_on_failure() {", rollback_start)) + 2
     script = """set -euo pipefail
 info() { echo "$*"; }
 verify_steady_services_restored() { return 0; }
@@ -155,7 +172,7 @@ else
 fi
 """
     script += """
-rollback_dev_bff_on_failure exact_component_deployment
+rollback_dev_bff_on_failure "${FAILED_STAGE:-exact_component_deployment}"
 echo UNREACHABLE_SUCCESS
 """
     calls = tmp_path / "docker-calls.jsonl"
@@ -1545,3 +1562,69 @@ prepare_bounded_source_refresh_dataset "tw-taifex-futures-options-chip" "taifex_
         assert "prepared bounded source refresh dataset" not in res_write_fail.stdout
     finally:
         server.shutdown()
+
+
+def _postup_state(**overrides: str) -> str:
+    fields = {
+        'status': 'running', 'restart_count': '0', 'health': 'healthy', 'exit_code': '0',
+        'oom_killed': 'false', 'started_at': '2026-12-05T08:40:00Z', 'finished_at': '0001-01-01T00:00:00Z',
+    }
+    fields.update(overrides)
+    return ' '.join(f'{key}={value}' for key, value in fields.items())
+
+
+def test_post_up_failure_replays_root_47497196519_gateway_oom(tmp_path: Path) -> None:
+    postup = {
+        'openclaw-gateway': _postup_state(
+            status='restarting', restart_count='1', exit_code='137', oom_killed='true',
+            started_at='2026-12-05T08:45:09Z', finished_at='2026-12-05T08:45:08Z'),
+        'healthy-svc': _postup_state(started_at='2026-12-05T08:41:00Z'),
+        'old-restarter': _postup_state(restart_count='4', started_at='2026-12-01T00:00:00Z'),
+        'crashed-job': _postup_state(status='exited', exit_code='2', finished_at='2026-12-05T08:44:00Z'),
+    }
+    result, calls = _run_root_failure(
+        tmp_path, POSTUP=json.dumps(postup), FAILED_STAGE='shared_model_pool',
+        DEV_DEPLOY_BEGAN_AT='2026-12-05T08:30:00Z',
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    for text in (
+        'named component openclaw-gateway: container state',
+        'status=restarting restart_count=1 health=healthy exit_code=137 oom_killed=true',
+        'postup-log openclaw-gateway',
+        'named component crashed-job: container state',
+    ):
+        assert text in output
+        assert output.index(text) < output.index('post-up failure at shared_model_pool')
+    assert output.count('named component openclaw-gateway: container state') == 1
+    assert 'named component healthy-svc' not in output
+    assert 'named component old-restarter' not in output
+    assert not any('.Config.Env' in arg for call in calls for arg in call)
+
+
+def test_post_up_names_append_after_check_names_and_cap_at_eight(tmp_path: Path) -> None:
+    postup = {f'svc-{i}': _postup_state(health='unhealthy', started_at='2026-12-05T08:45:00Z') for i in range(10)}
+    result, _ = _run_root_failure(
+        tmp_path, COMPONENTS=json.dumps({'checked-worker': 'unhealthy'}), POSTUP=json.dumps(postup),
+        FAILED_STAGE='projector_recreate', DEV_DEPLOY_BEGAN_AT='2026-12-05T08:30:00Z',
+    )
+    output = result.stdout + result.stderr
+    assert output.index('named component checked-worker:') < output.index('named component svc-0:')
+    # checked-worker + stage service (no container here) + 6 discovered = 8 names
+    assert output.count(': container state after failure') == 7, output
+    assert 'component failure diagnostics limit reached' in output
+
+
+def test_every_rollback_stage_is_in_post_up_stage_map() -> None:
+    import re
+
+    deploy = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    start = deploy.index("post_up_stage_services() {")
+    mapped = deploy[start:deploy.index("\n}\n", start)]
+    stages = set(re.findall(r'rollback_dev_bff_on_failure\s+"([a-z0-9_]+)"', deploy))
+    stages |= set(re.findall(r'run_dev_advisory_check\s+\w+\s+([a-z0-9_]+)', deploy))
+    assert {'shared_model_pool', 'projector_recreate'} <= stages
+    missing = sorted(stage for stage in stages if not re.search(rf'(?<![a-z0-9_]){stage}(?![a-z0-9_])', mapped))
+    assert not missing, missing
+    assert 'shared_model_pool) echo "openclaw-gateway"' in mapped
+    assert 'projector_recreate) echo "loop-run-projector-scheduler"' in mapped

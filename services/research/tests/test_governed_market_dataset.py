@@ -737,3 +737,431 @@ def test_dataset_for_verify_pit_history_refuses_late_available_time_without_extr
     assert exc_span.value.code == "insufficient_pit_history"
     assert "2317.TW (20b/" in str(exc_span.value)
     assert read_calls == [["2330.TW", "2317.TW"]]
+
+
+# --- GOVERNED-DATASET-NULL-AVAILABLE-TIME-NAMED-REFUSAL-20261205 ---
+
+def _store_with_null_available(root, days: int, null_index: int, *, future_index: int | None = None):
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    store = DailyBarsStore(root)
+    ds = trading_days(days)
+    for i, d in enumerate(ds):
+        rows = []
+        for s in ("2330.TW", "2317.TW"):
+            r = row(s, d, 100.0 + i)
+            if i == null_index and s == "2330.TW":
+                r["available_time"] = None
+            if i == future_index and s == "2330.TW":
+                r["available_time"] = datetime(2026, 11, 26, tzinfo=timezone.utc)
+            rows.append(r)
+        store.write_day(d, rows, ingest_run_id=d)
+    persist_verified_actions(root, [])
+    return ds
+
+
+def test_null_available_time_in_window_is_refused_by_name_with_day_and_count(tmp_path):
+    ds = _store_with_null_available(tmp_path, 30, 10)
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as info:
+        gmd.dataset_for(boundary, root=tmp_path)
+    assert info.value.code == "bars_available_time_missing"
+    assert ds[10] in str(info.value) and "1 stored bar(s)" in str(info.value)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as info:
+        gmd.resolve_governed_dataset(symbols=["2330.TW"], root=tmp_path, now=NOW, policy=SMALL)
+    assert info.value.code == "bars_available_time_missing" and ds[10] in str(info.value)
+
+
+def test_null_available_time_outside_the_window_is_ignored(tmp_path):
+    ds = _store_with_null_available(tmp_path, 40, 0)
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    assert boundary.window_start > ds[0]
+    dataset = gmd.dataset_for(boundary, root=tmp_path)
+    assert ds[0] not in {r["date"] for r in dataset["records"]}
+
+
+def test_future_available_time_is_still_counted_not_refused(tmp_path):
+    _store_with_null_available(tmp_path, 30, 99, future_index=29)
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    dataset = gmd.dataset_for(boundary, root=tmp_path)
+    assert dataset["bars_not_point_in_time"] == 1
+
+
+def test_p2a_governed_market_snapshot_provenance_replay_correction_and_probe(tmp_path):
+    """P2A-01..05 owner-layer contract: provenance, PIT, replay, correction versioning, denials, source gaps, probe."""
+    import subprocess
+    import sys
+
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    store = DailyBarsStore(tmp_path)
+    ds = trading_days(20)
+    for i, d in enumerate(ds):
+        rows = [
+            {**row("2330.TW", d, 600.0 + i * 2.0, traded_value=12_000_000.0), "lineage_ref": f"run-{d}\x00IGNORE_EXEC"},
+            row("2317.TW", d, 120.0 + i * 0.5, traded_value=8_000_000.0),
+            row("2454.TW", d, 900.0 - i * 1.5, traded_value=10_000_000.0),
+        ]
+        # Include an adversarial prompt-injection attempt inside lineage_ref to verify containment/sanitization.
+        store.write_day(
+            d,
+            rows,
+            ingest_run_id=f"run-{d}",
+            connector_id="collector-tw-twse-price-history",
+        )
+    persist_verified_actions(tmp_path, [])
+
+    # 1. Source owner read-only provenance summary (zero writes).
+    prov = dbs.read_daily_bars_day_provenance(tmp_path, ds[-1])
+    assert prov["provider"] == "TWSE/TPEx"
+    assert prov["trade_date_timezone"] == "Asia/Taipei"
+    assert prov["available_time_timezone"] == "UTC"
+    assert prov["generation"] == 1
+    assert prov["lineage_refs"]
+    assert "market_daily" in prov["licensed_scopes"]
+
+    # 2. Initial read + pagination + provenance + untrusted text sanitization.
+    page1 = gmd.read_governed_market_snapshot(
+        instruments=["2330", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily", "official_reference"],
+        owner_approved=True,
+        purpose="hypothesis_momentum_check",
+        start_date=ds[5],
+        end_date=ds[-1],
+        as_of=NOW,
+        fields=["open", "close", "volume", "available_time"],
+        limit=10,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert page1["schema_version"] == gmd.PERSONA_SNAPSHOT_SCHEMA_VERSION
+    assert page1["snapshot_id"].startswith(f"gmd-{ds[-1]}-")
+    assert page1["manifest_digest"].startswith("sha256:")
+    assert page1["snapshot_version"].startswith("v1-")
+    assert page1["source"]["provider"] == "TWSE/TPEx"
+    assert page1["timezone"] == {"trade_date": "Asia/Taipei", "available_time": "UTC"}
+    assert page1["adjustment_policy"]["mode"] == "split_adjusted_reference_price"
+    assert page1["entitlement"] == {
+        "tenant_id": "tenant-a",
+        "matched_licensed_scopes": ["market_daily", "official_reference"],
+        "read_only": True,
+    }
+    assert page1["treat_as_data"] is True
+    assert "untrusted data" in page1["data_handling_notice"].lower()
+    # Control chars stripped from lineage_refs_sample.
+    assert all("\x00" not in ref for ref in page1["source"]["lineage_refs_sample"])
+    assert page1["pagination"]["returned_rows"] == 10
+    assert page1["pagination"]["total_rows"] == 30
+    assert page1["pagination"]["has_more"] is True
+    assert page1["pagination"]["next_offset"] == 10
+    assert set(page1["rows"][0].keys()) == {"instrument", "date", "available_time", "open", "close", "volume"}
+    assert gmd.verify_snapshot(page1["snapshot_id"], tmp_path, policy=SMALL) is True
+
+    # 3. P2A-02: Deterministic replay with same snapshot_id & as_of -> byte-identical provenance & rows.
+    replay = gmd.read_governed_market_snapshot(
+        instruments=["2330", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        purpose="replay_verification",
+        start_date=ds[5],
+        end_date=ds[-1],
+        as_of=NOW,
+        fields=["open", "close", "volume", "available_time"],
+        snapshot_id=page1["snapshot_id"],
+        limit=10,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert replay["snapshot_id"] == page1["snapshot_id"]
+    assert replay["manifest_digest"] == page1["manifest_digest"]
+    assert replay["snapshot_version"] == page1["snapshot_version"]
+    assert replay["rows"] == page1["rows"]
+
+    # 4. P2A-03: Fail-closed denials when owner approval, tenant, or licensed scope is absent/mismatched.
+    with pytest.raises(gmd.GovernedMarketDatasetError) as no_approval:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"], tenant_id="tenant-a", entitled_scopes=["market_daily"],
+            owner_approved=False, as_of=NOW, root=tmp_path, policy=SMALL,
+        )
+    assert no_approval.value.code == "owner_approval_required"
+
+    with pytest.raises(gmd.GovernedMarketDatasetError) as bad_scope:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"], tenant_id="tenant-a", entitled_scopes=["news_only"],
+            owner_approved=True, as_of=NOW, root=tmp_path, policy=SMALL,
+        )
+    assert bad_scope.value.code == "data_entitlement_denied"
+
+    with pytest.raises(gmd.GovernedMarketDatasetError) as prohibited_scope:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"], tenant_id="tenant-a", entitled_scopes=["market_daily", "prohibited"],
+            owner_approved=True, as_of=NOW, root=tmp_path, policy=SMALL,
+        )
+    assert prohibited_scope.value.code == "data_entitlement_denied"
+
+    with pytest.raises(gmd.GovernedMarketDatasetError) as tenant_mismatch:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"], tenant_id="tenant-b", expected_tenant_id="tenant-a",
+            entitled_scopes=["market_daily"], owner_approved=True, as_of=NOW, root=tmp_path, policy=SMALL,
+        )
+    assert tenant_mismatch.value.code == "tenant_mismatch"
+
+    # Must refuse execution on an active asyncio event loop.
+    async def _run_on_loop():
+        with pytest.raises(gmd.GovernedMarketDatasetError) as loop_err:
+            gmd.read_governed_market_snapshot(
+                instruments=["2330.TW"], tenant_id="tenant-a", entitled_scopes=["market_daily"],
+                owner_approved=True, as_of=NOW, root=tmp_path, policy=SMALL,
+            )
+        assert loop_err.value.code == "governed_dataset_must_run_in_worker"
+
+    asyncio.run(_run_on_loop())
+
+    # 5. P2A-04: Missing fields & unsupported frequency report explicit source_gap.
+    with pytest.raises(gmd.GovernedMarketDatasetError) as missing_field:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"], tenant_id="tenant-a", entitled_scopes=["market_daily"],
+            owner_approved=True, fields=["close", "announcement_time"], as_of=NOW, root=tmp_path, policy=SMALL,
+        )
+    assert missing_field.value.code == "source_gap_missing_fields"
+    assert missing_field.value.source_gap is True
+    assert missing_field.value.missing_fields == ("announcement_time",)
+    assert missing_field.value.recommended_gap_type == "source_or_entitlement_gap"
+
+    with pytest.raises(gmd.GovernedMarketDatasetError) as bad_freq:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"], tenant_id="tenant-a", entitled_scopes=["market_daily"],
+            owner_approved=True, frequency="1m", as_of=NOW, root=tmp_path, policy=SMALL,
+        )
+    assert bad_freq.value.code == "unsupported_frequency"
+    assert bad_freq.value.source_gap is True
+
+    # 6. Executable read-only acceptance probe (direct + instruments=None with string as_of + CLI).
+    probe = gmd.probe_persona_market_snapshot(tmp_path, instruments=["2330.TW", "2317.TW"], as_of=NOW, policy=SMALL)
+    assert probe["status"] == "passed" and probe["replay_verified"] is True
+    assert probe["snapshot_id"] == page1["snapshot_id"]
+    probe_auto_str = gmd.probe_persona_market_snapshot(
+        tmp_path, instruments=None, as_of="2026-11-25T06:00:00Z", policy=SMALL,
+    )
+    assert probe_auto_str["status"] == "passed" and probe_auto_str["replay_verified"] is True
+    assert probe_auto_str["snapshot_id"] == page1["snapshot_id"]
+    assert len(probe_auto_str["instruments"]) == 2
+    probe_auto_pinned = gmd.probe_persona_market_snapshot(
+        tmp_path, instruments=None, snapshot_id=page1["snapshot_id"], as_of="2026-11-25T06:00:00Z", policy=SMALL,
+    )
+    assert probe_auto_pinned["status"] == "passed" and probe_auto_pinned["snapshot_id"] == page1["snapshot_id"]
+    cli = subprocess.run(
+        [sys.executable, "-m", "services.research.governed_market_dataset", str(tmp_path),
+         "--persona-snapshot-probe", "--instruments", "2330.TW,2317.TW", "--snapshot-id", page1["snapshot_id"]],
+        capture_output=True, text=True, check=False,
+    )
+    # Default MarketPolicy has window_days=800 which produces the same snapshot_id for 20 stored days
+    # except policy dict differs from SMALL, so verify direct CLI without SMALL-only snapshot_id too.
+    cli_default = subprocess.run(
+        [sys.executable, "-m", "services.research.governed_market_dataset", str(tmp_path),
+         "--persona-snapshot-probe", "--instruments", "2330.TW,2317.TW"],
+        capture_output=True, text=True, check=False,
+    )
+    # Note: default policy stale check uses real clock unless snapshot_id or end_date is pinned;
+    # confirm our helper ran cleanly when snapshot_id matches default policy.
+    default_snap = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW", "2317.TW"], tenant_id="probe", entitled_scopes=["market_daily"],
+        owner_approved=True, end_date=ds[-1], as_of=NOW, root=tmp_path,
+    )["snapshot_id"]
+    cli_pinned = subprocess.run(
+        [sys.executable, "-m", "services.research.governed_market_dataset", str(tmp_path),
+         "--persona-snapshot-probe", "--instruments", "2330.TW,2317.TW", "--snapshot-id", default_snap],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(cli_pinned.stdout)["status"] == "passed"
+    assert cli.returncode != 0  # SMALL policy id rejected under default policy (fail closed)
+    assert cli_default.returncode != 0 or json.loads(cli_default.stdout)["status"] == "passed"
+
+    # 7. P2A-02 data correction: revising a bar bumps generation, produces new snapshot_id & manifest_digest,
+    #    and replaying the old snapshot_id fails closed with snapshot_not_reproducible.
+    store.write_day(
+        ds[-1],
+        [
+            row("2330.TW", ds[-1], 699.5, traded_value=12_500_000.0),
+            row("2317.TW", ds[-1], 120.0 + 19 * 0.5, traded_value=8_000_000.0),
+            row("2454.TW", ds[-1], 900.0 - 19 * 1.5, traded_value=10_000_000.0),
+        ],
+        ingest_run_id=f"correction-{ds[-1]}",
+    )
+    revised = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        purpose="post_correction_read",
+        start_date=ds[5],
+        end_date=ds[-1],
+        as_of=NOW,
+        limit=10,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert revised["snapshot_id"] != page1["snapshot_id"]
+    assert revised["manifest_digest"] != page1["manifest_digest"]
+    assert revised["snapshot_version"].startswith("v2-")
+    with pytest.raises(gmd.GovernedMarketDatasetError) as drifted:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"],
+            tenant_id="tenant-a",
+            entitled_scopes=["market_daily"],
+            owner_approved=True,
+            snapshot_id=page1["snapshot_id"],
+            as_of=NOW,
+            root=tmp_path,
+            policy=SMALL,
+        )
+    assert drifted.value.code == "snapshot_not_reproducible"
+
+    # 8. P2A-04 null available_time and future available_time (PIT lookahead guard).
+    gap_dir = tmp_path / "gap_store"
+    _store_with_null_available(gap_dir, 15, null_index=10)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as null_av:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"], tenant_id="tenant-a", entitled_scopes=["market_daily"],
+            owner_approved=True, as_of=NOW, root=gap_dir, policy=SMALL,
+        )
+    assert null_av.value.code == "bars_available_time_missing"
+    assert null_av.value.source_gap is True
+    assert null_av.value.recommended_gap_type == "source_or_entitlement_gap"
+
+    pit_dir = tmp_path / "pit_store"
+    _store_with_null_available(pit_dir, 15, null_index=99, future_index=14)
+    pit_resp = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW"], tenant_id="tenant-a", entitled_scopes=["market_daily"],
+        owner_approved=True, as_of=NOW, root=pit_dir, policy=SMALL,
+    )
+    assert pit_resp["missingness"]["bars_not_point_in_time"] == 1
+    assert all(r["available_time"] <= pit_resp["as_of"] for r in pit_resp["rows"])
+
+
+def test_p2a_as_of_replay_is_deterministic_after_newer_days_arrive(tmp_path):
+    """Regression for P2A-02 PIT replay determinism: identical as_of reads (without end_date or snapshot_id)
+    must keep identical snapshot_id, manifest_digest, watermark, lineage, and bars_not_point_in_time
+    even after newer trading days arrive in the store."""
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    store = DailyBarsStore(tmp_path)
+    ds = trading_days(16)  # ends at 2026-11-24; NOW is 2026-11-25T06:00:00Z (settled_end_day == 2026-11-24)
+    for i, d in enumerate(ds):
+        store.write_day(
+            d,
+            [
+                {**row("2330.TW", d, 600.0 + i), "lineage_ref": f"hist-lin-{d}"},
+                {**row("2317.TW", d, 120.0 + i), "lineage_ref": f"hist-lin-{d}"},
+            ],
+            ingest_run_id=f"hist-{d}",
+            connector_id="collector-tw-twse-price-history",
+        )
+    persist_verified_actions(tmp_path, [])
+
+    before = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        purpose="pit_replay_before_future_days",
+        as_of=NOW,
+        window_days=16,
+        limit=50,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert before["watermark"]["window_end"] == ds[-1] == "2026-11-24"
+    assert before["missingness"]["bars_not_point_in_time"] == 0
+
+    # Newer days arrive: both same-UTC-day as NOW (2026-11-25, ingested at 11:00Z > 06:00Z) and next day (2026-11-26).
+    for future_day, base_px in (("2026-11-25", 700.0), ("2026-11-26", 710.0)):
+        store.write_day(
+            future_day,
+            [
+                {**row("2330.TW", future_day, base_px), "lineage_ref": f"future-lin-{future_day}"},
+                {**row("2317.TW", future_day, base_px / 5.0), "lineage_ref": f"future-lin-{future_day}"},
+            ],
+            ingest_run_id=f"future-{future_day}",
+            connector_id="collector-tw-twse-price-history",
+        )
+
+    # Replay with the exact same as_of (still without end_date or snapshot_id): must be byte-identical.
+    after = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        purpose="pit_replay_before_future_days",
+        as_of=NOW,
+        window_days=16,
+        limit=50,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert after["snapshot_id"] == before["snapshot_id"]
+    assert after["manifest_digest"] == before["manifest_digest"]
+    assert after["snapshot_version"] == before["snapshot_version"]
+    assert after["watermark"] == before["watermark"]
+    assert after["source"] == before["source"]
+    assert all("future-lin-" not in ref for ref in after["source"]["lineage_refs_sample"])
+    assert after["missingness"] == before["missingness"]
+    assert after["missingness"]["bars_not_point_in_time"] == 0
+    assert after["rows"] == before["rows"]
+
+    # Explicit end_date beyond settled_end_day(as_of) is also clamped to settled_end_day(as_of).
+    clamped = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW", "2317.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        purpose="pit_clamped_end_date",
+        start_date=ds[0],
+        end_date="2026-11-26",
+        as_of=NOW,
+        limit=50,
+        root=tmp_path,
+        policy=SMALL,
+    )
+    assert clamped["snapshot_id"] == before["snapshot_id"]
+    assert clamped["watermark"]["window_end"] == "2026-11-24"
+    assert clamped["missingness"]["bars_not_point_in_time"] == 0
+
+    # Pinned future snapshot_id beyond settled_end_day(as_of) fails closed.
+    future_snap = gmd.read_governed_market_snapshot(
+        instruments=["2330.TW"],
+        tenant_id="tenant-a",
+        entitled_scopes=["market_daily"],
+        owner_approved=True,
+        as_of=datetime(2026, 11, 27, 6, 0, tzinfo=timezone.utc),
+        root=tmp_path,
+        policy=SMALL,
+    )["snapshot_id"]
+    with pytest.raises(gmd.GovernedMarketDatasetError) as future_pin_err:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"],
+            tenant_id="tenant-a",
+            entitled_scopes=["market_daily"],
+            owner_approved=True,
+            snapshot_id=future_snap,
+            as_of=NOW,
+            root=tmp_path,
+            policy=SMALL,
+        )
+    assert future_pin_err.value.code == "invalid_date_range"
+
+    # Staleness guard still fires when unpinned as_of is well beyond the newest stored day.
+    with pytest.raises(gmd.GovernedMarketDatasetError) as stale_err:
+        gmd.read_governed_market_snapshot(
+            instruments=["2330.TW"],
+            tenant_id="tenant-a",
+            entitled_scopes=["market_daily"],
+            owner_approved=True,
+            as_of=datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc),
+            root=tmp_path,
+            policy=SMALL,
+        )
+    assert stale_err.value.code == "daily_bars_store_stale"
+    assert stale_err.value.source_gap is True

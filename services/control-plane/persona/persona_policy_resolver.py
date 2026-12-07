@@ -37,6 +37,8 @@ from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from collections.abc import Mapping
+import os
+import re
 
 
 def non_trading_identity_source(persona: Mapping[str, Any]) -> Optional[str]:
@@ -73,9 +75,17 @@ def non_trading_identity_source(persona: Mapping[str, Any]) -> Optional[str]:
 
 @dataclass(frozen=True)
 class ToolProfile:
-    """A tool profile entry mapping a profile_id to allowed tools."""
+    """A versioned tool profile entry mapping a profile_id to allowed tools and governance binding."""
     profile_id: str
     allowed_tools: List[str] = field(default_factory=list)
+    revision: Optional[str] = None
+    base_revision: Optional[str] = None
+    approved_delta: Dict[str, Any] = field(default_factory=dict)
+    governance_decision_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+    persona_id: Optional[str] = None
+    state: str = "effective"
+    tool_pins: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -225,9 +235,17 @@ class PersonaPolicyResolver:
                 denial_reasons.append(
                     f"tool_profile_id {tool_profile_id!r} is unknown; tool access denied (fail closed)"
                 )
+            elif str(getattr(profile, "state", "effective") or "effective") != "effective":
+                denial_reasons.append(
+                    f"tool_profile_id {tool_profile_id!r} is in state {profile.state!r}, not effective (fail closed)"
+                )
             else:
                 effective_tools = list(profile.allowed_tools)
                 source_refs.append(f"tool_profile:{tool_profile_id}")
+                if profile.revision:
+                    source_refs.append(f"tool_profile_revision:{profile.revision}")
+                if profile.governance_decision_id:
+                    source_refs.append(f"governance_decision:{profile.governance_decision_id}")
 
         # 3. Resolve route policy.
         route_policy_id: Optional[str] = getattr(persona, "route_policy_id", None)
@@ -327,6 +345,145 @@ _NON_LIVE_CAPITAL_PURPOSES = frozenset(
     {"daily_cycle", "consultation", "panel_interpretation", _RESEARCH_READONLY_PURPOSE}
 )
 _UNSET: Any = object()
+_FORBIDDEN_GRANTED_TOOL_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"shell|exec|bash|sh|process|write|edit|apply_patch|patch|browser|web_fetch|web_search|cron|"
+    r"secret|secrets|token|credential|credentials|admin|administrator|"
+    r"order|orders|place_order|submit_order|trade|trading|broker|capital|capital_pool|"
+    r"capital_binding|runtime_binding|runtimebinding|lifecycle|lifecycle_promote|promote|deploy|"
+    r"live_execute|kill_switch|sandbox_escape|profile_patch"
+    r")(?:$|[^a-z0-9])",
+    re.I,
+)
+
+
+def _is_forbidden_granted_tool(name: str) -> bool:
+    clean = str(name or "").strip()
+    return not clean or bool(_FORBIDDEN_GRANTED_TOOL_RE.search(clean))
+
+
+def _grant_kill_switch_active(state: Mapping[str, Any]) -> bool:
+    env_flag = os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower()
+    if env_flag in {"1", "true", "yes", "on"}:
+        return True
+    return bool(state.get("kill_switch_active") is True)
+
+
+def _parse_iso_instant(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _extract_effective_profile_grants(
+    persona: Mapping[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """Read ONLY effective (synced & verified) Governance-backed grants from persona.metadata.tool_profile_state.
+
+    Revisions in 'approved' or 'applied' (pending gateway sync) NEVER widen effective tools.
+    Revoked decisions, expired grants, and an active kill switch immediately strip granted tools.
+    """
+    persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+    state = persona_meta.get("tool_profile_state")
+    if not isinstance(state, Mapping):
+        return {
+            "active_revision": str(persona_meta.get("profile_revision") or "").strip() or None,
+            "pending_revision": None,
+            "activation_state": None,
+            "revoked_decisions": set(),
+            "kill_switch_active": _grant_kill_switch_active({}),
+            "effective_granted_tools": set(),
+            "effective_grant_pins": {},
+            "revoked_or_expired_tools": set(),
+        }
+
+    kill_switch = _grant_kill_switch_active(state)
+    raw_revoked = state.get("revoked_decisions")
+    revoked_decisions: set[str] = (
+        {str(k).strip() for k in raw_revoked.keys() if str(k).strip()}
+        if isinstance(raw_revoked, Mapping)
+        else set()
+    )
+    active_rev_id = str(state.get("active_revision") or "").strip() or None
+    pending_rev_id = str(state.get("pending_revision") or "").strip() or None
+    revisions = state.get("revisions") if isinstance(state.get("revisions"), list) else []
+
+    active_rev: Mapping[str, Any] | None = None
+    for rev in revisions:
+        if isinstance(rev, Mapping) and str(rev.get("revision_id") or "").strip() == active_rev_id:
+            active_rev = rev
+            break
+
+    effective_granted_tools: set[str] = set()
+    effective_grant_pins: dict[str, dict[str, Any]] = {}
+    revoked_or_expired_tools: set[str] = set()
+
+    # Collect tools from any revoked, replaced, or rolled-back revisions so old sessions lose them immediately.
+    for rev in revisions:
+        if not isinstance(rev, Mapping):
+            continue
+        rstate = str(rev.get("state") or "").strip().lower()
+        binding = rev.get("grant_binding") if isinstance(rev.get("grant_binding"), Mapping) else {}
+        bid = str(binding.get("decision_id") or "").strip()
+        delta = rev.get("approved_delta") if isinstance(rev.get("approved_delta"), Mapping) else {}
+        added = [str(t).strip() for t in (delta.get("added_tools") or []) if str(t).strip()]
+        removed = [str(t).strip() for t in (delta.get("removed_tools") or []) if str(t).strip()]
+        if rstate in {"revoked", "rolled_back", "replaced"} or (bid and bid in revoked_decisions):
+            revoked_or_expired_tools.update(added)
+        if removed:
+            revoked_or_expired_tools.update(removed)
+
+    activation_state: str | None = None
+    if active_rev is not None:
+        activation_state = str(active_rev.get("state") or "").strip() or None
+        if activation_state == "effective":
+            delta = active_rev.get("approved_delta") if isinstance(active_rev.get("approved_delta"), Mapping) else {}
+            raw_pins = delta.get("tool_pins") if isinstance(delta.get("tool_pins"), Mapping) else {}
+            active_grants_map = (
+                active_rev.get("active_grants")
+                if isinstance(active_rev.get("active_grants"), Mapping)
+                else raw_pins
+            )
+            for raw_tool, pin in active_grants_map.items():
+                tool_name = str(raw_tool).strip()
+                if not tool_name or _is_forbidden_granted_tool(tool_name) or not isinstance(pin, Mapping):
+                    continue
+                dec_id = str(pin.get("governance_decision_id") or "").strip()
+                exp_dt = _parse_iso_instant(pin.get("expires_at"))
+                if (
+                    kill_switch
+                    or not dec_id
+                    or dec_id in revoked_decisions
+                    or exp_dt is None
+                    or exp_dt <= now
+                ):
+                    revoked_or_expired_tools.add(tool_name)
+                    continue
+                effective_granted_tools.add(tool_name)
+                effective_grant_pins[tool_name] = dict(pin)
+
+    # A tool re-granted by a brand-new, active, non-revoked, unexpired Governance decision in
+    # active_rev (post-revoke recovery or version replacement) is active on the new decision while
+    # historical snapshots bound to the old revoked decision remain stripped via revoked_decisions.
+    revoked_or_expired_tools -= effective_granted_tools
+
+    return {
+        "active_revision": active_rev_id,
+        "pending_revision": pending_rev_id,
+        "activation_state": activation_state,
+        "revoked_decisions": revoked_decisions,
+        "kill_switch_active": kill_switch,
+        "effective_granted_tools": effective_granted_tools,
+        "effective_grant_pins": effective_grant_pins,
+        "revoked_or_expired_tools": revoked_or_expired_tools,
+    }
 
 
 def _is_action_capability_admitted(evaluated: Mapping[str, Any], run_purpose: str) -> bool:
@@ -395,14 +552,17 @@ def _evaluate_single_snapshot_action_capability(
     if meta.get("access_status") in {"expired", "downgraded", "revoked"}:
         return deny("expired_access" if meta["access_status"] == "expired" else "downgraded_access",
                     "capability_access_" + str(meta["access_status"]))
+    eval_now = now or datetime.now(timezone.utc)
     if meta.get("expires_at"):
         try:
             expires = datetime.fromisoformat(str(meta["expires_at"]).replace("Z", "+00:00"))
-            if expires <= (now or datetime.now(timezone.utc)):
+            if expires <= eval_now:
                 return deny("expired_access", "capability_expired")
         except (ValueError, TypeError):
             return deny("expired_access", "capability_expiry_invalid")
 
+    profile_grants = _extract_effective_profile_grants(persona, eval_now)
+    revoked_tools: set[str] = set()
     advisory_receipt = False
     workflow: Mapping[str, Any] | None = None
     if is_research_readonly:
@@ -422,8 +582,31 @@ def _evaluate_single_snapshot_action_capability(
         # ceiling derives from the broker profile, the active harness and owner
         # policy below. Explicit restrictions/expiry above and below still apply.
         advisory_receipt = meta.get("scope") == "paper_advisory" and run_purpose == "daily_cycle"
+        base_ceiling = set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+        effective_ceiling = base_ceiling | set(profile_grants["effective_granted_tools"])
         granted_tools = PERSONA_AGENT_TOOL_PROFILE["allow"] if advisory_receipt else snapshot.get("effective_tools")
-        tools = set(granted_tools or []) & set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+        snap_tool_set = {str(t).strip() for t in (granted_tools or []) if str(t).strip()}
+        tools = snap_tool_set & effective_ceiling
+
+        # Revocation, expiry, and kill-switch precedence over any historical snapshot:
+        # if a tool in the snapshot came from a grant that is now revoked/expired/kill-switched,
+        # strip it immediately even if the historical snapshot still lists it.
+        snap_grants = meta.get("granted_tools") if isinstance(meta.get("granted_tools"), Mapping) else {}
+        snap_decision_id = str(meta.get("governance_decision_id") or "").strip()
+        for tool_name in list(snap_tool_set - base_ceiling):
+            pin = snap_grants.get(tool_name) if isinstance(snap_grants.get(tool_name), Mapping) else {}
+            pin_dec = str(pin.get("governance_decision_id") or snap_decision_id).strip()
+            pin_exp = _parse_iso_instant(pin.get("expires_at"))
+            if (
+                profile_grants["kill_switch_active"]
+                or tool_name in profile_grants["revoked_or_expired_tools"]
+                or tool_name not in profile_grants["effective_granted_tools"]
+                or (pin_dec and pin_dec in profile_grants["revoked_decisions"])
+                or (pin_exp is not None and pin_exp <= eval_now)
+            ):
+                tools.discard(tool_name)
+                revoked_tools.add(tool_name)
+
         # 'read' is the established harness permission for brokered decision reads.
         harness_tools = set(surface["guardrails"]["allowed_tools"])
         if "read" not in harness_tools:
@@ -521,7 +704,14 @@ def _evaluate_single_snapshot_action_capability(
     out.update(status="allowed", reason="owner_access_and_daily_workflow_verified",
                blocked_reason=None, effective_tools=sorted(tools), effective_workflows=sorted(workflows),
                accessible_data=sorted(accessible - revoked), allowed_deliverables=["research_note"],
-               snapshot_id=snapshot.get("snapshot_id"), can_be_assigned=True, can_receive_persona_action=True)
+               snapshot_id=snapshot.get("snapshot_id"), can_be_assigned=True, can_receive_persona_action=True,
+               active_profile_revision=profile_grants["active_revision"],
+               pending_profile_revision=profile_grants["pending_revision"],
+               profile_activation_state=profile_grants["activation_state"],
+               revoked_decisions=sorted(profile_grants["revoked_decisions"]),
+               revoked_tools=sorted(revoked_tools),
+               active_grants=profile_grants["effective_grant_pins"],
+               kill_switch_active=profile_grants["kill_switch_active"])
     if run_purpose != "daily_cycle":
         out.update(status="advisory_only", reason="consultation_run_is_advisory", blocked_reason="consultation_run_is_advisory")
         return out
@@ -686,6 +876,12 @@ def evaluate_participant_action_capability(
     out = dict(bound_eval)
     if bound_id is not None:
         out["snapshot_id"] = bound_id
+    combined_revoked_tools = sorted(
+        set(bound_eval.get("revoked_tools") or []) | set(current_eval.get("revoked_tools") or [])
+    )
+    combined_revoked_decisions = sorted(
+        set(bound_eval.get("revoked_decisions") or []) | set(current_eval.get("revoked_decisions") or [])
+    )
     out.update(
         executable=bool(bound_eval.get("executable") and current_eval.get("executable")),
         can_be_assigned=bool(bound_eval.get("can_be_assigned") and current_eval.get("can_be_assigned")),
@@ -705,5 +901,14 @@ def evaluate_participant_action_capability(
         current_status=current_eval.get("status"),
         current_reason=current_eval.get("reason"),
         narrowed_tools=narrowed_tools,
+        revoked_tools=combined_revoked_tools,
+        revoked_decisions=combined_revoked_decisions,
+        active_profile_revision=current_eval.get("active_profile_revision"),
+        pending_profile_revision=current_eval.get("pending_profile_revision"),
+        profile_activation_state=current_eval.get("profile_activation_state"),
+        active_grants=current_eval.get("active_grants") or {},
+        kill_switch_active=bool(
+            bound_eval.get("kill_switch_active") or current_eval.get("kill_switch_active")
+        ),
     )
     return out

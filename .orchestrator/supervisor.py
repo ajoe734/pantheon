@@ -1198,32 +1198,62 @@ def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, An
         for readback in [audit_refs.get("materializationReadback")]
         if isinstance(readback, dict) and readback.get("status") == "verified"
     ]
-    write_activity_log(
-        config,
-        {
-            "type": "assistant_dev_packet_inbox_drained",
-            "message": (
-                "Drained assistant dev packet inbox: "
-                f"processed={processed_count} errors={error_count}"
-            ),
-            "processed_count": processed_count,
-            "error_count": error_count,
-            "packet_ids": [
-                item.get("packetId")
-                for item in result.get("packets", [])
-                if isinstance(item, dict) and item.get("packetId")
-            ],
-            "canonical_task_ids": sorted(
-                {
-                    str(task_id)
-                    for readback in canonical_readbacks
-                    for task_id in readback.get("taskIds", [])
-                    if str(task_id or "").strip()
-                }
-            ),
-            "canonical_readbacks": canonical_readbacks,
-        },
-    )
+    tool_gap_receipts = [
+        dict(gap_receipt)
+        for item in [*result.get("packets", []), *result.get("errors", [])]
+        if isinstance(item, dict)
+        for gap_receipt in [item.get("personaToolGapReceipt")]
+        if isinstance(gap_receipt, dict) and str(gap_receipt.get("request_id") or "").strip()
+    ][:16]
+    if tool_gap_receipts:
+        bridge_state["last_tool_gap_receipts"] = tool_gap_receipts
+    activity_event: dict[str, Any] = {
+        "type": "assistant_dev_packet_inbox_drained",
+        "message": (
+            "Drained assistant dev packet inbox: "
+            f"processed={processed_count} errors={error_count}"
+        ),
+        "processed_count": processed_count,
+        "error_count": error_count,
+        "packet_ids": [
+            item.get("packetId")
+            for item in result.get("packets", [])
+            if isinstance(item, dict) and item.get("packetId")
+        ],
+        "canonical_task_ids": sorted(
+            {
+                str(task_id)
+                for readback in canonical_readbacks
+                for task_id in readback.get("taskIds", [])
+                if str(task_id or "").strip()
+            }
+        ),
+        "canonical_readbacks": canonical_readbacks,
+    }
+    if tool_gap_receipts:
+        activity_event["tool_capability_request_ids"] = sorted(
+            {
+                str(item.get("request_id"))
+                for item in tool_gap_receipts
+                if str(item.get("request_id") or "").strip()
+            }
+        )
+        activity_event["tool_gap_receipts"] = [
+            {
+                "request_id": item.get("request_id"),
+                "version": item.get("version"),
+                "tenant_id": item.get("tenant_id"),
+                "persona_id": item.get("persona_id"),
+                "capability_gap_type": item.get("capability_gap_type"),
+                "routing_outcome": item.get("routing_outcome"),
+                "target_owner": item.get("target_owner"),
+                "engineering_task_id": item.get("engineering_task_id"),
+                "engineering_task_status": item.get("engineering_task_status"),
+                "profile_changed": False,
+            }
+            for item in tool_gap_receipts
+        ]
+    write_activity_log(config, activity_event)
     return True
 
 

@@ -1192,6 +1192,64 @@ def build_postgres_event_reader(
             future.cancel()
             raise TimeoutError('paper_account_history_deadline') from None
 
+    async def _order_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
+        """Separately bounded read of order_submitted/order_rejection for a verified lineage.
+
+        Independent of the book read: own row cap (1000), own deadline, own byte cap.
+        """
+        tenant = "(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
+        columns = "event_id, payload, ingested_seq, created_at"
+        branches = []
+        for predicate in (
+            "payload->>'binding_id' = bid",
+            "payload @> jsonb_build_object('runtime_binding_id', bid)",
+            "payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))",
+        ):
+            branches.append(
+                f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
+                f"(SELECT {columns} FROM {table} WHERE {predicate} AND {tenant} "
+                "AND event_type IN ('order_submitted', 'order_rejection') LIMIT 1000) probe")
+        sql = ("SELECT * FROM (" + " UNION ".join(branches) + ") order_events "
+               "ORDER BY created_at, event_id LIMIT 1000")
+        pool = await _get_pool(5.0)
+        out, size = [], 0
+        async with pool.acquire(timeout=5.0) as conn:
+            async with conn.transaction(isolation='repeatable_read', readonly=True):
+                try:
+                    cursor = await conn.cursor(sql, binding_ids, tenant_id, timeout=5.0)
+                except asyncio.TimeoutError:
+                    return {'complete': False, 'reason': 'paper_order_history_page_timeout'}
+                for _ in range(10):
+                    try:
+                        records = await cursor.fetch(100, timeout=5.0)
+                    except asyncio.TimeoutError:
+                        return {'complete': False, 'reason': 'paper_order_history_page_timeout'}
+                    for row in records:
+                        payload = row['payload']
+                        raw = payload if isinstance(payload, str) else _json.dumps(dict(payload))
+                        size += len(raw.encode('utf-8'))
+                        if size > 4 * 1024 * 1024:
+                            return {'complete': False, 'reason': 'paper_order_history_byte_limit'}
+                        event = _json.loads(raw)
+                        if event.get('event_id') != row['event_id']:
+                            return {'complete': False, 'reason': 'paper_order_history_event_id_conflict'}
+                        out.append(event)
+                    if len(records) < 100:
+                        if len(out) >= 1000:
+                            return {'complete': False, 'reason': 'paper_order_history_page_limit'}
+                        return {'complete': True, 'events': out}
+        return {'complete': False, 'reason': 'paper_order_history_page_limit'}
+
+    def _fetch_order_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
+        future = asyncio.run_coroutine_threadsafe(
+            asyncio.wait_for(_order_snapshot(binding_ids, tenant_id), 10.0), _ensure_loop())
+        try:
+            return future.result(timeout=10.5)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise TimeoutError('paper_order_history_deadline') from None
+
+    _fetch_binding_events.paper_order_snapshot = _fetch_order_snapshot  # type: ignore[attr-defined]
     _fetch_binding_events.paper_account_snapshot = _fetch_account_snapshot  # type: ignore[attr-defined]
     _fetch_binding_events.paper_fills = _fetch_binding_paper_fills  # type: ignore[attr-defined]
     return _fetch_event, _fetch_binding_events
@@ -1562,6 +1620,33 @@ class CanonicalFillHistoryReader:
                 'reason': 'paper_account_durable_history_read_failed',
                 'error_class': error_class,
             }
+
+    def paper_order_history(self, binding: dict[str, Any], bindings: list[dict[str, Any]]) -> dict[str, Any]:
+        """Order submission/rejection events of the verified lineage.
+
+        Never raises and never influences the account book: any failure is
+        returned as a named reason for the caller to record.
+        """
+        try:
+            from services.execution.lean_runtime.paper_runtime import (
+                paper_account_identity, verified_paper_account_lineage,
+            )
+            identity = paper_account_identity(binding)
+            ids = [item['binding_id'] for item in verified_paper_account_lineage(binding, bindings)]
+            source = getattr(self._binding_events, 'paper_order_snapshot', None)
+            if not callable(source):
+                return {'complete': False, 'reason': 'paper_order_history_unavailable'}
+            snapshot = source(ids, identity['tenant_id'])
+            if snapshot.get('complete') is not True or not isinstance(snapshot.get('events'), list):
+                return {'complete': False,
+                        'reason': snapshot.get('reason') or 'paper_order_history_incomplete'}
+            return {'complete': True, 'events': snapshot['events'],
+                    'paper_account': identity, 'binding_lineage': ids}
+        except TimeoutError:
+            return {'complete': False, 'reason': 'paper_order_history_deadline'}
+        except Exception as exc:
+            return {'complete': False, 'reason': 'paper_order_history_read_failed',
+                    'error_class': type(exc).__name__}
 
     def retained_paper_fill_events(
         self,

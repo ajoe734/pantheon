@@ -6184,11 +6184,264 @@ def _provisioning_records_in_states(states: tuple[str, ...]) -> List[Provisionin
     return read(states) if callable(read) else [r for r in store.list_all() if r.state in states]
 
 
+def _is_active_provisioned_trader_paper_book_record(record: ProvisioningRecord) -> bool:
+    """True for a non-retired, non-replacing trader servant paper book ledger row.
+
+    Checks ``trader_paper_book.is_trader_paper_book_ledger_record`` directly (and
+    explicit ``book_kind == 'trader_servant_paper_book'`` markers) so that the
+    separate ``_reconcile_paper_risk_policy_renewal_once`` exclusion hook stays
+    unaffected while ``_reconcile_paper_enrollment_once`` renews the servant
+    book's P-4 paper risk policy approval without running strategy-pool enrollment.
+    """
+    if record.state not in {"succeeded", "provisioning"}:
+        return False
+    if not str(getattr(record, "tenant_id", None) or "").strip():
+        return False
+    if not str(getattr(record, "persona_id", None) or "").strip():
+        return False
+    if not str(getattr(record, "idempotency_key", None) or "").strip():
+        return False
+    references = getattr(record, "references", None)
+    refs = references if isinstance(references, Mapping) else {}
+    if isinstance(refs.get("retirement"), Mapping):
+        return False
+    if str(getattr(record, "current_step", None) or "").strip() == "trader_paper_book_generation_started":
+        return False
+    from .trader_paper_book import is_trader_paper_book_ledger_record
+
+    if is_trader_paper_book_ledger_record(record):
+        return True
+    raw_payload = getattr(record, "request_payload", None)
+    payload = raw_payload if isinstance(raw_payload, Mapping) else {}
+    raw_result = getattr(record, "result", None)
+    result = raw_result if isinstance(raw_result, Mapping) else {}
+    for container in (
+        payload,
+        payload.get("paper_book") if isinstance(payload.get("paper_book"), Mapping) else {},
+        result,
+        refs,
+    ):
+        if str(container.get("book_kind") or "").strip().lower() == "trader_servant_paper_book":
+            return True
+    return False
+
+
+def _trader_paper_book_pool_id_for_record(record: ProvisioningRecord) -> str:
+    """Resolve the active generation's paper CapitalPool id for a trader paper book row."""
+    raw_result = getattr(record, "result", None)
+    if isinstance(raw_result, Mapping):
+        pool_id = str(raw_result.get("capital_pool_id") or "").strip()
+        if pool_id:
+            return pool_id
+    raw_refs = getattr(record, "references", None)
+    if isinstance(raw_refs, Mapping):
+        gen_marker = raw_refs.get("book_generation")
+        if isinstance(gen_marker, Mapping):
+            pool_id = str(gen_marker.get("capital_pool_id") or "").strip()
+            if pool_id:
+                return pool_id
+    from .trader_paper_book import (
+        trader_paper_book_generation,
+        trader_paper_book_generation_ids,
+    )
+
+    generation = trader_paper_book_generation(record)
+    return trader_paper_book_generation_ids(
+        record.tenant_id,
+        record.persona_id,
+        generation,
+    ).capital_pool_id
+
+
+def _trader_paper_book_binding_id_for_record(record: ProvisioningRecord) -> str:
+    """Resolve the active generation's paper PersonaCapitalBinding id for a trader paper book row."""
+    raw_result = getattr(record, "result", None)
+    if isinstance(raw_result, Mapping):
+        binding_id = str(raw_result.get("persona_capital_binding_id") or "").strip()
+        if binding_id:
+            return binding_id
+    raw_refs = getattr(record, "references", None)
+    if isinstance(raw_refs, Mapping):
+        gen_marker = raw_refs.get("book_generation")
+        if isinstance(gen_marker, Mapping):
+            binding_id = str(gen_marker.get("persona_capital_binding_id") or "").strip()
+            if binding_id:
+                return binding_id
+    from .trader_paper_book import (
+        trader_paper_book_generation,
+        trader_paper_book_generation_ids,
+    )
+
+    generation = trader_paper_book_generation(record)
+    return trader_paper_book_generation_ids(
+        record.tenant_id,
+        record.persona_id,
+        generation,
+    ).persona_capital_binding_id
+
+
+def _reconcile_trader_paper_book_risk_policy_renewal(
+    record: ProvisioningRecord,
+    *,
+    now: datetime,
+) -> Optional[Dict[str, Any]]:
+    """Renew an expiring or expired P-4 paper risk-policy approval for a trader paper book.
+
+    Lease-guarded on the book's ledger row and idempotent per previous approval id.
+    A book whose approval validity is above the renewal threshold costs no owner call
+    once ``references.paper_risk_policy_renewal.next_check_at`` is recorded. Never
+    publishes a strategy-pool envelope and never touches canary or live paths.
+    """
+    from ..persona_provisioning_coordinator import PAPER_RISK_RENEWAL_REFERENCE
+
+    refs = record.references if isinstance(record.references, Mapping) else {}
+    if not PersonaProvisioningCoordinator.paper_risk_renewal_due(
+        refs.get(PAPER_RISK_RENEWAL_REFERENCE), now
+    ):
+        return None
+    store = _persona_provisioning_store()
+    coordinator = _chain_paper_capital_coordinator(record.tenant_id)
+    active = store.acquire(
+        record.tenant_id,
+        record.idempotency_key,
+        lease_owner=coordinator.lease_owner,
+        lease_seconds=coordinator.lease_seconds,
+    )
+    if active is None:
+        return None
+    outcome: Optional[Dict[str, Any]] = None
+    try:
+        if not _is_active_provisioned_trader_paper_book_record(active):
+            return None
+        if not PersonaProvisioningCoordinator.paper_risk_renewal_due(
+            (active.references or {}).get(PAPER_RISK_RENEWAL_REFERENCE), now
+        ):
+            return None
+        pool_id = _trader_paper_book_pool_id_for_record(active)
+        binding_id = _trader_paper_book_binding_id_for_record(active)
+        try:
+            outcome = coordinator.renew_paper_risk_policy_approval(
+                tenant_id=active.tenant_id,
+                persona_id=active.persona_id,
+                pool_id=pool_id,
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001 - retried on next due check; old approval stays in place
+            outcome = {
+                "status": "governance_unavailable",
+                "capital_pool_id": pool_id,
+                "reason": f"{exc.__class__.__name__}: {exc}"[:300],
+            }
+        if outcome.get("status") in {"redraft_requested", "renewal_unresolved"}:
+            try:
+                repair = coordinator.repair_paper_pool_risk_policy(
+                    tenant_id=active.tenant_id,
+                    persona_id=active.persona_id,
+                    capital_pool_id=pool_id,
+                    binding_id=binding_id,
+                    requested_by="paper-risk-policy-renewal",
+                )
+                after_res = repair.get("after_resolution") if isinstance(repair, Mapping) else None
+                owner_req = (
+                    repair.get("owner_decision_request") if isinstance(repair, Mapping) else None
+                )
+                if (
+                    isinstance(owner_req, Mapping)
+                    and owner_req.get("paper_gate_status") == "decided_approved_by_automated_gate"
+                    and not (isinstance(after_res, Mapping) and after_res.get("resolved") is True)
+                ):
+                    approved_id = str(owner_req.get("governance_proposal_id") or "").strip() or None
+                    candidate_version = (
+                        str(owner_req.get("candidate_risk_policy_version") or "").strip() or None
+                    )
+                    repair = coordinator.repair_paper_pool_risk_policy(
+                        tenant_id=active.tenant_id,
+                        persona_id=active.persona_id,
+                        capital_pool_id=pool_id,
+                        binding_id=binding_id,
+                        requested_by="paper-risk-policy-renewal",
+                        approval_decision_id=approved_id,
+                        risk_policy_version=candidate_version,
+                    )
+                    after_res = (
+                        repair.get("after_resolution") if isinstance(repair, Mapping) else None
+                    )
+                if isinstance(after_res, Mapping) and after_res.get("resolved") is True:
+                    old_approval_id = str(outcome.get("approval_id") or "").strip()
+                    repaired_id = str(
+                        after_res.get("profile_mapping_approval_id") or ""
+                    ).strip()
+                    outcome["status"] = "renewed"
+                    if repaired_id:
+                        outcome["approval_id"] = repaired_id
+                        outcome["renewed_approval_id"] = repaired_id
+                    repair_renewal = (
+                        repair.get("approval_renewal") if isinstance(repair, Mapping) else None
+                    )
+                    refreshed_expires_at = ""
+                    if (
+                        isinstance(repair_renewal, Mapping)
+                        and repair_renewal.get("status") == "renewed"
+                        and repair_renewal.get("approval_expires_at")
+                    ):
+                        refreshed_expires_at = str(repair_renewal["approval_expires_at"])
+                    elif repaired_id:
+                        try:
+                            decision_obj = coordinator._governance_approval_reader().get(repaired_id)
+                            if isinstance(decision_obj, Mapping) and decision_obj.get("expires_at"):
+                                refreshed_expires_at = str(decision_obj["expires_at"])
+                        except Exception:  # noqa: BLE001
+                            refreshed_expires_at = ""
+                    if refreshed_expires_at:
+                        outcome["approval_expires_at"] = refreshed_expires_at
+                    elif repaired_id and repaired_id != old_approval_id:
+                        outcome.pop("approval_expires_at", None)
+                outcome["redraft"] = (
+                    (repair.get("owner_decision_request") or {}).get("governance_proposal_status")
+                    if isinstance(repair, Mapping)
+                    else None
+                ) or ("repaired" if outcome.get("status") == "renewed" else "unresolved")
+            except Exception as exc:  # noqa: BLE001
+                outcome["redraft"] = f"redraft_failed: {exc}"[:200]
+        now_str = now.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        next_check_dt = coordinator._renewal_next_check(outcome, now)
+        next_check_str = (
+            next_check_dt.astimezone(timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        previous = active.references.get(PAPER_RISK_RENEWAL_REFERENCE)
+        previous = previous if isinstance(previous, Mapping) else {}
+        attempted = outcome.get("status") not in {"not_due", "not_applicable"}
+        decided = outcome.get("status") in {"renewed", "gate_rejected"}
+        active.references[PAPER_RISK_RENEWAL_REFERENCE] = {
+            "status": outcome.get("status"),
+            "checked_at": now_str,
+            "next_check_at": next_check_str,
+            "approval_id": outcome.get("approval_id"),
+            "approval_expires_at": outcome.get("approval_expires_at"),
+            "last_attempt_at": now_str if attempted else previous.get("last_attempt_at"),
+            "last_decision_at": now_str if decided else previous.get("last_decision_at"),
+            **({"reason": outcome["reason"]} if outcome.get("reason") else {}),
+            **({"redraft": outcome["redraft"]} if outcome.get("redraft") else {}),
+        }
+    finally:
+        store.release(
+            active,
+            lease_owner=coordinator.lease_owner,
+            lease_seconds=coordinator.lease_seconds,
+        )
+    return outcome
+
+
 def _reconcile_paper_enrollment_once() -> int:
     """Enrol already paper-provisioned personas through the provisioning ledger.
 
     Lease-guarded and GET-first inside the coordinator, so safe under restart
     and concurrent replicas.  Failures stay a readable readback on the record.
+    Trader servant paper books skip strategy-pool enrollment (0 refusals/day)
+    while still renewing their expiring or expired P-4 paper risk approvals.
     """
 
     owner = _get_active_write_owner()
@@ -6208,6 +6461,19 @@ def _reconcile_paper_enrollment_once() -> int:
         if not _is_paper_enrollment_record_actionable(
             record, now, retry_seconds, persona_owner=owner
         ):
+            if _is_active_provisioned_trader_paper_book_record(record):
+                try:
+                    outcome = _reconcile_trader_paper_book_risk_policy_renewal(
+                        record, now=now
+                    )
+                    if isinstance(outcome, Mapping) and outcome.get("status") == "renewed":
+                        enrolled += 1
+                except Exception as exc:
+                    log.warning(
+                        "Trader paper book risk policy renewal failed for %s: %s",
+                        record.persona_id,
+                        exc,
+                    )
             continue
         try:
             coordinator = PersonaProvisioningCoordinator(
@@ -9605,8 +9871,13 @@ def _pm12_persona_league_rows_impl(
     reuse_request_read: bool = False,
     on_records_read: Optional[Callable[[], None]] = None,
     trading_scope_only: bool = False,
+    canonical_directory_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    raw_records = _list_persona_records(tenant_id, reuse_request_read=reuse_request_read)
+    if canonical_directory_only:
+        raw_records = [dict(r) for r in _fleet_persona_directory() if isinstance(r, dict)
+                       and (not tenant_id or _persona_record_tenant_id(r) == tenant_id)]
+    else:
+        raw_records = _list_persona_records(tenant_id, reuse_request_read=reuse_request_read)
     if not include_advisory:
         # Classify from canonical raw metadata before projection drops it, so
         # every league consumer shares one trading-only cohort.
@@ -19911,6 +20182,30 @@ class PersonaService:
                     "live_capital_mutation": False,
                 },
             }
+        finally:
+            _current_persona_service.reset(token)
+
+    @request_read_scope()
+    def get_quarterly_countdown(self, *, quarter: Optional[str], caller_tenant_id: str) -> Dict[str, Any]:
+        """Count the trading cohort using canonical directory and production eligibility."""
+        token = _current_persona_service.set(self)
+        try:
+            snap = self._utc_now()
+            window = _pm12_quarter_window(quarter, snap)
+            rows = _pm12_persona_league_rows_impl(
+                tenant_id=caller_tenant_id, trading_scope_only=True, canonical_directory_only=True,
+                reuse_request_read=True, include_route_policy=False, include_health=False,
+                include_allowed_actions=False, routed_strategy_counts={},
+            )
+            ranked = _pm12_quarterly_ranking_items(rows, quarter_window=window)
+            items = [{"persona_id": it["persona_id"], "quarter": it["quarter"],
+                      "eligible": it["eligible"]} for it in ranked]
+            eligible = sum(it["eligible"] is True for it in items)
+            return {"data": {"view": "countdown", "quarter": window["quarter"],
+                             "formula_version": _PM12_LEAGUE_FORMULA_VERSION,
+                             "eligible_count": eligible, "disqualified_count": len(items) - eligible,
+                             "total_count": len(items), "items": items},
+                    "meta": {**self._snapshot_meta(snap), "view": "countdown"}}
         finally:
             _current_persona_service.reset(token)
 

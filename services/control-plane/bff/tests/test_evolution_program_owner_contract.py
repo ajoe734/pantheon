@@ -284,6 +284,7 @@ _CONTRACT_ACTIONS = [
     "retire_program",
     "stop",
     "freeze_generation",
+    "unfreeze_generation",
     "promote_candidate_paper",
     "promote_candidate_live",
     "approve_mutation",

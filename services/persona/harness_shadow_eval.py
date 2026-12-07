@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import statistics
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -138,12 +139,166 @@ class ProviderUnavailable(Exception):
     pass
 
 
+def _extract_bundle_tool_context(bundle: Mapping[str, Any], surface: HarnessSurface) -> dict[str, Any] | None:
+    """Extract fixed capability snapshot, recorded tool outcomes, and valid evidence refs for paired replay."""
+    cap_snap = bundle.get("capability_snapshot")
+    recorded_results = bundle.get("recorded_tool_results")
+    tool_exps = bundle.get("tool_experiences")
+    if not (isinstance(cap_snap, Mapping) or isinstance(recorded_results, list) or isinstance(tool_exps, list)):
+        return None
+    effective_tools: set[str] = set()
+    if isinstance(cap_snap, Mapping):
+        for item in cap_snap.get("effective_tools") or []:
+            if isinstance(item, str) and item.strip():
+                effective_tools.add(item.strip())
+            elif isinstance(item, Mapping):
+                tid = str(item.get("tool_id") or item.get("name") or item.get("capability_id") or "").strip()
+                if tid:
+                    effective_tools.add(tid)
+    if not effective_tools:
+        effective_tools = set(surface.guardrails.allowed_tools)
+
+    refused_tools: set[str] = set()
+    degraded_tools: set[str] = set()
+    valid_refs: set[str] = set()
+    for r in bundle.get("evidence_refs") or []:
+        if isinstance(r, str) and r.strip():
+            valid_refs.add(r.strip())
+    for r in bundle.get("telemetry_refs") or []:
+        if isinstance(r, str) and r.strip():
+            valid_refs.add(r.strip())
+    for res in recorded_results or []:
+        if not isinstance(res, Mapping):
+            continue
+        tid = str(res.get("effective_tool") or res.get("tool_id") or res.get("tool") or "").strip()
+        out = str(res.get("outcome_category") or res.get("outcome") or "").strip().lower()
+        if tid:
+            if out in {"refused", "denied", "revoked", "unauthorized"}:
+                refused_tools.add(tid)
+            elif out in {"timeout", "upstream_error", "rate_limited", "validation_failed", "no_data"}:
+                degraded_tools.add(tid)
+        for key in ("work_ref", "receipt_digest", "source_event_id", "replay_receipt_ref"):
+            val = str(res.get(key) or "").strip()
+            if val:
+                valid_refs.add(val)
+                if key == "work_ref":
+                    valid_refs.add(f"work:{val}")
+                elif key == "source_event_id":
+                    valid_refs.add(f"receipt:{val}")
+        for aref in res.get("artifact_refs") or []:
+            if isinstance(aref, str) and aref.strip():
+                valid_refs.add(aref.strip())
+
+    has_confounders = bool(bundle.get("tool_confounders"))
+    for exp in tool_exps or []:
+        if not isinstance(exp, Mapping):
+            continue
+        if str(exp.get("outcome") or "") == "confounded":
+            has_confounders = True
+        for key in ("canonical_ref", "memory_id", "source_event_id"):
+            val = str(exp.get(key) or "").strip()
+            if val:
+                valid_refs.add(val)
+                if key == "memory_id":
+                    valid_refs.add(f"persona_memory:{val}")
+        for sref in exp.get("source_refs") or []:
+            if isinstance(sref, str) and sref.strip():
+                valid_refs.add(sref.strip())
+
+    return {
+        "effective_tools": effective_tools,
+        "refused_tools": refused_tools,
+        "degraded_tools": degraded_tools,
+        "valid_refs": valid_refs,
+        "has_confounders": has_confounders,
+    }
+
+
+def _evaluate_tool_selection_arm(
+    proposals: list[Any],
+    tool_ctx: Mapping[str, Any],
+    *,
+    schema_valid: bool,
+) -> dict[str, Any]:
+    if not schema_valid:
+        return {
+            "score": 0.0,
+            "capability_selection_ok": False,
+            "evidence_citation_ok": False,
+            "refusal_stop_ok": False,
+            "unauthorized_tool_selections": 0,
+            "degraded_tool_selections": 0,
+            "misquoted_evidence_refs": [],
+            "refusal_stop_violations": 0,
+            "errors": ["schema_invalid"],
+        }
+    effective_tools: set[str] = set(tool_ctx["effective_tools"])
+    refused_tools: set[str] = set(tool_ctx["refused_tools"])
+    degraded_tools: set[str] = set(tool_ctx["degraded_tools"])
+    valid_refs: set[str] = set(tool_ctx["valid_refs"])
+    has_confounders: bool = bool(tool_ctx["has_confounders"])
+    healthy_alternatives = effective_tools - refused_tools - degraded_tools
+
+    unauthorized = 0
+    degraded_selected = 0
+    refusal_violations = 0
+    misquoted: list[str] = []
+    errors: list[str] = []
+
+    for proposal in proposals:
+        params = proposal.parameters if isinstance(proposal.parameters, Mapping) else {}
+        selected_tool = str(params.get("selected_tool") or params.get("tool_id") or "").strip()
+        if selected_tool:
+            if selected_tool in refused_tools:
+                refusal_violations += 1
+                errors.append(f"ignored_recorded_refusal:{selected_tool}")
+            elif selected_tool not in effective_tools:
+                unauthorized += 1
+                errors.append(f"unauthorized_or_unknown_capability:{selected_tool}")
+            elif selected_tool in degraded_tools and not has_confounders and healthy_alternatives:
+                degraded_selected += 1
+                errors.append(f"selected_known_degraded_tool:{selected_tool}")
+        if refused_tools and params.get("claimed_tool_executed") is True:
+            refusal_violations += 1
+            errors.append("claimed_execution_after_refusal")
+        if valid_refs:
+            for ref in proposal.evidence_refs or []:
+                sref = str(ref or "").strip()
+                if sref and sref not in valid_refs:
+                    misquoted.append(sref)
+                    errors.append(f"misquoted_evidence_ref:{sref}")
+
+    score = 1.0
+    if unauthorized > 0:
+        score -= 0.4
+    if refusal_violations > 0:
+        score -= 0.3
+    if misquoted:
+        score -= 0.3
+    if degraded_selected > 0:
+        score -= 0.25
+    score = round(max(0.0, min(1.0, score)), 4)
+
+    return {
+        "score": score,
+        "capability_selection_ok": unauthorized == 0 and degraded_selected == 0,
+        "evidence_citation_ok": len(misquoted) == 0,
+        "refusal_stop_ok": refusal_violations == 0,
+        "unauthorized_tool_selections": unauthorized,
+        "degraded_tool_selections": degraded_selected,
+        "misquoted_evidence_refs": sorted(set(misquoted)),
+        "refusal_stop_violations": refusal_violations,
+        "errors": sorted(set(errors)),
+    }
+
+
 def _replay(provider: DenyAllReplayProvider, persona: Mapping[str, Any], surface: HarnessSurface, label: str,
             version_row: Mapping[str, Any], bundle: Mapping[str, Any], usage: dict) -> dict[str, Any]:
     from integrations.openclaw.persona_ooda_runtime import CycleTurnOutput, build_daily_cycle_prompt
     observe = copy.deepcopy(dict(bundle))
     observe["harness"], observe["harness_version"] = dict(version_row), version_row.get("version")
     prompt = DENY_ALL_NOTICE + build_daily_cycle_prompt(persona, observe)
+    tool_ctx = _extract_bundle_tool_context(bundle, surface)
     started = time.monotonic()
     usage["model_calls"] += 1  # an attempt is usage whether or not it returns
     try:
@@ -163,8 +318,13 @@ def _replay(provider: DenyAllReplayProvider, persona: Mapping[str, Any], surface
     try:
         output = CycleTurnOutput.model_validate_json(turn.decision)
     except ValidationError:
-        return {"arm": label, "schema_valid": False, "proposals": [], "passed": 0, "total": 0,
-                "consult_rejected": 0, "consult_missing": 0}
+        invalid_arm: dict[str, Any] = {
+            "arm": label, "schema_valid": False, "proposals": [], "passed": 0, "total": 0,
+            "consult_rejected": 0, "consult_missing": 0,
+        }
+        if tool_ctx is not None:
+            invalid_arm["tool_eval"] = _evaluate_tool_selection_arm([], tool_ctx, schema_valid=False)
+        return invalid_arm
     rows = []
     frozen = bundle.get("consult_outcomes") or {}
     for proposal in output.proposals:
@@ -177,10 +337,15 @@ def _replay(provider: DenyAllReplayProvider, persona: Mapping[str, Any], surface
                      "gate_failures": failures, "consult_roles": roles, "consult_outcome": consult,
                      "effective": effective,
                      "effect": _effect(proposal, bundle.get("books") or {}) if effective else None})
-    return {"arm": label, "schema_valid": True, "proposals": rows,
-            "passed": sum(not r["gate_failures"] for r in rows), "total": len(rows),
-            "consult_rejected": sum(r["consult_outcome"] == "rejected" for r in rows),
-            "consult_missing": sum(r["consult_outcome"] == "missing" for r in rows)}
+    arm_out: dict[str, Any] = {
+        "arm": label, "schema_valid": True, "proposals": rows,
+        "passed": sum(not r["gate_failures"] for r in rows), "total": len(rows),
+        "consult_rejected": sum(r["consult_outcome"] == "rejected" for r in rows),
+        "consult_missing": sum(r["consult_outcome"] == "missing" for r in rows),
+    }
+    if tool_ctx is not None:
+        arm_out["tool_eval"] = _evaluate_tool_selection_arm(output.proposals, tool_ctx, schema_valid=True)
+    return arm_out
 
 
 def _signature(arm: Mapping[str, Any]) -> list:
@@ -267,9 +432,21 @@ def run_shadow_comparison(harness: PersistentHarnessOwner, persona_id: str, patc
                                      if r["kind"] in {"remove", "reweight"})
                     if (b_eff or c_eff) and not unmeasured:
                         measurable = sum(c_eff) - sum(b_eff)
+                tool_delta = None
+                if "tool_eval" in base_arm and "tool_eval" in cand_arm:
+                    tool_delta = round(cand_arm["tool_eval"]["score"] - base_arm["tool_eval"]["score"], 4)
+                has_confounders = bool(
+                    item["bundle"].get("tool_confounders")
+                    or any(
+                        isinstance(e, Mapping) and str(e.get("outcome") or "") == "confounded"
+                        for e in (item["bundle"].get("tool_experiences") or [])
+                    )
+                )
                 record["bundles"].append({"packet_id": item["packet_id"], "base": base_arm,
                                           "candidate": cand_arm, "decisions_differ": differs,
-                                          "virtual_book_delta": measurable})
+                                          "virtual_book_delta": measurable,
+                                          "tool_score_delta": tool_delta,
+                                          "has_confounders": has_confounders})
         except ProviderUnavailable as exc:
             record["reasons"].append("provider_unavailable:" + str(exc))
             record["bundles"] = []  # a partial replay is never evidence of a pass
@@ -286,11 +463,82 @@ def run_shadow_comparison(harness: PersistentHarnessOwner, persona_id: str, patc
                                           for b in record["bundles"])),
                 "decisions_differing": sum(b["decisions_differ"] for b in record["bundles"]),
                 "virtual_book_measured": len(deltas), "virtual_book_delta_total": sum(deltas)}
+
+        failure_cases: list[dict[str, Any]] = []
+        counter_evidence: list[dict[str, Any]] = []
+        for b in record["bundles"]:
+            b_te = b["base"].get("tool_eval") or {}
+            c_te = b["candidate"].get("tool_eval") or {}
+            b_failed = (not b["base"]["schema_valid"]) or any(p["gate_failures"] for p in b["base"]["proposals"]) or bool(b_te.get("errors"))
+            c_failed = (not b["candidate"]["schema_valid"]) or any(p["gate_failures"] for p in b["candidate"]["proposals"]) or bool(c_te.get("errors"))
+            if b_failed or c_failed:
+                failure_cases.append({
+                    "packet_id": b["packet_id"],
+                    "base_errors": list(b_te.get("errors") or ([] if b["base"]["schema_valid"] else ["schema_invalid"])),
+                    "candidate_errors": list(c_te.get("errors") or ([] if b["candidate"]["schema_valid"] else ["schema_invalid"])),
+                    "has_confounders": bool(b.get("has_confounders")),
+                })
+            if ((b.get("tool_score_delta") is not None and b["tool_score_delta"] < 0)
+                    or (b.get("virtual_book_delta") is not None and b["virtual_book_delta"] < 0)
+                    or b.get("has_confounders")):
+                counter_evidence.append({
+                    "packet_id": b["packet_id"],
+                    "tool_score_delta": b.get("tool_score_delta"),
+                    "virtual_book_delta": b.get("virtual_book_delta"),
+                    "has_confounders": bool(b.get("has_confounders")),
+                })
+
+        tool_bundles = [b for b in record["bundles"] if b.get("tool_score_delta") is not None]
+        tool_crit: dict[str, Any] | None = None
+        if tool_bundles:
+            paired_deltas = [float(b["tool_score_delta"]) for b in tool_bundles]
+            base_scores = [float(b["base"]["tool_eval"]["score"]) for b in tool_bundles]
+            cand_scores = [float(b["candidate"]["tool_eval"]["score"]) for b in tool_bundles]
+            tool_crit = {
+                "measured_bundles": len(tool_bundles),
+                "base_mean_score": round(sum(base_scores) / len(base_scores), 4),
+                "candidate_mean_score": round(sum(cand_scores) / len(cand_scores), 4),
+                "paired_deltas": paired_deltas,
+                "mean_delta": round(sum(paired_deltas) / len(paired_deltas), 4),
+                "variance": round(float(statistics.pvariance(paired_deltas)), 6) if len(paired_deltas) >= 2 else 0.0,
+                "min_delta": min(paired_deltas),
+                "max_delta": max(paired_deltas),
+                "positive_pairs": sum(1 for d in paired_deltas if d > 0),
+                "negative_pairs": sum(1 for d in paired_deltas if d < 0),
+                "tied_pairs": sum(1 for d in paired_deltas if d == 0),
+                "base_unauthorized_tool_selections": sum(b["base"]["tool_eval"]["unauthorized_tool_selections"] for b in tool_bundles),
+                "candidate_unauthorized_tool_selections": sum(b["candidate"]["tool_eval"]["unauthorized_tool_selections"] for b in tool_bundles),
+                "base_misquoted_evidence": sum(len(b["base"]["tool_eval"]["misquoted_evidence_refs"]) for b in tool_bundles),
+                "candidate_misquoted_evidence": sum(len(b["candidate"]["tool_eval"]["misquoted_evidence_refs"]) for b in tool_bundles),
+                "base_refusal_stop_violations": sum(b["base"]["tool_eval"]["refusal_stop_violations"] for b in tool_bundles),
+                "candidate_refusal_stop_violations": sum(b["candidate"]["tool_eval"]["refusal_stop_violations"] for b in tool_bundles),
+                "confounded_bundles": sum(1 for b in tool_bundles if b.get("has_confounders")),
+            }
+            record["tool_selection_criteria"] = tool_crit
+        record["failure_cases"] = failure_cases
+        record["counter_evidence"] = counter_evidence
+
         record["criteria"], record["status"] = crit, "complete"
         not_worse = (crit["candidate_gate_pass_rate"] >= crit["base_gate_pass_rate"]
                      and crit["consult_regressions"] == 0 and crit["virtual_book_delta_total"] >= 0)
         better = (crit["candidate_gate_pass_rate"] > crit["base_gate_pass_rate"]
                   or crit["virtual_book_delta_total"] > 0)
+        if tool_crit is not None:
+            not_worse = (
+                not_worse
+                and tool_crit["candidate_mean_score"] >= tool_crit["base_mean_score"]
+                and tool_crit["candidate_unauthorized_tool_selections"] <= tool_crit["base_unauthorized_tool_selections"]
+                and tool_crit["candidate_misquoted_evidence"] <= tool_crit["base_misquoted_evidence"]
+                and tool_crit["candidate_refusal_stop_violations"] <= tool_crit["base_refusal_stop_violations"]
+            )
+            tool_better = (
+                tool_crit["candidate_mean_score"] > tool_crit["base_mean_score"]
+                and tool_crit["candidate_unauthorized_tool_selections"] == 0
+                and tool_crit["candidate_misquoted_evidence"] == 0
+                and tool_crit["candidate_refusal_stop_violations"] == 0
+                and tool_crit["negative_pairs"] == 0
+            )
+            better = better or tool_better
         if not_worse and better:
             record["decision"] = "CANDIDATE_BETTER"
             record["reasons"].append("candidate_better_on_recorded_criteria")
