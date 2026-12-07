@@ -20,6 +20,34 @@
  */
 
 import { createHash } from "node:crypto";
+import {
+  TOOL_MARKET_DATA_SNAPSHOT,
+  TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+} from "./market_data_mcp.js";
+
+export {
+  TOOL_MARKET_DATA_SNAPSHOT,
+  TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+  MARKET_DATA_MCP_SERVER_ID,
+  MARKET_DATA_TOOL_VERSION,
+  MARKET_DATA_MCP_PROTOCOL_VERSION,
+  MAX_MARKET_DATA_CURSOR_CHARS,
+  MAX_MARKET_DATA_INSTRUMENTS,
+  MAX_MARKET_DATA_PAGE_LIMIT,
+  ENV_MARKET_DATA_MCP_ENABLED,
+  FORBIDDEN_MARKET_PARAM_KEYS,
+  MARKET_DATA_SNAPSHOT_PARAMETERS,
+  MARKET_DATA_SCHEMA_DIGEST,
+  MARKET_DATA_TOOL_SPEC,
+  findForbiddenMarketParamKey,
+  createMarketDataMcpServer,
+  serveMarketDataMcpStdio,
+  type MarketDataMcpConfig,
+  type MarketDataHostContext,
+  type MarketDataMcpDeps,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+} from "./market_data_mcp.js";
 
 export const PLUGIN_ID = "pantheon-persona-tools";
 export const TOOL_RECALL = "persona_memory_recall";
@@ -81,6 +109,28 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "child_concurrency_limit_exceeded",
   "child_tool_outside_intersection",
   "child_scope_intersection_empty",
+  "data_entitlement_denied",
+  "forged_identity_parameter",
+  "source_gap_missing_fields",
+  "bars_available_time_missing",
+  "daily_bars_store_missing",
+  "daily_bars_store_stale",
+  "symbols_not_in_store",
+  "snapshot_not_reproducible",
+  "snapshot_id_unknown",
+  "unsupported_frequency",
+  "unsupported_adjustment_policy",
+  "invalid_date_range",
+  "invalid_as_of",
+  "invalid_pagination",
+  "dataset_symbols_missing",
+  "dataset_symbols_over_limit",
+  "dataset_records_missing",
+  "market_data_connector_disabled",
+  "market_data_source_unconfigured",
+  "owner_approval_required",
+  "cursor_binding_mismatch",
+  "read_only_violation",
 ]);
 
 const NON_PERSONA_AGENT_REASONS = new Set([
@@ -764,7 +814,8 @@ export function createPlugin(deps: PluginDeps = {}) {
             // dynamically granted tools in known.tools, and any non-Pantheon tool on a cold
             // llm_input-observed Persona session (first call, cache clear, or post-restart)
             // always verify live owner/purpose/revocation authority through /authorize.
-            const isDynamicGrantedTool = Boolean(known && known.tools.has(tool));
+            const canonicalTool = tool === TOOL_MARKET_DATA_SNAPSHOT_ALIAS ? TOOL_MARKET_DATA_SNAPSHOT : tool;
+            const isDynamicGrantedTool = Boolean(known && (known.tools.has(tool) || known.tools.has(canonicalTool)));
             const isColdObservedPersona = !known && isObservedPersona;
             if (isNativeGoverned || isDynamicGrantedTool || isColdObservedPersona) {
               if (tool === "read" && known && !known.allowNativeRead) {
@@ -784,7 +835,7 @@ export function createPlugin(deps: PluginDeps = {}) {
               }
               try {
                 const authBody: Json = {
-                  tool,
+                  tool: canonicalTool,
                   params: event.params ?? {},
                   agent_id: agentId,
                   run_id: runId,
@@ -823,7 +874,7 @@ export function createPlugin(deps: PluginDeps = {}) {
                 if (NATIVE_DYNAMIC_AUTH_TOOLS.has(tool) && !allowedNativeTools.includes(tool)) {
                   return { block: true, blockReason: `tool ${tool} is not allowed for this persona session` };
                 }
-                if (!isNativeGoverned && !allowedTools.includes(tool)) {
+                if (!isNativeGoverned && !allowedTools.includes(canonicalTool)) {
                   return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
                 }
                 return undefined;
@@ -833,8 +884,17 @@ export function createPlugin(deps: PluginDeps = {}) {
                   clearObservedNonPersona(agentId, sessionKey);
                   return undefined;
                 }
-                if (SINGLE_TOOL_DENIAL_REASONS.has(reason) && (known || tool === "read")) {
-                  const nextTools = known ? [...known.tools].filter((t) => t !== tool) : [];
+                const evictsToolFromCache =
+                  reason === "tool_outside_profile" ||
+                  reason === "tool_not_allowed_for_purpose" ||
+                  reason === "tool_not_authorized_by_owner" ||
+                  reason === "schema_digest_mismatch" ||
+                  reason === "server_identity_mismatch" ||
+                  reason === "tool_version_mismatch" ||
+                  reason === "owner_approval_required" ||
+                  reason === "market_data_connector_disabled";
+                if (SINGLE_TOOL_DENIAL_REASONS.has(reason) && (known || tool === "read") && (evictsToolFromCache || tool === "read")) {
+                  const nextTools = known ? [...known.tools].filter((t) => t !== tool && t !== canonicalTool) : [];
                   const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];
                   rememberSessionTools(
                     agentId,

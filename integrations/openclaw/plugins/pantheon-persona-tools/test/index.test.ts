@@ -1681,3 +1681,167 @@ test("P1-B security: cold-cache and post-restart observed Persona sessions route
   );
   assert.equal(restartedRun.calls.length, mainBefore);
 });
+
+test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed gating, forged identity rejection, and stdio", async () => {
+  const { PassThrough } = await import("node:stream");
+  const {
+    TOOL_MARKET_DATA_SNAPSHOT,
+    TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+    MARKET_DATA_MCP_SERVER_ID,
+    MARKET_DATA_TOOL_VERSION,
+    MARKET_DATA_SCHEMA_DIGEST,
+    createMarketDataMcpServer,
+    serveMarketDataMcpStdio,
+  } = await import("../src/index.js");
+
+  // 1. Disabled or unapproved MCP server fails closed: tools/list returns [] and tools/call refuses.
+  const unapproved = createMarketDataMcpServer(
+    { brokerUrl: "http://broker.local", brokerToken: "tok", enabled: true, ownerApproved: false },
+    { agentId: "persona-alpha", sessionKey: "s1", runId: "r1" },
+  );
+  const unapprovedList = await unapproved.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  assert.deepEqual((unapprovedList?.result as any).tools, []);
+  const unapprovedCall = await unapproved.handleMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: TOOL_MARKET_DATA_SNAPSHOT, arguments: { instruments: ["2330.TW"], purpose: "test" } },
+  });
+  assert.equal((unapprovedCall?.result as any).isError, true);
+  assert.equal((unapprovedCall?.result as any).structuredContent.reason, "owner_approval_required");
+
+  // 2. Enabled + ownerApproved MCP server handles initialize, tools/list, forged-key refusal, and broker /authorize -> /call.
+  const posted: { path: string; body: any }[] = [];
+  const server = createMarketDataMcpServer(
+    { brokerUrl: "http://broker.local/internal/persona-tools/v1", brokerToken: "tok-p2a", enabled: true, ownerApproved: true },
+    { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openresponses-user:u1", runId: "run-p2a-1" },
+    {
+      toolCallIdFactory: () => "tc-mcp-1",
+      fetchImpl: async (url, init) => {
+        const path = url.endsWith("/authorize") ? "authorize" : "call";
+        const body = JSON.parse(init.body);
+        posted.push({ path, body });
+        if (path === "authorize") {
+          return { status: 200, json: async () => ({ allowed: true, allowed_tools: [...PANTHEON_TOOLS, TOOL_MARKET_DATA_SNAPSHOT] }) };
+        }
+        return {
+          status: 200,
+          json: async () => ({
+            status: "ok",
+            result: {
+              snapshot_id: "gmd-2026-11-24-abc",
+              manifest_digest: "sha256:deadbeef",
+              rows: [{ instrument: "2330.TW", date: "2026-11-24", close: 640.0 }],
+              treat_as_data: true,
+            },
+          }),
+        };
+      },
+    },
+  );
+
+  const initResp = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize" });
+  assert.equal((initResp?.result as any).serverInfo.name, MARKET_DATA_MCP_SERVER_ID);
+  assert.equal((initResp?.result as any).serverInfo.version, MARKET_DATA_TOOL_VERSION);
+
+  const listResp = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+  const tools = (listResp?.result as any).tools;
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, TOOL_MARKET_DATA_SNAPSHOT);
+  assert.equal(tools[0]._meta.schema_digest, MARKET_DATA_SCHEMA_DIGEST);
+  assert.equal(tools[0]._meta.canonical_alias, TOOL_MARKET_DATA_SNAPSHOT_ALIAS);
+  assert.equal(tools[0].annotations.readOnlyHint, true);
+
+  // Forged tenant_id in model arguments is refused BEFORE hitting the broker.
+  const forged = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+      arguments: { instruments: ["2330.TW"], purpose: "test", tenant_id: "tenant-evil" },
+    },
+  });
+  assert.equal((forged?.result as any).isError, true);
+  assert.equal((forged?.result as any).structuredContent.reason, "forged_identity_parameter");
+  assert.equal(posted.length, 0);
+
+  // Valid call over stdio transport hits /authorize then /call with host-bound identity only.
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const lines: string[] = [];
+  stdout.on("data", (chunk) => lines.push(String(chunk)));
+  stdin.end(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, arguments: { instruments: ["2330.TW"], purpose: "hypothesis_a" } },
+    }) + "\n",
+  );
+  await serveMarketDataMcpStdio(stdin, stdout, server);
+  const stdioResp = JSON.parse(lines.join("").trim());
+  assert.equal(stdioResp.id, 4);
+  assert.equal(stdioResp.result.isError, false);
+  assert.equal(stdioResp.result.structuredContent.snapshot_id, "gmd-2026-11-24-abc");
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0]?.path, "authorize");
+  assert.equal(posted[0]?.body.tool, TOOL_MARKET_DATA_SNAPSHOT);
+  assert.equal(posted[0]?.body.agent_id, "persona-alpha");
+  assert.equal(posted[0]?.body.tool_call_id, "tc-mcp-1");
+  assert.equal(posted[1]?.path, "call");
+  assert.equal(posted[1]?.body.tool, TOOL_MARKET_DATA_SNAPSHOT);
+
+  // 3. Plugin before_tool_call normalizes canonical dot alias and preserves session on single-tool source gap.
+  let failKind: "none" | "source_gap" | "revoked" = "none";
+  const pluginRun = harness({
+    respond: (call) => {
+      if (call.body.tool === TOOL_MARKET_DATA_SNAPSHOT) {
+        if (failKind === "source_gap") {
+          return { status: 422, body: { error: "refused", reason: "source_gap_missing_fields", source_gap: true } };
+        }
+        if (failKind === "revoked") {
+          return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+        }
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          purpose: "daily_cycle",
+          allowed_tools: [...PANTHEON_TOOLS, TOOL_MARKET_DATA_SNAPSHOT],
+          allowed_native_tools: ["tool_search"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+  // Prime session cache
+  assert.equal(await pluginRun.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p2a-0" }, HOOK_CTX), undefined);
+  // Dot alias passes /authorize normalized to market_data_get_snapshot
+  assert.equal(
+    await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-1" }, HOOK_CTX),
+    undefined,
+  );
+  // Single-tool source_gap blocks only that call and keeps market_data_get_snapshot in session cache
+  failKind = "source_gap";
+  const gapRes = await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], fields: ["announcement_time"], purpose: "h1" }, toolCallId: "tc-p2a-2" }, HOOK_CTX);
+  assert.equal(gapRes?.block, true);
+  assert.match(gapRes?.blockReason ?? "", /source_gap_missing_fields/);
+  // Next valid call still succeeds without re-priming!
+  failKind = "none";
+  assert.equal(
+    await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-3" }, HOOK_CTX),
+    undefined,
+  );
+  // Revocation immediately poisons session cache! Non-Pantheon calls (e.g. read) are blocked immediately without hitting broker.
+  failKind = "revoked";
+  const revRes = await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-4" }, HOOK_CTX);
+  assert.equal(revRes?.block, true);
+  assert.match(revRes?.blockReason ?? "", /capability_access_revoked/);
+  const callsAtRevoke = pluginRun.calls.length;
+  const afterRev = await pluginRun.hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-p2a-5" }, HOOK_CTX);
+  assert.equal(afterRev?.block, true);
+  assert.match(afterRev?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(pluginRun.calls.length, callsAtRevoke);
+});
