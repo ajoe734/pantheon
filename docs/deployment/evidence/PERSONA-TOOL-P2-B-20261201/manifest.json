@@ -5,7 +5,7 @@
   "review_independence_note": "Task owner=Antigravity2 and assigned reviewer=Antigravity belong to the same model family; recorded as open residual finding RES-P2B-001 pending Human/Ops cross-family capacity check or formal capacity exception per AGENTS.md Review Independence.",
   "base_branch": "dev",
   "base_dev_sha": "29f8b9161e163bf97c978645ef150d42a787be9e",
-  "source_head": "006d109f04e140e5827c57512eadcd90b9080499",
+  "source_head": "560d6fddc4e4d207f3bb21e6626a76e4c9494baa",
   "design_prs": [8196, 8268],
   "prerequisite_tasks": [
     "PERSONA-TOOL-P2-A-20261201",
@@ -84,21 +84,26 @@
       "serve_stdio (newline-delimited JSON-RPC 2.0 stdio transport)",
       "probe_research_worker_mcp & CLI --probe (executable read-only acceptance probe mutating zero gateway state)"
     ],
+    "services/research-worker-gateway/store.py": [
+      "ResearchWorkerGatewayStore (adds threading.RLock synchronization across all job/event/output operations, atomic tempfile+fsync+os.replace writes in _write_map, and atomic update_job read-modify-write helper preventing concurrent worker_jobs.json corruption or lost cancel updates)"
+    ],
     "services/research-worker-gateway/main.py": [
       "_statsmodels_mcp_enabled, _statsmodels_real_backend_enabled, _mcp_auth_token, _sandbox_limits, _statsmodels_mcp_readiness, _verify_internal_auth",
       "_idempotent_match (tenant-scoped idempotency isolating tenants and legacy unscoped jobs)",
       "capabilities (preserves existing WORKER_REGISTRY and fail-closed safety_boundary while reporting truthful sandbox_isolation and mcp_facade readiness)",
-      "dispatch_isolated_statsmodels_job & POST /api/research-worker-gateway/isolated-jobs & POST /mcp (same-owner isolated dispatch persisting strictly to existing ResearchWorkerGatewayStore with zero second job store; enforces MAX_ACTIVE_JOBS, tenant-scoped idempotency & 409 conflict detection, real_backend/stub=false/draft-only verification)",
-      "_enforce_job_tenant_access on GET /jobs, GET /jobs/{job_id}, GET /jobs/{job_id}/status, POST /jobs/{job_id}/cancel (403 tenant_isolation_denied on cross-tenant or unscoped access to tenant-scoped jobs)"
+      "dispatch_isolated_statsmodels_job & POST /api/research-worker-gateway/isolated-jobs & POST /mcp (offloads blocking isolated execution off the asyncio event loop via asyncio.to_thread; persists strictly to existing ResearchWorkerGatewayStore with zero second job store; serializes initial admission under store._lock; commits post-execution transitions via store.update_job preserving cancel_reason, operator job_canceled event, and workspace_cleaned; enforces MAX_ACTIVE_JOBS, tenant-scoped idempotency & 409 conflict detection, real_backend/stub=false/draft-only verification)",
+      "_verify_internal_auth & _enforce_job_tenant_access on GET /jobs, GET /jobs/{job_id}, GET /jobs/{job_id}/status, POST /jobs/{job_id}/cancel (401/403 bearer enforcement when RESEARCH_WORKER_GATEWAY_AUTH_TOKEN is configured preventing unauthenticated X-Pantheon-Tenant-Id spoofing; 403 tenant_isolation_denied on cross-tenant or unscoped access; atomic cancel_job via store.update_job)"
     ],
     "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py": [
       "test_mcp_facade_fail_closed_defaults_and_rejects_deferred_stub_forbidden",
       "test_mcp_facade_fail_closed_when_isolation_unavailable_or_backend_not_real",
-      "test_mcp_facade_rejects_forged_params_missing_host_context_and_auth",
+      "test_mcp_facade_rejects_forged_params_missing_host_context_and_auth (covers 401/403 bearer enforcement on /mcp and all 4 job readback/list/status/cancel routes even with spoofed X-Pantheon-Tenant-Id)",
       "test_mcp_stdio_transport_handshake_list_and_describe",
       "test_real_sandbox_denies_outbound_network_readonly_input_secrets_timeout_output_and_cleans_workspace",
       "test_real_isolated_statsmodels_mcp_reproducibility_readback_idempotency_and_tenant_isolation",
-      "test_executable_readonly_mcp_probe_over_real_uvicorn_http"
+      "test_executable_readonly_mcp_probe_over_real_uvicorn_http",
+      "test_store_concurrent_updates_are_thread_safe_and_atomic",
+      "test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace (live uvicorn HTTP mid-flight cancel against both /mcp and /isolated-jobs proving non-blocking event loop, 401/403/cross-tenant cancel denial, workspace_cleaned=true on disk & store, and preserved cancel_reason/events)"
     ],
     "services/research/tests/test_p2b_statsmodels_worker.py": [
       "test_strict_governed_mode_refuses_sample_fallback_and_stub_even_under_pytest",
@@ -112,7 +117,7 @@
     ],
     "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
       "test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota (CI-safe pure-Python parity, denials, deferred/stub rejection, revocation, kill switch, quota)",
-      "test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_tenant (real PersonaToolBroker -> real HTTP uvicorn Research Worker Gateway /mcp -> real isolated unshare statsmodels worker -> independent Persona Beta rerun reproducibility & cross-tenant 403 readback denial)"
+      "test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_tenant (real PersonaToolBroker -> real HTTP uvicorn Research Worker Gateway /mcp -> real isolated unshare statsmodels worker -> 401/403 unauthenticated/wrong-bearer refusal on all 4 job routes, Bearer-authenticated owner readback, cross-tenant 403 denial, and independent Persona Beta rerun reproducibility)"
     ]
   },
   "existing_oss_inventory_and_reuse_matrix": {
@@ -251,21 +256,21 @@
   "verification": {
     "service_integration_and_e2e_tests": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research-worker-gateway/tests/ services/research/statsmodels/test_adapter.py services/research/statsmodels/test_production_cointegration.py services/research/tests/test_p2b_statsmodels_worker.py",
-        "result": "74 passed, 0 failed (exit 0)",
-        "proves": "Real FastAPI Research Worker Gateway + real HTTP uvicorn /mcp & stdio MCP JSON-RPC 2.0 + real Linux unshare --user --map-current-user --net sandbox + real POSIX rlimits + real StatsmodelsBackend (Engle-Granger cointegration, VAR/VECM, filtered-only MarkovRegression): outbound public/metadata network refusal (Errno 101), 0400/0500 read-only input enforcement (PermissionError 13), secret env stripping, wall-timeout process-group kill, output byte cap kill, active cancel kill, verified workspace cleanup, independent cross-tenant rerun reproducibility (exact result_digest match, max_abs_diff=0.0 within abs_tol=1e-9/rel_tol=1e-7), owner GET readback, cross-tenant 403 read/status/cancel/list denial, tenant-scoped idempotency & 409 conflict detection, fail-closed isolation-unavailable (503), deferred/stub/forbidden rejection, and executable read-only MCP acceptance probe."
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/research-worker-gateway/tests/ services/research/statsmodels/test_adapter.py services/research/statsmodels/test_production_cointegration.py services/research/tests/test_p2b_statsmodels_worker.py",
+        "result": "76 passed, 0 failed (exit 0)",
+        "proves": "Real FastAPI Research Worker Gateway + real HTTP uvicorn /mcp, /isolated-jobs & stdio MCP JSON-RPC 2.0 + real Linux unshare --user --map-current-user --net sandbox + real POSIX rlimits + real StatsmodelsBackend (Engle-Granger cointegration, VAR/VECM, filtered-only MarkovRegression): outbound public/metadata network refusal (Errno 101), 0400/0500 read-only input enforcement (PermissionError 13), secret env stripping, wall-timeout process-group kill, output byte cap kill, live uvicorn HTTP mid-flight cancel against both /mcp and /isolated-jobs without event-loop deadlock proving workspace_cleaned=true on disk and preserved cancel_reason/events, thread-safe atomic store.py concurrency, 401/403 internal bearer auth on /mcp and all 4 job readback/cancel routes, independent cross-tenant rerun reproducibility (exact result_digest match, max_abs_diff=0.0 within abs_tol=1e-9/rel_tol=1e-7), owner GET readback, cross-tenant 403 read/status/cancel/list denial, tenant-scoped idempotency & 409 conflict detection, fail-closed isolation-unavailable (503), deferred/stub/forbidden rejection, and executable read-only MCP acceptance probe."
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'not compiled_plugin and not real_http_node_e2e'",
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'not compiled_plugin and not real_http_node_e2e'",
         "result": "58 passed, 4 skipped, 3 deselected, 0 failed (exit 0)",
-        "proves": "Real SQLite PersonaToolBroker -> real HTTP uvicorn Research Worker Gateway /mcp -> real isolated statsmodels worker E2E (Persona Alpha canonical dot alias quant_research.run_diagnostics, owner GET readback, Tenant B cross-tenant 403 denial, independent Persona Beta rerun exact reproducibility, SQLite rwg_job & statsmodels_artifact audit recording, mid-session Governance revocation 403) plus pure-Python governance/quota/kill-switch/schema-parity/deferred/stub/forged-param denial suite and all 56 existing non-Node broker regressions."
+        "proves": "Real SQLite PersonaToolBroker -> real HTTP uvicorn Research Worker Gateway /mcp -> real isolated statsmodels worker E2E (Persona Alpha canonical dot alias quant_research.run_diagnostics, 401/403 unauthenticated & wrong-bearer refusals on GET /jobs, GET /jobs/{id}, GET /jobs/{id}/status, POST /jobs/{id}/cancel even with spoofed X-Pantheon-Tenant-Id, Bearer-authenticated owner GET readback, Tenant B cross-tenant 403 denial, independent Persona Beta rerun exact reproducibility, SQLite rwg_job & statsmodels_artifact audit recording, mid-session Governance revocation 403) plus pure-Python governance/quota/kill-switch/schema-parity/deferred/stub/forged-param denial suite and all 56 existing non-Node broker regressions."
       }
     ],
     "ci_environment_simulation": [
       {
-        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking statsmodels>; pytest.main([\"-v\", \"services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"(p2b or mcp or sandbox) and not p2a\"])'",
-        "result": "7 passed, 2 skipped, 63 deselected, 0 failed (exit 0)",
-        "proves": "Simulates Branch CI Gate / Service suites (research-worker-gateway & runtime) without statsmodels installed: all 7 contract, protocol, sandbox security, probe, and broker governance tests execute and pass without skipping, while the 2 real-statsmodels E2E tests skip cleanly via pytest.importorskip('statsmodels.tsa.stattools')."
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking statsmodels>; pytest.main([\"-v\", \"services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"(p2b or mcp or sandbox or midflight or atomic) and not p2a\"])'",
+        "result": "9 passed, 2 skipped, 63 deselected, 0 failed (exit 0)",
+        "proves": "Simulates Branch CI Gate / Service suites (research-worker-gateway & runtime) without statsmodels installed: all 9 contract, protocol, sandbox security, live uvicorn mid-flight cancel, atomic store concurrency, 401/403 auth, probe, and broker governance tests execute and pass without skipping, while the 2 real-statsmodels E2E tests skip cleanly via pytest.importorskip('statsmodels.tsa.stattools')."
       }
     ],
     "unit_and_contract_regression_suites": [
@@ -278,7 +283,7 @@
         "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; ci_stage0 validate passed)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m py_compile <all 8 touched Python files> && git diff --check origin/dev",
+        "command": ".venv-pantheon/bin/python3 -m py_compile <all 9 touched Python files> && git diff --check origin/dev",
         "result": "passed (exit 0)"
       }
     ],
@@ -300,7 +305,8 @@
     "Host secrets (DATABASE_URL, PANTHEON_MEMORY_AUTH_TOKEN, AWS_SECRET_ACCESS_KEY) -> stripped from worker env (zero leaked keys).",
     "Runaway sleep exceeding wall_timeout_seconds -> SIGKILL to process group, worker_timeout (504), workspace_cleaned=true.",
     "Runaway stdout exceeding max_output_bytes -> SIGKILL to process group, output_limit_exceeded (422), workspace_cleaned=true.",
-    "Active cancel during execution -> SIGKILL to process group, worker_canceled (409), workspace_cleaned=true.",
+    "Active live HTTP POST /jobs/{job_id}/cancel during in-flight /mcp and /isolated-jobs execution over real uvicorn -> responds immediately (no event-loop deadlock), SIGKILL to process group, worker_canceled (409), workspace_cleaned=true verified on disk & readback, cancel_reason and operator job_canceled event preserved atomically.",
+    "Unauthenticated (401) and wrong-Bearer (403) requests to GET /jobs, GET /jobs/{job_id}, GET /jobs/{job_id}/status, and POST /jobs/{job_id}/cancel when RESEARCH_WORKER_GATEWAY_AUTH_TOKEN is configured -> rejected even when X-Pantheon-Tenant-Id is spoofed.",
     "Cross-tenant GET /jobs/{job_id}, /status, /cancel, or unscoped GET/list on tenant-scoped job -> 403 tenant_isolation_denied / excluded from list.",
     "Same-tenant idempotency_key reused with altered parameters -> 409 idempotency_conflict.",
     "Consultation (panel_interpretation), un-granted persona, expired grant, schema_digest/tool_version/server_id drift, prohibited/revoked data_classes, live Governance revocation, kill switch, and per-run quota exhaustion -> all fail closed in PersonaToolBroker (403/429/503)."
