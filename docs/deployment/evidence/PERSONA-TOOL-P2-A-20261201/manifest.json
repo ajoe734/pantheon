@@ -5,8 +5,8 @@
   "review_independence_note": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family; recorded as open residual finding RES-P2A-001 pending Human/Ops cross-family capacity check or formal capacity exception per AGENTS.md Review Independence (claude1/claude2 and codex1/lupinchen were in quota_terminal during prior task PERSONA-TOOL-P1-B-20261201).",
   "base_branch": "dev",
   "base_dev_sha": "f71deaeace20cfe6b48b6b524931582d8bf04fc1",
-  "source_head": "84a7ecad2c3b9e46da04b090b10255752a8097c5",
-  "manifest_note": "source_head records the verified code+test commit immediately preceding this evidence-manifest commit; PR handoff freezes the exact PR head containing this manifest.",
+  "source_head": "2e38b460e1d0ee4ba2ef274772081e80f41ad301",
+  "manifest_note": "source_head records the verified code+test commit immediately preceding this evidence-manifest commit (incorporating PR #8529 review fixes for PIT settled_end_day determinism, pagination cursor resolved as_of pinning, union prohibited-scope enforcement, and dead config removal); PR handoff freezes the exact PR head containing this manifest.",
   "design_prs": [8196, 8268],
   "prerequisite_tasks": ["PERSONA-TOOL-P1-B-20261201", "PERSONA-TOOL-P0-C-20261201"],
   "requirements": [
@@ -53,21 +53,23 @@
       "PERSONA_SNAPSHOT_SCHEMA_VERSION, MAX_PERSONA_SNAPSHOT_SYMBOLS, ALLOWED_SNAPSHOT_FIELDS, SUPPORTED_SNAPSHOT_FREQUENCIES, SUPPORTED_ADJUSTMENT_POLICIES, PROHIBITED_LICENSE_SCOPES, DATA_HANDLING_NOTICE",
       "GovernedMarketDatasetError (extended with backward-compatible source_gap, missing_fields, recommended_gap_type attributes)",
       "_raise_if_available_time_null (marks null available_time as source_gap=True, recommended_gap_type='source_or_entitlement_gap')",
-      "read_governed_market_snapshot (canonical read-only owner snapshot API reusing DailyBarsReader, _window_manifests, _snapshot_id, _apply_price_adjustment, and read_daily_bars_day_provenance; enforces worker-thread execution, owner_approved, tenant_id/expected_tenant_id, licensed scopes, strict PIT available_time<=as_of, immutable snapshot_id/manifest_digest/snapshot_version, corporate-action adjustment, coverage/missingness/watermark, untrusted text sanitization, and bounded pagination)",
+      "read_governed_market_snapshot (canonical read-only owner snapshot API reusing DailyBarsReader, settled_end_day, _window_manifests, _snapshot_id, _apply_price_adjustment, and read_daily_bars_day_provenance; enforces worker-thread execution, owner_approved, tenant_id/expected_tenant_id, licensed scopes, strict PIT settled_end_day(as_of) manifest capping & available_time<=as_of, immutable snapshot_id/manifest_digest/snapshot_version, corporate-action adjustment, coverage/missingness/watermark, untrusted text sanitization, and bounded pagination)",
       "probe_persona_market_snapshot & CLI --persona-snapshot-probe (executable read-only acceptance probe verifying snapshot derivation, replay determinism, and verify_snapshot)"
     ],
     "services/research/tests/test_governed_market_dataset.py": [
-      "test_p2a_governed_market_snapshot_provenance_replay_correction_and_probe"
+      "test_p2a_governed_market_snapshot_provenance_replay_correction_and_probe",
+      "test_p2a_as_of_replay_is_deterministic_after_newer_days_arrive"
     ],
     "services/openclaw-gateway-adapter/persona_tool_broker.py": [
       "PERSONA_MARKET_DATA_SNAPSHOT_TOOL, MARKET_DATA_TOOL_ALIASES, MARKET_DATA_MCP_SERVER_ID, MARKET_DATA_TOOL_VERSION, MARKET_DATA_SNAPSHOT_PARAMETERS_SCHEMA, MARKET_DATA_SCHEMA_DIGEST, MARKET_DATA_REQUIRED_LICENSED_SCOPES",
-      "BrokerConfig (+market_data_connector_enabled=False, market_data_store_root, market_data_api_url)",
+      "BrokerConfig (+market_data_connector_enabled=False, market_data_store_root)",
       "MarketDataCallError, BrokerRefusal (+optional extra payload for source_gap), _MarketDataSnapshotInput (extra='forbid', strict=True)",
-      "PersonaToolBroker._reject_forged_market_params, _verify_market_data_grant (enforces connector enable flag, verified host tenant, Governance tool_use_grant + governance_decision_id, read_only, expires_at, pinned schema_digest/tool_version/server_id, and licensed data_classes intersection), _encode_market_cursor/_decode_market_cursor (HMAC-SHA256 session/tenant/persona/run/snapshot/query-bound cursor), _market_data_snapshot, governed_market_data_get",
+      "PersonaToolBroker._reject_forged_market_params, _verify_market_data_grant (enforces connector enable flag, verified host tenant, Governance tool_use_grant + governance_decision_id, read_only, expires_at, pinned schema_digest/tool_version/server_id, prohibited/revoked scope union check prior to licensed data_classes intersection), _encode_market_cursor/_decode_market_cursor (HMAC-SHA256 session/tenant/persona/run/snapshot/as_of/query-bound cursor), _market_data_snapshot, governed_market_data_get",
       "PersonaToolBroker.handle & _execute & _build_tool_entry (normalizes canonical dot alias, records single-use /authorize token for market_data_get_snapshot, validates tool_call target, enforces daily_cycle purpose and Consultation/panel/research_readonly deny, projects signed receipt and records daily_bars:<snapshot_id> + market_manifest:<digest> in per-run call audit)"
     ],
     "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
-      "test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials (real DailyBarsStore Parquet + real governed_market_dataset + real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server covering P2A-01..05, two distinct hypothesis choices, cross-persona readback, untrusted text containment, revocation, expiry, kill switch, Consultation deny-all, forged identity, data mismatch, and data-correction versioning)"
+      "test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials (real DailyBarsStore Parquet + real governed_market_dataset + real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server covering P2A-01..05, two distinct hypothesis choices, cross-persona readback, untrusted text containment, revocation, expiry, kill switch, Consultation deny-all, forged identity, data mismatch, and data-correction versioning)",
+      "test_p2a_regressions_cursor_pins_resolved_as_of_and_prohibited_scope_union (regressions proving omitted-as_of cursor pinning prevents mid-pagination drift, one-sided owner/agent prohibited or revoked scopes fail closed 403, and dead BrokerConfig.market_data_api_url is removed)"
     ],
     "integrations/openclaw/plugins/pantheon-persona-tools/src/market_data_mcp.ts": [
       "TOOL_MARKET_DATA_SNAPSHOT, TOOL_MARKET_DATA_SNAPSHOT_ALIAS, MARKET_DATA_MCP_SERVER_ID, MARKET_DATA_TOOL_VERSION, MARKET_DATA_MCP_PROTOCOL_VERSION, MARKET_DATA_SNAPSHOT_PARAMETERS, MARKET_DATA_SCHEMA_DIGEST, MARKET_DATA_TOOL_SPEC, findForbiddenMarketParamKey, createMarketDataMcpServer (JSON-RPC 2.0 initialize/ping/tools/list/tools/call with fail-closed enabled/ownerApproved gating, host-only identity propagation, /authorize -> /call forwarding, zero external npm dependencies), serveMarketDataMcpStdio"
@@ -180,13 +182,13 @@
     "service_integration_and_e2e_tests": [
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'p2a'",
-        "result": "1 passed, 60 deselected (exit 0)",
-        "proves": "Real DailyBarsStore Parquet + real governed_market_dataset + real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server: P2A-01 Persona capability discovery + real MCP initialize/tools/list/tools/call + paginated cursor readback + broker run_record provenance; P2A-02 deterministic replay + post-correction new snapshot version & fail-closed snapshot_not_reproducible; P2A-03 denials for cross-tenant cursor, un-granted persona, Consultation/panel_interpretation, forged tenant_id, mismatched data_classes, missing governance_decision_id, expired grant, schema_digest drift, kill switch, and live revocation; P2A-04 explicit source_gap on missing field; P2A-05 independent Persona Beta readback with isolated memory + two distinct hypothesis choices + untrusted text sanitization."
+        "result": "2 passed, 60 deselected (exit 0)",
+        "proves": "Real DailyBarsStore Parquet + real governed_market_dataset + real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server: P2A-01 Persona capability discovery + real MCP initialize/tools/list/tools/call + paginated cursor readback + broker run_record provenance; P2A-02 deterministic replay + omitted-as_of pagination cursor pinning + post-correction new snapshot version & fail-closed snapshot_not_reproducible; P2A-03 denials for cross-tenant cursor, un-granted persona, Consultation/panel_interpretation, forged tenant_id, mismatched data_classes, one-sided owner/agent prohibited or revoked data_classes, missing governance_decision_id, expired grant, schema_digest drift, kill switch, and live revocation; P2A-04 explicit source_gap on missing field; P2A-05 independent Persona Beta readback with isolated memory + two distinct hypothesis choices + untrusted text sanitization; plus absence of dead BrokerConfig.market_data_api_url."
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/research/tests/test_governed_market_dataset.py -k 'p2a'",
-        "result": "1 passed, 29 deselected (exit 0)",
-        "proves": "Source read_daily_bars_day_provenance, Research read_governed_market_snapshot, replay & correction generation bump, event-loop refusal, null available_time source_gap, future available_time PIT exclusion, missing fields/unsupported frequency source_gap, and executable read-only CLI probe (--persona-snapshot-probe)."
+        "result": "2 passed, 29 deselected (exit 0)",
+        "proves": "Source read_daily_bars_day_provenance, Research read_governed_market_snapshot, settled_end_day(as_of) replay determinism after newer days arrive (zero snapshot_id/manifest_digest/watermark/lineage/bars_not_point_in_time drift), end_date clamping, future snapshot_id refusal, staleness guard, correction generation bump, event-loop refusal, null available_time source_gap, future available_time PIT exclusion, missing fields/unsupported frequency source_gap, and executable read-only CLI probe (--persona-snapshot-probe)."
       }
     ],
     "unit_and_contract_regression_suites": [
@@ -196,7 +198,7 @@
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/openclaw-gateway-adapter/test_persona_tool_broker.py services/control-plane/bff/tests/test_risk_runtime_capability.py",
-        "result": "100 passed, 4 skipped, 0 failed (exit 0; includes test_gateway_plugin_tools_cannot_drift_from_profile)"
+        "result": "102 passed, 4 skipped, 0 failed (exit 0; includes test_gateway_plugin_tools_cannot_drift_from_profile)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_reader.py services/persona/test_tool_profile_revisions.py",
@@ -220,13 +222,13 @@
     "Un-granted persona calling market_data_get_snapshot -> 403 tool_outside_profile (zero rows, zero snapshot_id).",
     "MCP server with enabled=false or ownerApproved=false -> tools/list returns [] and tools/call returns isError=true (market_data_connector_disabled / owner_approval_required).",
     "Grant missing governance_decision_id -> 403 owner_approval_required.",
-    "Grant with non-matching or prohibited data_classes (e.g. ['news_only'] or ['market_daily', 'prohibited']) -> 403 data_entitlement_denied.",
+    "Grant with non-matching or prohibited/revoked data_classes (including one-sided owner tool_pin or agent grant declaring ['market_daily', 'prohibited'] or ['market_daily', 'revoked']) -> 403 data_entitlement_denied.",
     "Cross-tenant pagination cursor replay (tenant-b using tenant-a HMAC-signed cursor) -> 403 cursor_binding_mismatch.",
     "Model-supplied forged identity/endpoint/secret parameter (tenant_id, persona_id, actor_id, entitled_scopes, server_url, credential) -> 403 forged_identity_parameter (rejected in MCP before broker call and enforced again in broker).",
     "Consultation / panel_interpretation session attempting market_data_get_snapshot -> 403 tool_not_allowed_for_purpose.",
     "Expired grant -> 403 capability_expired; live Governance revocation -> 403 capability_access_revoked; kill switch -> 403 capability_grant_kill_switch.",
     "Schema digest / version / server_id mismatch -> 403 schema_digest_mismatch / tool_version_mismatch / server_identity_mismatch.",
-    "Stored bar with null available_time -> 422 bars_available_time_missing with source_gap=true and recommended_capability_gap_type='source_or_entitlement_gap'; future available_time > as_of excluded without lookahead.",
+    "Stored bar with null available_time -> 422 bars_available_time_missing with source_gap=true and recommended_capability_gap_type='source_or_entitlement_gap'; future available_time > as_of excluded without lookahead; pinned snapshot_id beyond settled_end_day(as_of) -> 422 invalid_date_range.",
     "Missing field (announcement_time) or unsupported frequency (1m) -> 422 source_gap_missing_fields / unsupported_frequency with source_gap=true.",
     "Replaying pinned snapshot_id after DailyBarsStore data correction -> 409 snapshot_not_reproducible."
   ],
@@ -281,6 +283,14 @@
       "status": "open_followup",
       "summary": "In hosted dev/staging/prod compose files (outside this task's artifact contract), openclaw-gateway-adapter does not yet mount the read-only daily_bars store (GOVERNED_MARKET_STORE_ROOT) or set PERSONA_MARKET_DATA_MCP_ENABLED=true; the connector therefore stays fail-closed (503 market_data_connector_disabled / market_data_source_unconfigured) until the deployment wiring and owner Governance tool_use_grant are explicitly enabled.",
       "recommended_owner": "DevOps / OpenClaw deployment owner"
+    },
+    {
+      "id": "RES-P2A-005",
+      "category": "preexisting_dev_ci_failure",
+      "severity": "medium",
+      "status": "open_for_coordinator",
+      "summary": "Out-of-scope pre-existing dev CI failure observed in Branch CI Gate / Service suites (misc) on base dev commit f71deaeace20cfe6b48b6b524931582d8bf04fc1 (dev workflow run 47756776988): services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page (AssertionError: 'turn_input_budget_exceeded' is not None) and services/persona/test_persona_cycle_controller.py::test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history (KeyError: 'excerpt_truncated'). Unrelated to PERSONA-TOOL-P2-A-20261201 (which does not modify services/persona/); attach to the owning persona cycle/meeting register class so Branch CI Gate / Service suites can turn green on dev.",
+      "recommended_owner": "Persona cycle/meeting owner / Coordinator"
     }
   ]
 }
