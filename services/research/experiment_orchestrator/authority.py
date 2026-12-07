@@ -20,10 +20,48 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
 from services.research.experiments.models import ExperimentRun, ExperimentTask
+from services.research.strategy_spec.models import (
+    ApprovedStrategySpecVerificationError,
+    StrategySpec,
+    verify_approved_immutable_strategy_spec,
+)
+
+
+_STUB_BACKEND_IDS = frozenset({
+    "stub",
+    "stub_backtest",
+    "stub_statsmodels",
+    "stub_quantlib",
+    "stub_qlib",
+    "fixture",
+    "smoke",
+    "handoff_only",
+})
+
+_FORBIDDEN_MUTATION_KEYS = frozenset({
+    "mutate_strategy_approval",
+    "approve_strategy",
+    "promote_to_paper",
+    "promote_to_live",
+    "mutate_paper_pool",
+    "paper_pool_mutation",
+    "mutate_runtime_binding",
+    "runtime_binding",
+    "place_order",
+    "submit_order",
+    "broker_route",
+    "capital_allocation",
+    "direct_registry_write",
+    "governance_write",
+})
 
 
 class ResearchAuthorityError(RuntimeError):
     """Raised when the research authority rejects or misreads a record."""
+
+    def __init__(self, message: str, *, reason: str = "research_authority_rejected") -> None:
+        self.reason = str(reason or "research_authority_rejected").strip()
+        super().__init__(message)
 
 
 JsonTransport = Callable[[str, str, Mapping[str, Any] | None], Any]
@@ -40,6 +78,14 @@ class AuthoritativeTaskReceipt:
 class AuthoritativeRunReceipt:
     authority_run_id: str
     run: ExperimentRun
+    record: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class AuthoritativeArtifactReceipt:
+    authority_artifact_id: str
+    run_id: str
+    checksum: str
     record: Mapping[str, Any]
 
 
@@ -101,9 +147,27 @@ class ResearchAuthorityHttpClient:
         approver: str,
         approved_at: str,
         checksum: str,
+        strategy_spec: StrategySpec | Mapping[str, Any] | None = None,
     ) -> AuthoritativeTaskReceipt:
         tenant_id, strategy_spec_id = _required_scope(task)
         approval_id = _required_text(approval_decision_id, "approval_decision_id")
+        clean_approver = _required_text(approver, "approver")
+        clean_approved_at = _required_text(approved_at, "approved_at")
+        clean_checksum = _required_text(checksum, "checksum")
+        _reject_exploratory_or_mutation_metadata(task.metadata, label="ExperimentTask")
+        if strategy_spec is not None:
+            try:
+                verify_approved_immutable_strategy_spec(
+                    strategy_spec,
+                    expected_checksum=clean_checksum,
+                    approval_decision_id=approval_id,
+                    approver=clean_approver,
+                    approved_at=clean_approved_at,
+                    strategy_spec_id=strategy_spec_id,
+                    expected_tenant_id=tenant_id,
+                )
+            except ApprovedStrategySpecVerificationError as exc:
+                raise ResearchAuthorityError(str(exc), reason=exc.reason) from exc
         body = {
             "title": f"Alpha replication for {strategy_spec_id}",
             "objective": "Revalidate one approved immutable StrategySpec in the research plane.",
@@ -116,9 +180,9 @@ class ResearchAuthorityHttpClient:
                 "tenant_id": tenant_id,
                 "strategy_spec_id": strategy_spec_id,
                 "approval_decision_id": approval_id,
-                "approver": _required_text(approver, "approver"),
-                "approved_at": _required_text(approved_at, "approved_at"),
-                "strategy_spec_checksum": _required_text(checksum, "checksum"),
+                "approver": clean_approver,
+                "approved_at": clean_approved_at,
+                "strategy_spec_checksum": clean_checksum,
                 "production_activation": "disabled",
                 "experiment_task": task.to_dict(),
             },
@@ -160,6 +224,18 @@ class ResearchAuthorityHttpClient:
         tenant_id, strategy_spec_id = _required_scope(run)
         task_id = _required_text(authority_task_id, "authority_task_id")
         approval_id = _required_text(approval_decision_id, "approval_decision_id")
+        if str(run.backend_id or "").strip().lower() in _STUB_BACKEND_IDS:
+            raise ResearchAuthorityError(
+                f"stub backend {run.backend_id!r} cannot be persisted as an authoritative ExperimentRun",
+                reason="stub_worker_forbidden",
+            )
+        run_meta = dict(run.metadata or {})
+        if run_meta.get("stub") is True or run_meta.get("real_backend") is False:
+            raise ResearchAuthorityError(
+                "non-real or stub ExperimentRun cannot be persisted in Research Authority",
+                reason="stub_worker_forbidden",
+            )
+        _reject_exploratory_or_mutation_metadata(run_meta, label="ExperimentRun")
         body = {
             "adapter": "manual",
             "requested_mode": "manual",
@@ -219,6 +295,155 @@ class ResearchAuthorityHttpClient:
             run=readback_run,
             record=readback,
         )
+
+    def ensure_artifact(
+        self,
+        authority_run_id: str,
+        *,
+        artifact_type: str,
+        artifact_family: str,
+        title: str,
+        storage_ref: Mapping[str, Any],
+        checksum: str,
+        idempotency_key: str,
+        tenant_id: str,
+        metadata: Mapping[str, Any] | None = None,
+        registry_hints: Mapping[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> AuthoritativeArtifactReceipt:
+        """Persist one draft-only research artifact under an authoritative run and verify via GET readback."""
+        run_id = _required_text(authority_run_id, "authority_run_id")
+        clean_checksum = _required_text(checksum, "checksum")
+        clean_tenant = _required_text(tenant_id, "tenant_id")
+        clean_key = _required_text(idempotency_key, "idempotency_key")
+        meta = dict(metadata or {})
+        _reject_exploratory_or_mutation_metadata(meta, label="ResearchArtifact", allow_exploratory_flag=False)
+        meta["tenant_id"] = clean_tenant
+        body: dict[str, Any] = {
+            "artifact_type": _required_text(artifact_type, "artifact_type"),
+            "artifact_family": _required_text(artifact_family, "artifact_family"),
+            "title": _required_text(title, "title"),
+            "storage_ref": dict(storage_ref),
+            "checksum": clean_checksum,
+            "registry_hints": {
+                "artifact_type": _required_text(artifact_type, "artifact_type"),
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+                **dict(registry_hints or {}),
+            },
+            "metadata": meta,
+            "actor_id": self._actor_id,
+            "idempotency_key": clean_key,
+        }
+        if created_at:
+            body["created_at"] = str(created_at)
+        created = _mapping(
+            self._request(
+                "POST",
+                f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}/artifacts",
+                body,
+            ),
+            "create ResearchArtifact response",
+        )
+        artifact_id = _required_text(created.get("artifact_id"), "authority artifact_id")
+        readback_list = self.get_run_artifacts(run_id, tenant_id=clean_tenant)
+        matched = next(
+            (item for item in readback_list if str(item.get("artifact_id") or "") == artifact_id),
+            None,
+        )
+        if matched is None:
+            raise ResearchAuthorityError(
+                f"authority artifact '{artifact_id}' missing from GET readback for run '{run_id}'",
+                reason="result_unverified",
+            )
+        if str(matched.get("checksum") or "") != clean_checksum:
+            raise ResearchAuthorityError(
+                "authority artifact checksum changed during readback",
+                reason="result_unverified",
+            )
+        if str(matched.get("artifact_state") or "") != "draft" or str(matched.get("deployment_stage") or "") != "none":
+            raise ResearchAuthorityError(
+                "authority artifact violated draft-only / deployment_stage=none boundary",
+                reason="research_governance_boundary_violation",
+            )
+        return AuthoritativeArtifactReceipt(
+            authority_artifact_id=artifact_id,
+            run_id=run_id,
+            checksum=clean_checksum,
+            record=matched,
+        )
+
+    def get_task(self, authority_task_id: str, *, tenant_id: str | None = None) -> Mapping[str, Any]:
+        """Independent GET readback of one Research Authority task with optional tenant verification."""
+        task_id = _required_text(authority_task_id, "authority_task_id")
+        record = _mapping(
+            self._request(
+                "GET",
+                f"/api/research-orchestrator/tasks/{urllib.parse.quote(task_id, safe='')}",
+                None,
+            ),
+            "ExperimentTask GET readback",
+        )
+        if tenant_id is not None:
+            constraints = record.get("constraints") if isinstance(record.get("constraints"), Mapping) else {}
+            rec_tenant = str(constraints.get("tenant_id") or "").strip()
+            if rec_tenant != str(tenant_id).strip():
+                raise ResearchAuthorityError(
+                    "authority task tenant_id mismatch during readback",
+                    reason="tenant_isolation_denied",
+                )
+        return record
+
+    def get_run(self, authority_run_id: str, *, tenant_id: str | None = None) -> Mapping[str, Any]:
+        """Independent GET readback of one Research Authority run with optional tenant verification."""
+        run_id = _required_text(authority_run_id, "authority_run_id")
+        record = _mapping(
+            self._request(
+                "GET",
+                f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}",
+                None,
+            ),
+            "ExperimentRun GET readback",
+        )
+        if tenant_id is not None:
+            params = record.get("parameters") if isinstance(record.get("parameters"), Mapping) else {}
+            rec_tenant = str(params.get("tenant_id") or record.get("tenant_id") or "").strip()
+            if rec_tenant != str(tenant_id).strip():
+                raise ResearchAuthorityError(
+                    "authority run tenant_id mismatch during readback",
+                    reason="tenant_isolation_denied",
+                )
+        return record
+
+    def get_run_artifacts(
+        self,
+        authority_run_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[Mapping[str, Any]]:
+        """Independent GET readback of persisted artifacts for one authoritative run."""
+        run_id = _required_text(authority_run_id, "authority_run_id")
+        payload = self._request(
+            "GET",
+            f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}/artifacts",
+            None,
+        )
+        if not isinstance(payload, list):
+            raise ResearchAuthorityError("ExperimentRun artifacts readback must be an array")
+        out: list[Mapping[str, Any]] = []
+        for item in payload:
+            if not isinstance(item, Mapping):
+                continue
+            if tenant_id is not None:
+                meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+                rec_tenant = str(meta.get("tenant_id") or "").strip()
+                if rec_tenant != str(tenant_id).strip():
+                    raise ResearchAuthorityError(
+                        "authority artifact tenant_id mismatch during readback",
+                        reason="tenant_isolation_denied",
+                    )
+            out.append(item)
+        return out
 
     def list_runs(
         self,
@@ -373,6 +598,34 @@ def _required_text(value: Any, field_name: str) -> str:
     return text
 
 
+def _reject_exploratory_or_mutation_metadata(
+    metadata: Mapping[str, Any] | None,
+    *,
+    label: str,
+    allow_exploratory_flag: bool = False,
+) -> None:
+    if not isinstance(metadata, Mapping):
+        return
+    if not allow_exploratory_flag:
+        if str(metadata.get("research_mode") or "").strip().lower() == "exploratory":
+            raise ResearchAuthorityError(
+                f"{label} marked exploratory cannot enter formal Experiment Authority; route to Seed Review instead",
+                reason="exploratory_cannot_enter_formal_experiment",
+            )
+        if metadata.get("exploratory_only") is True or metadata.get("formal_experiment_allowed") is False:
+            raise ResearchAuthorityError(
+                f"{label} is exploratory-only and forbidden from formal Experiment Authority",
+                reason="exploratory_cannot_enter_formal_experiment",
+            )
+    for key, val in metadata.items():
+        clean_key = str(key).strip().lower()
+        if clean_key in _FORBIDDEN_MUTATION_KEYS and val not in (None, False, "", 0):
+            raise ResearchAuthorityError(
+                f"{label} contains forbidden mutation directive {clean_key!r}; Research Authority is read/evidence-only",
+                reason="forbidden_capability",
+            )
+
+
 def _mapping(value: Any, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise ResearchAuthorityError(f"{label} must be an object")
@@ -380,6 +633,7 @@ def _mapping(value: Any, label: str) -> Mapping[str, Any]:
 
 
 __all__ = [
+    "AuthoritativeArtifactReceipt",
     "AuthoritativeRunReceipt",
     "AuthoritativeTaskReceipt",
     "ExperimentAuthority",
