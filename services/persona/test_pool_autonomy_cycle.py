@@ -1405,10 +1405,10 @@ TW_REQUIRED = [{"dataset": "tw-margin-balance", "market": "TW", "cadence": "dail
                 "connector_candidates": ["twse"], "policy_gates": ["licence"]}]
 
 
-class TwPorts(Ports):
+class TwPorts(PublishPorts):
     """Real HttpPoolCyclePorts.missing_datasets over a fake registry entry."""
     def __init__(self, required, **kw):
-        super().__init__(**kw)
+        super().__init__(pins(("a", 1.0, False, "active"), version=2), **kw)
         from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
         self.real = HttpPoolCyclePorts.__new__(HttpPoolCyclePorts)
         self.real._entries = {("t1", "a"): {"metadata": {"data_sources": [{"dataset": "x"}, "y"]}}}
@@ -1423,18 +1423,26 @@ class TwPorts(Ports):
 def test_tw_dict_required_sources_with_removed_only_member_opens_demand_and_publishes():
     ports = TwPorts(TW_REQUIRED + [{"market": "TW"}, "str-ds"], families={"a": "trend"},
                     pool_now=pool(member("a", "removed"), version=4))
-    published = []
-    ports.publication_state = lambda persona: []
-    ports.publish_pool = lambda *a, **k: published.append(a)
     result = PoolAutonomyCycle(ports, now=lambda: "2026-12-07T00:00:00Z").run(PERSONA, observe(pool(member("a")), LOW), "pk9")
     assert result["status"] == "completed" and result["decide"]["kind"] == "open_demand"
     assert ports.opened[0]["missing_datasets"] == ["str-ds", "tw-margin-balance"]
     assert result["act"]["receipts"][0]["reasons"] == ["dataset_id_missing:item_1"]
     assert any(e["outcome"] == "removed" and e["family"] == "trend" and e["artifact_ref"] == "a" for e in ports.memory)
-    assert result["act"]["publication"]["status"] != "not_attempted"
+    # The empty version changes live membership: the consultation gate ran and publish was attempted.
+    assert ports.consults == [4] and ports.published == [4]
+    assert result["act"]["publication"]["status"] == "published"
 
 
-@pytest.mark.parametrize("family", ["trend", 123])
+def test_live_member_data_sources_are_normalised_in_missing_datasets():
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+    real = HttpPoolCyclePorts.__new__(HttpPoolCyclePorts)
+    real._entries = {("t1", "a"): {"metadata": {"data_sources": [{"dataset": "tw-margin-balance"}, "y", {"market": "TW"}]}}}
+    persona = {**PERSONA, "tenant_id": "t1", "required_data_sources": TW_REQUIRED + ["y", "z"]}
+    assert real.missing_datasets(persona, pool(member("a"))) == ["z"]
+    assert real.last_missing_reasons == ["dataset_id_missing:item_2"]
+
+
+@pytest.mark.parametrize("family", ["trend", {"id": "trend", "kind": "mapping"}])
 def test_string_and_non_string_family_never_raise_in_learn(family):
     ports = Ports(families={"a": family}, pool_now=pool(member("a", "removed"), version=4))
     result = PoolAutonomyCycle(ports, now=lambda: "2026-12-07T00:00:00Z").run(PERSONA, observe(pool(member("a")), LOW), "pk9")
