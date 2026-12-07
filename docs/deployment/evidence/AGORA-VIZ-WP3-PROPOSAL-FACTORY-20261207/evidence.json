@@ -1,0 +1,77 @@
+{
+  "task_id": "AGORA-VIZ-WP3-PROPOSAL-FACTORY-20261207",
+  "title": "WP-3: Generalize trading_room_workspace view_factory for strategy lenses and templates",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "base_commit": "f653687ed0112517ebfe225f37dc55dc9e1a1a1c",
+  "delivery_state": "source_validated_pending_review",
+  "pinned_registry": {
+    "registry_version": "widget_registry.v2",
+    "registry_checksum": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"
+  },
+  "strategy_lenses": [
+    "winner_branch",
+    "breakout_momentum",
+    "statistical_arbitrage"
+  ],
+  "artifacts": [
+    "integrations/openclaw/skills/agora/trading_room_workspace/__init__.py",
+    "integrations/openclaw/skills/agora/trading_room_workspace/lenses.py",
+    "integrations/openclaw/skills/agora/trading_room_workspace/skill.py",
+    "integrations/openclaw/skills/agora/trading_room_workspace/test_skill.py",
+    "services/control-plane/bff/agora/trading_room/routes/common.py",
+    "services/control-plane/bff/agora/trading_room/test_trading_room.py",
+    "docs/deployment/evidence/AGORA-VIZ-WP3-PROPOSAL-FACTORY-20261207/evidence.json"
+  ],
+  "acceptance_mapping": {
+    "ac1_generalize_view_factory_and_lenses_pinned_v2": "Extracted declarative StrategyLensConfig (3 lenses: winner_branch, breakout_momentum, statistical_arbitrage) and InstalledWorkspaceTemplateInput into integrations/openclaw/skills/agora/trading_room_workspace/lenses.py, unified through skill.py generate_trading_room_workspace_proposal and common.py _generate_workspace_proposal validated against pinned widget_registry.v2 (with checksum verification, unpinned-version rejection, release state checks, ChartSpec 1.0/2.0 checks, and recipient access-context resolution states).",
+    "ac2_retire_winner_branch_only_assumptions_preserve_compat": "Retired hardcoded 390-line _build_winner_branch_views body in common.py (now a thin wrapper delegating to _build_strategy_lens_views('winner_branch', ...)), retired Winner-Branch-only required_view_ids default, Winner-Branch-only rationale/warning assumptions, hardcoded widget_registry.v1 error/loader assumptions, and hardcoded 9-source freshness list. Preserved exact 7-view V11 Winner Branch output, i18n keys, warning codes, and schema validity.",
+    "ac3_no_pre_accept_mutation_and_no_compiler_service": "Verified proposals remain status='preview' and never mutate active workspaces before explicit accept across Winner Branch, Breakout & Momentum, and installed Library template flows, reusing existing preview/get/accept/versions/rollback endpoints. Kept WorkspaceCompiler as an alias to _generate_workspace_proposal; added zero new services, routes, or stores."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "summary": "Pure in-process proposal factory and validator extension; no new storage writer, cache, queue, or scheduler."
+  },
+  "residual_findings": [
+    {
+      "id": "WP3-RESIDUAL-SERVICE-PY-WIRING",
+      "file": "services/control-plane/bff/agora/trading_room/service.py",
+      "lines": [1972, 1997],
+      "owner_lane": "backend_integration_owner",
+      "detail": "service.py is outside this task's declared artifact scope (owned by the shared backend integration lane per 08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md §2/§5). TradingRoomService.create_workspace_proposal currently calls _generate_workspace_proposal without forwarding optional strategyLens/installedTemplate/recipientBindings from request body and still checks tuple(view['id'] for view in proposal['views']) != _WINNER_BRANCH_VIEW_IDS at line 1997. Default winner_branch calls remain 100% compatible; shared backend integration slice must wire optional lens/template body fields and remove line 1997's hardcoded Winner-Branch view-ID assertion."
+    },
+    {
+      "id": "WP3-RESIDUAL-WORKSPACE-ALIAS-A",
+      "file": "services/control-plane/bff/agora/trading_room/routes/workspaces.py",
+      "lines": [229],
+      "owner_lane": "backend_integration_owner",
+      "detail": "GET /bff/agora/trading-room/strategies/{strategy_id}/workspace (Alias A, SD_FREEZE_SCHEMA_REGISTRY.md row R7 / SD_FREEZE_LIBRARY_PERSISTENCE.md §6.2) is outside this task's artifact scope and remains TEMP_COMPAT until its two test callers (test_agora_projections_workspace_pool_identity.py:86,110 and execute-plans e2e/agora-shell-hosted.spec.ts:742), route snapshots, and 7-day 0-traffic dev log gate complete under the shared backend/FE integration slice."
+    }
+  ],
+  "validation": {
+    "batch_1_skill_and_contracts": {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/skills/agora/trading_room_workspace/test_skill.py services/control-plane/bff/tests/test_agora_locale_contract.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_risk_runtime_capability.py",
+      "exit_code": 0,
+      "summary": "99 passed in 27.63s"
+    },
+    "batch_2_trading_room_integration": {
+      "command": "./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/test_trading_room.py services/control-plane/bff/agora/trading_room/test_trading_room_stream.py services/control-plane/bff/agora/trading_room/test_agora_projections_workspace_pool_identity.py",
+      "exit_code": 0,
+      "summary": "89 passed in 32.60s"
+    },
+    "batch_3_registry_drift_and_bundle": {
+      "command": "./.venv-pantheon/bin/python3 services/control-plane/bff/tests/registry_release.py --check && ./.venv-pantheon/bin/python3 -m pytest -q scripts/test_agora_v1_5_bundle.py",
+      "exit_code": 0,
+      "summary": "registry_release --check exit 0; 5 passed in 0.32s"
+    }
+  },
+  "not_claimed": [
+    "merged into dev",
+    "deployed to hosted dev",
+    "hosted acceptance",
+    "HTTP create_workspace_proposal request-body wiring in service.py (shared backend integration owner)",
+    "Library persistence/install backend endpoints (WP-8)"
+  ]
+}
