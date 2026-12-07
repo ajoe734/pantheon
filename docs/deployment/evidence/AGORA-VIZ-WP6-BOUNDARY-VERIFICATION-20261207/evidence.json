@@ -4,24 +4,48 @@
   "reviewer": "Antigravity",
   "delivery_state": "source_validated_pending_review",
   "test_file": "services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py",
-  "test_result": "8 passed",
+  "test_result": "15 passed",
   "acceptance_mapping": {
-    "ac1_no_openclaw_mcp_on_chart_library_paths": "Subprocess import-closure test proves loading trading_room + trading_data routers pulls in no openclaw_ops_client, MCP, persona_lab, personas, servant or assistant module (only the pure in-process trading_room_workspace factory skill). Call-trace tests patch socket.connect/create_connection and OpenClawOpsClient request methods to fail+record; repeated widget refresh (TradingDataService.query_widget_data) and Library create/get/search/collections/export + workspace read record zero crossings.",
-    "ac2_equal_validation_for_agent_proposals": "Agent revision-proposal route and manual widget-add route both run _validate_widget and return 422 with identical sensitivity/type schema errors for the same invalid spec; workspace proposal factory is injected the BFF's own _validate_widget; servant-flagged direct mutation is rejected (_reject_servant_direct_mutation); proposal creation without strategyVersion is rejected for any caller.",
-    "ac3_no_internal_identity_leak": "Regex sweep (openclaw, mcp, pantheon-worker, persona_id, servant_persona, ooda, services.control_plane, worker id) over workspace payload, Library create/search/collections responses and 404/422 error bodies finds zero hits; library scan_forbidden rejects those tokens in published payloads."
+    "ac1_no_openclaw_mcp_on_chart_library_paths": "Runtime call trace (sys/threading.setprofile over every Python call + socket.connect/create_connection + every OpenClawOpsClient method and __init__ denied) records zero crossings for: TradingDataService refresh x3; HTTP POST /bff/agora/trading-data/query (strategy_performance AND WP-4 factor_series) plus /allowlist and an error query; Library create/get/search/collections, exact-403 export, publish-preview/release, installations/preview/apply; workspace read. A guard test proves the tracer fires. Import closure is checked in a subprocess AFTER instantiating create_trading_room_router (lazy service import): only the pure trading_room_workspace skill and ONE documented transitive import (openclaw_ops_client module, see residual WP6-RESIDUAL-TRANSITIVE-OPS-CLIENT-IMPORT) load; the test pins that residual so it fails if it changes.",
+    "ac2_equal_validation_for_agent_proposals": "(a) Servant-marked direct mutation (initiatedBy / actorType / initiated_by, top-level, inside widgetSpec, per layout op) returns 409 OPERATION_NOT_ALLOWED with reasons servant_direct_widget_patch_not_allowed / servant_direct_layout_patch_not_allowed on POST /widgets (FRESH widget id), PATCH /widgets/{id}, PATCH /layout; an unmarked identical widget is accepted (control). generatedBy is NOT a guarded field (service.py:739-761) - noted, not asserted. (b) Manual add route and agent revision-proposal route return the same 422 rule text for forbidden interaction, disallowed dataSource, unregistered widgetType and schema errors (only the subject label widget/proposedSpec differs). (c) _generate_workspace_proposal: unknown registry_version and registry_checksum drift => blocked; allowed_data_sources=[] => blocked/denied_data_source; unsupported renderer => blocked/unsupported_renderer; every emitted widget passes the manual _validate_widget. (d) Library entitlement_fn: empty entitlement => preview canActivate=false and apply 422 library_source_entitlement_missing; cross-tenant install preview 403; private assets 404 for other user/tenant.",
+    "ac3_no_internal_identity_leak": "LEAK_RE sweep (openclaw, mcp, pantheon-worker, persona_id, servant_persona, ooda, services.control_plane, worker id) over workspace payload, trading-data query/allowlist/error responses, accepted + factory-blocked proposal payloads and blocking reasons, Library create/search/collections/publish-preview/release/install preview+apply/export and 404/422 bodies finds zero hits; library scan_forbidden rejects those tokens in published payloads."
   },
   "residual_findings": [
     {
-      "id": "WP6-RESIDUAL-SERVANT-CHAT-OPENCLAW",
-      "file": "services/control-plane/bff/agora/servant/research_proposal.py, tool_turn.py",
+      "id": "WP6-RESIDUAL-TRANSITIVE-OPS-CLIENT-IMPORT",
+      "owner_lane": "backend_integration_owner",
+      "file": "services/control-plane/bff/agora/trading_room/service.py:98 -> strategy_workshop.store",
+      "detail": "create_trading_room_router lazily imports trading_room/service.py, which imports strategy_workshop.store, which transitively imports services.control_plane.bff.openclaw_ops_client. Import only; the runtime trace shows it is never instantiated or called on chart/Library paths. Recommend cutting the import edge."
+    },
+    {
+      "id": "WP6-RESIDUAL-SERVANT-ROUTER-VENDOR-LEAKS",
       "owner_lane": "servant_owner",
-      "detail": "Servant chat/research-proposal paths intentionally call OpenClawOpsClient (outside chart/Library paths, not a bypass). tool_turn.py:622 emits error code OPENCLAW_UPSTREAM_DEGRADED to trader-facing responses: vendor name leaks through an error code. Recommend renaming to an Agora-neutral code (e.g. SERVANT_UPSTREAM_DEGRADED) in the owning servant slice; not changed here (existing contract/tests pin it)."
+      "file": "services/control-plane/bff/agora/servant/router.py",
+      "detail": "Vendor name reaches trader-facing servant responses: openclaw_agent (:693), openclaw_session_id (:899), openclaw_lifecycle (:915), error code _OPENCLAW_DEGRADED_CODE='OPENCLAW_UPSTREAM_DEGRADED' (:64, emitted :844), and OpenClaw error messages (:1161, :1619, :1694, :1764, :2004, :2072). Outside chart/Library paths (not a bypass of AC1) but violates AC3 vocabulary for servant routes. Not changed here (existing contracts/tests pin them); rename to Agora-neutral names in the servant slice."
+    },
+    {
+      "id": "WP6-RESIDUAL-TURN-WORKER-VENDOR-CODE",
+      "owner_lane": "servant_owner",
+      "file": "services/control-plane/bff/agora/servant/turn_worker.py:43",
+      "detail": "OPENCLAW_DEGRADED_CODE='OPENCLAW_UPSTREAM_DEGRADED' (also tool_turn.py:622) is surfaced as an error code. Same remediation."
+    },
+    {
+      "id": "WP6-RESIDUAL-SERVANT-CHAT-OPENCLAW",
+      "owner_lane": "servant_owner",
+      "file": "services/control-plane/bff/agora/servant/research_proposal.py, tool_turn.py",
+      "detail": "Servant chat/research-proposal paths intentionally call OpenClawOpsClient; outside the chart/Library paths verified here."
     },
     {
       "id": "WP6-RESIDUAL-PAPER-BOOK-SERVANT-PERSONA-ID",
-      "file": "services/control-plane/bff/agora/trading_room/paper_book_readback.py",
       "owner_lane": "backend_integration_owner",
-      "detail": "paper_book_readback imports servant.router and returns servant_persona_id / persona_capital_binding_id fields in readback payloads. Not on the router import path verified here; confirm these ids are Agora-scoped trader identifiers rather than Pantheon-internal persona ids."
+      "file": "services/control-plane/bff/agora/trading_room/paper_book_readback.py",
+      "detail": "Imports servant.router and returns servant_persona_id / persona_capital_binding_id in readback payloads; confirm these are Agora-scoped trader identifiers, not Pantheon-internal persona ids."
+    },
+    {
+      "id": "WP6-RESIDUAL-GENERATEDBY-NOT-GUARDED",
+      "owner_lane": "backend_integration_owner",
+      "file": "services/control-plane/bff/agora/trading_room/service.py:739-761",
+      "detail": "_reject_servant_direct_mutation checks initiatedBy/initiated_by/actorType/actor_type only; a client-supplied generatedBy='trading_servant' is not rejected. Servant containment relies on the actor fields and on servants having no write credentials."
     },
     {
       "id": "WP6-RESIDUAL-WP3-SERVICE-WIRING",
