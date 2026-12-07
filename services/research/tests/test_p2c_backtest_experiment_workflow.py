@@ -349,6 +349,9 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
     # 1. Missing dataset path -> refused (never falls back to sample dataset).
     env_no_path = {
         **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [str(REPO_ROOT)] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
+        ),
         "VECTORBT_STRICT_GOVERNED_INPUT": "1",
         "PANTHEON_VECTORBT_BACKEND": "real",
     }
@@ -358,6 +361,7 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
         env=env_no_path,
         capture_output=True,
         text=True,
+        cwd=str(REPO_ROOT),
         timeout=30,
     )
     assert r_missing.returncode == 2
@@ -372,6 +376,7 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
         },
         capture_output=True,
         text=True,
+        cwd=str(REPO_ROOT),
         timeout=30,
     )
     assert r_sample.returncode == 2
@@ -387,6 +392,7 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
         },
         capture_output=True,
         text=True,
+        cwd=str(REPO_ROOT),
         timeout=30,
     )
     assert r_stub.returncode == 2
@@ -399,8 +405,8 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
         "PANTHEON_VECTORBT_BACKEND": "real",
         "VECTORBT_SEED": "7",
     }
-    r1 = subprocess.run([sys.executable, str(VECTORBT_WORKER_PATH)], env=run_env, capture_output=True, text=True, timeout=60)
-    r2 = subprocess.run([sys.executable, str(VECTORBT_WORKER_PATH)], env=run_env, capture_output=True, text=True, timeout=60)
+    r1 = subprocess.run([sys.executable, str(VECTORBT_WORKER_PATH)], env=run_env, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
+    r2 = subprocess.run([sys.executable, str(VECTORBT_WORKER_PATH)], env=run_env, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
     assert r1.returncode == 0, r1.stderr
     assert r2.returncode == 0, r2.stderr
     out1 = json.loads(r1.stdout)
@@ -578,6 +584,13 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
         # --- Executable read-only acceptance probe over live HTTP uvicorn ---
         probe_cli = subprocess.run(
             [sys.executable, str(WORKFLOW_CLI_PATH), "--probe", "--url", base_url],
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(
+                    [str(REPO_ROOT)] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
+                ),
+            },
+            cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
             timeout=15,
