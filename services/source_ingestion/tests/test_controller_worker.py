@@ -4921,3 +4921,17 @@ def test_active_universe_schedule_binds_pending_cash_symbols_through_runtime_and
         assert snap.closes[-1] == 11.23
         assert len(snap.closes) == 32
         assert not snap.lineage.get("collector_close")
+
+
+def test_official_cover_friday_accepted_monday_morning():
+    # TW-OFFICIAL-READBACK-PUBLISHED-SESSION-COVER-20261207: Friday close is still the latest session.
+    from services.source_ingestion.tests import test_tw_close_reconcile as tcr
+
+    actual, tcw = tcr._official_stale_with_covers()
+    cs = actual["controller_state"]
+    actual["captured_at"] = "2026-11-30T00:30:00Z"
+    controller_worker._validate_terminal_readback(
+        reconcile=tcw._collector_reconcile(tcr.TWSE, tcr.TPEX, tcr.OFFICIAL), schedule=tcw._schedule(), actual=actual,
+        expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
+        expected_deployment=cs["deployment"], collector_connector_ids=(tcr.TWSE, tcr.TPEX),
+        now=datetime(2026, 11, 30, 0, 30, tzinfo=timezone.utc))

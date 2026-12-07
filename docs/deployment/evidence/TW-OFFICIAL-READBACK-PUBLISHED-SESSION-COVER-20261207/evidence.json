@@ -22,9 +22,9 @@
       "day after holiday",
       "Tuesday-Saturday unchanged",
       "FinMind early-published fresh / missing required stale",
-      "test_tw_close_reconcile: Friday cover accepted Monday morning at controller level; existing tests there cover future venue receipt and missed-session cover"
+      "test_controller_worker: Friday cover accepted Monday morning at controller level (reuses test_tw_close_reconcile helpers); existing tests in test_tw_close_reconcile cover future venue receipt and missed-session cover"
     ],
     "gap": "no controller-level day-after-holiday test (calendar-level only); FinMind hosted state still unread",
-    "combined_run": "322 passed, 1 skipped (test_tw_close_reconcile, test_controller_worker, test_chip_publication_schedule)"
+    "combined_run": "323 passed (test_tw_close_reconcile, test_controller_worker, test_chip_publication_schedule)"
   }
 }
