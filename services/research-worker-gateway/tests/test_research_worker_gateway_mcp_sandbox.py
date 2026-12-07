@@ -354,7 +354,32 @@ def test_mcp_facade_rejects_forged_params_missing_host_context_and_auth() -> Non
     with mock.patch.dict("os.environ", env):
         client = TestClient(module.app)
 
-        # Missing bearer token -> 401; wrong token -> 403
+        # Missing bearer token -> 401; wrong token -> 403 on /mcp and all job control/readback routes
+        # (even when X-Pantheon-Tenant-Id is spoofed).
+        seeded_job_id = "wjob-20261207-auth01"
+        module.store.put_job(
+            {
+                "id": seeded_job_id,
+                "job_id": seeded_job_id,
+                "worker": "statsmodels",
+                "task_id": None,
+                "run_id": "run-auth-01",
+                "tenant_id": "tenant-alpha",
+                "persona_id": "persona-alpha",
+                "status": "running",
+                "requested_mode": "isolated_research",
+                "dispatch_mode": "isolated_sandbox",
+                "production_activation": "disabled",
+                "events": [],
+                "output_refs": [],
+                "updated_at": "2026-12-07T00:00:00Z",
+            }
+        )
+        spoofed_tenant = {"X-Pantheon-Tenant-Id": "tenant-alpha"}
+        wrong_bearer_with_tenant = {"Authorization": "Bearer wrong", "X-Pantheon-Tenant-Id": "tenant-alpha"}
+        valid_bearer_with_tenant = {"Authorization": "Bearer rwg-secret-token", "X-Pantheon-Tenant-Id": "tenant-alpha"}
+        valid_bearer_other_tenant = {"Authorization": "Bearer rwg-secret-token", "X-Pantheon-Tenant-Id": "tenant-beta"}
+
         assert (
             client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}).status_code == 401
         )
@@ -366,6 +391,86 @@ def test_mcp_facade_rejects_forged_params_missing_host_context_and_auth() -> Non
             ).status_code
             == 403
         )
+
+        # GET /jobs
+        assert client.get("/api/research-worker-gateway/jobs", headers=spoofed_tenant).status_code == 401
+        assert client.get("/api/research-worker-gateway/jobs", headers=wrong_bearer_with_tenant).status_code == 403
+        r_list_ok = client.get("/api/research-worker-gateway/jobs", headers=valid_bearer_with_tenant)
+        assert r_list_ok.status_code == 200
+        assert [j["job_id"] for j in r_list_ok.json()] == [seeded_job_id]
+
+        # GET /jobs/{job_id}
+        assert client.get(f"/api/research-worker-gateway/jobs/{seeded_job_id}", headers=spoofed_tenant).status_code == 401
+        assert (
+            client.get(f"/api/research-worker-gateway/jobs/{seeded_job_id}", headers=wrong_bearer_with_tenant).status_code
+            == 403
+        )
+        assert (
+            client.get(f"/api/research-worker-gateway/jobs/{seeded_job_id}", headers=valid_bearer_other_tenant).status_code
+            == 403
+        )
+        assert (
+            client.get(f"/api/research-worker-gateway/jobs/{seeded_job_id}", headers=valid_bearer_with_tenant).status_code
+            == 200
+        )
+
+        # GET /jobs/{job_id}/status
+        assert (
+            client.get(f"/api/research-worker-gateway/jobs/{seeded_job_id}/status", headers=spoofed_tenant).status_code
+            == 401
+        )
+        assert (
+            client.get(
+                f"/api/research-worker-gateway/jobs/{seeded_job_id}/status", headers=wrong_bearer_with_tenant
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                f"/api/research-worker-gateway/jobs/{seeded_job_id}/status", headers=valid_bearer_other_tenant
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                f"/api/research-worker-gateway/jobs/{seeded_job_id}/status", headers=valid_bearer_with_tenant
+            ).status_code
+            == 200
+        )
+
+        # POST /jobs/{job_id}/cancel
+        assert (
+            client.post(
+                f"/api/research-worker-gateway/jobs/{seeded_job_id}/cancel",
+                headers=spoofed_tenant,
+                json={"reason": "spoofed_cancel"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                f"/api/research-worker-gateway/jobs/{seeded_job_id}/cancel",
+                headers=wrong_bearer_with_tenant,
+                json={"reason": "wrong_token_cancel"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                f"/api/research-worker-gateway/jobs/{seeded_job_id}/cancel",
+                headers=valid_bearer_other_tenant,
+                json={"reason": "cross_tenant_cancel"},
+            ).status_code
+            == 403
+        )
+        r_cancel_ok = client.post(
+            f"/api/research-worker-gateway/jobs/{seeded_job_id}/cancel",
+            headers=valid_bearer_with_tenant,
+            json={"reason": "authorized_cancel", "actor_id": "operator-auth"},
+        )
+        assert r_cancel_ok.status_code == 200
+        assert r_cancel_ok.json()["status"] == "canceled"
+        assert r_cancel_ok.json()["cancel_reason"] == "authorized_cancel"
 
         # Forged parameters rejected even before worker dispatch.
         for forged_key, forged_val in (
@@ -771,3 +876,355 @@ def test_executable_readonly_mcp_probe_over_real_uvicorn_http(tmp_path: Path) ->
         finally:
             server.should_exit = True
             thread.join(timeout=5.0)
+
+
+def test_store_concurrent_updates_are_thread_safe_and_atomic(tmp_path: Path) -> None:
+    """Verify ResearchWorkerGatewayStore serializes concurrent writers atomically without JSON corruption."""
+    module, _env = _load_gateway_module(data_dir=str(tmp_path / "rwg-store-concurrency"))
+    store = module.store
+    errors: list[BaseException] = []
+
+    store.put_job(
+        {
+            "id": "wjob-shared",
+            "job_id": "wjob-shared",
+            "worker": "statsmodels",
+            "status": "running",
+            "counter": 0,
+            "events": [],
+        }
+    )
+
+    def _writer(worker_idx: int) -> None:
+        try:
+            for step in range(15):
+                store.put_job(
+                    {
+                        "id": f"wjob-t{worker_idx}-{step}",
+                        "job_id": f"wjob-t{worker_idx}-{step}",
+                        "worker": "statsmodels",
+                        "status": "running",
+                    }
+                )
+                store.update_job(
+                    "wjob-shared",
+                    lambda j: {**j, "counter": int(j.get("counter") or 0) + 1},
+                )
+                _ = store.list_jobs()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_writer, args=(idx,)) for idx in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors, errors
+    shared = store.get_job("wjob-shared")
+    assert shared is not None
+    assert shared["counter"] == 60
+    assert len(store.list_jobs()) == 61
+    # Atomic os.replace must leave zero stray .tmp files.
+    assert not list((tmp_path / "rwg-store-concurrency").glob("*.tmp"))
+
+
+def test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace(tmp_path: Path) -> None:
+    """Real uvicorn HTTP mid-flight POST /jobs/{job_id}/cancel against both /mcp and /isolated-jobs.
+
+    Proves:
+    - /mcp and /isolated-jobs offload blocking worker execution off the asyncio event loop so live
+      HTTP GET /jobs and POST /jobs/{job_id}/cancel respond immediately without deadlocking.
+    - Unauthenticated / wrong-token / cross-tenant cancel attempts are refused (401/403) while running.
+    - Authorized mid-flight cancel kills the isolated worker, cleans the ephemeral workspace on disk
+      (workspace_cleaned=true), and preserves cancel_reason and operator job_canceled event in worker_jobs.json.
+    """
+    import urllib.error
+    import urllib.request
+    import uvicorn
+
+    probe = probe_sandbox_isolation()
+    if not probe.available:
+        pytest.skip(f"kernel unshare -rn isolation unavailable in this runner: {probe.reason}")
+
+    # Slow sandboxed worker that emits its ephemeral workspace path then sleeps for 30s.
+    slow_worker = tmp_path / "slow_isolated_worker.py"
+    slow_worker.write_text(
+        """
+import os, sys, time
+from pathlib import Path
+
+workspace_dir = str(Path(os.environ["STATSMODELS_DATASET_PATH"]).parent.parent)
+sys.stdout.write(f"WORKSPACE_DIR={workspace_dir}\\n")
+sys.stdout.flush()
+time.sleep(30.0)
+""",
+        encoding="utf-8",
+    )
+
+    auth_token = "rwg-live-cancel-token"
+    data_dir = str(tmp_path / "rwg-live-cancel")
+    module, env = _load_gateway_module(
+        data_dir=data_dir,
+        statsmodels_mcp_enabled="true",
+        statsmodels_backend="real",
+        auth_token=auth_token,
+    )
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    base_url = f"http://127.0.0.1:{port}"
+
+    def _http_json(
+        method: str,
+        path: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> tuple[int, Dict[str, Any] | list[Any]]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req_headers = dict(headers or {})
+        if data is not None:
+            req_headers.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                parsed_err = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed_err = {"raw": raw}
+            return exc.code, parsed_err
+
+    patched_registry = {**module.WORKER_REGISTRY, "statsmodels": {**module.WORKER_REGISTRY["statsmodels"], "entrypoint": str(slow_worker)}}
+
+    with mock.patch.dict("os.environ", env), mock.patch.dict(module.WORKER_REGISTRY, patched_registry):
+        config = uvicorn.Config(module.app, host="127.0.0.1", port=port, log_level="warning")
+        server = uvicorn.Server(config)
+        server_thread = threading.Thread(target=server.run, daemon=True)
+        server_thread.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert server.started, "uvicorn failed to start"
+
+            auth_tenant_a = {
+                "Authorization": f"Bearer {auth_token}",
+                "X-Pantheon-Tenant-Id": "tenant-alpha",
+            }
+            auth_tenant_b = {
+                "Authorization": f"Bearer {auth_token}",
+                "X-Pantheon-Tenant-Id": "tenant-beta",
+            }
+
+            def _wait_running_job(seen_ids: set[str]) -> Dict[str, Any]:
+                poll_deadline = time.monotonic() + 5.0
+                while time.monotonic() < poll_deadline:
+                    status_code, listed = _http_json(
+                        "GET",
+                        "/api/research-worker-gateway/jobs?status=running",
+                        headers=auth_tenant_a,
+                        timeout=3.0,
+                    )
+                    assert status_code == 200
+                    assert isinstance(listed, list)
+                    for item in listed:
+                        if item["job_id"] not in seen_ids:
+                            return item
+                    time.sleep(0.05)
+                raise AssertionError("Timed out waiting for running isolated job (event loop may be blocked)")
+
+            def _extract_workspace_dir(stdout_text: Optional[str]) -> Optional[Path]:
+                for line in str(stdout_text or "").splitlines():
+                    if line.startswith("WORKSPACE_DIR="):
+                        return Path(line.split("=", 1)[1].strip())
+                return None
+
+            # --- Case 1: Mid-flight cancel of live HTTP POST /mcp ---
+            mcp_result: Dict[str, Any] = {}
+
+            def _call_mcp() -> None:
+                code, payload = _http_json(
+                    "POST",
+                    "/mcp",
+                    headers=_host_headers(
+                        tenant_id="tenant-alpha",
+                        persona_id="persona-alpha",
+                        run_ref="run-cancel-mcp",
+                        auth_token=auth_token,
+                    ),
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": "cancel-mcp-1",
+                        "method": "tools/call",
+                        "params": {
+                            "name": TOOL_QUANT_DIAGNOSTICS,
+                            "arguments": _governed_cointegrated_args(idempotency_key="idem-live-cancel-mcp"),
+                        },
+                    },
+                    timeout=15.0,
+                )
+                mcp_result["status_code"] = code
+                mcp_result["payload"] = payload
+
+            mcp_thread = threading.Thread(target=_call_mcp, daemon=True)
+            mcp_thread.start()
+
+            running_mcp = _wait_running_job(set())
+            job_id_mcp = running_mcp["job_id"]
+            # Give worker a moment to write its workspace marker line before canceling.
+            time.sleep(0.15)
+
+            # Negative auth & cross-tenant cancel checks while job is actively running.
+            code_no_auth, _ = _http_json(
+                "POST",
+                f"/api/research-worker-gateway/jobs/{job_id_mcp}/cancel",
+                headers={"X-Pantheon-Tenant-Id": "tenant-alpha"},
+                body={"reason": "unauth_cancel"},
+                timeout=3.0,
+            )
+            assert code_no_auth == 401
+            code_bad_auth, _ = _http_json(
+                "POST",
+                f"/api/research-worker-gateway/jobs/{job_id_mcp}/cancel",
+                headers={"Authorization": "Bearer wrong", "X-Pantheon-Tenant-Id": "tenant-alpha"},
+                body={"reason": "bad_auth_cancel"},
+                timeout=3.0,
+            )
+            assert code_bad_auth == 403
+            code_cross_tenant, _ = _http_json(
+                "POST",
+                f"/api/research-worker-gateway/jobs/{job_id_mcp}/cancel",
+                headers=auth_tenant_b,
+                body={"reason": "cross_tenant_cancel"},
+                timeout=3.0,
+            )
+            assert code_cross_tenant == 403
+
+            # Authorized mid-flight cancel must succeed immediately on the live event loop.
+            cancel_started = time.monotonic()
+            code_cancel, cancel_body = _http_json(
+                "POST",
+                f"/api/research-worker-gateway/jobs/{job_id_mcp}/cancel",
+                headers=auth_tenant_a,
+                body={"reason": "operator_midflight_mcp_cancel", "actor_id": "operator-live-1"},
+                timeout=3.0,
+            )
+            assert code_cancel == 200, cancel_body
+            assert time.monotonic() - cancel_started < 3.0
+            assert isinstance(cancel_body, dict)
+            assert cancel_body["status"] == "canceled"
+            assert cancel_body["cancel_reason"] == "operator_midflight_mcp_cancel"
+
+            mcp_thread.join(timeout=6.0)
+            assert not mcp_thread.is_alive(), "/mcp call did not terminate promptly after cancel"
+            assert mcp_result["status_code"] == 200
+            rpc_res = mcp_result["payload"]["result"]
+            assert rpc_res["isError"] is True
+            assert rpc_res["structuredContent"]["status_code"] == 409
+            assert rpc_res["structuredContent"]["reason"] == "worker_canceled"
+            assert rpc_res["structuredContent"]["workspace_cleaned"] is True
+            assert rpc_res["structuredContent"]["cancel_reason"] == "operator_midflight_mcp_cancel"
+
+            # Owner GET readback & /status must preserve cancel_reason, events, and workspace_cleaned=true.
+            code_rb, rb_job = _http_json(
+                "GET",
+                f"/api/research-worker-gateway/jobs/{job_id_mcp}",
+                headers=auth_tenant_a,
+                timeout=3.0,
+            )
+            assert code_rb == 200 and isinstance(rb_job, dict)
+            assert rb_job["status"] == "canceled"
+            assert rb_job["cancel_reason"] == "operator_midflight_mcp_cancel"
+            assert rb_job["workspace_cleaned"] is True
+            ws_mcp = _extract_workspace_dir(rb_job.get("stdout"))
+            if ws_mcp is not None:
+                assert not ws_mcp.exists(), f"ephemeral workspace was not cleaned: {ws_mcp}"
+            ev_types = [e["event_type"] for e in rb_job["events"]]
+            assert ev_types == ["isolated_job_dispatched", "job_canceled", "isolated_worker_canceled"], rb_job["events"]
+            assert rb_job["events"][1]["actor"] == "operator-live-1"
+            assert rb_job["events"][1]["summary"] == "operator_midflight_mcp_cancel"
+            assert [e["sequence_number"] for e in rb_job["events"]] == [1, 2, 3]
+            assert len({e["event_id"] for e in rb_job["events"]}) == 3
+
+            code_st, st_job = _http_json(
+                "GET",
+                f"/api/research-worker-gateway/jobs/{job_id_mcp}/status",
+                headers=auth_tenant_a,
+                timeout=3.0,
+            )
+            assert code_st == 200 and isinstance(st_job, dict)
+            assert st_job["status"] == "canceled"
+            assert st_job["cancel_reason"] == "operator_midflight_mcp_cancel"
+            assert st_job["workspace_cleaned"] is True
+
+            # --- Case 2: Mid-flight cancel of live HTTP POST /api/research-worker-gateway/isolated-jobs ---
+            iso_result: Dict[str, Any] = {}
+
+            def _call_isolated_jobs() -> None:
+                code, payload = _http_json(
+                    "POST",
+                    "/api/research-worker-gateway/isolated-jobs",
+                    headers=_host_headers(
+                        tenant_id="tenant-alpha",
+                        persona_id="persona-alpha",
+                        run_ref="run-cancel-iso",
+                        auth_token=auth_token,
+                    ),
+                    body=_governed_cointegrated_args(idempotency_key="idem-live-cancel-iso"),
+                    timeout=15.0,
+                )
+                iso_result["status_code"] = code
+                iso_result["payload"] = payload
+
+            iso_thread = threading.Thread(target=_call_isolated_jobs, daemon=True)
+            iso_thread.start()
+
+            running_iso = _wait_running_job({job_id_mcp})
+            job_id_iso = running_iso["job_id"]
+            time.sleep(0.15)
+
+            code_cancel_iso, cancel_iso_body = _http_json(
+                "POST",
+                f"/api/research-worker-gateway/jobs/{job_id_iso}/cancel",
+                headers=auth_tenant_a,
+                body={"reason": "operator_midflight_iso_cancel", "actor_id": "operator-live-2"},
+                timeout=3.0,
+            )
+            assert code_cancel_iso == 200 and isinstance(cancel_iso_body, dict)
+            assert cancel_iso_body["cancel_reason"] == "operator_midflight_iso_cancel"
+
+            iso_thread.join(timeout=6.0)
+            assert not iso_thread.is_alive(), "/isolated-jobs call did not terminate promptly after cancel"
+            assert iso_result["status_code"] == 409
+            assert iso_result["payload"]["detail"]["reason"] == "worker_canceled"
+            assert iso_result["payload"]["detail"]["workspace_cleaned"] is True
+            assert iso_result["payload"]["detail"]["cancel_reason"] == "operator_midflight_iso_cancel"
+
+            code_rb2, rb_iso = _http_json(
+                "GET",
+                f"/api/research-worker-gateway/jobs/{job_id_iso}",
+                headers=auth_tenant_a,
+                timeout=3.0,
+            )
+            assert code_rb2 == 200 and isinstance(rb_iso, dict)
+            assert rb_iso["status"] == "canceled"
+            assert rb_iso["cancel_reason"] == "operator_midflight_iso_cancel"
+            assert rb_iso["workspace_cleaned"] is True
+            ws_iso = _extract_workspace_dir(rb_iso.get("stdout"))
+            if ws_iso is not None:
+                assert not ws_iso.exists(), f"ephemeral workspace was not cleaned: {ws_iso}"
+            assert [e["event_type"] for e in rb_iso["events"]] == [
+                "isolated_job_dispatched",
+                "job_canceled",
+                "isolated_worker_canceled",
+            ]
+        finally:
+            server.should_exit = True
+            server_thread.join(timeout=5.0)

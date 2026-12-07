@@ -8249,10 +8249,45 @@ def test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_t
             assert res_a["workspace_cleaned"] is True
             assert res_a["results_summary"]["cointegration"]["cointegrated"] is True
 
-            # Independent owner GET readback over real HTTP for Tenant A succeeds; Tenant B gets 403.
+            # Unauthenticated / wrong-token readback, status, list, and cancel attempts MUST fail closed
+            # with 401/403 even when X-Pantheon-Tenant-Id is spoofed to tenant-a.
+            for method, path, body_bytes in (
+                ("GET", "/api/research-worker-gateway/jobs", None),
+                ("GET", res_a["readback_path"], None),
+                ("GET", f"{res_a['readback_path']}/status", None),
+                ("POST", f"{res_a['readback_path']}/cancel", json.dumps({"reason": "unauth_spoof"}).encode("utf-8")),
+            ):
+                base_hdrs = {"X-Pantheon-Tenant-Id": "tenant-a"}
+                if body_bytes is not None:
+                    base_hdrs["Content-Type"] = "application/json"
+                req_no_auth = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=body_bytes,
+                    headers=base_hdrs,
+                    method=method,
+                )
+                with pytest.raises(urllib.error.HTTPError) as exc_401:
+                    urllib.request.urlopen(req_no_auth, timeout=5)
+                assert exc_401.value.code == 401, (method, path)
+
+                req_wrong_auth = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=body_bytes,
+                    headers={**base_hdrs, "Authorization": "Bearer wrong-rwg-token"},
+                    method=method,
+                )
+                with pytest.raises(urllib.error.HTTPError) as exc_403:
+                    urllib.request.urlopen(req_wrong_auth, timeout=5)
+                assert exc_403.value.code == 403, (method, path)
+
+            # Independent owner GET readback over real HTTP with Bearer token succeeds for Tenant A;
+            # Tenant B with valid Bearer token still gets 403 tenant_isolation_denied.
             req_a = urllib.request.Request(
                 f"http://127.0.0.1:{port}{res_a['readback_path']}",
-                headers={"X-Pantheon-Tenant-Id": "tenant-a"},
+                headers={
+                    "Authorization": f"Bearer {rwg_token}",
+                    "X-Pantheon-Tenant-Id": "tenant-a",
+                },
             )
             with urllib.request.urlopen(req_a, timeout=5) as r_get_a:
                 readback_a = json.loads(r_get_a.read().decode("utf-8"))
@@ -8261,7 +8296,10 @@ def test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_t
 
             req_b_for_a = urllib.request.Request(
                 f"http://127.0.0.1:{port}{res_a['readback_path']}",
-                headers={"X-Pantheon-Tenant-Id": "tenant-b"},
+                headers={
+                    "Authorization": f"Bearer {rwg_token}",
+                    "X-Pantheon-Tenant-Id": "tenant-b",
+                },
             )
             with pytest.raises(urllib.error.HTTPError) as http_exc:
                 urllib.request.urlopen(req_b_for_a, timeout=5)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -739,107 +740,110 @@ def dispatch_isolated_statsmodels_job(
     fingerprint_input = {k: v for k, v in validated_args.items() if k != "idempotency_key"}
     request_digest = _sha256_canonical(fingerprint_input)
     idempotency_key = validated_args.get("idempotency_key")
-    if idempotency_key:
-        existing = _idempotent_match(store.list_jobs(), idempotency_key, tenant_id=tenant_id)
-        if existing is not None:
-            if existing.get("request_digest") != request_digest:
+
+    with store._lock:
+        existing_jobs = store.list_jobs()
+        if idempotency_key:
+            existing = _idempotent_match(existing_jobs, idempotency_key, tenant_id=tenant_id)
+            if existing is not None:
+                if existing.get("request_digest") != request_digest:
+                    raise McpFacadeRefusal(
+                        409,
+                        "idempotency_conflict",
+                        "idempotency_key was already used with different request parameters for this tenant",
+                        extra={"existing_job_id": existing.get("job_id")},
+                    )
+                if str(existing.get("status") or "").lower() == "completed":
+                    return _project_isolated_receipt(existing, idempotent_replay=True)
                 raise McpFacadeRefusal(
                     409,
-                    "idempotency_conflict",
-                    "idempotency_key was already used with different request parameters for this tenant",
-                    extra={"existing_job_id": existing.get("job_id")},
+                    "idempotent_job_not_completed",
+                    f"existing job {existing.get('job_id')} is in status={existing.get('status')}",
+                    extra={"job_id": existing.get("job_id"), "status": existing.get("status")},
                 )
-            if str(existing.get("status") or "").lower() == "completed":
-                return _project_isolated_receipt(existing, idempotent_replay=True)
+
+        active_count = len([j for j in existing_jobs if str(j.get("status") or "").lower() in ACTIVE_STATUSES])
+        if active_count >= MAX_ACTIVE_JOBS:
             raise McpFacadeRefusal(
-                409,
-                "idempotent_job_not_completed",
-                f"existing job {existing.get('job_id')} is in status={existing.get('status')}",
-                extra={"job_id": existing.get("job_id"), "status": existing.get("status")},
+                429,
+                "active_jobs_limit_exceeded",
+                f"active research worker jobs exceed RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS={MAX_ACTIVE_JOBS}",
             )
 
-    active_count = len([j for j in store.list_jobs() if str(j.get("status") or "").lower() in ACTIVE_STATUSES])
-    if active_count >= MAX_ACTIVE_JOBS:
-        raise McpFacadeRefusal(
-            429,
-            "active_jobs_limit_exceeded",
-            f"active research worker jobs exceed RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS={MAX_ACTIVE_JOBS}",
+        timestamp = utc_now()
+        job_id = _next_id("wjob", timestamp, {str(j.get("job_id") or "") for j in existing_jobs})
+        trace_id = str(host_context.trace_id or "").strip() or f"rwg-{job_id}-{uuid.uuid4().hex[:8]}"
+        actor_id = str(host_context.actor_id or "").strip() or f"persona:{persona_id}"
+        limits = _sandbox_limits()
+
+        events: List[Dict[str, Any]] = []
+        start_event = _event(
+            timestamp,
+            "isolated_job_dispatched",
+            f"Isolated statsmodels diagnostics started for tenant={tenant_id} persona={persona_id}",
+            actor_id,
+            job_id,
+            events,
         )
+        events.append(start_event)
 
-    timestamp = utc_now()
-    job_id = _next_id("wjob", timestamp, {str(j.get("job_id") or "") for j in store.list_jobs()})
-    trace_id = str(host_context.trace_id or "").strip() or f"rwg-{job_id}-{uuid.uuid4().hex[:8]}"
-    actor_id = str(host_context.actor_id or "").strip() or f"persona:{persona_id}"
-    limits = _sandbox_limits()
+        input_refs: List[Dict[str, Any]] = [
+            {"type": "governed_dataset", "id": validated_args["source_dataset_ref"]},
+        ]
+        if validated_args.get("snapshot_id"):
+            input_refs.append({"type": "market_snapshot", "id": validated_args["snapshot_id"]})
 
-    events: List[Dict[str, Any]] = []
-    start_event = _event(
-        timestamp,
-        "isolated_job_dispatched",
-        f"Isolated statsmodels diagnostics started for tenant={tenant_id} persona={persona_id}",
-        actor_id,
-        job_id,
-        events,
-    )
-    events.append(start_event)
-
-    input_refs: List[Dict[str, Any]] = [
-        {"type": "governed_dataset", "id": validated_args["source_dataset_ref"]},
-    ]
-    if validated_args.get("snapshot_id"):
-        input_refs.append({"type": "market_snapshot", "id": validated_args["snapshot_id"]})
-
-    job: Dict[str, Any] = {
-        "id": job_id,
-        "job_id": job_id,
-        "worker": "statsmodels",
-        "task_id": None,
-        "run_id": run_ref,
-        "run_ref": run_ref,
-        "tenant_id": tenant_id,
-        "persona_id": persona_id,
-        "session_key": str(host_context.session_key or ""),
-        "governance_decision_id": decision_id,
-        "trace_id": trace_id,
-        "objective": validated_args["purpose"],
-        "requested_mode": "isolated_research",
-        "dispatch_mode": "isolated_sandbox",
-        "status": "running",
-        "production_activation": "disabled",
-        "input_refs": input_refs,
-        "parameters": {
-            "analysis_paths": validated_args["analysis_paths"],
-            "seed": validated_args["seed"],
+        job: Dict[str, Any] = {
+            "id": job_id,
+            "job_id": job_id,
+            "worker": "statsmodels",
+            "task_id": None,
+            "run_id": run_ref,
+            "run_ref": run_ref,
+            "tenant_id": tenant_id,
+            "persona_id": persona_id,
+            "session_key": str(host_context.session_key or ""),
+            "governance_decision_id": decision_id,
+            "trace_id": trace_id,
+            "objective": validated_args["purpose"],
+            "requested_mode": "isolated_research",
+            "dispatch_mode": "isolated_sandbox",
+            "status": "running",
+            "production_activation": "disabled",
+            "input_refs": input_refs,
+            "parameters": {
+                "analysis_paths": validated_args["analysis_paths"],
+                "seed": validated_args["seed"],
+                "source_dataset_ref": validated_args["source_dataset_ref"],
+                "dataset_manifest_digest": validated_args.get("dataset_manifest_digest"),
+                "snapshot_id": validated_args.get("snapshot_id"),
+                "as_of": validated_args.get("as_of"),
+            },
             "source_dataset_ref": validated_args["source_dataset_ref"],
             "dataset_manifest_digest": validated_args.get("dataset_manifest_digest"),
             "snapshot_id": validated_args.get("snapshot_id"),
             "as_of": validated_args.get("as_of"),
-        },
-        "source_dataset_ref": validated_args["source_dataset_ref"],
-        "dataset_manifest_digest": validated_args.get("dataset_manifest_digest"),
-        "snapshot_id": validated_args.get("snapshot_id"),
-        "as_of": validated_args.get("as_of"),
-        "seed": validated_args["seed"],
-        "request_digest": request_digest,
-        "output_refs": [],
-        "stdout": None,
-        "stderr": None,
-        "exit_code": None,
-        "real_backend": False,
-        "stub": False,
-        "workspace_cleaned": False,
-        "sandbox_limits": limits.to_dict(),
-        "sandbox_isolation": readiness["isolation"],
-        "created_by": actor_id,
-        "created_at": timestamp,
-        "updated_at": timestamp,
-        "idempotency_key": idempotency_key,
-        "rejection": None,
-        "cancel_reason": None,
-        "events": events,
-    }
-    store.put_job(job)
-    store.append_event(start_event)
+            "seed": validated_args["seed"],
+            "request_digest": request_digest,
+            "output_refs": [],
+            "stdout": None,
+            "stderr": None,
+            "exit_code": None,
+            "real_backend": False,
+            "stub": False,
+            "workspace_cleaned": False,
+            "sandbox_limits": limits.to_dict(),
+            "sandbox_isolation": readiness["isolation"],
+            "created_by": actor_id,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+            "idempotency_key": idempotency_key,
+            "rejection": None,
+            "cancel_reason": None,
+            "events": events,
+        }
+        store.put_job(job)
+        store.append_event(start_event)
 
     dataset_payload: Dict[str, Any] = {
         "price_series": validated_args["price_series"],
@@ -865,6 +869,58 @@ def dispatch_isolated_statsmodels_job(
         current = store.get_job(job_id)
         return str((current or {}).get("status") or "").lower() in {"canceled", "cancel_requested"}
 
+    def _commit_job_transition(
+        *,
+        fields: Dict[str, Any],
+        event_type: str,
+        event_summary: str,
+        event_timestamp: str,
+        event_actor: str = "system",
+        default_cancel_reason: Optional[str] = None,
+        fallback_event_type_when_canceled: Optional[str] = None,
+    ) -> tuple[Dict[str, Any], bool]:
+        appended_event: Dict[str, Any] = {}
+        already_canceled = [False]
+
+        def _mutate(current: Dict[str, Any]) -> Dict[str, Any]:
+            current_events = list(current.get("events") or [])
+            was_canceled = str(current.get("status") or "").lower() == "canceled"
+            existing_cancel_reason = current.get("cancel_reason")
+            already_canceled[0] = was_canceled
+
+            merged = dict(current)
+            merged.update(fields)
+
+            if existing_cancel_reason:
+                merged["cancel_reason"] = existing_cancel_reason
+            elif default_cancel_reason and not merged.get("cancel_reason"):
+                merged["cancel_reason"] = default_cancel_reason
+
+            effective_event_type = event_type
+            if was_canceled:
+                merged["status"] = "canceled"
+                if fallback_event_type_when_canceled:
+                    effective_event_type = fallback_event_type_when_canceled
+
+            new_event = _event(
+                event_timestamp,
+                effective_event_type,
+                event_summary,
+                event_actor,
+                job_id,
+                current_events,
+            )
+            appended_event.clear()
+            appended_event.update(new_event)
+            merged["events"] = current_events + [new_event]
+            return merged
+
+        updated = store.update_job(job_id, _mutate)
+        if updated is None:
+            raise RuntimeError(f"isolated job {job_id} missing from store")
+        store.append_event(appended_event)
+        return updated, already_canceled[0]
+
     try:
         exec_result = execute_isolated_worker(
             entrypoint=entrypoint_abs,
@@ -884,65 +940,83 @@ def dispatch_isolated_statsmodels_job(
         )
     except SandboxUnavailableError as exc:
         failed_at = utc_now()
-        job["status"] = "failed"
-        job["updated_at"] = failed_at
-        job["error_code"] = exc.code
-        job["stderr"] = exc.detail
-        fail_event = _event(failed_at, "job_failed", exc.detail, "system", job_id, events)
-        job["events"] = events + [fail_event]
-        store.put_job(job)
-        store.append_event(fail_event)
+        _commit_job_transition(
+            fields={
+                "status": "failed",
+                "updated_at": failed_at,
+                "error_code": exc.code,
+                "stderr": exc.detail,
+            },
+            event_type="job_failed",
+            event_summary=exc.detail,
+            event_timestamp=failed_at,
+        )
         raise McpFacadeRefusal(503, exc.code, exc.detail, extra={"job_id": job_id}) from exc
 
     completed_at = utc_now()
-    job["stdout"] = exec_result.stdout
-    job["stderr"] = exec_result.stderr
-    job["exit_code"] = exec_result.exit_code
-    job["duration_ms"] = exec_result.duration_ms
-    job["workspace_cleaned"] = exec_result.workspace_cleaned
-    job["sandbox_limits"] = exec_result.limits
-    job["sandbox_isolation"] = exec_result.isolation
-    job["updated_at"] = completed_at
+    exec_fields: Dict[str, Any] = {
+        "stdout": exec_result.stdout,
+        "stderr": exec_result.stderr,
+        "exit_code": exec_result.exit_code,
+        "duration_ms": exec_result.duration_ms,
+        "workspace_cleaned": exec_result.workspace_cleaned,
+        "sandbox_limits": exec_result.limits,
+        "sandbox_isolation": exec_result.isolation,
+        "updated_at": completed_at,
+    }
 
     if exec_result.outcome != "completed":
-        job["status"] = "canceled" if exec_result.outcome == "canceled" else "failed"
-        job["error_code"] = exec_result.error_code or "worker_execution_failed"
-        fail_event = _event(
-            completed_at,
-            "job_canceled" if exec_result.outcome == "canceled" else "job_failed",
-            exec_result.error_detail or f"outcome={exec_result.outcome}",
-            "system",
-            job_id,
-            events,
+        is_cancel = exec_result.outcome == "canceled"
+        updated_job, was_canceled = _commit_job_transition(
+            fields={
+                **exec_fields,
+                "status": "canceled" if is_cancel else "failed",
+                "error_code": exec_result.error_code or "worker_execution_failed",
+            },
+            event_type="job_canceled" if is_cancel else "job_failed",
+            fallback_event_type_when_canceled="isolated_worker_canceled" if is_cancel else None,
+            event_summary=(
+                f"{exec_result.error_detail or f'outcome={exec_result.outcome}'} "
+                f"(workspace_cleaned={exec_result.workspace_cleaned})"
+            ),
+            event_timestamp=completed_at,
+            default_cancel_reason=(exec_result.error_detail or "worker_canceled") if is_cancel else None,
         )
-        job["events"] = events + [fail_event]
-        store.put_job(job)
-        store.append_event(fail_event)
         status_map = {
             "timeout": 504,
             "output_limit_exceeded": 422,
             "canceled": 409,
         }
+        effective_outcome = "canceled" if (is_cancel or was_canceled) else exec_result.outcome
         raise McpFacadeRefusal(
-            status_map.get(exec_result.outcome, 502),
-            exec_result.error_code or "worker_execution_failed",
+            status_map.get(effective_outcome, 502),
+            exec_result.error_code or ("worker_canceled" if was_canceled else "worker_execution_failed"),
             exec_result.error_detail or f"isolated worker failed (exit_code={exec_result.exit_code})",
             extra={
                 "job_id": job_id,
                 "workspace_cleaned": exec_result.workspace_cleaned,
                 "duration_ms": exec_result.duration_ms,
+                **(
+                    {"cancel_reason": updated_job.get("cancel_reason")}
+                    if updated_job.get("cancel_reason")
+                    else {}
+                ),
             },
         )
 
     try:
         parsed = json.loads(exec_result.stdout)
     except json.JSONDecodeError as exc:
-        job["status"] = "failed"
-        job["error_code"] = "worker_invalid_output"
-        fail_event = _event(completed_at, "job_failed", "worker stdout was not valid JSON", "system", job_id, events)
-        job["events"] = events + [fail_event]
-        store.put_job(job)
-        store.append_event(fail_event)
+        _commit_job_transition(
+            fields={
+                **exec_fields,
+                "status": "failed",
+                "error_code": "worker_invalid_output",
+            },
+            event_type="job_failed",
+            event_summary="worker stdout was not valid JSON",
+            event_timestamp=completed_at,
+        )
         raise McpFacadeRefusal(502, "worker_invalid_output", "isolated worker returned non-JSON output") from exc
 
     if (
@@ -954,74 +1028,96 @@ def dispatch_isolated_statsmodels_job(
         or (parsed.get("governance") or {}).get("direct_live_influence") is not False
         or not str(parsed.get("result_digest") or "").startswith("sha256:")
     ):
-        job["status"] = "failed"
-        job["error_code"] = "worker_contract_violation"
-        fail_event = _event(
-            completed_at,
-            "job_failed",
-            "worker output failed real-backend/draft-only governance check",
-            "system",
-            job_id,
-            events,
+        _commit_job_transition(
+            fields={
+                **exec_fields,
+                "status": "failed",
+                "error_code": "worker_contract_violation",
+            },
+            event_type="job_failed",
+            event_summary="worker output failed real-backend/draft-only governance check",
+            event_timestamp=completed_at,
         )
-        job["events"] = events + [fail_event]
-        store.put_job(job)
-        store.append_event(fail_event)
         raise McpFacadeRefusal(
             502,
             "worker_contract_violation",
             "isolated worker output failed real-backend or draft-only governance verification",
         )
 
-    output_id = _next_id("wgout", completed_at, {str(o.get("output_id") or "") for o in store.list_outputs()})
-    output_record = store.put_output(
-        {
-            "id": output_id,
-            "output_id": output_id,
-            "job_id": job_id,
-            "tenant_id": tenant_id,
-            "output_type": "isolated_statsmodels_diagnostics",
-            "storage_ref": f"research-worker-gateway://jobs/{job_id}",
-            "artifact_id": parsed.get("artifact_id"),
-            "result_digest": parsed.get("result_digest"),
-            "summary": f"Isolated real statsmodels diagnostics ({parsed.get('analysis_path')}).",
-            "created_at": completed_at,
-        }
-    )
+    with store._lock:
+        current_before_output = store.get_job(job_id)
+        if current_before_output and str(current_before_output.get("status") or "").lower() == "canceled":
+            updated_canceled, _ = _commit_job_transition(
+                fields={
+                    **exec_fields,
+                    "status": "canceled",
+                    "error_code": "worker_canceled",
+                },
+                event_type="isolated_worker_canceled",
+                event_summary=(
+                    f"Isolated worker finished after cancel was recorded "
+                    f"(workspace_cleaned={exec_result.workspace_cleaned})"
+                ),
+                event_timestamp=completed_at,
+            )
+            raise McpFacadeRefusal(
+                409,
+                "worker_canceled",
+                "isolated worker job was canceled before completion could be committed",
+                extra={
+                    "job_id": job_id,
+                    "workspace_cleaned": exec_result.workspace_cleaned,
+                    "duration_ms": exec_result.duration_ms,
+                    **(
+                        {"cancel_reason": updated_canceled.get("cancel_reason")}
+                        if updated_canceled.get("cancel_reason")
+                        else {}
+                    ),
+                },
+            )
 
-    job.update(
-        {
-            "status": "completed",
-            "backend": parsed.get("backend") or "statsmodels_real",
-            "real_backend": True,
-            "stub": False,
-            "artifact_id": parsed.get("artifact_id"),
-            "artifact_family": parsed.get("artifact_family"),
-            "artifact_state": parsed.get("artifact_state"),
-            "deployment_stage": parsed.get("deployment_stage"),
-            "analysis_path": parsed.get("analysis_path"),
-            "input_digest": parsed.get("input_digest"),
-            "result_digest": parsed.get("result_digest"),
-            "code_digest": parsed.get("code_digest"),
-            "env_digest": parsed.get("env_digest"),
-            "versions": parsed.get("versions") or {},
-            "results_summary": parsed.get("results_summary") or {},
-            "governance": parsed.get("governance") or {},
-            "output_refs": [{"output_id": output_record["output_id"], "output_type": output_record["output_type"]}],
-        }
-    )
-    done_event = _event(
-        completed_at,
-        "job_completed",
-        f"Isolated statsmodels diagnostics completed (artifact_id={parsed.get('artifact_id')})",
-        "system",
-        job_id,
-        events,
-    )
-    job["events"] = events + [done_event]
-    store.put_job(job)
-    store.append_event(done_event)
-    return _project_isolated_receipt(job, idempotent_replay=False)
+        output_id = _next_id("wgout", completed_at, {str(o.get("output_id") or "") for o in store.list_outputs()})
+        output_record = store.put_output(
+            {
+                "id": output_id,
+                "output_id": output_id,
+                "job_id": job_id,
+                "tenant_id": tenant_id,
+                "output_type": "isolated_statsmodels_diagnostics",
+                "storage_ref": f"research-worker-gateway://jobs/{job_id}",
+                "artifact_id": parsed.get("artifact_id"),
+                "result_digest": parsed.get("result_digest"),
+                "summary": f"Isolated real statsmodels diagnostics ({parsed.get('analysis_path')}).",
+                "created_at": completed_at,
+            }
+        )
+
+        updated_job, _ = _commit_job_transition(
+            fields={
+                **exec_fields,
+                "status": "completed",
+                "backend": parsed.get("backend") or "statsmodels_real",
+                "real_backend": True,
+                "stub": False,
+                "artifact_id": parsed.get("artifact_id"),
+                "artifact_family": parsed.get("artifact_family"),
+                "artifact_state": parsed.get("artifact_state"),
+                "deployment_stage": parsed.get("deployment_stage"),
+                "analysis_path": parsed.get("analysis_path"),
+                "input_digest": parsed.get("input_digest"),
+                "result_digest": parsed.get("result_digest"),
+                "code_digest": parsed.get("code_digest"),
+                "env_digest": parsed.get("env_digest"),
+                "versions": parsed.get("versions") or {},
+                "results_summary": parsed.get("results_summary") or {},
+                "governance": parsed.get("governance") or {},
+                "output_refs": [{"output_id": output_record["output_id"], "output_type": output_record["output_type"]}],
+            },
+            event_type="job_completed",
+            event_summary=f"Isolated statsmodels diagnostics completed (artifact_id={parsed.get('artifact_id')})",
+            event_timestamp=completed_at,
+        )
+    return _project_isolated_receipt(updated_job, idempotent_replay=False)
 
 
 mcp_facade = ResearchWorkerMcpFacade(
@@ -1092,7 +1188,7 @@ async def mcp_jsonrpc_endpoint(
         x_pantheon_trace_id=x_pantheon_trace_id,
         x_pantheon_actor_id=x_pantheon_actor_id,
     )
-    resp = mcp_facade.handle_jsonrpc(payload, host_context=host_ctx)
+    resp = await asyncio.to_thread(mcp_facade.handle_jsonrpc, payload, host_context=host_ctx)
     if resp is None:
         return JSONResponse(status_code=202, content={"acknowledged": True})
     return JSONResponse(status_code=200, content=resp)
@@ -1130,7 +1226,7 @@ async def create_isolated_job(
         raise HTTPException(status_code=403, detail="host_context_required")
     try:
         validated = validate_diagnostics_arguments(raw_body)
-        return dispatch_isolated_statsmodels_job(validated, host_ctx)
+        return await asyncio.to_thread(dispatch_isolated_statsmodels_job, validated, host_ctx)
     except McpFacadeRefusal as refusal:
         raise HTTPException(
             status_code=refusal.status_code,
@@ -1154,8 +1250,10 @@ def list_jobs(
     task_id: Optional[str] = Query(default=None),
     run_id: Optional[str] = Query(default=None),
     tenant_id: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
     x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
 ) -> List[Dict[str, Any]]:
+    _verify_internal_auth(authorization)
     caller_tenant = str(x_pantheon_tenant_id or "").strip()
     query_tenant = str(tenant_id or "").strip()
     if caller_tenant and query_tenant and caller_tenant != query_tenant:
@@ -1182,8 +1280,10 @@ def list_jobs(
 @app.get("/api/research-worker-gateway/jobs/{job_id}")
 def get_job(
     job_id: str,
+    authorization: Optional[str] = Header(default=None),
     x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
 ) -> Dict[str, Any]:
+    _verify_internal_auth(authorization)
     job = store.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="research worker gateway job not found")
@@ -1194,9 +1294,10 @@ def get_job(
 @app.get("/api/research-worker-gateway/jobs/{job_id}/status")
 def get_job_status(
     job_id: str,
+    authorization: Optional[str] = Header(default=None),
     x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
 ) -> Dict[str, Any]:
-    job = get_job(job_id, x_pantheon_tenant_id=x_pantheon_tenant_id)
+    job = get_job(job_id, authorization=authorization, x_pantheon_tenant_id=x_pantheon_tenant_id)
     payload: Dict[str, Any] = {
         "job_id": job["job_id"],
         "worker": job["worker"],
@@ -1234,19 +1335,30 @@ def get_job_status(
 def cancel_job(
     job_id: str,
     body: CancelJobBody,
+    authorization: Optional[str] = Header(default=None),
     x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
 ) -> Dict[str, Any]:
-    job = get_job(job_id, x_pantheon_tenant_id=x_pantheon_tenant_id)
-    status = str(job.get("status") or "").lower()
-    if status in TERMINAL_STATUSES:
-        return job
+    _verify_internal_auth(authorization)
     timestamp = body.canceled_at or utc_now()
-    events = list(job.get("events") or [])
-    events.append(_event(timestamp, "job_canceled", body.reason, body.actor_id, job_id, events))
-    job["status"] = "canceled"
-    job["updated_at"] = timestamp
-    job["cancel_reason"] = body.reason
-    job["events"] = events
-    store.put_job(job)
-    store.append_event(events[-1])
-    return job
+    cancel_events: List[Dict[str, Any]] = []
+
+    def _mutate(current: Dict[str, Any]) -> Dict[str, Any]:
+        _enforce_job_tenant_access(current, x_pantheon_tenant_id)
+        status = str(current.get("status") or "").lower()
+        if status in TERMINAL_STATUSES:
+            return current
+        events = list(current.get("events") or [])
+        cancel_event = _event(timestamp, "job_canceled", body.reason, body.actor_id, job_id, events)
+        cancel_events.append(cancel_event)
+        current["status"] = "canceled"
+        current["updated_at"] = timestamp
+        current["cancel_reason"] = body.reason
+        current["events"] = events + [cancel_event]
+        return current
+
+    updated = store.update_job(job_id, _mutate)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="research worker gateway job not found")
+    for event in cancel_events:
+        store.append_event(event)
+    return updated
