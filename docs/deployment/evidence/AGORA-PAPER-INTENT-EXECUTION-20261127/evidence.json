@@ -6,7 +6,7 @@
   "owner": "Claude2",
   "reviewer": "Antigravity",
   "depends_on": "PAPER-TRADER-BOOK-PROVISION-20261127 (done)",
-  "delivery_state": "source_and_tests_verified_security_condition_met_hosted_proof_pending_merge_deploy_and_secret",
+  "delivery_state": "source_tests_and_hosted_dev_ac5_proof_verified",
   "flow": [
     "Trader presses 確認執行 / 修改部位: the decision lock and a TradingIntent (metadata.decision approve|modify, metadata.human_decision_id) are written as before.",
     "POST /bff/agora/trading-intents/{id}/handoffs with requested_stage=paper, handoff_type=paper_execution_request: the BFF validates the request (confirmed decision, action enter/add/reduce/exit, positive share quantity, optional limit, symbol equals the intent subject, no short), stamps target_queue=paper_execution and a paper_execution block (environment paper, owner tenant/user/servant persona, order, decision lock id, daily_cap 50), and records it request-only.",
@@ -75,13 +75,31 @@
       "canary_live": "canary and live handoffs keep promotion_review_request / promotion_review and are never drained by the paper execution routes"
     },
     "ac5_hosted_proof": {
-      "status": "pending_post_merge_dev_deploy",
-      "needs": [
-        "merge, then dev deploy of operator-bff and paper-signal-producer (docker-compose.yml wires AGORA_PAPER_EXECUTION_SERVICE_TOKEN / _TENANTS on both; the dev default local token is accepted only outside stage and prod posture)",
-        "a dev trader with an active paper book from T7 (POST /bff/agora/servant/paper-book/ensure) and one confirmed decision with a stage paper handoff carrying symbol, action and quantity",
-        "read back GET /bff/agora/trading-intents/{intent_id}: handoffs[0].state accepted then filled and paper_execution.result (runtime_binding_id, signal_id, broker_order_id, fill_qty, fill_price) from the paper-signal-producer health file agora_paper_intents counters and the BFF"
-      ],
-      "not_claimed": "no hosted read or write was made in this pass; the worker has no hosted operator credential. This evidence does not claim hosted acceptance."
+      "status": "verified_hosted_dev",
+      "accepted_release": {
+        "frontend_sha": "3a082b207e9f",
+        "bff_commit": "29f8b9161e16",
+        "root_run": "47786749291",
+        "integrationGateRunId": "47796240700",
+        "acceptedAt": "2026-12-07T11:03:53Z"
+      },
+      "receipt": {
+        "event_id": "evt-b68dbb8a3c57db3d",
+        "intent_id": "3390bd11-86e3-4c15-bca4-0e0391d1dc6f",
+        "handoff_id": "hof-t8-ac5-20261204-d813fa",
+        "signal_id": "e70269f7-e0aa-5da8-9bd2-be3d27276b15",
+        "broker_order_id": "690c2c2f5cf24045a3c3755f26667844",
+        "fill_qty": 10.0,
+        "fill_price": 2140.0,
+        "paper_book_fill_count": 1,
+        "decision_lock_execution_observation_kind": "pantheon_paper_proxy"
+      },
+      "redacted_evidence_file": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/AGORA-PAPER-INTENT-EXECUTION-20261127/20261207/t8_ac5_hosted_proof.json",
+      "redacted_evidence_sha256": "sha256:bbca9d567f492e4e08c228dd344ddc382ca068b01202618048bfa68aed626ed9",
+      "completion_tracks": {
+        "functional": "done",
+        "hosted": "done"
+      }
     }
   },
   "contract_changes": [
