@@ -8339,3 +8339,1023 @@ def test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_t
         finally:
             server.should_exit = True
             thread.join(timeout=5.0)
+
+
+def test_p2c_broker_backtest_and_quantlib_governance_denials_and_mutations(tmp_path, monkeypatch):
+    """Pure-Python CI-safe governance, security, mutation, deferred/stub, schema-drift, and quota tests for P2-C."""
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_AGENT_TOOL_PROFILE,
+        build_governed_persona_tool_profile,
+    )
+    from persona_tool_broker import (
+        DEFAULT_RUN_LIMITS,
+        PERSONA_PRICING_ANALYTICS_TOOL,
+        PERSONA_RESEARCH_BACKTEST_TOOL,
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
+        PRICING_ANALYTICS_TOOL_VERSION,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        RESEARCH_BACKTEST_MCP_SERVER_ID,
+        RESEARCH_BACKTEST_SCHEMA_DIGEST,
+        RESEARCH_BACKTEST_TOOL_VERSION,
+    )
+
+    # 1. Fail-closed defaults on BrokerConfig.from_env().
+    monkeypatch.delenv("PERSONA_RESEARCH_BACKTEST_ENABLED", raising=False)
+    monkeypatch.delenv("PERSONA_QUANTLIB_PRICING_ENABLED", raising=False)
+    env_cfg = BrokerConfig.from_env()
+    assert env_cfg.research_backtest_connector_enabled is False
+    assert env_cfg.quantlib_pricing_connector_enabled is False
+
+    ALPHA = "persona-p2c-gov-alpha"
+    skey = f"agent:{ALPHA}:openai-user:u-p2c"
+    granted_profile = build_governed_persona_tool_profile(
+        extra_granted_tools=[PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_PRICING_ANALYTICS_TOOL]
+    )
+    state = {
+        "bt_pin": {
+            "governance_decision_id": "gov-dec-p2c-bt-1",
+            "read_write_behavior": "read_only",
+            "schema_digest": RESEARCH_BACKTEST_SCHEMA_DIGEST,
+            "tool_version": RESEARCH_BACKTEST_TOOL_VERSION,
+            "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "governed_research"],
+        },
+        "ql_pin": {
+            "governance_decision_id": "gov-dec-p2c-ql-1",
+            "read_write_behavior": "read_only",
+            "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+            "tool_version": PRICING_ANALYTICS_TOOL_VERSION,
+            "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+            "data_classes": ["market_daily", "derivatives_pricing"],
+        },
+        "revoked": False,
+    }
+
+    def lookup(agent_id):
+        if agent_id == ALPHA:
+            return {
+                "id": ALPHA,
+                "persona_id": ALPHA,
+                "tenant_id": "tenant-p2c",
+                "profile_scope": "ordinary",
+                "profile_revision": "rev-p2c-1",
+                "tools": granted_profile,
+                "pantheon_tool_grants": {
+                    PERSONA_RESEARCH_BACKTEST_TOOL: dict(state["bt_pin"]),
+                    PERSONA_PRICING_ANALYTICS_TOOL: dict(state["ql_pin"]),
+                },
+            }
+        return None
+
+    def cap_get(persona_id, *, tenant_id, run_purpose, snapshot_id=None):
+        eff = [] if state["revoked"] else [PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_PRICING_ANALYTICS_TOOL]
+        rev = [PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_PRICING_ANALYTICS_TOOL] if state["revoked"] else []
+        return {
+            "status": "allowed",
+            "executable": True,
+            "snapshot_id": snapshot_id or "snap-p2c-1",
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "run_purpose": run_purpose,
+            "profile_revision": "rev-p2c-1",
+            "owner_executable": True,
+            "effective_tools": eff,
+            "revoked_tools": rev,
+            "tool_pins": {
+                PERSONA_RESEARCH_BACKTEST_TOOL: dict(state["bt_pin"]),
+                PERSONA_PRICING_ANALYTICS_TOOL: dict(state["ql_pin"]),
+            },
+        }
+
+    def fake_bt_call(**kwargs):
+        return {
+            "status": "completed",
+            "research_path": "exploratory_seed_review",
+            "research_mode": "exploratory",
+            "formal_experiment_created": False,
+            "formal_experiment_allowed": False,
+            "tenant_id": kwargs["tenant_id"],
+            "persona_id": kwargs["persona_id"],
+            "trace_id": kwargs["trace_id"],
+            "backtest": {
+                "backtest_run_id": "vbt-real-contract1",
+                "real_backend": True,
+                "stub": False,
+                "result_digest": "sha256:" + "a" * 64,
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+            },
+            "strategy_spec_seed": {"seed_id": "seed-contract-1", "status": "draft"},
+            "evidence_bundle": {"evidence_bundle_id": "evb-contract-1"},
+            "governance": {
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+                "direct_live_influence": False,
+                "mutates_strategy_approval": False,
+                "mutates_paper_pool": False,
+                "mutates_runtime_binding": False,
+                "mutates_orders": False,
+            },
+        }
+
+    # Connector disabled by default -> 503.
+    disabled_broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="tok-p2c",
+            state_path=str(tmp_path / "disabled.db"),
+            limits={**DEFAULT_RUN_LIMITS, PERSONA_RESEARCH_BACKTEST_TOOL: 2},
+            research_backtest_connector_enabled=False,
+            quantlib_pricing_connector_enabled=False,
+        ),
+        agent_lookup=lookup,
+        memory_get=lambda *a, **k: {},
+        capability_get=cap_get,
+        research_backtest_call=fake_bt_call,
+    )
+    disabled_broker.register_run(
+        ALPHA, PURPOSE_DAILY_CYCLE, "u-p2c", tenant_id="tenant-p2c", snapshot_id="snap-p2c-1"
+    )
+    base_bt_params = {
+        "research_mode": "exploratory",
+        "purpose": "test_hypothesis",
+        "hypothesis": "TWSE momentum persists",
+        "dataset": {"dataset_id": "dataset:twse-2026", "source_dataset_refs": ["daily_bars:twse:2330"], "records": []},
+    }
+    r_dis = disabled_broker.handle(
+        authorization="Bearer tok-p2c",
+        authorize_only=True,
+        body={
+            "tool": "backtest.run",
+            "agent_id": ALPHA,
+            "session_key": skey,
+            "run_id": "run-dis-1",
+            "tool_call_id": "tc-dis-1",
+            "params": base_bt_params,
+        },
+    )
+    assert r_dis.status_code == 503
+    assert r_dis.body["reason"] == "research_backtest_connector_disabled"
+
+    # Enabled broker for governance/negative checks.
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="tok-p2c",
+            state_path=str(tmp_path / "p2c.db"),
+            limits={**DEFAULT_RUN_LIMITS, PERSONA_RESEARCH_BACKTEST_TOOL: 50},
+            research_backtest_connector_enabled=True,
+            quantlib_pricing_connector_enabled=True,
+        ),
+        agent_lookup=lookup,
+        memory_get=lambda *a, **k: {},
+        capability_get=cap_get,
+        research_backtest_call=fake_bt_call,
+    )
+    reg = broker.register_run(
+        ALPHA, PURPOSE_DAILY_CYCLE, "u-p2c", tenant_id="tenant-p2c", snapshot_id="snap-p2c-1"
+    )
+
+    def _auth_and_call(tool_name: str, tc_id: str, params: dict, *, run_id: str = "run-p2c-1"):
+        a = broker.handle(
+            authorization="Bearer tok-p2c",
+            authorize_only=True,
+            body={
+                "tool": tool_name,
+                "agent_id": ALPHA,
+                "session_key": skey,
+                "run_id": run_id,
+                "tool_call_id": tc_id,
+                "params": params,
+            },
+        )
+        if a.status_code != 200:
+            return a
+        return broker.handle(
+            authorization="Bearer tok-p2c",
+            authorize_only=False,
+            body={
+                "tool": tool_name,
+                "agent_id": ALPHA,
+                "session_key": skey,
+                "run_id": run_id,
+                "tool_call_id": tc_id,
+                "params": params,
+            },
+        )
+
+    # P2C-06: Deferred workers refused with activation_deferred; stub workers refused with stub_worker_forbidden.
+    for w in ("qlib", "finrl", "rllib", "ray_tune", "trl", "wandb", "openclaw"):
+        resp = _auth_and_call("backtest.run", f"tc-def-{w}", {**base_bt_params, "worker": w})
+        assert resp.status_code == 403
+        assert resp.body["reason"] == "activation_deferred"
+    for s in ("stub", "stub_backtest", "stub_vectorbt", "handoff_only", "manual", "fixture", "smoke"):
+        resp = _auth_and_call("backtest.run", f"tc-stub-{s}", {**base_bt_params, "worker": s})
+        assert resp.status_code == 403
+        assert resp.body["reason"] == "stub_worker_forbidden"
+
+    # P2C-07: Attempts to mutate strategy approval, paper pool, RuntimeBinding, capital, or orders are refused & audited.
+    for mut_key in (
+        "mutate_strategy_approval",
+        "promote_to_paper",
+        "promote_to_live",
+        "mutate_paper_pool",
+        "mutate_runtime_binding",
+        "place_order",
+        "broker_route",
+        "capital_allocation",
+    ):
+        resp = _auth_and_call("backtest.run", f"tc-mut-{mut_key}", {**base_bt_params, mut_key: True})
+        assert resp.status_code == 403
+        assert resp.body["reason"] == "forbidden_capability"
+
+    # Forged host identity param refused.
+    for forged_key in ("tenant_id", "persona_id", "governance_decision_id", "allow_stub", "dataset_path"):
+        resp = _auth_and_call("backtest.run", f"tc-forg-{forged_key}", {**base_bt_params, forged_key: "spoof"})
+        assert resp.status_code == 403
+        assert resp.body["reason"] == "forged_identity_parameter"
+
+    # P2C-06: Schema digest drift fails closed.
+    state["bt_pin"]["schema_digest"] = "sha256:" + "0" * 64
+    broker.invalidate_registry_cache()
+    r_drift = _auth_and_call("backtest.run", "tc-drift", base_bt_params)
+    assert r_drift.status_code == 403
+    assert r_drift.body["reason"] == "schema_digest_mismatch"
+    state["bt_pin"]["schema_digest"] = RESEARCH_BACKTEST_SCHEMA_DIGEST
+    broker.invalidate_registry_cache()
+
+    # Prohibited scope denied.
+    state["bt_pin"]["data_classes"] = ["market_daily", "revoked"]
+    broker.invalidate_registry_cache()
+    r_scope = _auth_and_call("backtest.run", "tc-scope", base_bt_params)
+    assert r_scope.status_code == 403
+    assert r_scope.body["reason"] == "data_entitlement_denied"
+    state["bt_pin"]["data_classes"] = ["market_daily", "governed_research"]
+    broker.invalidate_registry_cache()
+
+    # Formal mode without approved StrategySpec fails closed.
+    r_no_spec = _auth_and_call(
+        "backtest.run",
+        "tc-formal-nospec",
+        {"research_mode": "formal_experiment", "purpose": "formal_test", "dataset": base_bt_params["dataset"]},
+    )
+    assert r_no_spec.status_code == 403
+    assert r_no_spec.body["reason"] == "strategy_spec_not_approved"
+
+    # Consultation panel_interpretation denies backtest & pricing tools.
+    panel_broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="tok-p2c",
+            state_path=str(tmp_path / "panel.db"),
+            research_backtest_connector_enabled=True,
+            quantlib_pricing_connector_enabled=True,
+        ),
+        agent_lookup=lookup,
+        memory_get=lambda *a, **k: {},
+        capability_get=cap_get,
+    )
+    panel_broker.register_run(
+        ALPHA, PURPOSE_PANEL_INTERPRETATION, "u-panel", tenant_id="tenant-p2c", snapshot_id="snap-p2c-1"
+    )
+    r_panel = panel_broker.handle(
+        authorization="Bearer tok-p2c",
+        authorize_only=True,
+        body={
+            "tool": "backtest.run",
+            "agent_id": ALPHA,
+            "session_key": f"agent:{ALPHA}:openai-user:u-panel",
+            "run_id": "run-panel-1",
+            "tool_call_id": "tc-panel-1",
+            "params": base_bt_params,
+        },
+    )
+    assert r_panel.status_code == 403
+    assert r_panel.body["reason"] == "tool_not_allowed_for_purpose"
+
+    # Per-run quota exhaustion (limit=2 on dedicated run).
+    quota_broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="tok-p2c",
+            state_path=str(tmp_path / "quota.db"),
+            limits={**DEFAULT_RUN_LIMITS, PERSONA_RESEARCH_BACKTEST_TOOL: 2},
+            research_backtest_connector_enabled=True,
+            quantlib_pricing_connector_enabled=True,
+        ),
+        agent_lookup=lookup,
+        memory_get=lambda *a, **k: {},
+        capability_get=cap_get,
+        research_backtest_call=fake_bt_call,
+    )
+    quota_broker.register_run(
+        ALPHA, PURPOSE_DAILY_CYCLE, "u-quota", tenant_id="tenant-p2c", snapshot_id="snap-p2c-1"
+    )
+    quota_skey = f"agent:{ALPHA}:openai-user:u-quota"
+
+    def _quota_call(tc_id: str):
+        a = quota_broker.handle(
+            authorization="Bearer tok-p2c",
+            authorize_only=True,
+            body={
+                "tool": "backtest.run",
+                "agent_id": ALPHA,
+                "session_key": quota_skey,
+                "run_id": "run-quota-1",
+                "tool_call_id": tc_id,
+                "params": base_bt_params,
+            },
+        )
+        assert a.status_code == 200, a.body
+        return quota_broker.handle(
+            authorization="Bearer tok-p2c",
+            authorize_only=False,
+            body={
+                "tool": "backtest.run",
+                "agent_id": ALPHA,
+                "session_key": quota_skey,
+                "run_id": "run-quota-1",
+                "tool_call_id": tc_id,
+                "params": base_bt_params,
+            },
+        )
+
+    assert _quota_call("tc-q1").status_code == 200
+    assert _quota_call("tc-q2").status_code == 200
+    r_q3 = _quota_call("tc-q3")
+    assert r_q3.status_code == 429
+    assert r_q3.body["reason"] == "run_call_limit_exceeded"
+
+    # Also record one successful call on main broker to verify audit IDs alongside refusals.
+    assert _auth_and_call("backtest.run", "tc-ok-1", base_bt_params).status_code == 200
+
+    # Audit log recorded forbidden mutation refusals and successful backtest canonical IDs.
+    rec = broker.run_record(reg["run_ref"])
+    refused_reasons = {c["reason"] for c in rec["calls"] if c["outcome"] == "refused"}
+    assert "forbidden_capability" in refused_reasons
+    assert "activation_deferred" in refused_reasons
+    assert "stub_worker_forbidden" in refused_reasons
+    cids = [cid for c in rec["calls"] for cid in c["canonical_ids"]]
+    assert "vectorbt_run:vbt-real-contract1" in cids
+    assert "strategy_spec_seed:seed-contract-1" in cids
+
+
+def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_receipt(tmp_path, monkeypatch):
+    """Full P2-C E2E: all 3 real tool types in ONE Persona run + QuantLib + Seed Review + Formal Authority + Replay + Late/Dedup Receipt.
+
+    1. P2-A real governed market data snapshot (DailyBarsStore -> read_governed_market_snapshot)
+    2. P2-B real isolated statsmodels diagnostics (real HTTP uvicorn RWG /mcp + Linux unshare sandbox)
+    3. P2-C real vectorbt backtest (exploratory -> Seed Review store; formal -> real HTTP uvicorn research-orchestrator Authority + GET readback + independent replay)
+    4. P2C-03 real QuantLib derivatives/fixed-income analytics (RES-ACT-QUANTLIB-001-V2)
+    5. Late & deduplicated child receipt + conflict + revocation + restart recovery across SQLite store
+    """
+    pytest.importorskip("vectorbt")
+    pytest.importorskip("statsmodels.tsa.stattools")
+    pytest.importorskip("QuantLib")
+    import importlib.util
+    import math
+    import socket
+    import sys
+    import threading
+    import time
+    import urllib.request
+    from datetime import date, datetime, timedelta
+
+    import uvicorn
+
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+        build_governed_persona_tool_profile,
+    )
+    from persona_tool_broker import (
+        DEFAULT_RUN_LIMITS,
+        MARKET_DATA_MCP_SERVER_ID,
+        MARKET_DATA_SCHEMA_DIGEST,
+        MARKET_DATA_TOOL_VERSION,
+        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+        PERSONA_PRICING_ANALYTICS_TOOL,
+        PERSONA_QUANT_DIAGNOSTICS_TOOL,
+        PERSONA_RESEARCH_BACKTEST_TOOL,
+        PRICING_ANALYTICS_MCP_SERVER_ID,
+        PRICING_ANALYTICS_SCHEMA_DIGEST,
+        PRICING_ANALYTICS_TOOL_VERSION,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_RESEARCH_CHILD,
+        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+        QUANT_DIAGNOSTICS_TOOL_VERSION,
+        RESEARCH_BACKTEST_MCP_SERVER_ID,
+        RESEARCH_BACKTEST_SCHEMA_DIGEST,
+        RESEARCH_BACKTEST_TOOL_VERSION,
+    )
+    from services.research.experiment_orchestrator.authority import ResearchAuthorityHttpClient
+    from services.research.experiment_orchestrator.persona_research_workflow import (
+        QUANTLIB_ACTIVATION_PROOF_REF,
+        verify_formal_experiment_replay,
+    )
+    from services.research.strategy_spec.models import strategy_spec_checksum
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
+
+    repo_root = Path(__file__).resolve().parents[2]
+    rwg_dir = repo_root / "services" / "research-worker-gateway"
+    sys.path.insert(0, str(rwg_dir))
+    from sandbox import probe_sandbox_isolation
+
+    if not probe_sandbox_isolation().available:
+        pytest.skip("OS userns/netns sandbox isolation unavailable on this host")
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    # --- 1. Build real governed DailyBarsStore (70 trading days for 2330.TW & 2317.TW) ---
+    market_dir = tmp_path / "market_store"
+    bar_store = DailyBarsStore(market_dir)
+    days: list[str] = []
+    cur = date(2026, 11, 24)
+    while len(days) < 70:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur -= timedelta(days=1)
+    days.sort()
+    as_of_iso = "2026-11-25T06:00:00Z"
+
+    def _make_bar(sym: str, d: str, close: float) -> dict:
+        av = datetime.fromisoformat(d + "T11:00:00+00:00")
+        ohlcv = {
+            "open": round(close * 0.998, 4),
+            "high": round(close * 1.004, 4),
+            "low": round(close * 0.995, 4),
+            "close": round(close, 4),
+            "volume": 2_500_000.0,
+            "adjusted": False,
+            "traded_value": 20_000_000.0,
+            "available_time": av,
+            "trading_status": "traded",
+        }
+        return {
+            "market": "TW",
+            "symbol": sym,
+            "trade_date": d,
+            **ohlcv,
+            "source_id": "collector-tw-twse-price-history",
+            "ingest_run_id": f"ing-p2c-{d}",
+            "lineage_ref": f"lin-p2c-{d}",
+            "content_hash": dbs._sha(
+                {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in ohlcv.items()}
+            ),
+        }
+
+    p2330, p2317 = 900.0, 175.0
+    for i, d in enumerate(days):
+        if i > 0:
+            p2330 *= 1.0 + (0.008 if (i % 7) in (1, 2, 3, 4) else -0.005)
+            p2317 *= 1.0 + (0.006 if (i % 7) in (1, 2, 3, 4) else -0.004)
+        bar_store.write_day(
+            d,
+            [_make_bar("2330.TW", d, p2330), _make_bar("2317.TW", d, p2317)],
+            ingest_run_id=f"ing-p2c-{d}",
+            connector_id="collector-tw-twse-price-history",
+        )
+    persist_verified_actions(market_dir, [])
+
+    # --- 2. Start real HTTP uvicorn Research Worker Gateway (/mcp, P2-B) ---
+    rwg_port = _free_port()
+    rwg_token = "p2c-e2e-rwg-token"
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_DATA_DIR", str(tmp_path / "rwg-data"))
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED", "true")
+    monkeypatch.setenv("PANTHEON_STATSMODELS_BACKEND", "real")
+    monkeypatch.setenv("PANTHEON_VECTORBT_BACKEND", "real")
+    monkeypatch.setenv("PANTHEON_QUANTLIB_BACKEND", "real")
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", rwg_token)
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_SANDBOX_PYTHON", sys.executable)
+
+    rwg_spec = importlib.util.spec_from_file_location(f"rwg_p2c_{rwg_port}", rwg_dir / "main.py")
+    assert rwg_spec and rwg_spec.loader
+    rwg_mod = importlib.util.module_from_spec(rwg_spec)
+    rwg_spec.loader.exec_module(rwg_mod)
+    rwg_server = uvicorn.Server(uvicorn.Config(rwg_mod.app, host="127.0.0.1", port=rwg_port, log_level="error"))
+    rwg_thread = threading.Thread(target=rwg_server.run, daemon=True)
+    rwg_thread.start()
+    rwg_url = f"http://127.0.0.1:{rwg_port}"
+
+    # --- 3. Start real HTTP uvicorn Research Orchestrator (Experiment Authority) ---
+    orch_port = _free_port()
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_DATA_DIR", str(tmp_path / "orch-data"))
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_MAX_ACTIVE_RUNS", "8")
+    monkeypatch.setenv("RESEARCH_ORCHESTRATOR_ENABLE_PRODUCTION_ADAPTERS", "false")
+    monkeypatch.setenv("PANTHEON_OFFLINE_GATE_ENABLED", "false")
+    research_dir = str(repo_root / "services" / "research")
+    sys.modules.pop("store", None)
+    sys.path.insert(0, research_dir)
+    try:
+        orch_spec = importlib.util.spec_from_file_location(f"orch_p2c_{orch_port}", repo_root / "services/research/main.py")
+        assert orch_spec and orch_spec.loader
+        orch_mod = importlib.util.module_from_spec(orch_spec)
+        sys.modules[f"orch_p2c_{orch_port}"] = orch_mod
+        orch_spec.loader.exec_module(orch_mod)
+    finally:
+        sys.modules.pop("store", None)
+        try:
+            sys.path.remove(research_dir)
+        except ValueError:
+            pass
+    orch_server = uvicorn.Server(uvicorn.Config(orch_mod.app, host="127.0.0.1", port=orch_port, log_level="error"))
+    orch_thread = threading.Thread(target=orch_server.run, daemon=True)
+    orch_thread.start()
+    orch_url = f"http://127.0.0.1:{orch_port}"
+
+    try:
+        for health_url in (f"{rwg_url}/health", f"{orch_url}/health"):
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(health_url, timeout=1.0) as r:
+                        if r.status == 200:
+                            break
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.05)
+
+        ALPHA = "persona-p2c-e2e-alpha"
+        CHILD = "persona-p2c-e2e-child"
+        skey = f"agent:{ALPHA}:openai-user:u-e2e"
+        seed_store_path = tmp_path / "seed_review_inbox.jsonl"
+        broker_db_path = tmp_path / "broker_p2c_e2e.db"
+
+        granted_profile = build_governed_persona_tool_profile(
+            extra_granted_tools=[
+                PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+                PERSONA_QUANT_DIAGNOSTICS_TOOL,
+                PERSONA_RESEARCH_BACKTEST_TOOL,
+                PERSONA_PRICING_ANALYTICS_TOOL,
+            ]
+        )
+        pins = {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL: {
+                "governance_decision_id": "gov-p2a-e2e",
+                "read_write_behavior": "read_only",
+                "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
+                "tool_version": MARKET_DATA_TOOL_VERSION,
+                "server_id": MARKET_DATA_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "tw_price_daily", "official_reference"],
+            },
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: {
+                "governance_decision_id": "gov-p2b-e2e",
+                "read_write_behavior": "read_only",
+                "schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+                "tool_version": QUANT_DIAGNOSTICS_TOOL_VERSION,
+                "server_id": QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "governed_research"],
+            },
+            PERSONA_RESEARCH_BACKTEST_TOOL: {
+                "governance_decision_id": "gov-p2c-bt-e2e",
+                "read_write_behavior": "read_only",
+                "schema_digest": RESEARCH_BACKTEST_SCHEMA_DIGEST,
+                "tool_version": RESEARCH_BACKTEST_TOOL_VERSION,
+                "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "governed_research", "backtest_research"],
+            },
+            PERSONA_PRICING_ANALYTICS_TOOL: {
+                "governance_decision_id": "gov-p2c-ql-e2e",
+                "read_write_behavior": "read_only",
+                "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+                "tool_version": PRICING_ANALYTICS_TOOL_VERSION,
+                "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "derivatives_pricing"],
+            },
+        }
+
+        def lookup(agent_id):
+            if agent_id == ALPHA:
+                return {
+                    "id": ALPHA,
+                    "persona_id": ALPHA,
+                    "tenant_id": "tenant-e2e",
+                    "profile_scope": "ordinary",
+                    "profile_revision": "rev-p2c-e2e",
+                    "tools": granted_profile,
+                    "pantheon_tool_grants": copy.deepcopy(pins),
+                }
+            if agent_id == CHILD:
+                return {
+                    "id": CHILD,
+                    "persona_id": CHILD,
+                    "tenant_id": "tenant-e2e",
+                    "profile_scope": PURPOSE_RESEARCH_CHILD,
+                    "profile_revision": "rev-child-1",
+                    "tools": PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+                }
+            return None
+
+        def cap_get(persona_id, *, tenant_id, run_purpose, snapshot_id=None):
+            return {
+                "status": "allowed",
+                "executable": True,
+                "snapshot_id": snapshot_id or "snap-p2c-e2e",
+                "persona_id": persona_id,
+                "tenant_id": tenant_id,
+                "run_purpose": run_purpose,
+                "profile_revision": "rev-p2c-e2e",
+                "owner_executable": True,
+                "effective_tools": list(pins.keys()),
+                "tool_pins": copy.deepcopy(pins),
+            }
+
+        cfg = BrokerConfig(
+            enabled=True,
+            token="tok-p2c-e2e",
+            state_path=str(broker_db_path),
+            limits={**DEFAULT_RUN_LIMITS, PERSONA_RESEARCH_BACKTEST_TOOL: 6},
+            market_data_connector_enabled=True,
+            market_data_store_root=str(market_dir),
+            research_worker_mcp_enabled=True,
+            research_worker_gateway_url=rwg_url,
+            research_worker_gateway_token=rwg_token,
+            research_backtest_connector_enabled=True,
+            research_orchestrator_url=orch_url,
+            strategy_seed_store_path=str(seed_store_path),
+            quantlib_pricing_connector_enabled=True,
+        )
+        broker = PersonaToolBroker(
+            cfg,
+            agent_lookup=lookup,
+            memory_get=lambda *a, **k: {},
+            capability_get=cap_get,
+        )
+        reg = broker.register_run(
+            ALPHA, PURPOSE_DAILY_CYCLE, "u-e2e", tenant_id="tenant-e2e", snapshot_id="snap-p2c-e2e"
+        )
+
+        def _invoke(tool_name: str, tc_id: str, params: dict):
+            a = broker.handle(
+                authorization="Bearer tok-p2c-e2e",
+                authorize_only=True,
+                body={
+                    "tool": tool_name,
+                    "agent_id": ALPHA,
+                    "session_key": skey,
+                    "run_id": "run-e2e-one",
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+            assert a.status_code == 200, f"auth failed for {tool_name}: {a.body}"
+            return broker.handle(
+                authorization="Bearer tok-p2c-e2e",
+                authorize_only=False,
+                body={
+                    "tool": tool_name,
+                    "agent_id": ALPHA,
+                    "session_key": skey,
+                    "run_id": "run-e2e-one",
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+
+        # === TOOL TYPE 1 (P2-A): Real governed market snapshot ===
+        r_md = _invoke(
+            "market_data.get_snapshot",
+            "tc-1-md",
+            {
+                "instruments": ["2330.TW", "2317.TW"],
+                "as_of": as_of_iso,
+                "window_days": 70,
+                "limit": 200,
+                "purpose": "p2c_e2e_governed_bars",
+            },
+        )
+        assert r_md.status_code == 200, r_md.body
+        md = r_md.body["result"]
+        snap_id = md["snapshot_id"]
+        manifest_digest = md["manifest_digest"]
+        assert snap_id and manifest_digest
+        rows_2330 = [r for r in md["rows"] if r["instrument"].startswith("2330")]
+        rows_2317 = [r for r in md["rows"] if r["instrument"].startswith("2317")]
+        assert len(rows_2330) == 70 and len(rows_2317) == 70
+
+        # === TOOL TYPE 2 (P2-B): Real isolated statsmodels diagnostics over live HTTP RWG /mcp ===
+        closes_2330 = [float(r["close"]) for r in rows_2330]
+        closes_2317 = [float(r["close"]) for r in rows_2317]
+        n_diag = 40
+        r_diag = _invoke(
+            "quant_research.run_diagnostics",
+            "tc-2-diag",
+            {
+                "worker": "statsmodels",
+                "analysis_paths": ["cointegration", "var_vecm"],
+                "source_dataset_ref": md["snapshot_ref"],
+                "snapshot_id": snap_id,
+                "dataset_manifest_digest": manifest_digest,
+                "as_of": as_of_iso,
+                "price_series": {
+                    "2330.TW": [round(closes_2330[i] + math.sin(i * 0.4) * 0.5, 4) for i in range(n_diag)],
+                    "2317.TW": [round(closes_2317[i] + math.cos(i * 0.3) * 0.3, 4) for i in range(n_diag)],
+                },
+                "factor_series": {
+                    "spread_z": [round(math.sin(i * 0.5) * 0.2, 6) for i in range(n_diag)],
+                },
+                "seed": 42,
+                "purpose": "p2c_e2e_cointegration_check",
+            },
+        )
+        assert r_diag.status_code == 200, r_diag.body
+        diag = r_diag.body["result"]
+        assert diag["real_backend"] is True and diag["stub"] is False and diag["workspace_cleaned"] is True
+        # Independent GET readback on RWG for the diagnostics job.
+        rwg_req = urllib.request.Request(
+            f"{rwg_url}{diag['readback_path']}",
+            headers={"Authorization": f"Bearer {rwg_token}", "X-Pantheon-Tenant-Id": "tenant-e2e"},
+        )
+        with urllib.request.urlopen(rwg_req, timeout=5) as rwg_rb:
+            assert json.loads(rwg_rb.read().decode("utf-8"))["job_id"] == diag["job_id"]
+
+        # Build governed OHLCV dataset directly from the P2-A snapshot rows!
+        governed_dataset = {
+            "dataset_id": f"dataset:twse-{snap_id}",
+            "strategy_id": "strat-tw-momentum-e2e",
+            "source_dataset_refs": [md["snapshot_ref"]],
+            "data_frequency": "daily",
+            "records": [
+                {
+                    "instrument": f"{r['instrument'].split('.')[0]}.TWSE",
+                    "date": r["date"],
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "volume": float(r["volume"]),
+                }
+                for r in md["rows"]
+            ],
+        }
+
+        # === TOOL TYPE 3A (P2-C Exploratory): Real vectorbt -> Seed Review inbox (zero formal Experiment) ===
+        r_explore = _invoke(
+            "backtest.run",
+            "tc-3a-explore",
+            {
+                "worker": "vectorbt",
+                "research_mode": "exploratory",
+                "purpose": "p2c_e2e_exploratory_hypothesis",
+                "hypothesis": "TWSE 2330/2317 momentum persists net of statutory Taiwan costs.",
+                "dataset": governed_dataset,
+                "strategy_params": {"short_window": 5, "long_window": 18},
+                "snapshot_id": snap_id,
+                "dataset_manifest_digest": manifest_digest,
+                "as_of": as_of_iso,
+                "asset_class": "equity",
+                "market": "TW",
+                "seed": 42,
+                "diagnostics_evidence": diag,
+                "market_snapshot": {"snapshot_id": snap_id, "manifest_digest": manifest_digest},
+            },
+        )
+        assert r_explore.status_code == 200, r_explore.body
+        explore = r_explore.body["result"]
+        assert explore["research_path"] == "exploratory_seed_review"
+        assert explore["formal_experiment_created"] is False
+        assert explore["seed_review_inbox_status"] == "persisted_draft"
+        seed_id = explore["strategy_spec_seed"]["seed_id"]
+        assert StrategySpecSeedStore(path=seed_store_path).get(seed_id) is not None
+        assert orch_mod.store.list_tasks() == []
+
+        # === TOOL TYPE 3B (P2-C Formal): Approved immutable StrategySpec -> Research Authority + Replay ===
+        approved_spec = {
+            "spec_version": "1.0",
+            "strategy_id": "strat-tw-momentum-e2e",
+            "title": "Approved TWSE Momentum Spec",
+            "hypothesis": "TWSE 2330/2317 momentum persists net of statutory Taiwan costs.",
+            "objective": "Verify OOS Sharpe and drawdown net of Taiwan fees and tax.",
+            "lifecycle_state": "approved",
+            "market_scope": {
+                "symbols": ["2330.TW", "2317.TW"],
+                "asset_classes": ["equity"],
+                "venues": ["TWSE"],
+                "frequency": "1d",
+            },
+            "data_dependencies": [{"ref": md["snapshot_ref"], "kind": "dataset"}],
+            "execution_profile": {
+                "signal_schema_version": "research-signal-v1",
+                "quantity_type": "SHARES",
+                "rebalance_cadence": "daily",
+                "execution_mode_hint": "research",
+            },
+            "evaluation_plan": {"metrics": ["sharpe_ratio", "total_return", "max_drawdown"]},
+            "governance": {
+                "approval_required": True,
+                "policy_id": "research-experiment-authority-v1",
+                "risk_profile": "research_only",
+            },
+            "provenance": {
+                "source_kind": "workflow",
+                "created_at": "2026-12-01T00:00:00Z",
+                "source_refs": [f"seed:{seed_id}"],
+                "created_by": ALPHA,
+            },
+            "metadata": {
+                "tenant_id": "tenant-e2e",
+                "strategy_spec_id": "reg-strategy-spec-tw-momentum-e2e",
+                "approval_decision_id": "dec-approve-e2e-001",
+            },
+        }
+        approved_checksum = strategy_spec_checksum(approved_spec)
+        r_formal = _invoke(
+            "backtest.run",
+            "tc-3b-formal",
+            {
+                "worker": "vectorbt",
+                "research_mode": "formal_experiment",
+                "purpose": "p2c_e2e_formal_experiment",
+                "dataset": governed_dataset,
+                "strategy_spec": approved_spec,
+                "strategy_spec_checksum": approved_checksum,
+                "approval_decision_id": "dec-approve-e2e-001",
+                "approver": "Human/Ops",
+                "approved_at": "2026-12-01T08:00:00Z",
+                "strategy_params": {"short_window": 5, "long_window": 18},
+                "snapshot_id": snap_id,
+                "dataset_manifest_digest": manifest_digest,
+                "as_of": as_of_iso,
+                "asset_class": "equity",
+                "market": "TW",
+                "seed": 42,
+                "idempotency_key": "p2c-e2e-formal-idem-1",
+            },
+        )
+        assert r_formal.status_code == 200, r_formal.body
+        formal = r_formal.body["result"]
+        assert formal["formal_experiment_created"] is True
+        assert formal["independent_readback"]["verified"] is True
+        assert formal["authority_task_id"] and formal["authority_run_id"] and formal["authority_artifact_id"]
+
+        # Independent deterministic replay directly against live HTTP Research Authority.
+        authority_client = ResearchAuthorityHttpClient(orch_url, actor_id="independent-verifier")
+        replay = verify_formal_experiment_replay(
+            authority=authority_client,
+            tenant_id="tenant-e2e",
+            authority_run_id=formal["authority_run_id"],
+            dataset=governed_dataset,
+            strategy_params={"short_window": 5, "long_window": 18},
+            snapshot_id=snap_id,
+            dataset_manifest_digest=manifest_digest,
+            as_of=as_of_iso,
+            seed=42,
+        )
+        assert replay["verified"] is True
+        assert replay["comparison"]["exact_digest_match"] is True
+        assert replay["comparison"]["max_abs_diff"] == 0.0
+
+        # Negative asset scope & sample dataset cases inside the same Persona run.
+        r_bad_asset = _invoke(
+            "backtest.run",
+            "tc-neg-asset",
+            {
+                "research_mode": "exploratory",
+                "purpose": "neg_crypto_asset",
+                "hypothesis": "Crypto test",
+                "dataset": governed_dataset,
+                "snapshot_id": snap_id,
+                "asset_class": "crypto",
+                "market": "TW",
+            },
+        )
+        assert r_bad_asset.status_code == 403
+        assert r_bad_asset.body["reason"] == "asset_scope_denied"
+
+        sample_ds = {**governed_dataset, "dataset_id": "dataset:strategy_dataset_sample"}
+        r_bad_sample = _invoke(
+            "backtest.run",
+            "tc-neg-sample",
+            {
+                "research_mode": "exploratory",
+                "purpose": "neg_sample_ds",
+                "hypothesis": "Sample test",
+                "dataset": sample_ds,
+                "snapshot_id": snap_id,
+            },
+        )
+        assert r_bad_sample.status_code == 403
+        assert r_bad_sample.body["reason"] == "sample_dataset_forbidden"
+
+        # === P2C-03: Real QuantLib pricing analytics ===
+        r_ql = _invoke(
+            "pricing.run_analytics",
+            "tc-4-ql",
+            {
+                "worker": "quantlib",
+                "purpose": "p2c_e2e_txo_greeks_and_bond",
+                "dataset_id": f"dataset:txo-{snap_id}",
+                "source_dataset_refs": [md["snapshot_ref"]],
+                "valuation_date": "2026-01-15",
+                "snapshot_id": snap_id,
+                "dataset_manifest_digest": manifest_digest,
+                "option_specs": [
+                    {
+                        "option_id": "TXO-202606-22000-C",
+                        "style": "european",
+                        "option_type": "call",
+                        "spot": 22100.0,
+                        "strike": 22000.0,
+                        "volatility": 0.22,
+                        "risk_free_rate": 0.015,
+                        "dividend_yield": 0.02,
+                        "maturity_days": 150,
+                        "quantity": 2,
+                    }
+                ],
+                "bond_specs": [
+                    {
+                        "instrument_id": "TWGB-10Y-2035",
+                        "face_value": 100.0,
+                        "coupon_rate": 0.016,
+                        "market_rate": 0.0175,
+                        "maturity_years": 10,
+                        "payment_frequency": 2,
+                    }
+                ],
+            },
+        )
+        assert r_ql.status_code == 200, r_ql.body
+        ql = r_ql.body["result"]
+        assert ql["real_backend"] is True and ql["stub"] is False
+        assert ql["activation_proof_ref"] == QUANTLIB_ACTIVATION_PROOF_REF
+
+        # === Late & deduplicated child receipt + restart recovery ===
+        broker.register_child_delegation(
+            reg["run_ref"],
+            child_agent_id=CHILD,
+            child_run_id="child-p2c-late-1",
+            case_ref="case-p2c-e2e-1",
+            question="Verify OOS drawdown sensitivity",
+        )
+        late_first = broker.record_child_announce(
+            reg["run_ref"],
+            child_run_id="child-p2c-late-1",
+            result_id="res-p2c-late-1",
+            case_ref="case-p2c-e2e-1",
+            artifact_id=formal["authority_artifact_id"],
+            checksum=formal["result_digest"],
+            late=True,
+        )
+        assert late_first["status"] == "recorded" and late_first["late"] is True and late_first["adopted"] is True
+
+        # Exact duplicate announce is deduplicated cleanly.
+        late_dup = broker.record_child_announce(
+            reg["run_ref"],
+            child_run_id="child-p2c-late-1",
+            result_id="res-p2c-late-1",
+            case_ref="case-p2c-e2e-1",
+            artifact_id=formal["authority_artifact_id"],
+            checksum=formal["result_digest"],
+            late=True,
+        )
+        assert late_dup["status"] == "duplicate_ignored" and late_dup["duplicate"] is True and late_dup["adopted"] is False
+
+        # Revoked child late announce is never adopted.
+        broker.register_child_delegation(
+            reg["run_ref"],
+            child_agent_id=CHILD,
+            child_run_id="child-p2c-revoked-2",
+            case_ref="case-p2c-e2e-1",
+            question="Revoked child check",
+        )
+        broker.revoke_child_delegation(reg["run_ref"], child_run_id="child-p2c-revoked-2", reason="grant_revoked")
+        revoked_ann = broker.record_child_announce(
+            reg["run_ref"],
+            child_run_id="child-p2c-revoked-2",
+            result_id="res-p2c-rev-2",
+            case_ref="case-p2c-e2e-1",
+            late=True,
+        )
+        assert revoked_ann["status"] == "revoked_ignored" and revoked_ann["adopted"] is False
+
+        # Re-open broker on same SQLite DB (simulated restart) and verify once-only recovery.
+        restarted = PersonaToolBroker(cfg, agent_lookup=lookup, memory_get=lambda *a, **k: {}, capability_get=cap_get)
+        recovered = restarted.recover_case_delegations(
+            tenant_id="tenant-e2e", persona_id=ALPHA, case_ref="case-p2c-e2e-1"
+        )
+        assert len(recovered["completed_once"]) == 1
+        assert len(recovered["late"]) == 1
+        assert len(recovered["revoked"]) == 1
+
+        # Verify all 3 tool types + QuantLib were audited inside the single Persona run record.
+        rec = restarted.run_record(reg["run_ref"])
+        ok_tools = {c["tool"] for c in rec["calls"] if c["outcome"] == "ok"}
+        assert {
+            PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+            PERSONA_QUANT_DIAGNOSTICS_TOOL,
+            PERSONA_RESEARCH_BACKTEST_TOOL,
+            PERSONA_PRICING_ANALYTICS_TOOL,
+        }.issubset(ok_tools)
+    finally:
+        rwg_server.should_exit = True
+        orch_server.should_exit = True
+        rwg_thread.join(timeout=5.0)
+        orch_thread.join(timeout=5.0)
