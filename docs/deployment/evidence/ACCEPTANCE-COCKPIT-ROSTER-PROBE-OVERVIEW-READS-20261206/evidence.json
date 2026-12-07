@@ -1,0 +1,144 @@
+{
+  "task_id": "ACCEPTANCE-COCKPIT-ROSTER-PROBE-OVERVIEW-READS-20261206",
+  "title": "Cockpit roster probe reads the control-room overview set",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "register_class": "RC3 WP3.4 cockpit row (opened by cockpit chain coordinator fce0cde2 with chain owner 52a1dacf; docs/operations/problem-register.md untouched per task rules)",
+  "review": {
+    "status": "pending independent exact-head review",
+    "assigned_reviewer": "Claude",
+    "model_family_independence": "Antigravity owner; Claude reviewer (distinct model families)."
+  },
+  "pre_change_reproduction": {
+    "base_commit": "2407368c0985a5ec6b408c3a5f90ffea3df98e08",
+    "unmodified_probe_blob": "d6b9f99a7f698fcc89e614a2cb2ceeffe0711630",
+    "command": ".venv-pantheon/bin/python3 -m pytest -vv acceptance/test_cockpit_roster_under_concurrent_reads.py::test_hosted_shaped_overview_body_passes_check",
+    "exit_code": 1,
+    "observed_report": {
+      "passed": false,
+      "failed": [
+        "pulse_verified_roster_invalid_or_empty",
+        "today_healthy_roster_unverified_or_mismatched",
+        "system_health_healthy_roster_unverified_or_mismatched",
+        "runtime_health_healthy_roster_unverified_or_mismatched"
+      ],
+      "pulse_scope": "verified",
+      "pulse_reason": null,
+      "roster_personas": 0,
+      "roster_runtimes": 0,
+      "today_status": "ok",
+      "today_persona_count": 3,
+      "system_health_status": "ok",
+      "system_health_total": 3,
+      "runtime_health_status": "ok",
+      "runtime_health_total": 3
+    },
+    "cause": "Prior probe check() computed persona_count and runtime_count from trading_pulse.runtime_rows, which GET /bff/management/cockpit?view=overview omits by contract (BFF-CONTROL-ROOM-SLIM-VIEWS-20261204 PR #8469), reporting 0/0 roster and pulse_verified_roster_invalid_or_empty."
+  },
+  "fe_read_set_verification": {
+    "repository": "ajoe734/execute-plans",
+    "pr": 1197,
+    "commit": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+    "task_id": "FE-CONTROL-ROOM-SLIM-VIEWS-20261204",
+    "route": "/management/cockpit (src/App.tsx:213-216 -> PlatformShell + ManagementLayout + src/routes/management/oversight.tsx:2 -> OneRingCockpitPage)",
+    "concurrent_reads_when_view_markers_served": [
+      {
+        "path": "/bff/management/cockpit?view=overview",
+        "page_call": "src/management/pages/oversight/_core.tsx:221 (OneRingCockpitPage useV5Live -> mgmt.cockpit.overviewLiveOnly)",
+        "adapter_call": "src/lib/bff-v1/management.ts:8276-8277 (liveOnlyRead GET paths.mgmtCockpitOverview())",
+        "path_builder": "src/lib/bff-v1/paths.ts:15 (BASE = '/bff'), src/lib/bff-v1/paths.ts:157 (mgmtCockpitOverview)"
+      },
+      {
+        "path": "/bff/management/quarterly-ranking?view=countdown",
+        "page_call": "src/management/pages/oversight/_core.tsx:228 (OneRingCockpitPage useV5Live -> mgmt.quarterlyRanking.countdownLiveOnly)",
+        "adapter_call": "src/lib/bff-v1/management.ts:8781-8785 (liveOnlyRead GET paths.mgmtQuarterlyRankingCountdown())",
+        "path_builder": "src/lib/bff-v1/paths.ts:15 (BASE = '/bff'), src/lib/bff-v1/paths.ts:347 (mgmtQuarterlyRankingCountdown)"
+      },
+      {
+        "path": "/bff/management/shell-summary",
+        "page_call": "src/platform/PlatformShell.tsx:27 (<TopBar />) -> src/platform/components/TopBar.tsx:144 (fetchShellSummary())",
+        "adapter_call": "src/lib/bff-v1/shellSummary.ts:97-100 (bffFetch GET paths.mgmtShellSummary())",
+        "path_builder": "src/lib/bff-v1/paths.ts:15 (BASE = '/bff'), src/lib/bff-v1/paths.ts:293 (mgmtShellSummary)"
+      },
+      {
+        "path": "/bff/management/data-sources/summary?page_size=200",
+        "page_call": "src/management/pages/oversight/_core.tsx:235 (OneRingCockpitPage useV5Live -> readCockpitDataSources)",
+        "adapter_call": "src/lib/bff-v1/managementDataSources.ts:950-955 (strictLiveRead GET paths.mgmtDataSourcesSummary())",
+        "path_builder": "src/lib/bff-v1/paths.ts:15 (BASE = '/bff'), src/lib/bff-v1/paths.ts:187 (mgmtDataSourcesSummary(pageSize = 200))"
+      }
+    ],
+    "excluded_fallback_and_layout_check": "src/management/pages/oversight/_core.tsx:222-227 (portfolio-book fallback) and :229-234 (quarterly-ranking/formula fallback) return Promise.resolve(null) with zero HTTP reads when model.view === 'overview' and countdown.view === 'countdown'. src/management/ManagementLayout.tsx and all seven cockpit child components issue no BFF fetches."
+  },
+  "probe_contract": {
+    "path": "acceptance/probes/cockpit-roster-under-concurrent-reads",
+    "acceptance_owner_header": "# acceptance-owner: ACCEPTANCE-COCKPIT-ROSTER-PROBE-OVERVIEW-READS-20261206",
+    "probe_registry": "Probes are dynamically discovered from acceptance/probes/ by scripts/dev_acceptance_stage.py::discover_probes (reading # acceptance-owner:). Verified discover_probes resolves probe:cockpit-roster-under-concurrent-reads with owner ACCEPTANCE-COCKPIT-ROSTER-PROBE-OVERVIEW-READS-20261206 and executable=True. No separate static probe registry file exists; scripts/test_dev_acceptance_stage.py already lists probe:cockpit-roster-under-concurrent-reads.",
+    "paths": [
+      "/bff/management/cockpit?view=overview",
+      "/bff/management/quarterly-ranking?view=countdown",
+      "/bff/management/shell-summary",
+      "/bff/management/data-sources/summary?page_size=200"
+    ],
+    "roster_rules": "Uses trading_pulse.summary.operator_scope: when status == 'verified', persona_count, runtime_count, and verified_runtime_count must be positive ints, runtime_count == verified_runtime_count, and rankings must be a list of at most runtime_count rows each having a non-empty persona_id and a distinct non-empty runtime_id. Healthy (status == 'ok') today.summary.persona_count must equal persona_count; healthy system_health.trading_runtimes_total and runtime_health runtime group details.total_runtimes must equal runtime_count. Existing unavailable/partial/degraded rules and failure names are preserved unchanged.",
+    "view_and_capital_rules": "Each round fails as a defect (exit 1) if cockpit lacks data.view == 'overview' or meta.view == 'overview' (cockpit_view_not_overview), if countdown lacks data.view == 'countdown' or meta.view == 'countdown' (countdown_view_not_countdown), if meta.surfaces.capital_snapshot lacks an explicit ok/unavailable/partial/degraded status (capital_snapshot_availability_not_explicit), or if capital_snapshot.status == 'ok' without a finite numeric data.portfolio_book_summary.totalNav (capital_snapshot_total_nav_not_numeric).",
+    "default_cockpit_standalone_check": "After the concurrent rounds finish, GET /bff/management/cockpit is read once on its own and evaluated with wrong-data rules only (status ok with zero/non-positive counts, verified count mismatch, or verified-empty roster -> defect exit 1). An unavailable or read_timeout default cockpit (transport TimeoutError/URLError/HTTP error or degraded/read_timeout payload without falsely-ok zero/mismatched data) is reported on the default_cockpit output line and does not change the exit code.",
+    "limits": "One login POST (/bff/auth/dev-login), one /bff/me GET, 1..5 rounds (default 5, 20 seconds between round starts) of 4 concurrent GETs, plus 1 standalone default cockpit GET; 30 s per request and 5 MiB per response; exit 0 (pass), 1 (defect), or 77 (unverifiable)."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "cadence": "Post-deploy dev acceptance stage / manual read-only probe invocation only; zero recurring jobs.",
+    "hosted_count_and_size": "At most 23 transient HTTP requests per 5-round invocation (1 login POST + 1 /bff/me GET + 5x4 concurrent GETs + 1 default cockpit GET), 30 s per request, 5 MiB max response bytes; 6 compact JSON stdout lines (~2.76 KiB total, bounded within existing stage stdout handling).",
+    "growth_bytes_per_day": 0,
+    "cap": "Zero persistent files, tables, queues, caches, or temporary directories written; bounded to 5 round lines plus 1 default_cockpit line on stdout, capped by existing scripts/dev_acceptance_stage.py DETAIL_LIMIT (2000 chars).",
+    "cleanup": "ThreadPoolExecutor joins all 4 futures before each round completes; urlopen context managers close every socket; all transient in-memory objects are freed on process exit."
+  },
+  "source_commit": "220a69f0eb9eb5eefb16303df9a8ff556c2da3ab",
+  "dev_base": "1767531eb612f5d927f3699b5cbb564c8f28fdf4",
+  "source_blobs": {
+    "acceptance/probes/cockpit-roster-under-concurrent-reads": "4fc3530815efbe530ee6ea65403d3055315652ad",
+    "acceptance/test_cockpit_roster_under_concurrent_reads.py": "ecb225ece1a16916e81a80431539031c14a61656"
+  },
+  "validation": [
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_cockpit_roster_under_concurrent_reads.py scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "result": "122 passed, 1 warning in 22.79s (44 probe unit tests + 78 dev acceptance stage tests) on rebased source commit 220a69f0eb9eb5eefb16303df9a8ff556c2da3ab"
+    },
+    {
+      "command": "python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "test inventory ok"
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto",
+      "exit_code": 0,
+      "result": "[trailers] 220a69f0eb9eb5eefb16303df9a8ff556c2da3ab: delivery_class=product"
+    },
+    {
+      "command": "git diff --check origin/dev..HEAD",
+      "exit_code": 0,
+      "result": "clean (no whitespace issues)"
+    },
+    {
+      "command": "in-process cross-check: probe.run() against calibrated_control_room_client (services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py)",
+      "exit_code": 0,
+      "result": "REAL_BFF_EXIT_CODE: 0; round 1 overview/countdown/capital/roster passed (3 personas, 3 runtimes, 3 rankings) and default_cockpit passed"
+    },
+    {
+      "command": "scripts.dev_acceptance_stage.discover_probes(Path('acceptance/probes'))",
+      "exit_code": 0,
+      "result": "probe:cockpit-roster-under-concurrent-reads discovered with owner=ACCEPTANCE-COCKPIT-ROSTER-PROBE-OVERVIEW-READS-20261206 and executable=True"
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "cockpit chain coordinator fce0cde2",
+    "required": "After a release containing this probe change and FE-CONTROL-ROOM-SLIM-VIEWS-20261204 is deployed, replay the probe read-only once in daytime and once between 18:00Z and 21:00Z, record each round, and verify the Root verdict line for probe:cockpit-roster-under-concurrent-reads reflects the overview read set. Worker made zero VM/SSH/hosted/secret accesses."
+  },
+  "delivery": {
+    "status": "source_review_pending (not merged, not deployed, not accepted)",
+    "merge_authority": "canonical supervisor integrator after independent exact-head review by Claude"
+  },
+  "residual_findings": []
+}
