@@ -938,10 +938,20 @@ def test_p2a_governed_market_snapshot_provenance_replay_correction_and_probe(tmp
     assert bad_freq.value.code == "unsupported_frequency"
     assert bad_freq.value.source_gap is True
 
-    # 6. Executable read-only acceptance probe (direct + CLI).
+    # 6. Executable read-only acceptance probe (direct + instruments=None with string as_of + CLI).
     probe = gmd.probe_persona_market_snapshot(tmp_path, instruments=["2330.TW", "2317.TW"], as_of=NOW, policy=SMALL)
     assert probe["status"] == "passed" and probe["replay_verified"] is True
     assert probe["snapshot_id"] == page1["snapshot_id"]
+    probe_auto_str = gmd.probe_persona_market_snapshot(
+        tmp_path, instruments=None, as_of="2026-11-25T06:00:00Z", policy=SMALL,
+    )
+    assert probe_auto_str["status"] == "passed" and probe_auto_str["replay_verified"] is True
+    assert probe_auto_str["snapshot_id"] == page1["snapshot_id"]
+    assert len(probe_auto_str["instruments"]) == 2
+    probe_auto_pinned = gmd.probe_persona_market_snapshot(
+        tmp_path, instruments=None, snapshot_id=page1["snapshot_id"], as_of="2026-11-25T06:00:00Z", policy=SMALL,
+    )
+    assert probe_auto_pinned["status"] == "passed" and probe_auto_pinned["snapshot_id"] == page1["snapshot_id"]
     cli = subprocess.run(
         [sys.executable, "-m", "services.research.governed_market_dataset", str(tmp_path),
          "--persona-snapshot-probe", "--instruments", "2330.TW,2317.TW", "--snapshot-id", page1["snapshot_id"]],

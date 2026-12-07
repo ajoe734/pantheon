@@ -1192,12 +1192,13 @@ def probe_persona_market_snapshot(
     resolved_root = Path(root) if root is not None else store_root()
     selected = list(instruments or ())
     if not selected:
+        probe_now = _parse_as_of_utc(as_of) if as_of is not None else _as_of(None)
         probe_end = (
             "-".join(str(snapshot_id).split("-")[1:4])
             if snapshot_id and len(str(snapshot_id).split("-")) == 5 and str(snapshot_id).startswith("gmd-")
-            else settled_end_day(_parse_as_of_utc(as_of) if as_of is not None else _as_of(None))
+            else settled_end_day(probe_now)
         )
-        boundary = build_market_boundary(resolved_root, policy=policy, now=as_of, end_date=probe_end)
+        boundary = build_market_boundary(resolved_root, policy=policy, now=probe_now, end_date=probe_end)
         selected = select_market_symbols(boundary, 2)
     first = read_governed_market_snapshot(
         instruments=selected,
