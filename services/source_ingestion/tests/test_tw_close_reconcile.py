@@ -376,13 +376,14 @@ def test_official_cadence_still_rejects_without_cover_or_with_one_venue():
 def test_official_cadence_rejects_prior_session_cover():
     actual, tcw = _official_stale_with_covers()
     cs = actual["controller_state"]
-    actual["captured_at"] = "2026-11-30T08:00:00Z"
+    # Mon 23:30Z: the Monday collector close is due (12:1xZ) but only the Friday cover exists.
+    actual["captured_at"] = "2026-11-30T23:30:00Z"
     with pytest.raises(controller_worker.ControllerTickError, match="freshness_outside_cadence"):
         controller_worker._validate_terminal_readback(
             reconcile=tcw._collector_reconcile(TWSE, TPEX, OFFICIAL), schedule=tcw._schedule(), actual=actual,
             expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
             expected_deployment=cs["deployment"], collector_connector_ids=(TWSE, TPEX),
-            now=datetime(2026, 11, 30, 8, 0, tzinfo=timezone.utc))
+            now=datetime(2026, 11, 30, 23, 30, tzinfo=timezone.utc))
 
 
 def test_official_cadence_rejects_mismatched_dates():
@@ -442,3 +443,58 @@ def test_official_cadence_invalid_interval_still_fails_closed_with_current_cover
     actual, tcw = _official_stale_with_covers()
     actual["connectors"][2]["schedule"]["interval_seconds"] = 0
     assert OFFICIAL + ":freshness_outside_cadence" in _official_tokens(actual, tcw)
+
+
+def _official_tokens_at(actual, tcw, now):
+    cs = actual["controller_state"]
+    actual["captured_at"] = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    try:
+        controller_worker._validate_terminal_readback(
+            reconcile=tcw._collector_reconcile(TWSE, TPEX, OFFICIAL), schedule=tcw._schedule(), actual=actual,
+            expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
+            expected_deployment=cs["deployment"], collector_connector_ids=(TWSE, TPEX), now=now)
+    except controller_worker.ControllerTickError as exc:
+        return str(exc)
+    return ""
+
+
+def _utc(y, m, d, h, mi):
+    return datetime(y, m, d, h, mi, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("now", "cover_date", "ok"),
+    [
+        # Thursday cover (prior session) before the collector captures the Friday close
+        (_utc(2026, 11, 27, 6, 40), "2026-11-26", True),
+        (_utc(2026, 11, 27, 7, 40), "2026-11-26", True),
+        (_utc(2026, 11, 27, 10, 50), "2026-11-26", True),
+        # Friday 23:30Z: same-day cover passes, missed capture (Thursday cover) fails
+        (_utc(2026, 11, 27, 23, 30), "2026-11-27", True),
+        (_utc(2026, 11, 27, 23, 30), "2026-11-26", False),
+        # Monday morning (Taipei) refreshes with the Friday cover
+        (_utc(2026, 11, 29, 23, 30), "2026-11-27", True),
+        (_utc(2026, 11, 30, 0, 25), "2026-11-27", True),
+        (_utc(2026, 11, 30, 6, 40), "2026-11-27", True),
+        (_utc(2026, 11, 30, 10, 50), "2026-11-27", True),
+        # Monday after capture lag with only the Friday cover: missed
+        (_utc(2026, 11, 30, 23, 30), "2026-11-27", False),
+        # cover newer than the lag-adjusted expected session (not newer than latest closed)
+        (_utc(2026, 11, 27, 10, 50), "2026-11-27", True),
+    ],
+)
+def test_official_cover_judged_by_latest_due_session(now, cover_date, ok):
+    actual, tcw = _official_stale_with_covers()
+    if cover_date != "2026-11-27":
+        actual = json.loads(json.dumps(actual).replace("2026-11-27", cover_date))
+    tokens = _official_tokens_at(actual, tcw, now)
+    assert (OFFICIAL + ":freshness_outside_cadence" not in tokens) is ok, tokens
+
+
+def test_fresh_official_connector_not_clobbered_by_prior_session_cover():
+    actual, tcw = _official_stale_with_covers()
+    # Prior-session cover on Monday 23:30Z fails the cover, but a fresh official row still passes.
+    actual["connectors"][2]["freshness"].update({"status": "fresh", "staleness_seconds": 3600})
+    actual = json.loads(json.dumps(actual).replace("2026-11-27", "2026-11-26"))
+    tokens = _official_tokens_at(actual, tcw, _utc(2026, 11, 27, 23, 30))
+    assert OFFICIAL + ":freshness_outside_cadence" not in tokens, tokens

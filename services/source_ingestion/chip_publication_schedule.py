@@ -772,8 +772,28 @@ def finmind_fundamental_publication_fresh(
     if deadline is None:
         return False
     stamp = source_timestamp.astimezone(TAIPEI_TZ).date()
-    max_deadline = finmind_fundamental_max_publication_date(dataset, now)
-    return stamp >= deadline and (max_deadline is not None and stamp <= max_deadline)
+    return stamp >= deadline and finmind_fundamental_stamp_is_statutory(dataset, stamp, now)
+
+
+def finmind_fundamental_stamp_is_statutory(dataset: str, stamp: date, now: datetime) -> bool:
+    """True when ``stamp`` equals the statutory deadline of a closed period (grace window included).
+
+    A stored period's source_timestamp is its statutory publication date, so a future stamp that
+    is not exactly such a deadline is not a real closed-period stamp.
+    """
+    from services.source_ingestion.feature_catalogue import statutory_available_date
+
+    today = now.astimezone(TAIPEI_TZ).date()
+    try:
+        ends = set(expected_finmind_fundamental_period_ends(dataset, today))
+        ends |= set(
+            expected_finmind_fundamental_period_ends(
+                dataset, today - timedelta(days=FINMIND_FUNDAMENTAL_PUBLICATION_GRACE_DAYS)
+            )
+        )
+    except ValueError:
+        return False
+    return stamp in {statutory_available_date(dataset, end) for end in ends}
 
 
 def finmind_fundamental_max_publication_date(dataset: str, now: datetime) -> date | None:
@@ -796,6 +816,7 @@ __all__ = [
     "FINMIND_FUNDAMENTAL_PUBLICATION_GRACE_DAYS",
     "finmind_fundamental_publication_fresh",
     "finmind_fundamental_max_publication_date",
+    "finmind_fundamental_stamp_is_statutory",
     "CHIP_PUBLICATION_SCHEDULES",
     "ChipPublicationSchedule",
     "ChipPublicationVerdict",

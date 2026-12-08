@@ -4960,6 +4960,7 @@ def _finmind_monthly_readback(available_time: str, now: datetime) -> dict[str, A
         ("2026-12-10T10:00:00Z", False),  # early-published Nov revenue (newest closed month)
         ("2026-11-10T10:00:00Z", False),  # required Oct revenue
         ("2027-01-10T10:00:00Z", True),  # Dec revenue: month not closed yet
+        ("2026-12-09T10:00:00Z", True),  # non-statutory future stamp
         ("2026-10-10T10:00:00Z", True),  # required period missing
     ],
 )

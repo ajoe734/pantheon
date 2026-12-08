@@ -123,6 +123,7 @@ def test_other_connectors_unchanged(monkeypatch) -> None:
         ("2026-12-10T10:00:00Z", False),  # early-published Nov revenue, statutory stamp ahead of now
         ("2027-01-10T10:00:00Z", True),  # Dec month not closed: no early-publish credit
         ("2026-10-10T10:00:00Z", True),  # required Oct period missing
+        ("2026-12-09T10:00:00Z", True),  # non-statutory future stamp
     ],
 )
 def test_early_published_monthly_revenue_window(ts, stale) -> None:

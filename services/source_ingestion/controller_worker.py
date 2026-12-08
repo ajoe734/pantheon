@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
@@ -784,6 +784,10 @@ def _collector_cover_event_time(trade_date: str) -> datetime:
     return datetime(day.year, day.month, day.day, 6, 30, tzinfo=timezone.utc)
 
 
+# Collector same-day close cover lands ~12:1xZ (after the 05:30Z close); prior session holds before.
+COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS = 7 * 3600
+
+
 def _collector_cover_session_close(trade_date: str) -> datetime:
     day = datetime.fromisoformat(trade_date)
     return datetime(day.year, day.month, day.day, 5, 30, tzinfo=timezone.utc)  # 13:30 Asia/Taipei
@@ -1281,14 +1285,19 @@ def _validate_terminal_readback(
                 if len(venue_receipts) == len(cover_ids) and all(r is not None and r <= now_dt for r in venue_receipts):
                     # Judge the cover by the governed trading calendar, not its receipt age:
                     # a Friday cover is current on Monday morning and after an exchange holiday.
+                    # The collector close lands COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS after the
+                    # 13:30 close, so judge against the latest session whose cover is due, and
+                    # never accept a cover newer than the latest closed session.
                     try:
-                        cover_current = (
-                            latest_closed_trading_session(now_dt).isoformat()
-                            == str(collector_close_cover["trade_date"])[:10]
+                        cover_day = date.fromisoformat(str(collector_close_cover["trade_date"])[:10])
+                        expected_day = latest_closed_trading_session(
+                            now_dt - timedelta(seconds=COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS)
                         )
+                        cover_current = expected_day <= cover_day <= latest_closed_trading_session(now_dt)
                     except ValueError:
                         cover_current = False
-                    staleness_seconds = 0 if cover_current else None
+                    if cover_current:
+                        staleness_seconds = 0
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
             if not isinstance(record, Mapping) or record.get("status") != "normalized":

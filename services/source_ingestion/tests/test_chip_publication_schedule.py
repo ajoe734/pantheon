@@ -524,3 +524,12 @@ def test_finmind_early_published_period_is_fresh_and_missing_required_fails():
     assert finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 12, 10), now)
     # Required Oct period (deadline 2026-11-10) missing: stored timestamp from Sep period -> stale
     assert not finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 10, 10), now)
+
+
+def test_finmind_non_statutory_future_stamps_are_rejected():
+    from services.source_ingestion.chip_publication_schedule import finmind_fundamental_publication_fresh
+
+    assert not finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 12, 9, 10), _utc(2026, 12, 7, 10, 50))
+    assert not finmind_fundamental_publication_fresh("tw_quarterly_statements", _utc(2027, 2, 15, 10), _utc(2027, 1, 5, 10, 50))
+    # statutory deadline of the newest closed quarter (Q4 -> 2027-03-31) is not yet closed on 2027-01-05
+    assert finmind_fundamental_publication_fresh("tw_quarterly_statements", _utc(2026, 11, 14, 10), _utc(2027, 1, 5, 10, 50))
