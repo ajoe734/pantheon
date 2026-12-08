@@ -151,6 +151,7 @@ def owners(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str, str, Any]
     monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", _ISS)
     monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", _AUD)
     monkeypatch.setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "2.0")
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", "bounded-owner-list-gateway-token")
     for name in _ALL_ENVS:
         monkeypatch.delenv(name, raising=False)
     empty_srv = _LocalOwnerServer(None, lambda _q: (200, {"items": []}))
