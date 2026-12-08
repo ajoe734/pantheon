@@ -64,6 +64,72 @@ _ISOLATION_FLAGS = (
 )
 
 
+def _parse_finite_sharpe(value: Any) -> tuple[Optional[float], bool]:
+    """Return ``(finite_float, True)`` if ``value`` is a finite number, else ``(None, False)``."""
+    if isinstance(value, bool) or value is None:
+        return None, False
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None, False
+    if not math.isfinite(num):
+        return None, False
+    return num, True
+
+
+def _window_sharpe_undefined_reason(window: Any) -> str:
+    """Resolve the adapter's undefined-Sharpe reason for a window summary."""
+    if isinstance(window, dict):
+        reason = window.get("sharpe_undefined_reason")
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+        per_inst = window.get("per_instrument_metrics")
+        if isinstance(per_inst, dict):
+            reasons: set[str] = set()
+            saw_nonfinite = False
+            for metrics in per_inst.values():
+                if not isinstance(metrics, dict) or "sharpe_ratio" not in metrics:
+                    continue
+                _, is_fin = _parse_finite_sharpe(metrics.get("sharpe_ratio"))
+                if is_fin:
+                    continue
+                saw_nonfinite = True
+                inst_reason = metrics.get("sharpe_undefined_reason")
+                if not isinstance(inst_reason, str) or not inst_reason.strip():
+                    return "unexplained_non_finite"
+                reasons.add(inst_reason.strip())
+            if saw_nonfinite and reasons:
+                if "no_trading_activity" in reasons:
+                    return "no_trading_activity"
+                if "zero_return_variance" in reasons:
+                    return "zero_return_variance"
+                return sorted(reasons)[0]
+    return "unexplained_non_finite"
+
+
+def _window_sharpe_instrument_counts(window: Any) -> Optional[Dict[str, Any]]:
+    """Extract per-window defined/excluded Sharpe instrument counts when present."""
+    if not isinstance(window, dict):
+        return None
+    if "sharpe_instruments_defined" not in window and "sharpe_instruments_excluded" not in window:
+        return None
+    defined = window.get("sharpe_instruments_defined")
+    excluded_raw = window.get("sharpe_instruments_excluded")
+    excluded = (
+        {str(k): int(v) for k, v in excluded_raw.items()}
+        if isinstance(excluded_raw, dict)
+        else {}
+    )
+    return {
+        "defined": int(defined) if isinstance(defined, int) and not isinstance(defined, bool) else None,
+        "excluded": excluded,
+    }
+
+
+def _format_sharpe_evidence(value: Optional[float]) -> str:
+    return f"{value:.3f}" if value is not None and math.isfinite(value) else "undefined"
+
+
 def _is_intraday_evaluation(evaluation: Dict[str, Any]) -> bool:
     block = evaluation.get("intraday")
     return (
@@ -1667,15 +1733,27 @@ class ReplicationGate:
         deflated_sharpe_threshold = float(deflation["deflated_sharpe_threshold"])
         sharpe_haircut = float(deflation["sharpe_haircut"])
 
-        is_sharpe = float(in_sample.get("sharpe_ratio", 0.0))
-        oos_sharpe = float(out_of_sample.get("sharpe_ratio", 0.0))
-        oos_max_drawdown = abs(float(out_of_sample.get("max_drawdown", 1.0)))
-        oos_total_return = float(out_of_sample.get("total_return", 0.0))
+        is_sharpe, is_sharpe_finite = _parse_finite_sharpe(in_sample.get("sharpe_ratio", 0.0))
+        oos_sharpe, oos_sharpe_finite = _parse_finite_sharpe(out_of_sample.get("sharpe_ratio", 0.0))
+        raw_oos_max_drawdown = float(out_of_sample.get("max_drawdown", 1.0))
+        oos_max_drawdown: Optional[float] = (
+            abs(raw_oos_max_drawdown) if math.isfinite(raw_oos_max_drawdown) else None
+        )
+        raw_oos_total_return = float(out_of_sample.get("total_return", 0.0))
+        oos_total_return: Optional[float] = (
+            raw_oos_total_return if math.isfinite(raw_oos_total_return) else None
+        )
         oos_round_trips = int(out_of_sample.get("round_trips", 0))
-        deflated_sharpe_ratio = oos_sharpe - sharpe_haircut
+        deflated_sharpe_ratio: Optional[float] = (
+            oos_sharpe - sharpe_haircut
+            if oos_sharpe is not None and math.isfinite(sharpe_haircut)
+            else None
+        )
 
-        bh_sharpe = float(bh_bench.get("sharpe_ratio", 0.0))
-        tw0050_sharpe = float(tw0050_bench.get("sharpe_ratio", 0.0))
+        bh_sharpe, bh_sharpe_finite = _parse_finite_sharpe(bh_bench.get("sharpe_ratio", 0.0))
+        tw0050_sharpe, tw0050_sharpe_finite = _parse_finite_sharpe(
+            tw0050_bench.get("sharpe_ratio", 0.0)
+        )
 
         wf_folds = walk_forward.get("folds", [])
         if not isinstance(wf_folds, list) or len(wf_folds) < self.config.walk_forward_folds:
@@ -1685,9 +1763,14 @@ class ReplicationGate:
                 evidence=f"Walk-forward evaluation requires {self.config.walk_forward_folds} folds",
                 details={"walk_forward": walk_forward},
             )
-        wf_fold_sharpes = [float(f.get("sharpe_ratio", 0.0)) for f in wf_folds]
-        wf_fold_returns = [float(f.get("total_return", 0.0)) for f in wf_folds]
-        positive_folds = [r for r in wf_fold_returns if r > 0.0]
+        wf_parsed = [_parse_finite_sharpe(f.get("sharpe_ratio", 0.0)) for f in wf_folds]
+        wf_fold_sharpes = [val for val, _ in wf_parsed]
+        wf_fold_sharpes_finite = all(ok for _, ok in wf_parsed)
+        raw_wf_fold_returns = [float(f.get("total_return", 0.0)) for f in wf_folds]
+        wf_fold_returns: List[Optional[float]] = [
+            r if math.isfinite(r) else None for r in raw_wf_fold_returns
+        ]
+        positive_folds = [r for r in raw_wf_fold_returns if math.isfinite(r) and r > 0.0]
         total_positive_return = sum(positive_folds)
         max_fold_profit_share = (
             max(positive_folds) / total_positive_return
@@ -1695,10 +1778,49 @@ class ReplicationGate:
             else 1.0
         )
         walk_forward_consistent = (
-            all(s > 0.0 for s in wf_fold_sharpes)
+            wf_fold_sharpes_finite
+            and all(s is not None and s > 0.0 for s in wf_fold_sharpes)
             and len(positive_folds) >= 2
             and max_fold_profit_share < 1.0
         )
+
+        sharpe_values_finite = (
+            is_sharpe_finite
+            and oos_sharpe_finite
+            and bh_sharpe_finite
+            and tw0050_sharpe_finite
+            and wf_fold_sharpes_finite
+        )
+
+        undefined_sharpe: Dict[str, str] = {}
+        if not is_sharpe_finite:
+            undefined_sharpe["in_sample"] = _window_sharpe_undefined_reason(in_sample)
+        if not oos_sharpe_finite:
+            undefined_sharpe["out_of_sample"] = _window_sharpe_undefined_reason(out_of_sample)
+        if not bh_sharpe_finite:
+            undefined_sharpe["buy_and_hold"] = _window_sharpe_undefined_reason(bh_bench)
+        if not tw0050_sharpe_finite:
+            undefined_sharpe["tw_0050"] = _window_sharpe_undefined_reason(tw0050_bench)
+        for idx, (fold, (_, ok)) in enumerate(zip(wf_folds, wf_parsed), start=1):
+            if not ok:
+                fold_idx = fold.get("fold_index", idx) if isinstance(fold, dict) else idx
+                undefined_sharpe[f"walk_forward_fold_{fold_idx}"] = (
+                    _window_sharpe_undefined_reason(fold)
+                )
+
+        sharpe_instruments: Dict[str, Any] = {}
+        for label, window in (("in_sample", in_sample), ("out_of_sample", out_of_sample)):
+            counts = _window_sharpe_instrument_counts(window)
+            if counts is not None:
+                sharpe_instruments[label] = counts
+        wf_instrument_counts: Dict[str, Any] = {}
+        for idx, fold in enumerate(wf_folds, start=1):
+            fold_idx = fold.get("fold_index", idx) if isinstance(fold, dict) else idx
+            counts = _window_sharpe_instrument_counts(fold)
+            if counts is not None:
+                wf_instrument_counts[f"fold_{fold_idx}"] = counts
+        if wf_instrument_counts:
+            sharpe_instruments["walk_forward_folds"] = wf_instrument_counts
 
         spec = request.proposed_strategy_spec if isinstance(request.proposed_strategy_spec, dict) else {}
         mandate_max_drawdown = float(
@@ -1706,10 +1828,23 @@ class ReplicationGate:
         )
 
         checks = {
-            "oos_sharpe_positive_after_costs": oos_sharpe > 0.0,
-            "oos_sharpe_exceeds_deflated_threshold": oos_sharpe > deflated_sharpe_threshold,
-            "oos_sharpe_beats_buy_and_hold": oos_sharpe > bh_sharpe,
-            "oos_max_drawdown_within_mandate": oos_max_drawdown <= mandate_max_drawdown,
+            "sharpe_values_finite": sharpe_values_finite,
+            "oos_sharpe_positive_after_costs": (
+                oos_sharpe is not None and oos_sharpe > 0.0
+            ),
+            "oos_sharpe_exceeds_deflated_threshold": (
+                oos_sharpe is not None
+                and math.isfinite(deflated_sharpe_threshold)
+                and oos_sharpe > deflated_sharpe_threshold
+            ),
+            "oos_sharpe_beats_buy_and_hold": (
+                oos_sharpe is not None
+                and bh_sharpe is not None
+                and oos_sharpe > bh_sharpe
+            ),
+            "oos_max_drawdown_within_mandate": (
+                oos_max_drawdown is not None and oos_max_drawdown <= mandate_max_drawdown
+            ),
             "oos_minimum_round_trips_met": oos_round_trips
             >= (self.config.min_oos_trades if intraday else self.config.min_oos_round_trips),
             "walk_forward_consistent_across_folds": walk_forward_consistent,
@@ -1747,6 +1882,8 @@ class ReplicationGate:
             "walk_forward_fold_sharpes": wf_fold_sharpes,
             "walk_forward_fold_returns": wf_fold_returns,
             "max_fold_profit_share": max_fold_profit_share,
+            "undefined_sharpe": undefined_sharpe,
+            "sharpe_instruments": sharpe_instruments,
             "transaction_costs": tx_costs,
             "history_check": history_check,
             "checks": checks,
@@ -1763,7 +1900,8 @@ class ReplicationGate:
                 passed=False,
                 evidence=(
                     f"Real backtest failed admission conditions ({', '.join(failed_checks)}): "
-                    f"IS Sharpe={is_sharpe:.3f}, OOS Sharpe={oos_sharpe:.3f}, "
+                    f"IS Sharpe={_format_sharpe_evidence(is_sharpe)}, "
+                    f"OOS Sharpe={_format_sharpe_evidence(oos_sharpe)}, "
                     f"deflated threshold={deflated_sharpe_threshold:.3f} (trial {trial_count})"
                 ),
                 details=details,
@@ -1773,9 +1911,10 @@ class ReplicationGate:
             criterion_id="real_backtest_validation",
             passed=True,
             evidence=(
-                f"Real Taiwan backtest passed: OOS Sharpe={oos_sharpe:.3f} > "
+                f"Real Taiwan backtest passed: OOS Sharpe={_format_sharpe_evidence(oos_sharpe)} > "
                 f"deflated threshold={deflated_sharpe_threshold:.3f} (trial {trial_count}), "
-                f"beat buy-and-hold ({bh_sharpe:.3f}), {oos_round_trips} OOS round trips"
+                f"beat buy-and-hold ({_format_sharpe_evidence(bh_sharpe)}), "
+                f"{oos_round_trips} OOS round trips"
             ),
             details=details,
         )

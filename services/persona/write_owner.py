@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrllibRequest, urlopen
 
@@ -1304,11 +1304,23 @@ class PersistentPersonaOwner:
         return PersonaBody.model_validate(record).model_dump(mode="json")
 
 
+MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA = 50
+MAX_TOTAL_CAPABILITY_SNAPSHOTS = 2000
+
+
 class PersistentCapabilitySnapshotOwner:
     """Persona-service owner for immutable capability snapshot receipts."""
 
-    def __init__(self, records: _OwnerRecordStore) -> None:
+    def __init__(
+        self,
+        records: _OwnerRecordStore,
+        *,
+        max_per_persona: int = MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA,
+        max_total: int = MAX_TOTAL_CAPABILITY_SNAPSHOTS,
+    ) -> None:
         self._records = records
+        self._max_per_persona = max(1, int(max_per_persona))
+        self._max_total = max(1, int(max_total))
 
     @classmethod
     def from_json_path(cls, path: str | Path) -> "PersistentCapabilitySnapshotOwner":
@@ -1321,6 +1333,72 @@ class PersistentCapabilitySnapshotOwner:
             for key, value in dict(record).items()
             if key != "generated_at"
         }
+
+    def _prune_snapshots_if_needed(self, persona_id: str, keep_snapshot_id: str) -> None:
+        """Synchronous write-time compaction keeping latest snapshot per (persona, scope) within caps."""
+        delete_cas = getattr(self._records, "delete_if_matches", None)
+        delete_fn = getattr(self._records, "delete", None)
+        if not callable(delete_cas) and not callable(delete_fn):
+            return
+        all_rows = [r for r in self._records.list_all() if isinstance(r, Mapping) and r.get("snapshot_id")]
+        persona_rows = [r for r in all_rows if str(r.get("persona_id") or "") == persona_id]
+        if len(persona_rows) <= self._max_per_persona and len(all_rows) <= self._max_total:
+            return
+
+        def _row_key(row: Mapping[str, Any]) -> tuple[str, str]:
+            return (str(row.get("generated_at") or ""), str(row.get("snapshot_id") or ""))
+
+        def _protected_ids(rows: list[Mapping[str, Any]]) -> set[str]:
+            protected: set[str] = {keep_snapshot_id}
+            latest_by_scope: dict[tuple[str, str], Mapping[str, Any]] = {}
+            for r in rows:
+                pid = str(r.get("persona_id") or "")
+                meta = r.get("metadata") if isinstance(r.get("metadata"), Mapping) else {}
+                scope = str(meta.get("scope") or "daily_cycle")
+                k = (pid, scope)
+                prev = latest_by_scope.get(k)
+                if prev is None or _row_key(r) > _row_key(prev):
+                    latest_by_scope[k] = r
+            for r in latest_by_scope.values():
+                protected.add(str(r.get("snapshot_id") or ""))
+            return protected
+
+        def _delete_row(row: Mapping[str, Any]) -> None:
+            sid = str(row.get("snapshot_id") or "")
+            if not sid:
+                return
+            try:
+                if callable(delete_cas):
+                    delete_cas(sid, dict(row))
+                elif callable(delete_fn):
+                    delete_fn(sid)
+            except Exception:
+                pass
+
+        if len(persona_rows) > self._max_per_persona:
+            protected = _protected_ids(persona_rows)
+            ordered = sorted(persona_rows, key=_row_key)
+            to_drop = len(persona_rows) - self._max_per_persona
+            for row in ordered:
+                if to_drop <= 0:
+                    break
+                if str(row.get("snapshot_id") or "") in protected:
+                    continue
+                _delete_row(row)
+                to_drop -= 1
+
+        remaining = [r for r in self._records.list_all() if isinstance(r, Mapping) and r.get("snapshot_id")]
+        if len(remaining) > self._max_total:
+            protected_all = _protected_ids(remaining)
+            ordered_all = sorted(remaining, key=_row_key)
+            to_drop_all = len(remaining) - self._max_total
+            for row in ordered_all:
+                if to_drop_all <= 0:
+                    break
+                if str(row.get("snapshot_id") or "") in protected_all:
+                    continue
+                _delete_row(row)
+                to_drop_all -= 1
 
     def upsert(
         self,
@@ -1357,6 +1435,7 @@ class PersistentCapabilitySnapshotOwner:
                 record,
             )
             if committed:
+                self._prune_snapshots_if_needed(request.persona_id, request.snapshot_id)
                 return CapabilitySnapshotBody.model_validate(canonical or record)
         raise PersonaConcurrentUpdate(
             f"Capability snapshot {request.snapshot_id!r} changed concurrently"
@@ -1411,6 +1490,18 @@ _TRAINING_TARGET_BINDING_FIELDS = (
     "approval_digest",
     "generation",
 )
+
+
+class ReadActionEvidenceSegmentBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ticket_id: str = Field(min_length=1, max_length=160)
+    kind: Literal["research_note", "research_artifact"] = "research_note"
+    artifact_id: str = Field(min_length=1, max_length=200)
+    checksum: str | None = Field(default=None, max_length=128)
+    expected_revision: int | None = Field(default=None, ge=0)
+    offset_bytes: int = Field(default=0, ge=0, le=10_000_000)
+    max_bytes: int = Field(default=1200, ge=1, le=1200)
 
 
 class CommitPersonaTrainingTargetRequest(BaseModel):
@@ -2092,6 +2183,7 @@ def create_app(
     tool_measurement_owner: Any | None = None,
     tool_experience_owner: Any | None = None,
     tool_lifecycle_owner: Any | None = None,
+    action_evidence_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> FastAPI:
     persistent_owner = owner or build_persona_owner()
     governance_decision_verifier = (
@@ -2330,6 +2422,85 @@ def create_app(
             raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc
         except PersonaNotFound as exc:
             raise HTTPException(status_code=404, detail="Persona not found") from exc
+
+    def _default_action_evidence_reader(
+        persona_dict: Mapping[str, Any],
+        ticket_id: str,
+        ref: Mapping[str, Any],
+        *,
+        expected_revision: int | None = None,
+        offset_bytes: int = 0,
+        max_bytes: int = 1200,
+    ) -> dict[str, Any]:
+        from services.persona.persona_cycle_controller import HttpOwners
+
+        owners = HttpOwners(os.environ)
+        return owners.read_action_evidence_segment(
+            persona_dict,
+            ticket_id,
+            ref,
+            expected_revision=expected_revision,
+            offset_bytes=offset_bytes,
+            max_bytes=max_bytes,
+        )
+
+    active_action_evidence_reader = action_evidence_reader or _default_action_evidence_reader
+
+    @app.post("/api/personas/{persona_id}/action-evidence-segment")
+    def read_persona_action_evidence_segment(
+        persona_id: str,
+        body: ReadActionEvidenceSegmentBody,
+        authorization: str | None = Header(default=None),
+        tenant_id: str = Header(alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        """Authorized read-only continuation slice of a Research ticket/note attached to this persona."""
+        try:
+            _, admitted = resolve_persona_tenant_scope(authorization, tenant_id, _AUTHENTICATED_READ_ROLES)
+            persona = persistent_owner.get(persona_id).model_dump(mode="json")
+            if persona.get("tenant_id") != admitted:
+                raise HTTPException(status_code=404, detail="Persona not found")
+            if persona.get("status") != "active" or persona.get("lifecycle_state") in {"consultable", "frozen", "retired"}:
+                raise HTTPException(status_code=403, detail={"reason": "persona_not_eligible_for_action_evidence"})
+            ref: dict[str, Any] = {
+                "kind": body.kind,
+                "artifact_id": body.artifact_id,
+            }
+            if body.checksum:
+                ref["checksum"] = body.checksum
+            return active_action_evidence_reader(
+                persona,
+                body.ticket_id,
+                ref,
+                expected_revision=body.expected_revision,
+                offset_bytes=body.offset_bytes,
+                max_bytes=body.max_bytes,
+            )
+        except PersonaAuthorityError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc
+        except PersonaNotFound as exc:
+            raise HTTPException(status_code=404, detail="Persona not found") from exc
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            reason = str(exc).strip() or "invalid_evidence_segment_request"
+            code = (
+                403
+                if reason in {
+                    "ticket_scope_mismatch",
+                    "evidence_tenant_mismatch",
+                    "evidence_ticket_scope_mismatch",
+                    "private_source_forbidden",
+                    "unproven_memory_sharing_scope",
+                    "evidence_not_attached_to_ticket",
+                }
+                else 422
+            )
+            raise HTTPException(status_code=code, detail={"reason": reason}) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"reason": f"action_evidence_unavailable:{type(exc).__name__}"},
+            ) from exc
 
     @app.post(
         "/api/personas",

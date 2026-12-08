@@ -89,15 +89,15 @@ def evaluate(art, *, attest=True, with_dataset=True, **config):
 
 
 def test_screen_that_beats_whole_boundary_control_is_measured_and_both_variants_count():
-    gate, request, response, result = evaluate(artifact("top"))
+    # Excluding non-selected (non-trading) symbols from the aggregate Sharpe yields
+    # a finite screened OOS Sharpe, so the primary oos_sharpe comparison applies.
+    gate, request, response, result = evaluate(artifact("top", pool_count=2))
     contribution = result.details["screen_contribution"]
     assert contribution["status"] == "contributes"
-    # the recorded OOS window has zero-variance returns for the screened run, so the
-    # comparison falls back to after-cost total return
-    assert contribution["comparison_metric"] == "oos_total_return"
-    assert contribution["screened_oos_total_return"] > contribution["control_oos_total_return"]
+    assert contribution["comparison_metric"] == "oos_sharpe"
+    assert contribution["screened_oos_sharpe"] > contribution["control_oos_sharpe"]
     assert contribution["oos_improvement"] == pytest.approx(
-        contribution["screened_oos_total_return"] - contribution["control_oos_total_return"])
+        contribution["screened_oos_sharpe"] - contribution["control_oos_sharpe"])
     assert contribution["boundary_symbols"] == ["0050.TW", "2317.TW", "2330.TW"]
     # screen variant + entry variant each incremented the family counter
     assert contribution["trial_accounting"] == {
