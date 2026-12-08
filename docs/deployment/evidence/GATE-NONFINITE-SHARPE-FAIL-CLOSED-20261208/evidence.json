@@ -3,8 +3,9 @@
   "owner": "Antigravity",
   "reviewer": "Claude",
   "delivery_state": "in_review_pr",
-  "base_dev_sha": "8ea0cab2315fcd84891ea96149578d006aba6745",
+  "base_dev_sha": "e6cfcd34741051327467a1a3a9a4dc17d5a8d0c3",
   "code_commit_sha": "8bcd1904abbdef78ccab6ce8ef3524ef03b2e886",
+  "merge_dev_commit_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
   "pre_rebase_full_suite_sha": "22391f4ccb83b572b03d560a715302f04b0ff62b",
   "acceptance": {
     "1_adapter_aggregate_single_helper": {
@@ -119,9 +120,9 @@
   },
   "validation": [
     {
-      "name": "Full Research suite (exact branch-ci.yml dev-push command in CI-parity venv with QuantLib, mlflow, vectorbt 1.1.1, statsmodels 0.15.0, ruptures 1.1.10, pytest-xdist 3.6.1)",
+      "name": "Full Research suite on merged dev head (exact branch-ci.yml dev-push command in CI-parity venv with QuantLib, mlflow, vectorbt 1.1.1, statsmodels 0.15.0, ruptures 1.1.10, pytest-xdist 3.6.1)",
       "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q -n 4 --dist=loadfile services/research",
-      "head_sha": "22391f4ccb83b572b03d560a715302f04b0ff62b",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
       "passed": 1482,
       "failed": 0,
       "skipped": 117,
@@ -129,28 +130,55 @@
       "exit_code": 0
     },
     {
-      "name": "Focused adapter, replication gate, screen contribution, intraday gate, and promotion gate suites on rebased head",
-      "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q -n 4 --dist=loadfile services/research/vectorbt/test_adapter.py services/research/replication/test_gate.py services/research/replication/tests/test_gate_screen_contribution.py services/research/replication/tests/test_gate_intraday.py services/registry/promotion/test_gate.py",
-      "head_sha": "8bcd1904abbdef78ccab6ce8ef3524ef03b2e886",
-      "passed": 179,
+      "name": "Newly merged survivorship gate integration suite on merged dev head",
+      "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q services/research/tests/test_screen_survivorship_gate_integration.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0,
+      "exit_code": 0
+    },
+    {
+      "name": "Focused adapter, replication gate, and screen contribution suites on merged dev head",
+      "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q services/research/vectorbt/test_adapter.py services/research/replication/test_gate.py services/research/replication/tests/test_gate_screen_contribution.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 140,
       "failed": 0,
       "skipped": 0,
       "subtests_passed": 5,
       "exit_code": 0
     },
     {
-      "name": "Training-session suite",
-      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/ts TRAINING_SESSION_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/ts .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/training-session",
-      "head_sha": "22391f4ccb83b572b03d560a715302f04b0ff62b",
-      "passed": 263,
+      "name": "Intraday replication gate suite on merged dev head",
+      "command": "/tmp/pantheon-research-venv-20261208/bin/python -m pytest -q services/research/replication/tests/test_gate_intraday.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 31,
+      "failed": 0,
+      "skipped": 0,
+      "exit_code": 0
+    },
+    {
+      "name": "Promotion gate suite on merged dev head",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry/promotion/test_gate.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0,
+      "exit_code": 0
+    },
+    {
+      "name": "Training-session suite on merged dev head",
+      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/ts2 TRAINING_SESSION_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/ts2 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/training-session",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 266,
       "failed": 0,
       "skipped": 2,
       "exit_code": 0
     },
     {
-      "name": "Registry suite",
-      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/reg WANDB_LOCAL_STORE_DIR=/tmp/gate-nonfinite-suite-tmp/reg .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry",
-      "head_sha": "22391f4ccb83b572b03d560a715302f04b0ff62b",
+      "name": "Registry suite on merged dev head",
+      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/reg2 WANDB_LOCAL_STORE_DIR=/tmp/gate-nonfinite-suite-tmp/reg2 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/registry",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
       "passed": 704,
       "failed": 0,
       "skipped": 62,
@@ -158,28 +186,28 @@
       "exit_code": 0
     },
     {
-      "name": "Evolution suite",
-      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/evo EVOLUTION_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/evo INCIDENT_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/evo .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/evolution",
-      "head_sha": "22391f4ccb83b572b03d560a715302f04b0ff62b",
-      "passed": 641,
+      "name": "Evolution suite on merged dev head",
+      "command": "TMPDIR=/tmp/gate-nonfinite-suite-tmp/evo2 EVOLUTION_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/evo2 INCIDENT_DATA_DIR=/tmp/gate-nonfinite-suite-tmp/evo2 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/evolution",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
+      "passed": 658,
       "failed": 0,
       "skipped": 3,
       "subtests_passed": 18,
       "exit_code": 0
     },
     {
-      "name": "Acceptance discovery pipeline day probe tests",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_pipeline_day.py",
-      "head_sha": "22391f4ccb83b572b03d560a715302f04b0ff62b",
+      "name": "Acceptance discovery pipeline day probe tests on merged dev head",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_discovery_pipeline_day.py",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
       "passed": 87,
       "failed": 0,
       "skipped": 0,
       "exit_code": 0
     },
     {
-      "name": "Repository CI guards (storage manifest, test inventory, runtime mirror guard, diff budget, commit trailers)",
-      "command": "check_storage_manifest.py && ci_test_inventory.py check && check_staged_generated_files.py && diff_budget.py && check_commit_trailers.py",
-      "head_sha": "22391f4ccb83b572b03d560a715302f04b0ff62b",
+      "name": "Repository CI guards (commit trailers, storage manifest, test inventory, generated files, diff budget, research-venv pip check)",
+      "command": "check_commit_trailers.py --range origin/dev..HEAD && check_storage_manifest.py && ci_test_inventory.py check && git diff --name-status origin/dev..HEAD | check_staged_generated_files.py --diff-name-status && diff_budget.py --base origin/dev --head HEAD && /tmp/pantheon-research-venv-20261208/bin/python -m pip check",
+      "head_sha": "d5a07084a2910bdf82d90d672801586fee1badad",
       "exit_code": 0
     }
   ],
