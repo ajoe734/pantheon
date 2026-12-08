@@ -2,6 +2,27 @@
  "entries": [
   {
    "bound_proof": {
+    "contains": "if self.tenant_retained_bytes(tenant_id) + add_bytes > self.effective_tenant_cap_bytes():",
+    "file": "services/control-plane/bff/agora/trading_room/library_store.py"
+   },
+   "bound_status": "bounded",
+   "cap": "LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736 (64 GiB) enforced by admit_payload_bytes against the normalized tables (no physical ceiling on Postgres); CHECK constraints in 001_agora_library_and_idempotency.sql bound row sizes (payload 256 KiB, listing 8 KiB, record 4 KiB, search/audit rows, receipt 4 KiB); trading_room_schema_migrations holds one row per applied migration",
+   "cleanup": "LibraryStoreMixin._prune (daily + quota-triggered, inside the commit path): superseded revisions/retired releases/audit after 30 days, receipts after 7 days, revoked grants and retired installations after 30 days, expired previews (canonical proposals) after 1 h; revoked release tombstones are never pruned",
+   "growth_driver": "Library user mutations (<= 200 admitted/user/UTC day, <= 20 payload writes) and Workspace/Library/Trading-Room idempotency receipts; one row per admitted record, written in the committing transaction",
+   "growth_per_day": "Same bound as the WP8 Library runtime budget entry (AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207): per-user daily admission caps, 32 MiB/user and 64 GiB tenant retained-byte caps; receipts <= 1400/user x 4 KiB; audit/search rows <= 2 KiB",
+   "kind": "table",
+   "owner": "Agora trading-room persistence owner (trading_room/library_pg.py + migrations/001_agora_library_and_idempotency.sql)",
+   "pattern": "services/control-plane/bff/agora/trading_room/(migrations/001_agora_library_and_idempotency\\.sql::\\$\\{AGORA_SCHEMA\\}\\.(library_[a-z_]+|trading_room_idempotency(_payloads)?)|library_pg\\.py::\\{schema\\}\\.\\{LEDGER_TABLE\\})",
+   "readers": [
+    "services/control-plane/bff/agora/trading_room/library_pg.py",
+    "services/control-plane/bff/agora/trading_room/library_service.py",
+    "services/control-plane/bff/agora/trading_room/store.py"
+   ],
+   "register_class": "RC4",
+   "task": "AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208"
+  },
+  {
+   "bound_proof": {
     "contains": "def _record_market_closures",
     "file": "services/source_ingestion/connectors/collector_bundle.py"
    },
@@ -7778,25 +7799,25 @@
    "writer": "PersonaToolBroker._Store.record populates calls.measurement on existing SQLite calls rows; no new table, file, queue, or recurring job."
   },
   {
-   "name": "Agora Widget & Workspace Template Library persistence and atomic idempotency (agora.trading_room_store_state row library-v1 and trading-room-v1 idempotency receipts; Library assets, revisions, releases, grants, collections, installations, previews, search projection, audit, quota)",
+   "name": "Agora Widget & Workspace Template Library persistence and atomic idempotency (normalized agora.library_assets / library_asset_revisions / library_releases / library_access_grants / library_collections / library_installations / library_search_index / library_audit_events / library_quota_usage + agora.trading_room_idempotency[_payloads]; install previews are canonical Workspace proposals; versioned migration 001_agora_library_and_idempotency.sql)",
    "owner": "Agora trading-room persistence owner (services/control-plane/bff/agora/trading_room/store.py + library_store.py + library_service.py)",
-   "writer": "LibraryStoreMixin.library_commit / commit_library_workspace_operation / commit_workspace_mutation: one atomic commit per admitted user mutation (RLock + snapshot in memory; Library-only ops (library_commit / library_cleanup / library_read) lock and rewrite ONLY the library-v1 row, with Library idempotency receipts stored in library-v1 (_lib_receipts); only workspace-spanning commits (commit_library_workspace_operation) lock trading-room-v1 then library-v1); LibraryStoreMixin.library_cleanup runs from the same commit path at most once per UTC day and on quota pressure (no new scheduler)",
+   "writer": "LibraryStoreMixin.library_commit / commit_library_workspace_operation / commit_workspace_mutation: one atomic commit per admitted user mutation (RLock + snapshot in memory; PostgresTradingRoomStore._call hydrates only the caller tenant's rows from the normalized tables under a per-tenant advisory lock (lock order: trading-room-v1 row FOR UPDATE first, then the tenant advisory lock), runs the unchanged mixin body, and writes back only the changed rows in the same transaction; Library and Workspace idempotency receipts share agora.trading_room_idempotency; the legacy library-v1 JSONB cell is retired by a one-time restartable backfill that renames it to library-v1.retired); LibraryStoreMixin.library_cleanup runs from the same commit path at most once per UTC day and on quota pressure (no new scheduler)",
    "task": "AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207",
    "register_class": "RC4",
    "cadence": "User action only: at most 200 admitted mutations per user per UTC day (LIBRARY_DAILY_MUTATIONS_PER_USER), of which at most 20 may write payload (draft revision, sanitized publication, import); retries with the same Idempotency-Key replay the committed receipt and consume 0 quota, 0 audit rows and 0 versions; search projection is written synchronously in the same commit (<= 8 row changes per op)",
-   "cap": "LIBRARY_DAILY_MUTATIONS_PER_USER = 200; LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER = 20; LIBRARY_MAX_METADATA_BYTES_PER_OP = 16384 (16 KiB); LIBRARY_MAX_PORTABLE_PACKAGE_BYTES = 262144 (256 KiB) with LIBRARY_MAX_WIDGET_CONFIG_BYTES = 131072 per widget; LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER = 32 MiB; LIBRARY_MAX_TENANT_RELEASES = 10000; LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736 (64 GiB); 50 assets, 20 retained revisions per asset, 200 collection entries and 200 active installations per user; idempotency receipts <= 4 KiB and <= 1400 retained per user; search rows <= 2 KiB; audit rows <= 2 KiB. Every cap is checked inside the committing transaction and rejects with 429 library_daily_quota_exceeded / library_quota_reached before any write. Additional bounds: pending install/upgrade/rollback/uninstall previews <= 50 per user with 1 h TTL (LIBRARY_PREVIEW_TTL_SECONDS / LIBRARY_MAX_PENDING_PREVIEWS_PER_USER, oldest evicted at write); tenant_retained_bytes() counts previews, grants, audit rows and idempotency receipts in addition to payloads/listings/records. Postgres effective tenant cap = min(64 GiB, 512 MiB) because library-v1 is a single JSONB cell (LIBRARY_PHYSICAL_CEILING_BYTES); admission fails closed with 429 library_quota_reached",
+   "cap": "LIBRARY_DAILY_MUTATIONS_PER_USER = 200; LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER = 20; LIBRARY_MAX_METADATA_BYTES_PER_OP = 16384 (16 KiB); LIBRARY_MAX_PORTABLE_PACKAGE_BYTES = 262144 (256 KiB) with LIBRARY_MAX_WIDGET_CONFIG_BYTES = 131072 per widget; LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER = 32 MiB; LIBRARY_MAX_TENANT_RELEASES = 10000; LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736 (64 GiB); 50 assets, 20 retained revisions per asset, 200 collection entries and 200 active installations per user; idempotency receipts <= 4 KiB and <= 1400 retained per user; search rows <= 2 KiB; audit rows <= 2 KiB. Every cap is checked inside the committing transaction and rejects with 429 library_daily_quota_exceeded / library_quota_reached before any write. Additional bounds: pending install/upgrade/rollback/uninstall previews <= 50 per user with 1 h TTL (LIBRARY_PREVIEW_TTL_SECONDS / LIBRARY_MAX_PENDING_PREVIEWS_PER_USER, oldest evicted at write); tenant_retained_bytes() counts previews, grants, audit rows and idempotency receipts in addition to payloads/listings/records. The 64 GiB tenant cap is the real enforced Postgres cap: the normalized tables have no single-cell ceiling (PostgresTradingRoomStore.LIBRARY_PHYSICAL_CEILING_BYTES = None, so effective_tenant_cap_bytes() = LIBRARY_TENANT_AGGREGATE_CAP_BYTES) and admit_payload_bytes rejects with 429 library_quota_reached before any write once tenant_retained_bytes + add_bytes exceeds it",
    "size": "Idempotency receipt <= 4 KiB; asset metadata <= 4 KiB; release listing <= 8 KiB; collection / installation record <= 4 KiB; search row <= 2 KiB; audit row <= 2 KiB; canonical payload <= 256 KiB. Hosted row sizes are not measured yet (pg_total_relation_size calibration is a WP-8 hosted-acceptance step)",
    "size_per_day": "Pessimistic at N=1000 users: 1000 x 20 x 256 KiB = 4.88 GiB/day gross payload before cleanup, 1000 x 200 x 16 KiB = 3.05 GiB/day metadata bound, receipts 781 MiB/day, audit 391 MiB/day",
    "growth_per_day": "Bounded by the per-user daily admission cap and the 32 MiB/user + 64 GiB tenant retained-byte caps; retained ceiling at N=1000 about 31.25 GiB personal payload + 5.34 GiB receipts + 11.45 GiB audit + 507.82 MiB search rows",
    "count_at_hosted_scale": "0 Library rows before this task; acceptance ceiling at N=1000: <= 260000 search rows, <= 10000 tenant releases, <= 400000 collection + installation rows",
-   "cleanup": "Daily + quota-triggered pass inside the existing commit path (LibraryStoreMixin._admit_mutation / admit_payload_bytes -> _prune): superseded unreferenced draft revisions after 30 days, retired unreferenced releases after 30 days, audit rows after 30 days, completed idempotency receipts after 7 days. Also pruned in the same pass: expired previews (TTL 1 h), revoked grants after 30 days (REVOKED_GRANT_PRUNE_SECONDS), and uninstalled/upgraded/rolled_back/retired installations after 30 days unless they are a rollback target of an active installation or referenced by a pending preview (INSTALLATION_RETIRED_PRUNE_SECONDS). Never prunes a current draft, an installed or released revision, rollback versions, or a revoked release tombstone. Deviation recorded: Library state is stored as a separate JSONB row (state_id library-v1) in agora.trading_room_store_state, not as normalized agora.library_* tables, so the existing trading-room-v1 row does not grow with Library payloads; the normalized-table split in SD_FREEZE_LIBRARY_PERSISTENCE section 2 remains a follow-up if hosted measurement shows the 1 GiB JSONB limit is approached",
+   "cleanup": "Daily + quota-triggered pass inside the existing commit path (LibraryStoreMixin._admit_mutation / admit_payload_bytes -> _prune): superseded unreferenced draft revisions after 30 days, retired unreferenced releases after 30 days, audit rows after 30 days, completed idempotency receipts after 7 days. Also pruned in the same pass: expired previews (TTL 1 h), revoked grants after 30 days (REVOKED_GRANT_PRUNE_SECONDS), and uninstalled/upgraded/rolled_back/retired installations after 30 days unless they are a rollback target of an active installation or referenced by a pending preview (INSTALLATION_RETIRED_PRUNE_SECONDS). Never prunes a current draft, an installed or released revision, rollback versions, or a revoked release tombstone. Previews are pruned as canonical Workspace proposals (sourceKind=library_install). The previous library-v1 JSONB-cell deviation (512 MiB ceiling) is closed by the normalized tables; the retired library-v1.retired row is the backup/rollback source and is deleted after required backup verification",
    "readers": [
     "services/control-plane/bff/agora/trading_room/library_service.py",
     "services/control-plane/bff/agora/trading_room/routes/library.py (GET /bff/agora/library/*)"
    ],
    "bound_proof": {
-    "file": "services/control-plane/bff/agora/trading_room/library_budgets.py",
-    "contains": "LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736"
+    "file": "services/control-plane/bff/agora/trading_room/library_store.py",
+    "contains": "if self.tenant_retained_bytes(tenant_id) + add_bytes > self.effective_tenant_cap_bytes():"
    }
   },
   {
