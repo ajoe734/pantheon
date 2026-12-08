@@ -655,14 +655,22 @@ def test_manifest_without_pinned_transport_keeps_exact_artifact_and_verdict_shap
 _OO_PATH = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "persona-member-book-official-open"
 
 
-def _official_open_probe():
+def _official_open_probe(fixed=None):
+    """Load the probe; scenarios pin FIXED_INSTANT to their own anchor (default _OO_BUILD) so each keeps its
+    shape; test_official_open_probe_fixed_instant_constant_and_source reads the shipped constant."""
     from importlib.machinery import SourceFileLoader
     from importlib.util import module_from_spec, spec_from_loader
 
     loader = SourceFileLoader("persona_member_book_official_open_probe", str(_OO_PATH))
     module = module_from_spec(spec_from_loader(loader.name, loader))
     loader.exec_module(module)
+    module.FIXED_INSTANT = _oo_dt(fixed or _OO_BUILD)
     return module
+
+
+def _oo_dt(value):
+    from datetime import datetime
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 # The recorded hosted journey tj_e6eb7d82: persona-6507750312870d03a241 bought 45 x 2317.TWSE in the
@@ -1091,6 +1099,8 @@ def _oo_main(monkeypatch, capsys, probe_module, details, *, journeys=None, build
     monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", "viewer")
     monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", "secret")
     dep_manifest = {"deployedAt": deployed_at or build} if manifest is None else manifest
+    # the probe no longer reads build_time or deployment.json: the scenario anchor is its fixed instant
+    probe_module.FIXED_INSTANT = max(_oo_dt(build), _oo_dt(deployed_at or build))
 
     def fake_request(req):
         url = req.full_url
@@ -1125,7 +1135,7 @@ def test_official_open_probe_fails_structural_errors_even_without_a_post_build_b
     rc, report = _oo_main(monkeypatch, capsys, probe_module, root_details, build=build)
     assert rc == 1
     assert report["skipped"] is False and report["passed"] is False and "reason" not in report
-    assert report["build_session"] == "2026-12-03" and report["latest_official_bar"] is None
+    assert report["fixed_instant"] == "2026-12-02T18:28:10+00:00" and report["latest_official_bar"] is None
     assert report["trading_personas"] == 3 and report["books_checked"] == 0
     assert report["failed"] == {
         third: ["official_open_summary_missing:artifact-persona-paper-06d4775a9b6a8f63b311"],
@@ -1183,7 +1193,7 @@ def test_official_open_probe_waiting_and_qualifying_bar_controls(monkeypatch, ca
         assert rc == 77
         assert report["skipped"] is True and report["passed"] is False
         assert report["reason"] == probe_module.NO_BOOK
-        assert report["build_session"] == "2026-12-03" and report["latest_official_bar"] == bar
+        assert report["fixed_instant"] and report["latest_official_bar"] == bar
         assert report["failed"] == {} and report["books_checked"] == 0
 
     # One structural error while two other books already have a qualifying bar (2026-12-04 > 2026-12-03) -> fail 1.
@@ -1354,7 +1364,7 @@ def test_official_open_probe_root_47182018543_post_switch_prior_session_receipt_
                           build=build, deployed_at=deployed_at, source=pre_ds, source_runs=pre_ds)
     assert rc == 77
     assert report["skipped"] is True and report["passed"] is False and report["reason"] == probe_module.NO_BOOK
-    assert report["build_session"] == "2026-12-04" and report["deploy_cutoff"] == "2026-12-03T21:00:33+00:00"
+    assert report["fixed_instant"] == "2026-12-03T21:00:33+00:00"
     assert report["official_receipt"]["arrived_after_deploy"] is False and report["books_checked"] == 0
 
     # B. Post-switch ingest-31008487183c arrived at 23:35:25Z (session 2026-12-03), books still on 2026-12-02 -> pending (77).
@@ -1385,7 +1395,7 @@ def test_official_open_probe_root_47182018543_post_switch_prior_session_receipt_
                           build=build, deployed_at=deployed_at, source=post_ds, source_runs=post_ds)
     assert rc == 0
     assert report["passed"] is True and report["skipped"] is False and report["failed"] == {}
-    assert report["build_session"] == "2026-12-04" and report["target_official_bar"] == "2026-12-03"
+    assert report["fixed_instant"] == "2026-12-03T21:00:33+00:00" and report["target_official_bar"] == "2026-12-03"
     assert report["books_checked"] == 3 and report["results"] == {third: "ok", _OO_PID: "ok", _OO_OTHER: "ok"}
 
     # D. Same post-switch ingest with a wrong settlement price -> FAIL (1), never skipped.
@@ -1417,8 +1427,8 @@ def test_official_open_probe_root_47182018543_post_switch_prior_session_receipt_
 
 def test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_observed_at_waits(monkeypatch, capsys):
     """A same-session official bar delivered after deploy passes once books refresh post-deploy;
-    a persona whose member_virtual_books.observed_at is at/before deploy_cutoff stays pending even if
-    its latest_official_bar already matches receipt_session."""
+    a persona whose member_virtual_books.observed_at is at/before the qualifying receipt's finished_at stays
+    pending even if its latest_official_bar already matches receipt_session."""
     probe_module = _official_open_probe()
     build = "2026-12-03T01:00:00Z"       # Taipei 2026-12-03 09:00
     deployed_at = "2026-12-03T02:00:00Z"  # Taipei 2026-12-03 10:00
@@ -1427,7 +1437,7 @@ def test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_obse
     )
     src = _oo_source_detail(obs)
 
-    # observed_at before deploy_cutoff -> pending (77) even though latest_official_bar == 2026-12-03.
+    # observed_at before the receipt's finished_at (07:00Z) -> pending (77) even though latest_official_bar == 2026-12-03.
     stale_obs_details = {
         _OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.5)])},
                             observed_at="2026-12-03T01:30:00Z"),
@@ -1435,16 +1445,18 @@ def test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_obse
     rc, report = _oo_main(monkeypatch, capsys, probe_module, stale_obs_details, journeys=_oo_hosted_bff(),
                           build=build, deployed_at=deployed_at, source=src)
     assert rc == 77 and report["reason"] == probe_module.PENDING
-    assert any("observed_at=2026-12-03T01:30:00+00:00" in item for item in report["pending"][_OO_PID])
+    assert any(item.endswith("observation_before_latest_official_receipt:observed_at=2026-12-03T01:30:00+00:00"
+                             ":receipt_finished_at=2026-12-03T07:00:00+00:00")
+               for item in report["pending"][_OO_PID])
 
-    # observed_at after deploy_cutoff -> same-session bar passes (0).
+    # observed_at after the receipt's finished_at -> same-session bar passes (0).
     fresh_obs_details = {
         _OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.5)])},
                             observed_at="2026-12-03T10:00:00Z"),
     }
     rc, report = _oo_main(monkeypatch, capsys, probe_module, fresh_obs_details, journeys=_oo_hosted_bff(),
                           build=build, deployed_at=deployed_at, source=src)
-    assert rc == 0 and report["passed"] is True and report["build_session"] == "2026-12-03"
+    assert rc == 0 and report["passed"] is True
     assert report["target_official_bar"] == "2026-12-03" and report["books_checked"] == 1
 
 
@@ -1698,7 +1710,8 @@ def test_official_open_probe_retained_winner_counterexample_and_independent_job_
         state = make_state(success, proof, latest, status, completed, count)
         ds = _oo_real_datasources_bff([state])
         fetch, seen = _oo_fetch(old_book_details, source=ds, source_runs=ds, jobs=empty_job_bff)
-        verdict = probe_module.run(fetch, manifest={"deployedAt": deployed_at})
+        probe_module.FIXED_INSTANT = _oo_dt(deployed_at)
+        verdict = probe_module.run(fetch)
         assert verdict["passed"] is False and verdict["skipped"] is True and verdict["books_checked"] == 0, name
         assert verdict["reason"] == probe_module.NO_BOOK, name
         assert verdict["official_receipt"]["qualifies"] is False and verdict["official_receipt"]["reason"] == exp_reason, name
@@ -1795,9 +1808,10 @@ def test_official_open_probe_fails_on_unavailable_or_missing_official_source_and
                           source=_oo_source_detail(no_ts))
     assert rc == 1 and report["failed"]["official_source"] == ["official_source_timestamp_missing"]
 
-    # 5. deployment.json missing deployedAt -> fail (1).
+    # 5. deployment.json is no longer read (FIXED_INSTANT anchors the probe): a manifest without deployedAt
+    #    no longer fails with deployed_at_unknown (changed assertion, see evidence.json).
     rc, report = _oo_main(monkeypatch, capsys, probe_module, details, build=build, manifest={"frontendSha": "abc"})
-    assert rc == 1 and report["passed"] is False and report["skipped"] is False and report["reason"] == "deployed_at_unknown"
+    assert "reason" not in report or report["reason"] != "deployed_at_unknown"
 
     # 6. BFF PR #8400 degraded observation_unavailable payload (via real create_datasources_router) -> fail (1).
     real_unavail_ds = _oo_real_datasources_bff([])
@@ -2991,3 +3005,54 @@ def test_official_open_probe_docstring_describes_the_new_states():
     for text in ("pool_changed_after_observation", "not_in_latest_observation", "no_active_members",
                  "no_member_books_to_check"):
         assert text in doc
+
+
+def test_official_open_probe_fixed_instant_constant_and_source():
+    """The shipped constant is the first successful hosted switch of 4c18bfa08 + ec057cff3 (GitHub deployment
+    8243075421, Root 47007488353) and cites its source; build_time and deployedAt no longer set it."""
+    shipped = _official_open_probe()
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    loader = SourceFileLoader("oo_shipped", str(_OO_PATH))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    assert module.FIXED_INSTANT.isoformat() == "2026-12-03T01:52:06+00:00"
+    doc = module.__doc__
+    assert "8243075421" in doc and "47007488353" in doc and "4c18bfa08" in doc and "ec057cff3" in doc
+    assert shipped is not module
+
+
+def _oo_fixed_scenario(*, build, deployed_at, receipt_at, observed_at, fixed="2026-12-03T01:52:06Z"):
+    probe_module = _official_open_probe(fixed)
+    source = _oo_source_detail(_oo_official_observed(
+        finished_at=receipt_at, source_timestamp="2026-12-03T06:30:00Z", run_id="ingest-fixed"))
+    details = {_OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.5)])},
+                                   observed_at=observed_at)}
+    fetch, seen = _oo_fetch(details, _oo_hosted_bff(), build=build, source=source)
+    return probe_module.run(fetch), seen
+
+
+def test_official_open_probe_later_build_time_and_deployed_at_do_not_make_it_pending():
+    # build_time and deployedAt are later than both the receipt and the observation (Root-like): still judged
+    report, seen = _oo_fixed_scenario(build="2026-12-08T19:00:00Z", deployed_at="2026-12-08T19:13:58Z",
+                                      receipt_at="2026-12-08T00:28:52Z", observed_at="2026-12-08T10:05:00Z")
+    assert report["passed"] is True and report["skipped"] is False and report["books_checked"] == 1
+    assert "/bff/version" not in seen and not any("deployment.json" in url for url in seen)
+
+
+def test_official_open_probe_observation_older_than_latest_receipt_is_pending():
+    report, _ = _oo_fixed_scenario(build="2026-12-03T02:00:00Z", deployed_at=None,
+                                   receipt_at="2026-12-08T00:28:52Z", observed_at="2026-12-07T10:05:00Z")
+    assert report["skipped"] is True and report["passed"] is False and report["reason"] == "member_books_pending_the_latest_official_bar"
+    assert report["pending"][_OO_PID] == [
+        f"{_OO_REF}:observation_before_latest_official_receipt:observed_at=2026-12-07T10:05:00+00:00"
+        ":receipt_finished_at=2026-12-08T00:28:52+00:00"]
+    assert report["failed"] == {} and report["results"][_OO_PID] == "pending"
+
+
+def test_official_open_probe_receipt_finished_before_fixed_instant_does_not_qualify():
+    report, _ = _oo_fixed_scenario(build="2026-11-01T00:00:00Z", deployed_at=None,
+                                   receipt_at="2026-12-03T00:28:52Z", observed_at="2026-12-03T10:05:00Z")
+    assert report["official_receipt"]["qualifies"] is False
+    assert report["official_receipt"]["reason"] == "before_deploy_cutoff"
+    assert report["skipped"] is True and report["reason"] == "no_official_bar_delivered_after_deploy"
