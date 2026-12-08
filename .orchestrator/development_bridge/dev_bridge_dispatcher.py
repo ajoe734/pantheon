@@ -719,35 +719,46 @@ def _work_class(packet: DevTaskPacket) -> str:
     return str(packet.work_class or "security").strip().lower()
 
 
+def _tool_capability_intake(packet: DevTaskPacket) -> Optional[Dict[str, object]]:
+    raw = getattr(packet, "tool_capability_intake", None)
+    if raw is None and isinstance(packet.model_extra, Mapping):
+        raw = packet.model_extra.get("tool_capability_intake") or packet.model_extra.get(
+            "toolCapabilityIntake"
+        )
+    return dict(raw) if isinstance(raw, Mapping) else None
+
+
 def _task_metadata(packet: DevTaskPacket, task: BridgeTask) -> Dict[str, object]:
     operator = packet.operator_authorization
     work_class = _work_class(packet)
-    return {
-        "dev_bridge": {
-            "packet_id": packet.packet_id,
-            "packet_digest": packet_digest(packet),
-            "task_spec_hash": _task_spec_hash(task),
-            "task_spec": _task_spec(task),
-            "conversation_id": packet.source_conversation_id,
-            "source_turn_ids": list(packet.source_turn_ids),
-            "documents": [
-                document.model_dump(mode="json", by_alias=True)
-                for document in packet.documents
-            ],
-            "audit_conversation_href": packet.audit_conversation_href,
-            "emitted_at": packet.emitted_at,
-            "intent": packet.intent,
-            "work_class": work_class,
-            "operator_authorization_required": work_class
-            not in {"functional", "paper", "read_only", "ci", "reconcile_only"},
-            "mode": packet.mode,
-            "actor": packet.actor.model_dump(mode="json", by_alias=True),
-            "operator_id": operator.operator_id if operator else None,
-            "control_activation_id": operator.control_activation_id if operator else None,
-            "operator_capability": operator.capability if operator else None,
-            "operator_authorized_at": operator.issued_at if operator else None,
-        }
+    intake = _tool_capability_intake(packet)
+    bridge_meta: Dict[str, object] = {
+        "packet_id": packet.packet_id,
+        "packet_digest": packet_digest(packet),
+        "task_spec_hash": _task_spec_hash(task),
+        "task_spec": _task_spec(task),
+        "conversation_id": packet.source_conversation_id,
+        "source_turn_ids": list(packet.source_turn_ids),
+        "documents": [
+            document.model_dump(mode="json", by_alias=True)
+            for document in packet.documents
+        ],
+        "audit_conversation_href": packet.audit_conversation_href,
+        "emitted_at": packet.emitted_at,
+        "intent": packet.intent,
+        "work_class": work_class,
+        "operator_authorization_required": work_class
+        not in {"functional", "paper", "read_only", "ci", "reconcile_only"},
+        "mode": packet.mode,
+        "actor": packet.actor.model_dump(mode="json", by_alias=True),
+        "operator_id": operator.operator_id if operator else None,
+        "control_activation_id": operator.control_activation_id if operator else None,
+        "operator_capability": operator.capability if operator else None,
+        "operator_authorized_at": operator.issued_at if operator else None,
     }
+    if intake is not None:
+        bridge_meta["tool_capability_intake"] = intake
+    return {"dev_bridge": bridge_meta}
 
 
 def _materialization_batch_payload(packet: DevTaskPacket) -> Dict[str, object]:
@@ -804,7 +815,7 @@ def _materialization_batch_payload_file(packet: DevTaskPacket):
 
 
 def _audit_refs(packet: DevTaskPacket, dispatched_at: str) -> Dict[str, object]:
-    return {
+    refs: Dict[str, object] = {
         "packetId": packet.packet_id,
         "packetDigest": packet_digest(packet),
         "conversationId": packet.source_conversation_id,
@@ -814,6 +825,10 @@ def _audit_refs(packet: DevTaskPacket, dispatched_at: str) -> Dict[str, object]:
         "auditConversationHref": packet.audit_conversation_href,
         "dispatchedAt": dispatched_at,
     }
+    intake = _tool_capability_intake(packet)
+    if intake is not None:
+        refs["toolCapabilityIntake"] = intake
+    return refs
 
 
 def _admission_tasks(packet: DevTaskPacket) -> List[Dict[str, object]]:

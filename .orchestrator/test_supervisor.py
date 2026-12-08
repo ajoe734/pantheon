@@ -24755,6 +24755,92 @@ class StructuredPrResultPrecedenceTests(unittest.TestCase):
             self.assertEqual(persisted["tasks"][0]["status"], "review_approved")
             self.assertEqual(persisted.get("blockers") or [], [])
 
+    def test_drain_assistant_dev_packet_inbox_surfaces_sanitized_tool_gap_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            (repo_root / "ai-status.json").write_text('{"tasks": []}\n', encoding="utf-8")
+            (repo_root / "ai-activity-log.jsonl").write_text("", encoding="utf-8")
+            config = {
+                "status_file": str(repo_root / "ai-status.json"),
+                "activity_log": str(repo_root / "ai-activity-log.jsonl"),
+                "assistant_dev_bridge": {"enabled": True, "max_packets_per_tick": 2},
+                "coordination": {
+                    "repositories": {
+                        "pantheon": {
+                            "display_name": "pantheon",
+                            "path": str(repo_root),
+                            "default_branch": "dev",
+                        }
+                    }
+                },
+            }
+            fake_drain_result = {
+                "status": "drained",
+                "inbox": str(repo_root / ".orchestrator" / "assistant-dev-packets"),
+                "processedCount": 1,
+                "errorCount": 0,
+                "dryRun": False,
+                "packets": [
+                    {
+                        "packetId": "persona-tool-gap-tcr-abc-v1",
+                        "status": "processed",
+                        "result": {
+                            "auditRefs": {
+                                "materializationReadback": {
+                                    "status": "verified",
+                                    "taskIds": ["PERSONA-TOOL-GAP-ABCDEF1234-V1"],
+                                }
+                            }
+                        },
+                        "personaToolGapReceipt": {
+                            "schema_version": "persona_tool_gap_engineering_receipt.v1",
+                            "request_id": "tcr-abc",
+                            "version": 1,
+                            "tenant_id": "tenant-alpha",
+                            "persona_id": "persona-alpha",
+                            "capability_gap_type": "missing_mcp_facade",
+                            "routing_outcome": "admitted_engineering_task",
+                            "target_owner": "research_worker_gateway_owner",
+                            "engineering_task_id": "PERSONA-TOOL-GAP-ABCDEF1234-V1",
+                            "engineering_task_status": "todo",
+                            "profile_changed": False,
+                        },
+                    }
+                ],
+                "errors": [],
+            }
+            state: dict[str, object] = {}
+            activity_events: list[dict[str, object]] = []
+            with (
+                mock.patch.object(
+                    supervisor,
+                    "status_command_runtime_env",
+                    return_value={"PANTHEON_COMMAND_ROOT": str(repo_root)},
+                ),
+                mock.patch(
+                    "development_bridge.dev_bridge_inbox.drain_task_packet_inbox",
+                    return_value=fake_drain_result,
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "write_activity_log",
+                    side_effect=lambda _cfg, event: activity_events.append(event),
+                ),
+            ):
+                changed = supervisor.drain_assistant_dev_packet_inbox(config, state)
+
+            self.assertTrue(changed)
+            bridge_state = state["assistant_dev_bridge"]
+            assert isinstance(bridge_state, dict)
+            self.assertEqual(len(bridge_state["last_tool_gap_receipts"]), 1)
+            self.assertEqual(bridge_state["last_tool_gap_receipts"][0]["request_id"], "tcr-abc")
+            self.assertEqual(len(activity_events), 1)
+            event = activity_events[0]
+            self.assertEqual(event["type"], "assistant_dev_packet_inbox_drained")
+            self.assertEqual(event["tool_capability_request_ids"], ["tcr-abc"])
+            self.assertEqual(event["tool_gap_receipts"][0]["engineering_task_id"], "PERSONA-TOOL-GAP-ABCDEF1234-V1")
+            self.assertIs(event["tool_gap_receipts"][0]["profile_changed"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

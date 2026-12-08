@@ -1500,6 +1500,34 @@ LESSON_RULE_TARGETS: Dict[str, str] = {
 LESSON_RULE_SUBJECT_FIELDS = ("proposal_kind", "lesson_ids", "case_file_id", "proposal_digest")
 TRADE_LESSON_CANDIDATE_TARGET = "trade_lesson_candidate"
 TRADE_LESSON_ENDORSEMENT_PURPOSE = "trade_lesson_endorsement"
+TOOL_CAPABILITY_REQUEST_TARGET = "tool_capability_request"
+
+
+def tool_capability_request_proposal_errors(body: Any) -> List[str]:
+    """Fail-closed shape check for Persona ToolCapabilityRequest governance proposals."""
+    from services.governance import approval_targets
+    target = str(getattr(body.target_type, "value", body.target_type))
+    if target != TOOL_CAPABILITY_REQUEST_TARGET:
+        return []
+    errors: List[str] = []
+    if not str(body.persona_id or "").strip():
+        errors.append("persona_id is required")
+    if str(getattr(body.risk_level, "value", body.risk_level)) not in ("medium", "high", "critical"):
+        errors.append("risk_level must be medium, high, or critical so an automated gate cannot decide")
+    if not str(body.proposal_content_digest or "").strip():
+        errors.append("proposal_content_digest is required")
+    subject = body.subject if isinstance(body.subject, dict) else {}
+    errors.extend(approval_targets.subject_errors(body.target_type, {"subject": subject}))
+    if subject.get("request_id") and str(subject.get("request_id")).strip() != body.target_id:
+        errors.append("subject.request_id must match target_id")
+    if subject.get("persona_id") and str(subject.get("persona_id")).strip() != str(body.persona_id or ""):
+        errors.append("subject.persona_id must match persona_id")
+    if (subject.get("content_digest")
+            and str(subject.get("content_digest")).strip() != str(body.proposal_content_digest or "")):
+        errors.append("subject.content_digest must match proposal_content_digest")
+    if body.proposal_id is not None and body.proposal_id != body.target_id:
+        errors.append("proposal_id must match target_id")
+    return errors
 
 
 def lesson_candidate_proposal_errors(body: Any) -> List[str]:
@@ -1559,7 +1587,11 @@ def _approval_command(operation, decision_id, body, authorization, idempotency_k
             raise HTTPException(403, 'Proposal owner and tenant must match verified principal')
         if body.expected_version != 0:
             raise HTTPException(409, 'Proposal expected_version must be zero')
-        rule_errors = lesson_rule_proposal_errors(body) + lesson_candidate_proposal_errors(body)
+        rule_errors = (
+            lesson_rule_proposal_errors(body)
+            + lesson_candidate_proposal_errors(body)
+            + tool_capability_request_proposal_errors(body)
+        )
         if rule_errors:
             raise HTTPException(422, '; '.join(rule_errors))
     elif role not in ctx.roles or body.actor_id != ctx.actor_id:
@@ -1687,13 +1719,53 @@ def _approval_command(operation, decision_id, body, authorization, idempotency_k
         elif operation == 'revoke':
             decision.revoke(actor_role=role, actor_id=ctx.actor_id)
         else:
-            fields = body.model_dump(mode='json', exclude={'expected_version', 'actor_role', 'actor_id', 'evidence_refs'})
+            from services.governance import approval_targets
+            fields = body.model_dump(
+                mode='json',
+                exclude={'expected_version', 'actor_role', 'actor_id', 'evidence_refs', 'grant_scope'},
+            )
             refs = [EvidenceRef(**ref.model_dump()) for ref in (body.evidence_refs or [])]
             if lifecycle_evidence is not None:
                 # The decision record carries the grant id and verified bindings.
                 refs.append(EvidenceRef(
                     ref_type='audit_log_entry', ref_id=lifecycle_evidence['grant_id'],
                     note=json.dumps(lifecycle_evidence, sort_keys=True, separators=(',', ':'))))
+            target_str = str(getattr(decision.target_type, 'value', decision.target_type))
+            outcome_str = str(getattr(body.outcome, 'value', body.outcome))
+            if body.grant_scope is not None and target_str != TOOL_CAPABILITY_REQUEST_TARGET:
+                raise ValueError('grant_scope is only supported for tool_capability_request')
+            if target_str == TOOL_CAPABILITY_REQUEST_TARGET and outcome_str in ('approved', 'approved_with_conditions'):
+                is_tool_revoke = (
+                    isinstance(body.grant_scope, dict)
+                    and str(body.grant_scope.get('decision_kind') or '').strip() == 'tool_revoke'
+                )
+                effective_exp = body.expires_at or decision.expires_at
+                if not is_tool_revoke and not effective_exp:
+                    raise ValueError('tool_capability_request approval requires expires_at')
+                if effective_exp:
+                    try:
+                        exp_instant = approval_targets.parse_expiry(effective_exp)
+                    except ValueError as exc:
+                        raise ValueError('tool_capability_request expires_at must be a valid timezone-aware timestamp') from exc
+                    if exp_instant <= now:
+                        raise ValueError('tool_capability_request expires_at must be in the future')
+                if body.grant_scope is None:
+                    raise ValueError('tool_capability_request approval requires grant_scope')
+                scope_errs = approval_targets.grant_scope_errors(
+                    body.grant_scope,
+                    subject=approval_targets.subject_of(decision.metadata),
+                    tenant_id=decision.tenant_id,
+                    persona_id=decision.persona_id,
+                    target_id=decision.target_id,
+                    target_version=decision.target_version,
+                    content_digest=decision.proposal_content_digest,
+                )
+                if scope_errs:
+                    raise ValueError('; '.join(scope_errs))
+                decision.metadata = {
+                    **(decision.metadata or {}),
+                    'grant_scope': json.loads(json.dumps(body.grant_scope)),
+                }
             decision.decide(actor_role=role, actor_id=ctx.actor_id, evidence_refs=refs or None, **fields)
         errors = decision.validate()
         if errors:

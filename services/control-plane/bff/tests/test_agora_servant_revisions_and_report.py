@@ -102,7 +102,7 @@ def _bootstrap_workspace(client: TestClient, strategy_id: str = "strat_alpha") -
 
     accept_resp = client.post(
         f"/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/accept",
-        headers={**AUTH, "Idempotency-Key": f"accept-prop-{strategy_id}"},
+        headers={**AUTH, "Idempotency-Key": f"accept-prop-{strategy_id}", "If-Match": '"tr-workspace:none"'},
         json={"expectedStatus": "preview"},
     )
     assert accept_resp.status_code == 200, accept_resp.text

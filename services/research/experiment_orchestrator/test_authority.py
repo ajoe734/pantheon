@@ -313,3 +313,115 @@ def test_authority_rejects_stub_or_tampered_readback() -> None:
             run,
             approval_decision_id="approval-a",
         )
+
+
+def test_authority_rejects_exploratory_mutation_and_stub_run_and_verifies_artifact_readback() -> None:
+    module = _load_research_service_module()
+    service_client = TestClient(module.app)
+    client = ResearchAuthorityHttpClient(
+        "http://research-orchestrator.test",
+        transport=FastApiTransport(service_client),
+    )
+
+    # 1. Exploratory task cannot enter formal Experiment Authority.
+    exploratory_task = ExperimentTask.from_dict(
+        {
+            **_task().to_dict(),
+            "task_id": "etask-exploratory-reject",
+            "idempotency_key": "exploratory-reject-key",
+            "metadata": {"research_mode": "exploratory"},
+        }
+    )
+    with pytest.raises(ResearchAuthorityError) as exc_exp:
+        client.ensure_task(
+            exploratory_task,
+            approval_decision_id="approval-a",
+            approver="reviewer-a",
+            approved_at="2026-07-26T09:00:00Z",
+            checksum="sha256:" + "a" * 64,
+        )
+    assert exc_exp.value.reason == "exploratory_cannot_enter_formal_experiment"
+
+    # 2. Forbidden mutation directive rejected fail-closed.
+    mut_task = ExperimentTask.from_dict(
+        {
+            **_task().to_dict(),
+            "task_id": "etask-mutation-reject",
+            "idempotency_key": "mutation-reject-key",
+            "metadata": {"promote_to_paper": True},
+        }
+    )
+    with pytest.raises(ResearchAuthorityError) as exc_mut:
+        client.ensure_task(
+            mut_task,
+            approval_decision_id="approval-a",
+            approver="reviewer-a",
+            approved_at="2026-07-26T09:00:00Z",
+            checksum="sha256:" + "a" * 64,
+        )
+    assert exc_mut.value.reason == "forbidden_capability"
+
+    # 3. Valid formal task + run + artifact GET readback + tenant isolation.
+    task = _task()
+    task_receipt = client.ensure_task(
+        task,
+        approval_decision_id="approval-a",
+        approver="reviewer-a",
+        approved_at="2026-07-26T09:00:00Z",
+        checksum="sha256:spec-a",
+    )
+    stub_run = ExperimentRun.from_dict(
+        {
+            **_run(task).to_dict(),
+            "run_id": "erun-stub-rejected",
+            "backend_id": "stub_backtest",
+        }
+    )
+    with pytest.raises(ResearchAuthorityError) as exc_stub:
+        client.ensure_run(
+            task_receipt.authority_task_id,
+            stub_run,
+            approval_decision_id="approval-a",
+        )
+    assert exc_stub.value.reason == "stub_worker_forbidden"
+
+    run_receipt = client.ensure_run(
+        task_receipt.authority_task_id,
+        _run(task),
+        approval_decision_id="approval-a",
+    )
+    art_receipt = client.ensure_artifact(
+        run_receipt.authority_run_id,
+        artifact_type="backtest_result",
+        artifact_family="vectorbt_backtest",
+        title="Authoritative backtest artifact",
+        storage_ref={"backend": "object_store", "path": "research/vectorbt/strat-a/1.0.0/artifact.json"},
+        checksum="sha256:" + "f" * 64,
+        idempotency_key="art-idem-a",
+        tenant_id="tenant-a",
+        metadata={"real_backend": True, "stub": False},
+    )
+    assert art_receipt.checksum == "sha256:" + "f" * 64
+    assert art_receipt.record["artifact_state"] == "draft"
+    assert art_receipt.record["deployment_stage"] == "none"
+
+    with pytest.raises(ResearchAuthorityError) as exc_iso:
+        client.get_run_artifacts(run_receipt.authority_run_id, tenant_id="tenant-b")
+    assert exc_iso.value.reason == "tenant_isolation_denied"
+
+    # 4. P3-A legacy run readback without owner_measurement returns explicit unknown/pending fields.
+    from services.research.experiment_orchestrator.persona_research_workflow import (
+        extract_authority_run_measurement,
+    )
+
+    legacy_meas = extract_authority_run_measurement(
+        authority=client,
+        tenant_id="tenant-a",
+        authority_run_id=run_receipt.authority_run_id,
+        persona_id="persona-a",
+    )
+    assert legacy_meas["legacy_run_without_measurement"] is True
+    assert legacy_meas["owner_measurement"]["cost"]["amount"] == "unknown"
+    assert legacy_meas["owner_measurement"]["cost"]["is_estimated"] is True
+    assert legacy_meas["owner_measurement"]["timing"]["monotonic_duration_ms"] == "unknown"
+    assert legacy_meas["owner_measurement"]["reproducibility"]["status"] == "unavailable"

@@ -1,0 +1,1776 @@
+"""Service-bound HTTP E2E tests for PERSONA-TOOL-P3-C-20261201.
+
+Exercises REAL FastAPI services (Persona write owner + Governance service), REAL
+sync_and_verify_persona_tool_profile under agent_registry_lock, REAL SQLite-backed
+PersonaToolBroker, REAL P3-B tool experience & Harness validation, and the strictly
+read-only CLI acceptance probe.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+
+from integrations.openclaw.persona_agent_sync import (
+    PERSONA_AGENT_TOOL_PROFILE,
+    PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+    PERSONA_MEMORY_RECALL_TOOL,
+    PERSONA_MENTAL_MODEL_READ_TOOL,
+    PERSONA_PROPOSAL_TOOL,
+    PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+    sync_and_verify_persona_tool_profile,
+)
+from services.control_plane.persona.persona_policy_resolver import (
+    evaluate_participant_action_capability,
+)
+from services.foundation.reliable_delivery import AtomicJsonRecordStore
+from services.governance import main as gov_main
+from services.governance.approval_authority import ApprovalEvidence
+from services.persona.harness import HarnessSurface, PersistentHarnessOwner
+from services.persona.tool_capability_requests import PersistentToolCapabilityRequestOwner
+from services.persona.tool_experience import evaluate_tool_experience_decisions, project_relevant_tool_experiences
+from services.persona.tool_lifecycle_governance import (
+    PersistentToolLifecycleOwner,
+    compare_tool_versions_for_replacement,
+    probe_p3c_tool_lifecycle,
+    run_replacement_canary_comparison,
+    select_approved_fallback_tool,
+    validate_deprioritise_harness_preference,
+)
+from services.persona.tool_profile_revisions import PersistentToolProfileRevisionOwner
+from services.persona.tool_usage_measurements import PersistentToolMeasurementOwner
+from services.persona.write_owner import (
+    CreatePersonaRequest,
+    PersistentCapabilitySnapshotOwner,
+    PersistentPersonaOwner,
+    UpsertCapabilitySnapshotRequest,
+    create_app,
+)
+from services.runtime_auth_inbound import encode_jwt_hs256
+
+_ADAPTER_DIR = str(Path(__file__).resolve().parents[1] / "openclaw-gateway-adapter")
+if _ADAPTER_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR)
+from persona_tool_broker import (  # noqa: E402
+    BrokerConfig,
+    MARKET_DATA_MCP_SERVER_ID,
+    MARKET_DATA_SCHEMA_DIGEST,
+    PersonaToolBroker,
+    PRICING_ANALYTICS_MCP_SERVER_ID,
+    PRICING_ANALYTICS_SCHEMA_DIGEST,
+    RESEARCH_BACKTEST_SCHEMA_DIGEST,
+)
+
+
+JWT_SECRET = "test-p3c-jwt-secret-0123456789abcdef"
+
+
+def _t0() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+class _InMemoryGovernanceCommandStore:
+    """In-memory command store matching PostgresApprovalStore.execute_command for real Governance FastAPI."""
+
+    def __init__(self) -> None:
+        self._decisions: dict[str, Any] = {}
+        self._idempotency: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def get(self, decision_id: str) -> Any:
+        return self._decisions.get(decision_id)
+
+    def list_all(self, **kwargs: Any) -> list[Any]:
+        tenant = kwargs.get("tenant_id")
+        rows = list(self._decisions.values())
+        if tenant:
+            rows = [r for r in rows if r.tenant_id == tenant]
+        return rows
+
+    def find_by_target(self, target_type: str, target_id: str) -> list[Any]:
+        return [
+            d
+            for d in self._decisions.values()
+            if str(getattr(d.target_type, "value", d.target_type)) == str(target_type)
+            and d.target_id == target_id
+        ]
+
+    def execute_command(self, *, command: dict[str, Any], mutate: Any, audit_store: Any = None) -> dict[str, Any]:
+        from services.governance.pg_store import ApprovalCommandConflict
+
+        idem = (command["tenant_id"], command["decision_id"], command["idempotency_key"])
+        if idem in self._idempotency:
+            return copy.deepcopy(self._idempotency[idem])
+        current = copy.deepcopy(self._decisions.get(command["decision_id"]))
+        expected_v = int(command["expected_version"])
+        actual_v = int(getattr(current, "version", 0) or 0) if current is not None else 0
+        if expected_v != actual_v:
+            raise ApprovalCommandConflict(f"expected_version={expected_v} != actual={actual_v}")
+        updated = mutate(current)
+        updated.version = actual_v + 1
+        updated.event_id = f"evt-{updated.decision_id}-v{updated.version}"
+        self._decisions[updated.decision_id] = copy.deepcopy(updated)
+        result = updated.to_dict()
+        self._idempotency[idem] = copy.deepcopy(result)
+        return result
+
+
+def _mint_jwt(*, sub: str, roles: list[str], tenant_id: str = "tenant-alpha", token_kind: str = "operator") -> str:
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    return encode_jwt_hs256(
+        {
+            "sub": sub,
+            "roles": roles,
+            "tenant_id": tenant_id,
+            "token_kind": token_kind,
+            "iss": "pantheon-test-iss",
+            "aud": "pantheon-test-aud",
+            "iat": now_ts - 10,
+            "exp": now_ts + 3600,
+        },
+        secret=JWT_SECRET,
+    )
+
+
+def _baseline_harness_surface(allowed_tools: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "identity_inputs": ["market_regime", "pool_mandate"],
+        "guardrails": {
+            "forbidden_solo_actions": ["live_order"],
+            "allowed_tools": allowed_tools if allowed_tools is not None else list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+        },
+        "consult_policy": [{"action": "widen_universe", "required_roles": ["risk_owner"]}],
+        "tool_guidance": {"persona_memory_recall": "Recall own memory before proposing."},
+        "skills": [],
+        "workflow": {
+            "cadence_seconds": 3600,
+            "steps": ["observe", "orient", "decide", "act", "learn"],
+        },
+        "cycle_thresholds": {"minimum_evidence_count": 1, "minimum_confidence": 0.6},
+        "memory_retrieval_policy": {
+            "scopes": ["own_private", "institutional"],
+            "max_items": 8,
+            "minimum_confidence": 0.5,
+        },
+    }
+
+
+def _make_gateway_cli_runner(agents_state: list[dict[str, Any]]):
+    def _runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(agents_state), stderr="")
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            parsed = json.loads(args[4])
+            agents_state.clear()
+            agents_state.extend(parsed)
+            return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(agents_state), stderr="")
+        if args[:3] == ["openclaw", "agents", "add"]:
+            aid = args[3]
+            if not any(a.get("id") == aid for a in agents_state):
+                agents_state.append({"id": aid, "workspace": f"/tmp/ws-{aid}"})
+            return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="{}", stderr="")
+
+    return _runner
+
+
+def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, clock: list[datetime] | None = None) -> dict[str, Any]:
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("PERSONA_JWT_ISSUER", "pantheon-test-iss")
+    monkeypatch.setenv("PERSONA_JWT_AUDIENCE", "pantheon-test-aud")
+    monkeypatch.setenv("GOVERNANCE_AUTH_MODE", "strict")
+    monkeypatch.setenv("GOVERNANCE_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("GOVERNANCE_JWT_ISSUER", "pantheon-test-iss")
+    monkeypatch.setenv("GOVERNANCE_JWT_AUDIENCE", "pantheon-test-aud")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_ISSUER", "pantheon-test-iss")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_AUDIENCE", "pantheon-test-aud")
+    monkeypatch.setenv("PANTHEON_RUNTIME_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_ISSUER", "pantheon-test-iss")
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_AUDIENCE", "pantheon-test-aud")
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "agent-registry.lock"))
+    monkeypatch.setenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "false")
+    monkeypatch.setenv("PANTHEON_TOOL_PROFILE_GRANT_APPLY_ENABLED", "true")
+    monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "true")
+    monkeypatch.setenv("PANTHEON_MARKET_DATA_MCP_ENABLED", "true")
+    monkeypatch.setenv("PANTHEON_RESEARCH_PRICING_MCP_ENABLED", "true")
+    monkeypatch.setenv("PANTHEON_RESEARCH_BACKTEST_MCP_ENABLED", "true")
+    monkeypatch.setenv("OPENCLAW_AGENT_REGISTRY_LOCK_PATH", str(tmp_path / "agent-registry.lock"))
+
+    now_box = clock if clock is not None else [_t0()]
+    gov_store = _InMemoryGovernanceCommandStore()
+    monkeypatch.setattr(gov_main, "store", gov_store)
+    monkeypatch.setattr(gov_main, "audit_store", None)
+    gov_client = TestClient(gov_main.app)
+
+    persona_owner = PersistentPersonaOwner(AtomicJsonRecordStore(tmp_path / "personas.json"))
+    cap_owner = PersistentCapabilitySnapshotOwner(AtomicJsonRecordStore(tmp_path / "snapshots.json"))
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    measurement_owner = PersistentToolMeasurementOwner(persona_owner)
+
+    def _gov_proposer(payload: dict[str, Any]) -> dict[str, Any]:
+        did = str(payload["decision_id"])
+        tok = _mint_jwt(
+            sub=str(payload["owner_user_id"]),
+            roles=["approval_proposer", "operator"],
+            tenant_id=str(payload["tenant_id"]),
+        )
+        headers = {"Authorization": f"Bearer {tok}", "Idempotency-Key": did}
+        get_r = gov_client.get(f"/api/governance/approvals/{did}", headers=headers)
+        if get_r.status_code == 200:
+            return get_r.json()
+        resp = gov_client.post("/api/governance/approvals", json=payload, headers=headers)
+        assert resp.status_code in (200, 201), resp.text
+        return resp.json()
+
+    def _gov_reader(decision_id: str) -> ApprovalEvidence:
+        dec = gov_store.get(decision_id)
+        if dec is None:
+            from services.governance.approval_authority import ApprovalInvalid
+            raise ApprovalInvalid(f"decision {decision_id} not found")
+        tok = _mint_jwt(sub="persona-svc-reader", roles=["approval_reader", "viewer"], tenant_id=dec.tenant_id)
+        resp = gov_client.get(
+            f"/api/governance/approvals/{decision_id}",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        if resp.status_code != 200:
+            from services.governance.approval_authority import ApprovalInvalid
+            raise ApprovalInvalid(f"Governance returned {resp.status_code}")
+        return ApprovalEvidence.model_validate(resp.json())
+
+    agents_state: list[dict[str, Any]] = []
+    cli_runner = _make_gateway_cli_runner(agents_state)
+    soul_writes: list[tuple[str, str]] = []
+
+    def _gateway_syncer(
+        persona_dict: dict[str, Any],
+        *,
+        tool_profile: dict[str, Any],
+        expected_revision: str,
+        tenant_id: str,
+        tool_grants: dict[str, Any],
+        must_exclude_tools: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return sync_and_verify_persona_tool_profile(
+            persona_dict,
+            tool_profile=tool_profile,
+            expected_revision=expected_revision,
+            tenant_id=tenant_id,
+            tool_grants=tool_grants,
+            must_exclude_tools=must_exclude_tools,
+            runner=cli_runner,
+            soul_writer=lambda ws, soul: soul_writes.append((ws, soul)),
+        )
+
+    req_owner = PersistentToolCapabilityRequestOwner(
+        AtomicJsonRecordStore(tmp_path / "requests.json"),
+        persona_owner,
+        capability_owner=cap_owner,
+        governance_sender=_gov_proposer,
+    )
+    profile_owner = PersistentToolProfileRevisionOwner(
+        persona_owner,
+        capability_owner=cap_owner,
+        request_owner=req_owner,
+        governance_reader=_gov_reader,
+        gateway_syncer=_gateway_syncer,
+        now=lambda: now_box[0],
+    )
+
+    reconciler_holder: dict[str, Any] = {"fn": None}
+
+    def _broker_reconciler(**kwargs: Any) -> dict[str, Any]:
+        if reconciler_holder["fn"] is not None:
+            return reconciler_holder["fn"](**kwargs)
+        return {"reconciled": False}
+
+    lifecycle_owner = PersistentToolLifecycleOwner(
+        persona_owner,
+        profile_owner=profile_owner,
+        request_owner=req_owner,
+        measurement_owner=measurement_owner,
+        harness_owner=harness_owner,
+        broker_reconciler=_broker_reconciler,
+        now=lambda: now_box[0],
+    )
+    app = create_app(
+        owner=persona_owner,
+        capability_owner=cap_owner,
+        harness_owner=harness_owner,
+        tool_capability_request_owner=req_owner,
+        tool_profile_revision_owner=profile_owner,
+        tool_measurement_owner=measurement_owner,
+        tool_lifecycle_owner=lifecycle_owner,
+    )
+    persona_client = TestClient(app)
+
+    def _seed_persona(persona_id: str, tenant_id: str = "tenant-alpha", lifecycle_state: str = "paper_owner") -> dict[str, Any]:
+        is_consult = lifecycle_state == "consultable"
+        persona_owner.create(
+            CreatePersonaRequest(
+                actor_id="admin-seed",
+                persona_id=persona_id,
+                name=f"Persona {persona_id}",
+                mandate="Governed quantitative research",
+                lifecycle_state="draft",
+                tenant_id=tenant_id,
+                status="active",
+                consult_policy_id="consult-panel.non-trading" if is_consult else None,
+                metadata={"persona_class": "consult_panel", "trading": False, "consultable": True} if is_consult else {},
+            )
+        )
+        if not is_consult:
+            raw = persona_owner._records.get(persona_id)
+            assert raw is not None
+            persona_owner._records.compare_and_set(persona_id, raw, {**raw, "lifecycle_state": "paper_owner"})
+            harness_owner.initialize(persona_id, HarnessSurface.model_validate(_baseline_harness_surface()), "admin-seed")
+            cap_owner.upsert(
+                UpsertCapabilitySnapshotRequest(
+                    actor_id="admin-seed",
+                    snapshot_id=f"snap-{persona_id}-r1",
+                    persona_id=persona_id,
+                    capabilities=["research_note"],
+                    effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+                    effective_workflows=["persona_daily_cycle"],
+                    generated_at=(now_box[0] - timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+                    source_refs=["tool_profile_revision:r1"],
+                    metadata={
+                        "tenant_id": tenant_id,
+                        "scope": "daily_cycle",
+                        "profile_revision": f"ptp-{persona_id}-r1",
+                    },
+                )
+            )
+        return persona_owner.get(persona_id).model_dump(mode="json")
+
+    def _make_tcr_body(*, persona_id: str, tenant_id: str, tool_name: str, tool_version: str, dcs: list[str], idem_suffix: str) -> dict[str, Any]:
+        snap = cap_owner.get_for_persona(persona_id, "daily_cycle").model_dump(mode="json")
+        snap_id = snap["snapshot_id"]
+        return {
+            "run_purpose": "daily_cycle",
+            "session_ref": f"agent:{persona_id}:openresponses-user:sess-{idem_suffix}",
+            "run_ref": f"ptr-run-{idem_suffix}",
+            "packet_id": f"pkt-{idem_suffix}",
+            "case_file_id": f"cf-{idem_suffix}",
+            "proposal_index": 0,
+            "snapshot_id": snap_id,
+            "evidence_refs": [f"hyp:{persona_id}:{tool_name}:{idem_suffix}", f"capability_snapshot:{snap_id}"],
+            "cited_case_file_item_ids": [f"facts:pool_shortfall:{persona_id}"],
+            "reason": f"Need governed research capability {tool_name} v{tool_version}.",
+            "request": {
+                "capability_gap_type": "existing_tool_permission",
+                "research_question": f"Execute governed research step with {tool_name}.",
+                "requested_operation": f"Enable {tool_name} v{tool_version}",
+                "capability_tags": [tool_name, "read_only"],
+                "why_existing_insufficient": f"Baseline profile lacks {tool_name}.",
+                "expected_input": "bounded structured research input",
+                "expected_output": "verified owner receipt and artifact ref",
+                "expected_artifact": "research_evidence_ref",
+                "data_classes": dcs,
+                "min_data_scope": f"{tenant_id} read-only daily research",
+                "read_write_behavior": "read_only",
+                "budget": {
+                    "max_calls_per_run": 5,
+                    "max_latency_seconds": 30,
+                    "cost_cap_note": "bounded read-only research",
+                },
+                "acceptance_cases": [f"Verify {tool_name} v{tool_version} readback on fixed dataset."],
+                "snapshot_id": snap_id,
+            },
+        }
+
+    def _grant_tool_e2e(
+        *,
+        persona_id: str,
+        tenant_id: str,
+        tool_name: str,
+        tool_version: str,
+        schema_digest: str,
+        server_id: str,
+        data_classes: list[str] | None = None,
+        decision_kind: str = "tool_use_grant",
+        extra_grant_scope: dict[str, Any] | None = None,
+        idem_suffix: str = "1",
+        connector_review_ref: str | None = None,
+    ) -> dict[str, Any]:
+        admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id=tenant_id)
+        approver_tok = _mint_jwt(sub="gov-approver-1", roles=["risk_owner", "governance_committee"], tenant_id=tenant_id)
+        prof_before = persona_client.get(
+            f"/api/personas/{persona_id}/tool-profile",
+            headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": tenant_id},
+        ).json()
+        base_rev = prof_before["active_revision"]
+        dcs = data_classes or ["market_daily", "governed_research"]
+
+        req_resp = persona_client.post(
+            f"/api/personas/{persona_id}/tool-capability-requests",
+            headers={
+                "Authorization": f"Bearer {admin_tok}",
+                "X-Tenant-Id": tenant_id,
+                "Idempotency-Key": f"idem-req-{persona_id}-{tool_name}-{idem_suffix}",
+            },
+            json=_make_tcr_body(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                tool_name=tool_name,
+                tool_version=tool_version,
+                dcs=dcs,
+                idem_suffix=idem_suffix,
+            ),
+        )
+        assert req_resp.status_code in (200, 201), req_resp.text
+        req_data = req_resp.json()
+        req_id = req_data["request_id"]
+        dec_id = req_data["governance_decision_id"]
+
+        grant_scope: dict[str, Any] = {
+            "decision_kind": decision_kind,
+            "tenant_id": tenant_id,
+            "persona_id": persona_id,
+            "request_id": req_id,
+            "request_version": str(req_data["version"]),
+            "content_digest": req_data["content_digest"],
+            "run_purpose": "daily_cycle",
+            "granted_tools": [tool_name],
+            "tool_version": tool_version,
+            "schema_digest": schema_digest,
+            "server_id": server_id,
+            "data_classes": dcs,
+            "read_write_behavior": "read_only",
+            **(extra_grant_scope or {}),
+        }
+        if connector_review_ref:
+            grant_scope["connector_review_ref"] = connector_review_ref
+
+        dec_cur = gov_store.get(dec_id)
+        exp_iso = (now_box[0] + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+        dec_resp = gov_client.post(
+            f"/api/governance/approvals/{dec_id}/decide",
+            headers={
+                "Authorization": f"Bearer {approver_tok}",
+                "Idempotency-Key": f"idem-dec-{dec_id}",
+            },
+            json={
+                "expected_version": dec_cur.version,
+                "actor_id": "gov-approver-1",
+                "actor_role": "risk_owner",
+                "outcome": "approved",
+                "rationale": f"Approved {decision_kind} for {tool_name} v{tool_version}",
+                "expires_at": exp_iso,
+                "grant_scope": grant_scope,
+            },
+        )
+        assert dec_resp.status_code == 200, dec_resp.text
+
+        if decision_kind == "tool_use_grant":
+            now_box[0] = now_box[0] + timedelta(seconds=1)
+            ap = persona_client.post(
+                f"/api/personas/{persona_id}/tool-profile/apply",
+                headers={
+                    "Authorization": f"Bearer {admin_tok}",
+                    "X-Tenant-Id": tenant_id,
+                    "Idempotency-Key": f"idem-apply-{dec_id}",
+                },
+                json={"request_id": req_id, "decision_id": dec_id, "expected_base_revision": base_rev},
+            )
+            assert ap.status_code in (200, 201), ap.text
+            rev_id = ap.json()["revision_id"]
+            sy = persona_client.post(
+                f"/api/personas/{persona_id}/tool-profile/sync",
+                headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": tenant_id},
+                json={"revision_id": rev_id, "decision_id": dec_id},
+            )
+            assert sy.status_code == 200, sy.text
+            return {
+                "request_id": req_id,
+                "decision_id": dec_id,
+                "revision_id": rev_id,
+                "snapshot_id": sy.json()["snapshot_id"],
+                "base_revision": base_rev,
+            }
+        return {
+            "request_id": req_id,
+            "decision_id": dec_id,
+            "base_revision": base_rev,
+        }
+
+    def _make_broker(
+        *,
+        db_path: Path,
+        market_data_get: Any = None,
+        pricing_analytics_get: Any = None,
+    ) -> PersonaToolBroker:
+        def _cap_get(persona_id: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None) -> dict[str, Any]:
+            tok = _mint_jwt(sub="broker-cap-reader", roles=["viewer"], tenant_id=tenant_id)
+            q = f"?run_purpose={run_purpose}" + (f"&snapshot_id={snapshot_id}" if snapshot_id else "")
+            resp = persona_client.get(
+                f"/api/personas/{persona_id}/action-capability{q}",
+                headers={"Authorization": f"Bearer {tok}", "X-Tenant-Id": tenant_id},
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        def _agent_lookup(agent_id: str) -> dict[str, Any] | None:
+            for item in agents_state:
+                if item.get("id") == agent_id:
+                    return copy.deepcopy(item)
+            return None
+
+        return PersonaToolBroker(
+            BrokerConfig(
+                enabled=True,
+                token="broker-secret-p3c",
+                state_path=str(db_path),
+                market_data_connector_enabled=True,
+                quantlib_pricing_connector_enabled=True,
+                research_backtest_connector_enabled=True,
+            ),
+            agent_lookup=_agent_lookup,
+            memory_get=lambda *a, **kw: {"items": []},
+            capability_get=_cap_get,
+            market_data_get=market_data_get,
+            pricing_analytics_call=pricing_analytics_get,
+        )
+
+    return {
+        "app": app,
+        "gov_app": gov_main.app,
+        "gov_store": gov_store,
+        "gov_client": gov_client,
+        "persona_client": persona_client,
+        "persona_owner": persona_owner,
+        "cap_owner": cap_owner,
+        "harness_owner": harness_owner,
+        "measurement_owner": measurement_owner,
+        "profile_owner": profile_owner,
+        "lifecycle_owner": lifecycle_owner,
+        "agents_state": agents_state,
+        "now_box": now_box,
+        "reconciler_holder": reconciler_holder,
+        "seed_persona": _seed_persona,
+        "make_tcr_body": _make_tcr_body,
+        "grant_tool_e2e": _grant_tool_e2e,
+        "make_broker": _make_broker,
+    }
+
+
+def test_p3c_retain_deprioritise_consecutive_ooda_selection_and_zero_grant_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify retain & deprioritise across 2 consecutive OODA rounds with zero grant mutation,
+    Harness preference permission-amplification rejection, single-failure risk-clue guard,
+    stale-revision 409 conflict, and idempotent replay."""
+    stack = _build_stack(tmp_path, monkeypatch)
+    stack["seed_persona"]("persona-p3c-1", "tenant-alpha")
+    admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    reader_tok = _mint_jwt(sub="independent-auditor", roles=["viewer"], tenant_id="tenant-alpha")
+
+    # Grant TWO authorized tools: market_data_get_snapshot (Tool A) and pricing_run_analytics (Tool B).
+    g_a = stack["grant_tool_e2e"](
+        persona_id="persona-p3c-1",
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="a1",
+    )
+    g_b = stack["grant_tool_e2e"](
+        persona_id="persona-p3c-1",
+        tenant_id="tenant-alpha",
+        tool_name="pricing_run_analytics",
+        tool_version="1.0.0",
+        schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+        server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+        idem_suffix="b1",
+    )
+    active_rev = g_b["revision_id"]
+    gov_decisions_before = len(stack["gov_store"].list_all(tenant_id="tenant-alpha"))
+
+    # 1. Stale expected_profile_revision -> 409 conflict (must re-read current profile first).
+    stale_resp = stack["persona_client"].post(
+        "/api/personas/persona-p3c-1/tool-lifecycle/recommendations",
+        headers={
+            "Authorization": f"Bearer {admin_tok}",
+            "X-Tenant-Id": "tenant-alpha",
+            "Idempotency-Key": "idem-stale-1",
+        },
+        json={
+            "action": "retain",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p3c-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["persona_memory:mem-retain-1", "work_ref:wk-1"],
+            "alternatives": ["pricing_run_analytics"],
+            "affected_workflows": ["persona_daily_cycle"],
+            "expected_effect": "Retain tool A for baseline OHLCV pulls",
+            "expected_profile_revision": g_a["revision_id"],  # Stale!
+        },
+    )
+    assert stale_resp.status_code == 409
+    assert stale_resp.json()["detail"]["reason"] == "stale_profile_revision"
+
+    # 2. Single failure for disable/revoke produces risk_clue_only (cannot auto-disable!).
+    clue_resp = stack["persona_client"].post(
+        "/api/personas/persona-p3c-1/tool-lifecycle/recommendations",
+        headers={
+            "Authorization": f"Bearer {admin_tok}",
+            "X-Tenant-Id": "tenant-alpha",
+            "Idempotency-Key": "idem-single-fail-1",
+        },
+        json={
+            "action": "disable",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p3c-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["work_ref:single-failure-1"],
+            "alternatives": ["pricing_run_analytics"],
+            "affected_workflows": ["persona_daily_cycle"],
+            "expected_effect": "Flag single timeout as readable risk clue",
+            "expected_profile_revision": active_rev,
+            "observed_work_count": 1,
+        },
+    )
+    assert clue_resp.status_code == 201
+    clue_body = clue_resp.json()
+    assert clue_body["status"] == "risk_clue_recorded"
+    assert clue_body["risk_clue_only"] is True
+    # Attempting non-emergency execution on a single-failure risk clue fails closed (422).
+    exec_clue = stack["persona_client"].post(
+        f"/api/personas/persona-p3c-1/tool-lifecycle/recommendations/{clue_body['recommendation_id']}/execute",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"},
+        json={"decision_id": g_a["decision_id"]},
+    )
+    assert exec_clue.status_code == 422
+    assert exec_clue.json()["detail"]["reason"] == "single_failure_risk_clue_only"
+
+    # 3. Round 1 RETAIN on Tool A (citing success + failure refs) + idempotent replay!
+    retain_payload = {
+        "action": "retain",
+        "current_capability": "market_data_get_snapshot",
+        "current_version": "1.0.0",
+        "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p3c-1", "run_purpose": "daily_cycle"},
+        "evidence_refs": ["persona_memory:mem-ok-1", "persona_memory:mem-fail-1"],
+        "alternatives": ["pricing_run_analytics"],
+        "affected_workflows": ["persona_daily_cycle"],
+        "expected_effect": "Retain market_data_get_snapshot for Round 1 research with existing budget",
+        "expected_profile_revision": active_rev,
+        "observed_work_count": 4,
+    }
+    r1 = stack["persona_client"].post(
+        "/api/personas/persona-p3c-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-retain-1"},
+        json=retain_payload,
+    )
+    assert r1.status_code == 201
+    assert r1.json()["status"] == "retained"
+    assert r1.json()["grant_mutated"] is False
+    # Exact replay returns 200 idempotent_replay=True without duplicating!
+    r1_replay = stack["persona_client"].post(
+        "/api/personas/persona-p3c-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-retain-1"},
+        json=retain_payload,
+    )
+    assert r1_replay.status_code == 200
+    assert r1_replay.json()["idempotent_replay"] is True
+    assert r1_replay.json()["recommendation_id"] == r1.json()["recommendation_id"]
+
+    # 4. Round 2 DE-PRIORITISE Tool A in favor of authorized Tool B; permission amplification via preference MUST fail!
+    amp_resp = stack["persona_client"].post(
+        "/api/personas/persona-p3c-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-amp-1"},
+        json={
+            "action": "de-prioritise",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p3c-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["persona_memory:mem-ok-1", "persona_memory:mem-slow-2"],
+            "alternatives": ["research_run_backtest"],  # NOT granted! Must fail closed!
+            "affected_workflows": ["persona_daily_cycle"],
+            "expected_effect": "Attempt permission amplification via deprioritise preference",
+            "expected_profile_revision": active_rev,
+        },
+    )
+    assert amp_resp.status_code == 422
+    assert amp_resp.json()["detail"]["reason"] == "permission_amplification_forbidden"
+
+    depr_resp = stack["persona_client"].post(
+        "/api/personas/persona-p3c-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-depr-1"},
+        json={
+            "action": "de-prioritise",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-p3c-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["persona_memory:mem-ok-1", "persona_memory:mem-slow-2"],
+            "alternatives": ["pricing_run_analytics"],
+            "affected_workflows": ["persona_daily_cycle"],
+            "expected_effect": "Prefer authorized pricing_run_analytics in Round 2 OODA without changing grants",
+            "expected_profile_revision": active_rev,
+            "observed_work_count": 3,
+        },
+    )
+    assert depr_resp.status_code == 201
+    assert depr_resp.json()["action"] == "deprioritise"
+    assert depr_resp.json()["status"] == "deprioritised"
+    assert depr_resp.json()["grant_mutated"] is False
+
+    # Validate Harness preference stays inside allowed_tools with zero permission amplification.
+    pref_ok = validate_deprioritise_harness_preference(
+        allowed_tools=[*PERSONA_AGENT_TOOL_PROFILE["allow"], "market_data_get_snapshot", "pricing_run_analytics"],
+        preferred_tools=["pricing_run_analytics"],
+        deprioritised_tools=["market_data_get_snapshot"],
+    )
+    assert pref_ok["valid"] is True and pref_ok["grant_mutated"] is False
+
+    # Governance decision log confirms ZERO grant mutation from retain/deprioritise!
+    assert len(stack["gov_store"].list_all(tenant_id="tenant-alpha")) == gov_decisions_before
+    prof_after = stack["persona_client"].get(
+        "/api/personas/persona-p3c-1/tool-profile",
+        headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+    ).json()
+    assert prof_after["active_revision"] == active_rev
+    assert set(prof_after["active_grants"].keys()) == {"market_data_get_snapshot", "pricing_run_analytics"}
+
+    # 5. Two consecutive OODA rounds: Round 1 executes Tool A (retained); Round 2 reads P3-B experience + latest
+    #    effective capability snapshot, switches to authorized Tool B, saves new evidence, and independent consumer reads back!
+    executed_tools: list[str] = []
+
+    def _md_exec(**kwargs: Any) -> dict[str, Any]:
+        executed_tools.append("market_data_get_snapshot")
+        return {
+            "tenant_id": kwargs["tenant_id"],
+            "entitlement": {"tenant_id": kwargs["tenant_id"], "licensed_scopes": ["market_daily"]},
+            "snapshot_id": "gmd-r1-snap-0001",
+            "source_id": "twse_bars",
+            "dataset_version": "2026-12-07",
+            "as_of": kwargs["as_of"],
+            "records": [{"instrument": "2330.TW", "trade_date": "2026-12-01", "close": 1020.0, "available_time": "2026-12-01T06:00:00Z"}],
+            "artifact_id": "art-ooda-r1",
+        }
+
+    def _pricing_exec(**kwargs: Any) -> dict[str, Any]:
+        executed_tools.append("pricing_run_analytics")
+        return {
+            "status": "completed",
+            "worker": "quantlib",
+            "real_backend": True,
+            "stub": False,
+            "artifact_state": "draft",
+            "deployment_stage": "none",
+            "governance": {"direct_live_influence": False},
+            "tenant_id": kwargs["tenant_id"],
+            "artifact_id": "art-ooda-r2-ql",
+            "result_digest": "sha256:" + ("a" * 64),
+            "receipt_ref": "rcpt-ooda-r2-ql",
+            "metrics": {"npv": 101.25},
+        }
+
+    broker = stack["make_broker"](
+        db_path=tmp_path / "ooda-broker.sqlite",
+        market_data_get=_md_exec,
+        pricing_analytics_get=_pricing_exec,
+    )
+    cap_snap = stack["persona_client"].get(
+        "/api/personas/persona-p3c-1/action-capability?run_purpose=daily_cycle",
+        headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+    ).json()
+
+    # Round 1 OODA executes Tool A.
+    s1 = "agent:persona-p3c-1:openresponses-user:ooda-r1"
+    broker.register_run("persona-p3c-1", "daily_cycle", s1, tenant_id="tenant-alpha", snapshot_id=cap_snap["snapshot_id"])
+    md_params = {
+        "instruments": ["2330.TW"],
+        "purpose": "daily_cycle_research",
+        "frequency": "1d",
+        "start_date": "2026-11-01",
+        "end_date": "2026-12-01",
+        "as_of": "2026-12-01T08:00:00Z",
+    }
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-p3c-1", "session_key": s1, "run_id": "run-r1", "tool_call_id": "tc-r1", "params": md_params},
+    ).status_code == 200
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=False,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-p3c-1", "session_key": s1, "run_id": "run-r1", "tool_call_id": "tc-r1", "params": md_params},
+    ).status_code == 200
+
+    # Round 2 OODA reads P3-B tool experience + latest capability snapshot, cites experience ref, executes Tool B!
+    projected = project_relevant_tool_experiences(
+        [
+            {
+                "memory_id": "mem-exp-deprioritise-1",
+                "persona_id": "persona-p3c-1",
+                "tenant_id": "tenant-alpha",
+                "relevance_scope": "persona_private",
+                "source_event_type": "harness_experience",
+                "write_authority": "persona-svc",
+                "content": {
+                    "structured_payload": {
+                        "experience_kind": "tool_usage_experience",
+                        "tool_experience": {
+                            "schema_version": "persona_tool_experience.v1",
+                            "tenant_id": "tenant-alpha",
+                            "persona_id": "persona-p3c-1",
+                            "hypothesis_class": "yield_curve_pricing",
+                            "tool_id": "market_data_get_snapshot",
+                            "tool_version": "1.0.0",
+                            "profile_revision": active_rev,
+                            "work_count": 3,
+                            "outcome": "degraded",
+                            "recommendation": "deprioritise_use_pricing_run_analytics",
+                            "summary": "Deprioritise market_data_get_snapshot; prefer authorized pricing_run_analytics.",
+                            "source_refs": ["work_ref:wk-1", "work_ref:wk-2"],
+                            "eligible_for_preference_promotion": True,
+                        },
+                    }
+                },
+            }
+        ],
+        persona_id="persona-p3c-1",
+        tenant_id="tenant-alpha",
+        capability_snapshot=cap_snap,
+    )
+    assert len(projected) == 1
+    assert projected[0]["reread_capability_snapshot_required"] is False
+
+    s2 = "agent:persona-p3c-1:openresponses-user:ooda-r2"
+    reg2 = broker.register_run("persona-p3c-1", "daily_cycle", s2, tenant_id="tenant-alpha", snapshot_id=cap_snap["snapshot_id"])
+    pricing_params = {
+        "worker": "quantlib",
+        "purpose": "yield_curve_bond_pricing",
+        "dataset_id": "ds-fixed-20261201",
+        "source_dataset_refs": ["tw_price_daily:2026-12-01"],
+        "valuation_date": "2026-12-01",
+        "option_specs": [{"instrument_id": "OPT-1", "strike": 100.0}],
+        "bond_specs": [{"instrument_id": "BOND-1", "face_value": 100.0, "coupon_rate": 0.04}],
+    }
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "pricing_run_analytics", "agent_id": "persona-p3c-1", "session_key": s2, "run_id": "run-r2", "tool_call_id": "tc-r2", "params": pricing_params},
+    ).status_code == 200
+    r2_call = broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=False,
+        body={"tool": "pricing_run_analytics", "agent_id": "persona-p3c-1", "session_key": s2, "run_id": "run-r2", "tool_call_id": "tc-r2", "params": pricing_params},
+    )
+    assert r2_call.status_code == 200
+    assert executed_tools == ["market_data_get_snapshot", "pricing_run_analytics"]
+
+    from types import SimpleNamespace
+
+    dispositions = evaluate_tool_experience_decisions(
+        projected,
+        SimpleNamespace(
+            proposals=[
+                SimpleNamespace(
+                    evidence_refs=["persona_memory:mem-exp-deprioritise-1"],
+                    case_file_item_ids=[],
+                    reason="Selected pricing_run_analytics per persona_memory:mem-exp-deprioritise-1",
+                    parameters={"tool_experience_ref": "persona_memory:mem-exp-deprioritise-1"},
+                )
+            ]
+        ),
+        {"calls": [{"tool": "pricing_run_analytics", "outcome": "ok"}]},
+    )
+    assert dispositions[0]["disposition"] == "adopted"
+    assert dispositions[0]["snapshot_drift_respected"] is True
+
+    # Independent consumer reads back by revision_id and verifies broker execution record!
+    indep_recs = stack["persona_client"].get(
+        f"/api/personas/persona-p3c-1/tool-lifecycle/recommendations?revision_id={active_rev}",
+        headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+    ).json()
+    assert indep_recs["count"] >= 2
+    assert broker.run_record(reg2["run_ref"])["calls"][0]["tool"] == "pricing_run_analytics"
+
+
+def test_p3c_revoke_five_contexts_quarantine_sla_separate_service_rollback_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify genuine Governance revoke across old/new/cached/queued/child contexts + pre-delivery quarantine,
+    SLA breach alerting, separate service rollbacks (Harness, Profile, Broker restart, rollback flag),
+    preserved historical evidence, and recovery ONLY via a new Governance decision."""
+    now_box = [_t0()]
+    stack = _build_stack(tmp_path, monkeypatch, clock=now_box)
+    stack["seed_persona"]("persona-rev-1", "tenant-alpha")
+    admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    approver_tok = _mint_jwt(sub="gov-approver-1", roles=["risk_owner", "governance_committee"], tenant_id="tenant-alpha")
+    reader_tok = _mint_jwt(sub="independent-auditor", roles=["viewer"], tenant_id="tenant-alpha")
+
+    # 1. Grant market_data_get_snapshot (r2) and provision an approved research_child agent.
+    g1 = stack["grant_tool_e2e"](
+        persona_id="persona-rev-1",
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="rev1",
+    )
+    child_id = "persona-rev-1-research-child"
+    stack["agents_state"].append(
+        {
+            "id": child_id,
+            "tenant_id": "tenant-alpha",
+            "profile_scope": "research_child",
+            "profile_revision": "research-child-v1",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+            "pantheon_tool_grants": {},
+        }
+    )
+
+    in_flight_revoke_triggered = {"done": False}
+    md_calls = {"n": 0}
+
+    def _md_exec(**kwargs: Any) -> dict[str, Any]:
+        md_calls["n"] += 1
+        if md_calls["n"] == 2 and not in_flight_revoke_triggered["done"]:
+            in_flight_revoke_triggered["done"] = True
+            # Genuine Governance revoke lands WHILE this upstream call is in-flight!
+            dec_cur = stack["gov_store"].get(g1["decision_id"])
+            rev_gov = stack["gov_client"].post(
+                f"/api/governance/approvals/{g1['decision_id']}/revoke",
+                headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": "idem-gov-revoke-1"},
+                json={"expected_version": dec_cur.version, "actor_id": "gov-approver-1", "actor_role": "risk_owner"},
+            )
+            assert rev_gov.status_code == 200, rev_gov.text
+        return {
+            "tenant_id": kwargs["tenant_id"],
+            "entitlement": {"tenant_id": kwargs["tenant_id"], "licensed_scopes": ["market_daily"]},
+            "snapshot_id": f"gmd-rev-snap-000{md_calls['n']}",
+            "source_id": "twse_bars",
+            "dataset_version": "2026-12-07",
+            "as_of": kwargs["as_of"],
+            "records": [{"instrument": "2330.TW", "trade_date": "2026-12-01", "close": 999.0, "available_time": "2026-12-01T06:00:00Z"}],
+            "artifact_id": f"art-rev-{md_calls['n']}",
+            "receipt_ref": f"rcpt-rev-{md_calls['n']}",
+            "cost": {"amount": 0.08, "currency": "USD", "billing_kind": "owner_metered", "source": "source_owner"},
+        }
+
+    db_path = tmp_path / "rev-broker.sqlite"
+    broker = stack["make_broker"](db_path=db_path, market_data_get=_md_exec)
+    stack["reconciler_holder"]["fn"] = broker.reconcile_revoked_work
+
+    old_skey = "agent:persona-rev-1:openresponses-user:old-sess-1"
+    reg_old = broker.register_run("persona-rev-1", "daily_cycle", old_skey, tenant_id="tenant-alpha", snapshot_id=g1["snapshot_id"])
+    md_params = {
+        "instruments": ["2330.TW"],
+        "purpose": "daily_cycle_research",
+        "frequency": "1d",
+        "start_date": "2026-11-01",
+        "end_date": "2026-12-01",
+        "as_of": "2026-12-01T08:00:00Z",
+    }
+
+    # Baseline allowed call succeeds & populates warm registry cache + last_allowed_at!
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": old_skey, "run_id": "run-old-1", "tool_call_id": "tc-ok-1", "params": md_params},
+    ).status_code == 200
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=False,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": old_skey, "run_id": "run-old-1", "tool_call_id": "tc-ok-1", "params": md_params},
+    ).status_code == 200
+
+    # Pre-authorize: (a) in-flight call tc-inflight-2 and (b) queued call tc-queued-3, plus (c) child delegation!
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": old_skey, "run_id": "run-old-1", "tool_call_id": "tc-inflight-2", "params": md_params},
+    ).status_code == 200
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": old_skey, "run_id": "run-old-1", "tool_call_id": "tc-queued-3", "params": md_params},
+    ).status_code == 200
+    broker.register_child_delegation(
+        reg_old["run_ref"],
+        child_agent_id=child_id,
+        child_run_id="child-rev-1",
+        case_ref="case-rev-1",
+        requested_tools=["persona_capability_snapshot"],
+    )
+    child_skey = f"agent:{child_id}:openresponses-user:child-sess-1"
+    broker.register_run(
+        child_id,
+        "research_child",
+        child_skey,
+        tenant_id="tenant-alpha",
+        parent_persona_id="persona-rev-1",
+        parent_run_ref=reg_old["run_ref"],
+        parent_snapshot_id=g1["snapshot_id"],
+        child_run_id="child-rev-1",
+    )
+
+    # Submit P3-C revoke recommendation (before executing revoke) with >= 2 evidence refs.
+    rec_resp = stack["persona_client"].post(
+        "/api/personas/persona-rev-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-rev-rec-1"},
+        json={
+            "action": "revoke",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-rev-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["work_ref:wk-rev-1", "work_ref:wk-rev-2"],
+            "alternatives": [],
+            "affected_workflows": ["persona_daily_cycle"],
+            "expected_effect": "Revoke market_data_get_snapshot across all contexts",
+            "expected_profile_revision": g1["revision_id"],
+            "governance_decision_id": g1["decision_id"],
+            "observed_work_count": 2,
+        },
+    )
+    assert rec_resp.status_code == 201
+    rec_id = rec_resp.json()["recommendation_id"]
+
+    # 2. Trigger in-flight call tc-inflight-2 -> Governance revokes mid-flight -> broker quarantines before delivery!
+    r_inflight = broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=False,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": old_skey, "run_id": "run-old-1", "tool_call_id": "tc-inflight-2", "params": md_params},
+    )
+    assert r_inflight.status_code == 403
+    assert r_inflight.body["reason"] == "capability_access_revoked_before_delivery"
+    assert r_inflight.body["delivery_quarantined"] is True
+    assert r_inflight.body["historical_evidence_preserved"] is True
+
+    # 3. Execute P3-C lifecycle revoke (simulating 120s propagation delay > 30s SLA -> triggers SLA alert!).
+    now_box[0] = now_box[0] + timedelta(seconds=120)
+    exec_rev = stack["persona_client"].post(
+        f"/api/personas/persona-rev-1/tool-lifecycle/recommendations/{rec_id}/execute",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"},
+        json={
+            "decision_id": g1["decision_id"],
+            "reason": "security_revoke_confirmed",
+            "policy_sla_seconds": 30.0,
+        },
+    )
+    assert exec_rev.status_code == 200, exec_rev.text
+    exec_data = exec_rev.json()
+    assert exec_data["status"] == "revoked"
+    assert exec_data["facts"]["decision_recorded"]["recorded"] is True
+    assert exec_data["facts"]["profile_revision_submitted"]["submitted"] is True
+    assert exec_data["facts"]["runtime_readback_verified"]["verified"] is True
+    assert exec_data["revocation_timing"]["sla_breached"] is True
+    assert exec_data["revocation_timing"]["sla_alert"]["alert_code"] == "tool_revocation_sla_breached"
+    assert len(exec_data["work_reconciliation"]["queued_cancelled"]) == 1
+    assert exec_data["work_reconciliation"]["queued_cancelled"][0]["tool_call_id"] == "tc-queued-3"
+    assert len(exec_data["work_reconciliation"]["completed_undelivered_quarantined"]) == 1
+    assert exec_data["work_reconciliation"]["audit_window"]["allowed_count"] == 1
+    assert exec_data["work_reconciliation"]["audit_window"]["last_allowed_at"] is not None
+    assert exec_data["work_reconciliation"]["audit_window"]["first_denied_at"] is not None
+
+    # Re-executing the same revoke is idempotent (no duplicate revision!).
+    rev_count_before = len(
+        stack["persona_client"].get(
+            "/api/personas/persona-rev-1/tool-profile",
+            headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+        ).json()["revisions"]
+    )
+    exec_replay = stack["persona_client"].post(
+        f"/api/personas/persona-rev-1/tool-lifecycle/recommendations/{rec_id}/execute",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"},
+        json={"decision_id": g1["decision_id"]},
+    )
+    assert exec_replay.status_code == 200
+    assert exec_replay.json()["idempotent_replay"] is True
+    assert len(
+        stack["persona_client"].get(
+            "/api/personas/persona-rev-1/tool-profile",
+            headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+        ).json()["revisions"]
+    ) == rev_count_before
+
+    # 4. Verify ALL 5 contexts denied after revoke:
+    # (a) Old session
+    old_denied = broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": old_skey, "run_id": "run-old-1", "tool_call_id": "tc-old-after", "params": md_params},
+    )
+    assert old_denied.status_code == 403
+    # (b) Queued authorization tc-queued-3 was cancelled
+    queued_denied = broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=False,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": old_skey, "run_id": "run-old-1", "tool_call_id": "tc-queued-3", "params": md_params},
+    )
+    assert queued_denied.status_code == 403
+    # (c) Child session (revoked tool call denied AND child delegation revoke blocks all child calls + announce)
+    child_tool_denied = broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "tool_call", "agent_id": child_id, "session_key": child_skey, "run_id": "run-child-1", "tool_call_id": "tc-ch-revtool", "params": {"name": "market_data_get_snapshot"}},
+    )
+    assert child_tool_denied.status_code == 403
+    broker.revoke_child_delegation(reg_old["run_ref"], child_run_id="child-rev-1", reason="parent_grant_revoked")
+    child_denied = broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "persona_capability_snapshot", "agent_id": child_id, "session_key": child_skey, "run_id": "run-child-1", "tool_call_id": "tc-ch-1", "params": {}},
+    )
+    assert child_denied.status_code == 403
+    ann = broker.record_child_announce(
+        reg_old["run_ref"],
+        child_run_id="child-rev-1",
+        result_id="res-ch-1",
+        case_ref="case-rev-1",
+        artifact_id="art-ch-1",
+    )
+    assert ann["adopted"] is False and ann["deliverable_to_persona"] is False
+    # (d) New session registered after revoke
+    new_skey = "agent:persona-rev-1:openresponses-user:new-sess-1"
+    broker.register_run("persona-rev-1", "daily_cycle", new_skey, tenant_id="tenant-alpha")
+    new_denied = broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": new_skey, "run_id": "run-new-1", "tool_call_id": "tc-new-1", "params": md_params},
+    )
+    assert new_denied.status_code == 403
+
+    # 5. SEPARATE SERVICE ROLLBACKS — NONE may resurrect the revoked tool!
+    # (5a) Profile rollback to earlier pre-revoke revision g1['revision_id']!
+    rb_prof = stack["persona_client"].post(
+        "/api/personas/persona-rev-1/tool-profile/rollback",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"},
+        json={"target_revision_id": g1["revision_id"], "reason": "separate_service_rollback_drill", "freeze_new_grants": False},
+    )
+    assert rb_prof.status_code == 200
+    assert "market_data_get_snapshot" not in rb_prof.json()["allowed_tools"]
+
+    # (5b) Separate Broker service restart on persisted SQLite + replaying OLD pre-revoke snapshot_id!
+    restarted_broker = stack["make_broker"](db_path=db_path, market_data_get=_md_exec)
+    rb_skey = "agent:persona-rev-1:openresponses-user:post-restart-old-snap"
+    restarted_broker.register_run("persona-rev-1", "daily_cycle", rb_skey, tenant_id="tenant-alpha", snapshot_id=g1["snapshot_id"])
+    rb_denied = restarted_broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": rb_skey, "run_id": "run-rb-1", "tool_call_id": "tc-rb-1", "params": md_params},
+    )
+    assert rb_denied.status_code == 403
+
+    # (5c) Separate Harness state / rollback cannot amplify permissions or resurrect revoked tools!
+    h_state = stack["harness_owner"].read("persona-rev-1")
+    assert "market_data_get_snapshot" not in h_state["versions"][0]["surface"]["guardrails"]["allowed_tools"]
+    cap_after_rb = stack["persona_client"].get(
+        f"/api/personas/persona-rev-1/action-capability?run_purpose=daily_cycle&snapshot_id={g1['snapshot_id']}",
+        headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+    ).json()
+    assert "market_data_get_snapshot" not in cap_after_rb["effective_tools"]
+
+    # (5d) Lifecycle rollback switch PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED=false stops new non-emergency recommendations (503)
+    #      while preserving readback & historical evidence!
+    monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "false")
+    paused_resp = stack["persona_client"].post(
+        "/api/personas/persona-rev-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-paused-1"},
+        json={
+            "action": "retain",
+            "current_capability": "persona_memory_recall",
+            "current_version": "1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-rev-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["work_ref:wk-1"],
+            "expected_effect": "Paused check",
+            "expected_profile_revision": rb_prof.json()["active_revision"],
+        },
+    )
+    assert paused_resp.status_code == 503
+    hist_read = stack["persona_client"].get(
+        f"/api/personas/persona-rev-1/tool-lifecycle/recommendations/{rec_id}",
+        headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+    )
+    assert hist_read.status_code == 200
+    assert hist_read.json()["status"] == "revoked"
+    monkeypatch.setenv("PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED", "true")
+
+    # 6. RECOVERY: Old revoked decision CANNOT be re-applied (409); ONLY a BRAND-NEW Governance decision restores access!
+    old_reapply = stack["persona_client"].post(
+        "/api/personas/persona-rev-1/tool-profile/apply",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-reapply-old"},
+        json={"request_id": g1["request_id"], "decision_id": g1["decision_id"], "expected_base_revision": rb_prof.json()["active_revision"]},
+    )
+    assert old_reapply.status_code == 409
+
+    g_recover = stack["grant_tool_e2e"](
+        persona_id="persona-rev-1",
+        tenant_id="tenant-alpha",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="recover2",
+    )
+    assert g_recover["decision_id"] != g1["decision_id"]
+    # New session bound to the NEW recovery snapshot succeeds!
+    rec_skey = "agent:persona-rev-1:openresponses-user:post-recovery-1"
+    restarted_broker.invalidate_registry_cache("persona-rev-1")
+    restarted_broker.register_run("persona-rev-1", "daily_cycle", rec_skey, tenant_id="tenant-alpha", snapshot_id=g_recover["snapshot_id"])
+    assert restarted_broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": rec_skey, "run_id": "run-rec-1", "tool_call_id": "tc-rec-1", "params": md_params},
+    ).status_code == 200
+    assert restarted_broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=False,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-rev-1", "session_key": rec_skey, "run_id": "run-rec-1", "tool_call_id": "tc-rec-1", "params": md_params},
+    ).status_code == 200
+    # Meanwhile the OLD pre-revoke snapshot (bound to revoked decision g1) STILL cannot invoke the tool!
+    old_snap_cap = stack["persona_client"].get(
+        f"/api/personas/persona-rev-1/action-capability?run_purpose=daily_cycle&snapshot_id={g1['snapshot_id']}",
+        headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+    ).json()
+    assert "market_data_get_snapshot" not in old_snap_cap["effective_tools"]
+
+
+def test_p3c_replace_bounded_canary_blocked_candidate_approved_fallback_and_cross_tenant_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify replacement comparison + bounded approved connector canary, P1 re-review on widening,
+    blocked failing candidate + automatic approved fallback, cutover removing old tool & activating new tool,
+    and Tenant B's subscription remaining 100% intact after Tenant A's replacement/revoke."""
+    stack = _build_stack(tmp_path, monkeypatch)
+    stack["seed_persona"]("persona-ta", "tenant-a")
+    stack["seed_persona"]("persona-tb", "tenant-b")
+    ta_admin = _mint_jwt(sub="admin-a", roles=["persona.admin"], tenant_id="tenant-a")
+    tb_reader = _mint_jwt(sub="reader-b", roles=["viewer"], tenant_id="tenant-b")
+    ta_reader = _mint_jwt(sub="reader-a", roles=["viewer"], tenant_id="tenant-a")
+
+    # Both Tenant A and Tenant B hold independent grants for market_data_get_snapshot v1.0.0!
+    g_ta_old = stack["grant_tool_e2e"](
+        persona_id="persona-ta",
+        tenant_id="tenant-a",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="ta-old",
+    )
+    g_tb_old = stack["grant_tool_e2e"](
+        persona_id="persona-tb",
+        tenant_id="tenant-b",
+        tool_name="market_data_get_snapshot",
+        tool_version="1.0.0",
+        schema_digest=MARKET_DATA_SCHEMA_DIGEST,
+        server_id=MARKET_DATA_MCP_SERVER_ID,
+        idem_suffix="tb-old",
+    )
+
+    cur_pin = {
+        "tool_id": "market_data_get_snapshot",
+        "tool_version": "1.0.0",
+        "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
+        "server_id": MARKET_DATA_MCP_SERVER_ID,
+        "data_classes": ["market_ohlcv"],
+        "read_write_behavior": "read_only",
+        "egress_endpoints": ["internal://source-api"],
+    }
+    widening_cand_pin = {
+        "tool_id": "pricing_run_analytics",
+        "tool_version": "2.0.0",
+        "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+        "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+        "data_classes": ["market_ohlcv", "corporate_actions"],  # widens data_classes!
+        "read_write_behavior": "read_only",
+        "egress_endpoints": ["internal://source-api", "https://external-unapproved.example"],  # widens egress!
+    }
+    clean_cand_pin = {
+        "tool_id": "pricing_run_analytics",
+        "tool_version": "2.0.0",
+        "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+        "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+        "data_classes": ["market_ohlcv"],
+        "read_write_behavior": "read_only",
+        "egress_endpoints": ["internal://source-api"],
+    }
+    canary_snap = {
+        "effective_tools": ["market_data_get_snapshot", "pricing_run_analytics", "persona_memory_recall"],
+        "tool_pins": {
+            "market_data_get_snapshot": {"tool_version": "1.0.0"},
+            "pricing_run_analytics": {"tool_version": "2.0.0"},
+        },
+        "profile_revision": g_ta_old["revision_id"],
+    }
+    frozen_input = {"symbols": ["2330.TW"], "as_of": "2026-12-01T08:00:00Z"}
+
+    # 1. Widening candidate triggers requires_p1_re_review=True (status='pending_p1_review').
+    diff_widen = compare_tool_versions_for_replacement(current_pin=cur_pin, candidate_pin=widening_cand_pin)
+    assert diff_widen["requires_p1_re_review"] is True
+    assert "data_classes_widened" in diff_widen["re_review_reasons"]
+    assert "egress_endpoints_changed" in diff_widen["re_review_reasons"]
+
+    # 2. Failing candidate canary -> status='blocked', eligible_for_cutover=False!
+    bad_canary = run_replacement_canary_comparison(
+        persona_id="persona-ta",
+        tenant_id="tenant-a",
+        capability_snapshot=canary_snap,
+        current_pin=cur_pin,
+        candidate_pin=clean_cand_pin,
+        frozen_input=frozen_input,
+        invoke_current=lambda _t, _i: {
+            "outcome_category": "success",
+            "receipt_ref": "rcpt-cur-1",
+            "replay_digest": "sha256:cur-det",
+            "cost": {"amount": 0.05, "currency": "USD", "billing_kind": "owner_metered", "source": "source_owner"},
+        },
+        invoke_candidate=lambda _t, _i: {
+            "outcome_category": "upstream_error",
+            "receipt_ref": "rcpt-cand-fail",
+        },
+        repeats=3,
+    )
+    assert bad_canary["status"] == "blocked"
+    assert bad_canary["eligible_for_cutover"] is False
+
+    # Automatic fallback selector refuses blocked/revoked/forbidden tools and selects ONLY approved applicable tool!
+    fb = select_approved_fallback_tool(
+        candidates=["shell_exec", "pricing_run_analytics", "market_data_get_snapshot"],
+        capability_snapshot={
+            **canary_snap,
+            "active_grants": {"market_data_get_snapshot": {"data_classes": ["market_ohlcv"]}},
+        },
+        blocked_tools=["pricing_run_analytics"],
+        required_data_classes=["market_ohlcv"],
+    )
+    assert fb["fallback_tool"] == "market_data_get_snapshot"
+
+    # Submit replacement recommendation & attach BLOCKED canary -> execute MUST fail closed (422)!
+    rec_resp = stack["persona_client"].post(
+        "/api/personas/persona-ta/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {ta_admin}", "X-Tenant-Id": "tenant-a", "Idempotency-Key": "idem-rep-1"},
+        json={
+            "action": "replace",
+            "current_capability": "market_data_get_snapshot",
+            "current_version": "1.0.0",
+            "candidate_ref": "pricing_run_analytics@2.0.0",
+            "scope": {"tenant_id": "tenant-a", "persona_id": "persona-ta", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["work_ref:wk-rep-1", "work_ref:wk-rep-2"],
+            "alternatives": ["pricing_run_analytics"],
+            "affected_workflows": ["persona_daily_cycle"],
+            "expected_effect": "Replace v1 market data with v2 pricing analytics after canary",
+            "expected_profile_revision": g_ta_old["revision_id"],
+            "observed_work_count": 3,
+        },
+    )
+    assert rec_resp.status_code == 201
+    rec_id = rec_resp.json()["recommendation_id"]
+
+    c_bad = stack["persona_client"].post(
+        f"/api/personas/persona-ta/tool-lifecycle/recommendations/{rec_id}/canary",
+        headers={"Authorization": f"Bearer {ta_admin}", "X-Tenant-Id": "tenant-a"},
+        json={"canary_result": bad_canary},
+    )
+    assert c_bad.status_code == 200
+    assert c_bad.json()["status"] == "blocked"
+
+    # Governance approves replacement decision (tool_replace), but blocked canary prevents cutover!
+    g_replace = stack["grant_tool_e2e"](
+        persona_id="persona-ta",
+        tenant_id="tenant-a",
+        tool_name="pricing_run_analytics",
+        tool_version="1.0.0",
+        schema_digest=PRICING_ANALYTICS_SCHEMA_DIGEST,
+        server_id=PRICING_ANALYTICS_MCP_SERVER_ID,
+        decision_kind="tool_replace",
+        extra_grant_scope={
+            "replaces_tool": "market_data_get_snapshot",
+            "replaces_version": "1.0.0",
+            "replaces_decision_id": g_ta_old["decision_id"],
+        },
+        idem_suffix="ta-rep",
+    )
+    blocked_exec = stack["persona_client"].post(
+        f"/api/personas/persona-ta/tool-lifecycle/recommendations/{rec_id}/execute",
+        headers={"Authorization": f"Bearer {ta_admin}", "X-Tenant-Id": "tenant-a"},
+        json={"decision_id": g_replace["decision_id"], "request_id": g_replace["request_id"]},
+    )
+    assert blocked_exec.status_code == 422
+    assert blocked_exec.json()["detail"]["reason"] == "candidate_canary_blocked"
+
+    # 3. Now run PASSING bounded approved connector canary on identical frozen input -> attach -> execute cutover!
+    good_canary = run_replacement_canary_comparison(
+        persona_id="persona-ta",
+        tenant_id="tenant-a",
+        capability_snapshot=canary_snap,
+        current_pin=cur_pin,
+        candidate_pin=clean_cand_pin,
+        frozen_input=frozen_input,
+        invoke_current=lambda _t, _i: {
+            "outcome_category": "success",
+            "receipt_ref": "rcpt-cur-ok",
+            "replay_digest": "sha256:cur-det",
+            "cost": {"amount": 0.05, "currency": "USD", "billing_kind": "owner_metered", "source": "source_owner"},
+        },
+        invoke_candidate=lambda _t, _i: {
+            "outcome_category": "success",
+            "receipt_ref": "rcpt-cand-ok",
+            "replay_digest": "sha256:cand-det",
+            "cost": {"amount": 0.02, "currency": "USD", "billing_kind": "owner_metered", "source": "research_owner"},
+        },
+        repeats=3,
+    )
+    assert good_canary["status"] == "canary_passed"
+    assert good_canary["eligible_for_cutover"] is True
+    assert good_canary["replay_consistency"]["candidate_consistent"] is True
+
+    c_good = stack["persona_client"].post(
+        f"/api/personas/persona-ta/tool-lifecycle/recommendations/{rec_id}/canary",
+        headers={"Authorization": f"Bearer {ta_admin}", "X-Tenant-Id": "tenant-a"},
+        json={"canary_result": good_canary},
+    )
+    assert c_good.status_code == 200
+    assert c_good.json()["status"] == "canary_passed"
+
+    exec_ok = stack["persona_client"].post(
+        f"/api/personas/persona-ta/tool-lifecycle/recommendations/{rec_id}/execute",
+        headers={"Authorization": f"Bearer {ta_admin}", "X-Tenant-Id": "tenant-a"},
+        json={"decision_id": g_replace["decision_id"], "request_id": g_replace["request_id"], "sync_now": True},
+    )
+    assert exec_ok.status_code == 200, exec_ok.text
+    ex = exec_ok.json()
+    assert ex["status"] == "replaced"
+    assert ex["facts"]["decision_recorded"]["recorded"] is True
+    assert ex["facts"]["profile_revision_submitted"]["submitted"] is True
+    assert ex["facts"]["runtime_readback_verified"]["verified"] is True
+
+    # 4. Verify via real SQLite broker: Tenant A's NEW tool succeeds, Tenant A's OLD tool is DENIED,
+    #    AND Tenant B's grant for the OLD tool is 100% UNAFFECTED!
+    broker = stack["make_broker"](
+        db_path=tmp_path / "replace-broker.sqlite",
+        market_data_get=lambda **kw: {
+            "tenant_id": kw["tenant_id"],
+            "entitlement": {"tenant_id": kw["tenant_id"], "licensed_scopes": ["market_daily"]},
+            "snapshot_id": "gmd-tb-md-0001",
+            "source_id": "twse",
+            "dataset_version": "2026-12-07",
+            "as_of": kw["as_of"],
+            "records": [{"instrument": "2330.TW", "trade_date": "2026-12-01", "close": 1000.0, "available_time": "2026-12-01T06:00:00Z"}],
+        },
+        pricing_analytics_get=lambda **kw: {
+            "status": "completed",
+            "worker": "quantlib",
+            "real_backend": True,
+            "stub": False,
+            "artifact_state": "draft",
+            "deployment_stage": "none",
+            "governance": {"direct_live_influence": False},
+            "tenant_id": kw["tenant_id"],
+            "artifact_id": "art-ta-ql-v2",
+            "result_digest": "sha256:" + ("b" * 64),
+            "metrics": {"npv": 105.0},
+        },
+    )
+    ta_cap = stack["persona_client"].get(
+        "/api/personas/persona-ta/action-capability?run_purpose=daily_cycle",
+        headers={"Authorization": f"Bearer {ta_reader}", "X-Tenant-Id": "tenant-a"},
+    ).json()
+    assert "pricing_run_analytics" in ta_cap["effective_tools"]
+    assert "market_data_get_snapshot" not in ta_cap["effective_tools"]
+
+    ta_skey = "agent:persona-ta:openresponses-user:after-replace"
+    broker.register_run("persona-ta", "daily_cycle", ta_skey, tenant_id="tenant-a", snapshot_id=ta_cap["snapshot_id"])
+    # Old tool denied on Tenant A!
+    ta_old_denied = broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-ta", "session_key": ta_skey, "run_id": "run-ta-1", "tool_call_id": "tc-ta-old", "params": {}},
+    )
+    assert ta_old_denied.status_code == 403
+    # New tool succeeds on Tenant A!
+    p_params = {
+        "worker": "quantlib",
+        "purpose": "yield_curve_bond_pricing",
+        "dataset_id": "ds-fixed-20261201",
+        "source_dataset_refs": ["tw_price_daily:2026-12-01"],
+        "valuation_date": "2026-12-01",
+        "option_specs": [{"instrument_id": "OPT-1", "strike": 100.0}],
+        "bond_specs": [{"instrument_id": "BOND-1", "face_value": 100.0, "coupon_rate": 0.04}],
+    }
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "pricing_run_analytics", "agent_id": "persona-ta", "session_key": ta_skey, "run_id": "run-ta-1", "tool_call_id": "tc-ta-new", "params": p_params},
+    ).status_code == 200
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=False,
+        body={"tool": "pricing_run_analytics", "agent_id": "persona-ta", "session_key": ta_skey, "run_id": "run-ta-1", "tool_call_id": "tc-ta-new", "params": p_params},
+    ).status_code == 200
+
+    # Tenant B's grant for market_data_get_snapshot is completely preserved and callable!
+    tb_cap = stack["persona_client"].get(
+        "/api/personas/persona-tb/action-capability?run_purpose=daily_cycle",
+        headers={"Authorization": f"Bearer {tb_reader}", "X-Tenant-Id": "tenant-b"},
+    ).json()
+    assert "market_data_get_snapshot" in tb_cap["effective_tools"]
+    tb_skey = "agent:persona-tb:openresponses-user:tb-active"
+    broker.register_run("persona-tb", "daily_cycle", tb_skey, tenant_id="tenant-b", snapshot_id=g_tb_old["snapshot_id"])
+    md_params = {
+        "instruments": ["2330.TW"],
+        "purpose": "daily_cycle_research",
+        "frequency": "1d",
+        "start_date": "2026-11-01",
+        "end_date": "2026-12-01",
+        "as_of": "2026-12-01T08:00:00Z",
+    }
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=True,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-tb", "session_key": tb_skey, "run_id": "run-tb-1", "tool_call_id": "tc-tb-ok", "params": md_params},
+    ).status_code == 200
+    assert broker.handle(
+        authorization="Bearer broker-secret-p3c",
+        authorize_only=False,
+        body={"tool": "market_data_get_snapshot", "agent_id": "persona-tb", "session_key": tb_skey, "run_id": "run-tb-1", "tool_call_id": "tc-tb-ok", "params": md_params},
+    ).status_code == 200
+
+
+def test_p3c_new_connector_proposal_approved_and_rejected_consultable_deny_all_and_readonly_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify new connector proposal (both Governance approved -> bound -> real receipt AND Governance rejected
+    preserving rationale & unauthorized state), Consultation deny-all, forbidden surface rejection,
+    and live strictly read-only CLI acceptance probe."""
+    stack = _build_stack(tmp_path, monkeypatch)
+    stack["seed_persona"]("persona-conn-1", "tenant-alpha")
+    stack["seed_persona"]("persona-consult-1", "tenant-alpha", lifecycle_state="consultable")
+    admin_tok = _mint_jwt(sub="persona-admin-1", roles=["persona.admin"], tenant_id="tenant-alpha")
+    approver_tok = _mint_jwt(sub="gov-approver-1", roles=["risk_owner", "governance_committee"], tenant_id="tenant-alpha")
+    reader_tok = _mint_jwt(sub="probe-reader", roles=["viewer", "approval_reader"], tenant_id="tenant-alpha")
+
+    # 1. Consultable persona -> 403 deny-all!
+    cons_resp = stack["persona_client"].post(
+        "/api/personas/persona-consult-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-cons-1"},
+        json={
+            "action": "retain",
+            "current_capability": "persona_memory_recall",
+            "current_version": "1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-consult-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["work_ref:c-1"],
+            "expected_effect": "Consultation must stay deny-all",
+            "expected_profile_revision": "r1",
+        },
+    )
+    assert cons_resp.status_code == 403
+
+    # 2. Forbidden capability (shell/order/capital/runtime_binding) rejected!
+    prof0 = stack["persona_client"].get(
+        "/api/personas/persona-conn-1/tool-profile",
+        headers={"Authorization": f"Bearer {reader_tok}", "X-Tenant-Id": "tenant-alpha"},
+    ).json()
+    for bad_tool in ("shell_exec", "broker_place_order", "runtime_binding_patch", "secrets_read"):
+        forb = stack["persona_client"].post(
+            "/api/personas/persona-conn-1/tool-lifecycle/recommendations",
+            headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": f"idem-forb-{bad_tool}"},
+            json={
+                "action": "propose_new_tool",
+                "current_capability": "market_data_get_snapshot",
+                "current_version": "1.0.0",
+                "candidate_ref": bad_tool,
+                "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-conn-1", "run_purpose": "daily_cycle"},
+                "evidence_refs": ["hyp:forbidden-check"],
+                "expected_effect": "Must reject forbidden surface",
+                "expected_profile_revision": prof0["active_revision"],
+            },
+        )
+        assert forb.status_code == 422
+
+    # 3. New connector proposal -> REJECTED in Governance -> rationale preserved, tool stays unauthorized!
+    req_rej_r = stack["persona_client"].post(
+        "/api/personas/persona-conn-1/tool-capability-requests",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-conn-rej"},
+        json=stack["make_tcr_body"](
+            persona_id="persona-conn-1",
+            tenant_id="tenant-alpha",
+            tool_name="research_run_backtest",
+            tool_version="1.0.0",
+            dcs=["market_ohlcv"],
+            idem_suffix="conn-rej",
+        ),
+    )
+    assert req_rej_r.status_code in (200, 201), req_rej_r.text
+    req_rej = req_rej_r.json()
+    dec_rej_id = req_rej["governance_decision_id"]
+    dec_rej_obj = stack["gov_store"].get(dec_rej_id)
+    assert stack["gov_client"].post(
+        f"/api/governance/approvals/{dec_rej_id}/decide",
+        headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": "idem-dec-rej"},
+        json={
+            "expected_version": dec_rej_obj.version,
+            "actor_id": "gov-approver-1",
+            "actor_role": "risk_owner",
+            "outcome": "rejected",
+            "rationale": "Connector egress provenance not verified",
+        },
+    ).status_code == 200
+    rec_rej = stack["persona_client"].post(
+        "/api/personas/persona-conn-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-rec-conn-rej"},
+        json={
+            "action": "propose_new_tool",
+            "current_capability": "persona_memory_recall",
+            "current_version": "1.0.0",
+            "candidate_ref": "research_run_backtest@1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-conn-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["hyp:conn-rej-1"],
+            "expected_effect": "Propose backtest connector through P1 Governance",
+            "expected_profile_revision": prof0["active_revision"],
+            "request_id": req_rej["request_id"],
+            "governance_decision_id": dec_rej_id,
+        },
+    ).json()
+    exec_rej = stack["persona_client"].post(
+        f"/api/personas/persona-conn-1/tool-lifecycle/recommendations/{rec_rej['recommendation_id']}/execute",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"},
+        json={"decision_id": dec_rej_id, "request_id": req_rej["request_id"]},
+    )
+    assert exec_rej.status_code == 200
+    assert exec_rej.json()["status"] == "rejected"
+    assert exec_rej.json()["grant_mutated"] is False
+    assert "provenance" in exec_rej.json()["facts"]["decision_recorded"]["rationale"]
+
+    # 4. New connector proposal -> APPROVED with connector_review_ref -> owner binds & syncs -> readback verified!
+    req_ok_r = stack["persona_client"].post(
+        "/api/personas/persona-conn-1/tool-capability-requests",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-conn-ok"},
+        json=stack["make_tcr_body"](
+            persona_id="persona-conn-1",
+            tenant_id="tenant-alpha",
+            tool_name="pricing_run_analytics",
+            tool_version="1.0.0",
+            dcs=["market_ohlcv"],
+            idem_suffix="conn-ok",
+        ),
+    )
+    assert req_ok_r.status_code in (200, 201), req_ok_r.text
+    req_ok = req_ok_r.json()
+    dec_ok_id = req_ok["governance_decision_id"]
+    dec_ok_obj = stack["gov_store"].get(dec_ok_id)
+    exp_iso = (stack["now_box"][0] + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+    assert stack["gov_client"].post(
+        f"/api/governance/approvals/{dec_ok_id}/decide",
+        headers={"Authorization": f"Bearer {approver_tok}", "Idempotency-Key": "idem-dec-ok"},
+        json={
+            "expected_version": dec_ok_obj.version,
+            "actor_id": "gov-approver-1",
+            "actor_role": "risk_owner",
+            "outcome": "approved",
+            "rationale": "Connector provenance, endpoint, and read-only scope verified",
+            "expires_at": exp_iso,
+            "grant_scope": {
+                "decision_kind": "tool_use_grant",
+                "tenant_id": "tenant-alpha",
+                "persona_id": "persona-conn-1",
+                "request_id": req_ok["request_id"],
+                "request_version": str(req_ok["version"]),
+                "content_digest": req_ok["content_digest"],
+                "run_purpose": "daily_cycle",
+                "granted_tools": ["pricing_run_analytics"],
+                "tool_version": "1.0.0",
+                "schema_digest": PRICING_ANALYTICS_SCHEMA_DIGEST,
+                "server_id": PRICING_ANALYTICS_MCP_SERVER_ID,
+                "data_classes": ["market_ohlcv"],
+                "read_write_behavior": "read_only",
+                "connector_review_ref": "conn-rev-quantlib-20261207",
+            },
+        },
+    ).status_code == 200
+    rec_ok = stack["persona_client"].post(
+        "/api/personas/persona-conn-1/tool-lifecycle/recommendations",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-rec-conn-ok"},
+        json={
+            "action": "propose_new_tool",
+            "current_capability": "persona_memory_recall",
+            "current_version": "1.0.0",
+            "candidate_ref": "pricing_run_analytics@1.0.0",
+            "scope": {"tenant_id": "tenant-alpha", "persona_id": "persona-conn-1", "run_purpose": "daily_cycle"},
+            "evidence_refs": ["hyp:conn-ok-1"],
+            "expected_effect": "Bind vetted QuantLib connector via P1-B profile revision",
+            "expected_profile_revision": prof0["active_revision"],
+            "request_id": req_ok["request_id"],
+            "governance_decision_id": dec_ok_id,
+        },
+    ).json()
+    exec_ok = stack["persona_client"].post(
+        f"/api/personas/persona-conn-1/tool-lifecycle/recommendations/{rec_ok['recommendation_id']}/execute",
+        headers={"Authorization": f"Bearer {admin_tok}", "X-Tenant-Id": "tenant-alpha"},
+        json={"decision_id": dec_ok_id, "request_id": req_ok["request_id"], "sync_now": True},
+    )
+    assert exec_ok.status_code == 200, exec_ok.text
+    assert exec_ok.json()["status"] == "executed"
+    assert exec_ok.json()["facts"]["runtime_readback_verified"]["verified"] is True
+
+    # 5. Live read-only CLI acceptance probe against real uvicorn Persona + Governance HTTP servers!
+    import socket
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    p_port = _free_port()
+    g_port = _free_port()
+    p_server = uvicorn.Server(uvicorn.Config(stack["app"], host="127.0.0.1", port=p_port, log_level="error"))
+    g_server = uvicorn.Server(uvicorn.Config(stack["gov_app"], host="127.0.0.1", port=g_port, log_level="error"))
+    t_p = threading.Thread(target=p_server.run, daemon=True)
+    t_g = threading.Thread(target=g_server.run, daemon=True)
+    t_p.start()
+    t_g.start()
+    try:
+        for _ in range(50):
+            if p_server.started and g_server.started:
+                break
+            time.sleep(0.05)
+        probe_res = probe_p3c_tool_lifecycle(
+            persona_url=f"http://127.0.0.1:{p_port}",
+            persona_id="persona-conn-1",
+            tenant_id="tenant-alpha",
+            persona_auth_token=reader_tok,
+            governance_url=f"http://127.0.0.1:{g_port}",
+            governance_auth_token=reader_tok,
+            decision_id=dec_ok_id,
+            expected_revoked_tool="research_run_backtest",
+            expected_active_tool="pricing_run_analytics",
+        )
+        assert probe_res["passed"] is True, probe_res
+        assert probe_res["readonly"] is True
+        assert probe_res["recommendation_count"] == 2
+        assert probe_res["governance_readback"]["http_status"] == 200
+    finally:
+        p_server.should_exit = True
+        g_server.should_exit = True
+        t_p.join(timeout=3)
+        t_g.join(timeout=3)
+
+    # Probe exits 77 (skipped) when hosted env vars are absent, even when invoked
+    # directly as a script with no PYTHONPATH in a non-editable CI environment.
+    proc = subprocess.run(
+        [sys.executable, "services/persona/tool_lifecycle_governance.py", "--probe"],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 77, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert "missing_env" in proc.stdout

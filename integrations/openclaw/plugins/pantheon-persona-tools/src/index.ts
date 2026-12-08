@@ -20,6 +20,105 @@
  */
 
 import { createHash } from "node:crypto";
+import {
+  TOOL_MARKET_DATA_SNAPSHOT,
+  TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+} from "./market_data_mcp.js";
+import {
+  RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
+  TOOL_PRICING_ANALYTICS,
+  TOOL_RESEARCH_BACKTEST,
+} from "./research_authority_mcp.js";
+
+export {
+  TOOL_MARKET_DATA_SNAPSHOT,
+  TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+  MARKET_DATA_MCP_SERVER_ID,
+  MARKET_DATA_TOOL_VERSION,
+  MARKET_DATA_MCP_PROTOCOL_VERSION,
+  MAX_MARKET_DATA_CURSOR_CHARS,
+  MAX_MARKET_DATA_INSTRUMENTS,
+  MAX_MARKET_DATA_PAGE_LIMIT,
+  ENV_MARKET_DATA_MCP_ENABLED,
+  FORBIDDEN_MARKET_PARAM_KEYS,
+  MARKET_DATA_SNAPSHOT_PARAMETERS,
+  MARKET_DATA_SCHEMA_DIGEST,
+  MARKET_DATA_TOOL_SPEC,
+  findForbiddenMarketParamKey,
+  createMarketDataMcpServer,
+  serveMarketDataMcpStdio,
+  type MarketDataMcpConfig,
+  type MarketDataHostContext,
+  type MarketDataMcpDeps,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+} from "./market_data_mcp.js";
+
+export {
+  RESEARCH_AUTHORITY_MCP_SERVER_ID,
+  RESEARCH_AUTHORITY_MCP_SERVER_VERSION,
+  RESEARCH_AUTHORITY_MCP_PROTOCOL_VERSION,
+  RESEARCH_AUTHORITY_MCP_SDK_ID,
+  RESEARCH_AUTHORITY_MCP_TRANSPORT,
+  TOOL_RESEARCH_BACKTEST,
+  RESEARCH_BACKTEST_TOOL_VERSION,
+  RESEARCH_BACKTEST_TOOL_ALIASES,
+  RESEARCH_BACKTEST_UNDERLYING_OSS,
+  RESEARCH_BACKTEST_WORKER_ENTRYPOINT,
+  RESEARCH_BACKTEST_ACTIVATION_PROOF_REF,
+  RESEARCH_BACKTEST_PARAMETERS,
+  RESEARCH_BACKTEST_SCHEMA_DIGEST,
+  RESEARCH_BACKTEST_TOOL_SPEC,
+  TOOL_PRICING_ANALYTICS,
+  PRICING_ANALYTICS_TOOL_VERSION,
+  PRICING_ANALYTICS_TOOL_ALIASES,
+  PRICING_ANALYTICS_UNDERLYING_OSS,
+  PRICING_ANALYTICS_WORKER_ENTRYPOINT,
+  PRICING_ANALYTICS_ACTIVATION_PROOF_REF,
+  PRICING_ANALYTICS_PARAMETERS,
+  PRICING_ANALYTICS_SCHEMA_DIGEST,
+  PRICING_ANALYTICS_TOOL_SPEC,
+  ENV_RESEARCH_BACKTEST_ENABLED,
+  ENV_PRICING_ANALYTICS_ENABLED,
+  RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
+  DEFERRED_RESEARCH_WORKERS,
+  STUB_RESEARCH_WORKERS,
+  FORBIDDEN_RESEARCH_CAPABILITY_MARKERS,
+  FORBIDDEN_RESEARCH_MUTATION_KEYS,
+  FORBIDDEN_RESEARCH_PARAM_KEYS,
+  computeResearchAuthoritySchemaDigest,
+  normalizeResearchAuthorityToolName,
+  isForbiddenResearchCapabilityName,
+  findForbiddenResearchParamKey,
+  classifyResearchAuthorityToolTarget,
+  createResearchAuthorityMcpServer,
+  serveResearchAuthorityMcpStdio,
+  probeResearchAuthorityMcp,
+  type ResearchAuthorityMcpConfig,
+  type ResearchAuthorityHostContext,
+  type ResearchAuthorityMcpDeps,
+  type ResearchAuthorityJsonRpcRequest,
+  type ResearchAuthorityJsonRpcResponse,
+} from "./research_authority_mcp.js";
+
+const TOOL_QUANT_DIAGNOSTICS = "quant_research_run_diagnostics";
+const TOOL_QUANT_DIAGNOSTICS_ALIAS = "quant_research.run_diagnostics";
+
+const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
+  [TOOL_MARKET_DATA_SNAPSHOT_ALIAS]: TOOL_MARKET_DATA_SNAPSHOT,
+  [TOOL_QUANT_DIAGNOSTICS_ALIAS]: TOOL_QUANT_DIAGNOSTICS,
+  ...RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
+};
+
+function normalizeDynamicToolName(raw: string): string {
+  return CANONICAL_DYNAMIC_TOOL_ALIASES[raw] ?? raw;
+}
+
+// Keep explicit symbol references so consumers know canonical research authority tool IDs.
+export const RESEARCH_AUTHORITY_CANONICAL_TOOLS = [
+  TOOL_RESEARCH_BACKTEST,
+  TOOL_PRICING_ANALYTICS,
+] as const;
 
 export const PLUGIN_ID = "pantheon-persona-tools";
 export const TOOL_RECALL = "persona_memory_recall";
@@ -28,6 +127,17 @@ export const TOOL_CAPABILITY_SNAPSHOT = "persona_capability_snapshot";
 export const TOOL_PROPOSAL = "persona_proposal_submit";
 export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL] as const;
 export type PantheonTool = (typeof PANTHEON_TOOLS)[number];
+export const NATIVE_TOOL_SEARCH_TOOLS = ["tool_search", "tool_describe", "tool_call"] as const;
+export const NATIVE_SUBAGENT_TOOLS = ["sessions_spawn", "sessions_yield"] as const;
+export const NATIVE_GOVERNED_TOOLS = new Set<string>([
+  "read",
+  ...NATIVE_TOOL_SEARCH_TOOLS,
+  ...NATIVE_SUBAGENT_TOOLS,
+]);
+const NATIVE_DYNAMIC_AUTH_TOOLS = new Set<string>([
+  ...NATIVE_TOOL_SEARCH_TOOLS,
+  ...NATIVE_SUBAGENT_TOOLS,
+]);
 // Mirrored with broker MAX_CAPABILITY_CURSOR_CHARS (constant-length HMAC-bound cursor <= ~240 ASCII chars).
 export const MAX_CAPABILITY_CURSOR_CHARS = 512;
 export const PLUGIN_RUNTIME_TTL_MS = 300_000;
@@ -44,7 +154,9 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "tool_not_authorized_by_owner",
   "schema_digest_mismatch",
   "server_identity_mismatch",
+  "tool_version_mismatch",
   "invalid_parameters",
+  "snapshot_binding_mismatch",
   "invalid_cursor",
   "expired_cursor",
   "cursor_encoding_overflow",
@@ -60,6 +172,60 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "memory_unreachable",
   "memory_unavailable",
   "persona_mismatch",
+  "tool_call_target_required",
+  "forbidden_tool_target",
+  "spawn_target_not_approved_research_child",
+  "cross_tenant_spawn_forbidden",
+  "child_depth_limit_exceeded",
+  "child_concurrency_limit_exceeded",
+  "child_tool_outside_intersection",
+  "child_scope_intersection_empty",
+  "data_entitlement_denied",
+  "forged_identity_parameter",
+  "source_gap_missing_fields",
+  "bars_available_time_missing",
+  "daily_bars_store_missing",
+  "daily_bars_store_stale",
+  "symbols_not_in_store",
+  "snapshot_not_reproducible",
+  "snapshot_id_unknown",
+  "unsupported_frequency",
+  "unsupported_adjustment_policy",
+  "invalid_date_range",
+  "invalid_as_of",
+  "invalid_pagination",
+  "dataset_symbols_missing",
+  "dataset_symbols_over_limit",
+  "dataset_records_missing",
+  "market_data_connector_disabled",
+  "market_data_source_unconfigured",
+  "owner_approval_required",
+  "cursor_binding_mismatch",
+  "read_only_violation",
+  "activation_deferred",
+  "stub_worker_forbidden",
+  "forbidden_capability",
+  "research_worker_connector_disabled",
+  "research_backtest_connector_disabled",
+  "quantlib_pricing_connector_disabled",
+  "research_backtest_unconfigured",
+  "quantlib_pricing_unconfigured",
+  "research_authority_broker_unconfigured",
+  "strategy_spec_not_approved",
+  "strategy_spec_checksum_mismatch",
+  "strategy_spec_tenant_mismatch",
+  "approval_decision_required",
+  "exploratory_cannot_enter_formal_experiment",
+  "sample_dataset_forbidden",
+  "asset_scope_denied",
+  "market_scope_denied",
+  "sandbox_isolation_unavailable",
+  "worker_timeout",
+  "output_limit_exceeded",
+  "worker_canceled",
+  "idempotency_conflict",
+  "unknown_worker",
+  "missing_owner_receipt",
 ]);
 
 const NON_PERSONA_AGENT_REASONS = new Set([
@@ -192,6 +358,7 @@ const proposalParameters = {
       enum: [
         "demand", "admit", "reweight", "mutate_request", "remove",
         "widen_universe", "consult_request", "harness_patch", "no_action", "meeting_action",
+        "tool_capability_request",
       ],
     },
     reason: { type: "string", minLength: 1, maxLength: 4000 },
@@ -425,7 +592,14 @@ export function createPlugin(deps: PluginDeps = {}) {
   const observedPersonaSessionKeys = new Set<string>();
   const personaSessions = new Map<
     string,
-    { tools: Set<string>; purpose?: string; allowNativeRead: boolean; deniedReason?: string; at: number }
+    {
+      tools: Set<string>;
+      nativeTools: Set<string>;
+      purpose?: string;
+      allowNativeRead: boolean;
+      deniedReason?: string;
+      at: number;
+    }
   >();
 
   return {
@@ -526,15 +700,19 @@ export function createPlugin(deps: PluginDeps = {}) {
         tools: string[],
         purpose?: string,
         allowNativeRead?: boolean,
+        nativeTools?: string[],
       ): void {
         const key = sessionCacheKey(agentId, sessionKey);
         if (!key) return;
         rememberObservedPersona(agentId, sessionKey);
         const nativeReadAllowed =
-          typeof allowNativeRead === "boolean" ? allowNativeRead : purpose !== "research_readonly";
+          typeof allowNativeRead === "boolean"
+            ? allowNativeRead
+            : purpose !== "research_readonly" && purpose !== "research_child";
         personaSessions.delete(key);
         personaSessions.set(key, {
           tools: new Set(tools),
+          nativeTools: new Set(nativeTools ?? []),
           ...(purpose ? { purpose } : {}),
           allowNativeRead: nativeReadAllowed,
           at: now(),
@@ -558,6 +736,7 @@ export function createPlugin(deps: PluginDeps = {}) {
         personaSessions.delete(key);
         personaSessions.set(key, {
           tools: new Set(),
+          nativeTools: new Set(),
           ...(purpose ? { purpose } : {}),
           allowNativeRead: false,
           deniedReason: reason,
@@ -713,7 +892,9 @@ export function createPlugin(deps: PluginDeps = {}) {
               (!sessionKey && aKey && observedPersonaAgents.has(aKey)) ||
                 (!agentId && sKey && observedPersonaSessionKeys.has(sKey)),
             );
-            if (!known && !(tool === "read" && (isObservedPersonaSession || isMissingIdentityForObservedPersona))) {
+            const isObservedPersona = isObservedPersonaSession || isMissingIdentityForObservedPersona;
+            const isNativeGoverned = NATIVE_GOVERNED_TOOLS.has(tool);
+            if (!known && !isObservedPersona) {
               return undefined;
             }
             // Revocation, expiry, or owner/broker outage denials persist until trusted
@@ -724,12 +905,15 @@ export function createPlugin(deps: PluginDeps = {}) {
                 blockReason: `persona session denied (${known.deniedReason}): tool ${tool} is blocked until reauthorized`,
               };
             }
-            // Native read on known (or llm_input-observed) persona runs must never trust an old
-            // allowNativeRead=true indefinitely: explicit restrictions stay blocked until trusted
-            // reauthorization, and otherwise current owner authority is verified through /authorize
-            // (failing closed when host identity is missing or authority is unverifiable).
-            if (tool === "read") {
-              if (known && !known.allowNativeRead) {
+            // Native governed tools (read, native Tool Search, native subagent spawn/yield),
+            // dynamically granted tools in known.tools, and any non-Pantheon tool on a cold
+            // llm_input-observed Persona session (first call, cache clear, or post-restart)
+            // always verify live owner/purpose/revocation authority through /authorize.
+            const canonicalTool = normalizeDynamicToolName(tool);
+            const isDynamicGrantedTool = Boolean(known && (known.tools.has(tool) || known.tools.has(canonicalTool)));
+            const isColdObservedPersona = !known && isObservedPersona;
+            if (isNativeGoverned || isDynamicGrantedTool || isColdObservedPersona) {
+              if (tool === "read" && known && !known.allowNativeRead) {
                 return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
               }
               const missing = [
@@ -746,7 +930,7 @@ export function createPlugin(deps: PluginDeps = {}) {
               }
               try {
                 const authBody: Json = {
-                  tool,
+                  tool: canonicalTool,
                   params: event.params ?? {},
                   agent_id: agentId,
                   run_id: runId,
@@ -764,9 +948,18 @@ export function createPlugin(deps: PluginDeps = {}) {
                   rememberSessionDenied(agentId, sessionKey, "broker_not_allowed", known?.purpose);
                   return { block: true, blockReason: "broker did not allow the call" };
                 }
-                const allowedTools = Array.isArray(result["allowed_tools"])
+                const revokedSet = new Set(
+                  Array.isArray(result["revoked_tools"])
+                    ? (result["revoked_tools"] as unknown[]).map(String)
+                    : [],
+                );
+                const rawAllowedTools = Array.isArray(result["allowed_tools"])
                   ? (result["allowed_tools"] as unknown[]).map(String)
                   : (known ? [...known.tools] : []);
+                const allowedTools = rawAllowedTools.filter((t) => !revokedSet.has(t));
+                const allowedNativeTools = Array.isArray(result["allowed_native_tools"])
+                  ? (result["allowed_native_tools"] as unknown[]).map(String)
+                  : (known ? [...known.nativeTools] : []);
                 const purpose =
                   typeof result["purpose"] === "string" && result["purpose"].trim()
                     ? result["purpose"].trim()
@@ -774,10 +967,20 @@ export function createPlugin(deps: PluginDeps = {}) {
                 const allowNativeRead =
                   typeof result["allow_native_read"] === "boolean"
                     ? result["allow_native_read"]
-                    : purpose !== "research_readonly";
-                rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead);
-                if (!allowNativeRead) {
+                    : purpose !== "research_readonly" && purpose !== "research_child";
+                if (result["kill_switch_active"] === true && !isNativeGoverned) {
+                  rememberSessionDenied(agentId, sessionKey, "capability_grant_kill_switch", purpose);
+                  return { block: true, blockReason: `persona tool blocked: capability_grant_kill_switch` };
+                }
+                rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead, allowedNativeTools);
+                if (tool === "read" && !allowNativeRead) {
                   return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
+                }
+                if (NATIVE_DYNAMIC_AUTH_TOOLS.has(tool) && !allowedNativeTools.includes(tool)) {
+                  return { block: true, blockReason: `tool ${tool} is not allowed for this persona session` };
+                }
+                if (!isNativeGoverned && (revokedSet.has(canonicalTool) || !allowedTools.includes(canonicalTool))) {
+                  return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
                 }
                 return undefined;
               } catch (error) {
@@ -786,16 +989,29 @@ export function createPlugin(deps: PluginDeps = {}) {
                   clearObservedNonPersona(agentId, sessionKey);
                   return undefined;
                 }
-                if (SINGLE_TOOL_DENIAL_REASONS.has(reason)) {
-                  // Narrowing or pin-conflict on native read disables allowNativeRead for this
-                  // session (persisting past cache TTL until trusted reauthorization) without
-                  // poisoning other still-authorized Pantheon tools.
+                const evictsToolFromCache =
+                  reason === "tool_outside_profile" ||
+                  reason === "tool_not_allowed_for_purpose" ||
+                  reason === "tool_not_authorized_by_owner" ||
+                  reason === "schema_digest_mismatch" ||
+                  reason === "server_identity_mismatch" ||
+                  reason === "tool_version_mismatch" ||
+                  reason === "owner_approval_required" ||
+                  reason === "market_data_connector_disabled" ||
+                  reason === "research_worker_connector_disabled" ||
+                  reason === "research_backtest_connector_disabled" ||
+                  reason === "quantlib_pricing_connector_disabled" ||
+                  reason === "activation_deferred";
+                if (SINGLE_TOOL_DENIAL_REASONS.has(reason) && (known || tool === "read") && (evictsToolFromCache || tool === "read")) {
+                  const nextTools = known ? [...known.tools].filter((t) => t !== tool && t !== canonicalTool) : [];
+                  const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];
                   rememberSessionTools(
                     agentId,
                     sessionKey,
-                    known ? [...known.tools] : [],
+                    nextTools,
                     known?.purpose,
-                    false,
+                    tool === "read" ? false : known?.allowNativeRead,
+                    nextNative,
                   );
                 }
                 return { block: true, blockReason: `persona tool blocked: ${reason}` };
@@ -861,10 +1077,13 @@ export function createPlugin(deps: PluginDeps = {}) {
               return { block: true, blockReason: "broker did not allow the call" };
             }
             const allowedTools = Array.isArray(result["allowed_tools"]) ? (result["allowed_tools"] as unknown[]).map(String) : [];
+            const allowedNativeTools = Array.isArray(result["allowed_native_tools"])
+              ? (result["allowed_native_tools"] as unknown[]).map(String)
+              : [];
             const purpose = typeof result["purpose"] === "string" && result["purpose"].trim() ? result["purpose"].trim() : undefined;
             const allowNativeRead =
               typeof result["allow_native_read"] === "boolean" ? result["allow_native_read"] : undefined;
-            rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead);
+            rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead, allowedNativeTools);
             return undefined;
           } catch (error) {
             // Handler error, timeout, refusal and unreachable broker all block (fail closed).

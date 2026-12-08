@@ -6253,6 +6253,33 @@ def _trader_paper_book_pool_id_for_record(record: ProvisioningRecord) -> str:
     ).capital_pool_id
 
 
+def _trader_paper_book_binding_id_for_record(record: ProvisioningRecord) -> str:
+    """Resolve the active generation's paper PersonaCapitalBinding id for a trader paper book row."""
+    raw_result = getattr(record, "result", None)
+    if isinstance(raw_result, Mapping):
+        binding_id = str(raw_result.get("persona_capital_binding_id") or "").strip()
+        if binding_id:
+            return binding_id
+    raw_refs = getattr(record, "references", None)
+    if isinstance(raw_refs, Mapping):
+        gen_marker = raw_refs.get("book_generation")
+        if isinstance(gen_marker, Mapping):
+            binding_id = str(gen_marker.get("persona_capital_binding_id") or "").strip()
+            if binding_id:
+                return binding_id
+    from .trader_paper_book import (
+        trader_paper_book_generation,
+        trader_paper_book_generation_ids,
+    )
+
+    generation = trader_paper_book_generation(record)
+    return trader_paper_book_generation_ids(
+        record.tenant_id,
+        record.persona_id,
+        generation,
+    ).persona_capital_binding_id
+
+
 def _reconcile_trader_paper_book_risk_policy_renewal(
     record: ProvisioningRecord,
     *,
@@ -6291,6 +6318,7 @@ def _reconcile_trader_paper_book_risk_policy_renewal(
         ):
             return None
         pool_id = _trader_paper_book_pool_id_for_record(active)
+        binding_id = _trader_paper_book_binding_id_for_record(active)
         try:
             outcome = coordinator.renew_paper_risk_policy_approval(
                 tenant_id=active.tenant_id,
@@ -6310,10 +6338,36 @@ def _reconcile_trader_paper_book_risk_policy_renewal(
                     tenant_id=active.tenant_id,
                     persona_id=active.persona_id,
                     capital_pool_id=pool_id,
+                    binding_id=binding_id,
                     requested_by="paper-risk-policy-renewal",
                 )
                 after_res = repair.get("after_resolution") if isinstance(repair, Mapping) else None
+                owner_req = (
+                    repair.get("owner_decision_request") if isinstance(repair, Mapping) else None
+                )
+                if (
+                    isinstance(owner_req, Mapping)
+                    and owner_req.get("paper_gate_status") == "decided_approved_by_automated_gate"
+                    and not (isinstance(after_res, Mapping) and after_res.get("resolved") is True)
+                ):
+                    approved_id = str(owner_req.get("governance_proposal_id") or "").strip() or None
+                    candidate_version = (
+                        str(owner_req.get("candidate_risk_policy_version") or "").strip() or None
+                    )
+                    repair = coordinator.repair_paper_pool_risk_policy(
+                        tenant_id=active.tenant_id,
+                        persona_id=active.persona_id,
+                        capital_pool_id=pool_id,
+                        binding_id=binding_id,
+                        requested_by="paper-risk-policy-renewal",
+                        approval_decision_id=approved_id,
+                        risk_policy_version=candidate_version,
+                    )
+                    after_res = (
+                        repair.get("after_resolution") if isinstance(repair, Mapping) else None
+                    )
                 if isinstance(after_res, Mapping) and after_res.get("resolved") is True:
+                    old_approval_id = str(outcome.get("approval_id") or "").strip()
                     repaired_id = str(
                         after_res.get("profile_mapping_approval_id") or ""
                     ).strip()
@@ -6324,8 +6378,24 @@ def _reconcile_trader_paper_book_risk_policy_renewal(
                     repair_renewal = (
                         repair.get("approval_renewal") if isinstance(repair, Mapping) else None
                     )
-                    if isinstance(repair_renewal, Mapping) and repair_renewal.get("approval_expires_at"):
-                        outcome["approval_expires_at"] = str(repair_renewal["approval_expires_at"])
+                    refreshed_expires_at = ""
+                    if (
+                        isinstance(repair_renewal, Mapping)
+                        and repair_renewal.get("status") == "renewed"
+                        and repair_renewal.get("approval_expires_at")
+                    ):
+                        refreshed_expires_at = str(repair_renewal["approval_expires_at"])
+                    elif repaired_id:
+                        try:
+                            decision_obj = coordinator._governance_approval_reader().get(repaired_id)
+                            if isinstance(decision_obj, Mapping) and decision_obj.get("expires_at"):
+                                refreshed_expires_at = str(decision_obj["expires_at"])
+                        except Exception:  # noqa: BLE001
+                            refreshed_expires_at = ""
+                    if refreshed_expires_at:
+                        outcome["approval_expires_at"] = refreshed_expires_at
+                    elif repaired_id and repaired_id != old_approval_id:
+                        outcome.pop("approval_expires_at", None)
                 outcome["redraft"] = (
                     (repair.get("owner_decision_request") or {}).get("governance_proposal_status")
                     if isinstance(repair, Mapping)

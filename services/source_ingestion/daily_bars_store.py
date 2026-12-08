@@ -262,6 +262,125 @@ DAILY_BARS = DatasetKeyDeclaration(
     value_fields=("open", "high", "low", "close", "volume", "adjusted", *NEW_COLUMNS),
 )
 
+# Canonical Source-owned read-only provenance & license contract for ``daily_bars`` (PERSONA-TOOL-P2-A-20261201).
+# Single source of truth for governed readers and MCP wrappers: never opens files for writing and never
+# introduces a second market data store or provider definition.
+DAILY_BARS_LICENSED_SCOPES: tuple[str, ...] = (
+    "market_daily",
+    "tw_price_daily",
+    "official_reference",
+)
+DAILY_BARS_PROVENANCE_CONTRACT: Mapping[str, Any] = {
+    "owner_service": "source-ingest",
+    "dataset": _DAILY_BAR_DATASET,
+    "store_dataset": DAILY_BARS.dataset,
+    "provider": "TWSE/TPEx",
+    "market": "TW",
+    "frequency": "1d",
+    "trade_date_timezone": "Asia/Taipei",
+    "available_time_timezone": "UTC",
+    "licensed_scopes": DAILY_BARS_LICENSED_SCOPES,
+    "schema_versions": DAILY_BARS_SCHEMA_VERSIONS,
+    "allowed_fields": ("open", "high", "low", "close", "volume", "traded_value", "available_time"),
+}
+
+
+def read_daily_bars_day_provenance(
+    root: str | Path,
+    trade_date: str,
+    *,
+    manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only provenance summary for one stored ``daily_bars`` trade date.
+
+    Reads only the committed per-date manifest (or uses the caller's already-loaded manifest) and
+    never creates directories or writes any file. Raises ``DailyBarsCorrupt`` / ``DailyBarsError``
+    when the manifest is absent, malformed, or uses an unsupported schema version.
+    """
+    day = validate_trade_date(trade_date)
+    if day is None:
+        raise DailyBarsError(f"invalid trade_date: {trade_date!r}")
+    root_path = Path(root)
+    manifest_path = root_path / DAILY_BARS.dataset / "_manifest" / f"date={day}.json"
+    lineage_path = root_path / "lineage" / f"date={day}.json"
+    doc: Mapping[str, Any]
+    if manifest is not None:
+        doc = manifest
+    else:
+        if not manifest_path.is_file():
+            raise DailyBarsError(f"daily_bars manifest missing for {day}")
+        try:
+            parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise DailyBarsCorrupt(f"daily_bars manifest unreadable for {day}: {exc}") from exc
+        if not isinstance(parsed, Mapping):
+            raise DailyBarsCorrupt(f"daily_bars manifest for {day} is not an object")
+        doc = parsed
+
+    schema_version = str(doc.get("schema_version") or "").strip()
+    if schema_version not in DAILY_BARS_SCHEMA_VERSIONS:
+        raise DailyBarsCorrupt(f"daily_bars manifest for {day} has unsupported schema_version: {schema_version!r}")
+    content_digest = str(doc.get("content_digest") or "").strip()
+    if not content_digest:
+        raise DailyBarsCorrupt(f"daily_bars manifest for {day} is missing content_digest")
+    generation = int(doc.get("generation") or 0)
+    if generation < 1:
+        raise DailyBarsCorrupt(f"daily_bars manifest for {day} has invalid generation: {generation!r}")
+
+    venues: set[str] = set()
+    collector_source_ids: set[str] = set()
+    lineage_captures = doc.get("lineage_captures")
+    if isinstance(lineage_captures, Mapping):
+        for caps in lineage_captures.values():
+            if not isinstance(caps, Sequence) or isinstance(caps, (str, bytes)):
+                continue
+            for cap in caps:
+                if not isinstance(cap, Mapping):
+                    continue
+                venue = str(cap.get("venue") or "").strip()
+                if venue:
+                    venues.add(venue)
+                cid = str(cap.get("collector_source_id") or "").strip()
+                if cid:
+                    collector_source_ids.add(cid)
+
+    survivorship_ev = valid_day_survivorship_evidence(
+        doc,
+        lineage_path=lineage_path if lineage_path.is_file() else None,
+    )
+    if isinstance(survivorship_ev, Mapping):
+        for venue in (survivorship_ev.get("captures") or {}).keys():
+            if isinstance(venue, str) and venue.strip():
+                venues.add(venue.strip())
+
+    raw_refs = doc.get("lineage_refs")
+    lineage_refs = sorted(
+        str(ref).strip() for ref in (raw_refs if isinstance(raw_refs, Sequence) and not isinstance(raw_refs, (str, bytes)) else ())
+        if str(ref).strip()
+    )
+
+    return {
+        "trade_date": day,
+        "generation": generation,
+        "schema_version": schema_version,
+        "content_digest": content_digest,
+        "row_count": int(doc.get("row_count") or 0),
+        "symbol_count": int(doc.get("symbol_count") or 0),
+        "lineage_refs": lineage_refs,
+        "venues": sorted(venues),
+        "collector_source_ids": sorted(collector_source_ids),
+        "survivorship_verified": survivorship_ev is not None,
+        "owner_service": DAILY_BARS_PROVENANCE_CONTRACT["owner_service"],
+        "dataset": DAILY_BARS_PROVENANCE_CONTRACT["dataset"],
+        "store_dataset": DAILY_BARS_PROVENANCE_CONTRACT["store_dataset"],
+        "provider": DAILY_BARS_PROVENANCE_CONTRACT["provider"],
+        "market": DAILY_BARS_PROVENANCE_CONTRACT["market"],
+        "frequency": DAILY_BARS_PROVENANCE_CONTRACT["frequency"],
+        "trade_date_timezone": DAILY_BARS_PROVENANCE_CONTRACT["trade_date_timezone"],
+        "available_time_timezone": DAILY_BARS_PROVENANCE_CONTRACT["available_time_timezone"],
+        "licensed_scopes": list(DAILY_BARS_LICENSED_SCOPES),
+    }
+
 _DATE_KEYS = ("trade_date", "as_of_date", "date", "event_time")  # never available_time / created_at / ingest day
 
 

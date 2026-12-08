@@ -922,6 +922,204 @@ def parse_accepted_pair(identity: Any, *, label: str) -> dict[str, str]:
 
 _parse_accepted_pair = parse_accepted_pair
 
+# ---------------------------------------------------------------------------
+# Formal product verdict of the exact served FE/BFF pair.  A completed release
+# workflow and the FE releaseAdmission are deployment identity only; a hosted
+# chain segment additionally needs the existing dev-acceptance-stage verdict
+# (pantheon.dev-acceptance-verdict.v1, acceptance == "passed") of that same
+# controller run and attempt.  The helpers below are offline and pure: the
+# workflow feeds them the read-only Actions API answers.
+# ---------------------------------------------------------------------------
+FORMAL_VERDICT_SCHEMA = "pantheon.dev-acceptance-verdict.v1"
+FORMAL_VERDICT_PASSED = "passed"
+FORMAL_VERDICT_WORKFLOW = "nonprod-deploy.yml"
+FORMAL_VERDICT_ARTIFACT_PREFIX = "dev-acceptance-verdict-"
+FORMAL_VERDICT_FILE = "acceptance-verdict.json"
+_FORMAL_RUN_ID_PATTERN = re.compile(r"^[1-9][0-9]{0,19}$")
+_FORMAL_KEYS = (
+    "repository",
+    "workflow",
+    "run_id",
+    "run_attempt",
+    "artifact_id",
+    "artifact_name",
+    "acceptance",
+    "schema_version",
+)
+
+
+def _formal_error(message: str) -> StimulusProofError:
+    return StimulusProofError(f"formal acceptance verdict: {message}")
+
+
+def _formal_positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise _formal_error(f"{label} {value!r} is not a positive integer")
+    return value
+
+
+def read_formal_verdict_from_artifact_zip(data: bytes) -> Mapping[str, Any]:
+    """Read the single verdict JSON from an Actions artifact zip (no other member is trusted)."""
+    import io
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names = [n for n in archive.namelist() if n == FORMAL_VERDICT_FILE]
+            if len(names) != 1:
+                raise _formal_error(f"artifact does not hold exactly one {FORMAL_VERDICT_FILE}")
+            if archive.getinfo(FORMAL_VERDICT_FILE).file_size > 4_000_000:
+                raise _formal_error("verdict file is implausibly large")
+            loaded = json.loads(archive.read(FORMAL_VERDICT_FILE).decode("utf-8"))
+    except (zipfile.BadZipFile, ValueError, UnicodeDecodeError) as exc:
+        raise _formal_error(f"artifact is malformed: {exc}") from exc
+    if not isinstance(loaded, Mapping):
+        raise _formal_error("verdict must be a JSON object")
+    return loaded
+
+
+def formal_controller_run_id(manifest: Any) -> str:
+    """The controller run id named by the served FE manifest's releaseAdmission."""
+    admission = manifest.get("releaseAdmission") if isinstance(manifest, Mapping) else None
+    controller = admission.get("controller") if isinstance(admission, Mapping) else None
+    run_id = controller.get("runId") if isinstance(controller, Mapping) else None
+    if not (isinstance(run_id, str) and _FORMAL_RUN_ID_PATTERN.match(run_id)):
+        raise _formal_error(f"served FE releaseAdmission controller runId {run_id!r} is missing or not numeric")
+    return run_id
+
+
+def verify_formal_acceptance_verdict(
+    *,
+    manifest: Mapping[str, Any],
+    run: Any,
+    artifacts: Any,
+    verdict: Any,
+    repository: str,
+    accepted_backend_sha: str,
+    accepted_frontend_sha: str,
+) -> dict[str, Any]:
+    """Return the formal_acceptance record, or raise StimulusProofError.
+
+    manifest: the served FE deployment.json (releaseAdmission.controller names the run).
+    run: GET /repos/{repository}/actions/runs/{run_id}.
+    artifacts: GET /repos/{repository}/actions/runs/{run_id}/artifacts.
+    verdict: the parsed acceptance-verdict.json of the single matching artifact.
+    """
+    run_id = formal_controller_run_id(manifest)
+    admission = manifest["releaseAdmission"]
+    controller = admission["controller"]
+    if controller.get("repository") != repository:
+        raise _formal_error(f"controller repository {controller.get('repository')!r} is not the trusted {repository!r}")
+    if controller.get("workflow") != FORMAL_VERDICT_WORKFLOW:
+        raise _formal_error(f"controller workflow {controller.get('workflow')!r} is not {FORMAL_VERDICT_WORKFLOW!r}")
+    for label, value in (("backend", accepted_backend_sha), ("frontend", accepted_frontend_sha)):
+        if not (isinstance(value, str) and _HEX_SHA40_PATTERN.match(value)):
+            raise _formal_error(f"served {label} SHA is not an exact commit")
+    adm_be = admission.get("backend")
+    adm_fe = admission.get("frontend")
+    if (
+        not isinstance(adm_be, Mapping)
+        or not isinstance(adm_fe, Mapping)
+        or (adm_be.get("commitSha"), adm_fe.get("commitSha")) != (accepted_backend_sha, accepted_frontend_sha)
+    ):
+        raise _formal_error("releaseAdmission pair differs from the served FE/BFF pair")
+
+    if not isinstance(run, Mapping) or str(run.get("id")) != run_id:
+        raise _formal_error("Actions run record is missing or is not the controller run")
+    run_repo = run.get("repository")
+    if not isinstance(run_repo, Mapping) or run_repo.get("full_name") != repository:
+        raise _formal_error(f"Actions run does not belong to {repository!r}")
+    path = run.get("path")
+    if not isinstance(path, str) or path.split("@", 1)[0] != f".github/workflows/{FORMAL_VERDICT_WORKFLOW}":
+        raise _formal_error(f"Actions run workflow path {path!r} is not the trusted release workflow")
+    if run.get("status") != "completed":
+        raise _formal_error(f"controller run status {run.get('status')!r} is not completed")
+    attempt = _formal_positive_int(run.get("run_attempt"), "controller run_attempt")
+    artifact_name = f"{FORMAL_VERDICT_ARTIFACT_PREFIX}{run_id}-{attempt}"
+
+    listed = artifacts.get("artifacts") if isinstance(artifacts, Mapping) else None
+    if not isinstance(listed, list):
+        raise _formal_error("artifact listing is malformed")
+    matching = [a for a in listed if isinstance(a, Mapping) and a.get("name") == artifact_name]
+    if not matching:
+        raise _formal_error(f"verdict artifact {artifact_name} is missing for the expected run attempt")
+    if len(matching) != 1:
+        raise _formal_error(f"verdict artifact {artifact_name} is ambiguous ({len(matching)} matches)")
+    artifact = matching[0]
+    if artifact.get("expired") is not False:
+        raise _formal_error(f"verdict artifact {artifact_name} is expired")
+    artifact_id = _formal_positive_int(artifact.get("id"), "artifact id")
+    workflow_run = artifact.get("workflow_run")
+    if not isinstance(workflow_run, Mapping) or str(workflow_run.get("id")) != run_id:
+        raise _formal_error("verdict artifact does not belong to the controller run")
+
+    if not isinstance(verdict, Mapping):
+        raise _formal_error("verdict is missing or not a JSON object")
+    if verdict.get("schemaVersion") != FORMAL_VERDICT_SCHEMA:
+        raise _formal_error(f"verdict schemaVersion {verdict.get('schemaVersion')!r} is not {FORMAL_VERDICT_SCHEMA!r}")
+    evidence_run = verdict.get("evidenceRun")
+    if not isinstance(evidence_run, Mapping) or (
+        str(evidence_run.get("runId")) != run_id or str(evidence_run.get("runAttempt")) != str(attempt)
+    ):
+        raise _formal_error("verdict evidenceRun is not the controller run and attempt")
+    deployment = verdict.get("deployment")
+    if not isinstance(deployment, Mapping) or (
+        deployment.get("backendSha"),
+        deployment.get("frontendSha"),
+    ) != (accepted_backend_sha, accepted_frontend_sha):
+        raise _formal_error("verdict deployment pair differs from the served FE/BFF pair")
+    acceptance = verdict.get("acceptance")
+    if acceptance != FORMAL_VERDICT_PASSED:
+        raise _formal_error(f"acceptance is {acceptance!r}, not {FORMAL_VERDICT_PASSED!r}")
+    if verdict.get("failed"):
+        raise _formal_error("verdict is passed but still lists failed checks")
+    return {
+        "repository": repository,
+        "workflow": FORMAL_VERDICT_WORKFLOW,
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "artifact_id": artifact_id,
+        "artifact_name": artifact_name,
+        "acceptance": FORMAL_VERDICT_PASSED,
+        "schema_version": FORMAL_VERDICT_SCHEMA,
+    }
+
+
+def parse_formal_acceptance(identity: Any, *, label: str) -> dict[str, Any]:
+    """Validate the formal_acceptance block bound into an accepted-identity sidecar."""
+    pair = parse_accepted_pair(identity, label=label)
+    record = identity.get("formal_acceptance")
+    if not isinstance(record, Mapping):
+        raise StimulusProofError(f"{label}: formal acceptance verdict is missing from the accepted identity")
+    if set(record) != set(_FORMAL_KEYS):
+        raise StimulusProofError(f"{label}: formal_acceptance keys are malformed")
+    run_id, attempt = record.get("run_id"), record.get("run_attempt")
+    if not (isinstance(run_id, str) and _FORMAL_RUN_ID_PATTERN.match(run_id)):
+        raise StimulusProofError(f"{label}: formal_acceptance run_id is malformed")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
+        raise StimulusProofError(f"{label}: formal_acceptance run_attempt is malformed")
+    if record.get("workflow") != FORMAL_VERDICT_WORKFLOW or record.get("schema_version") != FORMAL_VERDICT_SCHEMA:
+        raise StimulusProofError(f"{label}: formal_acceptance workflow or schema is not the trusted one")
+    if record.get("acceptance") != FORMAL_VERDICT_PASSED:
+        raise StimulusProofError(f"{label}: formal_acceptance is {record.get('acceptance')!r}, not passed")
+    if record.get("artifact_name") != f"{FORMAL_VERDICT_ARTIFACT_PREFIX}{run_id}-{attempt}":
+        raise StimulusProofError(f"{label}: formal_acceptance artifact does not match its run and attempt")
+    if isinstance(record.get("artifact_id"), bool) or not isinstance(record.get("artifact_id"), int) or record["artifact_id"] <= 0:
+        raise StimulusProofError(f"{label}: formal_acceptance artifact_id is malformed")
+    if not isinstance(record.get("repository"), str) or not record["repository"]:
+        raise StimulusProofError(f"{label}: formal_acceptance repository is malformed")
+    return {**pair, "formal_acceptance": dict(record)}
+
+
+def _formal_identity_key(parsed: Mapping[str, Any]) -> tuple[Any, ...]:
+    record = parsed["formal_acceptance"]
+    return (
+        record["repository"],
+        record["run_id"],
+        record["run_attempt"],
+        record["artifact_id"],
+    )
+
 
 def validate_normalized_loop_receipt(
     item: Any, *, expected_loop_id: str | None = None
@@ -2692,6 +2890,16 @@ def run_hosted_phase_from_env() -> Evidence:
     prior_receipt = _load_prior_receipt()
     accepted_identity = _load_accepted_identity_from_env(phase=phase)
     prior_accepted_identity = _load_prior_accepted_identity_from_env(phase=phase)
+    if phase != "E_close" and accepted_identity is not None:
+        # Before any owner call: the served pair must carry a verified formal verdict, and a
+        # resumed segment must carry the very same formal admission.
+        current_formal = parse_formal_acceptance(accepted_identity, label="current accepted identity")
+        if prior_accepted_identity is not None:
+            prior_formal = parse_formal_acceptance(prior_accepted_identity, label="prior accepted identity")
+            if _formal_identity_key(prior_formal) != _formal_identity_key(current_formal):
+                raise StimulusProofError(
+                    "prior segment formal acceptance does not match the current formal acceptance"
+                )
     require_identity = bool(
         prior_receipt is not None
         or accepted_identity is not None
@@ -2824,6 +3032,19 @@ _PAIR_CHAIN_ID = "hosted-all12-pair-20261204"
 _PAIR_TENANT_ID = "tenant-dev"
 
 
+def _synthetic_formal_record(run_id: str = "47248920073", attempt: int = 1, artifact_id: int = 15863555768) -> dict[str, Any]:
+    return {
+        "repository": "ajoe734/pantheon",
+        "workflow": FORMAL_VERDICT_WORKFLOW,
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "artifact_id": artifact_id,
+        "artifact_name": f"{FORMAL_VERDICT_ARTIFACT_PREFIX}{run_id}-{attempt}",
+        "acceptance": FORMAL_VERDICT_PASSED,
+        "schema_version": FORMAL_VERDICT_SCHEMA,
+    }
+
+
 def _synthetic_accepted_identity(
     backend_sha: str = _PAIR_CURRENT_BE,
     frontend_sha: str = _PAIR_CURRENT_FE,
@@ -2836,6 +3057,7 @@ def _synthetic_accepted_identity(
         "deployment_state": "accepted",
         "workflow_run_id": "47248920073",
         "workflow_source_sha": backend_sha,
+        "formal_acceptance": _synthetic_formal_record(),
         **overrides,
     }
 
@@ -4120,3 +4342,225 @@ def test_run_hosted_phase_from_env_enforces_sidecar_pair_on_progression_and_e_cl
     bad_receipt = json.loads(out_path.read_text(encoding="utf-8"))["hosted"]
     assert bad_receipt["pair_identity_verified"] is False
     assert bad_receipt["all12_passed"] is False and bad_receipt["all12_natural"] is False
+
+
+# ---- formal exact-pair verdict gate (DEV-HOSTED-ALL12-FORMAL-VERDICT-20261204) ----
+# Root62 capture (authoritative product-verdict summary, artifact 15863555768): the exact
+# deployed pair whose FE releaseAdmission and BFF identity agree, but whose formal verdict failed.
+_ROOT62_BE = "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8"
+_ROOT62_FE = "244849e91cf381db8d9d930030eaebac60b2ea48"
+_ROOT62_RUN = "47352408894"
+_FORMAL_REPO = "ajoe734/pantheon"
+
+
+def _formal_manifest(be: str = _ROOT62_BE, fe: str = _ROOT62_FE, run_id: str = _ROOT62_RUN) -> dict[str, Any]:
+    return {
+        "bffCommit": be,
+        "frontendSha": fe,
+        "deploymentState": "accepted",
+        "releaseAdmission": {
+            "schemaVersion": "pantheon.dev-release-candidate-admission.v1",
+            "compatibilityStatus": "compatible",
+            "controller": {"repository": _FORMAL_REPO, "workflow": "nonprod-deploy.yml", "runId": run_id},
+            "backend": {"repository": _FORMAL_REPO, "branch": "dev", "commitSha": be},
+            "frontend": {"repository": "ajoe734/execute-plans", "branch": "dev", "commitSha": fe},
+        },
+    }
+
+
+def _formal_run(run_id: str = _ROOT62_RUN, attempt: int = 1, **over: Any) -> dict[str, Any]:
+    return {
+        "id": int(run_id),
+        "run_attempt": attempt,
+        "status": "completed",
+        "path": ".github/workflows/nonprod-deploy.yml",
+        "repository": {"full_name": _FORMAL_REPO},
+        **over,
+    }
+
+
+def _formal_artifacts(run_id: str = _ROOT62_RUN, attempt: int = 1, **over: Any) -> dict[str, Any]:
+    return {
+        "artifacts": [
+            {
+                "id": 15863555768,
+                "name": f"{FORMAL_VERDICT_ARTIFACT_PREFIX}{run_id}-{attempt}",
+                "expired": False,
+                "workflow_run": {"id": int(run_id)},
+                **over,
+            }
+        ]
+    }
+
+
+def _formal_verdict(
+    acceptance: str = "passed", be: str = _ROOT62_BE, fe: str = _ROOT62_FE, attempt: str = "1", **over: Any
+) -> dict[str, Any]:
+    return {
+        "schemaVersion": FORMAL_VERDICT_SCHEMA,
+        "acceptance": acceptance,
+        "deployment": {"backendSha": be, "frontendSha": fe},
+        "evidenceRun": {"runId": _ROOT62_RUN, "runAttempt": attempt},
+        "failed": [] if acceptance == "passed" else [{"id": "probe:discovery-pipeline"}],
+        **over,
+    }
+
+
+def _verify_formal(**over: Any) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "manifest": _formal_manifest(),
+        "run": _formal_run(),
+        "artifacts": _formal_artifacts(),
+        "verdict": _formal_verdict(),
+        "repository": _FORMAL_REPO,
+        "accepted_backend_sha": _ROOT62_BE,
+        "accepted_frontend_sha": _ROOT62_FE,
+    }
+    kwargs.update(over)
+    return verify_formal_acceptance_verdict(**kwargs)
+
+
+def test_formal_verdict_accepts_same_pair_pass_and_binds_identity() -> None:
+    record = _verify_formal()
+    assert record["run_id"] == _ROOT62_RUN and record["run_attempt"] == 1
+    identity = _synthetic_accepted_identity(_ROOT62_BE, _ROOT62_FE, formal_acceptance=record)
+    assert parse_formal_acceptance(identity, label="t")["formal_acceptance"] == record
+
+
+def test_formal_verdict_rejects_root62_captured_failed_verdict() -> None:
+    # Identity step would pass (admission + BFF agree) but the captured formal verdict is failed.
+    with pytest.raises(StimulusProofError, match="'failed', not 'passed'"):
+        _verify_formal(verdict=_formal_verdict("failed"))
+
+
+_FORMAL_BAD_CASES = [
+        ({"verdict": _formal_verdict("pending", failed=[])}, "'pending'"),
+        ({"verdict": None}, "missing or not a JSON object"),
+        ({"verdict": {"acceptance": "passed"}}, "schemaVersion"),
+        ({"verdict": _formal_verdict(attempt="2")}, "controller run and attempt"),
+        ({"verdict": _formal_verdict(fe="0" * 40)}, "verdict deployment pair"),
+        ({"verdict": _formal_verdict(failed=[{"id": "x"}])}, "still lists failed"),
+        ({"artifacts": {"artifacts": []}}, "is missing"),
+        ({"artifacts": _formal_artifacts(attempt=1) | {"artifacts": []}}, "is missing"),
+        ({"artifacts": _formal_artifacts(attempt=2)}, "is missing"),  # older attempt only
+        ({"run": _formal_run(attempt=2)}, "is missing"),  # latest attempt has no verdict artifact
+        ({"artifacts": _formal_artifacts(expired=True)}, "expired"),
+        ({"artifacts": _formal_artifacts(workflow_run={"id": 1})}, "does not belong"),
+        ({"run": _formal_run(status="in_progress")}, "not completed"),
+        ({"run": _formal_run(path=".github/workflows/other.yml")}, "trusted release workflow"),
+        ({"run": _formal_run(repository={"full_name": "evil/pantheon"})}, "does not belong"),
+        ({"run": _formal_run(run_id="1")}, "not the controller run"),
+        ({"manifest": _formal_manifest(run_id="not-a-number")}, "not numeric"),
+        ({"accepted_frontend_sha": "1" * 40}, "releaseAdmission pair differs"),
+        ({"repository": "evil/pantheon"}, "not the trusted"),
+]
+
+
+def test_formal_verdict_rejects_bad_inputs() -> None:
+    # Plain loop (no parametrize): this module is also imported stdlib-only by the workflow.
+    for over, match in _FORMAL_BAD_CASES:
+        with pytest.raises(StimulusProofError, match=match):
+            _verify_formal(**over)
+
+
+def test_formal_verdict_rejects_ambiguous_artifacts() -> None:
+    one = _formal_artifacts()["artifacts"][0]
+    with pytest.raises(StimulusProofError, match="ambiguous"):
+        _verify_formal(artifacts={"artifacts": [one, {**one, "id": 2}]})
+
+
+def test_formal_verdict_artifact_zip_reader() -> None:
+    import io
+    import zipfile
+
+    def make(files: dict[str, str]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, body in files.items():
+                zf.writestr(name, body)
+        return buf.getvalue()
+
+    verdict = _formal_verdict()
+    assert read_formal_verdict_from_artifact_zip(make({FORMAL_VERDICT_FILE: json.dumps(verdict)})) == verdict
+    for bad in (b"not a zip", make({"other.json": "{}"}), make({FORMAL_VERDICT_FILE: "[1]"}), make({FORMAL_VERDICT_FILE: "{"})):
+        with pytest.raises(StimulusProofError):
+            read_formal_verdict_from_artifact_zip(bad)
+
+
+def _formal_entrance_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, phase: str, current: dict, prior: dict | None) -> None:
+    cur = tmp_path / "current-accepted-identity.json"
+    cur.write_text(json.dumps(current), encoding="utf-8")
+    for k, v in {
+        "PANTHEON_L12_CROSS_LOOP_RUN_ID": _PAIR_CHAIN_ID,
+        "PANTHEON_L12_HOSTED_CHAIN_PHASE": phase,
+        "PANTHEON_L12_TENANT_ID": _PAIR_TENANT_ID,
+        "PANTHEON_L12_STIMULUS_EXPECTED_SHA": current["accepted_backend_sha"],
+        "PANTHEON_L12_STIMULUS_EVIDENCE_OUTPUT": str(tmp_path / "out.json"),
+        HOSTED_ACCEPTED_IDENTITY_ENV: str(cur),
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("PANTHEON_L12_HOSTED_CHAIN_PRIOR_RECEIPT", raising=False)
+    monkeypatch.delenv("PANTHEON_L12_HOSTED_CHAIN_INPUT", raising=False)
+    monkeypatch.delenv("PANTHEON_L12_HOSTED_CHAIN_DECISION_REFS", raising=False)
+    if prior is None:
+        monkeypatch.delenv(HOSTED_PRIOR_ACCEPTED_IDENTITY_ENV, raising=False)
+    else:
+        pf = tmp_path / "prior-accepted-identity.json"
+        pf.write_text(json.dumps(prior), encoding="utf-8")
+        monkeypatch.setenv(HOSTED_PRIOR_ACCEPTED_IDENTITY_ENV, pf.name and str(pf))
+
+    def _no_owner(cls: Any) -> Any:  # any owner call before the gate would be a bug
+        raise AssertionError("owner client must not be built before the formal verdict gate")
+
+    monkeypatch.setattr(UrllibOwnerClient, "from_env", classmethod(_no_owner))
+
+
+def test_entrance_rejects_missing_or_wrong_formal_before_any_owner_action(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    no_formal = _synthetic_accepted_identity()
+    del no_formal["formal_acceptance"]
+    _formal_entrance_env(monkeypatch, tmp_path, phase="A_research", current=no_formal, prior=None)
+    with pytest.raises(StimulusProofError, match="formal acceptance verdict is missing"):
+        run_hosted_phase_from_env()
+
+    failed = _synthetic_accepted_identity(
+        formal_acceptance={**_synthetic_formal_record(), "acceptance": "failed"}
+    )
+    _formal_entrance_env(monkeypatch, tmp_path, phase="A_research", current=failed, prior=None)
+    with pytest.raises(StimulusProofError, match="not passed"):
+        run_hosted_phase_from_env()
+
+    # Resumption: prior segment admitted by a different attempt is not the same formal admission.
+    current = _synthetic_accepted_identity()
+    prior = _synthetic_accepted_identity(formal_acceptance=_synthetic_formal_record(attempt=2))
+    _formal_entrance_env(monkeypatch, tmp_path, phase="B_learning", current=current, prior=prior)
+    with pytest.raises(StimulusProofError, match="prior segment formal acceptance"):
+        run_hosted_phase_from_env()
+
+    # Prior segment whose formal admission cannot be verified (absent) is rejected.
+    prior_missing = _synthetic_accepted_identity()
+    del prior_missing["formal_acceptance"]
+    _formal_entrance_env(monkeypatch, tmp_path, phase="B_learning", current=current, prior=prior_missing)
+    with pytest.raises(StimulusProofError, match="formal acceptance verdict is missing"):
+        run_hosted_phase_from_env()
+
+
+def test_entrance_e_close_does_not_require_formal_binding(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    no_formal = _synthetic_accepted_identity()
+    del no_formal["formal_acceptance"]
+    _formal_entrance_env(monkeypatch, tmp_path, phase="E_close", current=no_formal, prior=None)
+    # The formal gate must not fire for cleanup: reaching the owner-client build proves it passed.
+    with pytest.raises(AssertionError, match="before the formal verdict gate"):
+        run_hosted_phase_from_env()
+
+
+def test_workflow_formal_step_precedes_lease_and_phase_actions() -> None:
+    text = (Path(__file__).resolve().parents[3] / ".github/workflows/nonprod-deploy.yml").read_text(encoding="utf-8")
+    job = text[text.index("  hosted-all12-chain-phase:") :]
+    assert job.index("name: Read accepted hosted FE/BFF identity") < job.index(
+        "name: Require formal acceptance verdict for the served pair"
+    ) < job.index("name: Fetch prior segment receipt hint") < job.index(
+        "name: Acquire qualification lease and start identity-bound heartbeat"
+    )
+    assert "actions: read" in job[: job.index("steps:")] and "actions: write" not in job[: job.index("steps:")]

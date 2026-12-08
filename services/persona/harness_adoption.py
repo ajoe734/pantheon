@@ -40,8 +40,19 @@ class ObservationFacts(StrictModel):
 
 def relevant_experiences(state: dict, patch: PersonaPatch) -> list[dict]:
     components = set(patch.proposed_change)
-    return [copy.deepcopy(row["experience"]) for row in state["patches"].values()
-            if row.get("experience") and components.intersection(row["proposal"]["proposed_change"])]
+    items = [copy.deepcopy(row["experience"]) for row in state["patches"].values()
+             if row.get("experience") and components.intersection(row["proposal"]["proposed_change"])]
+    if components.intersection({"tool_guidance", "identity_inputs", "skills"}):
+        for intent in (state.get("outbox") or {}).values():
+            if not isinstance(intent, dict) or intent.get("kind") != "memory":
+                continue
+            payload = intent.get("payload")
+            if (isinstance(payload, dict)
+                    and payload.get("experience_kind") == "tool_usage_experience"
+                    and payload.get("relevance_scope") == "persona_private"
+                    and payload.get("sponsor_persona_id") == patch.persona_id):
+                items.append(copy.deepcopy(payload))
+    return items
 
 
 class HarnessAdoption:
@@ -266,10 +277,20 @@ class HarnessAdoption:
         if not isinstance(receipt, dict):
             raise HarnessError("invalid_delivery_receipt")
         if kind == "memory":
+            is_private_only = (
+                payload.get("relevance_scope") == "persona_private"
+                or payload.get("persona_only") is True
+            )
+            inst_ids = receipt.get("institutional_entry_ids")
             if (receipt.get("source_event_id") != payload["source_event_id"]
                     or receipt.get("source_event_type") != "harness_experience"
                     or receipt.get("sponsor_persona_id") != payload["sponsor_persona_id"]
-                    or not receipt.get("persona_memory_ids") or not receipt.get("institutional_entry_ids")):
+                    or not receipt.get("persona_memory_ids")):
+                raise HarnessError("memory_receipt_binding_mismatch")
+            if is_private_only:
+                if inst_ids:
+                    raise HarnessError("memory_receipt_private_scope_leaked_institutional")
+            elif not inst_ids:
                 raise HarnessError("memory_receipt_binding_mismatch")
         elif (receipt.get("decision_id") != payload["decision_id"]
               or receipt.get("tenant_id") != payload["tenant_id"]
