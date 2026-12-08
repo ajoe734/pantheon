@@ -1108,6 +1108,36 @@ def assistant_dev_bridge_allowed_repositories(config: dict[str, Any]) -> list[st
     return allowed
 
 
+def run_persona_tool_gap_pump(repo_root: Path, settings: dict[str, Any], state: dict[str, Any]) -> dict[str, Any] | None:
+    """Submit Governance-bound Persona tool-gap requests (DEV-A) before the inbox drain; never raises."""
+    try:
+        from development_bridge.persona_tool_gap_pump import pump_enabled, pump_persona_tool_gaps
+
+        if settings.get("persona_tool_gap_pump") is False or not pump_enabled():
+            return None
+        summary = pump_persona_tool_gaps(
+            repo_root=repo_root,
+            inbox_dir=settings.get("inbox_path") or settings.get("inbox_dir"),
+        )
+    except Exception as exc:  # noqa: BLE001 - the drain must continue
+        summary = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    state.setdefault("assistant_dev_bridge", {})["last_persona_tool_gap_pump"] = {
+        **summary, "at": utc_now()}
+    return summary
+
+
+def sync_persona_tool_gap_receipts_to_owner(receipts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Write restricted drain receipts back to the Persona owner so personas can read them."""
+    try:
+        from development_bridge.persona_tool_gap_pump import pump_enabled, sync_drained_receipts
+
+        if not pump_enabled():
+            return {"status": "disabled", "synced": 0}
+        return sync_drained_receipts(receipts)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}", "synced": 0}
+
+
 def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, Any]) -> bool:
     settings = config.get("assistant_dev_bridge") if isinstance(config.get("assistant_dev_bridge"), dict) else {}
     if settings.get("enabled") is False:
@@ -1173,6 +1203,7 @@ def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, An
             assistant_dev_bridge_allowed_repositories(config)
         ),
     }
+    persona_gap_pump = run_persona_tool_gap_pump(repo_root, settings, state)
     result = drain_task_packet_inbox(
         repo_root=str(repo_root),
         inbox_dir=settings.get("inbox_path") or settings.get("inbox_dir"),
@@ -1207,6 +1238,7 @@ def drain_assistant_dev_packet_inbox(config: dict[str, Any], state: dict[str, An
     ][:16]
     if tool_gap_receipts:
         bridge_state["last_tool_gap_receipts"] = tool_gap_receipts
+        bridge_state["last_tool_gap_owner_sync"] = sync_persona_tool_gap_receipts_to_owner(tool_gap_receipts)
     activity_event: dict[str, Any] = {
         "type": "assistant_dev_packet_inbox_drained",
         "message": (
