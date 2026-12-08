@@ -1,8 +1,8 @@
 # Implementation Roadmap & Acceptance — Agora Visualization and Widget Library
 
-- Revision: 2.2 — parallel work ownership, SD closure and mandatory retirement
-- Date: 2026-12-07
-- Parents: [SA v2.2](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD v2.2](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), and [Scope Decision and Library Contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
+- Revision: 2.3 — P0 corrections, executable task dependencies and runtime wiring
+- Date: 2026-12-08
+- Parents: [SA v2.3](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD v2.3](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), and [Scope Decision and Library Contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
 - Source-review baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
 - Status: implementation plan for the approved product scope; this document does not create tasks, change product code, enable features, or authorize deployment
 
@@ -10,15 +10,39 @@
 
 **Vega-Lite integration, Widget Plugin Runtime, and the Widget / Workspace Template Library are required deliverables of this program.** Their delivery is sequenced by contract and runtime dependencies. None depends on first proving that ECharts cannot express a particular view. The approved scope includes personal collections, private Widgets, browsing/search, installation, reuse, publication/sharing, export/import, and exact version pinning with explicit upgrades. Only commercial marketplace payments, commissions, and billing subscriptions remain deferred within this scope decision.
 
-This is integration using existing components. Extend A3 Registry, WidgetSpec, ChartSpec, DashboardRecipe, D1 and Dynamic UI within their existing owners. Library membership, publication, access and installation metadata may be added to the existing product owner; they do not become a second definition registry or recipe authority. No new deployment unit is proposed.
+This is integration within existing domain authorities, not a requirement to retain one class/store. Library uses normalized relational persistence and a narrow Workspace Revision port in the same BFF/database/schema. Factor uses one canonical evaluator with versioned corrected semantics and bounded process execution. D1 is a governing design; its missing executable plugin stages must be implemented through existing repository CI/build/release. No new microservice is proposed.
 
 Execution follows dependencies per contract: map existing owners and behavior, freeze each boundary, implement its consumers in parallel, integrate ready slices, and validate the complete user journey. It is not a global sequence that waits for all SD or all backend work before frontend work starts. Inventory is bounded engineering preparation, not a new feasibility-research phase. Partial releases may activate individual features, but the program is not accepted until all three required deliverables pass the end-to-end acceptance in section 6.
 
 The WP labels below are document references, not canonical task IDs. Before execution, reconcile each package with the existing problem-register class, live tasks and owning chain. Reuse those owners and tasks; do not dispatch a duplicate fleet or treat this document as a task-state write.
 
-The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) is the executable decomposition of WP-0 through WP-8: per-lane inputs/outputs, contract prerequisites, write ownership, parallel start conditions, integration and retirement. The [source map and retirement ledger](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) anchors concrete existing symbols. [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract) defines the design information each lane must finish before handing its contract to a consumer.
+The [task/PR dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) decomposes WP-0 through WP-8 into actual module, extension-seam and thin wiring PRs with TaskStore `depends_on`, artifact identities and source-writer order. The [source map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) records current implemented versus missing work. [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract) and the three corrected `SD_FREEZE_*` contracts define what consumers must read before implementation. Inferring an unavailable contract is not a permitted shortcut.
+
+**P0 priority:** reconcile the contract/bundle identities, establish source/query identity at FE and BE, correct and bound Factor execution, and implement normalized Library persistence. Required Vega/plugin modules may develop in parallel against the corrected contracts; their activation and full user journeys depend on these actual P0 paths. The rationale and qualified source findings are in [document 09](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md).
 
 ## 2. Work packages
+
+### P0 correction ownership and activation gates
+
+The existing [PR #8587](https://github.com/ajoe734/pantheon/pull/8587) already lists the
+following task identities. Preserve their problem/owner chains and reconcile their
+actual artifacts/dependencies through TaskStore before dispatch; the table is not a
+live-state readback or a claim that this document created/reopened them. Document 08
+maps the independently reviewable modules and thin wiring work onto these chains.
+
+| PR-listed task identity | Required corrective result | Dependent activation |
+|---|---|---|
+| `AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208` | Proposal replacement forwards preview/base `If-Match`; current resolver uses generated query v2, complete source/query and exact Registry pin; migrate Alias A FE consumers/tests | Correct proposal apply and data-backed Widgets; its name does not freeze the old generic `params` query design |
+| `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` | Scoped provider injection, decision-event tenant/user propagation, fail-closed Library entitlement, lens/template factory wiring; current Registry consumers use exact version lookup; sole BE Alias A retirement after FE migration | Relevant live data, workspace/proposal and Library apply paths |
+| `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` | Same-owner versioned time/PIT/null semantics, measured bounded process admission and real providers; coordinate immutable Factor Registry release + FE projection with the one contract owner | Factor data/Widget activation; independent Vega/Plugin module work need not wait |
+| `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208` | Independent normalized repository/migrations, narrow Workspace port/shared transaction, both receipt-state migrations, exact bounded replay, old Library writer/preview/idempotency convergence and real PostgreSQL evidence | Durable Library and cross-domain apply; no fallback to the global Library JSONB value |
+| `AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208` | Deployment owner ships and verifies the CSP required by the Vega/Plugin freezes against the actual served application | Strict-CSP hosted acceptance; do not serialize unrelated source module development behind deployment |
+
+These gates apply to their actual consumers. Do not turn them into a global
+`P0 → Vega → Plugin → Library UI` implementation queue. Source-writer dependencies
+serialize only shared-file commits; independent adapters, repository, host and UI
+modules develop in parallel after their own interfaces are specified. Hosted
+acceptance still requires the complete compatible deployed slice.
 
 ### WP-0 — Contract and ownership inventory
 
@@ -27,12 +51,12 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 1. Map active A3 Registry entries to frontend renderer, WidgetSpec, data source/query and existing BFF owner operation.
 2. Distinguish implemented, design-only, inactive and missing-owner states. Record exact source SHAs; source presence does not establish hosted activation.
 3. Confirm the Registry release/checksum consumed by frontend, backend validators and the OpenClaw workspace skill.
-4. Map `getWidgetData()` callers, the Workspace Proposal Generator `view_factory`, and existing persistence/revision operations.
+4. Verify source progress: the inspected frontend removed `getWidgetData()` and the manual duplicate V1 type; backend Workspace CAS/receipt code now exists. Map remaining callers and the incomplete source/query, Library repository and renderer paths rather than repeating completed deletions.
 5. Map Factor Rule parser/evaluator outputs and existing time-series operations.
 6. Locate existing collection/publication/access metadata owners, if present. Map the Library contract to them; introduce only missing metadata under the same product owner.
-7. Identify the supported client/schema compatibility range and the existing D1 review/release route for the first reviewed plugin.
-8. Refresh document 07's exact source/symbol/route/caller map and disposition ledger, including both ChartSpec type declarations, `getWidgetData` and registered route aliases. Record what will remain, extend, migrate/delete or retain for bounded compatibility.
-9. Assign SD closure and file writers using document 08. Freeze independent contracts as they become specified; do not serialize unrelated work behind a global inventory approval.
+7. Identify the supported client/schema range, existing repository PR/CI/release mechanisms, and missing D1-specific proposal/review/release records and executable stages for the first plugin.
+8. Refresh document 07's map and ledger: verify already-completed switch/type deletions, then inventory current resolver/query gaps, versioned readers and route aliases. Record what remains, extends, migrates/deletes or needs bounded compatibility.
+9. Assign real task/PR ownership and `depends_on` using document 08. Freeze independent contracts as they become specified, enforce their artifact identities at consumers, and sequence shared-file wiring PRs without a fictional patch handoff or global inventory approval.
 
 **Acceptance:** one source-pinned inventory identifies owners, concrete seams, current consumers, retirement actions and contract dependencies for WP-1 through WP-8. Each handed-off boundary satisfies SD §14 with exact schema/type/operation/storage decisions and fixtures, not placeholder types or “map later.” Unknown deployment state is explicitly unknown. The inventory does not reopen the three approved scope decisions.
 
@@ -40,13 +64,13 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 
 **Owner:** execute-plans / Agora frontend, with the existing product BFF/data owners.
 
-1. Reuse or extend the existing in-application resolver/client hook using WidgetSpec `data_source_id` + `query` and existing BFF operations. `WidgetDataResolver` names a responsibility, not a mandatory extra wrapper or service.
-2. Migrate active `getWidgetData()` callers to that responsibility, preserving real existing data behavior. Remove the reviewed candidate score/confidence defaults (`85` / `0.85`); absence of real data returns the defined state.
+1. Repair the existing `WidgetDataResolver` / `useWidgetData` and BFF query path to consume the Data Freeze's `request_version: "2.0"`, `data_source_id` and typed `query`. Widget type cross-checks Registry eligibility; it cannot stand in for data identity.
+2. The old switch and fabricated defaults are removed in source. Preserve that result and make the current resolver carry complete query/cutoff/rule/dataset/semantics identity. The BE validates source/query permissions; an FE-only allowlist does not close the contract.
 3. Map each active Widget to an authorized owner operation. Unsupported cases return explicit product-safe unavailable states, never silent `undefined` or fabricated confidence/score/return values.
 4. Keep renderer components data-source agnostic: ECharts, Recharts, Vega-Lite and reviewed plugins receive validated data from the same host path.
-5. Keep layout state separate from query/results. Scope caches and request deduplication to the authenticated context and exact source/query/version identity.
+5. Keep layout state separate from query/results. Scope caches and request deduplication to authenticated context, entitlement generation, complete source/query and exact dependency/evaluator versions; test two same-type Widgets with different source/query values.
 6. Cancel superseded requests and ignore late results. Clear protected data when access is lost or the authenticated context changes.
-7. After active consumers migrate and parity is verified, remove the legacy switch and its exclusive imports/exports, fixtures and fallback branches before this work package closes. Shared host edits go through document 08's single integration writer.
+7. Use the actual data wiring PR to update model/client/host consumers together. A bounded same-route V1 adapter may map only unambiguous known requests to the same owner command; retire replaced narrow keying and stale generated definitions. Verify the deleted switch does not return. Shared-file ordering is a real task dependency under document 08.
 
 **Acceptance:**
 
@@ -61,13 +85,13 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 **Owners:** Pantheon contract owner + execute-plans frontend owner + OpenClaw integration owner.
 
 1. Reuse A3's single Registry release/version/checksum rule and generate or pin every consumer from that release.
-2. Implement the SD's typed Vega/plugin contract extensions in the canonical schema family, Registry, validators and generated types. Open `options` objects are not an alternate extension mechanism.
+2. Preserve the already implemented WidgetSpec 2.1 / ChartSpec 2.0 contracts. Add the corrected target WidgetSpec 2.2 / ChartSpec 2.1 `params` contracts and matching compatibility readers; do not mutate published 2.0 `args` semantics in place or introduce a same-version three-name union.
 3. Preserve the existing saved-recipe read path. Require explicit version/capability checks for recipes that use new renderer variants.
 4. Define supported migrations, unknown-version errors, deterministic renderer selection and safe unavailable behavior for clients that do not support the target recipe.
 5. Carry immutable Registry, renderer/plugin and presentation-version references required by Library publication/installation; do not create a parallel catalog.
 6. Add checksum/type/schema drift detection to the existing CI paths. Keep current imports/snapshots until replacement generation and migrations are verified.
-7. Consolidate the two existing `ChartSpecV1` declarations in generated `src/lib/bff-v1/agora/types.ts` and hand-authored `src/lib/bff-v1/agora/tradingRoomTypes.ts`; resolve the documented `payload`/`params` difference in canonical schemas and generated consumers. Do not add a third type. A temporary boundary adapter requires an owner, supported callers and removal condition.
-8. Extend the existing generator/sync workflow rather than assuming Registry JSON is already generated. Retain the consumed projection, remove independently maintained duplicate definitions and stale imports after migration, and prove drift detection against the canonical release.
+7. Preserve the inspected generated V1/V2 re-exports and bounded legacy `payload` reader. New writes use `params`; 2.0 `args` is decoded only by its versioned reader. Workspace layout-operation `payload` is a different field and must not be deleted indiscriminately.
+8. Publish one full bundle, candidate `bundle_index.v1_15.json` extending 1.14, containing both existing `v3_1` and new Library `v16` groups plus corrected successor/query members. One contract owner reserves/reassigns the version and updates FE default, generator handoff, snapshot and CI together. Remove the temporary hardcoded supplemental schema list only after the manifest covers it. Registry checksums use `sha256:` plus lowercase hex over exact released bytes.
 
 **Acceptance:** one canonical release is consumed consistently by frontend, backend validators and the OpenClaw proposal generator. Existing recipes load compatibly; unsupported new variants fail explicitly. Generated types and validators reject unknown fields/versions and accidental authority-bearing data. No client silently downgrades a saved renderer or resolves a pinned version to `latest`.
 
@@ -89,19 +113,19 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 **Owner:** existing Pantheon Factor Rule/calculation owner.
 
 1. Reuse `factor_rule_v1` parser, AST and evaluator semantics; compile the trader-facing editor into that grammar.
-2. Extend the existing calculation owner/API with the missing bounded chart-ready time-series read capability over an authorized dataset.
-3. Reuse existing time-series/freshness/lineage types and exact rule/dataset version or digest references.
-4. Specify timestamp, frequency, unit, warm-up, null/missing-value and point-in-time behavior. Keep presentation transforms separate from governed financial calculation semantics.
-5. Bound query windows, result sizes, caching and retention under the existing owner policy and SD resource budgets.
+2. Correct the existing Factor-series adapter and canonical evaluator under explicit `evaluator_semantics_version: "factor_rule_eval.v2"`; preserve historical research/paper semantics identities and one AST/evaluator authority.
+3. Reuse common lineage types and exact rule/dataset versions. Align features by governed timestamp/calendar identity and validity, not tail position or array length; handle nullable input and error mapping explicitly.
+4. Enforce per-feature/per-bar PIT availability and lag. Undefined numerical results become null with validity reason; mathematically valid zero remains zero. The canonical owner and fixtures change together, not BFF post-processing.
+5. Deliver cost-weighted admission, tenant/user limits, a bounded process executor and finite queue/deadline/termination policy before enabling providers. Point/depth caps and a cache alone are insufficient; cache identities include source/query/rule/dataset/evaluator versions. Measure admitted worst-case cold work and unrelated BFF latency.
 6. Keep ordinary chart refresh read-only. Formal research continues through StrategySpec/StrategyArtifact conversion and existing Research Workers.
 
-**Acceptance:** supported UI expressions compile to the canonical AST; frozen inputs yield matching chart-series/evaluator values on overlapping samples; warm-up and missing values are explicit; time, units and lineage remain intact through all supported renderers and recipient-bound Library imports. No second DSL/evaluator, calculation service or chart-created research job is added.
+**Acceptance:** supported UI expressions compile to the canonical AST; missing-middle-bar, duplicate/calendar, lag/available-time, valid-zero versus undefined, nullable input and non-finite cases satisfy the corrected versioned contract. Historical parity uses its original execution identity. Cold CPU/queue/cancellation/load measurements prove the declared bounds; a default unavailable adapter is not provider activation. No second DSL/evaluator authority, microservice or chart-created Research Run is added.
 
 ### WP-5 — Vega-Lite renderer integration
 
 **Owner:** Agora frontend, with the A3 contract owner.
 
-1. Implement the SD's Vega-Lite adapter inside the existing renderer architecture, alongside retained ECharts/Recharts paths.
+1. Implement the required Vega-Lite adapter inside the existing renderer architecture. ECharts is the converged general-chart path; Recharts is a bounded compatibility/migration dependency, not a permanent peer investment.
 2. Pin the Vega-Lite/Vega/interpreter dependency set and record compatibility and frontend OSS inventory evidence through the existing OSS-A owner.
 3. Validate the supported declarative subset at the canonical boundary. Compile/render it through the adapter with host-provided data; reject arbitrary URLs, scripts, unapproved expressions and unsupported grammar.
 4. Follow the SD's strict-CSP execution strategy and runtime budgets. Application data access stays in WidgetDataResolver; the renderer cannot select an internal service or introduce a separate calculation owner.
@@ -109,6 +133,8 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 6. Deliver representative approved layer/composition and linked-selection Widgets, including an applicable Factor Rule series example, through Registry validation and saved-recipe compatibility.
 
 **Acceptance:** the target Widgets render with exact pinned contracts, resize and restore correctly, and share selection with another eligible Widget. Strict-CSP execution, rejected external data/executable input, null/freshness semantics, cleanup, failure isolation and the SD's performance budgets are verified. Existing ECharts/Recharts recipes pass regression checks. Vega-Lite ships as required scope; per-view renderer choice is not a reason to postpone the adapter.
+
+**Renderer retirement:** stop new Agora Recharts assignments, migrate its used metric/line/area/bar subset with visual/interaction/accessibility parity, and remove the Agora dispatcher/import path in a real retirement PR. Inventory the remaining UI/Management imports before removing the global package. The Registry's pinned allowed adapter and actual runtime dispatcher must agree. Measure initial loaded code, Agora route cost and lazy renderer increments through existing build evidence; the existing 800 KiB management-entry budget is not a total Agora-engine budget.
 
 ### WP-6 — OpenClaw and Servant boundary
 
@@ -125,15 +151,16 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 
 ### WP-7 — Widget Plugin Runtime
 
-**Owners:** Agora frontend runtime owner + existing A3/D1 contract/release owners.
+**Owners:** Agora frontend runtime and A3 contract owners, using actual repository CI/build/release owners to implement the D1 design.
 
 1. Implement the SD's host lifecycle and typed plugin contract in the existing Workspace/renderer runtime.
 2. Load only reviewed, digest/version-pinned modules shipped through the approved frontend release. Private visibility does not authorize arbitrary JavaScript, remote code or a separate plugin distribution service.
 3. Use the same WidgetDataResolver, normalized interaction contract, product errors, theme/accessibility rules and version compatibility checks as other renderers.
 4. Implement initialization, data/configuration updates, resize, error boundaries, disposal and resource cleanup. Reject missing, incompatible, disabled or revoked artifacts before activation.
-5. Extend the existing D1 proposal/review/test/release/activation/monitor/retirement pipeline with exact runtime artifact evidence. A development sandbox is not evidence of browser execution isolation.
+5. Implement the missing D1-specific executable stages: proposal/review record binding, reproducible module build and allowlist generation, Registry/artifact CI checks, and activation/revocation behavior for new and mounted instances. Reuse existing PR/CI/frontend release mechanisms, not an assumed pre-existing D1 pipeline or new revocation service. A development sandbox is not browser execution isolation.
 6. Deliver at least one reviewed plugin through installation, workspace reload, upgrade and rollback, including a private-access case.
 7. Measure the SD's input/render/resource limits and cleanup behavior. Same-origin reviewed modules are not represented as a hard security sandbox for arbitrary hostile code.
+8. Use real dependency-ordered PRs for D1 contract/seam, build/allowlist, host and activation/revocation, then a thin wiring PR. Plugins use the approved host chart/data adapters and must not bring another general chart/query stack.
 
 **Acceptance:** a released plugin runs only at its pinned supported version, consumes only host-mediated data, exchanges valid scoped events and releases listeners/resources on disposal. Denied access, unsupported versions, revoked artifacts and rendering failures produce explicit states without silently replacing the plugin or granting broader access. D1 release evidence and cross-repository compatibility are recorded; this is a required runtime deliverable.
 
@@ -141,14 +168,15 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 
 **Owners:** Agora product/frontend + existing Agora BFF/persistence/access owners, with A3/D1 publication owners where executable artifacts are involved.
 
-1. Implement the object distinctions, metadata ownership, access rules and lifecycle in the [Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md).
+1. Preserve existing Library API/application semantics and implement the corrected normalized `PostgresLibraryRepository` in the same BFF/database/schema. Inject a narrow Workspace Revision port and shared transaction/UoW; remove whole-service/private-store coupling. Do not put Library collections into either global JSONB state row.
 2. Deliver personal collection/save, private Widget configuration and Workspace Template creation, browse/search/filter, details/compatibility preview, install/reuse and removal.
 3. Deliver publication/sharing and export/import using immutable presentation versions and dependency pins. Share recipient-safe definitions and source requirements, not the owner's dataset credentials, private results or internal routing.
 4. Rebind installed/imported definitions to the recipient's authorized source/query context. Validate all required fields, Registry versions, renderer/plugin artifacts and Factor Rule references before applying a proposal.
 5. Preserve exact installed versions across author updates. Offer change/compatibility information and explicit upgrade/rollback; update notices do not enable automatic execution or commercial subscriptions.
 6. Implement deprecation, access withdrawal, security revocation, owner-copy deletion and existing-installation behavior exactly as defined by the Library contract. Pinning never overrides revocation.
-7. Make retries/idempotency and concurrent edits safe under existing owner conventions. Report unavailable dependencies and access denials without fabricating a working installation.
-8. Register new persistent metadata/writers under the existing storage owner/manifest and satisfy the Library contract's cadence, byte/count growth, caps, retention and cleanup budgets.
+7. Use the chosen same-database transaction for CAS, Workspace version, Library installation/pins and replay receipt, preserving existing Workspace business rules. Library-only operations use scoped SQL and do not lock the global Workspace row. Verify retries/concurrency against PostgreSQL rather than only the memory adapter.
+8. Deliver versioned migration SQL/identity, bounded backfill and count/digest/ACL/index readback; switch to one normalized writer and delete superseded Library JSONB/mixin persistence. Update the storage manifest to the real design and measured bounds. A per-tenant 512 MiB cap is neither normalization nor a bound on an all-tenant JSONB cell.
+9. The existing Backend Workspace lifecycle/WP-8 chain owns the single Alias A retirement PR. It depends on actual FE consumer/test migration, then removes A and stale backend tests/route snapshots while keeping canonical B. Eliminate the conflicting WP-3 assignment; unknown external callers require explicit bounded compatibility evidence.
 
 **Acceptance:** one Widget and one Workspace Template complete save/private collection → publish/share → recipient search/preview → install or import → recipient data binding → preview/apply → reload/reuse → explicit upgrade → rollback. The test includes Vega and a reviewed plugin, cross-account denial, an unavailable dependency, pinned-version behavior after author update, and revoked-artifact behavior. No publication grants new data rights; metadata storage remains bounded; there is one A3 definition authority and one Workspace/Widget revision lifecycle.
 
@@ -166,7 +194,7 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 | WP-7 Plugin Runtime | WP-1 data path, WP-2 plugin/schema support and the shared interaction contract | Host lifecycle and reviewed plugin implementation; does not wait for Vega completion |
 | WP-8 Library | WP-2 pins/access contracts and WP-3 preview/revision flow; WP-1 for resolved data; WP-5/WP-7 for their installed examples | Collections, listing/search, metadata and publication UX |
 
-This table lists production activation prerequisites, not a blanket implementation barrier. The more granular contract-versus-runtime dependencies, task cards and write ownership are in [document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md). Resolver, Factor series, Vega, plugin, Library persistence, Library UI and proposal-factory work can proceed against their own frozen boundary/fixtures. Shared files are integrated by their designated writer as each slice becomes ready. Contract test fixtures cannot ship as a replacement data source.
+This table lists activation prerequisites, not a global development barrier. [Document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) supplies actual task/PR dependencies: prerequisite contract/extension seams, independent component PRs and thin wiring/retirement PRs. Shared-file PRs follow source-writer order and consume exact merged producer commits. Do not confuse terminal `depends_on` with explicit functional/hosted completion tracks or invent a patch-request channel. Test fixtures cannot replace actual source/owner integration.
 
 WP-5, WP-7 and WP-8 are all committed scope. Their independent implementation can overlap once their consumed contracts are specified. A release may expose only its supported entries until dependencies are ready; remaining entries stay visibly unavailable. That activation rule does not remove any required feature from the program.
 
@@ -178,7 +206,7 @@ WP-5, WP-7 and WP-8 are all committed scope. Their independent implementation ca
 
 1. Identify actual paths, symbols, routes/aliases, registrations, exports, flags, configuration and dependencies. Check static references, dynamic/router/plugin registration, generated consumers, persistence references and supported-version obligations. One empty text search is insufficient proof of non-use.
 2. Assign one authoritative operation and writer for each business meaning. Manual, Servant, Library install/import and upgrades use the applicable existing Workspace validation/proposal/accept/revision/version operation. Renderers/plugins use the same governed data-resolution path. Different product operations may have separate endpoints.
-3. Extend that existing owner and freeze the concrete contract. Preserve legitimate current behavior and authorization; fabricated defaults are defects to remove, not parity targets. Reuse the Factor Rule evaluator, A3 definitions and D1 release path.
+3. Extend that existing owner and freeze the concrete contract. Preserve legitimate behavior and authorization; fabricated defaults and undefined numeric zeros are defects, not parity targets. Reuse the Factor Rule owner and A3 definitions; implement missing D1-specific release stages through existing repository mechanisms.
 4. Migrate all active callers and stored references that require conversion. Verify behavior, permissions, failure and concurrency semantics against the new canonical path. Preserve supported readers and exact installed pins.
 5. Delete the superseded implementation and exclusive code, imports/exports, route or plugin registrations, flags, config, fixtures, generated inputs and unused direct dependencies. Do not remove a dependency still used by another active path. Update examples/runbooks so they teach the canonical entry point.
 6. Prove that old entry points cannot run independently or reappear through failure/retry/rollback. A canonical failure returns its defined product state; it never invokes the retired private fetch, mock, apply handler or evaluator.
@@ -188,13 +216,13 @@ WP-5, WP-7 and WP-8 are all committed scope. Their independent implementation ca
 
 | Area | Required disposition |
 |---|---|
-| `WorkspaceGridEditor.tsx:getWidgetData` | Migrate legitimate callers to canonical source/query resolution, remove obsolete switch and fabricated `85` / `0.85` defaults; preserve the Workspace editor itself |
-| Two frontend `ChartSpecV1` declarations | Normalize canonical schema and generated imports, resolve `payload`/`params`, remove superseded hand-maintained duplication and exclusive adapters when callers migrate |
+| Former `WorkspaceGridEditor.tsx:getWidgetData` | Removed in inspected FE source; verify it remains absent and repair the new resolver's incomplete source/query/cache identity |
+| Former duplicate `ChartSpecV1` declarations | Generated type re-exports now exist; preserve them and remove unnecessary new `args` writes through the versioned 2.1/2.2 successor contract and bounded readers |
 | Frontend Registry JSON/projection | Establish release pin plus automated sync/drift proof first; retain the runtime projection, retire independent manual authority/stale imports; do not delete the canonical A3 JSON |
 | Workspace API and client wrappers | Reuse proposal/create/get/accept/revision/version/rollback; avoid new duplicate preview/apply handlers; inventory existing aliases and remove only after caller compatibility is resolved |
 | Renderer/plugin data and events | Extend the existing ChartSpecRenderer/Workspace host; remove any superseded private fetch or independent interaction authority introduced during migration |
-| Library metadata/install | Add only missing metadata/operations to the existing owner; installation and upgrade delegate Workspace mutations to the same operation and store |
-| Supported ECharts/Recharts, schema readers, pinned modules and store adapters | Keep while used by active or supported consumers; shared contract implementations and necessary compatibility readers are not automatically duplicate authorities |
+| Library metadata/install | Implement normalized Repository/migration, reuse Workspace Revision port in the same UoW, then delete Library global-JSONB persistence and replaced mixin branches; same authority does not mean same store class |
+| Supported readers, pinned modules and store adapters | Preserve justified supported compatibility. Recharts has an explicit migration/retirement task; the Workspace memory/durable adapters are not deleted merely because Library has its own Repository |
 
 ### 4.3 Bounded compatibility and evidence
 
@@ -202,7 +230,7 @@ If rolling deployment requires a temporary alias/adapter, record its owner, actu
 
 Rollback uses an identified compatible prior release and preserved revision data. Do not retain a permanently live old implementation solely to support rollback. Old schemas/readers and artifacts required by supported non-revoked installations remain subject to the SD/Library compatibility and retention policy.
 
-Each lane supplies its own retirement evidence. The integration owner checks it while integrating that slice, and final acceptance verifies the complete caller matrix. No additional catch-all cleanup work package or parallel authority is created.
+Each actual wiring/retirement task supplies its own evidence and PR. Its reviewer checks migration/removal together with the slice; the automatic integrator merges only the approved delivery. Final acceptance verifies the complete caller matrix. No unowned catch-all cleanup promise or parallel authority is created.
 
 ## 5. Cross-repository delivery and evidence
 
@@ -224,16 +252,16 @@ The complete program is accepted only when all rows below have evidence for comp
 |---|---|
 | SD closure | Every consumed interface has SD §14's real schema/import/operation/storage/error/concurrency decisions and versioned fixtures; no unresolved conceptual placeholders at implementation handoff |
 | Canonical entry points and retirement | Complete caller matrix; one implementation/current writer per business operation; deletion diffs and registration/dependency checks; bounded compatibility; no retired-path fallback |
-| Parallel integration | Document 08's declared file writers and contract revisions; independently built contributions integrated per ready slice; all shared-host/runtime and cross-repository checks pass |
+| Parallel integration | Document 08's actual task/PR dependencies, artifact/producer commits and ordered shared-file wiring; no inferred absent contracts or unmaterialized integration role |
 | Canonical contracts | Registry/schema/type checksum agreement across FE, BFF and OpenClaw; old-recipe compatibility and explicit unsupported-version handling |
-| Data and calculation | WidgetSpec → existing BFF → governed owner → renderer path; real values, freshness/lineage, denied/missing/null behavior and frozen-input Factor Rule parity |
+| Data and calculation | Full source/query identity through FE/BE/cache; governed timestamp/per-bar PIT, correct invalid/null versus real zero, versioned Factor parity and bounded cold-request CPU/queue/cancellation |
 | Vega-Lite | Required adapter and representative composition/selection Widgets; CSP/allowlist checks, resizing, cleanup and measured budget compliance |
-| Plugin Runtime | Reviewed pinned artifact through D1; lifecycle/data/event/cleanup tests, unsupported/revoked artifacts and a private-access plugin case |
+| Plugin Runtime | Real D1 proposal/review/CI/build-allowlist/host/activation/revocation trace with pinned artifacts; lifecycle/data/cleanup and private-access cases |
 | Library experience | Personal/private collection, search, save/reuse, share/publish, install, export/import and recipient binding for both a Widget and a Workspace Template |
 | Version lifecycle | Immutable published pins, no silent upgrades, explicit upgrade preview/apply, rollback, deprecation/access withdrawal/revocation semantics |
 | Workspace lifecycle | At least two strategy lenses and a Library template use the same proposal/preview/apply/revision path without unsolicited mutation |
 | Product boundaries | No ordinary refresh through OpenClaw/MCP; no source-access escalation or leaked internal identities via UI, errors, plugins or shared recipes |
-| Resource operation | SD/Library budget measurements, writer registration, caps, cleanup and bounded-growth evidence under the declared workload |
+| Resource operation | Normalized Library SQL/index/concurrency/migration evidence; writer registration/caps; Factor CPU/queue bounds; actual per-route/renderer build costs under the declared workload |
 | Delivery truth | Compatible exact source/artifact/deployment identities and successful hosted acceptance; documentation, merge and deployment states reported separately |
 
 Implementation validation uses meaningful unit/contract tests for resolver/schema/version boundaries, frontend component/visual tests for the supported renderers, integration tests for data and Library workflows, regression tests for existing Workspace lifecycle, and build/dependency validation in each owning repository. Failure cases must include denied access, incompatible versions, stale responses, unsupported import content and revoked dependencies.
@@ -248,10 +276,10 @@ Commercial marketplace payments, commissions and billing subscriptions remain de
 
 ## 8. Worker execution and handoff
 
-Use the detailed task cards in [document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md), not one agent per broad WP with unrestricted access to all files. Reconcile the existing canonical tasks/owners before dispatch. The decomposition does not create TaskIDs, change dispatch authority or establish available worker capacity.
+Use [document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) to materialize work through existing canonical tasks/owners and real PR dependencies. Each module and thin wiring PR has an accountable worker, reviewer, artifact scope and exact contract/producer identities. Reconcile or reopen existing owning work through governed commands; the document itself creates no TaskIDs or available capacity.
 
 The following instruction is reusable in the existing worker packet after the coordinator fills its real task, lane, owned paths and contract revision:
 
-> Read this pack, the current repository AGENTS/workflow instructions and the assigned lane in document 08. Verify the current source SHA and document 07's existing entry points. Complete the lane's concrete SD decisions under SD §14; freeze only the contracts your consumers need. Reuse the canonical Registry, data/calculation owner, renderer, proposal/revision lifecycle and store. Implement only your assigned files; hand shared-file changes to the named writer. Use versioned fixtures to work in parallel, then prove real integration. Migrate callers and delete the code, registrations, flags and dependencies this feature supersedes before closing the lane. Never create a second entry point, writer, Registry, DSL, runtime, service or old-path fallback. Preserve supported readers/pins and record any bounded compatibility. Return exact changes, contract revision, meaningful validation, retirement diff, residual findings and delivery evidence; do not claim hosted acceptance from mocks, a documentation update or a merge alone.
+> Read the current AGENTS/workflow, corrected freezes and assigned task/PR dependencies. Verify source and contract artifact identities before coding; do not infer a missing contract. Reuse the domain operation while allowing the specified independent Repository, port and bounded execution modules. Work in the task's scoped files and open its own PR. Consume prerequisite extension seams and exact producer commits; shared-file wiring is a real dependent task/PR, not an assumed patch handoff. Prove actual data/query, numerical, persistence and runtime integration. Migrate callers and remove superseded implementations/registrations/config/dependencies in the owning slice. Preserve versioned historical readers and valid pins without a second writer or old-path fallback. Return exact inputs/outputs, validation, deletion evidence and owner-bound residuals; report source, deployed and accepted states separately.
 
-The handoff includes the lane ID, actual task/PR identity, input/output contract versions, changed and deleted paths, shared-file integration requests, validation commands/results, compatibility exceptions and any unresolved owner-bound findings. A blocked runtime prerequisite need not block independent contract or module work, but no lane may mark that prerequisite as verified without evidence.
+The handoff includes actual task/PR identity, dependency track, exact producer commits, input/output contract versions, changed/deleted paths, validation results, compatibility exceptions and owner-bound residuals. A runtime/hosted prerequisite need not block independent module work; a missing consumed contract does block the affected implementation. No task may claim its dependency verified without the corresponding evidence.
