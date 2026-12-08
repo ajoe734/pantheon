@@ -114,6 +114,7 @@ def env(monkeypatch) -> Iterator[Dict[str, Any]]:
     monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", _ISS)
     monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", _AUD)
     monkeypatch.setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "2.0")
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", "shell-summary-gateway-token")
     for name in _ALL_ENVS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("BFF_READ_SURFACE_STATE", raising=False)

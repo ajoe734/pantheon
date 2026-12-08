@@ -333,6 +333,33 @@ def verify_snapshot(snapshot_id: str, root: str | Path | None = None, *, policy:
     return digests[-1][0] == end and _snapshot_id(digests, policy) == snapshot_id
 
 
+def _manifest_digest_of(entries: Sequence[Sequence[Any]]) -> str:
+    return "sha256:" + hashlib.sha256(json.dumps(list(entries), separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def snapshot_manifest_digest(snapshot_id: str, root: str | Path | None = None, *, policy: MarketPolicy | None = None,
+                             env: Mapping[str, str] | None = None) -> str | None:
+    """Owner-side manifest digest of a snapshot, or ``None`` when the id does not re-derive.
+
+    Consumers (e.g. the research worker gateway) use this to check a caller-supplied
+    ``dataset_manifest_digest`` against the Source owner instead of trusting it.
+    """
+    from services.source_ingestion.daily_bars_store import read_daily_bars_day_provenance  # local: optional dependency
+
+    if not verify_snapshot(snapshot_id, root, policy=policy, env=env):
+        return None
+    active = policy or MarketPolicy()
+    resolved = Path(root) if root is not None else store_root(env)
+    reader = _reader(resolved)
+    end = "-".join(str(snapshot_id).split("-")[1:4])
+    _, digests = _window_manifests(reader, end, active)
+    entries = []
+    for day, _d in digests:
+        prov = read_daily_bars_day_provenance(resolved, day, manifest=reader._manifest(day))
+        entries.append([day, int(prov["generation"]), prov["content_digest"]])
+    return _manifest_digest_of(entries)
+
+
 def _iso(value: Any) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if isinstance(value, datetime) else None
 
@@ -863,13 +890,15 @@ def read_governed_market_snapshot(
             )
         snapshot_end = _parse_iso_date_strict("-".join(parts[1:4]), field="snapshot_id")
         if clean_end and clean_end > snapshot_end:
-            raise GovernedMarketDatasetError(
-                "invalid_date_range",
-                f"end_date {clean_end} exceeds pinned snapshot date {snapshot_end}",
-            )
+            # Page 1 (no pin) truncated a non-trading/unsettled end_date to the newest stored day and
+            # minted this snapshot; replay of the same query must read the same window, not 422.
+            clean_end = snapshot_end
 
     if as_of is not None:
         as_of_utc = _parse_as_of_utc(as_of)
+        now_utc = _as_of(now).astimezone(timezone.utc)
+        if as_of_utc > now_utc:
+            as_of_utc = now_utc  # a future as_of would label a non-deterministic point in time
     elif snapshot_end is not None:
         # Settled replay cutoff for a pinned snapshot_id: 23:59:59Z on snapshot_end + 1 day,
         # so settled_end_day(as_of_utc) == snapshot_end and every settled bar through snapshot_end is visible.
@@ -910,11 +939,13 @@ def read_governed_market_snapshot(
             raise
 
         latest = window[-1]
-        age = (date.fromisoformat(as_of_end) - date.fromisoformat(latest)).days
-        if snapshot_end is None and clean_end is None and age > active_policy.max_stale_calendar_days:
+        age = (date.fromisoformat(effective_manifest_end) - date.fromisoformat(latest)).days
+        if snapshot_end is None and age > active_policy.max_stale_calendar_days:
+            # An explicit end_date never turns a stale store into a pass: the newest stored day
+            # must be within the policy limit of the (settled, as_of-capped) end that was asked for.
             raise GovernedMarketDatasetError(
                 "daily_bars_store_stale",
-                f"newest stored day {latest} is {age} days before {as_of_end} "
+                f"newest stored day {latest} is {age} days before {effective_manifest_end} "
                 f"(limit {active_policy.max_stale_calendar_days})",
                 source_gap=True,
                 recommended_gap_type="source_or_entitlement_gap",
@@ -959,10 +990,7 @@ def read_governed_market_snapshot(
             if prov["survivorship_verified"]:
                 survivorship_days_verified += 1
 
-        manifest_digest_hex = hashlib.sha256(
-            json.dumps(manifest_entries, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        manifest_digest = f"sha256:{manifest_digest_hex}"
+        manifest_digest = _manifest_digest_of(manifest_entries)
         gen_vector_hex = hashlib.sha256(
             json.dumps([[d, g] for d, g, _ in manifest_entries], separators=(",", ":")).encode("utf-8")
         ).hexdigest()[:12]
@@ -973,6 +1001,8 @@ def read_governed_market_snapshot(
                 d for d in window
                 if (clean_start is None or d >= clean_start) and (clean_end is None or d <= clean_end)
             ]
+            if clean_start is None and window_days is not None:
+                period_days = period_days[-window_days:]
         else:
             effective_window = window_days if window_days is not None else DEFAULT_PERSONA_SNAPSHOT_WINDOW_DAYS
             period_days = list(window[-effective_window:])
@@ -988,6 +1018,7 @@ def read_governed_market_snapshot(
         records: list[dict[str, Any]] = []
         unavailable = 0
         null_days: dict[Any, int] = {}
+        emitted_keys: set[tuple[str, str]] = set()  # "2330" and "2330.TW" resolve to one stored symbol
         seen_by_requested: dict[str, int] = {s: 0 for s in wanted}
         resolved_by_requested: dict[str, set[str]] = {s: set() for s in wanted}
         for chunk in _chunks(wanted, _READ_CHUNK):
@@ -1004,6 +1035,10 @@ def read_governed_market_snapshot(
                         if not isinstance(available, datetime) or available.astimezone(timezone.utc) > as_of_utc:
                             unavailable += 1
                             continue
+                        key = (str(r["symbol"]), str(r["trade_date"]))
+                        if key in emitted_keys:
+                            continue
+                        emitted_keys.add(key)
                         records.append({
                             "instrument": _sanitize_provenance_text(r["symbol"], max_chars=40),
                             "date": str(r["trade_date"]),
@@ -1291,3 +1326,67 @@ if __name__ == "__main__":
         print(json.dumps(probe_persona_market_snapshot(args.root, instruments=inst, snapshot_id=args.snapshot_id), sort_keys=True))
     else:
         print(json.dumps(probe_selection(args.root, snapshot_id=args.snapshot_id), sort_keys=True))
+
+
+_SERIES_REL_TOL = 1e-6
+
+
+def _series_close(a: Sequence[float], b: Sequence[float]) -> bool:
+    return len(a) == len(b) and all(
+        abs(float(x) - float(y)) <= _SERIES_REL_TOL * max(1.0, abs(float(y))) for x, y in zip(a, b)
+    )
+
+
+def verify_series_bound_to_owner_bars(
+    snapshot_id: str,
+    price_series: Mapping[str, Sequence[float]],
+    factor_series: Mapping[str, Sequence[float]],
+    *,
+    root: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Persona-supplied series are governed only when their VALUES equal the owner's bars at the snapshot.
+
+    Each price series must equal the trailing closes of the owner's symbol of that name; each factor series
+    must be the simple or log return of a bound price series (optionally with a leading 0.0 pad). Anything
+    else raises ``governed_series_unbound`` / ``governed_series_mismatch`` and is not governed data.
+    """
+    import math
+
+    owner_closes: dict[str, list[float]] = {}
+    for name, values in price_series.items():
+        try:
+            dataset = resolve_governed_dataset(
+                symbols=[str(name)], snapshot_id=snapshot_id, min_instruments=1, root=root, env=env)
+        except GovernedMarketDatasetError as exc:
+            raise GovernedMarketDatasetError(
+                "governed_series_unbound", f"price_series {name!r} cannot be resolved against the snapshot: {exc.code}") from exc
+        owner = [
+            float(r["close"])
+            for r in sorted(dataset.get("records") or [], key=lambda r: str(r.get("date")))
+            if r.get("close") is not None
+        ]
+        n = len(values)
+        if len(owner) < n or not _series_close(list(values), owner[-n:]):
+            raise GovernedMarketDatasetError(
+                "governed_series_mismatch", f"price_series {name!r} does not match the owner bars of the snapshot")
+        owner_closes[str(name)] = owner
+    for name, values in factor_series.items():
+        n = len(values)
+        ok = False
+        for closes in owner_closes.values():
+            if len(closes) < n or any(c <= 0 for c in closes[-(n + 1):]):
+                continue
+            for tail, pad in ((closes[-(n + 1):], 0), (closes[-n:], 1)):
+                if len(tail) < n + 1 - pad:
+                    continue
+                simple = [0.0] * pad + [tail[i + 1] / tail[i] - 1.0 for i in range(len(tail) - 1)]
+                logret = [0.0] * pad + [math.log(tail[i + 1] / tail[i]) for i in range(len(tail) - 1)]
+                if _series_close(list(values), simple) or _series_close(list(values), logret):
+                    ok = True
+                    break
+            if ok:
+                break
+        if not ok:
+            raise GovernedMarketDatasetError(
+                "governed_series_unbound", f"factor_series {name!r} is not derived from a bound owner price series")

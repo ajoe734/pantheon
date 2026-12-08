@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -265,16 +266,50 @@ def _statsmodels_mcp_readiness() -> Dict[str, Any]:
     }
 
 
-def _verify_internal_auth(authorization: Optional[str]) -> None:
+def _tenant_tokens() -> Dict[str, str]:
+    """Optional per-tenant bearer tokens: ``{"<tenant_id>": "<token>"}`` (JSON env)."""
+    raw = (os.getenv("RESEARCH_WORKER_GATEWAY_TENANT_TOKENS") or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip() and str(v).strip()}
+
+
+def _verify_internal_auth(authorization: Optional[str]) -> Optional[str]:
+    """Fail-closed bearer auth. Returns the tenant bound to the token claim, if any.
+
+    An unset service token is a misconfiguration, never an open door. A tenant-bound token
+    pins the caller's tenant; the spoofable tenant header is only honoured for the
+    service-wide internal token.
+    """
     expected = _mcp_auth_token()
-    if not expected:
-        return
+    tenant_tokens = _tenant_tokens()
+    if not expected and not tenant_tokens:
+        raise HTTPException(status_code=503, detail="internal_auth_not_configured")
     raw = str(authorization or "").strip()
     if not raw.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="missing_bearer_token")
     supplied = raw[7:].strip()
-    if not hmac.compare_digest(supplied, expected):
-        raise HTTPException(status_code=403, detail="invalid_bearer_token")
+    for tenant, token in tenant_tokens.items():
+        if hmac.compare_digest(supplied, token):
+            return tenant
+    if expected and hmac.compare_digest(supplied, expected):
+        return None
+    raise HTTPException(status_code=403, detail="invalid_bearer_token")
+
+
+def _caller_tenant(bound_tenant: Optional[str], header_tenant: Optional[str]) -> str:
+    header = str(header_tenant or "").strip()
+    if bound_tenant:
+        if header and header != bound_tenant:
+            raise HTTPException(status_code=403, detail="tenant_isolation_denied")
+        return bound_tenant
+    return header
 
 
 def _sha256_canonical(payload: Any) -> str:
@@ -294,7 +329,8 @@ PERSISTENCE_POSTURE = require_persistence_posture("research-worker-gateway")
 def _execute_worker(entrypoint: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
     """Execute a declared worker entrypoint as a subprocess when the offline gate is open."""
     entrypoint_abs = os.path.join(_repo_root(), entrypoint)
-    env = dict(os.environ)
+    # Minimal env: never hand the gateway's secrets (auth tokens, DB URLs) to a worker subprocess.
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "PYTHONPATH", "TMPDIR") if k in os.environ}
     env.update({str(k): str(v) for k, v in parameters.items() if isinstance(v, (str, int, float, bool))})
     timeout = int(os.getenv("PANTHEON_OFFLINE_WORKER_TIMEOUT", "300"))
     try:
@@ -474,6 +510,47 @@ class CancelJobBody(BaseModel):
 
 app = FastAPI(title="Pantheon Research Worker Gateway", version="0.1.0")
 store = build_research_worker_gateway_store(DATA_DIR)
+
+
+def _release_stuck_isolated_jobs(*, older_than_seconds: Optional[float], reason: str) -> int:
+    """Fail isolated jobs left 'running' by a dead/crashed worker so they stop eating MAX_ACTIVE_JOBS.
+
+    ``older_than_seconds=None`` releases every in-flight isolated job (process start: nothing
+    from a previous process can still be running in this gateway).
+    """
+    released = 0
+    now = datetime.now(timezone.utc)
+    for job in list(store.list_jobs()):
+        if job.get("dispatch_mode") != "isolated_sandbox":
+            continue
+        if str(job.get("status") or "").lower() not in {"running", "cancel_requested"}:
+            continue
+        if older_than_seconds is not None:
+            try:
+                updated = datetime.fromisoformat(str(job.get("updated_at") or "").replace("Z", "+00:00"))
+            except ValueError:
+                updated = None
+            if updated is not None and (now - updated).total_seconds() < older_than_seconds:
+                continue
+        job_id = str(job.get("job_id") or "")
+        stamp = utc_now()
+        appended: List[Dict[str, Any]] = []
+
+        def _mutate(current: Dict[str, Any], _stamp: str = stamp) -> Dict[str, Any]:
+            if str(current.get("status") or "").lower() not in {"running", "cancel_requested"}:
+                return current
+            events = list(current.get("events") or [])
+            ev = _event(_stamp, "job_failed", f"released stuck isolated job: {reason}", "system", job_id, events)
+            appended.append(ev)
+            return {**current, "status": "failed", "error_code": reason, "updated_at": _stamp, "events": events + [ev]}
+
+        if store.update_job(job_id, _mutate) is not None and appended:
+            store.append_event(appended[0])
+            released += 1
+    return released
+
+
+_release_stuck_isolated_jobs(older_than_seconds=None, reason="gateway_restarted")
 register_fastapi_health_routes(
     app,
     "research-worker-gateway",
@@ -567,7 +644,10 @@ def capabilities() -> Dict[str, Any]:
 
 
 @app.post("/api/research-worker-gateway/jobs", status_code=201)
-def dispatch_job(body: DispatchJobBody) -> Dict[str, Any]:
+def dispatch_job(body: DispatchJobBody, authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    if _verify_internal_auth(authorization) is not None:
+        # Tenant-bound tokens are for isolated persona jobs only; legacy dispatch is service-wide.
+        raise HTTPException(status_code=403, detail="legacy_dispatch_requires_service_token")
     existing = _idempotent_match(store.list_jobs(), body.idempotency_key)
     if existing:
         return existing
@@ -715,6 +795,87 @@ def _project_isolated_receipt(job: Mapping[str, Any], *, idempotent_replay: bool
     }
 
 
+def _default_governed_verifier(validated_args: Mapping[str, Any]) -> None:
+    """Verify the governed identity against the Source owner (snapshot re-derivation + manifest digest)."""
+    try:
+        from services.research.governed_market_dataset import snapshot_manifest_digest
+    except Exception as exc:  # noqa: BLE001 - owner module/deps unavailable => fail closed
+        raise McpFacadeRefusal(
+            503, "governed_dataset_unverifiable", "governed dataset owner verification is unavailable in this gateway"
+        ) from exc
+    try:
+        owner_digest = snapshot_manifest_digest(str(validated_args["snapshot_id"]))
+    except Exception as exc:  # noqa: BLE001
+        raise McpFacadeRefusal(
+            503, "governed_dataset_unverifiable", "governed dataset owner verification failed"
+        ) from exc
+    if owner_digest is None or not hmac.compare_digest(owner_digest, str(validated_args["dataset_manifest_digest"])):
+        raise McpFacadeRefusal(
+            403, "governed_dataset_mismatch", "snapshot_id/dataset_manifest_digest do not match the governed Source owner"
+        )
+    _bind_series_to_owner_bars(validated_args)
+
+
+def _bind_series_to_owner_bars(validated_args: Mapping[str, Any]) -> None:
+    """Bind persona-supplied series VALUES to the owner's bars at the verified snapshot (owner-side check)."""
+    try:
+        from services.research import governed_market_dataset as gmd
+
+        gmd.verify_series_bound_to_owner_bars(
+            str(validated_args["snapshot_id"]),
+            dict(validated_args["price_series"]),
+            dict(validated_args["factor_series"]),
+        )
+    except McpFacadeRefusal:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        code = getattr(exc, "code", None) or getattr(exc, "reason", None)
+        if code in {"governed_series_mismatch", "governed_series_unbound"}:
+            raise McpFacadeRefusal(403, str(code), str(exc)) from exc
+        raise McpFacadeRefusal(
+            503, "governed_dataset_unverifiable", "governed series binding against the owner failed"
+        ) from exc
+
+
+# Overridable seam (tests inject a stub owner); production uses the Source owner module.
+_governed_verifier = _default_governed_verifier
+
+
+def _verify_governed_inputs(validated_args: Mapping[str, Any]) -> None:
+    """Persona-typed series are never 'governed' by label: require a verifiable owner-backed snapshot."""
+    snapshot_id = str(validated_args.get("snapshot_id") or "").strip()
+    digest = str(validated_args.get("dataset_manifest_digest") or "").strip()
+    as_of_raw = str(validated_args.get("as_of") or "").strip()
+    if not (snapshot_id and digest and as_of_raw):
+        raise McpFacadeRefusal(
+            403,
+            "governed_dataset_unverified",
+            "snapshot_id, dataset_manifest_digest and as_of are required; inline series alone are not governed data",
+        )
+    if str(validated_args.get("source_dataset_ref") or "") != f"daily_bars:{snapshot_id}":
+        raise McpFacadeRefusal(
+            403, "governed_dataset_mismatch", "source_dataset_ref must be daily_bars:<snapshot_id>"
+        )
+    try:
+        as_of = datetime.fromisoformat(as_of_raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise McpFacadeRefusal(422, "invalid_parameters", "as_of must be an ISO-8601 timestamp") from exc
+    if as_of.tzinfo is None:
+        as_of = as_of.replace(tzinfo=timezone.utc)
+    if as_of > datetime.now(timezone.utc):
+        raise McpFacadeRefusal(403, "as_of_in_future", "as_of must not be later than now (look-ahead)")
+    parts = snapshot_id.split("-")
+    if len(parts) == 5 and parts[0] == "gmd":
+        snapshot_day = "-".join(parts[1:4])
+        try:
+            datetime.fromisoformat(snapshot_day)
+        except ValueError:
+            snapshot_day = ""
+        if snapshot_day and as_of.astimezone(timezone.utc).date().isoformat() <= snapshot_day:
+            raise McpFacadeRefusal(403, "as_of_precedes_snapshot", "as_of precedes the snapshot end day (look-ahead)")
+    _governed_verifier(validated_args)
+
+
 def dispatch_isolated_statsmodels_job(
     validated_args: Dict[str, Any],
     host_context: HostInvocationContext,
@@ -736,6 +897,11 @@ def dispatch_isolated_statsmodels_job(
             "host_context_required",
             "verified host tenant_id, persona_id, run_ref, and governance_decision_id are required",
         )
+
+    _verify_governed_inputs(validated_args)
+    _release_stuck_isolated_jobs(
+        older_than_seconds=float(_sandbox_limits().wall_timeout_seconds) + 60.0, reason="stuck_job_timeout"
+    )
 
     fingerprint_input = {k: v for k, v in validated_args.items() if k != "idempotency_key"}
     request_digest = _sha256_canonical(fingerprint_input)
@@ -849,6 +1015,7 @@ def dispatch_isolated_statsmodels_job(
         "price_series": validated_args["price_series"],
         "factor_series": validated_args["factor_series"],
         "metadata": {
+            # Stamped only after _verify_governed_inputs() confirmed the snapshot with the owner.
             "governed": True,
             "source_dataset_ref": validated_args["source_dataset_ref"],
             "tenant_id": tenant_id,
@@ -952,6 +1119,23 @@ def dispatch_isolated_statsmodels_job(
             event_timestamp=failed_at,
         )
         raise McpFacadeRefusal(503, exc.code, exc.detail, extra={"job_id": job_id}) from exc
+    except Exception as exc:  # noqa: BLE001 - never leave a job 'running' (exhausts MAX_ACTIVE_JOBS)
+        failed_at = utc_now()
+        try:
+            _commit_job_transition(
+                fields={
+                    "status": "failed",
+                    "updated_at": failed_at,
+                    "error_code": "worker_dispatch_error",
+                    "stderr": f"{type(exc).__name__}",
+                },
+                event_type="job_failed",
+                event_summary=f"isolated dispatch raised {type(exc).__name__}",
+                event_timestamp=failed_at,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        raise McpFacadeRefusal(500, "worker_dispatch_error", "isolated worker dispatch failed", extra={"job_id": job_id}) from exc
 
     completed_at = utc_now()
     exec_fields: Dict[str, Any] = {
@@ -1157,6 +1341,18 @@ def _host_context_from_headers(
     )
 
 
+def _bind_host_context(
+    host_ctx: Optional[HostInvocationContext], bound_tenant: Optional[str]
+) -> Optional[HostInvocationContext]:
+    """A tenant-bound token pins tenant_id; a header naming another tenant is refused."""
+    if not bound_tenant:
+        return host_ctx
+    if host_ctx is None:
+        return HostInvocationContext(tenant_id=bound_tenant, persona_id="", run_ref="")
+    _caller_tenant(bound_tenant, host_ctx.tenant_id)
+    return dataclasses.replace(host_ctx, tenant_id=bound_tenant)
+
+
 @app.post("/mcp")
 async def mcp_jsonrpc_endpoint(
     request: Request,
@@ -1171,7 +1367,7 @@ async def mcp_jsonrpc_endpoint(
     x_pantheon_trace_id: Optional[str] = Header(default=None, alias="X-Pantheon-Trace-Id"),
     x_pantheon_actor_id: Optional[str] = Header(default=None, alias="X-Pantheon-Actor-Id"),
 ) -> JSONResponse:
-    _verify_internal_auth(authorization)
+    bound_tenant = _verify_internal_auth(authorization)
     try:
         payload = await request.json()
     except Exception:  # noqa: BLE001
@@ -1188,6 +1384,7 @@ async def mcp_jsonrpc_endpoint(
         x_pantheon_trace_id=x_pantheon_trace_id,
         x_pantheon_actor_id=x_pantheon_actor_id,
     )
+    host_ctx = _bind_host_context(host_ctx, bound_tenant)
     resp = await asyncio.to_thread(mcp_facade.handle_jsonrpc, payload, host_context=host_ctx)
     if resp is None:
         return JSONResponse(status_code=202, content={"acknowledged": True})
@@ -1208,7 +1405,7 @@ async def create_isolated_job(
     x_pantheon_trace_id: Optional[str] = Header(default=None, alias="X-Pantheon-Trace-Id"),
     x_pantheon_actor_id: Optional[str] = Header(default=None, alias="X-Pantheon-Actor-Id"),
 ) -> Dict[str, Any]:
-    _verify_internal_auth(authorization)
+    bound_tenant = _verify_internal_auth(authorization)
     try:
         raw_body = await request.json()
     except Exception as exc:  # noqa: BLE001
@@ -1222,6 +1419,7 @@ async def create_isolated_job(
         x_pantheon_trace_id=x_pantheon_trace_id,
         x_pantheon_actor_id=x_pantheon_actor_id,
     )
+    host_ctx = _bind_host_context(host_ctx, bound_tenant)
     if host_ctx is None:
         raise HTTPException(status_code=403, detail="host_context_required")
     try:
@@ -1253,8 +1451,8 @@ def list_jobs(
     authorization: Optional[str] = Header(default=None),
     x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
 ) -> List[Dict[str, Any]]:
-    _verify_internal_auth(authorization)
-    caller_tenant = str(x_pantheon_tenant_id or "").strip()
+    bound_tenant = _verify_internal_auth(authorization)
+    caller_tenant = _caller_tenant(bound_tenant, x_pantheon_tenant_id)
     query_tenant = str(tenant_id or "").strip()
     if caller_tenant and query_tenant and caller_tenant != query_tenant:
         raise HTTPException(status_code=403, detail="tenant_isolation_denied")
@@ -1283,11 +1481,11 @@ def get_job(
     authorization: Optional[str] = Header(default=None),
     x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
 ) -> Dict[str, Any]:
-    _verify_internal_auth(authorization)
+    bound_tenant = _verify_internal_auth(authorization)
     job = store.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="research worker gateway job not found")
-    _enforce_job_tenant_access(job, x_pantheon_tenant_id)
+    _enforce_job_tenant_access(job, _caller_tenant(bound_tenant, x_pantheon_tenant_id))
     return job
 
 
@@ -1338,12 +1536,12 @@ def cancel_job(
     authorization: Optional[str] = Header(default=None),
     x_pantheon_tenant_id: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant-Id"),
 ) -> Dict[str, Any]:
-    _verify_internal_auth(authorization)
+    caller_tenant = _caller_tenant(_verify_internal_auth(authorization), x_pantheon_tenant_id)
     timestamp = body.canceled_at or utc_now()
     cancel_events: List[Dict[str, Any]] = []
 
     def _mutate(current: Dict[str, Any]) -> Dict[str, Any]:
-        _enforce_job_tenant_access(current, x_pantheon_tenant_id)
+        _enforce_job_tenant_access(current, caller_tenant)
         status = str(current.get("status") or "").lower()
         if status in TERMINAL_STATUSES:
             return current

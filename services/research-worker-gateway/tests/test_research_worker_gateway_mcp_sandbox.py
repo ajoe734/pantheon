@@ -63,7 +63,7 @@ def _load_gateway_module(
     data_dir: Optional[str] = None,
     statsmodels_mcp_enabled: str = "false",
     statsmodels_backend: str = "",
-    auth_token: str = "",
+    auth_token: str = "rwg-test-service-token",
     force_isolation_unavailable: str = "false",
     extra_env: Optional[Dict[str, str]] = None,
 ):
@@ -353,6 +353,7 @@ def test_mcp_facade_rejects_forged_params_missing_host_context_and_auth() -> Non
     )
     with mock.patch.dict("os.environ", env):
         client = TestClient(module.app)
+        client._rwg_no_default_auth = True
 
         # Missing bearer token -> 401; wrong token -> 403 on /mcp and all job control/readback routes
         # (even when X-Pantheon-Tenant-Id is spoofed).
@@ -862,6 +863,7 @@ def test_executable_readonly_mcp_probe_over_real_uvicorn_http(tmp_path: Path) ->
             expected_invocable = probe_sandbox_isolation().available
             report = probe_research_worker_mcp(
                 f"http://127.0.0.1:{port}",
+                auth_token=env["RESEARCH_WORKER_GATEWAY_AUTH_TOKEN"],
                 expect_invocable=expected_invocable,
             )
             assert report["passed"] is True, report

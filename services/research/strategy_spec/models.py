@@ -776,7 +776,8 @@ def verify_approved_immutable_strategy_spec(
     if actual_checksum != clean_expected_checksum:
         raise ApprovedStrategySpecVerificationError(
             "strategy_spec_checksum_mismatch",
-            f"StrategySpec checksum mismatch: expected {clean_expected_checksum}, computed {actual_checksum}",
+            # Never echo the computed digest: a refusal must not become a checksum oracle for forging approvals.
+            "StrategySpec checksum mismatch",
         )
 
     spec_meta = dict(model.metadata or {})

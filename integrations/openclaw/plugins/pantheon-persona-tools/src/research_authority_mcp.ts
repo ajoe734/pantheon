@@ -23,7 +23,7 @@
  * - MCP annotations are informational only and never grant authority.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -473,7 +473,30 @@ export interface ResearchAuthorityHostContext {
 
 export interface ResearchAuthorityMcpDeps {
   fetchImpl?: ResearchAuthorityFetchLike;
-  toolCallIdFactory?: () => string;
+}
+
+/** Per-request host binding key inside JSON-RPC ``params._meta`` (set by the host hook, never by the model). */
+export const RESEARCH_AUTHORITY_HOST_META_KEY = "pantheon.dev/host";
+
+export interface ResearchAuthorityHostContextWithCall extends ResearchAuthorityHostContext {
+  /** The tool_call_id the host's before_tool_call hook already authorized at the broker. */
+  toolCallId: string;
+}
+
+function hostContextFromRequestMeta(params: Json): ResearchAuthorityHostContextWithCall {
+  const meta = params["_meta"];
+  const host =
+    meta && typeof meta === "object" && !Array.isArray(meta)
+      ? ((meta as Json)[RESEARCH_AUTHORITY_HOST_META_KEY] as unknown)
+      : undefined;
+  const h = host && typeof host === "object" && !Array.isArray(host) ? (host as Json) : {};
+  const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  return {
+    agentId: text(h["agentId"]),
+    sessionKey: text(h["sessionKey"]),
+    runId: text(h["runId"]),
+    toolCallId: text(h["toolCallId"]),
+  };
 }
 
 export interface ResearchAuthorityJsonRpcRequest {
@@ -594,20 +617,15 @@ export function classifyResearchAuthorityToolTarget(rawName: string): ToolTarget
 
 export function createResearchAuthorityMcpServer(
   config: ResearchAuthorityMcpConfig,
-  hostContext: ResearchAuthorityHostContext,
   deps: ResearchAuthorityMcpDeps = {},
 ) {
   const doFetch: ResearchAuthorityFetchLike =
     deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<ResearchAuthorityFetchLike>);
-  const nextCallId = deps.toolCallIdFactory ?? (() => `mcp-ra-${randomUUID()}`);
   const brokerUrl = (config.brokerUrl ?? "").trim().replace(/\/+$/, "");
   const brokerToken = (config.brokerToken ?? "").trim();
   const authorizeTimeoutMs = config.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS;
   const callTimeoutMs = config.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   const openclawRunnerPin = (config.openclawRunnerPin ?? "openclaw-2026.7.1").trim();
-  const agentId = (hostContext.agentId ?? "").trim();
-  const sessionKey = (hostContext.sessionKey ?? "").trim();
-  const runId = (hostContext.runId ?? "").trim();
 
   function isToolInvocable(toolName: typeof TOOL_RESEARCH_BACKTEST | typeof TOOL_PRICING_ANALYTICS): {
     invocable: boolean;
@@ -637,12 +655,12 @@ export function createResearchAuthorityMcpServer(
       title: spec.label,
       description: spec.description,
       inputSchema: spec.parameters,
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
+      // The backtest tool persists durable draft records (Seed / ExperimentTask / Run / Artifact) and mints
+      // fresh run ids, so it is neither read-only nor idempotent. Pricing analytics is pure computation.
+      annotations:
+        toolName === TOOL_RESEARCH_BACKTEST
+          ? { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+          : { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       _meta: {
         server_id: RESEARCH_AUTHORITY_MCP_SERVER_ID,
         server_version: RESEARCH_AUTHORITY_MCP_SERVER_VERSION,
@@ -656,7 +674,7 @@ export function createResearchAuthorityMcpServer(
         underlying_oss: spec.underlyingOss,
         worker_entrypoint: spec.workerEntrypoint,
         activation_proof_ref: spec.activationProofRef,
-        side_effects: "read_only",
+        side_effects: toolName === TOOL_RESEARCH_BACKTEST ? "draft_write" : "read_only",
         production_activation: "disabled",
         annotations_informational_only: true,
         invocable: state.invocable,
@@ -882,7 +900,10 @@ export function createResearchAuthorityMcpServer(
           }),
         };
       }
-      if (!agentId || !sessionKey || !runId) {
+      // Identity is per turn: the host hook binds it into this request's _meta. A server-start identity
+      // would let one long-lived MCP process act for whichever session it was launched with.
+      const { agentId, sessionKey, runId, toolCallId } = hostContextFromRequestMeta(params);
+      if (!agentId || !sessionKey || !runId || !toolCallId) {
         return {
           jsonrpc: "2.0",
           id,
@@ -890,7 +911,8 @@ export function createResearchAuthorityMcpServer(
             error: "refused",
             status_code: 403,
             reason: "missing_host_identity",
-            message: "host-authenticated session identity (agentId, sessionKey, runId) is required",
+            message:
+              "host-authenticated per-turn identity (agentId, sessionKey, runId, authorized toolCallId) is required in params._meta",
           }),
         };
       }
@@ -899,34 +921,10 @@ export function createResearchAuthorityMcpServer(
         canonicalName === TOOL_RESEARCH_BACKTEST ? RESEARCH_BACKTEST_SCHEMA_DIGEST : PRICING_ANALYTICS_SCHEMA_DIGEST;
       const expectedVersion =
         canonicalName === TOOL_RESEARCH_BACKTEST ? RESEARCH_BACKTEST_TOOL_VERSION : PRICING_ANALYTICS_TOOL_VERSION;
-      const toolCallId = nextCallId();
 
       try {
-        const authRes = await postBroker(
-          "authorize",
-          {
-            tool: canonicalName,
-            params: args,
-            agent_id: agentId,
-            session_key: sessionKey,
-            run_id: runId,
-            tool_call_id: toolCallId,
-          },
-          authorizeTimeoutMs,
-        );
-        if (authRes.status !== 200 || authRes.body["allowed"] !== true) {
-          return {
-            jsonrpc: "2.0",
-            id,
-            result: makeToolErrorResult({
-              error: String(authRes.body["error"] ?? "refused"),
-              status_code: authRes.status,
-              reason: String(authRes.body["reason"] ?? `http_${authRes.status}`),
-              message: String(authRes.body["message"] ?? ""),
-            }),
-          };
-        }
-
+        // No self-authorization: the broker consumes the authorization the host's before_tool_call hook
+        // recorded for this exact toolCallId; without one /call refuses with call_not_authorized_by_hook.
         const callRes = await postBroker(
           "call",
           {
@@ -1074,11 +1072,7 @@ export async function probeResearchAuthorityMcp(
   config: ResearchAuthorityMcpConfig,
   options: { expectBacktestInvocable?: boolean; expectPricingInvocable?: boolean } = {},
 ): Promise<Json> {
-  const server = createResearchAuthorityMcpServer(config, {
-    agentId: "",
-    sessionKey: "",
-    runId: "",
-  });
+  const server = createResearchAuthorityMcpServer(config);
   const initResp = await server.handleMessage({
     jsonrpc: "2.0",
     id: 1,

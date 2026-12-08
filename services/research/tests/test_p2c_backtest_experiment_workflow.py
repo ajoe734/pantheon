@@ -420,11 +420,42 @@ def test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_bac
     assert out1["backtest_run_id"] != out2["backtest_run_id"]
 
 
+_OWNER_DIGEST = "sha256:" + "c" * 64
+
+
+def _owner_ok(_snapshot_id: str):
+    """Stub Source owner: confirms the manifest digest used by these tests."""
+    return _OWNER_DIGEST
+
+
+def _registry_for(spec: dict, *, state: str = "approved", tenant_id: str = "tenant-alpha"):
+    """Stub canonical StrategySpec registry entry (the only source of approval)."""
+    spec_id = spec["metadata"]["strategy_spec_id"]
+
+    def fetch(strategy_spec_id: str):
+        assert strategy_spec_id == spec_id
+        return {
+            "registry_id": spec_id,
+            "artifact_type": "strategy_spec",
+            "artifact_state": state,
+            "strategy_id": spec["strategy_id"],
+            "version": spec["spec_version"],
+            "checksum": strategy_spec_checksum(spec),
+            "approval_decision_id": "dec-spec-approve-001",
+            "approver": "Human/Ops",
+            "approved_at": "2026-12-01T08:00:00Z",
+            "metadata": {"tenant_id": tenant_id, "strategy_spec": spec},
+        }
+
+    return fetch
+
+
 def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_and_probe(tmp_path: Path) -> None:
     pytest.importorskip("vectorbt")
     module, server, thread, base_url = _start_real_research_server(tmp_path)
     try:
         authority = ResearchAuthorityHttpClient(base_url, actor_id="persona:persona-alpha")
+        as_of_ok = "2026-12-03T00:00:00Z"
         seed_store = StrategySpecSeedStore(path=tmp_path / "seeds.jsonl")
         dataset = _governed_tw_dataset()
 
@@ -438,6 +469,8 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
                 strategy_params={"short_window": 5, "long_window": 18},
                 snapshot_id="gmd-twse-20261201-exp",
                 dataset_manifest_digest="sha256:" + "c" * 64,
+                as_of=as_of_ok,
+                snapshot_verifier=_owner_ok,
                 seed_store=seed_store,
                 seed=42,
             )
@@ -461,6 +494,10 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
                     tenant_id="tenant-alpha",
                     persona_id="persona-alpha",
                     strategy_spec=draft_spec,
+                    strategy_spec_id=draft_spec["metadata"]["strategy_spec_id"],
+                    registry_fetch=_registry_for(draft_spec, state="draft"),
+                    snapshot_verifier=_owner_ok,
+                    as_of=as_of_ok,
                     expected_checksum=strategy_spec_checksum(draft_spec),
                     approval_decision_id="dec-spec-approve-001",
                     approver="Human/Ops",
@@ -474,6 +511,8 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
 
             # Mutation directive MUST be refused fail-closed.
             approved_spec = _strategy_spec_dict(lifecycle_state="approved")
+            approved_spec["metadata"]["backtest_params"] = {"short_window": 5, "long_window": 18}
+            registry = _registry_for(approved_spec)
             approved_checksum = strategy_spec_checksum(approved_spec)
             with pytest.raises(PersonaResearchWorkflowError) as exc_mut:
                 run_formal_experiment_workflow(
@@ -481,6 +520,10 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
                     tenant_id="tenant-alpha",
                     persona_id="persona-alpha",
                     strategy_spec=approved_spec,
+                strategy_spec_id=approved_spec["metadata"]["strategy_spec_id"],
+                registry_fetch=registry,
+                snapshot_verifier=_owner_ok,
+                as_of=as_of_ok,
                     expected_checksum=approved_checksum,
                     approval_decision_id="dec-spec-approve-001",
                     approver="Human/Ops",
@@ -499,6 +542,10 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
                 tenant_id="tenant-alpha",
                 persona_id="persona-alpha",
                 strategy_spec=approved_spec,
+                strategy_spec_id=approved_spec["metadata"]["strategy_spec_id"],
+                registry_fetch=registry,
+                snapshot_verifier=_owner_ok,
+                as_of=as_of_ok,
                 expected_checksum=approved_checksum,
                 approval_decision_id="dec-spec-approve-001",
                 approver="Human/Ops",
@@ -527,6 +574,10 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
                 tenant_id="tenant-alpha",
                 persona_id="persona-alpha",
                 strategy_spec=approved_spec,
+                strategy_spec_id=approved_spec["metadata"]["strategy_spec_id"],
+                registry_fetch=registry,
+                snapshot_verifier=_owner_ok,
+                as_of=as_of_ok,
                 expected_checksum=approved_checksum,
                 approval_decision_id="dec-spec-approve-001",
                 approver="Human/Ops",
@@ -705,3 +756,221 @@ def test_research_store_caps_records_and_prunes_oldest_terminal(tmp_path) -> Non
     task_ids = {t["task_id"] for t in store.list_tasks()}
     assert len(task_ids) == 3 and "t-active" in task_ids and "t5" in task_ids
     assert {a["artifact_id"] for a in store.list_artifacts()} == {"a3", "a4", "a5"}
+
+
+# ---------------------------------------------------------------------------
+# R2: persona-supplied authority is never trusted (P2-C / DEV-B / P3-A residual)
+# ---------------------------------------------------------------------------
+
+
+def _formal_kwargs(spec: dict, **over):
+    kw = dict(
+        authority=None,
+        tenant_id="tenant-alpha",
+        persona_id="persona-alpha",
+        strategy_spec=spec,
+        strategy_spec_id=spec["metadata"]["strategy_spec_id"],
+        expected_checksum=strategy_spec_checksum(spec),
+        approval_decision_id="dec-spec-approve-001",
+        approver="Human/Ops",
+        approved_at="2026-12-01T08:00:00Z",
+        dataset={"dataset_id": "x"},
+        snapshot_id="gmd-twse-20261201-exp",
+        dataset_manifest_digest=_OWNER_DIGEST,
+        as_of="2026-12-03T00:00:00Z",
+        registry_fetch=_registry_for(spec),
+        snapshot_verifier=_owner_ok,
+    )
+    kw.update(over)
+    return kw
+
+
+def test_r2_forged_inline_approved_spec_is_refused_when_registry_has_no_such_spec() -> None:
+    forged = _strategy_spec_dict(lifecycle_state="approved")
+
+    def not_found(_sid):
+        raise PersonaResearchWorkflowError("strategy_spec_not_approved", "not in registry", status_code=403)
+
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(forged, registry_fetch=not_found))
+    assert exc.value.reason == "strategy_spec_not_approved"
+
+
+def test_r2_self_signed_checksum_and_decision_must_match_registry_and_do_not_leak() -> None:
+    spec = _strategy_spec_dict(lifecycle_state="approved")
+    registry_checksum = strategy_spec_checksum(spec)
+    for field, value in (
+        ("expected_checksum", "sha256:" + "f" * 64),
+        ("approval_decision_id", "dec-forged-999"),
+        ("approver", "self"),
+        ("approved_at", "2026-12-02T00:00:00Z"),
+    ):
+        with pytest.raises(PersonaResearchWorkflowError) as exc:
+            run_formal_experiment_workflow(**_formal_kwargs(spec, **{field: value}))
+        assert exc.value.reason == "strategy_spec_registry_mismatch"
+        assert registry_checksum not in str(exc.value)
+    # a modified inline spec (different from the registry's) is refused too
+    tampered = {**spec, "title": "tampered"}
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, strategy_spec=tampered))
+    assert exc.value.reason == "strategy_spec_registry_mismatch"
+
+
+def test_r2_checksum_mismatch_refusal_does_not_leak_the_computed_digest() -> None:
+    spec = _strategy_spec_dict(lifecycle_state="approved")
+    real = strategy_spec_checksum(spec)
+    from services.research.strategy_spec.models import (
+        ApprovedStrategySpecVerificationError,
+        verify_approved_immutable_strategy_spec,
+    )
+
+    with pytest.raises(ApprovedStrategySpecVerificationError) as exc:
+        verify_approved_immutable_strategy_spec(
+            spec,
+            expected_checksum="sha256:" + "0" * 64,
+            approval_decision_id="dec-spec-approve-001",
+            approver="Human/Ops",
+            approved_at="2026-12-01T08:00:00Z",
+        )
+    assert real not in str(exc.value)
+
+
+def test_r2_other_tenant_or_unapproved_registry_entry_is_refused() -> None:
+    spec = _strategy_spec_dict(lifecycle_state="approved")
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, registry_fetch=_registry_for(spec, tenant_id="tenant-beta")))
+    assert exc.value.reason == "strategy_spec_not_approved"
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, registry_fetch=_registry_for(spec, state="draft")))
+    assert exc.value.reason == "strategy_spec_not_approved"
+
+
+def test_r2_snapshot_digest_and_as_of_are_verified_with_the_source_owner() -> None:
+    spec = _strategy_spec_dict(lifecycle_state="approved")
+    cases = (
+        ({"dataset_manifest_digest": "sha256:" + "d" * 64}, "governed_snapshot_mismatch"),
+        ({"as_of": "2999-01-01T00:00:00Z"}, "as_of_in_future"),
+        ({"as_of": None}, "governed_snapshot_required"),
+        ({"snapshot_id": None, "dataset_manifest_digest": None}, "governed_snapshot_required"),
+    )
+    for over, reason in cases:
+        with pytest.raises(PersonaResearchWorkflowError) as exc:
+            run_formal_experiment_workflow(**_formal_kwargs(spec, **over))
+        assert exc.value.reason == reason, (over, exc.value.reason)
+
+    def boom(_sid):
+        raise RuntimeError("owner down")
+
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, snapshot_verifier=boom))
+    assert exc.value.reason == "governed_snapshot_unverifiable"
+    # exploratory path verifies as well (market_snapshot labels are not trusted)
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_exploratory_hypothesis_workflow(
+            hypothesis="h", tenant_id="tenant-alpha", persona_id="persona-alpha", dataset={"dataset_id": "x"},
+            snapshot_id="gmd-twse-20261201-exp", dataset_manifest_digest="sha256:" + "d" * 64,
+            as_of="2026-12-03T00:00:00Z", snapshot_verifier=_owner_ok,
+        )
+    assert exc.value.reason == "governed_snapshot_mismatch"
+
+
+def test_r2_persona_params_outside_the_approved_spec_are_refused() -> None:
+    spec = _strategy_spec_dict(lifecycle_state="approved")
+    dataset = _governed_tw_dataset()
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, dataset=dataset, strategy_params={"short_window": 2, "long_window": 9}))
+    assert exc.value.reason == "strategy_params_not_in_approved_spec"
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, dataset=dataset, asset_class="etf"))
+    assert exc.value.reason == "strategy_spec_scope_mismatch"
+    outside = _governed_tw_dataset()
+    for rec in outside["records"]:
+        rec["instrument"] = rec["instrument"].replace("2317", "2454")
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, dataset=outside))
+    assert exc.value.reason == "symbol_scope_denied"
+    # A dataset carrying an extra, unapproved symbol next to the approved ones is also denied (superset bypass).
+    superset = _governed_tw_dataset()
+    extra = [dict(r, instrument="9999.TWSE") for r in superset["records"] if r["instrument"].startswith("2330")]
+    superset["records"] = list(superset["records"]) + extra
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, dataset=superset))
+    assert exc.value.reason == "symbol_scope_denied"
+
+
+def test_r2_is_oos_split_is_a_shared_session_boundary_across_instruments() -> None:
+    pytest.importorskip("vectorbt")
+    ds = _governed_tw_dataset(num_bars=100)
+    # 2317 starts 25 sessions later than 2330 -> unequal bar counts
+    first_late = (date(2025, 1, 2) + timedelta(days=25)).isoformat()
+    ds["records"] = [r for r in ds["records"] if not (r["instrument"] == "2317.TWSE" and r["date"] < first_late)]
+    calendar = sorted({r["date"] for r in ds["records"]})
+    expected_split = calendar[int(len(calendar) * 0.70)]
+    with mock.patch.dict(os.environ, {"PANTHEON_VECTORBT_BACKEND": "real"}):
+        from services.research.vectorbt.adapter.vectorbt_adapter import run_governed_persona_backtest
+
+        res = run_governed_persona_backtest(
+            ds, strategy_params={"short_window": 3, "long_window": 9}, snapshot_id="gmd-twse-20261201-exp",
+            dataset_manifest_digest=_OWNER_DIGEST, seed=1,
+        )
+    assert res["out_of_sample"]["start_date"] == expected_split
+    assert res["in_sample"]["end_date"] < expected_split
+
+
+def test_r2_formal_retry_keys_ignore_caller_trace_and_persona_timestamps() -> None:
+    import inspect
+
+    src = inspect.getsource(run_formal_experiment_workflow)
+    assert "trace_id or" not in src and "idempotency_key or" not in src
+    assert 'eff_trace = f"trace-formal-{task_hash}"' in src
+    assert "task_created_at = proof.approved_at" in src
+
+
+def test_r2_measurement_preview_never_claims_readback_before_it_exists() -> None:
+    import inspect
+
+    src = inspect.getsource(run_formal_experiment_workflow)
+    preview = src.split("run_measurement_preview = _build_research_owner_measurement(")[1].split("assessed_by")[0]
+    assert "independent_readback_ok=False" in preview and "independent_readback_ok=True" not in preview
+
+
+def _exploratory_kwargs(dataset, seed_store, **over):
+    kw = dict(
+        hypothesis="TWSE 2330/2317 short-horizon momentum beats costs out-of-sample.",
+        tenant_id="tenant-alpha", persona_id="persona-alpha", dataset=dataset,
+        strategy_params={"short_window": 5, "long_window": 18},
+        snapshot_id="gmd-twse-20261201-exp", dataset_manifest_digest="sha256:" + "c" * 64,
+        as_of="2026-12-03T00:00:00Z", snapshot_verifier=_owner_ok, seed_store=seed_store, seed=42,
+    )
+    kw.update(over)
+    return kw
+
+
+def test_r2_exploratory_seed_replay_is_idempotent_through_seed_materialization(tmp_path: Path) -> None:
+    pytest.importorskip("vectorbt")
+    store = StrategySpecSeedStore(path=tmp_path / "seeds.jsonl")
+    with mock.patch.dict(os.environ, {"PANTHEON_VECTORBT_BACKEND": "real"}):
+        first = run_exploratory_hypothesis_workflow(**_exploratory_kwargs(_governed_tw_dataset(), store))
+        second = run_exploratory_hypothesis_workflow(**_exploratory_kwargs(_governed_tw_dataset(), store))
+    assert first["seed_readback"]["seed_id"] == second["seed_readback"]["seed_id"]
+    assert len(store.list_all()) == 1
+
+
+def test_r2_exploratory_seed_is_screened_by_store_negative_memory(tmp_path: Path) -> None:
+    pytest.importorskip("vectorbt")
+
+    class _NegStore(StrategySpecSeedStore):
+        def list_negative_memory_records(self):
+            return [{
+                "experiment_run_id": "exp-failed-momentum", "status": "failed",
+                "title": "Failed TWSE 2330/2317 short-horizon momentum experiment",
+                "summary": "TWSE 2330/2317 short-horizon momentum beats costs out-of-sample failed.",
+                "asset_class": ["equity"], "market_scope": ["TWSE"],
+                "failure_reason": "Lookahead bias and unstable OOS drawdown.",
+            }]
+
+    store = _NegStore(path=tmp_path / "seeds.jsonl")
+    with mock.patch.dict(os.environ, {"PANTHEON_VECTORBT_BACKEND": "real"}):
+        with pytest.raises(PersonaResearchWorkflowError) as exc:
+            run_exploratory_hypothesis_workflow(**_exploratory_kwargs(_governed_tw_dataset(), store))
+    assert exc.value.reason == "exploratory_seed_rejected"

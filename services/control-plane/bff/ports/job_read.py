@@ -27,11 +27,13 @@ reached so the caller can return HTTP 503, never a silent 404.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
 import urllib.error
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from contextvars import copy_context
 from dataclasses import dataclass, field
@@ -191,6 +193,29 @@ def _default_http_get(url: str) -> Tuple[bool, Any]:
         return False, None
     try:
         tenant_id = bound_tenant({}, tenant_id=selected_tenant.get(), auth_token=caller_token)
+        # The research worker gateway authenticates internal callers with its own service token
+        # (fail-closed) and takes the tenant from the verified BFF binding; the end-user token
+        # is never valid there.
+        if "/api/research-worker-gateway/" in url:
+            service_token = (os.getenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN") or "").strip()
+            if not service_token:
+                log.warning("job source GET %s failed: gateway service token not configured", url)
+                return False, None
+            # The service token is opaque (no tenant claims), so the verified BFF tenant binding
+            # is forwarded explicitly instead of being re-derived from the token.
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/json",
+                    "X-Pantheon-Service": "control-plane-bff",
+                    "X-Pantheon-Tenant-Id": tenant_id,
+                    "Authorization": f"Bearer {service_token}",
+                },
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=_timeout_seconds()) as resp:
+                raw = resp.read()
+                return True, (json.loads(raw.decode("utf-8")) if raw else None)
         _, _, body = http_request_json_with_headers(
             url,
             method="GET",

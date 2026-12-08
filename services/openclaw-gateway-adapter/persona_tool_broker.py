@@ -5411,6 +5411,7 @@ class PersonaToolBroker:
         agent: Mapping[str, Any],
         run: Mapping[str, Any],
         prefetched_owner_data: Optional[Mapping[str, Any]],
+        allowed_behaviors: frozenset[str] = frozenset({"read_only"}),
     ) -> Dict[str, Any]:
         if not connector_enabled:
             raise BrokerRefusal(503, disabled_reason, f"{tool_name} connector is disabled")
@@ -5462,16 +5463,24 @@ class PersonaToolBroker:
                 raise BrokerRefusal(403, "owner_approval_required", "grant missing governance_decision_id")
             decision_id = agent_dec
 
+        behaviors: list[str] = []
         for src in (owner_pin, agent_grant):
             if not isinstance(src, Mapping):
                 continue
             rwb = str(src.get("read_write_behavior") or "read_only").strip().lower()
-            if rwb != "read_only":
+            if rwb not in allowed_behaviors:
                 raise BrokerRefusal(
                     403,
                     "read_only_violation",
-                    f"{tool_name} grant must be read_only, got {rwb}",
+                    f"{tool_name} grant must be one of {sorted(allowed_behaviors)}, got {rwb}",
                 )
+            behaviors.append(rwb)
+        # Narrowest wins: durable draft writes need BOTH the live owner pin and the agent grant to say so.
+        effective_behavior = (
+            "draft_write"
+            if owner_pin is not None and behaviors and all(b == "draft_write" for b in behaviors)
+            else "read_only"
+        )
 
         now_ts = self._clock()
         for src in (owner_pin, agent_grant):
@@ -5547,6 +5556,7 @@ class PersonaToolBroker:
             "governance_decision_id": decision_id,
             "entitled_scopes": sorted(effective_scopes),
             "profile_revision": effective_rev,
+            "read_write_behavior": effective_behavior,
         }
 
     def _verify_research_backtest_grant(
@@ -5569,6 +5579,7 @@ class PersonaToolBroker:
             agent=agent,
             run=run,
             prefetched_owner_data=prefetched_owner_data,
+            allowed_behaviors=frozenset({"read_only", "draft_write"}),
         )
 
     def _verify_pricing_analytics_grant(
@@ -5624,6 +5635,18 @@ class PersonaToolBroker:
                     "approval_decision_required",
                     "formal_experiment requires strategy_spec_checksum, approval_decision_id, approver, and approved_at",
                 )
+            if not str(args.strategy_spec_id or "").strip():
+                raise BrokerRefusal(
+                    403,
+                    "strategy_spec_not_approved",
+                    "formal_experiment requires the canonical registry strategy_spec_id; approval is verified there",
+                )
+            if grant.get("read_write_behavior") != "draft_write":
+                raise BrokerRefusal(
+                    403,
+                    "read_only_violation",
+                    "a read-only grant cannot authorize the durable ExperimentTask/Run/Artifact writes of a formal experiment",
+                )
 
         if self._research_backtest_call is None:
             raise BrokerRefusal(
@@ -5639,7 +5662,11 @@ class PersonaToolBroker:
 
         try:
             owner_resp = self._research_backtest_call(
-                arguments=args.model_dump(mode="python"),
+                arguments={
+                    **args.model_dump(mode="python"),
+                    # host-derived (never persona params): may the owner workflow persist a draft Seed?
+                    "_durable_write_authorized": grant.get("read_write_behavior") == "draft_write",
+                },
                 tenant_id=tenant_id,
                 persona_id=persona_id,
                 run_ref=str(run["run_ref"]),
@@ -5997,12 +6024,20 @@ class PersonaToolBroker:
             or str(agent.get("profile_revision") or "").strip()
             or "unknown"
         )
+        # Owner-verified authority: the approval must come from the live Persona owner pin (Governance
+        # decision), and the tenant the Source owner will enforce comes from the owner record, not from
+        # the same session value we are asking it to check (no tenant == tenant tautology).
+        owner_tenant = str(prefetched_owner_data.get("tenant_id") or "").strip()
+        if owner_tenant and owner_tenant != bound_tenant:
+            raise BrokerRefusal(403, "tenant_mismatch", "owner capability record tenant does not match run tenant")
         return {
             "tenant_id": bound_tenant,
             "persona_id": persona_id,
             "governance_decision_id": decision_id,
             "entitled_scopes": sorted(effective_scopes),
             "profile_revision": effective_rev,
+            "owner_approved": owner_pin is not None and bool(owner_dec),
+            "owner_tenant_id": owner_tenant or agent_tenant,
         }
 
     def _market_cursor_binding_digest(
@@ -6208,7 +6243,7 @@ class PersonaToolBroker:
                 instruments=args.instruments,
                 tenant_id=tenant_id,
                 entitled_scopes=entitled_scopes,
-                owner_approved=True,
+                owner_approved=grant.get("owner_approved") is True,
                 purpose=args.purpose,
                 start_date=args.start_date,
                 end_date=args.end_date,
@@ -6220,7 +6255,7 @@ class PersonaToolBroker:
                 adjustment_policy=args.adjustment_policy,
                 offset=offset,
                 limit=args.limit,
-                expected_tenant_id=tenant_id,
+                expected_tenant_id=str(grant.get("owner_tenant_id") or "").strip() or None,
                 trace_id=trace_id,
             )
         except MarketDataCallError:
@@ -7598,7 +7633,7 @@ def governed_research_backtest_call(config: BrokerConfig) -> ResearchBacktestCal
         try:
             if mode == "exploratory":
                 seed_store = None
-                if config.strategy_seed_store_path:
+                if config.strategy_seed_store_path and arguments.get("_durable_write_authorized") is True:
                     from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
 
                     seed_store = StrategySpecSeedStore(path=config.strategy_seed_store_path)

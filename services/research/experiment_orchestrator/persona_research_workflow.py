@@ -334,6 +334,152 @@ def _reject_mutation_fields(payload: Mapping[str, Any] | None) -> None:
             )
 
 
+def fetch_registry_strategy_spec_entry(strategy_spec_id: str, *, registry_url: str | None = None) -> Mapping[str, Any]:
+    """Read the canonical StrategySpec registry entry (the only source of an approval). Raises on any failure."""
+    import urllib.parse
+
+    from services.service_token_file import configured_service_token
+
+    canonical_id = str(strategy_spec_id or "").strip()
+    if not canonical_id:
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_id_required", "formal_experiment requires a canonical registry strategy_spec_id", status_code=403
+        )
+    base = (registry_url or os.getenv("PANTHEON_REGISTRY_URL") or "http://registry:8087").rstrip("/")
+    url = f"{base}/api/registry/strategy-specs/{urllib.parse.quote(canonical_id, safe='')}"
+    headers: dict[str, str] = {}
+    token = configured_service_token("ALPHA_REPLICATION_REGISTRY_SERVICE_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 - fixed internal registry URL
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise PersonaResearchWorkflowError(
+                "strategy_spec_not_approved", "StrategySpec is not in the canonical registry", status_code=403
+            ) from exc
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_registry_unavailable", f"registry readback failed: HTTP {exc.code}", status_code=503
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_registry_unavailable", "canonical StrategySpec registry is unreachable", status_code=503
+        ) from exc
+    entry = payload.get("entry") if isinstance(payload, Mapping) else None
+    if not isinstance(entry, Mapping):
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_registry_unavailable", "registry readback did not return an entry", status_code=503
+        )
+    return dict(entry)
+
+
+def _registry_approved_spec(
+    strategy_spec_id: str,
+    *,
+    tenant_id: str,
+    registry_fetch: Any,
+    claimed: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Resolve approval from the canonical registry; persona-supplied claims may only AGREE with it.
+
+    Refusals never echo the registry's (or a computed) checksum back to the caller.
+    """
+    entry = dict((registry_fetch or fetch_registry_strategy_spec_entry)(strategy_spec_id))
+    metadata = entry.get("metadata") if isinstance(entry.get("metadata"), Mapping) else {}
+    spec = metadata.get("strategy_spec") if isinstance(metadata.get("strategy_spec"), Mapping) else None
+    ok = (
+        entry.get("artifact_type") == "strategy_spec"
+        and entry.get("artifact_state") == "approved"
+        and str(entry.get("registry_id") or strategy_spec_id) == strategy_spec_id
+        and spec is not None
+        and str(metadata.get("tenant_id") or "").strip() == tenant_id
+    )
+    if not ok:
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_not_approved",
+            "StrategySpec is not an approved registry entry for this tenant",
+            status_code=403,
+        )
+    approval = {
+        "checksum": str(entry.get("checksum") or ""),
+        "approval_decision_id": str(entry.get("approval_decision_id") or ""),
+        "approver": str(entry.get("approver") or ""),
+        "approved_at": str(entry.get("approved_at") or ""),
+    }
+    for key, value in approval.items():
+        claim = str(claimed.get(key) or "").strip()
+        if claim and claim != value:
+            raise PersonaResearchWorkflowError(
+                "strategy_spec_registry_mismatch",
+                f"supplied {key} does not match the canonical StrategySpec registry",
+                status_code=403,
+            )
+    claimed_spec = claimed.get("strategy_spec")
+    if isinstance(claimed_spec, Mapping) and dict(claimed_spec) != dict(spec):
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_registry_mismatch",
+            "supplied strategy_spec does not match the canonical StrategySpec registry",
+            status_code=403,
+        )
+    return dict(spec), approval
+
+
+def verify_governed_snapshot_with_owner(
+    *,
+    snapshot_id: str | None,
+    dataset_manifest_digest: str | None,
+    as_of: str | None,
+    snapshot_verifier: Any = None,
+    now: datetime | None = None,
+) -> None:
+    """Check persona-cited snapshot identity against the canonical Source owner (never trust the label)."""
+    clean_snapshot = str(snapshot_id or "").strip()
+    clean_digest = str(dataset_manifest_digest or "").strip()
+    clean_as_of = str(as_of or "").strip()
+    if not (clean_snapshot and clean_digest and clean_as_of):
+        raise PersonaResearchWorkflowError(
+            "governed_snapshot_required",
+            "snapshot_id, dataset_manifest_digest and as_of are all required and are verified with the Source owner",
+            status_code=403,
+        )
+    try:
+        parsed = datetime.fromisoformat(clean_as_of.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise PersonaResearchWorkflowError("invalid_as_of", "as_of must be an ISO-8601 timestamp", status_code=422) from exc
+    if parsed.tzinfo is None:
+        raise PersonaResearchWorkflowError("invalid_as_of", "as_of must include a timezone", status_code=422)
+    if parsed > (now or datetime.now(timezone.utc)):
+        raise PersonaResearchWorkflowError("as_of_in_future", "as_of must not be later than now (look-ahead)", status_code=403)
+    parts = clean_snapshot.split("-")
+    if len(parts) == 5 and parts[0] == "gmd":
+        snapshot_day = "-".join(parts[1:4])
+        if parsed.astimezone(timezone.utc).date().isoformat() <= snapshot_day:
+            # settled reads only: as_of must fall after the snapshot's end day
+            raise PersonaResearchWorkflowError(
+                "as_of_precedes_snapshot", "as_of must be after the snapshot's settled end day", status_code=403
+            )
+    verifier = snapshot_verifier
+    if verifier is None:
+        def verifier(sid: str) -> str | None:  # type: ignore[misc]
+            from services.research.governed_market_dataset import snapshot_manifest_digest
+
+            return snapshot_manifest_digest(sid)
+    try:
+        owner_digest = verifier(clean_snapshot)
+    except Exception as exc:  # noqa: BLE001 - owner unreachable => fail closed
+        raise PersonaResearchWorkflowError(
+            "governed_snapshot_unverifiable", "Source owner could not verify the snapshot", status_code=503
+        ) from exc
+    if not owner_digest or owner_digest != clean_digest:
+        raise PersonaResearchWorkflowError(
+            "governed_snapshot_mismatch",
+            "snapshot_id/dataset_manifest_digest do not match the Source owner",
+            status_code=403,
+        )
+
+
 def run_exploratory_hypothesis_workflow(
     *,
     hypothesis: str,
@@ -354,6 +500,7 @@ def run_exploratory_hypothesis_workflow(
     seed_store: Any | None = None,
     trace_id: str | None = None,
     extra_directives: Mapping[str, Any] | None = None,
+    snapshot_verifier: Any = None,
 ) -> dict[str, Any]:
     """Execute a real exploratory vectorbt backtest and emit an exploratory EvidenceBundle + draft Seed.
 
@@ -372,6 +519,14 @@ def run_exploratory_hypothesis_workflow(
         )
     started_at = _utc_now()
     started_mono = time.monotonic()
+    verify_governed_snapshot_with_owner(
+        snapshot_id=snapshot_id or (market_snapshot or {}).get("snapshot_id") or (dataset or {}).get("snapshot_id"),
+        dataset_manifest_digest=dataset_manifest_digest
+        or (market_snapshot or {}).get("manifest_digest")
+        or (dataset or {}).get("dataset_manifest_digest"),
+        as_of=as_of or (market_snapshot or {}).get("as_of"),
+        snapshot_verifier=snapshot_verifier,
+    )
     try:
         backtest = run_governed_persona_backtest(
             dataset,
@@ -403,22 +558,81 @@ def run_exploratory_hypothesis_workflow(
         backtest["trace_id"] = str(trace_id)
 
     try:
+        # The replayed backtest has a fresh ephemeral run id but the same result digest, so the seed's
+        # bundle/source identity is keyed on the digest + snapshot (idempotent replay), never the run id.
+        _seed_identity = hashlib.sha256(
+            json.dumps(
+                [clean_tenant, clean_persona, backtest.get("result_digest"), (market_snapshot or {}).get('snapshot_id') or backtest.get('snapshot_id'), hypothesis],
+                sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:16]
         evidence_bundle, strategy_seed = build_exploratory_research_seed(
             hypothesis=hypothesis,
             tenant_id=clean_tenant,
             persona_id=clean_persona,
-            backtest_evidence=backtest,
+            backtest_evidence={**backtest, "backtest_run_id": f"bt-{_seed_identity}"},
             diagnostics_evidence=diagnostics_evidence,
             market_snapshot=market_snapshot,
             asset_class=(asset_class,),
             market_scope=(market,),
+            # Seeds go through the same negative-memory screen as every other seed path.
+            negative_memory_records=(
+                tuple(seed_store.list_negative_memory_records())
+                if seed_store is not None and hasattr(seed_store, "list_negative_memory_records")
+                else ()
+            ),
         )
     except StrategySpecSeedError as exc:
         raise PersonaResearchWorkflowError("exploratory_seed_rejected", str(exc), status_code=422) from exc
 
     seed_readback: dict[str, Any] | None = None
     if seed_store is not None:
-        seed_store.save(strategy_seed)
+        # Materialize through SeedMaterializationService: idempotent on the deterministic bundle id
+        # and screened against store negative memory, like every other seed path.
+        from services.source_ingestion.seed_materializer import SeedMaterializationError, SeedMaterializationService
+        from services.source_ingestion.strategy_seed_builder import StrategySpecSeedBuilder
+        from services.source_ingestion.strategy_seed_builder import StrategySpecSeed, StrategySpecSeedStatus
+
+        class _ExploratoryBuilder(StrategySpecSeedBuilder):
+            def build_seed(self, *args: Any, **kwargs: Any) -> Any:  # exploratory lineage, draft status
+                seed = super().build_seed(*args, **kwargs)
+                lineage = dict(seed.lineage)
+                promo = list(lineage.get("promotion_requires") or [])
+                if "seed_review_inbox" not in promo:
+                    promo.append("seed_review_inbox")
+                lineage.update(promotion_requires=promo, research_mode="exploratory", formal_experiment_allowed=False)
+                payload = seed.to_dict()
+                payload["lineage"] = lineage
+                payload["status"] = StrategySpecSeedStatus.DRAFT.value
+                return StrategySpecSeed.from_dict(payload)
+
+        bundle_meta = dict(evidence_bundle.metadata or {})
+        service = SeedMaterializationService(seed_store, created_by=clean_persona)
+        service._builder = _ExploratoryBuilder()
+        try:
+            materialized = service.materialize(
+                evidence_bundle,
+                requested_by=clean_persona,
+                created_at=evidence_bundle.created_at,
+                metadata={
+                    "tenant_id": clean_tenant,
+                    "persona_id": clean_persona,
+                    "research_mode": "exploratory",
+                    "formal_experiment_allowed": False,
+                    "review_inbox_target": "strategy_seed_review_inbox",
+                    "backtest_run_id": bundle_meta.get("backtest_run_id"),
+                    "backtest_result_digest": bundle_meta.get("backtest_result_digest"),
+                    "snapshot_id": bundle_meta.get("snapshot_id"),
+                    "dataset_manifest_digest": bundle_meta.get("dataset_manifest_digest"),
+                    "approval_mutated": False,
+                    "paper_pool_mutated": False,
+                    "runtime_binding_mutated": False,
+                    "orders_mutated": False,
+                },
+            )
+        except SeedMaterializationError as exc:
+            raise PersonaResearchWorkflowError("exploratory_seed_rejected", str(exc), status_code=422) from exc
+        strategy_seed = materialized.seed
         loaded = seed_store.get(strategy_seed.seed_id)
         if loaded is None or loaded.seed_id != strategy_seed.seed_id:
             raise PersonaResearchWorkflowError(
@@ -504,13 +718,15 @@ def run_formal_experiment_workflow(
     authority: ResearchAuthorityHttpClient,
     tenant_id: str,
     persona_id: str,
-    strategy_spec: StrategySpec | Mapping[str, Any],
-    expected_checksum: str,
-    approval_decision_id: str,
-    approver: str,
-    approved_at: str,
-    dataset: Mapping[str, Any],
     strategy_spec_id: str | None = None,
+    dataset: Mapping[str, Any],
+    strategy_spec: StrategySpec | Mapping[str, Any] | None = None,
+    expected_checksum: str | None = None,
+    approval_decision_id: str | None = None,
+    approver: str | None = None,
+    approved_at: str | None = None,
+    registry_fetch: Any = None,
+    snapshot_verifier: Any = None,
     strategy_artifact: Mapping[str, Any] | None = None,
     strategy_params: Mapping[str, Any] | None = None,
     snapshot_id: str | None = None,
@@ -529,6 +745,10 @@ def run_formal_experiment_workflow(
     """Execute a formal real vectorbt Experiment for an approved immutable StrategySpec.
 
     Fail-closed invariants:
+    - Resolves the approval from the canonical StrategySpec registry (strategy_spec_id); persona-supplied
+      spec/checksum/decision/approver/approved_at are claims that may only AGREE with the registry.
+    - Verifies the cited governed snapshot / manifest digest / as_of with the Source owner.
+    - Derives asset_class/market/instruments (and params when the spec declares them) from the approved spec.
     - Verifies StrategySpec lifecycle_state='approved', exact sha256 checksum,
       approval_decision_id, tenant, asset_class, market/venues before execution.
     - Runs real VectorbtBackend with prespecified IS/OOS, statutory Taiwan costs,
@@ -550,20 +770,103 @@ def run_formal_experiment_workflow(
     started_at = _utc_now()
     started_mono = time.monotonic()
 
+    clean_spec_id = str(strategy_spec_id or "").strip()
+    claimed_spec = strategy_spec.to_dict() if isinstance(strategy_spec, StrategySpec) else strategy_spec
+    registry_spec, registry_approval = _registry_approved_spec(
+        clean_spec_id,
+        tenant_id=clean_tenant,
+        registry_fetch=registry_fetch,
+        claimed={
+            "strategy_spec": claimed_spec,
+            "checksum": expected_checksum,
+            "approval_decision_id": approval_decision_id,
+            "approver": approver,
+            "approved_at": approved_at,
+        },
+    )
+    verify_governed_snapshot_with_owner(
+        snapshot_id=snapshot_id or (dataset or {}).get("snapshot_id"),
+        dataset_manifest_digest=dataset_manifest_digest or (dataset or {}).get("dataset_manifest_digest"),
+        as_of=as_of,
+        snapshot_verifier=snapshot_verifier,
+    )
+
     try:
         proof = verify_approved_immutable_strategy_spec(
-            strategy_spec,
-            expected_checksum=expected_checksum,
-            approval_decision_id=approval_decision_id,
-            approver=approver,
-            approved_at=approved_at,
-            strategy_spec_id=strategy_spec_id,
+            registry_spec,
+            expected_checksum=registry_approval["checksum"],
+            approval_decision_id=registry_approval["approval_decision_id"],
+            approver=registry_approval["approver"],
+            approved_at=registry_approval["approved_at"],
+            strategy_spec_id=clean_spec_id,
             expected_tenant_id=clean_tenant,
             allowed_asset_classes=ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES,
             allowed_venues=ALLOWED_GOVERNED_BACKTEST_MARKETS,
         )
     except ApprovedStrategySpecVerificationError as exc:
-        raise PersonaResearchWorkflowError(exc.reason, str(exc), status_code=403) from exc
+        raise PersonaResearchWorkflowError(exc.reason, "approved StrategySpec verification failed", status_code=403) from exc
+
+    # Backtest parameters derive from the approved spec, not from persona text.
+    spec_asset = [str(a).strip().lower() for a in proof.strategy_spec.market_scope.asset_classes if str(a).strip()]
+    spec_venues = [str(v).strip().upper() for v in proof.strategy_spec.market_scope.venues if str(v).strip()]
+    if len(spec_asset) != 1 or len(spec_venues) != 1:
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_scope_ambiguous",
+            "approved StrategySpec must declare exactly one asset class and one venue for a formal backtest",
+            status_code=403,
+        )
+    if str(asset_class or "").strip().lower() != spec_asset[0] or str(market or "").strip().upper() not in {spec_venues[0], "TW"}:
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_scope_mismatch", "asset_class/market must match the approved StrategySpec", status_code=403
+        )
+    asset_class = spec_asset[0]  # market already validated against the spec venue above
+    try:
+        from services.research.vectorbt.adapter.vectorbt_adapter import GovernedVectorbtInputAdapter
+
+        dataset_instruments = GovernedVectorbtInputAdapter().prepare(dataset).instruments
+    except Exception as exc:  # noqa: BLE001
+        raise PersonaResearchWorkflowError("invalid_dataset", "dataset failed governed input validation", status_code=422) from exc
+    try:
+        verify_approved_immutable_strategy_spec(
+            registry_spec,
+            expected_checksum=registry_approval["checksum"],
+            approval_decision_id=registry_approval["approval_decision_id"],
+            approver=registry_approval["approver"],
+            approved_at=registry_approval["approved_at"],
+            strategy_spec_id=clean_spec_id,
+            expected_tenant_id=clean_tenant,
+        )
+    except ApprovedStrategySpecVerificationError as exc:
+        raise PersonaResearchWorkflowError(exc.reason, "dataset instruments are outside the approved StrategySpec scope", status_code=403) from exc
+    # Dataset instruments must be a subset of the approved spec symbols (an extra unapproved symbol is denied).
+    from services.research.strategy_spec.models import _normalize_symbol_token
+
+    _ds_syms = {_normalize_symbol_token(s) for s in (dataset_instruments or ()) if str(s).strip()}
+    _spec_syms = {_normalize_symbol_token(s) for s in proof.strategy_spec.market_scope.symbols if str(s).strip()}
+    if not _ds_syms or not _ds_syms <= _spec_syms:
+        raise PersonaResearchWorkflowError(
+            "symbol_scope_denied", "dataset instruments are outside the approved StrategySpec scope", status_code=403
+        )
+    spec_meta = dict(proof.strategy_spec.metadata or {})
+    spec_params = spec_meta.get("backtest_params")
+    if isinstance(spec_params, Mapping):
+        if strategy_params and dict(strategy_params) != dict(spec_params):
+            raise PersonaResearchWorkflowError(
+                "strategy_params_not_in_approved_spec", "strategy_params differ from the approved StrategySpec", status_code=403
+            )
+        strategy_params = dict(spec_params)
+    elif strategy_params:
+        raise PersonaResearchWorkflowError(
+            "strategy_params_not_in_approved_spec",
+            "the approved StrategySpec declares no backtest_params; persona-supplied parameters are not accepted",
+            status_code=403,
+        )
+    spec_artifact = spec_meta.get("strategy_artifact")
+    if strategy_artifact is not None and dict(strategy_artifact) != dict(spec_artifact or {}):
+        raise PersonaResearchWorkflowError(
+            "strategy_params_not_in_approved_spec", "strategy_artifact differs from the approved StrategySpec", status_code=403
+        )
+    strategy_artifact = dict(spec_artifact) if isinstance(spec_artifact, Mapping) else None
 
     try:
         backtest = run_governed_persona_backtest(
@@ -593,13 +896,13 @@ def run_formal_experiment_workflow(
         raise PersonaResearchWorkflowError(exc.reason, str(exc), status_code=code) from exc
 
     now_iso = _utc_now()
-    eff_idem = str(
-        idempotency_key
-        or f"formal-exp:{clean_tenant}:{proof.strategy_spec_id}:{proof.checksum}:{backtest['input_digest']}"
-    )
+    # Retries must hit the same authority objects: idempotency / trace keys and the task timestamp are
+    # derived only from registry-approved facts + the verified input digest, never from caller random
+    # trace ids or persona-supplied keys/timestamps.
+    eff_idem = f"formal-exp:{clean_tenant}:{proof.strategy_spec_id}:{proof.checksum}:{backtest['input_digest']}"
     task_hash = hashlib.sha256(eff_idem.encode("utf-8")).hexdigest()[:16]
-    eff_trace = str(trace_id or f"trace-formal-{task_hash}")
-    task_created_at = proof.approved_at if idempotency_key else now_iso
+    eff_trace = f"trace-formal-{task_hash}"
+    task_created_at = proof.approved_at
     domain_task = ExperimentTask(
         task_id=f"etask-p2c-{task_hash}",
         tenant_id=clean_tenant,
@@ -671,7 +974,9 @@ def run_formal_experiment_workflow(
             rel_tol=GOVERNED_BACKTEST_REL_TOL,
             provenance_ok=True,
             pit_and_entitlement_ok=bool(proof.approval_decision_id and (backtest.get("snapshot_id") or backtest.get("dataset_manifest_digest"))),
-            independent_readback_ok=True,
+            # P3-A: this preview is persisted BEFORE any readback exists; it must not claim one.
+            independent_readback_ok=False,
+            independent_readback_reason="pending_independent_readback",
             sample_and_method_ok=True,
             evidence_refs=[
                 f"authority_task:{task_receipt.authority_task_id}",
@@ -693,6 +998,7 @@ def run_formal_experiment_workflow(
         "strategy_spec_checksum": proof.checksum,
         "snapshot_id": backtest["snapshot_id"],
         "dataset_manifest_digest": backtest["dataset_manifest_digest"],
+        "as_of": backtest.get("as_of"),
         "backtest_run_id": backtest["backtest_run_id"],
         "input_digest": backtest["input_digest"],
         "result_digest": backtest["result_digest"],
@@ -781,10 +1087,17 @@ def run_formal_experiment_workflow(
         (a for a in independent_artifacts if a.get("artifact_id") == artifact_receipt.authority_artifact_id),
         None,
     )
-    if matched_artifact is None or matched_artifact.get("checksum") != backtest["result_digest"]:
+    if (
+        matched_artifact is None
+        or matched_artifact.get("checksum") != backtest["result_digest"]
+        or str(independent_task.get("task_id") or "") != str(task_receipt.authority_task_id)
+        or str(independent_run.get("run_id") or "") != str(run_receipt.authority_run_id)
+        or str(independent_task.get("tenant_id") or clean_tenant) != clean_tenant
+        or str(independent_run.get("tenant_id") or clean_tenant) != clean_tenant
+    ):
         raise PersonaResearchWorkflowError(
             "result_unverified",
-            "independent GET readback failed to verify authoritative backtest artifact digest",
+            "independent GET readback failed to verify authoritative task/run/artifact",
             status_code=502,
         )
 
@@ -866,6 +1179,7 @@ def run_formal_experiment_workflow(
             provenance_ok=True,
             pit_and_entitlement_ok=bool(proof.approval_decision_id and (backtest.get("snapshot_id") or backtest.get("dataset_manifest_digest"))),
             independent_readback_ok=True,
+            independent_readback_reason="authority_task_run_artifact_readback_verified",
             sample_and_method_ok=True,
             evidence_refs=formal_refs,
             assessed_by="owner:research-experiment-authority",
@@ -917,7 +1231,7 @@ def verify_formal_experiment_replay(
             strategy_artifact=strategy_artifact,
             snapshot_id=snapshot_id or recorded_meta.get("snapshot_id"),
             dataset_manifest_digest=dataset_manifest_digest or recorded_meta.get("dataset_manifest_digest"),
-            as_of=as_of,
+            as_of=as_of or recorded_meta.get("as_of"),
             asset_class=asset_class,
             market=market,
             in_sample_fraction=in_sample_fraction,
