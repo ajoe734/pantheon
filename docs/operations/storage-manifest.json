@@ -2919,19 +2919,44 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "state file on the /data volume of the compose service",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_proof": {
+    "contains": "HOT_TERMINAL_WINDOW_DAYS = 45",
+    "file": "services/runtime_manager/runtime_binding.py"
+   },
+   "bound_status": "bounded",
+   "cap": "hot file = every non-terminal binding + terminal bindings retired within HOT_TERMINAL_WINDOW_DAYS = 45 days; about 4 live + a few dozen recent terminal records at ~9 KB each (hosted baseline 175 records / 1.86 MB before)",
+   "cleanup": "every save moves terminal bindings older than 45 days into the compact archive (archive written first, then .bak, then canonical: a record is never in neither file; a crash leaves it in both and load keeps the hot copy); startup removes the two 2026-10-02 *.pre-null-lineage-retire-20261002T161440Z copies via RuntimeBindingStore.cleanup_legacy_copies",
+   "growth_driver": "runtime-manager lifecycle writes (create, pause, resume, cutover, retire); each save rewrites hot file and .bak",
+   "growth_per_day": "about 1 replacement/day at hosted scale (168 retired over the observed window); steady-state size is bounded by the 45 day window, not by history",
    "kind": "compose_path",
    "name": "/data/runtime/runtime_bindings.json",
    "owner": "compose:runtime",
    "readers": [
-    "docker-compose.yml"
+    "docker-compose.yml",
+    "services/runtime_manager/runtime_binding.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "RUNTIME-BINDING-STORE-BOUND-20261203"
+  },
+  {
+   "bound_proof": {
+    "contains": "ARCHIVE_MAX_RECORDS = 5000",
+    "file": "services/runtime_manager/runtime_binding.py"
+   },
+   "bound_status": "bounded",
+   "cap": "ARCHIVE_MAX_RECORDS = 5000 records and ARCHIVE_MAX_BYTES = 4 MiB; compact record (required ids + status/effective_at/retired_at + metadata keys tenant_id, persona_id, runtime_id, capital_pool_id, deployment_mode, replacement_kind, replacement_parent_binding_id, replacement_binding_id) about 0.6 KB",
+   "cleanup": "when over cap, oldest-retired records are evicted, only for pools with no non-terminal and no hot binding (fully retired accounts); an active account's forward lineage is never truncated and lifecycle writes are never rejected at capacity",
+   "growth_driver": "written only inside a runtime-binding save that rotates a terminal binding older than 45 days; no new job or cadence",
+   "growth_per_day": "about 1 record/day (about 0.6 KB/day, about 220 KB/year); at hosted baseline 168 records is about 100 KB",
+   "kind": "jsonl",
+   "name": "runtime_bindings_archive.jsonl",
+   "owner": "compose:runtime (runtime-manager)",
+   "readers": [
+    "docker-compose.yml",
+    "services/runtime_manager/runtime_binding.py"
+   ],
+   "register_class": "RC3",
+   "task": "RUNTIME-BINDING-STORE-BOUND-20261203"
   },
   {
    "bound_status": "unbounded",

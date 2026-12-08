@@ -702,6 +702,23 @@ class EvolutionRedeployRequest:
 # Service
 # ---------------------------------------------------------------------------
 
+class _TelemetryStoreView:
+    """Store view for the retirement sweep: hot plus archived bindings.
+
+    Archived records accept only ``retirement_telemetry_*`` metadata patches,
+    so the sweep can ack an archived retirement and never re-emit it.
+    """
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def list_all(self) -> List[Any]:
+        return self._store.list_all() + self._store.list_archived()
+
+    def patch_metadata(self, binding_id: str, patch: Dict[str, Any]) -> Any:
+        return self._store.patch_metadata(binding_id, patch)
+
+
 class RuntimeManagerService:
     """
     Deployable service layer for RuntimeBinding write operations.
@@ -742,7 +759,7 @@ class RuntimeManagerService:
         _sender = retirement_telemetry_sender or _env_sender
         self._retirement_emitter = RetirementTelemetryEmitter(
             _sender,
-            store=self._store,
+            store=_TelemetryStoreView(self._store),
             lock=self._control_lock,
         )
         self._store.add_retirement_observer(self._retirement_emitter)
@@ -2942,11 +2959,15 @@ class RuntimeManagerService:
     def list_all(self) -> List[RuntimeBinding]:
         return self._store.list_all()
 
-    def list_by_pool(self, capital_pool_id: str) -> List[RuntimeBinding]:
-        return self._store.find_by_pool(capital_pool_id)
+    def list_by_pool(
+        self, capital_pool_id: str, *, include_archived: bool = False
+    ) -> List[RuntimeBinding]:
+        return self._store.find_by_pool(capital_pool_id, include_archived=include_archived)
 
     def get_active_for_pool(self, capital_pool_id: str) -> Optional[RuntimeBinding]:
         return self._store.get_active_for_pool(capital_pool_id)
 
-    def list_by_plan(self, plan_id: str) -> List[RuntimeBinding]:
-        return self._store.find_by_plan(plan_id)
+    def list_by_plan(
+        self, plan_id: str, *, include_archived: bool = False
+    ) -> List[RuntimeBinding]:
+        return self._store.find_by_plan(plan_id, include_archived=include_archived)
