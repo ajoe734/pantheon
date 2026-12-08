@@ -9,6 +9,8 @@
     "sweep": "request_id None: scan all engineering-eligible requests, check non-engineering requests hold no engineering_approval; newest approved live > reconciled rejection (pass) > only clean proposed/under_review (not_applicable, reason pending_governance_disposition, exit 77)",
     "explicit_request_id": "unchanged strict fail-closed"
   },
-  "verification": {"command": "pytest acceptance/test_persona_tool_probes.py -q", "result": "38 passed"},
+  "verification": {"command": "pytest acceptance/test_persona_tool_probes.py -q", "result": "42 passed"},
+  "reopen_fixes": ["pending requires decision_state in proposed/under_review (superseded/empty no longer skipped)", "pending request leaking engineering_approval/engineering_outcome fails closed in sweep", "approved choice no longer masks rejected/pending sibling anomalies", "non-engineering governance_decision_read_failed no longer dropped"],
+  "residual_out_of_scope": "services/persona/tool_capability_requests.py reconcile_lifecycle does not map decision_state decided + decision rejected",
   "hosted_claims": "none; source and focused tests only, not merged, deployed or accepted"
 }

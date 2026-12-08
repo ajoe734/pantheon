@@ -263,6 +263,44 @@ def test_deva_sweep_fails_closed_on_unreconciled_rejection_and_non_engineering_l
     assert leak["passed"] is False and any("non_engineering_gap_must_not_hold_engineering_approval" in f for f in leak["failures"])
 
 
+def test_deva_sweep_superseded_or_empty_state_is_not_pending_skip():
+    for st in ("superseded", ""):
+        report = _sweep([_row("r1", "d1")], {"d1": _gov("r1", "d1", state=st)})
+        assert report["passed"] is False and not report.get("not_applicable"), st
+
+
+def test_deva_sweep_pending_leaking_engineering_metadata_fails_closed():
+    grant = _sweep([_row("r1", "d1")], {"d1": _gov("r1", "d1", kind="engineering_approval")})
+    assert grant["passed"] is False and not grant.get("not_applicable")
+    outcome = _sweep([_row("r1", "d1", summary=OUT)], {"d1": _gov("r1", "d1")})
+    assert outcome["passed"] is False and not outcome.get("not_applicable")
+
+
+def test_deva_sweep_approved_does_not_mask_bad_rejected_sibling():
+    rows = [_row("r1", "d1", status="approved", created="2026-12-05", summary=OUT),
+            _row("r2", "d2", status="rejected", created="2026-12-04", summary=OUT, profile_changed=True),
+            _row("r3", "d3", status="proposed", created="2026-12-03")]
+    govs = {"d1": _gov("r1", "d1", state="decided", decision="approved", kind="engineering_approval"),
+            "d2": _gov("r2", "d2", state="decided", decision="rejected", kind="engineering_approval"),
+            "d3": _gov("r3", "d3")}
+    report = _sweep(rows, govs)
+    assert report["passed"] is False
+    assert any("rejected_request_must_not_mutate_persona_profile:r2" in f for f in report["failures"])
+    assert any("rejected_request_leaks_engineering_outcome:r2" in f for f in report["failures"])
+
+
+def test_deva_sweep_non_engineering_governance_read_failure_fails_closed():
+    rows = [_row("r1", "d1"), _row("r2", "d2", gap="existing_tool_permission")]
+    listed = _routes({f"/api/personas/{P}/tool-capability-requests": {"requests": rows}})
+
+    def gov(path):
+        if path.endswith("d2"):
+            raise RuntimeError("boom")
+        return _gov("r1", "d1")
+    report = verify_tool_gap_intake_http(persona_get=listed, governance_get=gov, tenant_id=T, persona_id=P)
+    assert report["passed"] is False and any("governance_decision_read_failed" in f for f in report["failures"])
+
+
 def test_deva_explicit_request_id_pending_stays_strict():
     report = _deva(state="proposed", decision=None, status="proposed")
     assert report["passed"] is False and "engineering_gap_not_approved_by_governance" in report["failures"]

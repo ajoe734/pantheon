@@ -37,7 +37,7 @@ def governance_disposition(req: Mapping[str, Any], gov: Mapping[str, Any]) -> st
             return "approved"
         if decision == "rejected":
             return "rejected"
-    if (not revoked and state != "decided" and not decision
+    if (not revoked and state in PENDING_REQUEST_STATES and not decision
             and str(req.get("status") or "") in PENDING_REQUEST_STATES):
         return "pending"
     return "other"
@@ -126,6 +126,11 @@ def _verify_request(req: Mapping[str, Any], *, governance_get: Callable[[str], d
     admission = admission_failures(req, gov, eligible=eligible)
     if sweep and disposition == "pending":  # awaiting the operator: honest skip, not a failure (explicit mode stays strict)
         admission = [f for f in admission if f != "engineering_gap_not_approved_by_governance"]
+        # a pending request must be clean: any leaked engineering approval/outcome is an anomaly, not a skip
+        if _grant_kind(gov) == "engineering_approval":
+            admission.append("pending_request_leaks_engineering_approval")
+        if "engineering_outcome=" in str(req.get("persona_summary") or ""):
+            admission.append("pending_request_leaks_engineering_outcome")
     failures.extend(admission)
     if eligible and not failures:
         # The persona must be able to read the engineering outcome back from its own owner record.
@@ -180,7 +185,8 @@ def verify_tool_gap_intake_http(
             scratch: dict[str, Any] = {}
             fails, _ = _verify_request(r, governance_get=governance_get, tenant_id=tenant_id, persona_id=persona_id,
                                        report=scratch)
-            failures.extend(f"{f}:{r.get('request_id')}" for f in fails if "engineering" in f)
+            failures.extend(f"{f}:{r.get('request_id')}" for f in fails
+                            if "engineering" in f or f.startswith("governance_decision_read_failed"))
     if not eligible_rows:
         if failures:
             return report
@@ -193,10 +199,12 @@ def verify_tool_gap_intake_http(
                                       report=scratch, sweep=True)
         results.append((r, fails, disp, scratch))
     chosen = next((x for x in results if x[2] == "approved"), None)
+    for r, fails, disp, _s in results:
+        # an anomalous request (leak, mismatch, revoked, unreconciled rejection) fails closed; an approved choice
+        # must not mask a rejected/pending sibling's anomalies (older dead/approved history stays tolerated)
+        if fails and (chosen is None or (disp in ("rejected", "pending") and r is not chosen[0])):
+            failures.extend(f"{f}:{r.get('request_id')}" for f in fails)
     if chosen is None:
-        for r, fails, disp, _s in results:
-            if fails:  # an anomalous request (leak, mismatch, revoked, unreconciled rejection) fails closed
-                failures.extend(f"{f}:{r.get('request_id')}" for f in fails)
         if failures:
             return report
         chosen = next((x for x in results if x[2] == "rejected"), None)
