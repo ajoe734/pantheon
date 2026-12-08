@@ -16,7 +16,7 @@
 ## GitHub 證據與重跑入口
 
 - [後端與共用證據、重跑限制及檔案清單](./verification_2026-12-08/README.md)
-- [前端與真瀏覽器證據](https://github.com/ajoe734/execute-plans/tree/task/AGORA-VIZ-AUDIT-EVIDENCE-FE-20261208/docs/verification/agora_2026-12-08)：依原 repo 歸屬放在 execute-plans。
+- [前端與真瀏覽器證據](https://github.com/ajoe734/execute-plans/tree/292445fa9d2054162e4069e8f773b939a81266b6/docs/verification/agora_2026-12-08)：依原 repo 歸屬放在 execute-plans。
 - 各 repo 的 `publication_manifest.json` 列出實際發布的檔案、原始 SHA256 與位元組數。歷史報告所述的完整 ZIP 是原交付封裝；本 PR 沒有把跨 repo 原始碼、依賴、資料庫 cluster 或產物 ZIP 複製進 Pantheon。
 - 本次增加報告、索引與證據，沒有宣告 SD 完成、產品修復、部署成功或 canonical review 通過。發布分支識別碼不等於已登錄的 TaskStore 工作項目。
 

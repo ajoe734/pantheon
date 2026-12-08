@@ -1,6 +1,6 @@
 # Agora 驗證證據：2026-12-08 固定快照
 
-[完整報告](../10_IMPLEMENTATION_VERIFICATION_2026-12-08.md)記錄實際觀察、正向對照與限制。本目錄保存後端與共用證據；[前端／瀏覽器證據](https://github.com/ajoe734/execute-plans/tree/task/AGORA-VIZ-AUDIT-EVIDENCE-FE-20261208/docs/verification/agora_2026-12-08)保留在 execute-plans。
+[完整報告](../10_IMPLEMENTATION_VERIFICATION_2026-12-08.md)記錄實際觀察、正向對照與限制。本目錄保存後端與共用證據；[前端／瀏覽器證據](https://github.com/ajoe734/execute-plans/tree/292445fa9d2054162e4069e8f773b939a81266b6/docs/verification/agora_2026-12-08)保留在 execute-plans。
 
 ## 來源與狀態
 

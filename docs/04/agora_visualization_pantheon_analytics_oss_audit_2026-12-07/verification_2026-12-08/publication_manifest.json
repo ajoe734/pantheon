@@ -335,13 +335,13 @@
   "publication_documents": [
     {
       "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/verification_2026-12-08/README.md",
-      "size_bytes": 5037,
-      "published_sha256": "21a1f5381e3a77550f32aaebc7d22960c54b7aed10f162b3e268351e636bfbe1"
+      "size_bytes": 5036,
+      "published_sha256": "9dfa0017b338beaa82b6c14bb5678c392045c48d0c68351a51d0f55967399144"
     },
     {
       "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/10_IMPLEMENTATION_VERIFICATION_2026-12-08.md",
-      "size_bytes": 33961,
-      "published_sha256": "dde1d74f3a4428b79a83d7bb40b9284c768485e89ac579cff0608e4f6eb5eb2f"
+      "size_bytes": 33960,
+      "published_sha256": "d220f05c9ae1cda0edef726d17b676eee4b9f109272c8cca88bc95f3efa78bcc"
     },
     {
       "published_path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/00_INDEX.md",
@@ -353,5 +353,11 @@
       "size_bytes": 7544,
       "published_sha256": "de5ba38ec100c89a53fbcf91557e42081424716ad7a138dbeefeba47b192a2f4"
     }
-  ]
+  ],
+  "companion_publication": {
+    "repository": "ajoe734/execute-plans",
+    "commit": "292445fa9d2054162e4069e8f773b939a81266b6",
+    "pull_request": "https://github.com/ajoe734/execute-plans/pull/1206",
+    "path": "docs/verification/agora_2026-12-08"
+  }
 }
