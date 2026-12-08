@@ -23,5 +23,6 @@
     "problem-register"
   ],
   "hosted_verification": "deferred to operator acceptance / chain owner 52a1dacf",
-  "inventory_fix": "bff_test_architecture_inventory.json layer for test_portfolio_book_flat_exposure.py changed unit -> application (valid layer)"
+  "inventory_fix": "bff_test_architecture_inventory.json layer for test_portfolio_book_flat_exposure.py changed unit -> application (valid layer)",
+  "ci_triage": "PR #8652 run 48123284459: Test sweep (shard 0) failed only on tests/test_cockpit_late_section_completion.py::test_other_caller_is_never_served_continued_value (_wait timeout, 'cockpit section read budget exhausted' late worker thread on loaded runner); file and code path untouched by this task; all other legs incl. test_portfolio_book_flat_exposure and test_cockpit_trading_overview passed. Treated as timing flake; resubmitted on a new head (branch already contains current dev)."
 }
