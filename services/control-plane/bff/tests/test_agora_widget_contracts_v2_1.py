@@ -243,7 +243,7 @@ def test_plugin_neg_chart_spec_not_declared(plugin_registry):
 def test_v1_registry_and_v20_reader_preserved():
     entries, checksum = wr.load_registry("widget_registry.v1")
     assert len(entries) == 42 and checksum.startswith("sha256:")
-    assert checksum == "sha256:" + wr._REGISTRY_SCHEMA_HASH
+    assert checksum == "sha256:" + wr._validate_widget_spec({})["schema_hash"]
     e = entries[FLOW]
     legacy = {
         "spec_version": "2.0", "widget_id": "w", "widget_type": FLOW, "data_source_id": e["allowed_data_sources"][0],

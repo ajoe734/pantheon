@@ -54,7 +54,6 @@ from .routes.common import (
     _DATA_AVAILABILITY_VALUES,
     _VIEW_ALLOWED_FIELDS,
     _WIDGET_ALLOWED_FIELDS,
-    _WINNER_BRANCH_VIEW_IDS,
     _workspace_scope,
     _record_visible_to_scope,
     _proposal_etag,
@@ -2146,6 +2145,16 @@ class TradingRoomService:
         if not isinstance(trading_room_ready, bool):
             self.validation_failed(["tradingRoomReady must be a boolean"], status_code=400)
 
+        strategy_lens = body.get("strategyLens", body.get("strategy_lens"))
+        if strategy_lens is not None and (not isinstance(strategy_lens, str) or not strategy_lens.strip()):
+            self.validation_failed(["strategyLens must be a non-empty string"], status_code=400)
+        installed_template = body.get("installedTemplate", body.get("installed_template"))
+        if installed_template is not None and not isinstance(installed_template, (dict, str)):
+            self.validation_failed(["installedTemplate must be an object or id string"], status_code=400)
+        recipient_bindings = body.get("recipientBindings", body.get("recipient_bindings")) or {}
+        if not isinstance(recipient_bindings, dict):
+            self.validation_failed(["recipientBindings must be an object"], status_code=400)
+
         now = self.utc_now()
         scope = _workspace_scope(identity)
         habit_keys, habit_statements = self._habit_refs_for_scope(scope, strategy_id)
@@ -2185,6 +2194,9 @@ class TradingRoomService:
             evidence_refs=evidence_refs,
             data_freshness=resolved_data_freshness,
             trading_room_ready=trading_room_ready,
+            strategy_lens=strategy_lens,
+            installed_template=installed_template,
+            recipient_bindings=recipient_bindings,
         )
         if generation.status != "completed" or generation.proposal is None:
             self.validation_failed(
@@ -2201,8 +2213,9 @@ class TradingRoomService:
             proposal["rationale"] = f"依據您的交易習慣（{habit_statements[0]}）：{proposal['rationale']}"
 
         errors: List[str] = []
-        if tuple(view["id"] for view in proposal["views"]) != _WINNER_BRANCH_VIEW_IDS:
-            errors.append("proposal must include the full V11 Winner Branch view set")
+        view_ids = [view.get("id") for view in proposal["views"]]
+        if not view_ids or len(set(view_ids)) != len(view_ids):
+            errors.append("proposal must include a non-empty, unique view set")
         for view_index, view in enumerate(proposal["views"]):
             errors.extend(_validate_view(view, now=now, path=f"views[{view_index}]"))
         if errors:

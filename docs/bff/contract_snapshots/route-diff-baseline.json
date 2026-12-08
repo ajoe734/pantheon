@@ -9,6 +9,27 @@
         "status": "implemented"
       },
       {
+        "family": "agora-core",
+        "key": "DELETE /bff/agora/library/assets/{param}",
+        "method": "DELETE",
+        "path": "/bff/agora/library/assets/{param}",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "DELETE /bff/agora/library/assets/{param}/grants/{param}",
+        "method": "DELETE",
+        "path": "/bff/agora/library/assets/{param}/grants/{param}",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "DELETE /bff/agora/library/collections/{param}",
+        "method": "DELETE",
+        "path": "/bff/agora/library/collections/{param}",
+        "status": "implemented"
+      },
+      {
         "family": "governance-runtime-risk-audit",
         "key": "DELETE /bff/confirm-tokens/{param}",
         "method": "DELETE",
@@ -1067,6 +1088,48 @@
       },
       {
         "family": "agora-core",
+        "key": "GET /bff/agora/library/assets/{param}",
+        "method": "GET",
+        "path": "/bff/agora/library/assets/{param}",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "GET /bff/agora/library/collections",
+        "method": "GET",
+        "path": "/bff/agora/library/collections",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "GET /bff/agora/library/installations",
+        "method": "GET",
+        "path": "/bff/agora/library/installations",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "GET /bff/agora/library/installations/{param}",
+        "method": "GET",
+        "path": "/bff/agora/library/installations/{param}",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "GET /bff/agora/library/releases/{param}",
+        "method": "GET",
+        "path": "/bff/agora/library/releases/{param}",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "GET /bff/agora/library/search",
+        "method": "GET",
+        "path": "/bff/agora/library/search",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
         "key": "GET /bff/agora/me",
         "method": "GET",
         "path": "/bff/agora/me",
@@ -1385,13 +1448,6 @@
         "key": "GET /bff/agora/trading-room/strategies/{param}/performance",
         "method": "GET",
         "path": "/bff/agora/trading-room/strategies/{param}/performance",
-        "status": "implemented"
-      },
-      {
-        "family": "agora-core",
-        "key": "GET /bff/agora/trading-room/strategies/{param}/workspace",
-        "method": "GET",
-        "path": "/bff/agora/trading-room/strategies/{param}/workspace",
         "status": "implemented"
       },
       {
@@ -1770,6 +1826,13 @@
         "key": "GET /bff/management/data-sources/catalog",
         "method": "GET",
         "path": "/bff/management/data-sources/catalog",
+        "status": "implemented"
+      },
+      {
+        "family": "management-console",
+        "key": "GET /bff/management/data-sources/summary",
+        "method": "GET",
+        "path": "/bff/management/data-sources/summary",
         "status": "implemented"
       },
       {
@@ -2678,6 +2741,20 @@
       },
       {
         "family": "agora-core",
+        "key": "PATCH /bff/agora/library/assets/{param}",
+        "method": "PATCH",
+        "path": "/bff/agora/library/assets/{param}",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "PATCH /bff/agora/library/collections/{param}",
+        "method": "PATCH",
+        "path": "/bff/agora/library/collections/{param}",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
         "key": "PATCH /bff/agora/servant/habits",
         "method": "PATCH",
         "path": "/bff/agora/servant/habits",
@@ -3066,6 +3143,132 @@
         "key": "POST /bff/agora/interactions{param}",
         "method": "POST",
         "path": "/bff/agora/interactions:recover",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/assets",
+        "method": "POST",
+        "path": "/bff/agora/library/assets",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/assets/{param}/export",
+        "method": "POST",
+        "path": "/bff/agora/library/assets/{param}/export",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/assets/{param}/publish-preview",
+        "method": "POST",
+        "path": "/bff/agora/library/assets/{param}/publish-preview",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/assets/{param}/releases",
+        "method": "POST",
+        "path": "/bff/agora/library/assets/{param}/releases",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/collections",
+        "method": "POST",
+        "path": "/bff/agora/library/collections",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/import",
+        "method": "POST",
+        "path": "/bff/agora/library/import",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/installations/apply",
+        "method": "POST",
+        "path": "/bff/agora/library/installations/apply",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/installations/preview",
+        "method": "POST",
+        "path": "/bff/agora/library/installations/preview",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/installations/{param}/rollback-apply",
+        "method": "POST",
+        "path": "/bff/agora/library/installations/{param}/rollback-apply",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/installations/{param}/rollback-preview",
+        "method": "POST",
+        "path": "/bff/agora/library/installations/{param}/rollback-preview",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/installations/{param}/uninstall-apply",
+        "method": "POST",
+        "path": "/bff/agora/library/installations/{param}/uninstall-apply",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/installations/{param}/uninstall-preview",
+        "method": "POST",
+        "path": "/bff/agora/library/installations/{param}/uninstall-preview",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/installations/{param}/upgrade-apply",
+        "method": "POST",
+        "path": "/bff/agora/library/installations/{param}/upgrade-apply",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/installations/{param}/upgrade-preview",
+        "method": "POST",
+        "path": "/bff/agora/library/installations/{param}/upgrade-preview",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/releases/{param}/deprecate",
+        "method": "POST",
+        "path": "/bff/agora/library/releases/{param}/deprecate",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/releases/{param}/export",
+        "method": "POST",
+        "path": "/bff/agora/library/releases/{param}/export",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/releases/{param}/revoke",
+        "method": "POST",
+        "path": "/bff/agora/library/releases/{param}/revoke",
+        "status": "implemented"
+      },
+      {
+        "family": "agora-core",
+        "key": "POST /bff/agora/library/releases/{param}/unlist",
+        "method": "POST",
+        "path": "/bff/agora/library/releases/{param}/unlist",
         "status": "implemented"
       },
       {
@@ -3965,6 +4168,13 @@
         "status": "implemented"
       },
       {
+        "family": "agora-core",
+        "key": "PUT /bff/agora/library/assets/{param}/grants",
+        "method": "PUT",
+        "path": "/bff/agora/library/assets/{param}/grants",
+        "status": "implemented"
+      },
+      {
         "family": "management-console",
         "key": "PUT /bff/management/data-sources/{param}/schedule",
         "method": "PUT",
@@ -4001,7 +4211,7 @@
   },
   "metadata": {
     "backend_manifest": "services/control-plane/bff/contract_snapshots/backend_routes_manifest.json",
-    "backend_snapshot_date": "2026-11-28",
+    "backend_snapshot_date": "2026-12-08",
     "frontend_manifest": "services/control-plane/bff/contract_snapshots/execute_plans_bff_routes.json",
     "frontend_snapshot_date": "2026-06-28",
     "generator": "scripts/bff_route_diff.py",
@@ -4023,17 +4233,17 @@
     "task_id": "BFF-CONSOL-026"
   },
   "summary": {
-    "backend_routes": 699,
-    "failure_count": 568,
+    "backend_routes": 729,
+    "failure_count": 598,
     "failures": {
-      "backend_missing_frontend": 567,
+      "backend_missing_frontend": 597,
       "duplicate_backend_keys": 0,
       "duplicate_frontend_keys": 0,
       "frontend_missing_backend": 0,
       "naming_mismatches": 1
     },
     "frontend_routes": 184,
-    "mode_failure_count": 568,
+    "mode_failure_count": 598,
     "status": "fail",
     "warning_count": 0,
     "warnings": {

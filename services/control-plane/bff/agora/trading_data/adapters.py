@@ -360,8 +360,9 @@ class RiskMetricsWidgetAdapter(BaseWidgetDataAdapter):
 class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
     """Adapter for signal_decision_queue widget type querying trading decision events."""
 
-    def __init__(self, data_provider: Optional[Any] = None) -> None:
+    def __init__(self, data_provider: Optional[Any] = None, trading_room_store: Optional[Any] = None) -> None:
         self._data_provider = data_provider
+        self._trading_room_store = trading_room_store
 
     @property
     def widget_type(self) -> str:
@@ -392,10 +393,15 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
             )
         else:
             try:
-                from ..trading_room.router import _get_store as _get_tr_store
-                tr_store = _get_tr_store()
+                tr_store = self._trading_room_store
+                if tr_store is None:
+                    raise RuntimeError("trading_room_store not wired")
                 strategy_id = request.params.get("strategy_id")
-                raw_events = tr_store.list_decision_events(strategy_id=strategy_id)
+                raw_events = tr_store.list_decision_events(
+                    scope={"tenant_id": request.tenant_id, "user_id": request.user_id},
+                    strategy_id=strategy_id,
+                    page_size=10_000,
+                )
                 events = raw_events.get("items", raw_events) if isinstance(raw_events, dict) else raw_events
                 data_as_of = now_str
             except Exception:
@@ -447,8 +453,9 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
 class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
     """Adapter for candidate_funnel widget type querying research candidate pools."""
 
-    def __init__(self, data_provider: Optional[Any] = None) -> None:
+    def __init__(self, data_provider: Optional[Any] = None, research_store: Optional[Any] = None) -> None:
         self._data_provider = data_provider
+        self._research_store = research_store
 
     @property
     def widget_type(self) -> str:
@@ -477,8 +484,9 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
             )
         else:
             try:
-                from ..research.router import _get_store as _get_res_store
-                res_store = _get_res_store()
+                res_store = self._research_store
+                if res_store is None:
+                    raise RuntimeError("research_store not wired")
                 strategy_id = request.params.get("strategy_id")
                 pools = res_store.list_candidate_pools(
                     user_id=request.user_id,
@@ -532,8 +540,9 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
 class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
     """Adapter for candidate_ranking_table widget type."""
 
-    def __init__(self, data_provider: Optional[Any] = None) -> None:
+    def __init__(self, data_provider: Optional[Any] = None, research_store: Optional[Any] = None) -> None:
         self._data_provider = data_provider
+        self._research_store = research_store
 
     @property
     def widget_type(self) -> str:
@@ -562,8 +571,9 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
             )
         else:
             try:
-                from ..research.router import _get_store as _get_res_store
-                res_store = _get_res_store()
+                res_store = self._research_store
+                if res_store is None:
+                    raise RuntimeError("research_store not wired")
                 strategy_id = request.params.get("strategy_id")
                 pools = res_store.list_candidate_pools(
                     user_id=request.user_id,
@@ -612,8 +622,9 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
 class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
     """Adapter for evidence_trace widget type."""
 
-    def __init__(self, data_provider: Optional[Any] = None) -> None:
+    def __init__(self, data_provider: Optional[Any] = None, research_store: Optional[Any] = None) -> None:
         self._data_provider = data_provider
+        self._research_store = research_store
 
     @property
     def widget_type(self) -> str:
@@ -642,8 +653,9 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
             )
         else:
             try:
-                from ..research.router import _get_store as _get_res_store
-                res_store = _get_res_store()
+                res_store = self._research_store
+                if res_store is None:
+                    raise RuntimeError("research_store not wired")
                 strategy_id = request.params.get("strategy_id")
                 plans = res_store.list_research_plans(
                     user_id=request.user_id,

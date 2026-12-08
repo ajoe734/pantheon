@@ -17,9 +17,7 @@ from pydantic import BaseModel, Field
 from ...widget_registry import (
     DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS,
     _FORBIDDEN_INTERACTIONS,
-    _REGISTRY_VERSION,
     _SENSITIVITY_RANK,
-    _WIDGET_REGISTRY,
     _validate_widget_spec as _validate_registry_widget_spec,
     load_registry,
     validate_widget_spec_any,
@@ -538,7 +536,7 @@ def _widget(
     registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
 ) -> Dict[str, Any]:
     registry_entries, _checksum = _load_pinned_widget_registry(registry_version)
-    entry = registry_entries.get(widget_type) or _WIDGET_REGISTRY.get(widget_type) or {}
+    entry = registry_entries.get(widget_type) or {}
     sensitivity = str(entry.get("sensitivity") or "user_private")
     return {
         "id": wid,
@@ -712,7 +710,9 @@ def _list_ready_strategy_projections(
     return projections
 
 
-def _to_registry_widget_spec(widget: Dict[str, Any], *, created_at: str) -> Dict[str, Any]:
+def _to_registry_widget_spec(
+    widget: Dict[str, Any], *, created_at: str, registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION
+) -> Dict[str, Any]:
     return {
         "spec_version": "2.0",
         "widget_id": widget.get("id"),
@@ -726,7 +726,7 @@ def _to_registry_widget_spec(widget: Dict[str, Any], *, created_at: str) -> Dict
         "interactions": widget.get("interactions") or [],
         "sensitivity": widget.get("sensitivity"),
         "can_export": False,
-        "registry_version": _REGISTRY_VERSION,
+        "registry_version": registry_version,
         "layout_constraints": {
             "min_w": (widget.get("minSize") or {}).get("width"),
             "min_h": (widget.get("minSize") or {}).get("height"),
@@ -846,7 +846,9 @@ def _validate_widget(
                 f"{path}: Widget sensitivity '{widget_sensitivity}' is lower than registry minimum '{entry_sensitivity}'"
             )
 
-    registry_result = validate_widget_spec_any(_to_registry_widget_spec(widget, created_at=now))
+    registry_result = validate_widget_spec_any(
+        _to_registry_widget_spec(widget, created_at=now, registry_version=registry_version)
+    )
     if not registry_result["valid"]:
         errors.extend(f"{path}: {item['message']}" for item in registry_result["errors"])
     return errors
