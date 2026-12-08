@@ -12,14 +12,9 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 # ── Widget registry ──────────────────────────────────────────────────────────
+# R6: no single-version globals; every validation resolves a pinned release via load_registry(version).
 
-_WIDGET_REGISTRY_PATH = os.path.normpath(os.path.join(
-    os.path.dirname(__file__),
-    "..", "..",
-    "specs", "agora", "widget_registry.v1.json",
-))
-
-_REGISTRY_VERSION = "widget_registry.v1"
+LEGACY_VALIDATION_REGISTRY_VERSION = "widget_registry.v1"
 
 _SENSITIVITY_RANK: Dict[str, int] = {
     "public_market": 0,
@@ -49,42 +44,34 @@ _VALID_LAYOUT_OPS = frozenset({
 })
 
 
-def _load_widget_registry() -> Tuple[Dict[str, Any], str]:
-    try:
-        with open(_WIDGET_REGISTRY_PATH) as f:
-            raw = f.read()
-        data = json.loads(raw)
-        registry = {entry["widget_type"]: entry for entry in data.get("entries", [])}
-        schema_hash = hashlib.sha256(raw.encode()).hexdigest()
-        return registry, schema_hash
-    except (OSError, json.JSONDecodeError):
-        return {}, ""
+def _pinned_registry(registry_version: str) -> Tuple[Dict[str, Any], str]:
+    """(entries, bare-hex schema hash) of an exact pinned release; KeyError if unknown."""
+    entries, checksum = load_registry(registry_version)
+    return entries, checksum.split(":", 1)[-1]
 
 
-_WIDGET_REGISTRY, _REGISTRY_SCHEMA_HASH = _load_widget_registry()
-
-
-def _validate_widget_spec(widget: dict) -> dict:
+def _validate_widget_spec(widget: dict, registry_version: str = LEGACY_VALIDATION_REGISTRY_VERSION) -> dict:
     """Validate a WidgetSpec v2 payload per A3 §7 rules."""
     errors: List[dict] = []
     warnings: List[dict] = []
 
     widget_type = widget.get("widget_type", "")
-    entry = _WIDGET_REGISTRY.get(widget_type)
+    registry, schema_hash = _pinned_registry(registry_version)
+    entry = registry.get(widget_type)
 
     # Rule 1: widgetType exists and status active
     if not entry:
         errors.append({
             "code": "WIDGET_TYPE_NOT_FOUND",
             "path": "widget_type",
-            "message": f"Widget type '{widget_type}' not found in widget_registry.v1",
+            "message": f"Widget type '{widget_type}' not found in {registry_version}",
         })
         return {
             "valid": False,
             "errors": errors,
             "warnings": warnings,
-            "registry_version": _REGISTRY_VERSION,
-            "schema_hash": _REGISTRY_SCHEMA_HASH,
+            "registry_version": registry_version,
+            "schema_hash": schema_hash,
         }
 
     if entry.get("status") != "active":
@@ -199,8 +186,8 @@ def _validate_widget_spec(widget: dict) -> dict:
         "valid": len(errors) == 0,
         "errors": errors,
         "warnings": warnings,
-        "registry_version": _REGISTRY_VERSION,
-        "schema_hash": _REGISTRY_SCHEMA_HASH,
+        "registry_version": registry_version,
+        "schema_hash": schema_hash,
     }
 
 
@@ -657,7 +644,17 @@ def validate_widget_spec_any(widget: Any) -> dict:
     if ver == "2.1":
         return validate_widget_spec_v21(widget)
     if ver == "2.0" or ver is None:
-        return _validate_widget_spec(widget if isinstance(widget, dict) else {})
+        spec = widget if isinstance(widget, dict) else {}
+        pinned = spec.get("registry_version") or LEGACY_VALIDATION_REGISTRY_VERSION
+        if pinned not in REGISTRY_RELEASE_FILES:
+            return {
+                "valid": False,
+                "errors": [_err("REGISTRY_VERSION_UNKNOWN", "registry_version", f"unknown registry_version {pinned!r}")],
+                "warnings": [],
+                "registry_version": None,
+                "schema_hash": None,
+            }
+        return _validate_widget_spec(spec, pinned)
     return {
         "valid": False,
         "errors": [_err("SPEC_VERSION_UNSUPPORTED", "spec_version", f"unsupported spec_version {ver!r}")],

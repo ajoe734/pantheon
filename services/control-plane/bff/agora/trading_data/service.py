@@ -31,6 +31,8 @@ class TradingDataService:
         self,
         registry: Optional[WidgetAdapterRegistry] = None,
         is_live_profile: Optional[bool] = None,
+        trading_room_store: Optional[Any] = None,
+        research_store: Optional[Any] = None,
     ) -> None:
         if registry is None:
             registry = WidgetAdapterRegistry()
@@ -38,10 +40,10 @@ class TradingDataService:
             registry.register(StrategyPerformanceWidgetAdapter())
             registry.register(AccountPositionsWidgetAdapter())
             registry.register(RiskMetricsWidgetAdapter())
-            registry.register(SignalDecisionQueueWidgetAdapter())
-            registry.register(CandidateFunnelWidgetAdapter())
-            registry.register(CandidateRankingWidgetAdapter())
-            registry.register(EvidenceTraceWidgetAdapter())
+            registry.register(SignalDecisionQueueWidgetAdapter(trading_room_store=trading_room_store))
+            registry.register(CandidateFunnelWidgetAdapter(research_store=research_store))
+            registry.register(CandidateRankingWidgetAdapter(research_store=research_store))
+            registry.register(EvidenceTraceWidgetAdapter(research_store=research_store))
             registry.register(FactorSeriesWidgetAdapter())
         self.registry = registry
 

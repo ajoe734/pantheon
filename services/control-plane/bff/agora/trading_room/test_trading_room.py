@@ -1457,7 +1457,7 @@ def test_workspace_view_and_widget_mutations_are_registry_validated():
         json={"viewId": "custom_evidence", "widgetSpec": bad_widget},
     )
     assert bad.status_code == 422, bad.text
-    assert "not found in widget_registry.v1" in bad.text
+    assert "not found in widget_registry.v2" in bad.text
     print("✅ workspace view/widget mutation: add routes and registry validation")
 
 
@@ -3047,3 +3047,44 @@ def test_wp3_proposal_generation_never_mutates_active_workspace_and_blocks_denie
     for src in ("market.ohlcv", "stats.cointegration", "stats.regime"):
         assert freshness[src]["wired"] is False
         assert freshness[src]["rowCount"] == 0
+
+
+def test_workspace_proposal_rejects_string_installed_template_with_400():
+    client = _client(make_trading_room_store())
+    resp = client.post(
+        "/bff/agora/strategies/strat-tpl-str-001/trading-room/proposals",
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-proposal-{uuid.uuid4()}"},
+        json={"strategyVersion": "V4", "installedTemplate": "tpl-123"},
+    )
+    assert resp.status_code == 400, resp.text
+
+
+def test_workspace_proposal_forwards_lens_template_and_bindings(monkeypatch):
+    import sys
+
+    from bff.agora.trading_room.service import TradingRoomService
+
+    svc_mod = sys.modules[TradingRoomService.__module__]
+    captured: dict = {}
+    real = svc_mod._generate_workspace_proposal
+
+    def spy(**kw):
+        captured.update(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(svc_mod, "_generate_workspace_proposal", spy)
+    client = _client(make_trading_room_store())
+    resp = client.post(
+        "/bff/agora/strategies/strat-fwd-001/trading-room/proposals",
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-proposal-{uuid.uuid4()}"},
+        json={
+            "strategyVersion": "V4",
+            "strategyLens": "risk",
+            "installedTemplate": {"template_id": "tpl-1"},
+            "recipientBindings": {"slot": "x"},
+        },
+    )
+    assert captured, resp.text
+    assert captured["strategy_lens"] == "risk"
+    assert captured["installed_template"] == {"template_id": "tpl-1"}
+    assert captured["recipient_bindings"] == {"slot": "x"}

@@ -230,11 +230,9 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
         }
 
     # ------------------------------------------------------------------
-    # GET /bff/agora/trading-room/strategies/{strategy_id}/workspace
     # GET /bff/agora/strategies/{strategy_id}/trading-room/workspace
     # ------------------------------------------------------------------
 
-    @router.get("/bff/agora/trading-room/strategies/{strategy_id}/workspace")
     @router.get("/bff/agora/strategies/{strategy_id}/trading-room/workspace")
     def get_strategy_workspace(
         strategy_id: str,
