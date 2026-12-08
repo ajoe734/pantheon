@@ -3035,6 +3035,13 @@
       "rationale": "Risk runtime classification and shared code capability catalog with real domain routers."
     },
     {
+      "file": "tests/test_portfolio_book_flat_exposure.py",
+      "layer": "unit",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Hosted-shape flat-book gross_exposure and negative-zero normalization tests on the shared ledger performance helper with zero main.py imports."
+    },
+    {
       "file": "tests/test_cockpit_trading_overview.py",
       "layer": "router",
       "imports_main": false,

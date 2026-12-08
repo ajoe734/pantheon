@@ -1587,3 +1587,7 @@ cache marker, not listed in `meta.last_good_sections` and not in
 labelling above. No overview response carries a section `staleness.last_known_at`
 later than its `snapshot_at`. Cost: one timestamp comparison per served
 last-good section; no new store, writer, job or thread.
+
+## Portfolio book flat exposure (BFF-PORTFOLIO-BOOK-FLAT-EXPOSURE-20261208)
+
+`GET /bff/management/portfolio-book` and the `capital_snapshot` section of `GET /bff/management/cockpit` share one ledger helper. Each persona row's `gross_exposure` equals the served `nav` minus the served `cash`, rounded to 6 decimals, so a flat book (nav equals cash) serves exactly `0.0` and never `-1e-06`. No money value served by this helper (`nav`, `cash`, `gross_exposure`, `pnl`, `unrealized_pnl`, `pnl_today`, and the summary `totalNav`, `totalCash`, `grossExposure`, `leverage`, `unrealizedPnl`, `pnlToday`, `total_pnl`) is served as negative zero; a computed `-0.0` is served as `0.0`. When every row is flat the summary `grossExposure` and `leverage` are `0.0`. A real exposure where nav and cash differ is unchanged; unavailable reasons and currency rules are unchanged. Gross exposure is not redefined from position market values.

@@ -1554,3 +1554,20 @@ def test_cockpit_today_and_trading_pulse_propagate_hold_action_unchanged_schema(
     assert pulse_by_pid[CHENGCHUAN["persona_id"]]["latest_outcome"]["action"] == "hold"
     assert pulse_by_pid[CHENGCHUAN["persona_id"]]["latest_outcome"]["reason_code"] == "target_session_not_reconciled_by_expiry"
     assert pulse_by_pid[QINGHE["persona_id"]]["latest_outcome"]["action"] == "sell"
+
+
+def test_served_portfolio_book_and_cockpit_text_has_no_negative_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BFF-PORTFOLIO-BOOK-FLAT-EXPOSURE-20261208: no negative-zero money value in served JSON text."""
+    import re
+
+    neg_zero = re.compile(r'"(?:gross_exposure|grossExposure|leverage|unrealized_pnl|unrealizedPnl|pnl_today|pnlToday|cash|nav|totalCash|totalNav)":\s*-0\.0\b')
+    store = _build_hosted_dev_store()
+    client = _build_client(monkeypatch, store)
+    for path in ("/bff/management/portfolio-book", "/bff/management/cockpit"):
+        resp = client.get(path, headers=OPERATOR_HEADERS)
+        assert resp.status_code == 200
+        assert not neg_zero.search(resp.text), path
+    pb = client.get("/bff/management/portfolio-book", headers=OPERATOR_HEADERS).json()["data"]
+    for row in pb["persona_breakdown"]:
+        if row["nav"] is not None and row["cash"] is not None:
+            assert row["gross_exposure"] == round(row["nav"] - row["cash"], 6)
