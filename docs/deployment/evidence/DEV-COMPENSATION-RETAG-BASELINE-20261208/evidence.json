@@ -1,0 +1,14 @@
+{
+  "task": "DEV-COMPENSATION-RETAG-BASELINE-20261208",
+  "state": "implemented_pending_hosted_acceptance",
+  "change": {
+    "record": "deploy_nonprod_vm.sh record_dev_compose_image_refs writes service|reference|image_id (running image, else pantheon-protect tag) into the run's release-artifacts baseline folder before the build",
+    "repoint": "repoint_dev_compose_image_refs re-tags each reference to its recorded image ID in the external RESTORE/VERIFY path (baseline target), rollback_dev_bff_on_failure, and the build-failure exit; logs old/new short IDs, names unrecoverable references (compose_image_retag_incomplete); tags only, removes nothing",
+    "storage_manifest": "compose-image-refs.txt registered in docs/operations/storage-manifest.json"
+  },
+  "tests": {
+    "new": "scripts/test_compensation_retag_baseline.py (5 passed: interrupted build, no-container reference via protect tag, partial switch, unrecoverable reference named, no-map noop, wiring/order)",
+    "existing": "test_compensation_restores_steady_services, test_dev_steady_state_rows, test_dev_release_artifact_retention pass; 6 failures in test_deploy_nonprod_artifact_restore and 16 in test_deploy_nonprod_vm (finmind, shared-helpers) fail identically on the unmodified script in this environment"
+  },
+  "hosted_acceptance": "pending: read-only check after the next Root that fails before its switch; register row stays open until then"
+}

@@ -9071,6 +9071,78 @@ COMPOSE_REF_PY
     || { echo "recreate on the baseline image failed"; return 1; }
 }
 
+# Per-run Compose image reference map (DEV-COMPENSATION-RETAG-BASELINE-20261208).
+# The steady baseline above lives in a mktemp file that a separate compensation
+# process cannot read, so the reference -> image ID map is also written into the
+# release-artifacts baseline folder of this run: one "service|reference|image_id"
+# line per expected steady service. Never prints resolved Compose config.
+dev_compose_image_refs_file() {
+  [[ -n "${PANTHEON_DEV_ARTIFACT_RUN_ID:-}" && -n "${PANTHEON_DEV_ARTIFACT_ATTEMPT:-}" && -n "${PANTHEON_DEV_ARTIFACT_CANDIDATE_ID:-}" ]] || return 1
+  printf '%s/baseline-%s-%s-%s/compose-image-refs.txt\n' \
+    "${PANTHEON_DEV_ARTIFACT_ROOT:-/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/release-artifacts}" \
+    "${PANTHEON_DEV_ARTIFACT_RUN_ID}" "${PANTHEON_DEV_ARTIFACT_ATTEMPT}" "${PANTHEON_DEV_ARTIFACT_CANDIDATE_ID}"
+}
+
+record_dev_compose_image_refs() {
+  local baseline="${1:-}" out compose_json
+  out="$(dev_compose_image_refs_file)" || { info "compose image reference map not recorded: no artifact identity"; return 0; }
+  [[ -n "${baseline}" && -s "${baseline}" && -d "$(dirname "${out}")" ]] \
+    || { info "compose image reference map not recorded: no steady baseline or baseline folder"; return 0; }
+  # Compose output stays in memory; only service|reference|image_id leave python.
+  compose_json="$(docker compose -p pantheon -f docker-compose.yml --profile '*' config --format json 2>/dev/null)" || compose_json=""
+  [[ -n "${compose_json}" ]] || { info "compose image reference map not recorded: compose config unavailable"; return 0; }
+  local tmp="${out}.tmp.$$" service image_id ref protect map=""
+  while IFS='|' read -r service image_id; do
+    [[ -n "${service}" ]] || continue
+    if [[ -z "${image_id}" ]]; then
+      # No container runs it: fall back to the retained pantheon-protect tag.
+      protect="$(docker image ls --filter "reference=pantheon-protect/${service}" --format '{{.ID}}' 2>/dev/null | head -n1)" || protect=""
+      [[ -z "${protect}" ]] || image_id="$(docker image inspect --format '{{.Id}}' "${protect}" 2>/dev/null)" || image_id=""
+    fi
+    ref="$(COMPOSE_JSON="${compose_json}" SERVICE="${service}" python3 -c '
+import json, os, re
+row = (json.loads(os.environ["COMPOSE_JSON"]).get("services") or {}).get(os.environ["SERVICE"])
+if isinstance(row, dict):
+    ref = row.get("image") or "pantheon-" + os.environ["SERVICE"] + ":latest"
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]*", ref) and "@" not in ref:
+        print(ref)
+' 2>/dev/null)" || ref=""
+    [[ -n "${ref}" && "${image_id}" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
+    map+="${service}|${ref}|${image_id}"$'\n'
+  done < "${baseline}"
+  [[ -n "${map}" ]] || { info "compose image reference map not recorded: no resolvable reference"; return 0; }
+  ( umask 077; printf '%s' "${map}" > "${tmp}" && mv -f "${tmp}" "${out}" ) \
+    || { rm -f "${tmp}"; info "compose image reference map write failed"; return 0; }
+  info "recorded $(wc -l < "${out}") compose image references for compensation"
+}
+
+# Re-points every recorded reference at its recorded image ID. Only moves tags:
+# nothing is removed here; the candidate images lose their tag and the next
+# Root's untagged-image cleanup reclaims them. Names unrecoverable references.
+repoint_dev_compose_image_refs() {
+  local file service ref image_id current old_short detail="" count=0
+  file="$(dev_compose_image_refs_file)" || return 0
+  [[ -f "${file}" && ! -L "${file}" ]] || { info "compensation: no compose image reference map recorded; tags not re-pointed"; return 0; }
+  while IFS='|' read -r service ref image_id; do
+    [[ -n "${service}" && -n "${ref}" && -n "${image_id}" ]] || continue
+    current="$(docker image inspect --format '{{.Id}}' "${ref}" 2>/dev/null)" || current=""
+    [[ "${current}" != "${image_id}" ]] || continue
+    if ! docker image inspect "${image_id}" >/dev/null 2>&1; then
+      detail+="${detail:+;}${service}|${ref}|recorded image ${image_id:7:12} is not retained"
+    elif docker tag "${image_id}" "${ref}" >/dev/null 2>&1; then
+      count=$((count + 1))
+      old_short="${current:7:12}"; old_short="${old_short:-no-tag}"
+      info "compensation: re-pointed ${ref} from ${old_short} to ${image_id:7:12}"
+    else
+      detail+="${detail:+;}${service}|${ref}|could not re-point"
+    fi
+  done < "${file}"
+  info "compensation: re-pointed ${count} compose image references"
+  [[ -z "${detail}" ]] && return 0
+  info "compose_image_retag_incomplete: ${detail}" >&2
+  return 1
+}
+
 verify_steady_services_restored() {
   local baseline="${1:-}" problems line service cid problem attempt
   [[ -n "${baseline}" && -s "${baseline}" ]] || { info "no steady service baseline recorded; steady services not verified"; return 0; }
@@ -9230,6 +9302,8 @@ rollback_dev_bff_on_failure() {
   else
     info "automatic BFF exact-artifact restore failed; no source-build fallback"
   fi
+  # Tags only: put every Compose reference back on its recorded baseline image.
+  repoint_dev_compose_image_refs || true
   # Successful compensation does not turn the original failed rollout green.
   exit 1
 }
@@ -9464,7 +9538,14 @@ CAPTURED_FE_PY
     fi
   fi
 
-  artifact_readback="$(run_dev_artifact_driver "${artifact_operation}")" || exit $?
+  artifact_rc=0
+  artifact_readback="$(run_dev_artifact_driver "${artifact_operation}")" || artifact_rc=$?
+  retag_rc=0
+  if [[ "${PANTHEON_DEV_ARTIFACT_TARGET:-baseline}" != final && ( "${artifact_operation}" == restore || "${artifact_operation}" == verify ) ]]; then
+    repoint_dev_compose_image_refs || retag_rc=1
+  fi
+  (( artifact_rc == 0 )) || exit "${artifact_rc}"
+  (( retag_rc == 0 )) || error "compose image references could not be re-pointed to their baseline images"
   printf 'PANTHEON_ARTIFACT_READBACK_V1 %s\n' "${artifact_readback}"
   info "component bff exact artifact ${artifact_operation} completed"
   exit 0
@@ -9523,6 +9604,7 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     DEV_STEADY_SERVICE_BASELINE_FILE="$(mktemp)"
     capture_steady_service_baseline "${DEV_STEADY_SERVICE_BASELINE_FILE}" \
       || rollback_dev_bff_on_failure "steady_service_baseline"
+    record_dev_compose_image_refs "${DEV_STEADY_SERVICE_BASELINE_FILE}" || true
     source_refresh_deploy_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     ensure_dev_management_ai_bucket
     ensure_dev_management_ai_postgres_role
@@ -9542,7 +9624,7 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     GIT_SHA="${PANTHEON_DEPLOY_SHA}" \
     BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       docker compose -p pantheon -f docker-compose.yml build \
-      || { dump_dev_root_failure_diagnostics; exit 1; }
+      || { dump_dev_root_failure_diagnostics; repoint_dev_compose_image_refs || true; exit 1; }
     seal_dev_candidate_images || rollback_dev_bff_on_failure "candidate_image_seal"
     # Guarded so harnesses that source only older helpers keep working.
     if declare -F cap_dev_docker_builder_cache_after_build >/dev/null; then cap_dev_docker_builder_cache_after_build "after_build"; fi
@@ -9639,7 +9721,7 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     GIT_SHA="${PANTHEON_DEPLOY_SHA}" \
     BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       docker compose -p pantheon -f docker-compose.yml build operator-bff agora-interaction-worker loop-run-projector-scheduler "${DEV_PAPER_ISSUER_BUILD_TARGETS[@]}" \
-      || { dump_dev_root_failure_diagnostics; exit 1; }
+      || { dump_dev_root_failure_diagnostics; repoint_dev_compose_image_refs || true; exit 1; }
     seal_dev_candidate_images || rollback_dev_bff_on_failure "candidate_image_seal"
     # Guarded so harnesses that source only older helpers keep working.
     if declare -F cap_dev_docker_builder_cache_after_build >/dev/null; then cap_dev_docker_builder_cache_after_build "after_build"; fi
