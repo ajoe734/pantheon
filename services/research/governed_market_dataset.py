@@ -890,13 +890,15 @@ def read_governed_market_snapshot(
             )
         snapshot_end = _parse_iso_date_strict("-".join(parts[1:4]), field="snapshot_id")
         if clean_end and clean_end > snapshot_end:
-            raise GovernedMarketDatasetError(
-                "invalid_date_range",
-                f"end_date {clean_end} exceeds pinned snapshot date {snapshot_end}",
-            )
+            # Page 1 (no pin) truncated a non-trading/unsettled end_date to the newest stored day and
+            # minted this snapshot; replay of the same query must read the same window, not 422.
+            clean_end = snapshot_end
 
     if as_of is not None:
         as_of_utc = _parse_as_of_utc(as_of)
+        now_utc = _as_of(now).astimezone(timezone.utc)
+        if as_of_utc > now_utc:
+            as_of_utc = now_utc  # a future as_of would label a non-deterministic point in time
     elif snapshot_end is not None:
         # Settled replay cutoff for a pinned snapshot_id: 23:59:59Z on snapshot_end + 1 day,
         # so settled_end_day(as_of_utc) == snapshot_end and every settled bar through snapshot_end is visible.
@@ -937,11 +939,13 @@ def read_governed_market_snapshot(
             raise
 
         latest = window[-1]
-        age = (date.fromisoformat(as_of_end) - date.fromisoformat(latest)).days
-        if snapshot_end is None and clean_end is None and age > active_policy.max_stale_calendar_days:
+        age = (date.fromisoformat(effective_manifest_end) - date.fromisoformat(latest)).days
+        if snapshot_end is None and age > active_policy.max_stale_calendar_days:
+            # An explicit end_date never turns a stale store into a pass: the newest stored day
+            # must be within the policy limit of the (settled, as_of-capped) end that was asked for.
             raise GovernedMarketDatasetError(
                 "daily_bars_store_stale",
-                f"newest stored day {latest} is {age} days before {as_of_end} "
+                f"newest stored day {latest} is {age} days before {effective_manifest_end} "
                 f"(limit {active_policy.max_stale_calendar_days})",
                 source_gap=True,
                 recommended_gap_type="source_or_entitlement_gap",
@@ -997,6 +1001,8 @@ def read_governed_market_snapshot(
                 d for d in window
                 if (clean_start is None or d >= clean_start) and (clean_end is None or d <= clean_end)
             ]
+            if clean_start is None and window_days is not None:
+                period_days = period_days[-window_days:]
         else:
             effective_window = window_days if window_days is not None else DEFAULT_PERSONA_SNAPSHOT_WINDOW_DAYS
             period_days = list(window[-effective_window:])
@@ -1012,6 +1018,7 @@ def read_governed_market_snapshot(
         records: list[dict[str, Any]] = []
         unavailable = 0
         null_days: dict[Any, int] = {}
+        emitted_keys: set[tuple[str, str]] = set()  # "2330" and "2330.TW" resolve to one stored symbol
         seen_by_requested: dict[str, int] = {s: 0 for s in wanted}
         resolved_by_requested: dict[str, set[str]] = {s: set() for s in wanted}
         for chunk in _chunks(wanted, _READ_CHUNK):
@@ -1028,6 +1035,10 @@ def read_governed_market_snapshot(
                         if not isinstance(available, datetime) or available.astimezone(timezone.utc) > as_of_utc:
                             unavailable += 1
                             continue
+                        key = (str(r["symbol"]), str(r["trade_date"]))
+                        if key in emitted_keys:
+                            continue
+                        emitted_keys.add(key)
                         records.append({
                             "instrument": _sanitize_provenance_text(r["symbol"], max_chars=40),
                             "date": str(r["trade_date"]),

@@ -7484,6 +7484,10 @@ def test_p2a_regressions_cursor_pins_resolved_as_of_and_prohibited_scope_union(t
     r1 = p1.body["result"]
     assert observed_calls[0]["as_of"] is None
     assert r1["as_of"] == "2026-11-25T06:00:00Z"
+    # R2: owner approval is derived from the live owner pin (never hard-coded) and the tenant the owner
+    # enforces comes from the owner/agent record, not from echoing the session tenant back at itself.
+    assert observed_calls[0]["owner_approved"] is True
+    assert observed_calls[0]["expected_tenant_id"] == "tenant-a"
     assert r1["pagination"]["total_rows"] == 11
     assert r1["pagination"]["returned_rows"] == 6
     cursor = r1["pagination"]["next_cursor"]

@@ -5574,12 +5574,20 @@ class PersonaToolBroker:
             or str(agent.get("profile_revision") or "").strip()
             or "unknown"
         )
+        # Owner-verified authority: the approval must come from the live Persona owner pin (Governance
+        # decision), and the tenant the Source owner will enforce comes from the owner record, not from
+        # the same session value we are asking it to check (no tenant == tenant tautology).
+        owner_tenant = str(prefetched_owner_data.get("tenant_id") or "").strip()
+        if owner_tenant and owner_tenant != bound_tenant:
+            raise BrokerRefusal(403, "tenant_mismatch", "owner capability record tenant does not match run tenant")
         return {
             "tenant_id": bound_tenant,
             "persona_id": persona_id,
             "governance_decision_id": decision_id,
             "entitled_scopes": sorted(effective_scopes),
             "profile_revision": effective_rev,
+            "owner_approved": owner_pin is not None and bool(owner_dec),
+            "owner_tenant_id": owner_tenant or agent_tenant,
         }
 
     def _market_cursor_binding_digest(
@@ -5785,7 +5793,7 @@ class PersonaToolBroker:
                 instruments=args.instruments,
                 tenant_id=tenant_id,
                 entitled_scopes=entitled_scopes,
-                owner_approved=True,
+                owner_approved=grant.get("owner_approved") is True,
                 purpose=args.purpose,
                 start_date=args.start_date,
                 end_date=args.end_date,
@@ -5797,7 +5805,7 @@ class PersonaToolBroker:
                 adjustment_policy=args.adjustment_policy,
                 offset=offset,
                 limit=args.limit,
-                expected_tenant_id=tenant_id,
+                expected_tenant_id=str(grant.get("owner_tenant_id") or "").strip() or None,
                 trace_id=trace_id,
             )
         except MarketDataCallError:

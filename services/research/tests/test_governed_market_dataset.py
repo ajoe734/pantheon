@@ -1165,3 +1165,63 @@ def test_p2a_as_of_replay_is_deterministic_after_newer_days_arrive(tmp_path):
         )
     assert stale_err.value.code == "daily_bars_store_stale"
     assert stale_err.value.source_gap is True
+
+
+# ---------------------------------------------------------------------------
+# R2 / P2-A re-review fixes: paging replay, stale with end_date, as_of cap, dedup, window_days
+# ---------------------------------------------------------------------------
+
+
+def _snap(tmp_path, **kw):
+    args = dict(
+        instruments=["2330.TW", "2317.TW"], tenant_id="tenant-a", entitled_scopes=["market_daily"],
+        owner_approved=True, purpose="r2_probe", as_of=NOW, limit=10, root=tmp_path, policy=SMALL,
+    )
+    args.update(kw)
+    return gmd.read_governed_market_snapshot(**args)
+
+
+def test_r2_replay_with_non_trading_end_date_does_not_422(tmp_path):
+    build_store(tmp_path, 20)
+    page1 = _snap(tmp_path, end_date="2026-11-28", window_days=5)  # Saturday, after the newest settled day
+    replay = _snap(tmp_path, end_date="2026-11-28", window_days=5, snapshot_id=page1["snapshot_id"], offset=10)
+    assert replay["snapshot_id"] == page1["snapshot_id"]
+    assert replay["pagination"]["total_rows"] == page1["pagination"]["total_rows"]
+
+
+def test_r2_stale_store_is_not_served_just_because_end_date_was_given(tmp_path):
+    build_store(tmp_path, 20)
+    late_now = datetime(2026, 12, 29, 6, 0, tzinfo=timezone.utc)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
+        _snap(tmp_path, end_date="2026-12-28", as_of=late_now)
+    assert exc.value.code == "daily_bars_store_stale"
+    # a historical end_date the store fully covers stays readable
+    ok = _snap(tmp_path, end_date="2026-11-20", as_of=late_now)
+    assert ok["rows"]
+
+
+def test_r2_future_as_of_is_capped_at_now(tmp_path):
+    build_store(tmp_path, 20)
+    snap = _snap(tmp_path, as_of="2030-01-01T00:00:00+00:00", now=NOW, window_days=3)
+    assert snap["as_of"] == NOW.isoformat().replace("+00:00", "Z") or snap["as_of"].startswith("2026-11-25T06:00:00")
+
+
+def test_r2_duplicate_instrument_forms_do_not_duplicate_bars(tmp_path):
+    build_store(tmp_path, 20)
+    one = _snap(tmp_path, instruments=["2330.TW"], window_days=3, limit=50)
+    dup = _snap(tmp_path, instruments=["2330.TW", "2330"], window_days=3, limit=50)
+    assert dup["pagination"]["total_rows"] == one["pagination"]["total_rows"]
+
+
+def test_r2_window_days_is_honored_with_end_date(tmp_path):
+    build_store(tmp_path, 20)
+    snap = _snap(tmp_path, instruments=["2330.TW"], end_date="2026-11-20", window_days=4, limit=50)
+    assert snap["pagination"]["total_rows"] == 4
+
+
+def test_r2_snapshot_manifest_digest_matches_read_and_rejects_forged_id(tmp_path):
+    build_store(tmp_path, 20)
+    snap = _snap(tmp_path, window_days=3)
+    assert gmd.snapshot_manifest_digest(snap["snapshot_id"], tmp_path, policy=SMALL) == snap["manifest_digest"]
+    forged = snap["snapshot_id"][:-4] + "0000"
+    assert gmd.snapshot_manifest_digest(forged, tmp_path, policy=SMALL) is None
