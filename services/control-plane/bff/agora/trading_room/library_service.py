@@ -38,6 +38,7 @@ from .library_models import (
     sha256_hex,
     validation,
 )
+from ..identity.scope import AGORA_SECURITY_REVOKE_PERMISSION, agora_permissions_for_identity
 from .library_store import LibraryOpResult, _iso, _norm, _parse
 from .routes.common import (
     _DEFAULT_PROPOSAL_REGISTRY_VERSION,
@@ -56,7 +57,6 @@ PACKAGE_SCHEMA = "agora.library.package.v1"
 WIDGET_SCHEMA_ID = "https://pantheon/agora/widget_spec/v2"
 TEMPLATE_SCHEMA_ID = "https://pantheon/agora/dashboard_recipe/v2"
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-ADMIN_ROLES = frozenset({"admin", "owner", "security", "d1_security", "security_admin"})
 PERM_RANK = {"view": 1, "install": 2, "export": 3}
 ASSET_KINDS = ("widget", "workspace_template")
 VISIBILITIES = ("shared", "tenant_published")
@@ -202,11 +202,13 @@ class LibraryService:
             "user_id": scope["user_id"],
             "roles": set(self.trs._identity_roles(identity)),
             "groups": {str(g) for g in (groups or [])},
+            "permissions": set(agora_permissions_for_identity(identity)),
         }
 
     @staticmethod
     def _is_admin(caller: Dict[str, Any]) -> bool:
-        return bool(caller["roles"] & ADMIN_ROLES)
+        # tenant administrator / security operator == holder of the centrally mapped revoke permission
+        return AGORA_SECURITY_REVOKE_PERMISSION in caller["permissions"]
 
     def _idem(
         self, key: Optional[str], *, op: str, resource: str, method: str, path: str,
@@ -1076,9 +1078,9 @@ class LibraryService:
                 raise not_found("library release")
             is_publisher = rel["publisher_user_id"] == caller["user_id"]
             if action == "revoke":
-                if not self._is_admin(caller):
+                if AGORA_SECURITY_REVOKE_PERMISSION not in caller["permissions"]:
                     raise LibraryError(403, "FORBIDDEN", "library_admin_required",
-                                       "Revocation requires an administrator / security role")
+                                       f"Revocation requires the {AGORA_SECURITY_REVOKE_PERMISSION} permission")
             elif not (is_publisher or self._is_admin(caller)):
                 if not self._release_readable(tx, rel, caller):
                     raise not_found("library release")

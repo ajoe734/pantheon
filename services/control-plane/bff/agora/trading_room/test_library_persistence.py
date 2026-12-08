@@ -651,6 +651,11 @@ def test_writers_registered_in_storage_manifest():
     source = (Path(__file__).parents[5] / proof["file"]).read_text()
     assert proof["contains"] in source
     assert B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES == 68719476736
+    # bound_proof anchors the ENFORCED check, and the Postgres backend no longer clamps it to a physical ceiling
+    assert "effective_tenant_cap_bytes()" in proof["contains"]
+    assert "min(64 GiB, 512 MiB)" not in entry["cap"] and "library-v1 is a single JSONB cell" not in entry["cap"]
+    from .store import PostgresTradingRoomStore
+    assert PostgresTradingRoomStore.LIBRARY_PHYSICAL_CEILING_BYTES is None
 
 
 # ------------------------------------------------------------------ Postgres adapter (real PostgreSQL)
@@ -891,3 +896,76 @@ def test_lifecycle_preview_base_etag_matches_normalized_workspace_etag(env):
     ins = a1.json()["data"]["installation"]["installationId"]
     un = client.post(f"{A}/installations/{ins}/uninstall-preview", headers=h(**K()), json={})
     assert un.status_code == 201 and un.json()["data"]["baseWorkspaceEtag"] == a1.headers["etag"]
+
+
+# ------------------------------------------------------------------ explicit revoke RBAC (identity/scope.py mapping)
+
+def test_revoke_permission_is_mapped_centrally_in_identity_scope():
+    from ..identity.scope import AGORA_SECURITY_REVOKE_PERMISSION, agora_permissions_for_identity, agora_permissions_for_roles
+    assert AGORA_SECURITY_REVOKE_PERMISSION == "agora:security:revoke"
+    for role in ("security", "security_admin", "d1_security", "admin", "owner"):
+        assert agora_permissions_for_roles([role]) == [AGORA_SECURITY_REVOKE_PERMISSION]
+    assert agora_permissions_for_roles(["trader", "operator", "reviewer"]) == []
+    # exact permission claim grants; an unverified `security` group string does not
+    assert agora_permissions_for_identity({"user_id": "u", "roles": [], "claims": {"permissions": ["agora:security:revoke"]}}) == [AGORA_SECURITY_REVOKE_PERMISSION]
+    assert agora_permissions_for_identity({"user_id": "u", "roles": [], "groups": ["security"]}) == []
+
+
+def test_revoke_requires_mapped_permission_not_ownership_or_group(env):
+    client, store, _c, ws = env
+    _a, rel, _e = published(client, ws)
+    rid = rel["releaseId"]
+
+    def revoke(headers):
+        return client.post(f"{A}/releases/{rid}/revoke", headers={**headers, **K()}, json={"reason": "r"})
+
+    assert revoke(h("u1")).status_code == 403  # the publisher/owner alone cannot revoke
+    assert revoke(h("u1", roles="trader")).status_code == 403
+    assert revoke(h("u3", roles="operator")).status_code == 403
+    assert revoke(h("u9", roles="security")).status_code == 200
+    assert store.releases[rid]["publication_state"] == "revoked"
+
+
+# ------------------------------------------------------------------ v3_1 Library schema + single v1_15 bundle
+
+def _library_schema():
+    root = Path(__file__).parents[3] / "specs/agora"
+    return json.loads((root / "v3_1/agora_library_v1.schema.json").read_text()), root
+
+
+def _validate(schema, name, payload):
+    import jsonschema
+    jsonschema.Draft7Validator({"$schema": schema["$schema"], "definitions": schema["definitions"],
+                                "$ref": f"#/definitions/{name}"}).validate(payload)
+
+
+def test_real_library_payloads_validate_against_v3_1_schema(env):
+    client, store, _c, ws = env
+    schema, _root = _library_schema()
+    asset, rel, _e = published(client, ws)
+    full = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).json()["data"]["asset"]
+    _validate(schema, "LibraryAsset", full)
+    _validate(schema, "LibraryRelease", full["releases"][0])
+    entry = client.post(f"{A}/collections", headers=h(**K()), json={"assetId": asset["assetId"], "pinnedReleaseId": rel["releaseId"]})
+    assert entry.status_code == 201, entry.text
+    _validate(schema, "LibraryCollectionEntry", entry.json()["data"]["entry"])
+    pv = install(client, rel["releaseId"], ws).json()["data"]
+    _validate(schema, "LibraryInstallPreview", pv)
+    prop = store.get_workspace_proposal_record(pv["previewId"])["proposal"]
+    _validate(schema, "LibraryPreviewProposalEnvelope", prop)
+    ok = apply(client, pv["previewId"], ws["etag"])
+    _validate(schema, "LibraryInstallation", ok.json()["data"]["installation"])
+
+
+def test_single_v1_15_bundle_unifies_v3_1_members_and_extends_v1_14():
+    import hashlib
+    schema, root = _library_schema()
+    idx = json.loads((root / "bundle_index.v1_15.json").read_text())
+    assert idx["bundle_version"] == "1.15" and idx["extends"]["bundle_version"] == "1.14"
+    assert len(list(root.glob("bundle_index.v1_15*.json"))) == 1
+    assert {"specs/agora/v3_1/agora_library_v1.schema.json", "specs/agora/v3_1/widget_registry_v2.schema.json",
+            "specs/agora/v3_1/chart_spec_v2.schema.json", "specs/agora/v3_1/widget_spec_v2_1.schema.json"} == set(idx["files"])
+    for rel, digest in idx["files"].items():
+        assert hashlib.sha256((root.parent.parent / "specs/agora" / rel.split("specs/agora/")[1]).read_bytes()).hexdigest() == digest
+    mounted = {f"{m} {p}" for r in [__import__("re").findall(r'"(GET|POST|PUT|PATCH|DELETE) (/bff/agora/library[^"]*)"', json.dumps(idx))] for m, p in r}
+    assert "POST /bff/agora/library/releases/{release_id}/revoke" in mounted and len(mounted) >= 25
