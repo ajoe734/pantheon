@@ -261,7 +261,9 @@ def issued_route(demand_route, monkeypatch, tmp_path):
         monkeypatch.delenv(f"PANTHEON_{owner.upper()}_SERVICE_TOKEN", raising=False)
     monkeypatch.delenv("PANTHEON_SEARCH_SERVICE_TOKEN", raising=False)
     monkeypatch.delenv("PANTHEON_SEARCH_SERVICE_TOKEN_FILE", raising=False)
-    assert "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" not in issued
+    # RD-CASE-FILE-SEARCH-GRANT-20261208: the research demand Search reader is issued, but never as the default
+    # PANTHEON_SEARCH_SERVICE_TOKEN; this fixture keeps that default unset.
+    assert "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" in issued
     monkeypatch.setenv("PANTHEON_TELEMETRY_API_URL", server.endpoint.base_url)
     monkeypatch.setenv("RESEARCH_CASE_FILE_ACTOR_ID", issued["RESEARCH_CASE_FILE_ACTOR_ID"])
     monkeypatch.setenv("RESEARCH_CASE_FILE_ACTOR_ROLES", issued["RESEARCH_CASE_FILE_ACTOR_ROLES"])
