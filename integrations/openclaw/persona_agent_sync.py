@@ -26,6 +26,7 @@ import re
 import subprocess
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from services.governance.approval_targets import GRANTABLE_PERSONA_BROKERED_TOOLS
@@ -169,6 +170,7 @@ PERSONA_PROPOSAL_TOOL = "persona_proposal_submit"
 PERSONA_MEMORY_RECALL_TOOL = "persona_memory_recall"
 PERSONA_MENTAL_MODEL_READ_TOOL = "persona_mental_model_read"
 PERSONA_CAPABILITY_SNAPSHOT_TOOL = "persona_capability_snapshot"
+PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL = "read_action_evidence_segment"
 LEGACY_PERSONA_BROKERED_TOOLS = (
     PERSONA_MEMORY_RECALL_TOOL,
     PERSONA_MENTAL_MODEL_READ_TOOL,
@@ -183,6 +185,18 @@ PERSONA_BROKERED_TOOLS = (
 PERSONA_TOOL_PROFILE_REVISION = "persona-tool-profile-v2"
 PERSONA_NATIVE_TOOL_PROFILE_REVISION = "persona-tool-profile-v3"
 LEGACY_PERSONA_TOOL_PROFILE_REVISION = "persona-tool-profile-v1"
+# Operator decision 2026-12-08 (PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208 AC1):
+# Connect P0-C v3 (native Tool Search + read-only research child delegation +
+# read_action_evidence_segment) for the three hosted dev ordinary trading personas by default.
+# Single rollback switch: set PANTHEON_PERSONA_NATIVE_V3_ENABLED=false to revert to safe v2
+# at the next ensure.
+DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS: tuple[str, ...] = (
+    "persona-2448c7053e33ea48da47",
+    "persona-ee7112a829d38b9135ac",
+    "persona-6507750312870d03a241",
+)
+ENV_PERSONA_NATIVE_V3_ENABLED = "PANTHEON_PERSONA_NATIVE_V3_ENABLED"
+ENV_PERSONA_NATIVE_V3_PERSONA_IDS = "PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS"
 # P0-A verified OpenClaw 2026.7.1 embedded runner native Tool Search (tools/directory mode)
 # and native subagent delegation tool names. CLI backends (claude-cli) and unverified Codex
 # dynamic bridges remain closed/excluded.
@@ -222,6 +236,7 @@ PERSONA_AGENT_TOOL_PROFILE: Dict[str, Any] = {
 PERSONA_NATIVE_AGENT_TOOL_PROFILE: Dict[str, Any] = {
     "allow": [
         *PERSONA_AGENT_TOOL_PROFILE["allow"],
+        PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL,
         *NATIVE_TOOL_SEARCH_TOOLS,
         *NATIVE_SUBAGENT_TOOLS,
     ],
@@ -274,7 +289,9 @@ PERSONA_RESEARCH_CHILD_TOOL_PROFILE: Dict[str, Any] = {
     "toolSearch": {"mode": "tools"},
 }
 _PERSONA_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS))
-_PERSONA_NATIVE_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS, *NATIVE_PERSONA_GOVERNED_TOOLS))
+_PERSONA_NATIVE_ALLOWED_TOOLS = frozenset(
+    ("read", *PERSONA_BROKERED_TOOLS, PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, *NATIVE_PERSONA_GOVERNED_TOOLS)
+)
 _PERSONA_EXPLICIT_ALLOWLIST = frozenset(_PERSONA_ALLOWED_TOOLS | GRANTABLE_PERSONA_BROKERED_TOOLS)
 _PERSONA_REQUIRED_DENY = frozenset(PERSONA_AGENT_TOOL_PROFILE["deny"])
 _PERSONA_RESEARCH_READONLY_ALLOWED_TOOLS = frozenset(PERSONA_RESEARCH_READONLY_BROKERED_TOOLS)
@@ -492,6 +509,219 @@ def assert_persona_research_readonly_tool_profile(profile: Mapping[str, Any]) ->
         raise ValueError("persona_research_readonly_tool_profile_exec_not_denied")
 
 
+def persona_native_v3_rollback_active() -> bool:
+    """Single documented rollback switch: set PANTHEON_PERSONA_NATIVE_V3_ENABLED=false to revert to v2."""
+    raw = os.getenv(ENV_PERSONA_NATIVE_V3_ENABLED, "true").strip().lower()
+    return raw in {"0", "false", "no", "off"}
+
+
+def persona_native_v3_enabled_for_persona(
+    persona_id: str,
+    persona: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """True when an ordinary trading persona should activate P0-C v3 native profile on ensure."""
+    clean_id = str(persona_id or "").strip()
+    if not clean_id:
+        return False
+    if persona_native_v3_rollback_active():
+        return False
+    if isinstance(persona, Mapping):
+        lifecycle = str(persona.get("lifecycle_state") or persona.get("state") or "").strip()
+        if lifecycle in {"consultable", "research_only", "frozen", "retired"}:
+            return False
+        meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+        if meta.get("research_readonly_enabled") is True:
+            return False
+        if str(meta.get("profile_scope") or "").strip() in {"research_readonly", "research_child"}:
+            return False
+        if meta.get("native_tool_profile_v3_enabled") is False:
+            return False
+        if meta.get("native_tool_profile_v3_enabled") is True:
+            return True
+    raw_ids = os.getenv(ENV_PERSONA_NATIVE_V3_PERSONA_IDS)
+    if raw_ids is not None and raw_ids.strip():
+        tokens = [tok.strip() for tok in re.split(r"[\s,]+", raw_ids.strip()) if tok.strip()]
+        if any(tok.lower() == "none" for tok in tokens):
+            return False
+        if "*" in tokens:
+            return True
+        return clean_id in tokens
+    return clean_id in DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS
+
+
+def research_child_agent_id(persona_id: str) -> str:
+    """Deterministic approved read-only research child agent id bound to one ordinary persona."""
+    clean = str(persona_id or "").strip()
+    if not clean or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", clean):
+        raise ValueError("persona_id must be a canonical agent id")
+    suffix = "-research-child"
+    candidate = f"{clean}{suffix}"
+    if len(candidate) <= 63:
+        return candidate
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:8]
+    return f"{clean[: 63 - len(suffix) - 9]}-{digest}{suffix}"
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _extract_effective_grants_from_persona_state(
+    persona: Mapping[str, Any],
+    *,
+    now: datetime,
+) -> tuple[bool, Optional[str], Dict[str, Any], bool]:
+    """Return (has_profile_state, active_revision_id, active_grants_map, enable_native_hint)."""
+    meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+    state = meta.get("tool_profile_state")
+    if not isinstance(state, Mapping):
+        return False, None, {}, False
+    kill_switch_env = os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if kill_switch_env or state.get("kill_switch_active") is True:
+        return True, str(state.get("active_revision") or "").strip() or None, {}, False
+    raw_revoked = state.get("revoked_decisions")
+    revoked_decisions = (
+        {str(k).strip() for k in raw_revoked.keys() if str(k).strip()}
+        if isinstance(raw_revoked, Mapping)
+        else set()
+    )
+    active_rev_id = str(state.get("active_revision") or "").strip() or None
+    revisions = state.get("revisions") if isinstance(state.get("revisions"), list) else []
+    active_rev = next(
+        (
+            r for r in revisions
+            if isinstance(r, Mapping) and str(r.get("revision_id") or "").strip() == active_rev_id
+        ),
+        None,
+    )
+    if not isinstance(active_rev, Mapping) or str(active_rev.get("state") or "").strip().lower() != "effective":
+        return True, active_rev_id, {}, False
+    live_grants: Dict[str, Any] = {}
+    raw_grants = active_rev.get("active_grants")
+    if isinstance(raw_grants, Mapping):
+        for tool_name, pin in raw_grants.items():
+            clean = str(tool_name or "").strip()
+            if not clean or clean not in GRANTABLE_PERSONA_BROKERED_TOOLS:
+                continue
+            pin_map = dict(pin) if isinstance(pin, Mapping) else {}
+            dec_id = str(pin_map.get("governance_decision_id") or "").strip()
+            if dec_id and dec_id in revoked_decisions:
+                continue
+            exp = _parse_iso_utc(pin_map.get("expires_at"))
+            if exp is not None and exp <= now:
+                continue
+            live_grants[clean] = pin_map
+    allowed_set = {str(t).strip() for t in (active_rev.get("allowed_tools") or []) if str(t).strip()}
+    baseline_rev = next(
+        (r for r in revisions if isinstance(r, Mapping) and int(r.get("revision_number") or 0) == 1),
+        None,
+    )
+    baseline_rev_id = str(baseline_rev.get("revision_id") or "").strip() if isinstance(baseline_rev, Mapping) else ""
+    has_native = bool(
+        (active_rev_id or "").startswith(f"{PERSONA_NATIVE_TOOL_PROFILE_REVISION}:")
+        or baseline_rev_id.startswith(f"{PERSONA_NATIVE_TOOL_PROFILE_REVISION}:")
+        or (set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]) <= (allowed_set - set(live_grants.keys())))
+    )
+    return True, active_rev_id, live_grants, has_native
+
+
+def resolve_persona_ensure_runtime_policy(
+    persona: Mapping[str, Any],
+    *,
+    existing_target: Optional[Mapping[str, Any]] = None,
+    base_runtime_policy: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Compute the authoritative ordinary-persona ensure runtime policy without resetting P1-B grants.
+
+    - Authoritative P1-B sync/revoke/rollback payloads (carrying explicit ``profile_revision``
+      and ``pantheon_tool_grants``) are applied verbatim.
+    - Daily cycle / routine ensure preserves active effective P1-B grants from
+      ``persona.metadata.tool_profile_state`` (or verified synced grants on ``existing_target``
+      when ``tool_profile_state`` is absent), activates P0-C v3 for enrolled personas (or
+      reverts cleanly to v2 when ``PANTHEON_PERSONA_NATIVE_V3_ENABLED=false``), and keeps
+      ``profile_revision``, ``pantheon_tool_grants``, and ``tenant_id`` synchronized.
+    """
+    base_copy = json.loads(json.dumps(dict(base_runtime_policy))) if base_runtime_policy else {}
+    if "profile_revision" in base_copy and "pantheon_tool_grants" in base_copy:
+        return base_copy
+
+    eval_now = now or datetime.now(timezone.utc)
+    pid = _persona_id(persona)
+    tenant_id = str(persona.get("tenant_id") or "").strip()
+    if not tenant_id and isinstance(existing_target, Mapping):
+        tenant_id = str(existing_target.get("tenant_id") or "").strip()
+
+    has_state, state_active_rev, state_grants, state_has_native = _extract_effective_grants_from_persona_state(
+        persona, now=eval_now,
+    )
+    preserved_grants: Dict[str, Any] = {}
+    preserved_rev: Optional[str] = None
+    if has_state:
+        preserved_grants = state_grants
+        if state_grants and state_active_rev:
+            preserved_rev = state_active_rev
+    elif isinstance(existing_target, Mapping):
+        kill_switch_env = os.getenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        if not kill_switch_env:
+            raw_existing_grants = existing_target.get("pantheon_tool_grants")
+            if isinstance(raw_existing_grants, Mapping):
+                for tool_name, pin in raw_existing_grants.items():
+                    clean = str(tool_name or "").strip()
+                    if not clean or clean not in GRANTABLE_PERSONA_BROKERED_TOOLS:
+                        continue
+                    pin_map = dict(pin) if isinstance(pin, Mapping) else {}
+                    exp = _parse_iso_utc(pin_map.get("expires_at"))
+                    if exp is not None and exp <= eval_now:
+                        continue
+                    preserved_grants[clean] = pin_map
+                if preserved_grants:
+                    existing_rev = str(existing_target.get("profile_revision") or "").strip()
+                    if existing_rev:
+                        preserved_rev = existing_rev
+
+    base_tools = base_copy.get("tools") if isinstance(base_copy.get("tools"), Mapping) else {}
+    base_allow = [str(t).strip() for t in (base_tools.get("allow") or []) if str(t).strip()]
+    base_explicit_native = set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]) <= set(base_allow)
+    v3_cohort_enabled = persona_native_v3_enabled_for_persona(pid, persona)
+    enable_v3 = (
+        v3_cohort_enabled
+        or (not persona_native_v3_rollback_active() and (base_explicit_native or state_has_native))
+    )
+
+    tool_profile = build_governed_persona_tool_profile(
+        extra_granted_tools=sorted(preserved_grants.keys()),
+        enable_native_search_and_subagent=enable_v3,
+    )
+    computed_rev = persona_tool_profile_revision(tool_profile)
+    resolved_rev = preserved_rev if preserved_rev else computed_rev
+
+    out: Dict[str, Any] = {
+        k: v
+        for k, v in base_copy.items()
+        if k not in {"tools", "profile_revision", "pantheon_tool_grants", "tenant_id"}
+    }
+    out["tools"] = tool_profile
+    out["profile_revision"] = resolved_rev
+    if preserved_grants or (isinstance(existing_target, Mapping) and "pantheon_tool_grants" in existing_target):
+        out["pantheon_tool_grants"] = preserved_grants
+    if tenant_id:
+        out["tenant_id"] = tenant_id
+    return out
+
+
 def persona_agent_runtime_policy(*, enable_native_search_and_subagent: bool = False) -> Dict[str, Any]:
     """`agents.list` entry policy for a trading persona agent (validated copy)."""
     source = PERSONA_NATIVE_AGENT_TOOL_PROFILE if enable_native_search_and_subagent else PERSONA_AGENT_TOOL_PROFILE
@@ -641,7 +871,7 @@ When asked to assess or decide, answer **as this persona**, concretely:
 - **Paper unless a live capital binding is explicitly active** (`is_real_capital=false` by default). You never place real orders or move capital on your own.
 - Stay inside your mandate; don't answer other personas' domains.
 - Be direct and quantitative — no filler, no bare 「在，老闆」 / `NO_REPLY`. Reply in 繁體中文 by default.
-- Your tools are read-only plus `{PERSONA_MEMORY_RECALL_TOOL}` (your own memory and the shared facts), `{PERSONA_MENTAL_MODEL_READ_TOOL}` (your own standing-question answers), `{PERSONA_CAPABILITY_SNAPSHOT_TOOL}` (your session-bound effective and requestable capability summary) and `{PERSONA_PROPOSAL_TOOL}`. When native Tool Search (`tool_search`, `tool_describe`, `tool_call`) and read-only research child delegation (`sessions_spawn`, `sessions_yield`, native `announce`) are offered in this daily session, inspect schemas and costs before calling read-only tools, delegate only to an approved read-only research child with explicit question/data/budget/deadline/acceptance criteria, and read back verified artifacts/revisions/checksums before submitting through the original Research ticket. You reason yourself; there is no reflect tool. You have no order, broker, capital, lifecycle or runtime tool; you only propose, deterministic gates decide.
+- Your tools are read-only plus `{PERSONA_MEMORY_RECALL_TOOL}` (your own memory and the shared facts), `{PERSONA_MENTAL_MODEL_READ_TOOL}` (your own standing-question answers), `{PERSONA_CAPABILITY_SNAPSHOT_TOOL}` (your session-bound effective and requestable capability summary) and `{PERSONA_PROPOSAL_TOOL}`. When `{PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL}` is offered and a Research ticket excerpt has `excerpt_truncated=true` with `continuation_hint`, call `{PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL}` with the ticket/artifact/offset/checksum/revision from `continuation_hint` to read the next bounded slice instead of guessing. When native Tool Search (`tool_search`, `tool_describe`, `tool_call`) and read-only research child delegation (`sessions_spawn`, `sessions_yield`, native `announce`) are offered in this daily session, inspect schemas and costs before calling read-only tools, delegate only to your approved read-only research child with explicit question/data/budget/deadline/acceptance criteria, and read back verified artifacts/revisions/checksums before submitting through the original Research ticket. You reason yourself; there is no reflect tool. You have no order, broker, capital, lifecycle or runtime tool; you only propose, deterministic gates decide.
 
 {memory_section}"""
 
@@ -713,7 +943,11 @@ def desired_agent_spec(
         persona, route_policy=route_policy, model_chain=model_chain, provider_pool=provider_pool
     )
     if profile_scope == "research_child":
-        workspace = f"{PERSONA_WORKSPACE_ROOT}/research-child/{pid}"
+        explicit_ws = str(persona.get("workspace_ref") or "").strip()
+        if explicit_ws and explicit_ws.rstrip("/").endswith(f"/research-child/{pid}"):
+            workspace = explicit_ws.rstrip("/")
+        else:
+            workspace = f"{PERSONA_WORKSPACE_ROOT}/research-child/{pid}"
         soul = build_research_child_persona_soul(persona)
     elif profile_scope == "research_readonly":
         soul = build_research_readonly_persona_soul(persona)
@@ -790,6 +1024,9 @@ def _reconcile_agent_model_policy(
     run: CliRunner,
     spec: PersonaAgentSpec,
     runtime_policy: Optional[Mapping[str, Any]] = None,
+    *,
+    persona: Optional[Mapping[str, Any]] = None,
+    profile_scope: str = "ordinary",
 ) -> Optional[Dict[str, str]]:
     """Persist `{primary, fallbacks}` into `agents.list` via the existing config owner."""
 
@@ -840,7 +1077,15 @@ def _reconcile_agent_model_policy(
             "repair_action": "recreate_openclaw_agent_or_add_set_model_support",
         }
     desired_policy = spec.model_policy()
-    policy_extra = json.loads(json.dumps(dict(runtime_policy))) if runtime_policy else {}
+    if runtime_policy and profile_scope == "ordinary" and isinstance(runtime_policy.get("tools"), Mapping):
+        effective_persona = persona if isinstance(persona, Mapping) else {"persona_id": spec.persona_id}
+        policy_extra = resolve_persona_ensure_runtime_policy(
+            effective_persona,
+            existing_target=target,
+            base_runtime_policy=runtime_policy,
+        )
+    else:
+        policy_extra = json.loads(json.dumps(dict(runtime_policy))) if runtime_policy else {}
     if target.get("model") == desired_policy and all(
         target.get(key) == value for key, value in policy_extra.items()
     ):
@@ -1073,7 +1318,9 @@ def _sync_persona_agents_locked(
                         "error": (proc.stderr or proc.stdout or "agents set-identity failed")[:300],
                     })
                     continue
-                policy_failure = _reconcile_agent_model_policy(run, spec, runtime_policy)
+                policy_failure = _reconcile_agent_model_policy(
+                    run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
+                )
                 if policy_failure is not None:
                     report.failed.append(policy_failure)
                     continue
@@ -1093,7 +1340,9 @@ def _sync_persona_agents_locked(
                         "error": (proc.stderr or proc.stdout or "agents add failed")[:300],
                     })
                     continue
-                policy_failure = _reconcile_agent_model_policy(run, spec, runtime_policy)
+                policy_failure = _reconcile_agent_model_policy(
+                    run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
+                )
                 if policy_failure is not None:
                     report.failed.append(policy_failure)
                     continue

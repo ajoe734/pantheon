@@ -2858,7 +2858,7 @@ def test_prereq_p0b_verified_plugin_runtime_merges_with_2d2ddc43_tools_effective
             text=True,
         )
         js_specs = json.loads(js_out)
-        assert len(js_specs) == 4
+        assert len(js_specs) == 5
         for entry in js_specs:
             assert entry["digest"] == _schema_digest(entry["parameters"]), entry["name"]
         tool_schemas = {entry["name"]: entry["parameters"] for entry in js_specs}
@@ -5800,6 +5800,9 @@ def test_p0c_native_tool_search_child_intersection_panel_isolation_and_restart_o
     assert inter["inherits_credentials"] is False and inter["can_submit_proposal"] is False
     assert inter["can_mutate_trading_state"] is False
     assert set(inter["allowed_tools"]) == {"persona_capability_snapshot", "tool_search", "tool_describe", "tool_call"}
+    # Release the spawn_ok concurrency slot before step 3 explicitly tests c-run-1/c-run-2/c-run-3.
+    assert spawn_ok.body.get("child_run_id")
+    broker.revoke_child_delegation(daily_run["run_ref"], child_run_id=spawn_ok.body["child_run_id"], reason="step1_cleanup")
 
     # sessions_spawn rejects arbitrary agent, ordinary trading persona, cross-tenant child, depth > 1, forbidden tools.
     for bad_params, expected_reason in (
@@ -11222,3 +11225,345 @@ def test_p3c_pre_delivery_revoke_quarantine_child_announce_quarantine_and_work_r
     )
     assert r3.status_code == 403
     assert r3.body["reason"] == "call_not_authorized_by_hook"
+
+
+def test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_ttl_recovery(tmp_path, monkeypatch):
+    """AC1 (R1 P0-C):
+    1. read_action_evidence_segment works end-to-end through PersonaToolBroker + Persona owner HTTP route
+       for daily_cycle only, rejects forged identity, and denies panel/research_readonly/research_child.
+    2. sessions_spawn accepts both camelCase agentId and snake_case agent_id, enforces real cap-2 concurrency
+       (3rd concurrent spawn returns 429 child_concurrency_limit_exceeded), derives depth server-side,
+       checks parent_persona_id, and recovers delegations + late announces AFTER 1h run TTL elapses."""
+    import jwt
+    from fastapi.testclient import TestClient
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL,
+        PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+        PERSONA_RESEARCH_READONLY_TOOL_PROFILE,
+    )
+    from persona_tool_broker import (
+        BrokerConfig,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        PURPOSE_RESEARCH_CHILD,
+        PURPOSE_RESEARCH_READONLY,
+        PersonaToolBroker,
+    )
+    from services.persona.write_owner import (
+        CreatePersonaRequest,
+        PersistentCapabilitySnapshotOwner,
+        PersistentPersonaOwner,
+        create_app,
+    )
+
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", "r1-evidence-seg-secret-key-at-least-32b")
+
+    p_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "caps.json")
+    p_owner.create(
+        CreatePersonaRequest(
+            actor_id="test-actor",
+            persona_id="persona-2448c7053e33ea48da47",
+            name="Cohort Alpha",
+            mandate="TW equity",
+            tenant_id="tenant-dev",
+        )
+    )
+    captured_reads: list[dict[str, Any]] = []
+
+    def _fake_segment_reader(
+        persona: dict[str, Any],
+        ticket_id: str,
+        ref: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+        offset_bytes: int = 0,
+        max_bytes: int = 2048,
+    ) -> dict[str, Any]:
+        captured_reads.append(
+            {
+                "tenant_id": persona["tenant_id"],
+                "persona_id": persona["persona_id"],
+                "ticket_id": ticket_id,
+                "artifact_id": ref["artifact_id"],
+                "checksum": ref.get("checksum"),
+                "expected_revision": expected_revision,
+                "offset_bytes": offset_bytes,
+                "max_bytes": max_bytes,
+            }
+        )
+        return {
+            "status": "ok",
+            "ticket_id": ticket_id,
+            "kind": ref.get("kind", "research_note"),
+            "artifact_id": ref["artifact_id"],
+            "checksum": ref.get("checksum"),
+            "revision": expected_revision or 1,
+            "offset_bytes": offset_bytes,
+            "returned_bytes": 16,
+            "total_bytes": 40,
+            "truncated": True,
+            "next_offset_bytes": offset_bytes + 16,
+            "continuation_hint": {"offset_bytes": offset_bytes + 16, "max_bytes": max_bytes},
+            "content": "SEGMENT_CONTENT!",
+            "evidence_ref": f"action_evidence:{ticket_id}:{ref['artifact_id']}",
+        }
+
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    p_app = create_app(owner=p_owner, capability_owner=cap_owner, action_evidence_reader=_fake_segment_reader)
+    p_client = TestClient(p_app)
+    viewer_tok = encode_jwt_hs256(
+        {"sub": "openclaw-broker", "tenant_id": "tenant-dev", "roles": ["viewer"], "exp": 4102444800},
+        secret="r1-evidence-seg-secret-key-at-least-32b",
+    )
+
+    def _http_action_evidence_get(
+        persona_id: str,
+        *,
+        tenant_id: str,
+        ticket_id: str,
+        kind: str = "research_note",
+        artifact_id: str,
+        checksum: str | None = None,
+        expected_revision: int | None = None,
+        offset_bytes: int = 0,
+        max_bytes: int = 2048,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "artifact_id": artifact_id,
+            "offset_bytes": offset_bytes,
+            "max_bytes": max_bytes,
+        }
+        if checksum:
+            payload["checksum"] = checksum
+        if expected_revision is not None:
+            payload["expected_revision"] = expected_revision
+        r = p_client.post(
+            f"/api/personas/{persona_id}/action-evidence-segment",
+            json=payload,
+            headers={"Authorization": f"Bearer {viewer_tok}", "X-Tenant-Id": tenant_id},
+        )
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    now_box = [1_700_000_000.0]
+    agents = {
+        "persona-2448c7053e33ea48da47": {
+            "id": "persona-2448c7053e33ea48da47",
+            "tenant_id": "tenant-dev",
+            "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE),
+        },
+        "persona-2448c7053e33ea48da47--research-child": {
+            "id": "persona-2448c7053e33ea48da47--research-child",
+            "tenant_id": "tenant-dev",
+            "profile_scope": PURPOSE_RESEARCH_CHILD,
+            "parent_persona_id": "persona-2448c7053e33ea48da47",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+        "persona-other--research-child": {
+            "id": "persona-other--research-child",
+            "tenant_id": "tenant-dev",
+            "profile_scope": PURPOSE_RESEARCH_CHILD,
+            "parent_persona_id": "persona-other",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+        "persona-ro": {
+            "id": "persona-ro",
+            "tenant_id": "tenant-dev",
+            "profile_scope": PURPOSE_RESEARCH_READONLY,
+            "tools": copy.deepcopy(PERSONA_RESEARCH_READONLY_TOOL_PROFILE),
+        },
+    }
+    state_db = str(tmp_path / "r1_broker.sqlite3")
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="tok-r1", state_path=state_db, run_ttl_seconds=3600),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda *a, **k: {},
+        capability_get=lambda pid_arg, *, tenant_id, run_purpose, snapshot_id=None: {
+            "persona_id": pid_arg,
+            "tenant_id": tenant_id,
+            "run_purpose": run_purpose,
+            "status": "allowed",
+            "executable": True,
+            "access_status": "active",
+            "can_mutate_trading_state": False,
+            "can_be_assigned": False,
+            "can_receive_persona_action": False,
+            "snapshot_id": snapshot_id or "snap-r1-ro",
+            "effective_tools": (
+                ["persona_capability_snapshot"]
+                if run_purpose == PURPOSE_RESEARCH_READONLY
+                else list(PERSONA_RESEARCH_CHILD_TOOL_PROFILE["allow"])
+                if run_purpose == PURPOSE_RESEARCH_CHILD
+                else list(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"])
+            ),
+        },
+        action_evidence_get=_http_action_evidence_get,
+        clock=lambda: now_box[0],
+    )
+    auth = "Bearer tok-r1"
+    pid = "persona-2448c7053e33ea48da47"
+    child_id = f"{pid}--research-child"
+    daily_run = broker.register_run(pid, PURPOSE_DAILY_CYCLE, "daily-r1", tenant_id="tenant-dev")
+    panel_run = broker.register_run(pid, PURPOSE_PANEL_INTERPRETATION, "panel-r1", tenant_id="tenant-dev")
+    ro_run = broker.register_run("persona-ro", PURPOSE_RESEARCH_READONLY, "ro-r1", tenant_id="tenant-dev")
+    child_run = broker.register_run(
+        child_id,
+        PURPOSE_RESEARCH_CHILD,
+        "child-r1",
+        tenant_id="tenant-dev",
+        parent_persona_id=pid,
+        parent_run_ref=daily_run["run_ref"],
+    )
+    daily_sk = f"agent:{pid}:openresponses-user:daily-r1"
+    panel_sk = f"agent:{pid}:openresponses-user:panel-r1"
+    ro_sk = "agent:persona-ro:openresponses-user:ro-r1"
+    child_sk = f"agent:{child_id}:openresponses-user:child-r1"
+
+    seg_params = {
+        "ticket_id": "rt-ev-1",
+        "kind": "research_note",
+        "artifact_id": "art-ev-1",
+        "checksum": "a" * 64,
+        "expected_revision": 2,
+        "offset_bytes": 16,
+        "max_bytes": 512,
+    }
+    # 1a. End-to-end daily_cycle authorize + call succeeds through real Persona owner HTTP route!
+    a_seg = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, "agent_id": pid, "run_id": "run-seg-1",
+              "session_key": daily_sk, "tool_call_id": "tc-seg-1", "params": seg_params},
+    )
+    assert a_seg.status_code == 200 and PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL in a_seg.body["allowed_tools"]
+    c_seg = broker.handle(
+        authorization=auth,
+        authorize_only=False,
+        body={"tool": PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, "agent_id": pid, "run_id": "run-seg-1",
+              "session_key": daily_sk, "tool_call_id": "tc-seg-1", "params": seg_params},
+    )
+    assert c_seg.status_code == 200, c_seg.body
+    assert c_seg.body["result"]["content"] == "SEGMENT_CONTENT!"
+    assert c_seg.body["result"]["next_offset_bytes"] == 32
+    assert captured_reads[-1]["tenant_id"] == "tenant-dev" and captured_reads[-1]["persona_id"] == pid
+
+    # 1b. Forged identity field rejected fail-closed (422) and panel/ro/child refused (403)!
+    a_forged = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, "agent_id": pid, "run_id": "run-seg-1",
+              "session_key": daily_sk, "tool_call_id": "tc-seg-forged",
+              "params": {**seg_params, "tenant_id": "tenant-evil"}},
+    )
+    assert a_forged.status_code == 200
+    c_forged = broker.handle(
+        authorization=auth,
+        authorize_only=False,
+        body={"tool": PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, "agent_id": pid, "run_id": "run-seg-1",
+              "session_key": daily_sk, "tool_call_id": "tc-seg-forged",
+              "params": {**seg_params, "tenant_id": "tenant-evil"}},
+    )
+    assert c_forged.status_code == 403 and c_forged.body["reason"] == "forged_identity_parameter"
+
+    for denied_aid, denied_sk, denied_run in (
+        (pid, panel_sk, "run-p"),
+        ("persona-ro", ro_sk, "run-ro"),
+        (child_id, child_sk, "run-ch"),
+    ):
+        d = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL, "agent_id": denied_aid, "run_id": denied_run,
+                  "session_key": denied_sk, "params": seg_params},
+        )
+        assert d.status_code == 403, (denied_aid, d.body)
+
+    # 2a. sessions_spawn accepts camelCase agentId + allowedTools + maxCalls + deadlineSeconds AND snake_case!
+    sp1 = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "sessions_spawn", "agent_id": pid, "run_id": "run-seg-1", "session_key": daily_sk,
+              "tool_call_id": "tc-sp-1",
+              "params": {"agentId": child_id, "caseRef": "case:r1-ttl", "allowedTools": ["persona_capability_snapshot"],
+                         "maxCalls": 4, "deadlineSeconds": 90}},
+    )
+    assert sp1.status_code == 200 and sp1.body["allowed"] is True, sp1.body
+    assert sp1.body["child_intersection"]["max_calls"] == 4
+    assert sp1.body["child_intersection"]["deadline_seconds"] == 90
+    sp1_child_run = sp1.body["child_run_id"]
+
+    # Wrong parent_persona_id child target refused!
+    sp_wrong_parent = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "sessions_spawn", "agent_id": pid, "run_id": "run-seg-1", "session_key": daily_sk,
+              "params": {"agentId": "persona-other--research-child"}},
+    )
+    assert sp_wrong_parent.status_code == 403
+    assert sp_wrong_parent.body["reason"] == "spawn_target_not_approved_research_child"
+
+    # 2nd concurrent spawn via snake_case succeeds; 3rd concurrent spawn MUST fail with 429!
+    sp2 = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "sessions_spawn", "agent_id": pid, "run_id": "run-seg-1", "session_key": daily_sk,
+              "tool_call_id": "tc-sp-2",
+              "params": {"agent_id": child_id, "case_ref": "case:r1-ttl", "max_calls": 3}},
+    )
+    assert sp2.status_code == 200 and sp2.body["allowed"] is True, sp2.body
+    sp3 = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "sessions_spawn", "agent_id": pid, "run_id": "run-seg-1", "session_key": daily_sk,
+              "tool_call_id": "tc-sp-3",
+              "params": {"agentId": child_id, "caseRef": "case:r1-ttl"}},
+    )
+    assert sp3.status_code == 429 and sp3.body["reason"] == "child_concurrency_limit_exceeded", sp3.body
+
+    # 2b. Server-derived depth cap: research_child cannot spawn a grandchild even with depth=1!
+    grandchild = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "sessions_spawn", "agent_id": child_id, "run_id": "run-ch-1", "session_key": child_sk,
+              "params": {"agentId": child_id, "depth": 1}},
+    )
+    assert grandchild.status_code == 403
+
+    # 2c. Durable recovery across 1h run TTL! Advance clock by +3700s -> parent run pruned from runs table,
+    # yet recover_case_delegations AND late record_child_announce still succeed from durable child_delegations!
+    now_box[0] += 3700.0
+    # Trigger _prune_locked by registering a fresh run on another session.
+    broker.register_run(pid, PURPOSE_DAILY_CYCLE, "daily-r2", tenant_id="tenant-dev")
+    assert broker._store.get_run(daily_run["run_ref"], now_box[0]) is None  # parent run expired and pruned after 1h TTL!
+
+    rec_after_ttl = broker.recover_case_delegations(tenant_id="tenant-dev", persona_id=pid, case_ref="case:r1-ttl")
+    assert {p["child_run_id"] for p in rec_after_ttl["pending"]} == {sp1_child_run, sp2.body["child_run_id"]}
+
+    late_ann = broker.record_child_announce(
+        daily_run["run_ref"],
+        child_run_id=sp1_child_run,
+        result_id="res-after-ttl-1",
+        case_ref="case:r1-ttl",
+        artifact_id="art-late-1",
+        checksum="b" * 64,
+        late=True,
+    )
+    assert late_ann["status"] == "recorded" and late_ann["adopted"] is True and late_ann["late"] is True
+    # Duplicate redelivery after TTL stays once-only!
+    late_dup = broker.record_child_announce(
+        daily_run["run_ref"],
+        child_run_id=sp1_child_run,
+        result_id="res-after-ttl-1",
+        case_ref="case:r1-ttl",
+        artifact_id="art-late-1",
+        checksum="b" * 64,
+        late=True,
+    )
+    assert late_dup["status"] == "duplicate_ignored" and late_dup["adopted"] is False
+

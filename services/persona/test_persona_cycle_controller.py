@@ -4577,3 +4577,74 @@ def test_tool_dev_a_controller_gap_classification_scoped_readback_and_boundary(t
     consult_persona = {**ordinary, "lifecycle_state": "consultable"}
     assert owners.observe_tool_capability_requests(consult_persona) == []
 
+
+def test_r4_cycle_controller_caps_tool_capability_requests_to_two_per_run(system, monkeypatch):
+    """AC3 (R4 P1-A): PersonaCycleController enforces MAX_REQUESTS_PER_RUN = 2 inside a single OODA cycle."""
+    from services.persona.tool_capability_requests import MAX_REQUESTS_PER_RUN
+
+    assert MAX_REQUESTS_PER_RUN == 2
+    controller, state, owner, _ = system
+    submitted_ops: list[str] = []
+
+    def _fake_submit(persona, payload, *, idempotency_key):
+        submitted_ops.append(payload["request"]["requested_operation"])
+        idx = len(submitted_ops)
+        return {
+            "request_id": f"tcr-run-{idx}",
+            "version": 1,
+            "tenant_id": persona["tenant_id"],
+            "persona_id": persona["persona_id"],
+            "content_digest": "d" * 64,
+            "status": "under_review",
+            "governance_decision_id": f"toolcap-run-{idx}",
+            "governance_decision_state": "proposed",
+            "governance_delivery_status": "submitted",
+            "profile_revision_at_submit": "persona-tool-profile-v3:test",
+            "profile_changed": False,
+            "request": payload["request"],
+        }
+
+    monkeypatch.setattr(controller.owners, "submit_tool_capability_request", _fake_submit)
+
+    def _make_tcr_prop(op: str) -> dict:
+        return {
+            "kind": "tool_capability_request",
+            "reason": f"Need {op}",
+            "evidence_refs": ["facts:persona:persona-cycle-test"],
+            "case_file_item_ids": [],
+            "parameters": {
+                "capability_gap_type": "source_or_entitlement_gap",
+                "research_question": f"Q for {op}",
+                "requested_operation": op,
+                "capability_tags": ["research"],
+                "why_existing_insufficient": "Not available",
+                "expected_input": "symbol",
+                "expected_output": "series",
+                "data_classes": ["market_ohlcv"],
+                "min_data_scope": "TWSE 60d read_only",
+                "read_write_behavior": "read_only",
+                "budget": {"max_calls_per_run": 2, "max_latency_seconds": 30, "cost_cap_note": "bounded"},
+                "acceptance_cases": ["positive", "negative"],
+            },
+        }
+
+    state["answer"] = {
+        "orient": "Testing per-run capability request cap",
+        "proposals": [
+            {**_make_tcr_prop("broker_branch_net_flow"), "none_applicable_reason": "Testing per-run cap"},
+            {**_make_tcr_prop("order_book_imbalance"), "none_applicable_reason": "Testing per-run cap"},
+            {**_make_tcr_prop("capital_flows_daily"), "none_applicable_reason": "Testing per-run cap"},
+        ],
+        "memory_candidates": [],
+    }
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+    pkt = controller.consume_run(persona, "job-1", run(901))
+    decisions = pkt["persona_cycle"]["decisions"]
+    assert len(decisions) == 3, pkt
+    assert decisions[0]["status"] == "capability_request_recorded"
+    assert decisions[1]["status"] == "capability_request_recorded"
+    assert decisions[2]["status"] == "rejected"
+    assert decisions[2]["reason"] == "tool_capability_request_run_cap_reached"
+    assert len(submitted_ops) == 2
+
+

@@ -110,10 +110,10 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code for whole-file historical line retention (tracked under RC3 WP3.1); incremental risk-profile proposal routing audit event (PAPER-RISK-PROFILE-AUTORESOLVE-20261122, RC2, event_type=approval_decision_created) is bounded to at most 1 JSONL line (~480-620 bytes) per initial deterministic proposal creation apv-risk-profile-<sha256[:20]> (GET-first retry reuse of proposed/under_review/decided=rejected proposals and ambiguous_profile_mapping emit 0 lines)",
-   "cleanup": "none in this task for historical append-only audit lines (tracked under RC3 WP3.1); GET-first deterministic decision_id lookup suppresses duplicate POST /api/governance/approvals writes and duplicate audit lines on retry",
-   "growth_driver": "append-only JSONL governance audit journal (at most 1 approval_decision_created event per initial deterministic profile-mapping proposal creation; PAPER-RISK-PROFILE-AUTORESOLVE-20261122)",
-   "growth_per_day": "whole-file total unmeasured on hosted (RC3 WP3.3); incremental profile-mapping proposal routing growth at hosted scale (3 enrolled dev paper personas): <= 3 events (~1.6 KB one-time across 3 pools) and 0 B/day steady-state",
+   "cap": "none verified in code for whole-file historical line retention (tracked under RC3 WP3.1); incremental risk-profile proposal routing audit event (PAPER-RISK-PROFILE-AUTORESOLVE-20261122, RC2, event_type=approval_decision_created) is bounded to at most 1 JSONL line (~480-620 bytes) per initial deterministic proposal creation apv-risk-profile-<sha256[:20]> (GET-first retry reuse of proposed/under_review/decided=rejected proposals and ambiguous_profile_mapping emit 0 lines); incremental P1-A tool_capability_request proposal audit events (PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208) are bounded at emission by MAX_REQUESTS_PER_RUN = 2 per OODA cycle, cross-cycle open-request dedup, MAX_REQUESTS_PER_PERSONA = 200, and MAX_REQUESTS_PER_TENANT = 1000",
+   "cleanup": "none in this task for historical append-only audit lines (tracked under RC3 WP3.1); GET-first deterministic decision_id lookup suppresses duplicate POST /api/governance/approvals writes and duplicate audit lines on retry; P1-A cross-cycle dedup suppresses duplicate Governance proposals for identical open capability requests",
+   "growth_driver": "append-only JSONL governance audit journal (at most 1 approval_decision_created event per initial deterministic profile-mapping proposal creation; PAPER-RISK-PROFILE-AUTORESOLVE-20261122; plus event-driven P1-A tool_capability_request proposals, <= 2/cycle/persona, 0 new recurring jobs)",
+   "growth_per_day": "whole-file total unmeasured on hosted (RC3 WP3.3); incremental profile-mapping proposal routing growth at hosted scale (3 enrolled dev paper personas): <= 3 events (~1.6 KB one-time across 3 pools) and 0 B/day steady-state; incremental P1-A tool_capability_request audit growth at hosted dev scale (3 enrolled personas, <= 2/cycle, cross-cycle dedup): <= 6 events/day (~3-4 KB/day ceiling, typically 0-2 events/week)",
    "kind": "jsonl",
    "name": "audit.jsonl",
    "owner": "governance",
@@ -1757,17 +1757,17 @@
     "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
    },
    "bound_status": "bounded",
-   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=44 calls/run; calls.measurement JSON capped at MAX_MEASUREMENT_BYTES = 8192); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
-   "cleanup": "expired runs (expires_at <= now) and their calls deleted by _Store._prune_locked on register, find_for_session, and run_record; orphan calls deleted and oldest runs over MAX_RUNS or MAX_CALLS evicted atomically (runs + calls together, never deleting individual rows from a still-live run); active runs refuse fail-closed (call_store_cap_reached) if no older run can be evicted; authorizations deleted on first use and on TTL/cap at add_authorization",
-   "growth_driver": "registered persona daily_cycle, panel_interpretation, and research_child runs, per-run tool calls (including bounded calls.measurement JSON receipt added by PERSONA-TOOL-P3-A-20261201), and one-time hook authorizations in SQLite (event-driven; 0 new recurring jobs)",
-   "growth_per_day": "about 3-10 runs/day (<=440 calls/day, <=45 authorizations/day) at hosted scale; <=7 KB/day for run binding/child-lineage columns plus <= ~1.5 KB/call typical (<=8192 B hard cap, <= ~660 KB/day typical / <= 3.6 MB/day worst-case ceiling at 440 calls/day) for calls.measurement before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS",
+   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=44 calls/run; calls.measurement JSON capped at MAX_MEASUREMENT_BYTES = 8192); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); child_delegations: MAX_CHILD_DELEGATION_EVENTS = 2000 (TTL CHILD_DELEGATION_TTL_SECONDS = 604800s / 7 days, surviving across 1h runs TTL); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
+   "cleanup": "expired runs (expires_at <= now) and their calls deleted by _Store._prune_locked on register, find_for_session, and run_record; expired child_delegations (> 7d) and oldest rows over MAX_CHILD_DELEGATION_EVENTS = 2000 pruned in _Store._prune_locked and record_child_event; orphan calls deleted and oldest runs over MAX_RUNS or MAX_CALLS evicted atomically (runs + calls together, never deleting individual rows from a still-live run); active runs refuse fail-closed (call_store_cap_reached) if no older run can be evicted; authorizations deleted on first use and on TTL/cap at add_authorization",
+   "growth_driver": "registered persona daily_cycle, panel_interpretation, and research_child runs, per-run tool calls (including bounded calls.measurement JSON receipt added by PERSONA-TOOL-P3-A-20261201), durable child_delegations recovery events (PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208), and one-time hook authorizations in SQLite (event-driven; 0 new recurring jobs)",
+   "growth_per_day": "about 3-10 runs/day (<=440 calls/day, <=45 authorizations/day, <=24 child_delegations events/day) at hosted scale; <=7 KB/day for run binding/child-lineage columns, <=48 KB/day for child_delegations before 7d TTL pruning, plus <= ~1.5 KB/call typical (<=8192 B hard cap, <= ~660 KB/day typical / <= 3.6 MB/day worst-case ceiling at 440 calls/day) for calls.measurement before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS/MAX_CHILD_DELEGATION_EVENTS",
    "kind": "sqlite_connect",
    "name": "services/openclaw-gateway-adapter/persona_tool_broker.py",
    "owner": "openclaw-gateway-adapter",
    "readers": [
     "services/openclaw-gateway-adapter/persona_tool_broker.py"
    ],
-   "task": "PERSONA-TOOL-P0-B-20261201, PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-P3-A-20261201"
+   "task": "PERSONA-TOOL-P0-B-20261201, PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-P3-A-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208"
   },
   {
    "bound_status": "unreviewed",
@@ -3171,6 +3171,25 @@
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_CHILD_DELEGATION_EVENTS = 2000",
+    "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
+   },
+   "bound_status": "bounded",
+   "cap": "MAX_CHILD_DELEGATION_EVENTS = 2000 rows, oldest evicted first on prune/write; TTL CHILD_DELEGATION_TTL_SECONDS = 604800s (7 days); MAX_CONCURRENT_CHILDREN_PER_RUN = 2, MAX_CHILD_DEPTH = 1",
+   "cleanup": "_Store._prune_locked and record_child_event delete rows past expires_at (7d) and evict oldest rows above MAX_CHILD_DELEGATION_EVENTS = 2000 synchronously at write/read time",
+   "growth_driver": "event-driven durable child delegation, late/once-only announce, and revocation events in PersonaToolBroker surviving across 1h parent run TTL (0 new recurring jobs)",
+   "growth_per_day": "at hosted dev scale (3 enrolled personas x <= 2 concurrent children/run x ~1-3 runs/day): <= 12-24 events/day (~1-2 KB/event, <= ~48 KB/day) before 7-day TTL pruning; 0 B/day net steady state",
+   "kind": "table",
+   "name": "child_delegations",
+   "owner": "openclaw-gateway-adapter",
+   "readers": [
+    "services/openclaw-gateway-adapter/persona_tool_broker.py",
+    "services/openclaw-gateway-adapter/main.py"
+   ],
+   "task": "PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208"
   },
   {
    "bound_proof": {
@@ -5409,10 +5428,10 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code for total historical approval rows (tracked under RC3 WP3.1); incremental profile-mapping owner proposal routing (PAPER-RISK-PROFILE-AUTORESOLVE-20261122, RC2) is keyed by deterministic decision_id primary key apv-risk-profile-<sha256(tenant_id|pool_id|profile|policy_digest|pool_digest)[:20]> (at most 1 row ~1.1 KB per distinct unresolved (tenant, pool, profile, policy_digest, pool_digest) tuple; GET-first reuse of proposed/under_review/decided=rejected rows and 0 rows inserted on ambiguous_profile_mapping); incremental locked metadata.grant_scope binding (PERSONA-TOOL-P1-B-20261201) updates an existing tool_capability_request approval row in place (~400-800 B JSON, 0 new rows)",
-   "cleanup": "in-place keyed UPDATE on decision_id primary key when risk owner decides or expires the proposal or records locked metadata.grant_scope on tool_capability_request approval; GET-first deterministic lookup reuses existing proposed/under_review/decided=rejected rows without inserting duplicates on provisioning or repair retry",
-   "growth_driver": "keyed Postgres governance.approval_decisions rows created on event-driven POST /api/governance/approvals after GET-first deterministic ID miss (PAPER-RISK-PROFILE-AUTORESOLVE-20261122) plus in-place metadata.grant_scope updates on approved tool_capability_request decisions (PERSONA-TOOL-P1-B-20261201; 0 new recurring jobs)",
-   "growth_per_day": "whole-table total unmeasured on hosted (RC3 WP3.3); incremental profile-mapping proposal growth at hosted scale (3 enrolled dev paper personas): <= 3 keyed rows (~3.4 KB total across 3 pools) and 0 B/day steady-state; incremental locked metadata.grant_scope growth at hosted scale (<= 1-2 tool_use_grant approvals/persona/week across 3 personas): <= ~1 KB/day (~400-800 B per approved decision, 0 new rows)",
+   "cap": "none verified in code for total historical approval rows (tracked under RC3 WP3.1); incremental profile-mapping owner proposal routing (PAPER-RISK-PROFILE-AUTORESOLVE-20261122, RC2) is keyed by deterministic decision_id primary key apv-risk-profile-<sha256(tenant_id|pool_id|profile|policy_digest|pool_digest)[:20]> (at most 1 row ~1.1 KB per distinct unresolved (tenant, pool, profile, policy_digest, pool_digest) tuple; GET-first reuse of proposed/under_review/decided=rejected rows and 0 rows inserted on ambiguous_profile_mapping); incremental P1-A tool_capability_request proposal rows (PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208) are bounded at emission by MAX_REQUESTS_PER_RUN = 2 per OODA cycle, cross-cycle open-request dedup, MAX_REQUESTS_PER_PERSONA = 200, and MAX_REQUESTS_PER_TENANT = 1000 (~1.5-2.5 KB/row); incremental locked metadata.grant_scope binding (PERSONA-TOOL-P1-B-20261201) updates an existing tool_capability_request approval row in place (~400-800 B JSON, 0 new rows)",
+   "cleanup": "in-place keyed UPDATE on decision_id primary key when risk owner decides or expires the proposal or records locked metadata.grant_scope on tool_capability_request approval; GET-first deterministic lookup reuses existing proposed/under_review/decided=rejected rows without inserting duplicates on provisioning or repair retry; P1-A cross-cycle dedup prevents duplicate proposal rows for identical open capability requests; whole-table Governance retention remains RC3 WP3.1",
+   "growth_driver": "keyed Postgres governance.approval_decisions rows created on event-driven POST /api/governance/approvals after GET-first deterministic ID miss (PAPER-RISK-PROFILE-AUTORESOLVE-20261122) plus event-driven P1-A tool_capability_request proposals (<= 2/cycle/persona, cross-cycle deduplicated) and in-place metadata.grant_scope updates on approved tool_capability_request decisions (PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208; 0 new recurring jobs)",
+   "growth_per_day": "whole-table total unmeasured on hosted (RC3 WP3.3); incremental profile-mapping proposal growth at hosted scale (3 enrolled dev paper personas): <= 3 keyed rows (~3.4 KB total across 3 pools) and 0 B/day steady-state; incremental P1-A tool_capability_request proposal growth at hosted dev scale (3 enrolled personas, <= 2/cycle, cross-cycle dedup): <= 6 rows/day (~9-15 KB/day ceiling, typically 0-2 rows/week); incremental locked metadata.grant_scope growth at hosted scale (<= 1-2 tool_use_grant approvals/persona/week across 3 personas): <= ~1 KB/day (~400-800 B per approved decision, 0 new rows)",
    "kind": "schema_table",
    "name": "governance.approval_decisions",
    "owner": "schema:governance",
@@ -5424,10 +5443,10 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code for whole-table historical row retention (tracked under RC3 WP3.1); incremental risk-profile proposal routing audit row (PAPER-RISK-PROFILE-AUTORESOLVE-20261122, RC2, event_type=approval_decision_created) is bounded to at most 1 row (~480-620 bytes) per initial deterministic proposal creation apv-risk-profile-<sha256[:20]> (GET-first retry reuse of proposed/under_review/decided=rejected proposals and ambiguous_profile_mapping emit 0 rows)",
-   "cleanup": "none in this task for historical append-only audit rows (tracked under RC3 WP3.1); GET-first deterministic decision_id lookup suppresses duplicate POST /api/governance/approvals writes and duplicate audit rows on retry",
-   "growth_driver": "append-only Postgres governance.audit_events rows (at most 1 approval_decision_created row per initial deterministic profile-mapping proposal creation; PAPER-RISK-PROFILE-AUTORESOLVE-20261122)",
-   "growth_per_day": "whole-table total unmeasured on hosted (RC3 WP3.3); incremental profile-mapping proposal routing growth at hosted scale (3 enrolled dev paper personas): <= 3 rows (~1.6 KB one-time across 3 pools) and 0 B/day steady-state",
+   "cap": "none verified in code for whole-table historical row retention (tracked under RC3 WP3.1); incremental risk-profile proposal routing audit row (PAPER-RISK-PROFILE-AUTORESOLVE-20261122, RC2, event_type=approval_decision_created) is bounded to at most 1 row (~480-620 bytes) per initial deterministic proposal creation apv-risk-profile-<sha256[:20]> (GET-first retry reuse of proposed/under_review/decided=rejected proposals and ambiguous_profile_mapping emit 0 rows); incremental P1-A tool_capability_request proposal audit rows (PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208) are bounded at emission by MAX_REQUESTS_PER_RUN = 2 per OODA cycle, cross-cycle open-request dedup, MAX_REQUESTS_PER_PERSONA = 200, and MAX_REQUESTS_PER_TENANT = 1000",
+   "cleanup": "none in this task for historical append-only audit rows (tracked under RC3 WP3.1); GET-first deterministic decision_id lookup suppresses duplicate POST /api/governance/approvals writes and duplicate audit rows on retry; P1-A cross-cycle dedup suppresses duplicate Governance proposals for identical open capability requests",
+   "growth_driver": "append-only Postgres governance.audit_events rows (at most 1 approval_decision_created row per initial deterministic profile-mapping proposal creation; PAPER-RISK-PROFILE-AUTORESOLVE-20261122; plus event-driven P1-A tool_capability_request proposals, <= 2/cycle/persona, 0 new recurring jobs)",
+   "growth_per_day": "whole-table total unmeasured on hosted (RC3 WP3.3); incremental profile-mapping proposal routing growth at hosted scale (3 enrolled dev paper personas): <= 3 rows (~1.6 KB one-time across 3 pools) and 0 B/day steady-state; incremental P1-A tool_capability_request audit growth at hosted dev scale (3 enrolled personas, <= 2/cycle, cross-cycle dedup): <= 6 rows/day (~3-4 KB/day ceiling, typically 0-2 rows/week)",
    "kind": "schema_table",
    "name": "governance.audit_events",
    "owner": "schema:governance",
@@ -5658,7 +5677,7 @@
    },
    "bound_status": "unreviewed",
    "cap": "none verified in code for whole-table legacy persona row cardinality (tracked under RC3 WP3.1); incremental metadata.tool_profile_state (PERSONA-TOOL-P1-B-20261201) bounded by 50/200/200; incremental metadata.tool_usage_measurements (PERSONA-TOOL-P3-A-20261201) bounded synchronously by MAX_RECEIPT_RECORDS_PER_PERSONA = 200, MAX_WORK_SUMMARIES_PER_PERSONA = 100, MAX_REPLAY_RECEIPTS_PER_PERSONA = 100 (~1.5 KB/receipt, <= ~350 KB/persona steady-state cap; blocked on direct POST/PATCH /api/personas and HarnessPatch)",
-   "cleanup": "none verified for whole-table legacy persona rows (tracked under RC3 WP3.1); synchronous write-time compaction in tool_profile_revisions.py::_prune_bounded_state (50/200/200) and services/persona/tool_usage_measurements.py::_prune_bounded_measurement_state (drops oldest terminal receipts above 200, oldest replays above 100, and oldest terminal work summaries above 100 on every write)",
+   "cleanup": "none verified for whole-table legacy persona rows (tracked under RC3 WP3.1); synchronous write-time compaction in tool_profile_revisions.py::_prune_bounded_state (strictly <= 50 revisions via two-pass compaction dropping non-protected historical revisions of any state while preserving baseline r1, active_revision, and pending_revision; plus <= 200 revoked_decisions / <= 200 applied_decisions protecting active/pending refs) and services/persona/tool_usage_measurements.py::_prune_bounded_measurement_state (drops oldest terminal receipts above 200, oldest replays above 100, and oldest terminal work summaries above 100 on every write)",
    "growth_driver": "owner-store or SQL table rows written by the owner service; incremental metadata.tool_profile_state (P1-B) and metadata.tool_usage_measurements (P3-A) updates are event-driven via atomic PersistentPersonaOwner.try_metadata_cas (0 new recurring jobs, 0 new rows)",
    "growth_per_day": "whole-table legacy rows unmeasured on hosted (RC3 WP3.3); incremental metadata.tool_profile_state ~1-2 KB/day; incremental metadata.tool_usage_measurements at hosted dev scale (3 trading personas x 1-3 cycles/day x <=15 measured receipts/cycle x ~1.5 KB/receipt = ~68-200 KB/day before steady-state compaction and 0 B/day net once 200-receipt/100-work/100-replay caps per persona are reached)",
    "kind": "schema_table",
@@ -5690,14 +5709,14 @@
   },
   {
    "bound_proof": {
-    "contains": "MAX_REQUESTS_PER_PERSONA = 200",
+    "contains": "MAX_REQUESTS_PER_TENANT = 1000",
     "file": "services/persona/tool_capability_requests.py"
    },
    "bound_status": "bounded",
-   "cap": "MAX_REQUESTS_PER_PERSONA = 200 per persona, MAX_TOTAL_REQUESTS = 2000 globally, MAX_REQUEST_BYTES = 16384 per serialized request (~32 MB absolute worst-case ceiling; ~1.5-3 KB typical per row); deduplicated by (tenant_id, persona_id, Idempotency-Key); P1-B record_apply_transition updates status/apply metadata in place within MAX_REQUEST_BYTES",
-   "cleanup": "PersistentToolCapabilityRequestOwner._prune_terminal_if_needed prunes terminal records (declined, expired, revoked, rejected) older than TERMINAL_RETENTION_DAYS = 90 before write when approaching cap, and _enforce_cap refuses fail-closed (HTTP 429) if active requests remain at cap",
-   "growth_driver": "ordinary Persona daily_cycle OODA tool_capability_request proposals routed through POST /api/personas/{persona_id}/tool-capability-requests plus in-place CAS lifecycle transitions (applied/effective/apply_failed/revoked via PERSONA-TOOL-P1-B-20261201; event-driven, 0 new recurring jobs, 0 new rows from transitions)",
-   "growth_per_day": "at hosted dev scale (3 enrolled ordinary personas, <= 1 daily cycle/persona/day, <= 1-2 capability requests/cycle): <= 6 rows/day (~12-18 KB/day typical, <= 96 KB/day worst-case) bounded by MAX_REQUESTS_PER_PERSONA = 200 and MAX_TOTAL_REQUESTS = 2000; in-place P1-B apply/effective/revoked transitions add 0 rows",
+   "cap": "MAX_REQUESTS_PER_PERSONA = 200 per persona, MAX_REQUESTS_PER_TENANT = 1000 per tenant (isolated so one tenant cannot starve another), MAX_TOTAL_REQUESTS = 2000 globally, MAX_REQUESTS_PER_RUN = 2 per OODA cycle (MAX_OWNER_REQUESTS_PER_RUN = 20 on direct owner API), MAX_REQUEST_BYTES = 16384 per serialized request (~32 MB absolute worst-case ceiling; ~1.5-3 KB typical per row); deduplicated by (tenant_id, persona_id, Idempotency-Key) and cross-cycle by normalized open-request dedup key (request_kind, requested_op, capability_id, target_host, risk_class, target_scope); P1-B record_apply_transition updates status/apply metadata in place within MAX_REQUEST_BYTES",
+   "cleanup": "PersistentToolCapabilityRequestOwner.expire_overdue_requests marks open requests older than DEFAULT_REQUEST_EXPIRY_DAYS = 30 as expired, transition_terminal_status / POST /api/personas/{persona_id}/tool-capability-requests/{request_id}/status and reconcile_terminal_statuses record real declined/rejected/expired/revoked terminal transitions, and _prune_terminal_if_needed prunes terminal records older than TERMINAL_RETENTION_DAYS = 90 synchronously before write when approaching persona/tenant/global cap; _enforce_cap refuses fail-closed (HTTP 429) if active requests remain at cap",
+   "growth_driver": "ordinary Persona daily_cycle OODA tool_capability_request proposals routed through POST /api/personas/{persona_id}/tool-capability-requests (capped at MAX_REQUESTS_PER_RUN = 2/cycle and cross-cycle deduplicated) plus in-place CAS lifecycle transitions (applied/effective/apply_failed/declined/rejected/expired/revoked; event-driven, 0 new recurring jobs, 0 new rows from transitions)",
+   "growth_per_day": "at hosted dev scale (3 enrolled ordinary personas, <= 1 daily cycle/persona/day, <= 2 capability requests/cycle, cross-cycle dedup across open requests): <= 6 rows/day (~12-18 KB/day typical, <= 96 KB/day worst-case) bounded by MAX_REQUESTS_PER_PERSONA = 200, MAX_REQUESTS_PER_TENANT = 1000, and MAX_TOTAL_REQUESTS = 2000; in-place transitions add 0 rows",
    "kind": "schema_table",
    "name": "persona.tool_capability_requests",
    "owner": "schema:persona",
@@ -5706,7 +5725,7 @@
     "services/persona/tool_profile_revisions.py",
     "services/persona/write_owner.py"
    ],
-   "task": "PERSONA-TOOL-P1-A-20261201, PERSONA-TOOL-P1-B-20261201"
+   "task": "PERSONA-TOOL-P1-A-20261201, PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208"
   },
   {
    "bound_status": "unreviewed",
@@ -7563,7 +7582,7 @@
    },
    "cadence": "Event-driven on Governance tool_use_grant apply, Gateway sync/activation, revocation reconciliation, rollback, or operator freeze/kill-switch control change; 0 new recurring jobs.",
    "cap": "MAX_PROFILE_REVISIONS_PER_PERSONA = 50 revisions, MAX_REVOKED_DECISIONS_PER_PERSONA = 200 tombstones, and MAX_APPLIED_DECISIONS_PER_PERSONA = 200 applied decision receipts per persona row (<= ~50 KB typical steady-state, <= ~250 KB absolute worst-case ceiling per persona); direct POST/PATCH /api/personas and HarnessPatch cannot write metadata.tool_profile_state.",
-   "cleanup": "Synchronous write-time compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state drops oldest superseded/revoked/rolled_back revisions above 50 while preserving baseline r1, active_revision, and pending_revision, and trims revoked_decisions and applied_decisions maps to 200 entries; legacy whole-table persona.personas row retention remains RC3 WP3.1.",
+   "cleanup": "Synchronous write-time two-pass compaction in services/persona/tool_profile_revisions.py::_prune_bounded_state strictly caps revisions at <= 50 (pass 1 drops oldest terminal/non-active revisions; pass 2 drops oldest remaining non-protected revisions of any state while preserving baseline revision_number==1, active_revision, and pending_revision) and trims revoked_decisions and applied_decisions maps to <= 200 entries while protecting decision_ids referenced by active/pending revisions; legacy whole-table persona.personas row retention remains RC3 WP3.1.",
    "count_at_hosted_scale": "3 enrolled ordinary dev personas -> 1 in-place metadata.tool_profile_state object per persona row (<= 1-2 grant transitions/persona/week typical; 0 new rows).",
    "growth_per_day": "~1-2 KB/day across all 3 enrolled personas prior to steady-state cap; 0 B/day net persistent growth once per-persona revision/decision caps are reached.",
    "kind": "in_place_jsonb_metadata_state",
@@ -7576,8 +7595,73 @@
     "services/persona/probe_tool_profile_revision_readback.py"
    ],
    "size": "~2-4 KB per tool profile revision; <= 50 KB/persona typical steady-state (<= ~150 KB across 3 personas).",
-   "task": "PERSONA-TOOL-P1-B-20261201",
+   "task": "PERSONA-TOOL-P1-B-20261201, PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208",
    "writer": "PersistentToolProfileRevisionOwner writes metadata.tool_profile_state in place on existing persona.personas rows via PersistentPersonaOwner.try_metadata_cas; no new table, file, queue, or background job."
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA = 50",
+    "file": "services/persona/write_owner.py"
+   },
+   "cadence": "Event-driven on P1-B tool_profile sync/reconcile/rollback or explicit capability snapshot publication; 0 new recurring jobs.",
+   "cap": "MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA = 50 snapshots per persona and MAX_TOTAL_CAPABILITY_SNAPSHOTS = 2000 globally across all personas (~2-5 KB/snapshot, <= ~250 KB/persona, <= ~10 MB global ceiling).",
+   "cleanup": "Synchronous write-time compaction in PersistentCapabilitySnapshotOwner._prune_snapshots_if_needed (services/persona/write_owner.py) deletes oldest excess snapshots beyond 50/persona and 2000 globally while always preserving the latest snapshot per (persona_id, scope).",
+   "count_at_hosted_scale": "3 enrolled ordinary dev personas x <= 2 scopes -> ~1-2 snapshots/persona/week typical (<= 150 retained across 3 personas).",
+   "growth_per_day": "<= ~5-15 KB/day prior to per-persona 50-snapshot cap; 0 B/day net steady state once cap is reached.",
+   "kind": "owner_store_table_and_json",
+   "name": "Persona capability_snapshots (PersistentCapabilitySnapshotOwner: persona.capability_snapshots / capability_snapshots.json)",
+   "owner": "persona (services/persona/write_owner.py)",
+   "readers": [
+    "services/persona/write_owner.py",
+    "services/persona/tool_profile_revisions.py",
+    "services/control-plane/persona/persona_policy_resolver.py"
+   ],
+   "size": "~2-5 KB per serialized CapabilitySnapshot (~100-250 KB/persona steady-state cap).",
+   "task": "PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208",
+   "writer": "PersistentCapabilitySnapshotOwner.upsert (called by PersistentToolProfileRevisionOwner on sync/rollback/reconcile and POST /api/personas/{persona_id}/capability-snapshots); 0 new recurring jobs."
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REQUESTS_PER_TENANT = 1000",
+    "file": "services/persona/tool_capability_requests.py"
+   },
+   "cadence": "Event-driven when an ordinary trading persona OODA daily_cycle emits a tool_capability_request proposal; 0 new recurring jobs.",
+   "cap": "Incremental P1-A emission into governance.approval_decisions, governance.audit_events, and audit.jsonl is bounded by MAX_REQUESTS_PER_RUN = 2 per OODA cycle (persona_cycle_controller.py), cross-cycle deduplication over open requests, MAX_REQUESTS_PER_PERSONA = 200, MAX_REQUESTS_PER_TENANT = 1000, MAX_TOTAL_REQUESTS = 2000, and DEFAULT_REQUEST_EXPIRY_DAYS = 30. Whole-table historical Governance retention remains RC3 WP3.1.",
+   "cleanup": "Cross-cycle dedup suppresses duplicate Governance approval creation for open requests; Governance approval rows are updated in place on decision/revocation; whole-table Governance table/JSONL archival remains tracked under RC3 WP3.1.",
+   "count_at_hosted_scale": "3 enrolled ordinary dev personas x <= 2 requests/cycle x <= 1 daily cycle/day -> <= 6 Governance proposal rows/day ceiling (typically 0-2/week after cross-cycle dedup).",
+   "growth_per_day": "<= ~15 KB/day ceiling in governance.approval_decisions + <= ~4 KB/day in governance.audit_events / audit.jsonl (typically < 1 KB/day).",
+   "kind": "incremental_governance_rows",
+   "name": "Persona P1-A Governance proposal & audit rows (tool_capability_request in governance.approval_decisions / governance.audit_events / audit.jsonl)",
+   "owner": "persona -> governance (services/persona/tool_capability_requests.py)",
+   "readers": [
+    "services/persona/tool_capability_requests.py",
+    "services/persona/tool_profile_revisions.py",
+    "services/governance/pg_store.py"
+   ],
+   "size": "~1.5-2.5 KB per approval_decisions row + ~0.5 KB per audit_events / audit.jsonl entry.",
+   "task": "PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208",
+   "writer": "PersistentToolCapabilityRequestOwner.submit creates 1 Governance approval row per distinct non-deduplicated tool_capability_request; 0 new recurring jobs."
+  },
+  {
+   "bound_proof": {
+    "contains": "DEV_BRIDGE_MAX_RETAINED_TERMINAL_PACKETS = 200",
+    "file": ".orchestrator/development_bridge/persona_tool_gap_intake.py"
+   },
+   "cadence": "Event-driven on human/operator DEV-A tool-gap bridge intake submission via submit_persona_tool_gap_to_bridge (development host only; 0 new recurring jobs or product-runtime writers).",
+   "cap": "DEV_BRIDGE_MAX_PENDING_TOOL_GAP_PACKETS = 50 pending tool-gap packets in pending/ (fail-closed inbox_cap_reached beyond cap), DEV_BRIDGE_MAX_RETAINED_TERMINAL_PACKETS = 200 retained terminal tool-gap packets across processed/ and failed/, DEV_BRIDGE_MAX_RETAINED_RECEIPTS = 200 retained receipts in receipts/, and DEV_BRIDGE_TERMINAL_RETENTION_DAYS = 90 retention age (~4-8 KB/packet, <= ~2.5 MB steady state).",
+   "cleanup": "Synchronous write-time cleanup in prune_persona_tool_gap_inbox (.orchestrator/development_bridge/persona_tool_gap_intake.py) invoked on every intake submission removes tool-gap JSON files in processed/, failed/, and receipts/ older than 90 days and trims oldest files above 200 terminal packets / 200 receipts while never touching pending/, processing/, or non-tool-gap bridge files.",
+   "count_at_hosted_scale": "Development host tooling inbox only (0 hosted product rows); <= 50 pending, <= 200 terminal packets, <= 200 receipts.",
+   "growth_per_day": "Typically 0-2 packets/week (~10 KB/week); 0 B/day net steady state once 200-file / 90-day pruning caps are reached.",
+   "kind": "development_host_bridge_inbox",
+   "name": "DEV-A persona_tool_gap bridge inbox (.orchestrator/assistant-dev-packets/{pending,processed,failed,receipts})",
+   "owner": "development-tooling (.orchestrator/development_bridge/persona_tool_gap_intake.py)",
+   "readers": [
+    ".orchestrator/development_bridge/persona_tool_gap_intake.py",
+    ".orchestrator/development_bridge/bridge.py"
+   ],
+   "size": "~4-8 KB per signed packet JSON and ~1-2 KB per receipt JSON (<= ~2.5 MB steady-state cap).",
+   "task": "PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208",
+   "writer": "submit_persona_tool_gap_to_bridge -> DevelopmentBridge.submit_packet with synchronous prune_persona_tool_gap_inbox enforcement (zero services.* imports)."
   },
   {
    "bound_proof": {
