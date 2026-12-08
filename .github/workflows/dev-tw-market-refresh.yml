@@ -76,6 +76,7 @@ jobs:
         if: ${{ steps.broker_preflight.outputs.complete != 'true' }}
         env:
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           SCHEDULE: ${{ env.REFRESH_SLOT }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
@@ -104,31 +105,62 @@ jobs:
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
           acquire_stderr="${lease_dir}/acquire.stderr"
           acquire_rc=0
-          python3 "${CONTROLLER}/scripts/dev_environment_lease.py" acquire \
-            --repository ajoe734/execute-plans \
-            --branch environment-coordination \
-            --path .pantheon/environment-leases/pantheon-dev-environment.json \
-            --resource pantheon-dev-environment \
-            --mode deployment \
-            --owner "pantheon:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
-            --ttl-seconds 300 \
-            --wait-seconds "${wait_seconds}" \
-            --poll-seconds "${poll_seconds}" \
-            --state-file "${lease_dir}/state.json" \
-            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            2>"${acquire_stderr}" || acquire_rc=$?
-          if [[ -s "${acquire_stderr}" ]]; then
-            cat "${acquire_stderr}" >&2
-          fi
-          if (( acquire_rc != 0 )); then
-            if (( acquire_rc == 75 )); then
-              summary_line="$(python3 scripts/tw_refresh_outcome_summary.py --lease-busy-summary "${acquire_stderr}" --schedule "${SCHEDULE:-}" --wait-seconds "${wait_seconds}")"
-              printf '%s\n' "${summary_line}"
-              if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-                printf '%s\n' "${summary_line}" >> "${GITHUB_STEP_SUMMARY}"
+          if [[ "${SCHEDULE:-}" == "broker_window" ]]; then
+            summary_out="${lease_dir}/acquire-summary.txt"
+            python3 scripts/tw_refresh_outcome_summary.py \
+              --acquire-broker-lease \
+              --schedule "${SCHEDULE}" \
+              --wait-seconds "${wait_seconds}" \
+              --poll-seconds "${poll_seconds}" \
+              --lease-cli "${CONTROLLER}/scripts/dev_environment_lease.py" \
+              --lease-repository ajoe734/execute-plans \
+              --lease-branch environment-coordination \
+              --lease-path .pantheon/environment-leases/pantheon-dev-environment.json \
+              --lease-resource pantheon-dev-environment \
+              --lease-mode deployment \
+              --lease-owner "pantheon:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
+              --lease-ttl-seconds 300 \
+              --lease-state-file "${lease_dir}/state.json" \
+              --lease-run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              --deploy-repository "${GITHUB_REPOSITORY}" \
+              --deploy-workflow nonprod-deploy.yml \
+              --summary-out "${summary_out}" || acquire_rc=$?
+            if (( acquire_rc != 0 )); then
+              if [[ -s "${summary_out}" ]]; then
+                cat "${summary_out}"
+                if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                  cat "${summary_out}" >> "${GITHUB_STEP_SUMMARY}"
+                fi
               fi
+              exit "${acquire_rc}"
             fi
-            exit "${acquire_rc}"
+          else
+            python3 "${CONTROLLER}/scripts/dev_environment_lease.py" acquire \
+              --repository ajoe734/execute-plans \
+              --branch environment-coordination \
+              --path .pantheon/environment-leases/pantheon-dev-environment.json \
+              --resource pantheon-dev-environment \
+              --mode deployment \
+              --owner "pantheon:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
+              --ttl-seconds 300 \
+              --wait-seconds "${wait_seconds}" \
+              --poll-seconds "${poll_seconds}" \
+              --state-file "${lease_dir}/state.json" \
+              --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              2>"${acquire_stderr}" || acquire_rc=$?
+            if [[ -s "${acquire_stderr}" ]]; then
+              cat "${acquire_stderr}" >&2
+            fi
+            if (( acquire_rc != 0 )); then
+              if (( acquire_rc == 75 )); then
+                summary_line="$(python3 scripts/tw_refresh_outcome_summary.py --lease-busy-summary "${acquire_stderr}" --schedule "${SCHEDULE:-}" --wait-seconds "${wait_seconds}")"
+                printf '%s\n' "${summary_line}"
+                if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                  printf '%s\n' "${summary_line}" >> "${GITHUB_STEP_SUMMARY}"
+                fi
+              fi
+              exit "${acquire_rc}"
+            fi
           fi
           echo "ld=${lease_dir}" >> "${GITHUB_OUTPUT}"
 
