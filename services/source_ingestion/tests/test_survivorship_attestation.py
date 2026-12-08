@@ -841,13 +841,26 @@ def test_omitted_stored_session_and_stale_summaries_match_full_and_fallback_per_
     assert after_stale_lineage == att.attest_daily_bars_window_full(root, sessions)
     assert after_stale_lineage["evidence_digest"] != after_stale_day["evidence_digest"]
 
-    # Shape 6c: new suspension run file changes evidence_digest and shows up in both summary and full paths.
-    susp_extra = root / "normalized" / att.SUSPENSION_DATASET / "date=2026-10-14" / "run-s3-unindexed.jsonl"
-    susp_extra.write_text(json.dumps({"metadata": {"normalized_row": {
-        "dataset": att.SUSPENSION_DATASET, "venue": "TWSE",
-        "api_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261019&response=json",
-        "symbol": "2330", "suspended_date": "2026-10-19", "resumed_date": None,
-    }}}) + "\n", encoding="utf-8")
+    # Shape 6c: new keyed suspension record changes evidence_digest and shows up in both summary and full paths.
+    from services.source_ingestion.connectors.base import SourceConnector, SourceRecord
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from types import SimpleNamespace
+
+    MarketDataStorageWriter(root).write_run(
+        result=SimpleNamespace(
+            records=[SourceRecord(
+                source_id="s-extra", connector_id="c", source_type="market", title="t", content_ref="r",
+                metadata={"dataset": att.SUSPENSION_DATASET, "date": "2026-10-19", "normalized_row": {
+                    "dataset": att.SUSPENSION_DATASET, "venue": "TWSE", "date": "2026-10-19",
+                    "api_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261019&response=json",
+                    "symbol": "2330", "suspended_date": "2026-10-19", "resumed_date": None,
+                }},
+            )],
+            run=SimpleNamespace(ingest_run_id="run-s3"),
+        ),
+        connector=SourceConnector(connector_id="collector-tw-trading-suspension", source_type="market",
+                                  provider="collector", license_scope="internal", metadata={}),
+    )
 
     att._WINDOW_CACHE.clear()
     after_extra_susp = att.attest_daily_bars_window(root, sessions)
@@ -880,3 +893,316 @@ def test_executable_probe_compare_full_and_budgets_without_writes(tmp_path):
     assert result["full_comparison"]["exact_match"] is True
     assert "attestation" not in result
     assert {str(p): p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()} == before
+
+
+# -- SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 -------------------------------------------------------
+
+def _build_dual_run_files_and_keyed_store(tmp_path: Path) -> tuple[Path, list[str]]:
+    """Build a hosted-shaped store with legacy normalized/ run files (including duplicates)
+    covering all AC5 shapes, then backfill into keyed/ leaving legacy run files intact."""
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    from services.source_ingestion.connectors.base import SourceConnector, SourceRecord
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.tests.test_daily_bars_store import make_rows
+    from scripts.backfill_keyed_aux_datasets import backfill_store
+
+    # Window: 2026-10-12 (Mon), [10-13 holiday], 2026-10-14 (Wed), [10-15 unscheduled closure],
+    # 2026-10-16 (Fri), 2026-10-19 (Mon), 2026-10-20 (Tue - outside TWSE suspension endDate=20261019)
+    sessions = ["2026-10-12", "2026-10-14", "2026-10-16", "2026-10-19", "2026-10-20"]
+    bars_store = DailyBarsStore(tmp_path)
+    for idx, day in enumerate(sessions):
+        rows = make_rows(4, trade_date=day, run=f"run-{day}")
+        for i, row in enumerate(rows):
+            venue, source, endpoint = (
+                ("TWSE", "collector-tw-twse-price-history", "MI_INDEX")
+                if i < 2
+                else ("TPEx", "collector-tw-tpex-price-history", "dailyQuotes")
+            )
+            # 2026-10-12: legacy pre-intake (no status_known, upgraded by tw_market_status_capture)
+            # 2026-10-14: legacy pre-intake WITHOUT status_capture on TPEx (unknown non_traded)
+            # 2026-10-16, 10-19, 10-20: modern with trading_status
+            if idx in (0, 1):
+                row.update(
+                    available_time=datetime(2026, 10, 21, tzinfo=timezone.utc),
+                    _capture={"venue": venue, "collector_source_id": source, "upstream_endpoint": endpoint,
+                              "bundle_sha12": f"leg{idx:09d}"},
+                )
+            else:
+                row.update(
+                    trading_status="traded",
+                    available_time=datetime(2026, 10, 21, tzinfo=timezone.utc),
+                    _capture={"venue": venue, "collector_source_id": source, "upstream_endpoint": endpoint,
+                              "bundle_sha12": f"mod{idx:09d}"},
+                )
+                if i % 2:
+                    row.update(trading_status="not_traded", close=None)
+        bars_store.write_day(day, rows, ingest_run_id=f"run-{day}")
+
+    # Write legacy run files directly (explicit run_files mode) to mirror hosted pre-backfill state.
+    def _write_run_file(dataset: str, day: str, name: str, rows: list[dict]) -> None:
+        p = tmp_path / "normalized" / dataset / f"date={day}" / f"{name}.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n", encoding="utf-8")
+
+    # 1. Holidays: 2026-10-13 closed on both venues (duplicated across 2 runs)
+    h_twse = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json"
+    h_tpex = "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2026&response=json"
+    hol_rows = [
+        {"source_id": "h1", "connector_id": "collector-tw-trading-holidays", "dataset": att.HOLIDAY_DATASET,
+         "metadata": {"dataset": att.HOLIDAY_DATASET, "date": "2026-10-13", "normalized_row": {
+             "dataset": att.HOLIDAY_DATASET, "venue": "TWSE", "date": "2026-10-13", "trade_date": "2026-10-13",
+             "holiday_name": "國慶補假", "is_closed": True, "closed": True, "api_endpoint": h_twse}}},
+        {"source_id": "h2", "connector_id": "collector-tw-trading-holidays", "dataset": att.HOLIDAY_DATASET,
+         "metadata": {"dataset": att.HOLIDAY_DATASET, "date": "2026-10-13", "normalized_row": {
+             "dataset": att.HOLIDAY_DATASET, "venue": "TPEx", "date": "2026-10-13", "trade_date": "2026-10-13",
+             "holiday_name": "國慶補假", "is_closed": True, "closed": True, "api_endpoint": h_tpex}}},
+    ]
+    _write_run_file(att.HOLIDAY_DATASET, "2026-10-13", "run-h1", hol_rows)
+    _write_run_file(att.HOLIDAY_DATASET, "2026-10-13", "run-h2", hol_rows)
+
+    # 2. Status captures:
+    # - 2026-10-12: known non_traded for both venues
+    # - 2026-10-14: known non_traded for TWSE ONLY (TPEx stays unknown -> pre-intake gap)
+    # - 2026-10-15: unscheduled weekday closure (both venues no_data=True, row_count=0, observed after 2026-10-15)
+    def _status_row(day: str, venue: str, *, known: bool, no_data: bool, row_count: int, non_traded: list[str], tag: str) -> dict:
+        sha = (tag * 64)[:64]
+        source_id = "collector-tw-twse-price-history" if venue == "TWSE" else "collector-tw-tpex-price-history"
+        upstream = "MI_INDEX" if venue == "TWSE" else "dailyQuotes"
+        return {
+            "source_id": f"st-{venue}-{day}", "connector_id": source_id, "dataset": att.STATUS_CAPTURE_DATASET,
+            "metadata": {
+                "dataset": att.STATUS_CAPTURE_DATASET, "trade_date": day,
+                "available_time": "2026-10-21T09:00:00Z", "content_hash": f"sha256:{sha}",
+                "collector": {"source_id": source_id, "bundle_sha256": (tag * 64)[:64], "bundle_status": "complete"},
+                "normalized_row": {
+                    "schema_version": "tw_market_status_capture.v1", "dataset": att.STATUS_CAPTURE_DATASET,
+                    "trade_date": day, "date": day, "venue": venue, "exchange": venue,
+                    "upstream_endpoint": upstream, "response_sha256": sha,
+                    "status_known": known, "no_data": no_data, "row_count": row_count, "non_traded": non_traded,
+                },
+            },
+        }
+
+    _write_run_file(att.STATUS_CAPTURE_DATASET, "2026-10-12", "r-st1", [
+        _status_row("2026-10-12", "TWSE", known=True, no_data=False, row_count=100, non_traded=["2317"], tag="1"),
+        _status_row("2026-10-12", "TPEx", known=True, no_data=False, row_count=80, non_traded=["1788"], tag="2"),
+    ])
+    _write_run_file(att.STATUS_CAPTURE_DATASET, "2026-10-14", "r-st2", [
+        _status_row("2026-10-14", "TWSE", known=True, no_data=False, row_count=100, non_traded=["2314"], tag="3"),
+    ])
+    _write_run_file(att.STATUS_CAPTURE_DATASET, "2026-10-15", "r-st3", [
+        _status_row("2026-10-15", "TWSE", known=False, no_data=True, row_count=0, non_traded=[], tag="4"),
+        _status_row("2026-10-15", "TPEx", known=False, no_data=True, row_count=0, non_traded=[], tag="5"),
+    ])
+
+    # 3. Suspensions: TWSE covers through 2026-10-19 (NOT 2026-10-20!), TPEx covers 2026; spanning intervals both venues.
+    twse_ep1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261018&response=json"
+    twse_ep2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261019&response=json"
+    tpex_ep = "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date=2026&cate=1&response=json"
+
+    def _srow(venue: str, ep: str, sym: str, start: str, end: str | None) -> dict:
+        nrow = {"dataset": att.SUSPENSION_DATASET, "venue": venue, "api_endpoint": ep,
+                "symbol": sym, "suspended_date": start, "trade_date": start, "date": start}
+        if end is not None:
+            nrow["resumed_date"] = end
+        return {"source_id": f"s-{venue}-{sym}-{start}", "connector_id": "collector-tw-trading-suspension",
+                "dataset": att.SUSPENSION_DATASET, "metadata": {"dataset": att.SUSPENSION_DATASET, "date": start, "normalized_row": nrow}}
+
+    _write_run_file(att.SUSPENSION_DATASET, "2026-10-12", "run-s1", [
+        _srow("TWSE", twse_ep1, "2317", "2026-10-12", "2026-10-16"),
+        _srow("TPEx", tpex_ep, "1788", "2026-10-12", "2026-10-19"),
+    ])
+    _write_run_file(att.SUSPENSION_DATASET, "2026-10-12", "run-s2", [
+        _srow("TWSE", twse_ep2, "2317", "2026-10-12", "2026-10-16"),
+        _srow("TPEx", tpex_ep, "1788", "2026-10-12", "2026-10-19"),
+    ])
+    _write_run_file(att.SUSPENSION_DATASET, "2026-10-14", "run-s2", [
+        _srow("TWSE", twse_ep2, "2454", "2026-10-14", None),
+    ])
+
+    report = backfill_store(tmp_path, apply=True)
+    assert report["totals"]["verification_failures_count"] == 0
+    return tmp_path, sessions
+
+
+@pytest.mark.parametrize("symbols", [None, ["2317.TW", "2454.TW", "1788.TWO"]])
+def test_keyed_aux_equivalence_all_ac5_shapes_and_single_date_stale_fallback(tmp_path, monkeypatch, symbols):
+    """AC4 & AC5: keyed per-date summary read matches BOTH full keyed read and legacy run-files full read
+    across spanning suspension intervals (both venues), out-of-range session, scheduled & unscheduled
+    closures, known & unknown non_traded status captures, stale single-date summary fallback, and
+    symbol projection — with zero keyed part opens and zero legacy run-file opens on the summary path."""
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+    from services.source_ingestion.daily_bars_store import KeyedDatasetStore
+
+    root, sessions = _build_dual_run_files_and_keyed_store(tmp_path)
+    att._WINDOW_CACHE.clear()
+
+    # Legacy run-files full baseline (same input before keyed migration).
+    rf_expected = att.attest_daily_bars_window_full(root, sessions, symbols=symbols, aux_source="run_files")
+    keyed_full = att.attest_daily_bars_window_full(root, sessions, symbols=symbols, aux_source="auto")
+
+    # Summary read must open ZERO keyed part files, ZERO lineage/Parquet, and ZERO legacy run files.
+    with monkeypatch.context() as mp:
+        mp.setattr(KeyedDatasetStore, "_read_partition",
+                   lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not read keyed part")))
+        mp.setattr(feed, "_iter_normalized_rows",
+                   lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not read normalized run files")))
+        mp.setattr(DailyBarsReader, "read_lineage",
+                   lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not read lineage")))
+        mp.setattr(DailyBarsReader, "read_not_traded",
+                   lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not read status parquet")))
+        actual = att.attest_daily_bars_window(root, sessions, symbols=symbols)
+
+    assert actual == keyed_full
+    # Exact semantic parity against legacy run files: flags, gaps, reasons, and non_traded details!
+    assert actual["includes_delisted"] == rf_expected["includes_delisted"] is True  # 10-13 holiday + 10-15 unscheduled closure
+    assert actual["includes_suspended"] == rf_expected["includes_suspended"] is False
+    assert actual["delisted"]["gaps"] == rf_expected["delisted"]["gaps"] == []
+    assert actual["suspended"]["gaps"] == rf_expected["suspended"]["gaps"]
+    assert actual["delisted"]["reasons"] == rf_expected["delisted"]["reasons"]
+    assert actual["suspended"]["reasons"] == rf_expected["suspended"]["reasons"]
+    assert actual["suspended"]["non_traded"] == rf_expected["suspended"]["non_traded"]
+    # Verify exact gap reasons:
+    reasons_by_session = {g["session"]: g["reason"] for g in actual["suspended"]["gaps"]}
+    assert "pre-intake format" in reasons_by_session["2026-10-14"]
+    assert reasons_by_session["2026-10-20"] == "no official tw_trading_suspension list fetched for TWSE covering 2026-10-20"
+    # Verify spanning suspension intervals on both venues:
+    nt_sessions = actual["suspended"]["non_traded"]["sessions"]
+    assert "2317.TWSE" in nt_sessions["2026-10-12"]["TWSE"]["suspension_record"]
+    assert "1788.TPEx" in nt_sessions["2026-10-16"]["TPEx"]["suspension_record"]
+    assert "2454.TWSE" in nt_sessions["2026-10-19"]["TWSE"]["suspension_record"]
+
+    # Stale summary on ONE keyed suspension partition falls back for ONLY that 1 date!
+    stale_manifest = root / "keyed" / att.SUSPENSION_DATASET / "_manifest" / "date=2026-10-14.json"
+    doc = json.loads(stale_manifest.read_text(encoding="utf-8"))
+    doc["survivorship_summary"]["binding_digest"] = "0" * 64
+    stale_manifest.write_text(json.dumps(doc), encoding="utf-8")
+
+    recomputed: list[tuple[str, str]] = []
+    orig_read_part = KeyedDatasetStore._read_partition
+
+    def spy_read_part(self, manifest):
+        recomputed.append((self.declaration.dataset, str(manifest.get("partition"))))
+        return orig_read_part(self, manifest)
+
+    att._WINDOW_CACHE.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(KeyedDatasetStore, "_read_partition", spy_read_part)
+        after_stale = att.attest_daily_bars_window(root, sessions, symbols=symbols)
+    assert recomputed == [(att.SUSPENSION_DATASET, "2026-10-14")]
+    assert after_stale["includes_delisted"] == actual["includes_delisted"]
+    assert after_stale["includes_suspended"] == actual["includes_suspended"]
+    assert after_stale["suspended"]["gaps"] == actual["suspended"]["gaps"]
+    assert after_stale["suspended"]["non_traded"] == actual["suspended"]["non_traded"]
+    assert after_stale["evidence_digest"] != actual["evidence_digest"]
+
+
+def test_backfill_keyed_aux_datasets_dry_run_apply_and_disagreements(tmp_path):
+    """AC6: dry-run-by-default backfill reports counts, bytes, runtime, and every date where duplicate
+    copies disagree without writing; --apply builds verified keyed partitions/summaries without deleting run files."""
+    import subprocess
+    import sys
+    from scripts.backfill_keyed_aux_datasets import backfill_store
+
+    def _w(dataset: str, day: str, name: str, rows: list[dict]) -> None:
+        p = tmp_path / "normalized" / dataset / f"date={day}" / f"{name}.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n", encoding="utf-8")
+
+    ep1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261110&response=json"
+    ep2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261112&response=json"
+    # Same suspension key on 2026-11-10: resumed_date changes (real disagreement!)
+    _w(att.SUSPENSION_DATASET, "2026-11-10", "run-1", [{
+        "source_id": "s1", "connector_id": "c", "dataset": att.SUSPENSION_DATASET,
+        "metadata": {"dataset": att.SUSPENSION_DATASET, "normalized_row": {
+            "dataset": att.SUSPENSION_DATASET, "venue": "TWSE", "symbol": "2314",
+            "trade_date": "2026-11-10", "date": "2026-11-10", "suspended_date": "2026-11-10",
+            "resumed_date": None, "api_endpoint": ep1,
+        }},
+    }])
+    _w(att.SUSPENSION_DATASET, "2026-11-10", "run-2", [{
+        "source_id": "s2", "connector_id": "c", "dataset": att.SUSPENSION_DATASET,
+        "metadata": {"dataset": att.SUSPENSION_DATASET, "normalized_row": {
+            "dataset": att.SUSPENSION_DATASET, "venue": "TWSE", "symbol": "2314",
+            "trade_date": "2026-11-10", "date": "2026-11-10", "suspended_date": "2026-11-10",
+            "resumed_date": "2026-11-11", "api_endpoint": ep2,
+        }},
+    }])
+    # Identical suspension event on 2026-11-05 across ep1 & ep2 -> NO disagreement!
+    _w(att.SUSPENSION_DATASET, "2026-11-05", "run-1", [{
+        "source_id": "s3", "connector_id": "c", "dataset": att.SUSPENSION_DATASET,
+        "metadata": {"dataset": att.SUSPENSION_DATASET, "normalized_row": {
+            "dataset": att.SUSPENSION_DATASET, "venue": "TWSE", "symbol": "2330",
+            "trade_date": "2026-11-05", "date": "2026-11-05", "suspended_date": "2026-11-05",
+            "resumed_date": "2026-11-06", "api_endpoint": ep1,
+        }},
+    }])
+    _w(att.SUSPENSION_DATASET, "2026-11-05", "run-2", [{
+        "source_id": "s4", "connector_id": "c", "dataset": att.SUSPENSION_DATASET,
+        "metadata": {"dataset": att.SUSPENSION_DATASET, "normalized_row": {
+            "dataset": att.SUSPENSION_DATASET, "venue": "TWSE", "symbol": "2330",
+            "trade_date": "2026-11-05", "date": "2026-11-05", "suspended_date": "2026-11-05",
+            "resumed_date": "2026-11-06", "api_endpoint": ep2,
+        }},
+    }])
+    # Holiday disagreement on 2026-09-25
+    h_ep = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json"
+    _w(att.HOLIDAY_DATASET, "2026-09-25", "run-1", [{
+        "source_id": "h1", "connector_id": "c", "dataset": att.HOLIDAY_DATASET,
+        "metadata": {"normalized_row": {
+            "dataset": att.HOLIDAY_DATASET, "venue": "TWSE", "date": "2026-09-25", "trade_date": "2026-09-25",
+            "holiday_name": "中秋節", "is_closed": False, "closed": False, "api_endpoint": h_ep,
+        }},
+    }])
+    _w(att.HOLIDAY_DATASET, "2026-09-25", "run-2", [{
+        "source_id": "h2", "connector_id": "c", "dataset": att.HOLIDAY_DATASET,
+        "metadata": {"normalized_row": {
+            "dataset": att.HOLIDAY_DATASET, "venue": "TWSE", "date": "2026-09-25", "trade_date": "2026-09-25",
+            "holiday_name": "中秋節", "is_closed": True, "closed": True, "api_endpoint": h_ep,
+        }},
+    }])
+
+    # CLI default is dry-run: zero files written under keyed/.
+    # Run exactly as the operator evidence command specifies (without PYTHONPATH).
+    import os
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, "scripts/backfill_keyed_aux_datasets.py", str(tmp_path)],
+        capture_output=True, text=True, timeout=30, env=clean_env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    dry = json.loads(proc.stdout)
+    assert dry["mode"] == "dry_run"
+    assert not (tmp_path / "keyed").exists()
+    assert dry["datasets"][att.SUSPENSION_DATASET]["disagreement_dates"] == ["2026-11-10"]
+    assert "resumed_date" in dry["datasets"][att.SUSPENSION_DATASET]["disagreements"][0]["keys"][0]["fields_differing"]
+    assert dry["datasets"][att.HOLIDAY_DATASET]["disagreement_dates"] == ["2026-09-25"]
+    assert dry["totals"]["run_files_scanned"] == 6 and dry["totals"]["keyed_total_bytes"] > 0
+
+    # Apply builds keyed partitions + summaries and preserves all existing run files untouched.
+    norm_before = sorted(p.relative_to(tmp_path).as_posix() for p in (tmp_path / "normalized").rglob("*") if p.is_file())
+    applied = backfill_store(tmp_path, apply=True)
+    assert applied["mode"] == "apply"
+    assert applied["totals"]["verification_failures_count"] == 0
+    assert applied["datasets"][att.SUSPENSION_DATASET]["verified_partitions"] == 3  # 11-05, 11-10, 11-12
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in (tmp_path / "normalized").rglob("*") if p.is_file()) == norm_before
+    # Probe --compare-run-files also works cleanly on a dual store.
+    dual_root, _ = _build_dual_run_files_and_keyed_store(tmp_path / "dual_probe")
+    probe = subprocess.run(
+        [
+            sys.executable, "-m", "services.source_ingestion.survivorship_attestation",
+            str(dual_root), "--cold-budget-seconds", "10", "--cold-disk-budget-mb", "100",
+            "--compare-full", "--compare-run-files", "--no-warm", "--omit-attestation",
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert probe.returncode == 0, probe.stderr
+    pdata = json.loads(probe.stdout)
+    assert pdata["passed"] is True
+    assert pdata["full_comparison"]["exact_match"] is True
+    assert pdata["run_files_comparison"]["flags_gaps_match"] is True
+    assert pdata["run_files_comparison"]["non_traded_match"] is True

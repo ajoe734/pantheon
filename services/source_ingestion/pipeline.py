@@ -66,7 +66,12 @@ from .corporate_action_reader import (
     SOURCE_ID as CORPORATE_ACTION_SOURCE_ID,
     persist_verified_actions,
 )
-from .market_data_storage import CORPORATE_ACTION_RUN_FILE_DATASETS, MarketDataStorageWriter
+from .market_data_storage import (
+    CORPORATE_ACTION_RUN_FILE_DATASETS,
+    SURVIVORSHIP_AUX_KEYED_DATASETS,
+    MarketDataStorageWriter,
+    _compact_keyed_record,
+)
 from .requirement_state import LatestMarketSnapshotStore
 from .scheduler import IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore, SourceWatermark
 from .source_health import (
@@ -200,17 +205,40 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
         if len(directories) != 1:
             raise SourceEvidenceError("Collector market provenance requires one normalized date partition")
         rows_by_id: dict[str, SourceRecord] = {}
-        for path in Path(directories[0]).glob("*.jsonl"):
-            with path.open() as handle:
-                for line in handle:
-                    row = json.loads(line)
-                    stored = SourceRecord.from_dict({**row, "source_type": "market", "title": "partition row"})
-                    if _collector_market_group(stored) == group:
-                        prior = rows_by_id.get(stored.source_id)
-                        if prior is None or str(stored.metadata["available_time"]) >= str(prior.metadata["available_time"]):
-                            rows_by_id[stored.source_id] = stored
-        if not {r.source_id for r in records}.issubset(rows_by_id):
-            raise SourceEvidenceError("Collector market provenance is missing normalized rows")
+        if any(ref.get("storage_mode") == "keyed" for ref in refs):
+            from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+            decl = KEYED_DATASETS.get(dataset)
+            if decl is None:
+                raise SourceEvidenceError(f"Collector market keyed provenance unknown dataset: {dataset}")
+            # directories[0] is <root>/keyed/<dataset>/date=<day>
+            keyed_root = Path(directories[0]).parents[2]
+            store = KeyedDatasetStore(keyed_root, decl)
+            manifest = store.read_manifest(day)
+            if manifest is None:
+                raise SourceEvidenceError("Collector market provenance is missing keyed partition manifest")
+            stored_by_key = store.read_partition(manifest)
+            for rec in records:
+                compact = _compact_keyed_record(rec, dataset)
+                keyed = store.key_of(compact)
+                if keyed is None:
+                    raise SourceEvidenceError("Collector market provenance record has no keyed identity")
+                held = stored_by_key.get(keyed[0])
+                if held is None or held.get("_hash") != store.content_hash(compact):
+                    raise SourceEvidenceError("Collector market provenance is missing keyed normalized rows")
+                rows_by_id[rec.source_id] = rec
+        else:
+            for path in Path(directories[0]).glob("*.jsonl"):
+                with path.open() as handle:
+                    for line in handle:
+                        row = json.loads(line)
+                        stored = SourceRecord.from_dict({**row, "source_type": "market", "title": "partition row"})
+                        if _collector_market_group(stored) == group:
+                            prior = rows_by_id.get(stored.source_id)
+                            if prior is None or str(stored.metadata["available_time"]) >= str(prior.metadata["available_time"]):
+                                rows_by_id[stored.source_id] = stored
+            if not {r.source_id for r in records}.issubset(rows_by_id):
+                raise SourceEvidenceError("Collector market provenance is missing normalized rows")
         meta = first.metadata
         identity = json.dumps(group, separators=(",", ":"))
         source_id = f"collector:{group[2]}:bundle:{sha256(identity.encode()).hexdigest()}"
@@ -1678,6 +1706,10 @@ class IngestPipelineService:
                 str(record.metadata.get("dataset") or ""),
                 str(record.metadata.get("trade_date") or record.metadata.get("event_time") or "")[:10],
             )
+            if key[0] in SURVIVORSHIP_AUX_KEYED_DATASETS:
+                # Keyed auxiliary partitions deduplicate unchanged records and preserve coverage idempotently.
+                fresh.append(record)
+                continue
             if key not in partitions:
                 partitions[key] = {}
                 for uri, stored in refs_by_partition.get(key, {}).items():

@@ -651,89 +651,60 @@ def test_writers_registered_in_storage_manifest():
     source = (Path(__file__).parents[5] / proof["file"]).read_text()
     assert proof["contains"] in source
     assert B.LIBRARY_TENANT_AGGREGATE_CAP_BYTES == 68719476736
+    # bound_proof anchors the ENFORCED check, and the Postgres backend no longer clamps it to a physical ceiling
+    assert "effective_tenant_cap_bytes()" in proof["contains"]
+    assert "min(64 GiB, 512 MiB)" not in entry["cap"] and "library-v1 is a single JSONB cell" not in entry["cap"]
+    from .store import PostgresTradingRoomStore
+    assert PostgresTradingRoomStore.LIBRARY_PHYSICAL_CEILING_BYTES is None
 
 
-# ------------------------------------------------------------------ Postgres adapter (fake driver)
+# ------------------------------------------------------------------ Postgres adapter (real PostgreSQL)
 
-class _FakeDb:
-    """Row store + per-row locks emulating ``SELECT ... FOR UPDATE`` transactions."""
+class _PgDb:
+    """Readback helper over the normalized tables of one throw-away schema."""
 
-    def __init__(self) -> None:
-        import threading
-        self.rows: Dict[str, Any] = {}
-        self.locks: Dict[str, Any] = {}
-        self.guard = threading.Lock()
-        self._threading = threading
+    def __init__(self, dsn: str, schema: str) -> None:
+        self.dsn, self.schema = dsn, schema
 
-    def lock_for(self, state_id: str):
-        with self.guard:
-            return self.locks.setdefault(state_id, self._threading.RLock())
+    def query(self, sql: str, params=()):
+        import psycopg
+        with psycopg.connect(self.dsn) as conn:
+            return conn.execute(sql.replace("{s}", f'"{self.schema}"'), params).fetchall()
 
+    def count(self, table: str) -> int:
+        return self.query(f"SELECT count(*) FROM {{s}}.{table}")[0][0]
 
-class _FakeConn:
-    def __init__(self, db: _FakeDb) -> None:
-        self.db, self.held, self.pending = db, [], {}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, *_):
-        if exc_type is None:
-            self.db.rows.update(copy.deepcopy(self.pending))  # commit
-        for lock in reversed(self.held):
-            lock.release()
-        return False
-
-    def execute(self, sql: str, params=()):
-        class R:
-            def __init__(self, row=None): self.row = row
-            def fetchone(self): return self.row
-        text = " ".join(sql.split())
-        if text.startswith("INSERT INTO"):
-            self.db.rows.setdefault(params[0], {})
-            return R()
-        if text.startswith("SELECT payload"):
-            if text.endswith("FOR UPDATE"):
-                lock = self.db.lock_for(params[0])
-                lock.acquire()
-                self.held.append(lock)
-            return R((copy.deepcopy(self.db.rows.get(params[0], {})),))
-        if text.startswith("UPDATE"):
-            self.pending[params[1]] = copy.deepcopy(params[0])
-            return R()
-        return R()  # CREATE SCHEMA / TABLE
+    def snapshot(self):
+        tables = ("library_assets", "library_asset_revisions", "library_releases", "library_installations",
+                  "library_audit_events", "trading_room_idempotency", "trading_room_store_state")
+        return {t: self.query(f"SELECT * FROM {{s}}.{t} ORDER BY 1") for t in tables}
 
 
 @pytest.fixture()
-def pg_stores(monkeypatch):
-    import sys
-    import types
-
-    json_mod = types.ModuleType("psycopg.types.json")
-    json_mod.Jsonb = lambda value: value
-    types_mod = types.ModuleType("psycopg.types")
-    types_mod.json = json_mod
-    root = types.ModuleType("psycopg")
-    root.types = types_mod
-    for name, mod in (("psycopg", root), ("psycopg.types", types_mod), ("psycopg.types.json", json_mod)):
-        monkeypatch.setitem(sys.modules, name, mod)
+def pg_stores():
+    import os
+    import uuid
+    dsn = os.getenv("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("TEST_DATABASE_URL is not set")
+    pytest.importorskip("psycopg")
+    schema = f"agora_lib_{uuid.uuid4().hex[:12]}"
     from .store import PostgresTradingRoomStore
-    db = _FakeDb()
-    monkeypatch.setattr(PostgresTradingRoomStore, "_connect", lambda self: _FakeConn(db))
-    return db, PostgresTradingRoomStore(dsn="postgresql://fake", schema="agora"), PostgresTradingRoomStore(dsn="postgresql://fake", schema="agora")
+    return (_PgDb(dsn, schema), PostgresTradingRoomStore(dsn=dsn, schema=schema),
+            PostgresTradingRoomStore(dsn=dsn, schema=schema))
 
 
 def test_postgres_adapter_shares_library_state_atomically_across_instances(pg_stores):
     db, first, second = pg_stores
-    assert set(db.rows) == {"trading-room-v1", "library-v1"}
+    assert db.query("SELECT state_id FROM {s}.trading_room_store_state ORDER BY 1") == [("trading-room-v1",)]
     c1, c2 = make_app(first), make_app(second)
     ws = make_workspace(c1)
     asset, etag = create_widget(c1, ws, title="pg asset")
     # a different process (second store) sees workspace, receipt and Library rows after the commit
     got = c2.get(f"{A}/assets/{asset['assetId']}", headers=h())
     assert got.status_code == 200 and got.json()["data"]["asset"]["title"] == "pg asset"
-    assert db.rows["library-v1"]["_lib_assets"] and not any("_lib_" in k for k in db.rows["trading-room-v1"])
-    assert db.rows["trading-room-v1"]["_idempotency_receipts"]
+    assert db.query("SELECT title FROM {s}.library_assets") == [("pg asset",)]
+    assert db.count("trading_room_idempotency") >= 1
     rel = publish(c1, asset, etag, "tenant_published").json()["data"]["release"]
     pv = c2.post(f"{A}/installations/preview", headers=h(**K()), json={"releaseId": rel["releaseId"], "workspaceId": ws["workspace"]["id"]})
     assert pv.status_code == 201, pv.text
@@ -744,13 +715,13 @@ def test_postgres_adapter_shares_library_state_atomically_across_instances(pg_st
     replay = c1.post(f"{A}/installations/apply", headers=h(**{"Idempotency-Key": key, "If-Match": ws["etag"]}),
                      json={"previewId": pv.json()["data"]["previewId"]})
     assert replay.headers["Idempotency-Replayed"] == "true"
-    assert len(db.rows["library-v1"]["_lib_installations"]) == 1
-    # failure inside the commit leaves BOTH rows untouched (single transaction)
-    before = copy.deepcopy(db.rows)
+    assert db.count("library_installations") == 1
+    # failure inside the commit leaves ALL state untouched (single transaction)
+    before = db.snapshot()
     stale = c1.post(f"{A}/installations/apply", headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}),
                     json={"previewId": pv.json()["data"]["previewId"]})
     assert stale.status_code in (409, 412)
-    assert db.rows == before
+    assert db.snapshot() == before
 
 
 def test_postgres_adapter_cas_serializes_concurrent_writers(pg_stores):
@@ -774,7 +745,7 @@ def test_postgres_adapter_cas_serializes_concurrent_writers(pg_stores):
     for t in threads:
         t.join(timeout=20)
     assert sorted(r.status_code for r in out) == [200, 412]
-    assert db.rows["trading-room-v1"]["_workspaces"][w["id"]]["workspace"]["dashboardVersion"] == 2
+    assert first.get_workspace_record(w["id"])["workspace"]["dashboardVersion"] == 2
 
 
 # ------------------------------------------------------------------ review round 2 fixes
@@ -925,3 +896,76 @@ def test_lifecycle_preview_base_etag_matches_normalized_workspace_etag(env):
     ins = a1.json()["data"]["installation"]["installationId"]
     un = client.post(f"{A}/installations/{ins}/uninstall-preview", headers=h(**K()), json={})
     assert un.status_code == 201 and un.json()["data"]["baseWorkspaceEtag"] == a1.headers["etag"]
+
+
+# ------------------------------------------------------------------ explicit revoke RBAC (identity/scope.py mapping)
+
+def test_revoke_permission_is_mapped_centrally_in_identity_scope():
+    from ..identity.scope import AGORA_SECURITY_REVOKE_PERMISSION, agora_permissions_for_identity, agora_permissions_for_roles
+    assert AGORA_SECURITY_REVOKE_PERMISSION == "agora:security:revoke"
+    for role in ("security", "security_admin", "d1_security", "admin", "owner"):
+        assert agora_permissions_for_roles([role]) == [AGORA_SECURITY_REVOKE_PERMISSION]
+    assert agora_permissions_for_roles(["trader", "operator", "reviewer"]) == []
+    # exact permission claim grants; an unverified `security` group string does not
+    assert agora_permissions_for_identity({"user_id": "u", "roles": [], "claims": {"permissions": ["agora:security:revoke"]}}) == [AGORA_SECURITY_REVOKE_PERMISSION]
+    assert agora_permissions_for_identity({"user_id": "u", "roles": [], "groups": ["security"]}) == []
+
+
+def test_revoke_requires_mapped_permission_not_ownership_or_group(env):
+    client, store, _c, ws = env
+    _a, rel, _e = published(client, ws)
+    rid = rel["releaseId"]
+
+    def revoke(headers):
+        return client.post(f"{A}/releases/{rid}/revoke", headers={**headers, **K()}, json={"reason": "r"})
+
+    assert revoke(h("u1")).status_code == 403  # the publisher/owner alone cannot revoke
+    assert revoke(h("u1", roles="trader")).status_code == 403
+    assert revoke(h("u3", roles="operator")).status_code == 403
+    assert revoke(h("u9", roles="security")).status_code == 200
+    assert store.releases[rid]["publication_state"] == "revoked"
+
+
+# ------------------------------------------------------------------ v3_1 Library schema + single v1_15 bundle
+
+def _library_schema():
+    root = Path(__file__).parents[3] / "specs/agora"
+    return json.loads((root / "v3_1/agora_library_v1.schema.json").read_text()), root
+
+
+def _validate(schema, name, payload):
+    import jsonschema
+    jsonschema.Draft7Validator({"$schema": schema["$schema"], "definitions": schema["definitions"],
+                                "$ref": f"#/definitions/{name}"}).validate(payload)
+
+
+def test_real_library_payloads_validate_against_v3_1_schema(env):
+    client, store, _c, ws = env
+    schema, _root = _library_schema()
+    asset, rel, _e = published(client, ws)
+    full = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).json()["data"]["asset"]
+    _validate(schema, "LibraryAsset", full)
+    _validate(schema, "LibraryRelease", full["releases"][0])
+    entry = client.post(f"{A}/collections", headers=h(**K()), json={"assetId": asset["assetId"], "pinnedReleaseId": rel["releaseId"]})
+    assert entry.status_code == 201, entry.text
+    _validate(schema, "LibraryCollectionEntry", entry.json()["data"]["entry"])
+    pv = install(client, rel["releaseId"], ws).json()["data"]
+    _validate(schema, "LibraryInstallPreview", pv)
+    prop = store.get_workspace_proposal_record(pv["previewId"])["proposal"]
+    _validate(schema, "LibraryPreviewProposalEnvelope", prop)
+    ok = apply(client, pv["previewId"], ws["etag"])
+    _validate(schema, "LibraryInstallation", ok.json()["data"]["installation"])
+
+
+def test_single_v1_15_bundle_unifies_v3_1_members_and_extends_v1_14():
+    import hashlib
+    schema, root = _library_schema()
+    idx = json.loads((root / "bundle_index.v1_15.json").read_text())
+    assert idx["bundle_version"] == "1.15" and idx["extends"]["bundle_version"] == "1.14"
+    assert len(list(root.glob("bundle_index.v1_15*.json"))) == 1
+    assert {"specs/agora/v3_1/agora_library_v1.schema.json", "specs/agora/v3_1/widget_registry_v2.schema.json",
+            "specs/agora/v3_1/chart_spec_v2.schema.json", "specs/agora/v3_1/widget_spec_v2_1.schema.json"} == set(idx["files"])
+    for rel, digest in idx["files"].items():
+        assert hashlib.sha256((root.parent.parent / "specs/agora" / rel.split("specs/agora/")[1]).read_bytes()).hexdigest() == digest
+    mounted = {f"{m} {p}" for r in [__import__("re").findall(r'"(GET|POST|PUT|PATCH|DELETE) (/bff/agora/library[^"]*)"', json.dumps(idx))] for m, p in r}
+    assert "POST /bff/agora/library/releases/{release_id}/revoke" in mounted and len(mounted) >= 25

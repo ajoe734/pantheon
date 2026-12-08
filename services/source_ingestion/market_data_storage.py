@@ -58,6 +58,15 @@ CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 * 1024 * 1024
 CORPORATE_ACTION_RUN_FILES_MAX_FILES = 4096
 CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS = 90
 
+# SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204: these three auxiliary survivorship datasets
+# write keyed-only into KEYED_DATASETS (6A) with write-time per-date summaries and stop creating
+# new whole-history raw/normalized run-file copies; all other datasets keep global defaults.
+SURVIVORSHIP_AUX_KEYED_DATASETS = frozenset({
+    "tw_trading_suspension",
+    "tw_trading_holidays",
+    "tw_market_status_capture",
+})
+
 
 def _env_choice(name: str, allowed: Sequence[str], default: str, env: Mapping[str, str] | None) -> str:
     import os
@@ -499,25 +508,34 @@ class MarketDataStorageWriter:
         self.corporate_action_run_file_cleanup = summary
         return summary
 
-    def _write_keyed(self, dataset: str, run_date: str, dataset_records: Sequence[SourceRecord], *, ingest_run_id: str) -> None:
+    def _write_keyed(
+        self,
+        dataset: str,
+        run_date: str,
+        dataset_records: Sequence[SourceRecord],
+        *,
+        ingest_run_id: str,
+        fail_closed: bool = False,
+    ) -> dict[str, Any] | None:
         """Write one declared 6A dataset through the keyed partition writer. In dual mode a failure is
-        recorded in ``keyed_errors`` and does not fail the run; in keyed_only mode it raises (fail closed)."""
+        recorded in ``keyed_errors`` and does not fail the run; in keyed_only or fail_closed mode it raises."""
         from .daily_bars_store import keyed_dataset_store
 
         store = keyed_dataset_store(self.root, dataset)
         if store is None:
-            return
+            return None
         rows = [_compact_keyed_record(r, dataset) for r in dataset_records]
         try:
             out = store.write_records(rows, ingest_run_id=ingest_run_id)
         except Exception as exc:  # noqa: BLE001
-            if keyed_datasets_write_mode() == "keyed_only":
+            if fail_closed or keyed_datasets_write_mode() == "keyed_only":
                 raise
             self.keyed_errors[dataset] = f"{type(exc).__name__}: {exc}"[:300]
-            return
+            return None
         self.keyed_counters["partitions_written"] += len(out["partitions_written"])
         self.keyed_counters["partitions_unchanged"] += len(out["partitions_unchanged"])
         self.keyed_counters["rejected_no_key"] += out["rejected_no_key"]
+        return out
 
     def _dual_write_daily_bars(self, grouped, *, result: Any, connector: SourceConnector) -> None:
         """Also write tw_price_daily records to daily_bars. Never changes the existing stores:
@@ -640,12 +658,47 @@ class MarketDataStorageWriter:
             )
         protected_corporate_action_paths: set[Path] = set()
         skip_daily_run_files = not tw_price_daily_run_files_enabled()
+        keyed_mode = keyed_datasets_write_mode()
+        from .daily_bars_store import KEYED_DATASETS
+
+        # Keyed-only batch write for the three survivorship auxiliary datasets (when not explicitly
+        # rolled back to run_files): stops whole-history run-file copies while keeping global defaults intact.
+        aux_handled_slugs: set[str] = set()
+        if keyed_mode != "run_files":
+            aux_by_dataset: dict[str, list[tuple[str, str, list[SourceRecord]]]] = {}
+            for (dataset, run_date), dataset_records in sorted(grouped.items()):
+                dataset_slug = _slug(dataset)
+                if dataset_slug in SURVIVORSHIP_AUX_KEYED_DATASETS and dataset_slug in KEYED_DATASETS:
+                    aux_by_dataset.setdefault(dataset_slug, []).append((dataset, run_date, dataset_records))
+            for dataset_slug, date_groups in sorted(aux_by_dataset.items()):
+                all_records = [rec for _, _, recs in date_groups for rec in recs]
+                out = self._write_keyed(
+                    dataset_slug, "", all_records, ingest_run_id=result.run.ingest_run_id, fail_closed=True,
+                )
+                part_refs = (out or {}).get("partition_refs") or {}
+                for dataset, run_date, dataset_records in date_groups:
+                    ref_info = part_refs.get(run_date)
+                    if ref_info is not None:
+                        normalized_refs.append(
+                            {
+                                "ref_type": "normalized_rows",
+                                "dataset": dataset,
+                                "date": run_date,
+                                "uri": ref_info["uri"],
+                                "row_count": len(dataset_records),
+                                "schema_hash": _schema_hash(dataset_records, connector),
+                                "storage_mode": "keyed",
+                                "content_digest": ref_info["content_digest"],
+                            }
+                        )
+                aux_handled_slugs.add(dataset_slug)
+
         for (dataset, run_date), dataset_records in sorted(grouped.items()):
             dataset_slug = _slug(dataset)
+            if dataset_slug in aux_handled_slugs:
+                continue
             if skip_daily_run_files and dataset_slug == _slug(_DAILY_BAR_DATASET):
                 continue  # daily_bars (dual write below) is the only store of this dataset
-            keyed_mode = keyed_datasets_write_mode()
-            from .daily_bars_store import KEYED_DATASETS
 
             if keyed_mode != "run_files" and dataset_slug in KEYED_DATASETS:
                 self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id)

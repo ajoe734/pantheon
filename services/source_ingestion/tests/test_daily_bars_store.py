@@ -1066,3 +1066,128 @@ def test_survivorship_evidence_stays_consistent_across_all_write_paths_and_detec
     assert m5["generation"] == m4["generation"] and m5["content_digest"] == m4["content_digest"]
     assert dbs.valid_day_survivorship_evidence(m5)["captures"] == ev4["captures"]
     assert store.summarize_day_survivorship(DAY)["written"] is False  # idempotent second call
+
+
+# -- SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 -------------------------------------------------------
+
+def test_keyed_aux_datasets_write_time_summaries_coverage_and_stale_refusal(tmp_path):
+    """AC1 & AC2: three auxiliary datasets in KEYED_DATASETS maintain digest-bound per-date summaries
+    under the existing keyed lock, keep fetch coverage across advancing endDate without rewriting
+    unchanged historical partitions, skip identical reruns, and refuse stale summaries."""
+    import gzip
+
+    for ds in ("tw_trading_suspension", "tw_trading_holidays", "tw_market_status_capture"):
+        decl = dbs.KEYED_DATASETS[ds]
+        assert decl.retention_days == 2555
+        assert decl.day_budget_bytes and decl.readers
+
+    # 1. tw_trading_suspension: advancing endDate keeps both ranges without rewriting unchanged historical day
+    susp_store = dbs.KeyedDatasetStore(tmp_path, dbs.KEYED_DATASETS["tw_trading_suspension"])
+    ep1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261110&response=json"
+    ep2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261112&response=json"
+    tpex_ep = "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date=2026&cate=1&response=json"
+
+    row_2314 = {
+        "source_id": "s1", "connector_id": "collector-tw-trading-suspension", "dataset": "tw_trading_suspension",
+        "metadata": {"dataset": "tw_trading_suspension", "normalized_row": {
+            "dataset": "tw_trading_suspension", "venue": "TWSE", "symbol": "2314", "serial_no": 100,
+            "trade_date": "2026-11-05", "date": "2026-11-05", "suspended_date": "2026-11-05",
+            "resumed_date": "2026-11-06", "api_endpoint": ep1,
+        }},
+    }
+    row_tpex = {
+        "source_id": "s2", "connector_id": "collector-tw-trading-suspension", "dataset": "tw_trading_suspension",
+        "metadata": {"dataset": "tw_trading_suspension", "normalized_row": {
+            "dataset": "tw_trading_suspension", "venue": "TPEx", "symbol": "1788", "serial_no": 1,
+            "trade_date": "2026-06-18", "date": "2026-06-18", "suspended_date": "2026-06-18",
+            "resumed_date": "2026-06-22", "api_endpoint": tpex_ep,
+        }},
+    }
+    out1 = susp_store.write_records([row_2314, row_tpex], ingest_run_id="r1")
+    assert set(out1["partitions_written"]) == {"2026-06-18", "2026-11-05", "2026-11-10", "2026-12-31"}
+    m_hist = susp_store.read_manifest("2026-11-05")
+    s_hist = dbs.valid_keyed_survivorship_summary(m_hist, base_dir=susp_store.base)
+    assert s_hist is not None and s_hist["events"]["TWSE"] == [["2314.TWSE", "2026-11-05", "2026-11-06"]]
+
+    # Re-deliver identical records: zero partitions written, zero bytes changed
+    before_mtimes = {p: p.stat().st_mtime_ns for p in susp_store.base.rglob("*") if p.is_file() and p.name != ".lock"}
+    out_dup = susp_store.write_records([row_2314, row_tpex], ingest_run_id="r1-dup")
+    assert out_dup["partitions_written"] == []
+    assert {p: p.stat().st_mtime_ns for p in susp_store.base.rglob("*") if p.is_file() and p.name != ".lock"} == before_mtimes
+
+    # Advance endDate + shift serial_no on unchanged event: historical 2026-11-05 is NOT rewritten,
+    # only 2026-11-12 coverage partition is written, and BOTH ep1 and ep2 coverage ranges remain.
+    row_2314_next = json.loads(json.dumps(row_2314))
+    row_2314_next["metadata"]["normalized_row"]["api_endpoint"] = ep2
+    row_2314_next["metadata"]["normalized_row"]["serial_no"] = 101
+    out2 = susp_store.write_records([row_2314_next, row_tpex], ingest_run_id="r2")
+    assert out2["partitions_written"] == ["2026-11-12"]
+    assert "2026-11-05" in out2["partitions_unchanged"]
+    m_cov1 = susp_store.read_manifest("2026-11-10")
+    m_cov2 = susp_store.read_manifest("2026-11-12")
+    assert dbs.valid_keyed_survivorship_summary(m_cov1, base_dir=susp_store.base)["windows"]["TWSE"] == [["2026-01-01", "2026-11-10", ep1]]
+    assert dbs.valid_keyed_survivorship_summary(m_cov2, base_dir=susp_store.base)["windows"]["TWSE"] == [["2026-01-01", "2026-11-12", ep2]]
+
+    # Updating resumed_date rewrites ONLY that 1 historical partition
+    row_2314_upd = json.loads(json.dumps(row_2314_next))
+    row_2314_upd["metadata"]["normalized_row"]["resumed_date"] = "2026-11-09"
+    out3 = susp_store.write_records([row_2314_upd], ingest_run_id="r3")
+    assert out3["partitions_written"] == ["2026-11-05"]
+    s_upd = dbs.valid_keyed_survivorship_summary(susp_store.read_manifest("2026-11-05"), base_dir=susp_store.base)
+    assert s_upd["events"]["TWSE"] == [["2314.TWSE", "2026-11-05", "2026-11-09"]]
+
+    # Rewriting part-g*.jsonl.gz in place makes summary stale (refused by valid_keyed_survivorship_summary)
+    m_before_tamper = susp_store.read_manifest("2026-11-05")
+    part_path = susp_store.base / m_before_tamper["files"][0]["path"]
+    raw_gz = part_path.read_bytes()
+    part_path.write_bytes(gzip.compress(gzip.decompress(raw_gz) + b"\n", mtime=0))
+    assert dbs.valid_keyed_survivorship_summary(m_before_tamper, base_dir=susp_store.base) is None
+
+    # 2. tw_trading_holidays: multi-row TPEx date kept without collision + closed_days summary
+    hol_store = dbs.KeyedDatasetStore(tmp_path, dbs.KEYED_DATASETS["tw_trading_holidays"])
+    hol_ep_twse = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101&response=json"
+    hol_ep_tpex = "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2026&response=json"
+    hol_rows = [
+        {"source_id": "h1", "connector_id": "c", "dataset": "tw_trading_holidays", "metadata": {"normalized_row": {
+            "dataset": "tw_trading_holidays", "venue": "TPEx", "trade_date": "2026-02-11", "date": "2026-02-11",
+            "holiday_name": "農曆春節前股票交易系統最後交易日", "is_closed": False, "closed": False, "api_endpoint": hol_ep_tpex,
+        }}},
+        {"source_id": "h2", "connector_id": "c", "dataset": "tw_trading_holidays", "metadata": {"normalized_row": {
+            "dataset": "tw_trading_holidays", "venue": "TPEx", "trade_date": "2026-02-11", "date": "2026-02-11",
+            "holiday_name": "農曆春節前債券等殖成交系統最後交易日", "is_closed": False, "closed": False, "api_endpoint": hol_ep_tpex,
+        }}},
+        {"source_id": "h3", "connector_id": "c", "dataset": "tw_trading_holidays", "metadata": {"normalized_row": {
+            "dataset": "tw_trading_holidays", "venue": "TWSE", "trade_date": "2026-09-25", "date": "2026-09-25",
+            "holiday_name": "中秋節", "is_closed": True, "closed": True, "api_endpoint": hol_ep_twse,
+        }}},
+        {"source_id": "h4", "connector_id": "c", "dataset": "tw_trading_holidays", "metadata": {"normalized_row": {
+            "dataset": "tw_trading_holidays", "venue": "TPEx", "trade_date": "2026-09-25", "date": "2026-09-25",
+            "holiday_name": "中秋節", "is_closed": True, "closed": True, "api_endpoint": hol_ep_tpex,
+        }}},
+    ]
+    hol_store.write_records(hol_rows, ingest_run_id="rh1")
+    assert len(hol_store.records("2026-02-11")) == 2
+    s_hol = dbs.valid_keyed_survivorship_summary(hol_store.read_manifest("2026-09-25"), base_dir=hol_store.base)
+    assert set(s_hol["closed_days"]["2026-09-25"]) == {"TWSE", "TPEx"}
+
+    # 3. tw_market_status_capture: status_known and no_data observations summary
+    st_store = dbs.KeyedDatasetStore(tmp_path, dbs.KEYED_DATASETS["tw_market_status_capture"])
+    sha = "a" * 64
+    st_row = {
+        "source_id": "st1", "connector_id": "collector-tw-twse-price-history", "dataset": "tw_market_status_capture",
+        "metadata": {
+            "dataset": "tw_market_status_capture", "available_time": "2026-11-15T09:00:00Z",
+            "content_hash": f"sha256:{sha}",
+            "collector": {"source_id": "collector-tw-twse-price-history", "bundle_sha256": "b" * 64, "bundle_status": "complete"},
+            "normalized_row": {
+                "schema_version": "tw_market_status_capture.v1", "dataset": "tw_market_status_capture",
+                "trade_date": "2026-11-10", "date": "2026-11-10", "venue": "TWSE", "exchange": "TWSE",
+                "upstream_endpoint": "MI_INDEX", "response_sha256": sha,
+                "status_known": True, "no_data": False, "row_count": 10, "non_traded": ["2314"],
+            },
+        },
+    }
+    st_store.write_records([st_row], ingest_run_id="rst1")
+    s_st = dbs.valid_keyed_survivorship_summary(st_store.read_manifest("2026-11-10"), base_dir=st_store.base)
+    assert len(s_st["observations"]) == 1
+    assert s_st["observations"][0]["status_known"] is True and s_st["observations"][0]["non_traded"] == ["2314"]
