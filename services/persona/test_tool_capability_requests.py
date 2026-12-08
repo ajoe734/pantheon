@@ -1130,7 +1130,7 @@ def test_readonly_acceptance_probe_skips_with_77_when_env_incomplete(monkeypatch
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "skipped"
     assert payload["reason"] == "probe_env_incomplete"
-    assert "PANTHEON_PERSONA_API_URL" in payload["missing_env"]
+    assert "PANTHEON_PERSONA_READ_TOKEN" in payload["missing_env"]
 
 
 def test_r3_p1a_structured_action_filter_retry_timeout_alignment_and_manifest_truth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

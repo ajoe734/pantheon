@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # acceptance-owner: PERSONA-TOOL-P1-A-20261201
+# acceptance-compose-service: persona
 """Read-only hosted acceptance probe for Persona ToolCapabilityRequest + independent Governance readback.
 
 Performs strictly HTTP GET reads against the Persona owner and Governance owner.
@@ -44,6 +45,53 @@ def _http_get_json(url: str, headers: Mapping[str, str], *, timeout: float = 10.
         if not isinstance(data, dict):
             raise ValueError("response_not_object")
         return data
+
+
+def _profile_changed_failures(
+    persona_get: Callable[[str], dict[str, Any]],
+    persona_id: str,
+    req_record: Mapping[str, Any],
+    gov_record: Mapping[str, Any],
+) -> list[str]:
+    """Check ``profile_changed`` against the independent tool-profile revision lineage.
+
+    The request record's own ``profile_changed`` flag is self-reported, so it is never accepted on
+    its own: a request that Governance has not approved (or has revoked) must neither claim a change
+    nor have any profile revision bound to its request/decision, and a request that claims a change
+    must be backed by an effective revision bound to its Governance decision.
+    """
+    out: list[str] = []
+    request_id = str(req_record.get("request_id") or "")
+    decision_id = str(req_record.get("governance_decision_id") or "")
+    state = str(gov_record.get("decision_state") or "")
+    approved = state == "decided" and str(gov_record.get("decision") or "").lower() in {
+        "approved", "approved_with_conditions"}
+    claims_change = req_record.get("profile_changed")
+    if claims_change is not True and claims_change is not False:
+        out.append("profile_changed_not_boolean")
+    try:
+        profile = persona_get(f"/api/personas/{quote(persona_id, safe='')}/tool-profile")
+    except Exception as exc:
+        return [*out, f"tool_profile_read_failed:{type(exc).__name__}"]
+    revisions = profile.get("revisions") if isinstance(profile.get("revisions"), list) else []
+    bound = [
+        r for r in revisions
+        if isinstance(r, Mapping) and isinstance(r.get("grant_binding"), Mapping)
+        and (str(r["grant_binding"].get("request_id") or "") == request_id
+             or str(r["grant_binding"].get("decision_id") or "") == decision_id)
+        and request_id and decision_id
+    ]
+    effective = [r for r in bound if r.get("state") == "effective"]
+    if not approved:
+        if claims_change is not False:
+            out.append("profile_changed_before_approval")
+        if bound:
+            out.append("profile_revision_bound_before_approval")
+    elif claims_change is True and not effective:
+        out.append("profile_changed_without_effective_revision")
+    elif claims_change is False and effective:
+        out.append("profile_revision_effective_but_profile_changed_false")
+    return out
 
 
 def verify_readback(
@@ -125,8 +173,7 @@ def verify_readback(
         failures.append("governance_persona_mismatch")
     if gov_record.get("proposal_content_digest") != digest:
         failures.append("governance_digest_mismatch")
-    if gov_record.get("decision") is None and req_record.get("profile_changed") is not False:
-        failures.append("profile_changed_before_approval")
+    failures.extend(_profile_changed_failures(persona_get, persona_id, req_record, gov_record))
 
     report["governance_decision_state"] = gov_record.get("decision_state")
     report["owner_status"] = req_record.get("status")
@@ -135,50 +182,37 @@ def verify_readback(
 
 
 def main() -> int:
-    persona_base = (os.getenv("PANTHEON_PERSONA_API_URL") or "").strip().rstrip("/")
-    persona_tok = (os.getenv("PANTHEON_PERSONA_READ_TOKEN") or "").strip()
-    gov_base = (os.getenv("PANTHEON_GOVERNANCE_API_URL") or "").strip().rstrip("/")
-    gov_tok = (os.getenv("PANTHEON_GOVERNANCE_READ_TOKEN") or "").strip()
-    tenant_id = (os.getenv("PANTHEON_PROBE_TENANT_ID") or "").strip()
-    persona_id = (os.getenv("PANTHEON_PROBE_PERSONA_ID") or "").strip()
-    request_id = (os.getenv("PANTHEON_PROBE_REQUEST_ID") or "").strip() or None
-
-    missing = [
-        name
-        for name, value in (
-            ("PANTHEON_PERSONA_API_URL", persona_base),
-            ("PANTHEON_PERSONA_READ_TOKEN", persona_tok),
-            ("PANTHEON_GOVERNANCE_API_URL", gov_base),
-            ("PANTHEON_GOVERNANCE_READ_TOKEN", gov_tok),
-            ("PANTHEON_PROBE_TENANT_ID", tenant_id),
-            ("PANTHEON_PROBE_PERSONA_ID", persona_id),
-        )
-        if not value
-    ]
-    if missing:
-        print(json.dumps({
-            "probe": "persona-tool-capability-request-readback",
-            "status": "skipped",
-            "reason": "probe_env_incomplete",
-            "missing_env": missing,
-        }, indent=2, sort_keys=True))
-        return 77
-
-    report = verify_readback(
-        persona_get=lambda path: _http_get_json(
-            persona_base + path,
-            {"Authorization": f"Bearer {persona_tok}", "X-Tenant-Id": tenant_id},
-        ),
-        governance_get=lambda path: _http_get_json(
-            gov_base + path,
-            {"Authorization": f"Bearer {gov_tok}"},
-        ),
-        tenant_id=tenant_id,
-        persona_id=persona_id,
-        request_id=request_id,
+    from acceptance.persona_tool_probe_support import (
+        governance_getter,
+        persona_getter,
+        resolve_probe_env,
+        run_per_persona,
+        skip_report,
     )
+
+    cfg = resolve_probe_env()
+    if cfg["missing"]:
+        print(json.dumps(skip_report("persona-tool-capability-request-readback", cfg["missing"]),
+                         indent=2, sort_keys=True))
+        return 77
+    persona_get = persona_getter(cfg)
+    governance_get = governance_getter(cfg)
+
+    def one(persona_id: str) -> dict[str, Any]:
+        try:
+            listed = persona_get(f"/api/personas/{quote(persona_id, safe='')}/tool-capability-requests?limit=1")
+        except Exception as exc:
+            return {"persona_id": persona_id, "passed": False, "failures": [f"persona_owner_read_failed:{type(exc).__name__}"]}
+        if not cfg["request_id"] and not (isinstance(listed.get("requests"), list) and listed["requests"]):
+            return {"persona_id": persona_id, "not_applicable": True, "reason": "no_tool_capability_requests_found"}
+        return verify_readback(
+            persona_get=persona_get, governance_get=governance_get, tenant_id=cfg["tenant_id"],
+            persona_id=persona_id, request_id=cfg["request_id"],
+        )
+
+    code, report = run_per_persona("persona-tool-capability-request-readback", cfg, one)
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if report["passed"] else 1
+    return code
 
 
 if __name__ == "__main__":
