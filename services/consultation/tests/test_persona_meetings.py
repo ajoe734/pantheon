@@ -5691,3 +5691,51 @@ def test_chair_in_round_wait_releases_lease_and_resumes_once_on_return_and_timeo
         "facts:chair-pre-resume-notice",
         f"research:{waited_tid}:rev1:note-wait-1",
     }
+
+
+def test_wait_deadline_is_capped_and_unchanged_poll_is_noop_write() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from services.consultation import meetings as m
+
+    far = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    resolved = datetime.fromisoformat(m._resolve_wait_deadline({"deadline_at": far}).replace("Z", "+00:00"))
+    assert resolved <= datetime.now(timezone.utc) + timedelta(seconds=m.MAX_WAIT_DEADLINE_SECONDS + 5)
+    near = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    kept = datetime.fromisoformat(m._resolve_wait_deadline({"deadline_at": near}).replace("Z", "+00:00"))
+    assert abs((kept - datetime.fromisoformat(near)).total_seconds()) < 1
+
+
+def test_waiting_poll_ignores_unrelated_chair_evidence_and_returns_stored_record() -> None:
+    from unittest import mock
+    from datetime import datetime, timedelta, timezone
+
+    from services.consultation import meetings as m
+
+    deadline = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    stored = {
+        "meeting_id": "mtg-wait", "tenant_id": "t1", "status": "waiting_for_evidence",
+        "meeting_type": "persona_meeting", "meeting_code": "persona_meeting", "topic": "x",
+        "chair_persona_id": "chair", "participants": [],
+        "new_evidence": [{"item_id": "earlier-chair-evidence"}],
+        "wait_state": {"status": "waiting", "ticket_id": "tk-1", "deadline_at": deadline, "resumed_once": False},
+    }
+
+    class Store:
+        puts = 0
+
+        def get_meeting(self, _mid):
+            import copy
+            return copy.deepcopy(stored)
+
+        def put_meeting(self, _meeting):
+            Store.puts += 1
+
+    with mock.patch.object(m, "resolve_meeting_type_spec", return_value={"meeting_type": "persona_meeting"}), \
+         mock.patch.object(m, "load_meeting_catalogue", return_value={}), \
+         mock.patch("services.consultation.meeting_outputs.read_same_meeting_waited_ticket",
+                    return_value={"status": "pending"}):
+        result = m.execute_persona_meeting(store=Store(), meeting_id="mtg-wait", tenant_id="t1", provider=object())
+    assert result == stored
+    assert result["wait_state"]["status"] == "waiting"
+    assert Store.puts == 0

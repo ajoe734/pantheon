@@ -1228,3 +1228,21 @@ time.sleep(30.0)
         finally:
             server.should_exit = True
             server_thread.join(timeout=5.0)
+
+
+def test_worker_store_caps_jobs_and_outputs_and_keeps_active_jobs(tmp_path) -> None:
+    from store import ResearchWorkerGatewayStore  # noqa: E402
+
+    gateway_store = ResearchWorkerGatewayStore(tmp_path)
+    gateway_store.max_jobs = 3
+    gateway_store.max_outputs = 3
+    gateway_store.put_job({"job_id": "j0", "status": "running", "created_at": "2026-01-01T00:00:00Z"})
+    for i in range(1, 6):
+        gateway_store.put_job({"job_id": f"j{i}", "status": "completed", "created_at": f"2026-01-0{i + 1}T00:00:00Z"})
+        gateway_store.put_output({"output_id": f"o{i}", "job_id": f"j{i}", "created_at": f"2026-01-0{i + 1}T00:00:00Z"})
+    job_ids = {job["job_id"] for job in gateway_store.list_jobs()}
+    assert len(job_ids) == 3
+    assert "j0" in job_ids  # active job never pruned
+    assert "j5" in job_ids and "j1" not in job_ids
+    output_ids = {o["output_id"] for o in gateway_store.list_outputs()}
+    assert output_ids <= {"o4", "o5"} and "o5" in output_ids

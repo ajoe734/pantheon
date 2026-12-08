@@ -1,0 +1,20 @@
+{
+  "task_id": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
+  "scope": "R4 live-path and storage-budget fixes (P0-C wait poll writer, P2-B worker jobs/outputs, P2-C research tasks/runs/artifacts)",
+  "changes": {
+    "services/consultation/meetings.py": "MAX_WAIT_DEADLINE_SECONDS=86400 caps _resolve_wait_deadline; unchanged waiting poll returns stored meeting (executor sync becomes put_meeting no-op); resume only on waited-ticket evidence, not earlier chair evidence",
+    "services/research-worker-gateway/store.py": "max_jobs/max_outputs (default 500, env-tunable); oldest terminal jobs and their outputs pruned in the same write; active jobs never pruned",
+    "services/research/store.py": "prune_record_map with per-file caps 5000/5000/10000 (env-tunable); oldest terminal records pruned in _put_record",
+    "docs/operations/storage-manifest.json": "runtime_budgets entries for worker_jobs.json, worker_outputs.json, research_tasks.json, research_runs.json, research_artifacts.json; consult_lifecycle_events.jsonl entry updated"
+  },
+  "verification": {
+    "consultation (test_persona_meetings, evidence_binding, action_loop)": "337 passed, 18 skipped",
+    "worker gateway tests + storage manifest guard + p2c workflow": "53 passed, 2 skipped, 2 failed",
+    "check_storage_manifest.py": "passed: true",
+    "known_preexisting_failures": "test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_backtest and test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_and_probe fail identically on the unmodified baseline (numpy missing in the local venv)"
+  },
+  "not_verified": [
+    "No hosted measurement; P2-B/P2-C tools are off on hosted so growth figures are design ceilings",
+    "Pruning of research_* removes the oldest terminal records without cascading to dependent runs/artifacts; caps are high and env-tunable"
+  ]
+}
