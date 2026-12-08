@@ -291,6 +291,18 @@ def discover_probes(directory: Path) -> list[dict]:
     return found
 
 
+DEFAULT_PROBE_DIRS = (Path("acceptance/probes"), Path("scripts/acceptance"))
+
+
+def discover_probes_in(directories) -> list[dict]:
+    """Union of probes across directories; the first directory wins on duplicate ids."""
+    found: dict[str, dict] = {}
+    for directory in directories:
+        for entry in discover_probes(directory):
+            found.setdefault(entry["id"], entry)
+    return sorted(found.values(), key=lambda e: e["id"])
+
+
 def load_checks(path: Path) -> list[dict]:
     if not path.is_file():
         return []
@@ -980,7 +992,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("plan", "pending", "run"))
     parser.add_argument("--checks", type=Path, default=Path("acceptance/checks.json"))
-    parser.add_argument("--probes-dir", type=Path, default=Path("acceptance/probes"))
+    parser.add_argument("--probes-dir", type=Path, action="append", default=None,
+                        help="probe directory (repeatable); default: acceptance/probes and scripts/acceptance")
     parser.add_argument("--backend-sha", default="")
     parser.add_argument("--frontend-sha", default="")
     parser.add_argument("--fe-url", default="")
@@ -995,7 +1008,7 @@ def main(argv=None) -> int:
     parser.add_argument("--crawl-out", type=Path, default=Path("acceptance-crawl.json"))
     args = parser.parse_args(argv)
     try:
-        checks, probes = load_checks(args.checks), discover_probes(args.probes_dir)
+        checks, probes = load_checks(args.checks), discover_probes_in(args.probes_dir or DEFAULT_PROBE_DIRS)
     except Exception as exc:
         checks, probes, load_error = [], [], str(exc)
     else:

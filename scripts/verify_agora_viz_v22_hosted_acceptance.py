@@ -16,6 +16,7 @@ only ``accepted`` requires every area to pass.  Merge/doc publication is never a
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -315,6 +316,13 @@ def check_storage_manifest(rep: Report, evidence: Mapping[str, Any], manifest_pa
             if not str(entry.get(key) or "").strip():
                 rep.fail(area, f"storage-manifest Library entry lacks {key}")
     declared = evidence.get("storage_manifest")
+    if isinstance(declared, Mapping):
+        sha = str(declared.get("manifest_sha256") or "")
+        actual = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            rep.fail(area, "evidence.storage_manifest.manifest_sha256 must be 64-hex")
+        elif sha != actual:
+            rep.fail(area, "evidence.storage_manifest.manifest_sha256 differs from actual manifest SHA-256")
     if not isinstance(declared, Mapping) or declared.get("registered") is not True \
             or not str(declared.get("manifest_sha256") or "") or not SHA40.fullmatch(str(declared.get("commit") or "")):
         rep.fail(area, "evidence.storage_manifest must state registered=true with manifest_sha256 and commit")
@@ -359,6 +367,9 @@ def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest
         rep.areas.setdefault(area, {"status": "failed", "problems": ["not evaluated"]})
     failed = bool(rep.problems)
     states = delivery_states(evidence, observed, failed)
+    if states["merged"] != "yes":
+        rep.fail("delivery_truth", "evidence.merged lacks merged pull_requests with 40-hex merge_commit")
+        failed = True
     return {
         "schema_version": SCHEMA, "task_id": TASK_ID, "verified_at": _now().isoformat().replace("+00:00", "Z"),
         "overall_status": "failed" if failed else "passed",

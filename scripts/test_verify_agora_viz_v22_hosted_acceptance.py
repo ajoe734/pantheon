@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import sys
 from datetime import datetime, timezone
@@ -56,7 +57,7 @@ def good():
     return {"schema_version": v.EVIDENCE_SCHEMA, "exact_pair": PAIR, "areas": areas,
             "merged": {"pull_requests": [{"merged": True, "merge_commit": "e" * 40}]},
             "writer_budget": {"hosted_active_users": 3, "measured": {k: 1 for k in v.WRITER_CEILINGS}},
-            "storage_manifest": {"registered": True, "manifest_sha256": "f" * 64, "commit": "1" * 40},
+            "storage_manifest": {"registered": True, "manifest_sha256": hashlib.sha256(v.STORAGE_MANIFEST.read_bytes()).hexdigest(), "commit": "1" * 40},
             "retirement_ledger": ledger}
 
 
@@ -82,6 +83,14 @@ def test_deployed_without_merged_is_not_accepted():
     del e["merged"]
     r = run(e)
     assert r["delivery_states"] == {"merged": "no", "deployed": "yes", "accepted": "no"}
+    assert r["overall_status"] == "failed"
+
+
+def test_manifest_sha_must_be_64hex_and_match_actual():
+    for bad in ("f" * 64, "zz", ""):
+        e = good()
+        e["storage_manifest"]["manifest_sha256"] = bad
+        assert run(e)["overall_status"] == "failed"
 
 
 def test_hosted_sha_mismatch_fails_and_is_not_deployed():
