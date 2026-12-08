@@ -23,9 +23,12 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
 import os
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -34,6 +37,7 @@ from integrations.openclaw.persona_agent_sync import (
     PERSONA_AGENT_TOOL_PROFILE,
     build_governed_persona_tool_profile,
     is_forbidden_persona_tool,
+    persona_native_v3_enabled_for_persona,
     persona_tool_profile_config_digest,
     persona_tool_profile_revision,
     sync_and_verify_persona_tool_profile,
@@ -179,7 +183,8 @@ def _build_initial_profile_state(
     """Construct the baseline r1 profile revision from the persona's governed baseline profile."""
     persona_id = str(persona.get("persona_id") or "")
     tenant_id = str(persona.get("tenant_id") or "")
-    base_profile = build_governed_persona_tool_profile()
+    v3_enabled = persona_native_v3_enabled_for_persona(persona_id, persona)
+    base_profile = build_governed_persona_tool_profile(enable_native_search_and_subagent=v3_enabled)
     base_digest = persona_tool_profile_config_digest(base_profile)
     existing_rev = str((persona.get("metadata") or {}).get("profile_revision") or "").strip()
     rev_id = existing_rev or persona_tool_profile_revision(base_profile)
@@ -191,7 +196,7 @@ def _build_initial_profile_state(
         "allowed_tools": list(base_profile["allow"]),
         "denied_tools": list(base_profile["deny"]),
         "exec_policy": dict(base_profile["exec"]),
-        "tool_search": None,
+        "tool_search": dict(base_profile["toolSearch"]) if isinstance(base_profile.get("toolSearch"), Mapping) else None,
         "config_digest": base_digest,
         "approved_delta": {
             "added_tools": [],
@@ -234,24 +239,72 @@ def _find_revision(state: Mapping[str, Any], revision_id: str | None) -> dict[st
 
 
 def _prune_bounded_state(state: dict[str, Any]) -> None:
-    """Enforce hard in-record caps without ever dropping active, pending, or baseline revisions."""
+    """Enforce hard in-record caps without ever dropping active, pending, or baseline r1 revisions."""
     revs = list(state.get("revisions") or [])
     if len(revs) > MAX_PROFILE_REVISIONS_PER_PERSONA:
         protected = {
             str(state.get("active_revision") or ""),
             str(state.get("pending_revision") or ""),
         }
-        if revs:
-            protected.add(str(revs[0].get("revision_id") or ""))
+        baseline_id = next(
+            (
+                str(r.get("revision_id") or "")
+                for r in revs
+                if isinstance(r, Mapping) and int(r.get("revision_number") or 0) == 1 and r.get("revision_id")
+            ),
+            str(revs[0].get("revision_id") or "") if revs and isinstance(revs[0], Mapping) else "",
+        )
+        if baseline_id:
+            protected.add(baseline_id)
+        terminal_rev_states = {
+            "superseded",
+            "revoked",
+            "rolled_back",
+            "invalidated",
+            "replaced",
+            "apply_failed",
+            "failed",
+            "expired",
+        }
         pruned: list[dict[str, Any]] = []
         to_drop = len(revs) - MAX_PROFILE_REVISIONS_PER_PERSONA
+        # Pass 1: drop oldest non-protected terminal/historical revisions first.
         for rev in revs:
-            rid = str(rev.get("revision_id") or "")
-            if to_drop > 0 and rid not in protected and rev.get("state") in {"superseded", "revoked", "rolled_back"}:
+            rid = str(rev.get("revision_id") or "") if isinstance(rev, Mapping) else ""
+            rstate = str(rev.get("state") or "").strip().lower() if isinstance(rev, Mapping) else ""
+            if to_drop > 0 and rid not in protected and rstate in terminal_rev_states:
                 to_drop -= 1
                 continue
             pruned.append(rev)
+        # Pass 2: if still over hard cap (e.g. non-terminal historical revisions), drop oldest non-protected.
+        if len(pruned) > MAX_PROFILE_REVISIONS_PER_PERSONA:
+            to_drop2 = len(pruned) - MAX_PROFILE_REVISIONS_PER_PERSONA
+            strict_pruned: list[dict[str, Any]] = []
+            for rev in pruned:
+                rid = str(rev.get("revision_id") or "") if isinstance(rev, Mapping) else ""
+                if to_drop2 > 0 and rid not in protected:
+                    to_drop2 -= 1
+                    continue
+                strict_pruned.append(rev)
+            pruned = strict_pruned
         state["revisions"] = pruned
+
+    # Protect decision IDs referenced by active or pending revisions when trimming decision maps.
+    referenced_decisions: set[str] = set()
+    for rev in state.get("revisions") or []:
+        if not isinstance(rev, Mapping):
+            continue
+        rid = str(rev.get("revision_id") or "")
+        if rid not in {str(state.get("active_revision") or ""), str(state.get("pending_revision") or "")}:
+            continue
+        grants = rev.get("active_grants")
+        if isinstance(grants, Mapping):
+            for pin in grants.values():
+                if isinstance(pin, Mapping) and pin.get("governance_decision_id"):
+                    referenced_decisions.add(str(pin["governance_decision_id"]).strip())
+        gb = rev.get("grant_binding")
+        if isinstance(gb, Mapping) and gb.get("decision_id"):
+            referenced_decisions.add(str(gb["decision_id"]).strip())
 
     for key, cap in (
         ("revoked_decisions", MAX_REVOKED_DECISIONS_PER_PERSONA),
@@ -259,9 +312,17 @@ def _prune_bounded_state(state: dict[str, Any]) -> None:
     ):
         mapping = dict(state.get(key) or {})
         if len(mapping) > cap:
-            keys = list(mapping.keys())
-            for old_key in keys[: len(mapping) - cap]:
+            to_drop = len(mapping) - cap
+            for old_key in list(mapping.keys()):
+                if to_drop <= 0:
+                    break
+                if old_key in referenced_decisions:
+                    continue
                 mapping.pop(old_key, None)
+                to_drop -= 1
+            if len(mapping) > cap:
+                for old_key in list(mapping.keys())[: len(mapping) - cap]:
+                    mapping.pop(old_key, None)
             state[key] = mapping
 
     recs = state.get("lifecycle_recommendations")
@@ -2210,6 +2271,110 @@ class PersistentToolProfileRevisionOwner:
         return patched
 
 
+def http_gateway_tool_profile_syncer(
+    adapter_url: str,
+    service_token: str,
+    *,
+    timeout_seconds: float = 90.0,
+    transport: Callable[[Request, float], Mapping[str, Any]] | None = None,
+) -> GatewayProfileSyncer:
+    """Hosted Gateway profile syncer over authenticated HTTP to openclaw-gateway-adapter (no local CLI)."""
+    clean_base = str(adapter_url or "").strip().rstrip("/")
+    clean_token = str(service_token or "").strip()
+    if not clean_base or not clean_token:
+        raise ValueError("adapter_url and service_token are required for HTTP Gateway profile syncer")
+
+    def _sync(
+        persona: Mapping[str, Any],
+        *,
+        tool_profile: Mapping[str, Any],
+        expected_revision: str,
+        tenant_id: str,
+        tool_grants: Mapping[str, Any] | None = None,
+        must_exclude_tools: list[str] | None = None,
+    ) -> dict[str, Any]:
+        pid = str(persona.get("persona_id") or persona.get("id") or "").strip()
+        expected_digest = persona_tool_profile_config_digest(tool_profile)
+        payload = {
+            "persona": dict(persona),
+            "tool_profile": dict(tool_profile),
+            "expected_revision": str(expected_revision),
+            "tenant_id": str(tenant_id),
+            "tool_grants": dict(tool_grants or {}),
+            "must_exclude_tools": [str(t) for t in (must_exclude_tools or []) if str(t).strip()],
+        }
+        url = f"{clean_base}/api/openclaw-adapter/agents/persona/tool-profile/sync"
+        req = Request(
+            url,
+            data=json.dumps(payload, default=str, separators=(",", ":")).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Pantheon-Service-Token": clean_token,
+            },
+            method="POST",
+        )
+        try:
+            if transport is not None:
+                body = dict(transport(req, timeout_seconds))
+            else:
+                with urlopen(req, timeout=timeout_seconds) as resp:
+                    body = json.loads(resp.read().decode("utf-8") or "{}")
+        except HTTPError as exc:
+            detail_msg = f"gateway_http_sync_{exc.code}"
+            try:
+                err_json = json.loads(exc.read().decode("utf-8") or "{}")
+                if isinstance(err_json, Mapping):
+                    detail_msg = str(err_json.get("message") or err_json.get("error_code") or detail_msg)[:240]
+            except Exception:
+                pass
+            raise RuntimeError(f"gateway_http_sync_failed:{detail_msg}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"gateway_http_sync_unavailable:{type(exc).__name__}") from exc
+
+        receipt = body.get("receipt") if isinstance(body, Mapping) else None
+        if (
+            not isinstance(body, Mapping)
+            or body.get("status") != "ok"
+            or not isinstance(receipt, Mapping)
+            or receipt.get("verified") is not True
+            or str(receipt.get("agent_id") or "") != pid
+            or str(receipt.get("tenant_id") or "") != str(tenant_id)
+            or str(receipt.get("profile_revision") or "") != str(expected_revision)
+            or str(receipt.get("config_digest") or "") != expected_digest
+        ):
+            raise RuntimeError("gateway_http_sync_readback_mismatch")
+        return dict(receipt)
+
+    return _sync
+
+
+def default_http_gateway_tool_profile_syncer(
+    env: Mapping[str, str] | None = None,
+) -> GatewayProfileSyncer | None:
+    """Resolve authenticated HTTP Gateway profile syncer from Persona service environment."""
+    from services.service_token_file import configured_service_token
+
+    source = env if env is not None else os.environ
+    if str(source.get("PANTHEON_PERSONA_GATEWAY_SYNC_HTTP_ENABLED", "true")).strip().lower() in {
+        "0", "false", "no", "off",
+    }:
+        return None
+    adapter_url = (
+        str(source.get("PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL") or "").strip()
+        or str(source.get("OPENCLAW_GATEWAY_ADAPTER_URL") or "").strip()
+    )
+    if not adapter_url:
+        return None
+    try:
+        token = configured_service_token("PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN", source)
+    except RuntimeError:
+        token = ""
+    if not token:
+        return None
+    return http_gateway_tool_profile_syncer(adapter_url, token)
+
+
 def build_tool_profile_revision_owner(
     persona_owner: Any,
     *,
@@ -2218,8 +2383,10 @@ def build_tool_profile_revision_owner(
     governance_reader: GovernanceDecisionReader | None = None,
     gateway_syncer: GatewayProfileSyncer | None = None,
 ) -> PersistentToolProfileRevisionOwner:
-    """Production wiring inside the Persona owner service."""
+    """Production wiring inside the Persona owner service (prefers authenticated HTTP sync over local CLI)."""
     active_syncer = gateway_syncer
+    if active_syncer is None:
+        active_syncer = default_http_gateway_tool_profile_syncer()
     if active_syncer is None and os.getenv("PANTHEON_PERSONA_GATEWAY_SYNC_CLI_ENABLED", "").strip().lower() in {
         "1", "true", "yes", "on"
     }:

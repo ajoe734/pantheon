@@ -671,3 +671,101 @@ def test_memory_materialize_requires_positive_ordinary_authority_and_fails_close
         assert len(memory_calls) >= 1
         assert "PRIVATE_SENTINEL_MUST_NOT_WRITE" in (workspace / "MEMORY.md").read_text(encoding="utf-8")
         assert (workspace / "memory" / "context.json").exists()
+
+
+def test_r1_adapter_ensure_activates_v3_and_research_child_rollback_and_http_tool_profile_sync(env, monkeypatch):
+    """AC1+AC2: Adapter /agents/persona/ensure activates v3 + research_child by default for cohort,
+    rolls back under PANTHEON_PERSONA_NATIVE_V3_ENABLED=false, and exposes HTTP /tool-profile/sync
+    whose grants survive subsequent daily ensure."""
+    from integrations.openclaw.persona_agent_sync import (
+        DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS,
+        PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL,
+        PERSONA_NATIVE_TOOL_PROFILE_REVISION,
+        PERSONA_TOOL_PROFILE_REVISION,
+        build_governed_persona_tool_profile,
+        research_child_agent_id,
+    )
+
+    root, cli, client = env
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", raising=False)
+
+    cohort_pid = DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS[0]
+    child_id = research_child_agent_id(cohort_pid)
+
+    # 1. Ordinary daily ensure activates v3 + dedicated read-only research_child automatically.
+    cohort_persona = {"persona_id": cohort_pid, "name": "Cohort Persona", "mandate": "TW equity", "tenant_id": "tenant-dev"}
+    resp = client.post(
+        "/api/openclaw-adapter/agents/persona/ensure",
+        headers=HEADERS,
+        json={"persona": cohort_persona, "workspace_ref": str(root / cohort_pid)},
+    )
+    assert resp.status_code in (200, 201), resp.text
+    agent_body = resp.json()["agent"]
+    assert agent_body["profile_revision"].startswith(f"{PERSONA_NATIVE_TOOL_PROFILE_REVISION}:")
+    assert agent_body["research_child_agent_id"] == child_id
+    by_id = {a["id"]: a for a in cli.agents}
+    assert cohort_pid in by_id
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL in by_id[cohort_pid]["tools"]["allow"]
+    assert by_id[cohort_pid]["tools"]["toolSearch"] == {"mode": "tools"}
+    assert child_id in by_id
+    assert by_id[child_id]["profile_scope"] == "research_child"
+    assert by_id[child_id]["parent_persona_id"] == cohort_pid
+    assert "sessions_spawn" in by_id[child_id]["tools"]["deny"]
+    assert "sessions_spawn" not in by_id[child_id]["tools"]["allow"]
+
+    # 2. Rollback via PANTHEON_PERSONA_NATIVE_V3_ENABLED=false reverts to v2 on next ensure.
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    rb = client.post(
+        "/api/openclaw-adapter/agents/persona/ensure",
+        headers=HEADERS,
+        json={"persona": cohort_persona, "workspace_ref": str(root / cohort_pid)},
+    )
+    assert rb.status_code == 200, rb.text
+    assert rb.json()["agent"]["profile_revision"].startswith(f"{PERSONA_TOOL_PROFILE_REVISION}:")
+    assert rb.json()["agent"].get("research_child_agent_id") is None
+    after_rb = next(a for a in cli.agents if a["id"] == cohort_pid)
+    assert "tool_search" not in after_rb["tools"]["allow"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in after_rb["tools"]["allow"]
+
+    # 3. Hosted HTTP P1-B sync route applies approved grant and survives subsequent daily ensure.
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    granted_pid = "persona-p1b-http-sync"
+    granted_persona = {"persona_id": granted_pid, "name": "HTTP Sync Persona", "mandate": "TW equity", "tenant_id": "tenant-dev"}
+    granted_profile = build_governed_persona_tool_profile(extra_granted_tools=["market_data_get_snapshot"])
+    rev_id = f"ptp-{granted_pid}-r2:1234567890ab"
+    grants = {"market_data_get_snapshot": {"governance_decision_id": "toolcap-http-1", "tool_version": "1.0.0"}}
+    sync_resp = client.post(
+        "/api/openclaw-adapter/agents/persona/tool-profile/sync",
+        headers=HEADERS,
+        json={
+            "persona": granted_persona,
+            "tool_profile": granted_profile,
+            "expected_revision": rev_id,
+            "tenant_id": "tenant-dev",
+            "tool_grants": grants,
+        },
+    )
+    assert sync_resp.status_code == 200, sync_resp.text
+    sync_receipt = sync_resp.json()["receipt"]
+    assert sync_receipt["verified"] is True
+    assert sync_receipt["profile_revision"] == rev_id
+    assert "market_data_get_snapshot" in sync_receipt["allowed_tools"]
+
+    readback = client.get(f"/api/openclaw-adapter/agents/persona/{granted_pid}/tool-profile", headers=HEADERS)
+    assert readback.status_code == 200, readback.text
+    assert readback.json()["profile"]["profile_revision"] == rev_id
+    assert "market_data_get_snapshot" in readback.json()["profile"]["tools"]["allow"]
+
+    # Subsequent daily ensure MUST NOT wipe the approved P1-B grant!
+    ensure_again = client.post(
+        "/api/openclaw-adapter/agents/persona/ensure",
+        headers=HEADERS,
+        json={"persona": granted_persona, "workspace_ref": str(root / granted_pid)},
+    )
+    assert ensure_again.status_code == 200, ensure_again.text
+    assert ensure_again.json()["agent"]["profile_revision"] == rev_id
+    gw_entry = next(a for a in cli.agents if a["id"] == granted_pid)
+    assert "market_data_get_snapshot" in gw_entry["tools"]["allow"]
+    assert gw_entry["pantheon_tool_grants"] == grants
+
