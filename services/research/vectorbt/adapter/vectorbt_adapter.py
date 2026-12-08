@@ -3414,8 +3414,24 @@ def run_governed_persona_backtest(
         ).strip()
 
     min_len = min(prepared.bars_per_instrument.values())
-    split_idx = int(min_len * float(in_sample_fraction))
-    oos_bars = min_len - split_idx
+    # IS/OOS split is a SESSION boundary on the shared calendar, not a per-instrument bar index:
+    # unequal bar counts must not move one instrument's OOS window onto another's IS sessions.
+    calendar = sorted({
+        str(d)[:10]
+        for inst in prepared.instruments
+        for d in (prepared.dates_by_instrument.get(inst) or ())
+    })
+    if calendar and all(prepared.dates_by_instrument.get(inst) for inst in prepared.instruments):
+        split_session = calendar[min(len(calendar) - 1, int(len(calendar) * float(in_sample_fraction)))]
+        is_dataset = _slice_prepared_dataset_by_sessions(prepared, calendar[0], split_session, "in_sample")
+        oos_dataset = _slice_prepared_dataset_by_sessions(prepared, split_session, None, "out_of_sample")
+        split_idx = min(is_dataset.bars_per_instrument.values())
+        oos_bars = min(oos_dataset.bars_per_instrument.values())
+    else:
+        split_idx = int(min_len * float(in_sample_fraction))
+        oos_bars = min_len - split_idx
+        is_dataset = _slice_prepared_dataset(prepared, 0, split_idx, "in_sample")
+        oos_dataset = _slice_prepared_dataset(prepared, split_idx, min_len, "out_of_sample")
     if split_idx < 10 or oos_bars < 5:
         raise GovernedBacktestRefusal(
             "insufficient_oos_bars",
@@ -3446,9 +3462,6 @@ def run_governed_persona_backtest(
         apply_taiwan_fill_costs=True,
         fill_convention=FILL_CONVENTION,
     )
-
-    is_dataset = _slice_prepared_dataset(prepared, 0, split_idx, "in_sample")
-    oos_dataset = _slice_prepared_dataset(prepared, split_idx, min_len, "out_of_sample")
 
     runner = backend or VectorbtBackend()
     full_workflow = run_vectorbt_workflow(dataset, backend=runner, config=bt_config)

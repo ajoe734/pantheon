@@ -849,7 +849,7 @@ def _verify_governed_inputs(validated_args: Mapping[str, Any]) -> None:
             datetime.fromisoformat(snapshot_day)
         except ValueError:
             snapshot_day = ""
-        if snapshot_day and as_of.date().isoformat() < snapshot_day:
+        if snapshot_day and as_of.date().isoformat() <= snapshot_day:
             raise McpFacadeRefusal(403, "as_of_precedes_snapshot", "as_of precedes the snapshot end day (look-ahead)")
     _governed_verifier(validated_args)
 

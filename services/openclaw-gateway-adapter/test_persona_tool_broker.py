@@ -8088,9 +8088,13 @@ def test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota(tm
     assert r_ks.status_code == 403 and r_ks.body["reason"] == "capability_grant_kill_switch"
 
 
-def test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_tenant(tmp_path) -> None:
+def test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_tenant(tmp_path, monkeypatch) -> None:
     """Real PersonaToolBroker -> real HTTP uvicorn Research Worker Gateway /mcp -> real isolated statsmodels worker."""
     pytest.importorskip("statsmodels.tsa.stattools")
+    # R2: the gateway verifies governed identity with the Source owner; stub the owner for this fixed sample id.
+    import services.research.governed_market_dataset as _gmd
+
+    monkeypatch.setattr(_gmd, "snapshot_manifest_digest", lambda *a, **k: "sha256:" + "b" * 64)
 
     import importlib.util
     import socket
@@ -8433,7 +8437,10 @@ def test_p2c_broker_backtest_and_quantlib_governance_denials_and_mutations(tmp_p
             },
         }
 
+    seen_calls: list[dict] = []
+
     def fake_bt_call(**kwargs):
+        seen_calls.append(dict(kwargs["arguments"]))
         return {
             "status": "completed",
             "research_path": "exploratory_seed_review",
@@ -8549,6 +8556,26 @@ def test_p2c_broker_backtest_and_quantlib_governance_denials_and_mutations(tmp_p
                 "params": params,
             },
         )
+
+    # R2: a read-only grant never authorizes durable Experiment writes; approval is verified at the
+    # registry by strategy_spec_id, never by persona-typed claims.
+    formal_params = {
+        **base_bt_params,
+        "research_mode": "formal_experiment",
+        "strategy_spec": {"strategy_id": "s"},
+        "strategy_spec_checksum": "sha256:" + "1" * 64,
+        "approval_decision_id": "dec-1",
+        "approver": "me",
+        "approved_at": "2026-12-01T00:00:00Z",
+    }
+    r_no_id = _auth_and_call("backtest.run", "tc-r2-noid", formal_params)
+    assert r_no_id.status_code == 403 and r_no_id.body["reason"] == "strategy_spec_not_approved"
+    r_ro = _auth_and_call("backtest.run", "tc-r2-ro", {**formal_params, "strategy_spec_id": "reg-strategy-spec-1"})
+    assert r_ro.status_code == 403 and r_ro.body["reason"] == "read_only_violation"
+    seen_calls.clear()
+    explore_ro = _auth_and_call("backtest.run", "tc-r2-explore-ro", base_bt_params)
+    assert explore_ro.status_code == 200, explore_ro.body
+    assert seen_calls[-1]["_durable_write_authorized"] is False
 
     # P2C-06: Deferred workers refused with activation_deferred; stub workers refused with stub_worker_forbidden.
     for w in ("qlib", "finrl", "rllib", "ray_tune", "trl", "wandb", "openclaw"):
@@ -8780,6 +8807,8 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
 
     # --- 1. Build real governed DailyBarsStore (70 trading days for 2330.TW & 2317.TW) ---
     market_dir = tmp_path / "market_store"
+    # R2: the owner-verified snapshot check reads the same governed store the broker reads.
+    monkeypatch.setenv("GOVERNED_MARKET_STORE_ROOT", str(market_dir))
     bar_store = DailyBarsStore(market_dir)
     days: list[str] = []
     cur = date(2026, 11, 24)
@@ -8919,7 +8948,8 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
             },
             PERSONA_RESEARCH_BACKTEST_TOOL: {
                 "governance_decision_id": "gov-p2c-bt-e2e",
-                "read_write_behavior": "read_only",
+                # Seed Review / Experiment Authority writes need an explicit draft_write grant (R2).
+                "read_write_behavior": "draft_write",
                 "schema_digest": RESEARCH_BACKTEST_SCHEMA_DIGEST,
                 "tool_version": RESEARCH_BACKTEST_TOOL_VERSION,
                 "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
@@ -9169,7 +9199,24 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
                 "approval_decision_id": "dec-approve-e2e-001",
             },
         }
+        approved_spec["metadata"]["backtest_params"] = {"short_window": 5, "long_window": 18}
         approved_checksum = strategy_spec_checksum(approved_spec)
+        import services.research.experiment_orchestrator.persona_research_workflow as _wf
+
+        monkeypatch.setattr(
+            _wf,
+            "fetch_registry_strategy_spec_entry",
+            lambda sid, **_k: {
+                "registry_id": sid,
+                "artifact_type": "strategy_spec",
+                "artifact_state": "approved",
+                "checksum": approved_checksum,
+                "approval_decision_id": "dec-approve-e2e-001",
+                "approver": "Human/Ops",
+                "approved_at": "2026-12-01T08:00:00Z",
+                "metadata": {"tenant_id": "tenant-e2e", "strategy_spec": approved_spec},
+            },
+        )
         r_formal = _invoke(
             "backtest.run",
             "tc-3b-formal",
@@ -9179,6 +9226,7 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
                 "purpose": "p2c_e2e_formal_experiment",
                 "dataset": governed_dataset,
                 "strategy_spec": approved_spec,
+                "strategy_spec_id": "reg-strategy-spec-tw-momentum-e2e",
                 "strategy_spec_checksum": approved_checksum,
                 "approval_decision_id": "dec-approve-e2e-001",
                 "approver": "Human/Ops",
@@ -9226,6 +9274,8 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
                 "hypothesis": "Crypto test",
                 "dataset": governed_dataset,
                 "snapshot_id": snap_id,
+                "dataset_manifest_digest": manifest_digest,
+                "as_of": as_of_iso,
                 "asset_class": "crypto",
                 "market": "TW",
             },
@@ -9243,6 +9293,8 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
                 "hypothesis": "Sample test",
                 "dataset": sample_ds,
                 "snapshot_id": snap_id,
+                "dataset_manifest_digest": manifest_digest,
+                "as_of": as_of_iso,
             },
         )
         assert r_bad_sample.status_code == 403
@@ -9923,6 +9975,15 @@ def test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e(tmp_p
             s.bind(("127.0.0.1", 0))
             return int(s.getsockname()[1])
 
+    # R2: approval comes only from the canonical registry and snapshot identity only from the Source owner.
+    registry_entries: dict[str, dict] = {}
+    owner_digests: dict[str, str] = {}
+    import services.research.experiment_orchestrator.persona_research_workflow as _wf
+    import services.research.governed_market_dataset as _gmd_owner
+
+    monkeypatch.setattr(_gmd_owner, "snapshot_manifest_digest", lambda sid, *a, **k: owner_digests.get(sid))
+    monkeypatch.setattr(_wf, "fetch_registry_strategy_spec_entry", lambda sid, **_k: registry_entries[sid])
+
     def _build_store_and_dataset(
         store_dir: Path,
         symbols: tuple[str, str],
@@ -10009,6 +10070,7 @@ def test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e(tmp_p
                 for r in rows
             ],
         }
+        owner_digests[snap["snapshot_id"]] = snap["manifest_digest"]
         return dataset, snap["snapshot_id"], snap["manifest_digest"]
 
     # Alpha's dataset: whipsaw oscillation so a slow MA crossover incurs negative OOS return/Sharpe
@@ -10081,7 +10143,7 @@ def test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e(tmp_p
         return {
             PERSONA_RESEARCH_BACKTEST_TOOL: {
                 "governance_decision_id": bt_dec,
-                "read_write_behavior": "read_only",
+                "read_write_behavior": "draft_write",
                 "schema_digest": (
                     "sha256:drifted_schema_tdb05"
                     if (persona_id == BETA and gov_state["beta_schema_drift"])
@@ -10286,9 +10348,21 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
                 "tenant_id": tenant_id,
                 "strategy_spec_id": f"reg-{strategy_id}",
                 "approval_decision_id": dec_id,
+                "backtest_params": {"short_window": 5, "long_window": 18},
             },
         }
-        return spec, strategy_spec_checksum(spec)
+        checksum = strategy_spec_checksum(spec)
+        registry_entries[f"reg-{strategy_id}"] = {
+            "registry_id": f"reg-{strategy_id}",
+            "artifact_type": "strategy_spec",
+            "artifact_state": "approved",
+            "checksum": checksum,
+            "approval_decision_id": dec_id,
+            "approver": "Human/Ops",
+            "approved_at": "2026-12-07T08:05:00Z" if dec_id == "dec-spec-beta-2" else "2026-12-07T08:00:00Z",
+            "metadata": {"tenant_id": tenant_id, "strategy_spec": spec},
+        }
+        return spec, checksum
 
     try:
         alpha_skey = f"agent:{ALPHA}:openai-user:u-tdb-alpha"
@@ -10361,6 +10435,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
                             "purpose": f"resume:{WORK_REF}:formal",
                             "dataset": alpha_ds,
                             "strategy_spec": alpha_spec,
+                            "strategy_spec_id": alpha_spec["metadata"]["strategy_spec_id"],
                             "strategy_spec_checksum": alpha_spec_cs,
                             "approval_decision_id": "dec-spec-alpha-1",
                             "approver": "Human/Ops",
@@ -10431,6 +10506,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
                             "purpose": "tdb_unapproved_spec_failure",
                             "dataset": alpha_ds,
                             "strategy_spec": {**alpha_spec, "lifecycle_state": "draft"},
+                            "strategy_spec_id": alpha_spec["metadata"]["strategy_spec_id"],
                             "strategy_spec_checksum": alpha_spec_cs,
                             "approval_decision_id": "dec-spec-alpha-1",
                             "approver": "Human/Ops",
@@ -10479,7 +10555,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
         assert alpha_ql["receipt"]["schema_digest"] == PRICING_ANALYTICS_SCHEMA_DIGEST
 
         assert by_id[10]["isError"] is True
-        assert by_id[10]["structuredContent"]["reason"] in {"strategy_spec_not_approved", "strategy_spec_checksum_mismatch"}
+        assert by_id[10]["structuredContent"]["reason"] in {"strategy_spec_not_approved", "strategy_spec_checksum_mismatch", "strategy_spec_registry_mismatch"}
 
         # === TDB-03: Independent Research owner consumer GET readback & deterministic replay ===
         ind_consumer = ResearchAuthorityHttpClient(orch_url, actor_id="independent-research-consumer")
@@ -10605,7 +10681,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
         assert any(
             c["tool"] == PERSONA_RESEARCH_BACKTEST_TOOL
             and c["outcome"] in {"refused", "unavailable"}
-            and c["reason"] in {"strategy_spec_not_approved", "strategy_spec_checksum_mismatch"}
+            and c["reason"] in {"strategy_spec_not_approved", "strategy_spec_checksum_mismatch", "strategy_spec_registry_mismatch"}
             for c in alpha_run_rec["calls"]
         )
 
@@ -10632,6 +10708,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
                             "purpose": "tdb05_independent_beta_rerun",
                             "dataset": beta_ds,
                             "strategy_spec": beta_spec,
+                            "strategy_spec_id": beta_spec["metadata"]["strategy_spec_id"],
                             "strategy_spec_checksum": beta_spec_cs,
                             "approval_decision_id": "dec-spec-beta-2",
                             "approver": "Human/Ops",
