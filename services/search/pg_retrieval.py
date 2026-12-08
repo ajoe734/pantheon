@@ -769,12 +769,13 @@ class PostgresRetrievalBackend:
                 FROM search_retrieval_index
                 WHERE {where_clause}
                   AND embedding IS NOT NULL
-                ORDER BY (embedding <=> %(query_vector)s::vector) ASC, updated_at DESC
+                ORDER BY (embedding <=> %(query_vector)s::vector) ASC
                 LIMIT %(top_k)s
             )
             SELECT *,
                    ROW_NUMBER() OVER (ORDER BY sem_score DESC, updated_at DESC) AS sem_rank
-            FROM raw_sem;
+            FROM raw_sem
+            ORDER BY sem_score DESC, updated_at DESC;
             """
         else:
             if not self.embedding_engine.is_ready():
@@ -807,7 +808,7 @@ class PostgresRetrievalBackend:
                 FROM search_retrieval_index
                 WHERE {where_clause}
                   AND embedding IS NOT NULL
-                ORDER BY (embedding <=> %(query_vector)s::vector) ASC, updated_at DESC
+                ORDER BY (embedding <=> %(query_vector)s::vector) ASC
                 LIMIT %(candidate_limit)s
             ),
             semantic AS (
@@ -839,6 +840,21 @@ class PostgresRetrievalBackend:
         with self._get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (effective_tenant,))
+                if mode in ("semantic", "hybrid"):
+                    # Semantic candidates order by distance alone so idx_search_retrieval_embedding
+                    # (HNSW) is used. Enable pgvector >= 0.8 transaction-local iterative index scans
+                    # with ef_search >= candidate_limit so filtered queries still return up to the
+                    # full candidate limit of eligible rows. Because the byte-identical eligibility
+                    # WHERE clause includes multiple JSONB/SubPlan predicates whose combined default
+                    # selectivity makes PostgreSQL underestimate row count below LIMIT, disable
+                    # sort-based full-table alternatives for this transaction (and JIT so disabled-sort
+                    # cost penalties on outer sorts do not trigger LLVM compilation).
+                    semantic_limit = int(params.get("candidate_limit", params["top_k"]))
+                    ef_search = min(1000, max(40, semantic_limit))
+                    cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+                    cur.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
+                    cur.execute("SET LOCAL enable_sort = off")
+                    cur.execute("SET LOCAL jit = off")
                 cur.execute(sql, params)
                 rows = cur.fetchall()
 
