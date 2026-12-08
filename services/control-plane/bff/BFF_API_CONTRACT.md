@@ -1574,3 +1574,16 @@ These views add no writers, recurring jobs or persistent caches. They reuse
 existing bounded owner snapshots; no additional snapshot keys are retained.
 Hosted performance acceptance belongs to the coordinated round-7 release,
 including its frontend consumer and the other two BFF optimizations.
+
+**Remembered section newer than the response snapshot
+(BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208).** When an overview section is
+missing at composition and its remembered value has `last_known_at` later than
+the response `meta.snapshot_at` (compared as parsed UTC datetimes; `snapshot_at`
+has second precision), the value was completed after the snapshot by this
+request's own late section, a concurrent same-credential read or the background
+continuation. It is served as that section's completed value: no `staleness`
+cache marker, not listed in `meta.last_good_sections` and not in
+`incomplete_sections`. A remembered value at or before `snapshot_at` keeps the
+labelling above. No overview response carries a section `staleness.last_known_at`
+later than its `snapshot_at`. Cost: one timestamp comparison per served
+last-good section; no new store, writer, job or thread.
