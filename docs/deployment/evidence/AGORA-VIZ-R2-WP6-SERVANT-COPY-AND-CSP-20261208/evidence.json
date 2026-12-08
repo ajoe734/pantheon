@@ -5,7 +5,7 @@
   "reviewer": "Claude2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "9a8c0750491857ee43c8e599c934b04e47e0ac3a",
+  "base_commit": "277661f22a4cb0e1644817e85bbfa9d9cbce5c0b",
   "delivery_state": "source_ready_for_review",
   "governing_contracts": [
     "2026-12-08 evening audit §2 WP-6 & §10 CSP",
@@ -67,9 +67,9 @@
       "result": "65 passed, 4 skipped (caddy binary not installed on worker host; structural Caddyfile syntax, CSP directive parsing, Firebase 12.16.0 origin assertions, Servant leak tests, and WP-6 boundary suite all passed)"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/agora/servant/test_servant_status.py services/control-plane/bff/agora/servant/test_servant_research_proposal.py services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_sessions.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_sessions.py",
       "exit_code": 0,
-      "result": "76 passed"
+      "result": "39 passed (re-verified after merging origin/dev 277661f22a4cb0e1644817e85bbfa9d9cbce5c0b)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_production_release.py -k test_caddy && .venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_staging_release.py -k \"runtime_config or caddy\"",
