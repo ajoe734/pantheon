@@ -3215,3 +3215,67 @@ def test_rd_case_file_probe_rejects_invalid_override(monkeypatch, capsys):
         monkeypatch.setenv(k, v)
     assert module.main() == 1
     assert "ACCEPTANCE_RD_CASE_FILE_AFTER" in capsys.readouterr().out
+
+
+def _oo_legacy_journeys(entries):
+    """entries: {journey_id: (symbol, target_bar_start|None, occurred_at|None, price)} served as listing + detail."""
+    def journeys(path):
+        if path.startswith("/bff/management/trade-journeys?"):
+            return {"data": {"items": [{"journey_id": j, "symbol": e[0], "filled_quantity": 10}
+                                       for j, e in entries.items()]},
+                    "page_info": {"next_page_token": None}, "meta": {"read_state": "formal"}}
+        jid = path.split("?")[0].rsplit("/", 1)[1]
+        symbol, target, occurred, price = entries[jid]
+        fill = {"event_type": "paper_fill_simulated", "stage_status": "succeeded", "symbol": symbol,
+                "price": price, "fill_quantity": 10}
+        if occurred:
+            fill["occurred_at"] = occurred
+        decision = {"execution_target_bar_start": target} if target else {}
+        return {"data": {"symbol": symbol, "read_state": "formal",
+                          "stage_events": {"fill_management": fill, "trade_decision": decision}},
+                "meta": {"read_state": "formal"}}
+    return journeys
+
+
+_OO_LEGACY = ("0050.TWSE", None, "2026-11-23T23:34:52Z", 190.0)
+_OO_NEW = {"tj_a": ("0050.TWSE", "2026-11-27T09:00:00+08:00", "2026-11-28T06:18:23Z", 92.8),
+           "tj_b": ("0050.TWSE", "2026-12-03T09:00:00+08:00", "2026-12-03T06:18:23Z", 97.1)}
+
+
+def _oo_legacy_run(fills, entries, latest="2026-12-03"):
+    probe_module = _official_open_probe()
+    book = _oo_book(latest, fills)
+    for f in book["fills"]:
+        f.setdefault("symbol", "0050.TW")
+    book["fills"] = [{**f, "symbol": "0050.TWSE"} for f in book["fills"]]
+    return probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})}, _oo_legacy_journeys(entries))[0])
+
+
+def test_official_open_probe_skips_legacy_journeys_and_fills_before_the_attribution_start():
+    fills = [_oo_fill("2026-11-24", 180.0, symbol="0050.TWSE"), _oo_fill("2026-11-27", 92.8, symbol="0050.TWSE"),
+             _oo_fill("2026-12-03", 97.1, symbol="0050.TWSE")]
+    report = _oo_legacy_run(fills, {"tj_old": _OO_LEGACY, **_OO_NEW})
+    assert report["failed"] == {}, report["failed"]
+    assert report["legacy_not_settlement_judged"][_OO_PID] == {
+        "legacy_journeys_skipped": 1, "legacy_fills_not_settlement_judged": 1}
+
+
+def test_official_open_probe_still_compares_fills_on_or_after_the_attribution_start():
+    fills = [_oo_fill("2026-11-27", 92.0, symbol="0050.TWSE")]
+    report = _oo_legacy_run(fills, {"tj_old": _OO_LEGACY, **_OO_NEW})
+    assert report["failed"][_OO_PID] == [
+        f"fill_price_not_settlement:{_OO_REF}:0050.TWSE:2026-11-27:member=92.0:settlement=92.8"]
+
+
+def test_official_open_probe_blocks_a_targetless_journey_filled_after_the_boundary_or_without_occurred_at():
+    fills = [_oo_fill("2026-11-27", 92.8, symbol="0050.TWSE")]
+    for bad in (("0050.TWSE", None, "2026-11-27T01:00:00Z", 190.0), ("0050.TWSE", None, None, 190.0)):
+        report = _oo_legacy_run(fills, {"tj_bad": bad, **_OO_NEW})
+        assert report["failed"][_OO_PID] == [
+            f"settlement_unverified:{_OO_REF}:0050.TWSE:2026-11-27:target_session_missing:tj_bad"]
+
+
+def test_official_open_probe_still_fails_an_unfilled_pre_boundary_fill_without_a_reason():
+    fills = [_oo_fill("2026-11-24", None, False, symbol="0050.TWSE")]
+    report = _oo_legacy_run(fills, {"tj_old": _OO_LEGACY, **_OO_NEW})
+    assert any(f.startswith(f"open_not_completed:{_OO_REF}:0050.TWSE:2026-11-24") for f in report["failed"][_OO_PID])

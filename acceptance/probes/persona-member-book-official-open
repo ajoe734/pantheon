@@ -67,6 +67,11 @@ unless something failed), and every ready book is judged:
   stage_events.trade_decision.execution_target_bar_start. A truncated listing, a journey that cannot be
   read formally or attributed to a session, or two journeys with different prices for one session never
   prove equality: the member fills they could cover fail as settlement_unverified.
+  Legacy boundary: SETTLEMENT_ATTRIBUTION_START (session 2026-11-27, a fixed sourced constant). A filled
+  member fill on an earlier session is not settlement-judged, and a journey without a target session whose
+  fill_management.occurred_at is before that session's bar start is skipped; both are counted per persona
+  in the report (legacy_not_settlement_judged). A journey without a target whose fill is at or after that
+  instant or has no occurred_at still blocks as settlement_unverified.
 
 Pool changes the latest cycle has not observed are pending, never failed and never counted: a
 member_virtual_books surface with reason cycle_pool_snapshot_mismatch whose observed_pool_version is an
@@ -123,6 +128,14 @@ MAX_JOB_PROOF_READS = 5
 MAX_JOURNEY_PAGES = 10
 MAX_DETAIL_READS = 500
 SETTLEMENT_LOOKBACK_DAYS = 7
+# Fixed settlement-attribution boundary, never derived from data at run time (like FIXED_INSTANT). Source:
+# the first hosted settlement journeys that carry stage_events.trade_decision.execution_target_bar_start are
+# tj_75530a71 and tj_e6eb7d82 (filled 2026-11-28T06:18:23Z, target 2026-11-27T09:00:00+08:00); the writer is
+# commit c53388350 (TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127). Earlier journeys have no target
+# session, so a fill before this session's bar start can only have settled an earlier session and is not
+# compared with the settlement.
+SETTLEMENT_ATTRIBUTION_START = "2026-11-27"
+SETTLEMENT_ATTRIBUTION_BAR_START = datetime(2026, 11, 27, 9, 0, 0, tzinfo=TAIPEI)
 JOURNEYS = ("/bff/management/trade-journeys?tenant_id=tenant-dev&environment=paper"
             "&include_probe=true&page_size=200")
 DETAIL = "/bff/management/trade-journeys/{}?tenant_id=tenant-dev&environment=paper"
@@ -174,10 +187,12 @@ def judged_fills(book, include_latest=False):
     return out
 
 
-def check_book(ref, book, settlements):
+def check_book(ref, book, settlements, stats=None):
     """(failures, mismatches) of one member book that has read an official bar after the build.
 
-    ``settlements`` is {"prices": {(code, session): price}, "unverified": {code: reason} | {"*": reason}}."""
+    ``settlements`` is {"prices": {(code, session): price}, "unverified": {code: reason} | {"*": reason}}.
+    ``stats`` (optional) gets ``legacy_fills_not_settlement_judged``: filled fills before
+    SETTLEMENT_ATTRIBUTION_START, which are not compared with the settlement."""
     failures, reported = [], set()
     prices = settlements.get("prices") or {}
     unverified = settlements.get("unverified") or {}
@@ -188,6 +203,10 @@ def check_book(ref, book, settlements):
                 if not fill.get("no_official_open_reason"):
                     reported.add((str(fill.get("symbol")), day))
                     failures.append(f"open_not_completed:{ref}:{fill.get('symbol')}:{day}:reason={fill.get('reason')}")
+            continue
+        if day < SETTLEMENT_ATTRIBUTION_START:
+            if stats is not None:
+                stats["legacy_fills_not_settlement_judged"] = stats.get("legacy_fills_not_settlement_judged", 0) + 1
             continue
         price = _number(fill.get("price"))
         blocker = unverified.get("*") or unverified.get(code)
@@ -219,6 +238,9 @@ def check_book(ref, book, settlements):
     return failures, mismatches
 
 
+LEGACY = "legacy_fill_before_attribution_start"
+
+
 def settlement_fill(detail):
     """(code, session, price) of one journey detail body, or (code, None, reason) when it proves nothing."""
     data = detail.get("data") if isinstance(detail, dict) else None
@@ -239,20 +261,23 @@ def settlement_fill(detail):
         return code, None, "fill_symbol_mismatch"
     day = _session(decision.get("execution_target_bar_start"))
     if day is None:
+        filled_at = _instant(fill.get("occurred_at"))
+        if filled_at is not None and filled_at < SETTLEMENT_ATTRIBUTION_BAR_START:
+            return code, None, LEGACY
         return code, None, "target_session_missing"
     return code, day, price
 
 
 def persona_settlements(fetch, pid, since):
     """{"prices", "unverified", "journeys_read"} of a persona's paper settlements updated since ``since``."""
-    prices, unverified, token, read = {}, {}, None, 0
+    prices, unverified, token, read, legacy = {}, {}, None, 0, 0
     base = (JOURNEYS + "&persona_id=" + urllib.parse.quote(pid, safe="")
             + "&from=" + urllib.parse.quote(since, safe=""))
     for _ in range(MAX_JOURNEY_PAGES):
         listing = fetch(base + ("&page_token=" + urllib.parse.quote(token, safe="") if token else ""))
         if not isinstance(listing, dict) or not isinstance((listing.get("data") or {}).get("items"), list) \
                 or (listing.get("meta") or {}).get("read_state") == "unavailable":
-            return {"prices": prices, "unverified": {"*": "journey_list_unavailable"}, "journeys_read": read}
+            return {"prices": prices, "unverified": {"*": "journey_list_unavailable"}, "journeys_read": read, "legacy_journeys_skipped": legacy}
         for row in _items(listing):
             filled = _number(row.get("filled_quantity"))
             if not filled or filled <= 0:
@@ -262,11 +287,13 @@ def persona_settlements(fetch, pid, since):
                 unverified.setdefault(_code(row.get("symbol")) or "*", "journey_id_missing")
                 continue
             if read >= MAX_DETAIL_READS:
-                return {"prices": prices, "unverified": {"*": "journey_detail_reads_exceeded"}, "journeys_read": read}
+                return {"prices": prices, "unverified": {"*": "journey_detail_reads_exceeded"}, "journeys_read": read, "legacy_journeys_skipped": legacy}
             read += 1
             code, day, value = settlement_fill(fetch(DETAIL.format(urllib.parse.quote(str(journey), safe=""))))
             code = code or _code(row.get("symbol")) or "*"
-            if day is None:
+            if day is None and value == LEGACY:
+                legacy += 1
+            elif day is None:
                 unverified.setdefault(code, f"{value}:{journey}")
             elif (code, day) in prices and abs(prices[(code, day)] - value) > 1e-6:
                 unverified.setdefault(code, f"settlement_price_conflict:{day}")
@@ -274,8 +301,8 @@ def persona_settlements(fetch, pid, since):
                 prices[(code, day)] = value
         token = _next_token(listing)
         if not token:
-            return {"prices": prices, "unverified": unverified, "journeys_read": read}
-    return {"prices": prices, "unverified": {"*": "journey_list_truncated"}, "journeys_read": read}
+            return {"prices": prices, "unverified": unverified, "journeys_read": read, "legacy_journeys_skipped": legacy}
+    return {"prices": prices, "unverified": {"*": "journey_list_truncated"}, "journeys_read": read, "legacy_journeys_skipped": legacy}
 
 
 def _items(body):
@@ -891,6 +918,7 @@ def run(fetch, *, fixed=None) -> dict:
     target_bar = (max(newest, receipt_session) if newest and receipt_session
                   else (receipt_session or newest)) if post_switch_arrived else None
     results, pending, mismatches, checked, expected = {}, {k: list(v) for k, v in pool_pending.items()}, [], 0, 0
+    legacy = {}
     if post_switch_arrived and target_bar is not None:
         for pid, books in trading.items():
             expected += len(books)
@@ -914,14 +942,18 @@ def run(fetch, *, fixed=None) -> dict:
             sessions = [day for _, book in ready for _, day, fill in judged_fills(book, include_latest=True)
                         if fill.get("filled") is True]
             settlements = {"prices": {}, "unverified": {}}
+            legacy_fills = {}
             if sessions:
                 since = (date.fromisoformat(min(sessions)) - timedelta(days=SETTLEMENT_LOOKBACK_DAYS)).isoformat()
                 settlements = persona_settlements(fetch, pid, since + "T00:00:00+08:00")
             for ref, book in ready:
-                book_failures, book_mismatches = check_book(ref, book, settlements)
+                book_failures, book_mismatches = check_book(ref, book, settlements, legacy_fills)
                 checked += 1
                 failures += book_failures
                 mismatches += book_mismatches
+            legacy[pid] = {"legacy_journeys_skipped": settlements.get("legacy_journeys_skipped", 0),
+                           "legacy_fills_not_settlement_judged":
+                               legacy_fills.get("legacy_fills_not_settlement_judged", 0)}
             if failures:
                 failed.setdefault(pid, []).extend(failures)
     for pid in trading:
@@ -933,7 +965,8 @@ def run(fetch, *, fixed=None) -> dict:
               "personas_listed": len(personas), "personas_read": read, "trading_personas": len(trading),
               "books_expected": expected, "books_checked": checked, "results": dict(sorted(results.items())),
               "failed": failed, "pending": pending, "no_active_members": sorted(empty_pools),
-              "open_mismatch": mismatches}
+              "open_mismatch": mismatches,
+              "settlement_attribution_start": SETTLEMENT_ATTRIBUTION_START, "legacy_not_settlement_judged": legacy}
     if failed:
         report.update(skipped=False, passed=False)
         return report
