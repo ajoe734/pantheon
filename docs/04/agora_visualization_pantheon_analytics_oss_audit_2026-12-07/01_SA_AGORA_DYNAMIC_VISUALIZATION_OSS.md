@@ -1,9 +1,9 @@
 # SA — Agora Dynamic Visualization & Pantheon Capability Architecture
 
-- Revision: 2.2 — architecture consolidation, canonical operations and delivery closure
-- Date: 2026-12-07
-- Status: target implementation design with required SD completion; revision 2.1's scope correction remains binding and revision 2.2 adds completion/retirement/parallel-work obligations; runtime acceptance remains separate
-- Source baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
+- Revision: 2.3 — independent Library persistence, bounded calculations and actual release/task mechanisms
+- Date: 2026-12-08
+- Status: corrected target design; required feature scope remains binding, with the v2.3 corrections in document 09; runtime acceptance remains separate
+- Original audit baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`; current correction pins are recorded in §2
 
 ## 1. Executive decision
 
@@ -23,9 +23,11 @@ The [scope decision and Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRA
 
 One authoritative implementation/current writer per business operation is mandatory. Different UI callers and transports converge on that operation; different product capabilities may still need distinct routes. Each work package includes caller migration and removal of the obsolete code it supersedes, with bounded compatibility evidence. [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract), the [source/retirement map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) and [parallel agent plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) turn these requirements into owned deliverables.
 
+**Domain authority is not a Python class or a global JSONB row.** Library persistence must be a separate normalized Postgres Repository under the same BFF/database/`agora` schema, using a narrow Workspace Revision port and shared transaction for cross-domain changes. Factor work needs a bounded execution component under its existing owner, not synchronous unbudgeted CPU in the HTTP path. D1 is a governing design whose executable stages still need implementation. [Document 09](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md) records these corrections and the source evidence.
+
 ## 2. Evidence baseline and limits
 
-The review is pinned to Pantheon merge commit `29f8b9161e163bf97c978645ef150d42a787be9e` (PR #8528) and execute-plans merge commit `3a082b207e9fdb615501d25099a1f3c6036f8f85` (PR #1196). These are source snapshots, not claims about the latest live deployment.
+The original review was pinned to Pantheon merge commit `29f8b9161e163bf97c978645ef150d42a787be9e` (PR #8528) and execute-plans merge commit `3a082b207e9fdb615501d25099a1f3c6036f8f85` (PR #1196). These are historical source snapshots, not claims about the latest live deployment.
 
 Key source paths:
 - Agora Registry: `execute-plans/src/agora/widgets/registry.ts`
@@ -43,7 +45,9 @@ Key source paths:
 
 Source presence does not prove hosted activation, current worker image, traffic or production acceptance. Mark those states unknown until independently read back.
 
-Document 07 adds a focused entrypoint/persistence review at Pantheon `975f608ca37c5a72c99acb49f2562cae2f25327d` and the same frontend baseline. It verifies exact proposal/query/store paths and existing type/data-switch debt without asserting those are the latest execution branches.
+Revision 2.2's entrypoint/persistence review used Pantheon `975f608ca37c5a72c99acb49f2562cae2f25327d` and the same frontend baseline. Its type/data-switch and atomic-write findings describe that historical state; current document 07 records later source progress and the remaining defects.
+
+Revision 2.3 adds the 2026-12-08 snapshots Pantheon `ead9b7c60d5dfb4e74f9da9c4d588132a4a8914e` and execute-plans `03484ef46bdfeb953468ab39fce39f811b631ee6`. Documents 07/09 distinguish completed source consolidation and atomic Workspace improvements from remaining Library, query, Factor and plugin delivery gaps. Historical observations above are not statements of current implementation state.
 
 ## 3. System responsibilities
 
@@ -53,7 +57,7 @@ Agora owns:
 - Trader-facing workspace, pages, views, layout, dashboard composition and interaction.
 - Widget identity as a product/presentation component, Widget instances and presentation configuration.
 - Frontend Registry projection, ChartSpec rendering and renderer selection, including the required Vega-Lite adapter.
-- Widget Plugin Runtime for reviewed, versioned modules released through D1.
+- Widget Plugin Runtime for reviewed, versioned modules; implement D1-specific proposal/build/allowlist/activation/revocation stages using existing repository CI and release mechanisms.
 - Widget / Workspace Template Library: personal/private collection, search, sharing/publication, installation/reuse, export/import, exact version pins and explicit upgrades.
 - Workspace Proposal / Revision / Preview / Apply / Version / Rollback UX.
 - Trader-facing Servant product vocabulary and user-facing capability explanations.
@@ -99,7 +103,7 @@ They may cooperate through existing product-facing operations, but are not alias
 | Widget instance / presentation config | Agora Workspace / WidgetSpec lifecycle | Validated schema snapshot |
 | ChartSpec | Existing A3 canonical grammar and versioned extensions | ECharts/Recharts/Vega compiled renderer forms |
 | Plugin definition and release | Existing A3 definition identity and D1 review/release owner | Pinned shipped module used by Agora Workspace runtime |
-| Library collection/listing/publication/install reference | Existing Agora product owner and lifecycle storage, extended with bounded metadata | Search and authorized publication projections; references to canonical definitions and immutable recipe revisions |
+| Library collection/listing/publication/install reference | Existing Agora Library application authority; independent normalized Postgres Repository in the same BFF/database/schema | Indexed authorized queries; references to canonical definitions/revisions; shared UoW with Workspace Revision port for cross-domain writes |
 | Data source and field semantics | Pantheon source/data owner | Widget references to approved source IDs |
 | Factor Rule AST/calculation meaning | Pantheon Factor Rule registry/evaluator | UI editor representation compiled to canonical AST |
 | Chart-ready calculated series | Existing Pantheon calculation owner via existing product-facing BFF contract | Agora renders typed result |
@@ -118,9 +122,10 @@ No second registry is introduced for an object already owned above.
 | Dynamic UI Proposal / Revision / Preview / Apply / Version / Rollback | **KEEP** | Reuse existing product lifecycle |
 | A3 Registry / WidgetSpec / ChartSpec / DashboardRecipe | **KEEP + EXTEND** | Canonical presentation contracts |
 | Frontend Registry snapshot | **KEEP + CONSOLIDATE** | Runtime projection; pin/generate from one release/checksum |
-| ECharts / Recharts / ChartSpecRenderer | **KEEP + EXTEND** | Existing Agora renderer path |
-| WorkspaceGridEditor hard-coded getWidgetData switch | **CONSOLIDATE + DELETE superseded path** | Migrate active callers to canonical source/query resolution; remove obsolete switch and fabricated defaults within WP-1 |
-| Two frontend ChartSpecV1 declarations | **CONSOLIDATE + DELETE duplicate maintenance** | Resolve payload/params drift through canonical schema/generated imports; no third type; bounded adapter only where required |
+| ECharts / ChartSpecRenderer | **KEEP + EXTEND** | Converged general chart path and existing dispatcher |
+| Recharts | **MIGRATE + RETIRE Agora path** | Freeze new assignments; migrate the used subset with parity and bounded readers; global package deletion also requires remaining UI/Management consumer migration |
+| Former WorkspaceGridEditor getWidgetData switch | **REMOVED IN PINNED SOURCE** | Preserve deletion; complete current resolver source/query V2 identity and data-provider wiring |
+| Former two frontend ChartSpecV1 declarations | **CONSOLIDATED IN PINNED SOURCE** | Preserve generated re-exports; correct newer interaction drift through WidgetSpec 2.2 / ChartSpec 2.1 and versioned readers |
 | New WidgetDataBinding domain/registry | **REMOVE** | Reuse WidgetSpec data_source_id + query |
 | New generic Workspace Compiler service | **REMOVE** | Extend existing proposal generator/view_factory |
 | New Indicator DSL/evaluator | **REMOVE** | Compile UI authoring to factor_rule_v1 |
@@ -130,8 +135,8 @@ No second registry is introduced for an object already owned above.
 | Pantheon Persona + OpenClaw sync/OODA | **KEEP** | Existing autonomous runtime integration |
 | New Persona runtime | **REMOVE** | Existing OpenClaw integration owns runtime |
 | New generic Capability Manager | **REMOVE** | Existing policy, broker, owner adapters and workers retain their authorities |
-| Vega-Lite renderer | **INTEGRATE — required** | Versioned ChartSpec adapter in existing renderer; implement declarative composition and interactions alongside ECharts/Recharts |
-| Widget Plugin Runtime | **IMPLEMENT — required** | Reviewed/pinned shipped modules in existing Workspace runtime; D1 remains review/release lifecycle |
+| Vega-Lite renderer | **INTEGRATE — required** | Versioned adapter in existing renderer; ECharts remains the general path, with bounded Recharts migration/retirement |
+| Widget Plugin Runtime | **IMPLEMENT — required** | Reviewed/pinned modules in existing Workspace; D1 specifies the required lifecycle but does not prove an executable pipeline exists |
 | Widget / Workspace Template Library | **IMPLEMENT — required** | Personal/private collection, search, share/publish, install/reuse, import/export, version pin/update/rollback |
 | Commercial marketplace | **DEFER** | Payments, commissions, settlement and paid billing/subscriptions only |
 | Research Workers / OSS adapters | **KEEP + EXTEND** | Extend existing owners only for concrete method gaps |
@@ -148,11 +153,13 @@ WidgetDataResolver names an application responsibility: reuse an existing resolv
 
 ### 6.2 Workspace design/change
 
-A trader request enters the existing Agora Servant/product operation and Workspace Proposal Generator. Its `view_factory` composes strategy-lens templates, validates them against the canonical Registry, then returns a proposal for preview/edit/apply. Applying uses existing Workspace Revision / Version / Rollback. Library installation and template import enter this same proposal flow; they do not write an active workspace silently.
+A trader request enters the existing Agora Servant/product operation and Workspace Proposal Generator. Its `view_factory` composes strategy-lens templates, validates them against the canonical Registry, then returns a proposal for preview/edit/apply. Applying uses existing Workspace Revision / Version / Rollback. Library installation uses that proposal flow. Import alone validates and saves a recipient-owned private Library draft; only a later explicit install/apply enters Workspace mutation.
+
+The Library application does not manipulate the entire Workspace store or call arbitrary private helpers. A narrow Revision port retains Workspace business validation/CAS/version creation. Its transaction-aware implementation and the normalized Library Repository share one UoW for install/upgrade effects. This separates storage responsibilities without duplicating apply semantics.
 
 ### 6.3 Indicator calculation and rendering
 
-Agora's indicator editor compiles supported expressions to `factor_rule_v1`. The existing Pantheon owner validates/evaluates the rule and returns bounded chart-ready series to Agora. Formal research separately freezes the governed dataset/rule/parameters through the existing StrategySpec / Research Worker / StrategyArtifact path. Chart refresh does not create a Research Run.
+Agora's indicator editor compiles supported expressions to `factor_rule_v1`. The existing owner normalizes timestamp identity and per-bar data availability, applies the explicitly versioned evaluator semantics and returns null/validity for undefined results while preserving real zero. A bounded process executor, cost admission and finite queue isolate CPU work from HTTP orchestration; provider activation requires that implementation and its load evidence. Historical strategy/research identities keep their original semantics. Formal research remains on StrategySpec / Research Worker / StrategyArtifact; chart refresh creates no Research Run.
 
 ### 6.4 Autonomous Persona work
 
@@ -165,7 +172,7 @@ Pantheon Persona Registry/policy is materialized by existing Persona-to-OpenClaw
 | Save Widget or workspace template | Agora WidgetSpec / DashboardRecipe revision lifecycle | Private versioned configuration; no publication implied |
 | Publish/share | Existing Agora product access/lifecycle owner | Immutable publication referencing compatible Registry and configuration versions |
 | Search/install/import | Agora Library and existing proposal/apply flow | Authorized preview, recipient source rebinding and exact installation pins |
-| Publish a new executable plugin | Existing D1 review/release and A3 Registry | Reviewed module included in a known frontend release and identified by exact version/digest |
+| Publish a new executable plugin | D1 governing design + A3 identity; missing product-specific stages implemented through actual repository CI/build/release | Reviewed module and generated artifact allowlist included in a known frontend release, with exact version/digest |
 | Render a plugin | Existing Agora Workspace runtime | Host-provided typed data/events, lifecycle cleanup, bounded resources and explicit failure/disabled state |
 | Revoke publication or plugin | Existing publication/release owner | Access or executable eligibility withdrawn; affected installations enter a clear state without silently switching versions |
 
@@ -244,4 +251,4 @@ Architecture acceptance requires one authority per domain object and the call pa
 
 All Registry consumers pin the same compatible release/checksum. Old recipes remain readable or enter a documented compatibility state. The roadmap includes resource budgets, permissions, error states and exact version evidence. Documentation, merged source, deployment and hosted acceptance are separate states; this SA alone proves none of the runtime outcomes.
 
-Architecture acceptance also requires SD §14's concrete boundary closure and the retirement ledger, with no duplicate current writer, active obsolete fallback or deferred cleanup for a completed feature. Document 08 enables parallel work after each relevant contract is specified; one named writer integrates shared files per ready slice. Parallelism does not permit another entry point or an independently editable copy of a canonical contract.
+Architecture acceptance also requires SD §14's concrete boundary closure and the retirement ledger. Document 08 uses actual task-owned module and thin wiring PRs, with `depends_on` and source-writer order for shared files. Each wiring task owns migration/removal; the automatic PR integrator does not write missing product code. P0 source/query identity, correct bounded Factor semantics and normalized Library storage precede dependent activation. Vega and the reviewed plugin host remain required; Recharts is a bounded migration dependency, not a permanent parallel chart investment.
