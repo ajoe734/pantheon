@@ -55,6 +55,7 @@ ReadWriteBehavior = Literal["read_only", "staged_artifact_write"]
 
 ALLOWED_RUN_PURPOSES = frozenset({"daily_cycle"})
 TERMINAL_REQUEST_STATES = frozenset({"declined", "expired", "revoked", "rejected"})
+ENGINEERING_SYNC_STATUSES = frozenset({"approved", "expired", "revoked"})
 TOOL_CAPABILITY_GOVERNANCE_TARGET = "tool_capability_request"
 
 # Enforced bounded storage limits (registered in docs/operations/storage-manifest.json).
@@ -691,6 +692,43 @@ class PersistentToolCapabilityRequestOwner:
             raise ToolCapabilityRequestError("request_not_found", 404)
         return updated
 
+    def record_engineering_sync(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        request_id: str,
+        status: str,
+        content_digest: str,
+        actor_id: str,
+        persona_summary: str | None = None,
+    ) -> dict[str, Any]:
+        """Write back a restricted DEV-A engineering receipt summary (never mutates the tool profile).
+
+        Digest-bound to the stored request; a terminal request is never regressed to an active
+        engineering state, and ``profile_changed`` is always forced to ``False``.
+        """
+        if status not in ENGINEERING_SYNC_STATUSES:
+            raise ToolCapabilityRequestError("invalid_engineering_sync_status", 422)
+        current = self.get(persona_id=persona_id, tenant_id=tenant_id, request_id=request_id)
+        if str(current.get("content_digest") or "") != str(content_digest or ""):
+            raise ToolCapabilityRequestError("content_digest_mismatch", 409)
+        if current.get("status") in TERMINAL_REQUEST_STATES and status not in TERMINAL_REQUEST_STATES:
+            return current
+        summary = str(persona_summary)[:400] if persona_summary else None
+        if current.get("status") == status and (summary or "") == (current.get("persona_summary") or ""):
+            return current
+        updated = self.record_apply_transition(
+            request_id=request_id,
+            status=status,
+            actor_id=actor_id,
+            profile_changed=False,
+            persona_summary=summary,
+        )
+        if updated is None:
+            raise ToolCapabilityRequestError("request_not_found", 404)
+        return updated
+
     def reconcile_terminal_statuses(
         self,
         *,
@@ -1320,6 +1358,14 @@ class TransitionTerminalStatusBody(BaseModel):
     governance_rationale: str | None = Field(default=None, max_length=1000)
 
 
+class EngineeringReceiptSyncBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["approved", "expired", "revoked"]
+    content_digest: str = Field(min_length=64, max_length=64)
+    persona_summary: str | None = Field(default=None, max_length=400)
+
+
 def register_tool_capability_request_routes(
     app: Any,
     request_owner: PersistentToolCapabilityRequestOwner,
@@ -1429,6 +1475,34 @@ def register_tool_capability_request_routes(
                 tenant_id=admitted_tenant,
                 actor_id=authority.actor_id,
                 limit=limit,
+            )
+        except ToolCapabilityRequestError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.reason, "message": exc.detail}) from exc
+
+    @app.post("/api/personas/{persona_id}/tool-capability-requests/{request_id}/engineering-sync")
+    def sync_engineering_receipt(
+        persona_id: str,
+        request_id: str,
+        body: EngineeringReceiptSyncBody,
+        authorization: str | None = Header(default=None),
+        tenant_id: str = Header(alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        try:
+            authority, admitted_tenant = resolve_persona_tenant_scope(
+                authorization, tenant_id, _AUTHENTICATED_MUTATION_ROLES
+            )
+            _require_persona_plane_owner(authority)
+        except PersonaAuthorityError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.code, "message": exc.message}) from exc
+        try:
+            return request_owner.record_engineering_sync(
+                persona_id=persona_id,
+                tenant_id=admitted_tenant,
+                request_id=request_id,
+                status=body.status,
+                content_digest=body.content_digest,
+                actor_id=authority.actor_id,
+                persona_summary=body.persona_summary,
             )
         except ToolCapabilityRequestError as exc:
             raise HTTPException(exc.status_code, detail={"reason": exc.reason, "message": exc.detail}) from exc
