@@ -361,3 +361,33 @@ def test_runtime_collector_market_source_record_readback_supports_keyed_gzip(tmp
         fake_runtime, rec.source_id, tenant_id="tenant-test"
     )
     assert got2 is not None and got2.metadata["normalized_row"]["resumed_date"] == "2026-11-12"
+
+    # An uncommitted higher-generation part left behind by an interrupted write must NOT be read;
+    # resolution follows KeyedDatasetStore.read_manifest(day) strictly.
+    import gzip
+    import json
+    part_dir = Path(keyed_ref["uri"]).parent
+    uncommitted_part = part_dir / "part-g3.jsonl.gz"
+    uncommitted_row = {
+        "source_id": rec.source_id,
+        "connector_id": rec.connector_id,
+        "dataset": "tw_trading_suspension",
+        "metadata": {
+            **rec.metadata,
+            "normalized_row": {**rec.metadata["normalized_row"], "resumed_date": "2099-12-31"},
+        },
+    }
+    with gzip.open(uncommitted_part, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(uncommitted_row) + "\n")
+    got3 = SourceIngestionRuntime.collector_market_record_from_partition(
+        fake_runtime, rec.source_id, tenant_id="tenant-test"
+    )
+    assert got3 is not None and got3.metadata["normalized_row"]["resumed_date"] == "2026-11-12"
+
+    # Missing keyed manifest must fail closed (raises, mapped to HTTP 503 by the router).
+    manifest_path = tmp_path / "keyed" / "tw_trading_suspension" / "_manifest" / "date=2026-11-10.json"
+    manifest_path.unlink()
+    with pytest.raises(FileNotFoundError):
+        SourceIngestionRuntime.collector_market_record_from_partition(
+            fake_runtime, rec.source_id, tenant_id="tenant-test"
+        )

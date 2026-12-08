@@ -1167,9 +1167,12 @@ def test_backfill_keyed_aux_datasets_dry_run_apply_and_disagreements(tmp_path):
     }])
 
     # CLI default is dry-run: zero files written under keyed/.
+    # Run exactly as the operator evidence command specifies (without PYTHONPATH).
+    import os
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     proc = subprocess.run(
         [sys.executable, "scripts/backfill_keyed_aux_datasets.py", str(tmp_path)],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30, env=clean_env,
     )
     assert proc.returncode == 0, proc.stderr
     dry = json.loads(proc.stdout)

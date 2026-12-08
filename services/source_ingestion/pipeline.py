@@ -217,7 +217,7 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
             manifest = store.read_manifest(day)
             if manifest is None:
                 raise SourceEvidenceError("Collector market provenance is missing keyed partition manifest")
-            stored_by_key = store._read_partition(manifest)
+            stored_by_key = store.read_partition(manifest)
             for rec in records:
                 compact = _compact_keyed_record(rec, dataset)
                 keyed = store.key_of(compact)

@@ -524,7 +524,7 @@ def _iter_aux_keyed_summaries(
             if summary is not None:
                 yield summary
                 continue
-        rows = store._read_partition(manifest).values()
+        rows = store.read_partition(manifest).values()
         yield build_keyed_survivorship_summary(dataset, part, manifest, rows, base_dir=store.base)
 
 

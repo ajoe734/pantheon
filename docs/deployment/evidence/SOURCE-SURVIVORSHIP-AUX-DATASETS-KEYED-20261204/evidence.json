@@ -8,7 +8,7 @@
   ],
   "register_row": "RC3 WP3.1 remaining writers + RC2/RC3 bounded survivorship reads (market-data owner cb4f6795; resolves RESIDUAL-AUXILIARY-UNKEYED-AC2-AC7-LIMITATION from SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204)",
   "delivery_state": "ready_for_independent_review",
-  "base_commit": "94f68faaa8b7fde6f3f5c3ccc819469e037cb632",
+  "base_commit": "6ae45e5a9733b83d0e285d1cf20110a5819d1580",
   "prerequisite": {
     "task_id": "SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204",
     "status": "done",
@@ -78,7 +78,7 @@
       {
         "file": "services/source_ingestion/runtime.py",
         "functions": "SourceIngestionRuntime.collector_market_record_from_partition",
-        "disposition": "moved_to_keyed_store (supports .jsonl.gz, active generation fallback for superseded part-g*.jsonl.gz, and content_ref default while preserving fail-closed 503 on missing partition)"
+        "disposition": "moved_to_keyed_store (resolves committed keyed part(s) strictly via KeyedDatasetStore.read_manifest(day) + committed_part_paths, ignoring uncommitted higher-generation files, and fails closed with FileNotFoundError/503 when manifest or part is missing)"
       },
       {
         "file": "services/source_ingestion/chip_publication_schedule.py",
@@ -93,14 +93,14 @@
     ]
   },
   "implementation": {
-    "services/source_ingestion/daily_bars_store.py": "Declared tw_trading_suspension, tw_trading_holidays, and tw_market_status_capture in KEYED_DATASETS; added fetch_coverage persistence, suspension content_hash volatility filtering, keyed_survivorship_summary.v1 builder/validator with file_signatures binding, and inline write-time summary updates under the existing manifest lock.",
+    "services/source_ingestion/daily_bars_store.py": "Declared tw_trading_suspension, tw_trading_holidays, and tw_market_status_capture in KEYED_DATASETS; added fetch_coverage persistence, suspension content_hash volatility filtering, keyed_survivorship_summary.v1 builder/validator with file_signatures binding, inline write-time summary updates under the existing manifest lock, and public KeyedDatasetStore.read_partition and committed_part_paths helpers.",
     "services/source_ingestion/market_data_storage.py": "Routed SURVIVORSHIP_AUX_KEYED_DATASETS to fail-closed batched keyed-only writes (0 new raw/normalized run files) while leaving all other datasets, global defaults, and legacy run files untouched.",
     "services/source_ingestion/connectors/collector_bundle.py": "Moved _calendar_lists_session to _read_closed_days_from_store; added identical-bundle skip for survivorship aux bundles writing 0 files and 0 bytes (including healthy no-new-data boundary revalidation).",
-    "services/source_ingestion/candidate_pool_market_feed.py": "Added keyed per-date summary readers for all three datasets with fail-closed single-date partition fallback on missing/stale summaries and automatic legacy run-file fallback only when keyed/<dataset>/_manifest/ is empty.",
+    "services/source_ingestion/candidate_pool_market_feed.py": "Added keyed per-date summary readers for all three datasets using KeyedDatasetStore.read_partition with fail-closed single-date partition fallback on missing/stale summaries and automatic legacy run-file fallback only when keyed/<dataset>/_manifest/ is empty.",
     "services/source_ingestion/survivorship_attestation.py": "Updated _window_evidence and attest_daily_bars_window to consume keyed manifests/summaries in one pass (0 legacy run-file stats when keyed exists), keeping schema/flags/gaps/reasons/projection/evidence_digest/race-refusal identical; added aux_source='run_files' and --compare-run-files to CLI probe.",
-    "services/source_ingestion/pipeline.py": "Added keyed partition provenance verification in collector_market_bundle_records and idempotent keyed handoff in _persist_collector_market_storage.",
-    "services/source_ingestion/runtime.py": "Added keyed .jsonl.gz + superseded-generation support in collector_market_record_from_partition while keeping fail-closed FileNotFoundError/503 semantics.",
-    "scripts/backfill_keyed_aux_datasets.py": "Added dry-run-by-default backfill tool scanning normalized/<dataset>/date=*/*.jsonl*, reporting counts/bytes/runtime/per-date key disagreements, and building+verifying keyed partitions and summaries on --apply without deleting run files.",
+    "services/source_ingestion/pipeline.py": "Added keyed partition provenance verification via KeyedDatasetStore.read_partition in collector_market_bundle_records and idempotent keyed handoff in _persist_collector_market_storage.",
+    "services/source_ingestion/runtime.py": "Updated collector_market_record_from_partition to resolve keyed refs strictly via KeyedDatasetStore.read_manifest(day) + committed_part_paths (no directory glob; uncommitted higher generations ignored; missing manifest/part fails closed with FileNotFoundError/503).",
+    "scripts/backfill_keyed_aux_datasets.py": "Added dry-run-by-default backfill tool with repo-root sys.path bootstrap (directly runnable as python3 scripts/backfill_keyed_aux_datasets.py without PYTHONPATH) scanning normalized/<dataset>/date=*/*.jsonl*, reporting counts/bytes/runtime/per-date key disagreements, and building+verifying keyed partitions and summaries on --apply without deleting run files.",
     "docs/operations/storage-manifest.json": "Registered bounded runtime budgets for all three keyed datasets + inline summaries under part-g{generation}.jsonl and stopped run-file writes under {result.run.ingest_run_id}.jsonl (docs/operations/problem-register.md untouched)."
   },
   "runtime_budget_and_measurements": {
@@ -180,7 +180,39 @@
       "cold_opened_manifest_bytes_total": 1074105,
       "cold_opened_manifest_mb_total": 1.024,
       "candidate_pool_aux_cold_seconds": 0.1137,
-      "projected_hosted_cold_read_disk_mb": "1.7-8.2 MiB total (daily_bars 0.62 MiB + suspension 0.19 MiB + holidays 0.06 MiB + status_capture 0.6-7.34 MiB; >12x under 100 MB budget vs 1,330 MB pre-fix / 518 MB aux baseline)"
+      "projected_hosted_cold_read_disk_mb": "1.7-8.2 MiB total (daily_bars 0.62 MiB + suspension 0.19 MiB + holidays 0.06 MiB + status_capture 0.6-7.34 MiB; >12x under 100 MB budget vs 1,330 MB pre-fix / 518 MB aux baseline)",
+      "full_market_cold_read_peak_rss_no_symbols": {
+        "window": "2024-11-11..2026-10-13",
+        "sessions": 502,
+        "daily_bars_symbols_per_day": 1800,
+        "symbols_filter": null,
+        "pre_change_incident_reference": "2026-12-03 pre-change full-market cold read was OOM-killed at 512 MiB",
+        "hosted_probe_memory_limit_mib": 1536,
+        "typical_30_non_traded_per_day": {
+          "cold_only_process_peak_rss_mib": 145.89,
+          "baseline_rss_mib": 145.89,
+          "function_peak_increment_mib": 0.0,
+          "headroom_vs_1536_mib": 1390.11,
+          "cold_seconds": 0.8555,
+          "with_compare_full_process_peak_rss_mib": 145.89,
+          "with_compare_full_exact_match": true,
+          "includes_delisted": true,
+          "includes_suspended": true,
+          "passed": true
+        },
+        "heavy_2000_non_traded_per_day": {
+          "cold_only_process_peak_rss_mib": 274.59,
+          "baseline_rss_mib": 146.39,
+          "function_peak_increment_mib": 128.2,
+          "headroom_vs_1536_mib": 1261.41,
+          "cold_seconds": 1.8565,
+          "with_compare_full_process_peak_rss_mib": 274.07,
+          "with_compare_full_exact_match": true,
+          "includes_delisted": true,
+          "includes_suspended": true,
+          "passed": true
+        }
+      }
     }
   },
   "ac7_hosted_proof_pending": {
@@ -201,32 +233,37 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_market_data_storage.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
         "exit_code": 0,
-        "result": "116 passed, 1 warning in 63.03s (plus re-run test_market_data_storage.py: 14 passed after adding runtime gzip readback test)"
+        "result": "117 passed, 1 warning in 82.45s (includes clean-env no-PYTHONPATH backfill CLI test and runtime manifest-resolved keyed readback + uncommitted-gen-ignored + missing-manifest fail-closed tests)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_chip_publication_schedule.py services/source_ingestion/tests/test_retention.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_retention.py services/source_ingestion/tests/test_scheduled_connector.py",
         "exit_code": 0,
-        "result": "203 passed, 1 skipped, 1 warning in 329.68s"
+        "result": "217 passed, 2 skipped, 1 warning in 554.13s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/research/tests/test_screen_survivorship_gate_integration.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py",
         "exit_code": 0,
-        "result": "227 passed, 1 skipped, 78 warnings in 104.61s"
+        "result": "217 passed, 1 skipped, 1 warning in 97.31s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_scheduled_connector.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_chip_publication_schedule.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
         "exit_code": 0,
-        "result": "106 passed, 4 skipped, 1 warning in 171.95s (plus re-run test_collector_market_provenance_bound.py: 9 passed, 3 skipped after runtime.py generation-sort hardening)"
+        "result": "145 passed, 1 warning in 84.74s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_reader.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/research/tests/test_screen_survivorship_gate_integration.py",
         "exit_code": 0,
-        "result": "62 passed in 38.62s"
+        "result": "30 passed, 3 skipped, 78 warnings in 51.69s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py services/source_ingestion/tests/test_runtime_isolation.py services/source_ingestion/tests/test_runtime_latest_source_record.py scripts/test_rebuild_keyed_broker_top.py",
         "exit_code": 0,
-        "result": "check_storage_manifest passed=true, failures=[]; 11 passed in 3.70s"
+        "result": "112 passed across 4 batches (31 + 63 + 14 + 4)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && env -u PYTHONPATH /usr/bin/python3 scripts/backfill_keyed_aux_datasets.py --help",
+        "exit_code": 0,
+        "result": "check_storage_manifest passed=true, entries=390, failures=[]; bare /usr/bin/python3 runs scripts/backfill_keyed_aux_datasets.py without PYTHONPATH"
       }
     ],
     "new_focused_tests": [

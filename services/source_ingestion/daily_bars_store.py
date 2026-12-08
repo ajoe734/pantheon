@@ -2244,6 +2244,21 @@ class KeyedDatasetStore:
         except ValueError as exc:
             raise KeyedDatasetError(f"manifest of {self.declaration.dataset} {partition} is not valid JSON") from exc
 
+    def committed_part_paths(self, manifest: Mapping[str, Any]) -> list[Path]:
+        """Return verified on-disk part paths referenced by a committed partition manifest."""
+        base_resolved = self.base.resolve()
+        paths: list[Path] = []
+        for entry in manifest.get("files", ()):
+            path = (self.base / entry["path"]).resolve()
+            if not path.is_relative_to(base_resolved) or not path.is_file() or path.stat().st_size != int(entry["bytes"]):
+                raise KeyedDatasetError(f"{self.declaration.dataset} file {entry['path']} is missing or has a different size")
+            paths.append(path)
+        return paths
+
+    def read_partition(self, manifest: Mapping[str, Any]) -> dict[tuple[str, ...], dict[str, Any]]:
+        """Read all committed records of a partition manifest, keyed by the dataset's key tuple."""
+        return self._read_partition(manifest)
+
     def _read_partition(self, manifest: Mapping[str, Any]) -> dict[tuple[str, ...], dict[str, Any]]:
         import gzip
 
