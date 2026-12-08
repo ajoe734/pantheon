@@ -2942,11 +2942,15 @@ class RuntimeManagerService:
     def list_all(self) -> List[RuntimeBinding]:
         return self._store.list_all()
 
-    def list_by_pool(self, capital_pool_id: str) -> List[RuntimeBinding]:
-        return self._store.find_by_pool(capital_pool_id)
+    def list_by_pool(
+        self, capital_pool_id: str, *, include_archived: bool = False
+    ) -> List[RuntimeBinding]:
+        return self._store.find_by_pool(capital_pool_id, include_archived=include_archived)
 
     def get_active_for_pool(self, capital_pool_id: str) -> Optional[RuntimeBinding]:
         return self._store.get_active_for_pool(capital_pool_id)
 
-    def list_by_plan(self, plan_id: str) -> List[RuntimeBinding]:
-        return self._store.find_by_plan(plan_id)
+    def list_by_plan(
+        self, plan_id: str, *, include_archived: bool = False
+    ) -> List[RuntimeBinding]:
+        return self._store.find_by_plan(plan_id, include_archived=include_archived)

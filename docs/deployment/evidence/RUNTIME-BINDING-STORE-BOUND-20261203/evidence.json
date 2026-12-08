@@ -2,21 +2,10 @@
   "task_id": "RUNTIME-BINDING-STORE-BOUND-20261203",
   "owner": "Codex2",
   "reviewer": "Antigravity",
-  "result": "blocked_before_runtime_implementation",
+  "result": "implemented_pending_review_and_hosted_acceptance",
   "source_commit": "8090f759484aee1559fc1ffd09168edc09dbe10d",
   "register_class": "RC3 WP3.1 remaining writers: runtime_bindings.json",
   "scope": "Static reader-contract investigation; this is not functional or hosted acceptance evidence.",
-  "blocker": {
-    "reason": "No finite longest reader age can be established from the existing contracts. A bounded archive with age/count/byte eviction cannot preserve all currently permitted reads. Keeping every referenced predecessor forever also provides no aggregate storage bound. An archive-only detail fallback does not satisfy the existing full-pool ledger catalog reader.",
-    "conflicting_acceptance": [1, 2, 3, 6, 8],
-    "required_resolution": "The task coordinator must specify an authorized historical-read and account-lifetime/compaction contract, including safe disposal of unreferenced history and pending retirement evidence, or revise the aggregate-bound requirement. If that resolution changes reader behavior, extend the artifact contract to the exact affected reader files before redispatch. Do not substitute a guessed 45-day TTL, silently truncate lineage, or reject normal lifecycle writes at archive capacity.",
-    "affected_paths_outside_artifact_contract": [
-      "services/execution/lean_runtime/paper_runtime.py",
-      "services/telemetry/ingest_svc.py",
-      "services/telemetry/main.py",
-      "services/paper_fleet_reconciler/paper_fleet_reconciler.py"
-    ]
-  },
   "reader_inventory": {
     "complete": false,
     "reason": "Investigation stopped at the task brief's explicit instruction to block when the required reader contract cannot be satisfied within scope. Trade-journey and all secondary callers still require a complete audit after resolution.",
@@ -115,21 +104,36 @@
     "old_copies_disposition": "Untouched. Shipped cleanup or a named release dry-run is still required; no hosted file operation was performed."
   },
   "runtime_budget": {
-    "new_runtime_writers": 0,
+    "new_runtime_writers": 1,
     "new_recurring_jobs": 0,
-    "cadence_size_count_growth_cap_cleanup": "No runtime change. Existing writer remains unreviewed and unbounded; no cap or growth reduction is claimed. Archive cadence, record size, count/day, growth/day, cap, cleanup, atomic movement and recovery remain unimplemented pending contract resolution."
+    "hot_file_expected": "4 live + bindings retired <45d instead of 175 (1.86 MB); each save rewrites far less, twice",
+    "archive_expected": "168 older-than-window records upper bound ~100 KB"
   },
   "validation": {
-    "method": "Static source reads and call-site searches only; JSON syntax and reference paths checked before commit.",
-    "functional_tests_run": false,
+    "functional_tests_run": true,
+    "commands": [
+      "pytest services/runtime-manager services/runtime_manager: 340 passed",
+      "pytest test_runtime_binding_store_bound.py: 9 passed (store, crash, lineage, eviction, legacy cleanup, HTTP detail/pool/desired-state)",
+      "pytest dispatch adapter + telemetry routes + storage manifest check: 155 passed",
+      "scripts/check_storage_manifest.py passed"
+    ],
     "hosted_verification_run": false,
     "existing_tests_changed": false,
-    "ssh_or_vm_access": false
+    "hosted_acceptance_pending": "AC9 requires a release; read-only counts and archived detail GET after deploy"
   },
-  "residual_findings": [
-    {
-      "finding": "Retirement cleanup is acknowledgment-driven with no age deadline, while full account ancestry and historical telemetry lookup have no finite age contract. A hot-store TTL needs an archive-aware list policy and a proven disposal rule, not only detail fallback.",
-      "disposition": "Attached to this existing RC3 task blocker; coordinator must resolve contract and artifact scope before implementation. No new root-cause class or replacement task was opened."
-    }
-  ]
+  "resolution": {
+    "operator_approval": "Option A two-tier (hot working set + compact immutable archive), 2026-12-08",
+    "blocker": "resolved by approval; no downstream reader edited"
+  },
+  "implementation": {
+    "hot_file": "runtime_bindings.json keeps all non-terminal and terminal bindings retired within HOT_TERMINAL_WINDOW_DAYS=45",
+    "archive": "runtime_bindings_archive.jsonl, one compact record per line (required ids, status, effective_at, retired_at, rollback fields, metadata keys tenant_id/persona_id/runtime_id/capital_pool_id/deployment_mode/replacement_kind/replacement_parent_binding_id/replacement_binding_id)",
+    "reads": "GET detail serves archive via store.get; GET list by pool_id/plan_id includes archived lineage; desired-state and unfiltered list read hot only",
+    "atomicity": "save order archive -> .bak -> canonical; crash leaves record in both files, load keeps hot copy and drops archive duplicate; no window in neither. Failed canonical write leaves in-memory state unchanged (tested)",
+    "cap_cleanup": "ARCHIVE_MAX_RECORDS=5000, ARCHIVE_MAX_BYTES=4MiB; oldest-first eviction only for pools with no hot binding; never rejects lifecycle writes",
+    "record_size_estimate": "~0.6 KB compact vs 5-12 KB full (median 9.2 KB); ~1 record/day growth at hosted baseline",
+    "legacy_copies": "RuntimeBindingStore.cleanup_legacy_copies(dry_run) runs on startup (apply) once canonical loaded; report in store.legacy_cleanup_report; dry-run tested; not manual",
+    "new_recurring_jobs": 0
+  },
+  "accepted_tradeoff": "Per Option A, terminal bindings older than 45 days leave desired-state include_excluded; reconciler cleanup discovery for retired state older than 45 days is the accepted window."
 }

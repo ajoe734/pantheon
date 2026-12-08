@@ -42,11 +42,55 @@ The canonical JSON schema lives at:
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+
+# ---------------------------------------------------------------------------
+# Two-tier store bounds (RUNTIME-BINDING-STORE-BOUND-20261203)
+# ---------------------------------------------------------------------------
+# Hot file  : every non-terminal binding + terminal bindings retired inside the
+#             hot window (matches the recent-retired discovery window of the
+#             paper signal producer, strictly < 45 days).
+# Archive   : compact immutable lineage/audit records of older terminal
+#             bindings; served by detail / pool / plan reads.
+HOT_TERMINAL_WINDOW_DAYS = 45
+ARCHIVE_MAX_RECORDS = 5000
+ARCHIVE_MAX_BYTES = 4 * 1024 * 1024
+ARCHIVE_METADATA_KEYS = (
+    "tenant_id",
+    "persona_id",
+    "runtime_id",
+    "capital_pool_id",
+    "deployment_mode",
+    "replacement_kind",
+    "replacement_parent_binding_id",
+    "replacement_binding_id",
+)
+LEGACY_COPY_MARKER = ".pre-null-lineage-retire-"
+
+
+def _parse_ts(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def compact_for_archive(binding: "RuntimeBinding") -> Dict[str, Any]:
+    """Minimal immutable record that keeps lineage and E-4 reads resolvable."""
+    d = binding.to_dict()
+    meta = d.get("metadata") or {}
+    kept = {k: meta[k] for k in ARCHIVE_METADATA_KEYS if meta.get(k) not in (None, "")}
+    kept["archived_compact"] = True
+    d["metadata"] = kept
+    return d
 
 
 def utc_now() -> str:
@@ -283,8 +327,23 @@ class RuntimeBindingStore:
     persist source retirement and replacement creation in one snapshot.
     """
 
-    def __init__(self, path: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        path: Optional[Path] = None,
+        *,
+        hot_window_days: int = HOT_TERMINAL_WINDOW_DAYS,
+        archive_max_records: int = ARCHIVE_MAX_RECORDS,
+        archive_max_bytes: int = ARCHIVE_MAX_BYTES,
+        now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
         self._bindings: Dict[str, RuntimeBinding] = {}
+        self._archive: Dict[str, RuntimeBinding] = {}
+        self._hot_window = timedelta(days=hot_window_days)
+        self._archive_max_records = archive_max_records
+        self._archive_max_bytes = archive_max_bytes
+        self._now_fn = now_fn
+        self._archive_path = self._archive_for(path) if path else None
+        self.legacy_cleanup_report: Dict[str, Any] = {}
         self._retirement_observers: List[Callable[[RuntimeBinding], None]] = []
         self._path = path
         self._backup_path = self._backup_for(path) if path else None
@@ -292,11 +351,22 @@ class RuntimeBindingStore:
             self._load(path)
         elif path:
             self._restore_from_backup()
+        if path:
+            self._load_archive()
+            # A crash between archive write and canonical write leaves a record
+            # in both files; the hot copy is authoritative.
+            for bid in list(self._archive):
+                if bid in self._bindings:
+                    del self._archive[bid]
+            self.legacy_cleanup_report = self.cleanup_legacy_copies(dry_run=False)
 
     # ---- Read helpers ----
 
     def get(self, binding_id: str) -> Optional[RuntimeBinding]:
-        return self._bindings.get(binding_id)
+        hot = self._bindings.get(binding_id)
+        if hot is not None:
+            return hot
+        return self._archive.get(binding_id)
 
     def require(self, binding_id: str) -> RuntimeBinding:
         b = self.get(binding_id)
@@ -307,8 +377,16 @@ class RuntimeBindingStore:
     def list_all(self) -> List[RuntimeBinding]:
         return list(self._bindings.values())
 
-    def find_by_pool(self, capital_pool_id: str) -> List[RuntimeBinding]:
-        return [b for b in self._bindings.values() if b.capital_pool_id == capital_pool_id]
+    def list_archived(self) -> List[RuntimeBinding]:
+        return list(self._archive.values())
+
+    def find_by_pool(
+        self, capital_pool_id: str, *, include_archived: bool = False
+    ) -> List[RuntimeBinding]:
+        out = [b for b in self._bindings.values() if b.capital_pool_id == capital_pool_id]
+        if include_archived:
+            out += [b for b in self._archive.values() if b.capital_pool_id == capital_pool_id]
+        return out
 
     def get_active_for_pool(self, capital_pool_id: str) -> Optional[RuntimeBinding]:
         """Return the single active binding for a pool, or None."""
@@ -324,8 +402,13 @@ class RuntimeBindingStore:
             )
         return active[0] if active else None
 
-    def find_by_plan(self, plan_id: str) -> List[RuntimeBinding]:
-        return [b for b in self._bindings.values() if b.plan_id == plan_id]
+    def find_by_plan(
+        self, plan_id: str, *, include_archived: bool = False
+    ) -> List[RuntimeBinding]:
+        out = [b for b in self._bindings.values() if b.plan_id == plan_id]
+        if include_archived:
+            out += [b for b in self._archive.values() if b.plan_id == plan_id]
+        return out
 
     # ---- Write operations (Execution Plane only) ----
 
@@ -352,7 +435,7 @@ class RuntimeBindingStore:
         if errors:
             raise RuntimeBindingError(f"Invalid RuntimeBinding: {errors}")
 
-        if binding.binding_id in self._bindings:
+        if binding.binding_id in self._bindings or binding.binding_id in self._archive:
             raise RuntimeBindingError(f"RuntimeBinding already exists: {binding.binding_id}")
 
         if single_runtime_enforced and binding.status == RuntimeBindingStatus.ACTIVE.value:
@@ -505,7 +588,7 @@ class RuntimeBindingStore:
             raise RuntimeBindingError(
                 f"Invalid replacement RuntimeBinding: {errors}"
             )
-        if replacement.binding_id in self._bindings:
+        if replacement.binding_id in self._bindings or replacement.binding_id in self._archive:
             raise RuntimeBindingError(
                 f"RuntimeBinding already exists: {replacement.binding_id}"
             )
@@ -563,16 +646,118 @@ class RuntimeBindingStore:
     # ---- Persistence ----
 
     def _save(self) -> None:
-        if self._path:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            records = [b.to_dict() for b in self._bindings.values()]
-            # Write the recovery copy first and the canonical snapshot last.
-            # If the final atomic replace fails, callers can safely restore
-            # their in-memory draft; no exception can occur after the canonical
-            # file has committed.
-            if records and self._backup_path:
-                self._write_records(self._backup_path, records)
-            self._write_records(self._path, records)
+        if not self._path:
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        # Plan the hot->archive move without mutating memory until both files
+        # are durable.  Order: archive first (record briefly in both files),
+        # then backup, then canonical.  A crash at any point leaves every
+        # binding in at least one file; load() dedupes with hot winning.
+        moved = self._plan_rotation()
+        new_archive = dict(self._archive)
+        for b in moved:
+            new_archive[b.binding_id] = RuntimeBinding.from_dict(compact_for_archive(b))
+        evicted = self._plan_eviction(new_archive, moved_ids={b.binding_id for b in moved})
+        for bid in evicted:
+            new_archive.pop(bid, None)
+        hot = {k: v for k, v in self._bindings.items() if k not in {m.binding_id for m in moved}}
+        records = [b.to_dict() for b in hot.values()]
+        if moved or evicted:
+            self._write_archive(new_archive)
+        # Write the recovery copy first and the canonical snapshot last.
+        if records and self._backup_path:
+            self._write_records(self._backup_path, records)
+        self._write_records(self._path, records)
+        self._bindings = hot
+        self._archive = new_archive
+
+    def _plan_rotation(self) -> List[RuntimeBinding]:
+        cutoff = self._now_fn() - self._hot_window
+        moved = []
+        for b in self._bindings.values():
+            if not b.is_terminal():
+                continue
+            ts = _parse_ts(b.retired_at)
+            if ts is not None and ts < cutoff:
+                moved.append(b)
+        return moved
+
+    def _plan_eviction(self, archive: Dict[str, RuntimeBinding], moved_ids: set) -> List[str]:
+        """Oldest-first eviction, only for pools with no live hot binding."""
+        def size() -> int:
+            return sum(len(json.dumps(b.to_dict())) for b in archive.values())
+
+        if len(archive) <= self._archive_max_records and size() <= self._archive_max_bytes:
+            return []
+        live_pools = {b.capital_pool_id for b in self._bindings.values() if not b.is_terminal()}
+        # Pools whose hot terminal records remain also stay (lineage tail in hot).
+        hot_pools = {b.capital_pool_id for b in self._bindings.values()}
+        candidates = sorted(
+            (b for b in archive.values()
+             if b.capital_pool_id not in live_pools and b.capital_pool_id not in hot_pools),
+            key=lambda b: b.retired_at or "",
+        )
+        evicted: List[str] = []
+        total = len(archive)
+        nbytes = size()
+        for b in candidates:
+            if total <= self._archive_max_records and nbytes <= self._archive_max_bytes:
+                break
+            evicted.append(b.binding_id)
+            total -= 1
+            nbytes -= len(json.dumps(b.to_dict()))
+        return evicted
+
+    def _load_archive(self) -> None:
+        for candidate in (self._archive_path, self._backup_for(self._archive_path)):
+            if candidate and candidate.exists():
+                try:
+                    self._archive = {
+                        b.binding_id: b
+                        for b in (
+                            RuntimeBinding.from_dict(json.loads(line))
+                            for line in candidate.read_text(encoding="utf-8").splitlines()
+                            if line.strip()
+                        )
+                    }
+                    return
+                except (ValueError, OSError, TypeError):
+                    continue
+
+    def _write_archive(self, archive: Dict[str, RuntimeBinding]) -> None:
+        """One compact record per line; backup first, then atomic replace."""
+        text = "".join(json.dumps(b.to_dict(), separators=(",", ":")) + "\n" for b in archive.values())
+        for target in (self._backup_for(self._archive_path), self._archive_path):
+            tmp = target.with_name(f".{target.name}.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(target)
+
+    @staticmethod
+    def _archive_for(path: Path) -> Path:
+        if path.name == "runtime_bindings.json":
+            return path.with_name("runtime_bindings_archive.jsonl")
+        return path.with_name(f"{path.name}.archive")
+
+    def cleanup_legacy_copies(self, *, dry_run: bool = True) -> Dict[str, Any]:
+        """Remove the 2026-10-02 pre-null-lineage-retire copies.
+
+        Only runs when the canonical file loaded; matches the exact marker
+        beside the canonical path.  ``dry_run`` reports without deleting.
+        """
+        report: Dict[str, Any] = {"dry_run": dry_run, "files": [], "removed": []}
+        if not self._path or not self._path.parent.exists() or not self._path.exists():
+            return report
+        for f in sorted(self._path.parent.glob(f"{self._path.name}*{LEGACY_COPY_MARKER}*")):
+            if not f.is_file() or f.name.startswith("."):
+                continue
+            report["files"].append({"name": f.name, "bytes": f.stat().st_size})
+            if not dry_run:
+                try:
+                    f.unlink()
+                    report["removed"].append(f.name)
+                except OSError:
+                    pass
+        return report
 
     def _load(self, path: Path) -> None:
         records = self._read_records(path)
@@ -598,8 +783,12 @@ class RuntimeBindingStore:
         return [RuntimeBinding.from_dict(record) for record in data]
 
     @staticmethod
-    def _write_records(path: Path, records: List[Dict[str, Any]]) -> None:
+    def _write_records(
+        path: Path, records: List[Dict[str, Any]], backup: Optional[Path] = None
+    ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        if backup is not None:
+            RuntimeBindingStore._write_records(backup, records)
         tmp_path = path.with_name(f".{path.name}.tmp")
         tmp_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
         tmp_path.replace(path)
