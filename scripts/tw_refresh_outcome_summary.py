@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import sys
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # Step outcomes that are not failures. "skipped" covers schedule-gated steps.
 OK_STEP_OUTCOMES = frozenset({"success", "skipped"})
@@ -76,16 +78,25 @@ PROFILE_HOSTS: dict[str, str] = {
 }
 MORNING_SCHEDULES = frozenset({"0 7 * * 1-5", "0 8 * * 1-5"})
 AFTERNOON_SCHEDULES = frozenset({"30 10 * * 1-5", "30 12 * * 1-5"})
-BROKER_RESUME_SCHEDULES = frozenset({"30 11,13 * * 1-5"})
+BROKER_WINDOW_SLOT = "broker_window"
+BROKER_RESUME_SCHEDULES = frozenset({BROKER_WINDOW_SLOT})
 FINMIND_PROFILES = frozenset(c for c in PROFILE_HOSTS if c.startswith("tw-finmind-"))
 DEFAULT_RUN_MAX_RECORDS = 500
 # Dedicated broker pre-lease admission reserves profile + restore + orchestration + lease TTL headroom.
 DEDICATED_BROKER_LEASE_BUDGET_SECONDS = 3900
+# Dedicated broker wait ceiling when another holder (e.g. a Root) holds the shared lease:
+# 3600s wait + 3900s admission + 120s preflight = 7620s (< 9000s / 150m job timeout) and keeps the
+# 11:30Z slot clear of the 13:30Z slot while still clamping strictly inside the 23:25Z quiet cutoff.
+DEDICATED_BROKER_LEASE_MAX_WAIT_SECONDS = 3600
+DEDICATED_BROKER_LEASE_POLL_SECONDS = 30
+DEFAULT_LEASE_POLL_SECONDS = 5
+QUIET_WINDOW_START_MINUTE_UTC = 23 * 60 + 25
 # Post-lease dedicated broker step re-check preserves the 600s restore margin; per-request loop checks reserve + 600s.
 DEDICATED_BROKER_STEP_WINDOW_BUDGET_SECONDS = 600
 # Manual workflow_dispatch short broker leg reserves its 15-minute step (900s) plus 10-minute restore (600s).
 MANUAL_BROKER_WINDOW_BUDGET_SECONDS = 900 + 600
 BROKER_WINDOW_CLOSED_REASON = "broker window closed: quiet or market window"
+_LEASE_BUSY_RE = re.compile(r"dev environment is leased by\s+(\S+)\s+\(([^)]+)\)\s+until\s+(\S+)")
 
 
 def _current_utc_time(now: datetime | None = None) -> datetime:
@@ -111,9 +122,9 @@ def broker_window_open_for_schedule(
 ) -> bool:
     """Return whether the broker leg for ``schedule`` is eligible in the current collection window.
 
-    ``phase="lease"`` applies the full 3900s pre-lease admission budget for dedicated broker crons.
-    ``phase="step"`` applies the post-lease restore margin for dedicated broker crons and the 1500s
-    short-step+restore budget for manual workflow_dispatch (empty schedule). Non-broker schedules
+    ``phase="lease"`` applies the full 3900s pre-lease admission budget for the dedicated broker slot.
+    ``phase="step"`` applies the post-lease restore margin for the dedicated broker slot and the 1500s
+    short-step+restore budget for ordinary workflow_dispatch (empty slot). Non-broker schedules
     never run the broker leg.
     """
     schedule = (schedule or "").strip()
@@ -128,6 +139,74 @@ def broker_window_open_for_schedule(
     else:
         return False
     return _broker_collection_window_open(_current_utc_time(now), budget)
+
+
+def broker_lease_wait_seconds(
+    schedule: str,
+    *,
+    now: datetime | None = None,
+    max_wait_seconds: int = DEDICATED_BROKER_LEASE_MAX_WAIT_SECONDS,
+    poll_seconds: int = DEDICATED_BROKER_LEASE_POLL_SECONDS,
+) -> tuple[int, int] | None:
+    """Return ``(wait_seconds, poll_seconds)`` for lease acquisition, or ``None`` if refused.
+
+    Non-dedicated slots keep ``wait_seconds=0, poll_seconds=5``. Dedicated broker windows enforce
+    the existing 3900s pre-lease admission budget and wait only while the full window plus restore
+    can still finish before the 23:25Z quiet cutoff (reserving one poll interval for the pinned
+    lease CLI's sleep-before-recheck loop).
+    """
+    slot = (schedule or "").strip()
+    if slot not in BROKER_RESUME_SCHEDULES:
+        return 0, DEFAULT_LEASE_POLL_SECONDS
+    stamp = _current_utc_time(now)
+    if not _broker_collection_window_open(stamp, DEDICATED_BROKER_LEASE_BUDGET_SECONDS):
+        return None
+    quiet_start = stamp.replace(
+        hour=QUIET_WINDOW_START_MINUTE_UTC // 60,
+        minute=QUIET_WINDOW_START_MINUTE_UTC % 60,
+        second=0,
+        microsecond=0,
+    )
+    cutoff_exclusive = quiet_start - timedelta(seconds=DEDICATED_BROKER_LEASE_BUDGET_SECONDS)
+    # Subtract 1s so stamp + remaining stays strictly before 22:20:00Z (<= 22:19:59Z).
+    remaining = math.floor((cutoff_exclusive - stamp).total_seconds()) - 1
+    safe_poll = max(1, min(int(poll_seconds), 60))
+    safe_wait = max(0, min(int(max_wait_seconds), remaining - safe_poll))
+    while safe_wait > 0 and not _broker_collection_window_open(
+        stamp + timedelta(seconds=safe_wait + safe_poll),
+        DEDICATED_BROKER_LEASE_BUDGET_SECONDS,
+    ):
+        safe_wait -= 1
+    effective_poll = safe_poll if safe_wait > 0 else DEFAULT_LEASE_POLL_SECONDS
+    return safe_wait, effective_poll
+
+
+def format_lease_busy_summary(
+    stderr_text: str,
+    *,
+    schedule: str = "",
+    wait_seconds: int = 0,
+) -> str:
+    """Format a concise step-summary line naming the active lease holder on exit 75."""
+    slot = (schedule or "").strip()
+    dedicated = slot in BROKER_RESUME_SCHEDULES
+    match = _LEASE_BUSY_RE.search(stderr_text or "")
+    if match:
+        holder, mode, expires_at = match.group(1), match.group(2).strip(), match.group(3)
+        if dedicated:
+            return (
+                f"Broker collection lease not acquired (exit 75, waited up to {int(wait_seconds)}s): "
+                f"held by {holder} ({mode}) until {expires_at}; next window resumes from durable cursor."
+            )
+        return f"Shared dev environment lease not acquired (exit 75): held by {holder} ({mode}) until {expires_at}."
+    lines = [line.strip() for line in (stderr_text or "").splitlines() if line.strip()]
+    detail = (lines[-1] if lines else "environment lease busy").replace("\r", " ")[:240]
+    if dedicated:
+        return (
+            f"Broker collection lease not acquired (exit 75, waited up to {int(wait_seconds)}s): "
+            f"{detail}; next window resumes from durable cursor."
+        )
+    return f"Shared dev environment lease not acquired (exit 75): {detail}."
 
 
 def _profile_max_records(connector: str) -> int:
@@ -327,6 +406,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--broker-prelease-python", action="store_true")
     parser.add_argument("--broker-lease-window", metavar="SCHEDULE", default=None)
+    parser.add_argument("--print-wait-seconds", action="store_true")
+    parser.add_argument("--lease-busy-summary", type=Path, default=None, metavar="STDERR_FILE")
+    parser.add_argument("--schedule", default="")
+    parser.add_argument("--wait-seconds", type=int, default=0)
     parser.add_argument("--broker-step-window", metavar="SCHEDULE", default=None)
     parser.add_argument("--plan", metavar="SCHEDULE", default=None, help="print the bounded runtime plan (GITHUB_OUTPUT lines) for this cron schedule and exit")
     parser.add_argument("--finmind-token-present", action="store_true")
@@ -338,12 +421,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.broker_prelease_python:
         print(broker_prelease_python())
         return 0
+    if args.lease_busy_summary is not None:
+        try:
+            stderr_text = args.lease_busy_summary.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            stderr_text = ""
+        print(format_lease_busy_summary(stderr_text, schedule=args.schedule, wait_seconds=args.wait_seconds))
+        return 0
     if args.broker_lease_window is not None:
-        schedule = args.broker_lease_window.strip()
-        if schedule in BROKER_RESUME_SCHEDULES:
-            if not broker_window_open_for_schedule(schedule, phase="lease"):
-                print("Broker collection lease not acquired: quiet or market window")
-                return 75
+        wait_plan = broker_lease_wait_seconds(args.broker_lease_window)
+        if wait_plan is None:
+            print("Broker collection lease not acquired: quiet or market window")
+            return 75
+        if args.print_wait_seconds:
+            wait_seconds, poll_seconds = wait_plan
+            print(f"wait_seconds={wait_seconds}")
+            print(f"poll_seconds={poll_seconds}")
         return 0
     if args.broker_step_window is not None:
         if not broker_window_open_for_schedule(args.broker_step_window, phase="step"):

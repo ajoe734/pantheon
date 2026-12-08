@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -108,7 +109,9 @@ def test_issued_claims_are_exact_and_only_on_the_persona_search_principal():
     assert claims["entitlements"] == [
         "news-research", "social-research", "macro-research", "paper-research", "collector-research"]
     for variable, value in values.items():
-        if variable in {"PERSONA_SEARCH_SERVICE_TOKEN", "PANTHEON_SEARCH_SERVICE_TOKEN"}:
+        # RESEARCH_CASE_FILE_SEARCH_READ_TOKEN: operator decision 2026-12-08 extends the same grant to it.
+        if variable in {"PERSONA_SEARCH_SERVICE_TOKEN", "PANTHEON_SEARCH_SERVICE_TOKEN",
+                        "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"}:
             continue
         if value.count(".") == 2:
             other = _claims(value)
@@ -210,3 +213,110 @@ def test_issuance_still_refuses_other_environments():
         env = {**_env(), key: value}
         with pytest.raises(ValueError):
             issuer.issue_environment(env)
+
+
+# ---- Research demand case-file reader (operator decision 2026-12-08, RD-CASE-FILE-SEARCH-GRANT-20261208) ----
+RD_VARIABLE = "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"
+HOSTED_ROW_IDS = {"news-1", "social-1", "social-2", "macro-1", "paper-1"}
+
+
+def _rd_token() -> str:
+    return _issued()[1][RD_VARIABLE]
+
+
+def _rd_with(**claim_overrides) -> str:
+    from services.runtime_auth_inbound import encode_jwt_hs256
+    claims = _claims(_rd_token())
+    for key, value in claim_overrides.items():
+        if value is None:
+            claims.pop(key, None)
+        else:
+            claims[key] = value
+    return encode_jwt_hs256(claims, secret=SECRET)
+
+
+def test_rd_reader_claims_match_persona_reader_and_role_is_search_only():
+    values = _issued()[1]
+    rd, persona = _claims(values[RD_VARIABLE]), _claims(values["PERSONA_SEARCH_SERVICE_TOKEN"])
+    assert rd["license_scopes"] == ["internal", "open", "collector_public_web"]
+    assert rd["entitlements"] == [
+        "news-research", "social-research", "macro-research", "paper-research", "collector-research"]
+    assert rd["access_scopes"] == persona["access_scopes"]
+    assert rd["roles"] == ["case_file_search_reader"] and rd["sub"] != persona["sub"]
+    from services.search import main as search_main
+    assert "case_file_search_reader" in search_main._SEARCH_READ_ROLES
+    assert "case_file_search_reader" not in search_main._SEARCH_ADMIN_ROLES
+
+
+def test_rd_reader_ranks_hosted_row_shapes_cites_news_and_excludes_e2e(client):
+    token = _rd_token()
+    claims = _claims(token)
+    ranked = _post(client, token, "/api/search/v2/query", _request(claims))
+    assert ranked.status_code == 200, ranked.text
+    ids = {row["result_id"] for row in ranked.json()["results"]}
+    assert ids == HOSTED_ROW_IDS and "e2e-1" not in ids
+    assert ranked.json()["rejected_by_reason"].get("test_origin") == 1
+    cite = _post(client, token, "/api/search/v2/citations/resolve",
+                 {**_request(claims), "knowledge_object_id": "news-1", "evidence_bundle_id": "b-news-1",
+                  "source_types": ["news"], "shared_visibility_only": True})
+    assert cite.status_code == 200, cite.text
+    assert cite.json()["eligible"] is True
+
+
+def test_rd_reader_collector_plus_social_row_needs_both(client):
+    only_social = _rd_with(entitlements=["news-research", "social-research"])
+    resp = _post(client, only_social, "/api/search/v2/query", _request(_claims(only_social)))
+    ids = {row["result_id"] for row in resp.json()["results"]}
+    assert "social-2" not in ids and {"social-1", "news-1"} <= ids
+
+
+def test_rd_reader_without_new_claims_gets_zero_and_external_role_stays_blocked(client):
+    legacy = _rd_with(license_scopes=None, entitlements=None)
+    resp = _post(client, legacy, "/api/search/v2/query", _request(_claims(legacy)))
+    assert resp.status_code == 200, resp.text
+    assert not {row["result_id"] for row in resp.json()["results"]} & HOSTED_ROW_IDS
+    ext = _rd_with(roles=["external_participant"])
+    assert _post(client, ext, "/api/search/v2/query", _request(_claims(ext))).status_code == 403
+    mixed = _rd_with(roles=["case_file_search_reader", "external_participant"])
+    resp = _post(client, mixed, "/api/search/v2/query", _request(_claims(mixed)))
+    assert resp.status_code in {200, 403}
+    if resp.status_code == 200:
+        assert resp.json()["results"] == []
+
+
+def test_rd_reader_is_refused_by_every_search_admin_route():
+    import re
+    from services.search import main as search_main
+    source = Path(search_main.__file__).read_text()
+    # Every route guarded by the admin role list must reject the new role; the role is in no admin list.
+    assert source.count("required_roles=_SEARCH_ADMIN_ROLES") >= 4
+    assert "case_file_search_reader" not in re.findall(r"_SEARCH_ADMIN_ROLES = \(([^)]*)\)", source)[0]
+
+
+def test_rd_reader_is_refused_by_admin_routes_over_http(client):
+    token = _rd_token()
+    headers = {"Authorization": "Bearer " + token}
+    routes = [("POST", "/api/search/index/refresh", {}),
+              ("POST", "/api/search/index/source-completions", {"ingest_run_id": "run-1"}),
+              ("POST", "/api/search/index/reload", {}),
+              ("POST", "/api/search/index/materialize", {})]
+    registered = {(m, getattr(r, "path", "")) for r in client.app.routes for m in (getattr(r, "methods", None) or ())}
+    for method, path, body in routes:
+        assert (method, path) in registered, (method, path)
+        resp = client.request(method, path, json=body, headers=headers)
+        assert resp.status_code == 403, (method, path, resp.status_code)
+
+
+def test_rd_reader_is_refused_by_memory_write_route(monkeypatch):
+    from services.memory import main as memory_main
+    assert "case_file_search_reader" not in memory_main._MEMORY_WRITE_ROLES
+    from services.runtime_auth_inbound import AuthContext  # noqa: F401  (import guards the shared auth module)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_ISSUER", "dev-issuer")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_AUDIENCE", "dev-aud")
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as err:
+        memory_main._authenticate_memory_request(
+            "Bearer " + _rd_token(), required_roles=memory_main._MEMORY_WRITE_ROLES, require_jwt=True)
+    assert err.value.status_code == 403
