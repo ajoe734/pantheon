@@ -1,0 +1,115 @@
+"""PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208 AC1: governed OpenClaw MCP registration."""
+from __future__ import annotations
+
+import json
+import subprocess
+from typing import Any
+
+import pytest
+
+from integrations.openclaw import persona_agent_sync as sync
+
+ON = {
+    "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED": "true",
+    "PERSONA_MARKET_DATA_MCP_ENABLED": "true",
+    "PERSONA_MARKET_DATA_OWNER_APPROVED": "true",
+    "PERSONA_RESEARCH_BACKTEST_ENABLED": "true",
+    "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true",
+}
+CONSULT = {"id": "consult-t1-p1", "tools": {"allow": [], "deny": ["*"], "exec": {"security": "deny", "ask": "always"}}}
+PERSONA = {"id": "persona-a", "tools": {"allow": ["persona_memory_recall"], "deny": ["gateway"]}}
+
+
+class FakeGateway:
+    """In-memory `openclaw config get/set` for mcp.servers and agents.list."""
+
+    def __init__(self, servers: dict | None = None, agents: list | None = None, fail_set: bool = False) -> None:
+        self.cfg: dict[str, Any] = {"mcp.servers": servers, "agents.list": agents if agents is not None else [CONSULT, PERSONA]}
+        self.fail_set = fail_set
+        self.sets: list[str] = []
+
+    def __call__(self, args: list[str]) -> "subprocess.CompletedProcess[str]":
+        if args[:3] == ["openclaw", "config", "get"]:
+            value = self.cfg.get(args[3])
+            if value is None:
+                return subprocess.CompletedProcess(args, 1, "", "not set")
+            return subprocess.CompletedProcess(args, 0, json.dumps(value), "")
+        if args[:3] == ["openclaw", "config", "set"]:
+            if self.fail_set:
+                return subprocess.CompletedProcess(args, 1, "", "boom")
+            self.sets.append(args[3])
+            self.cfg[args[3]] = json.loads(args[4])
+            return subprocess.CompletedProcess(args, 0, "", "")
+        raise AssertionError(args)
+
+
+def test_registers_only_activated_servers_without_credentials():
+    gw = FakeGateway()
+    receipt = sync.ensure_governed_mcp_servers(gw, env=ON)
+    assert set(receipt["registered"]) == {"pantheon-market-data-mcp", "pantheon-research-authority-mcp"}
+    servers = gw.cfg["mcp.servers"]
+    market = servers["pantheon-market-data-mcp"]
+    assert market["command"] == "node" and market["args"][-1] == "--stdio"
+    assert market["args"][0].endswith("/market_data_mcp.js")
+    assert market["env"] == {"PERSONA_MARKET_DATA_MCP_ENABLED": "true", "PERSONA_MARKET_DATA_OWNER_APPROVED": "true"}
+    assert "TOKEN" not in json.dumps(servers).upper()
+    # Pricing flag is off, so only the backtest activation flag is carried.
+    assert servers["pantheon-research-authority-mcp"]["env"] == {
+        "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true", "PERSONA_RESEARCH_BACKTEST_ENABLED": "true"}
+
+
+@pytest.mark.parametrize("missing", ["PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED", "PERSONA_MARKET_DATA_OWNER_APPROVED"])
+def test_master_switch_and_owner_approval_are_both_required(missing):
+    env = {k: v for k, v in ON.items() if k != missing}
+    active = sync.governed_mcp_activation(env)
+    assert active["pantheon-market-data-mcp"] is False
+    gw = FakeGateway()
+    sync.ensure_governed_mcp_servers(gw, env=env)
+    assert "pantheon-market-data-mcp" not in (gw.cfg["mcp.servers"] or {})
+
+
+def test_idempotent_and_preserves_foreign_servers_and_rollback_removes_only_governed():
+    foreign = {"other": {"command": "x", "args": []}}
+    gw = FakeGateway(servers=dict(foreign))
+    sync.ensure_governed_mcp_servers(gw, env=ON)
+    n_sets = len(gw.sets)
+    again = sync.ensure_governed_mcp_servers(gw, env=ON)
+    assert len(gw.sets) == n_sets and again["registered"] == []
+    assert gw.cfg["mcp.servers"]["other"] == foreign["other"]
+    off = sync.ensure_governed_mcp_servers(gw, env={})
+    assert set(off["removed"]) == {"pantheon-market-data-mcp", "pantheon-research-authority-mcp"}
+    assert gw.cfg["mcp.servers"] == foreign
+
+
+def test_write_failure_and_readback_mismatch_fail_closed():
+    with pytest.raises(RuntimeError, match="write_failed"):
+        sync.ensure_governed_mcp_servers(FakeGateway(fail_set=True), env=ON)
+
+    class Lying(FakeGateway):
+        def __call__(self, args):
+            out = super().__call__(args)
+            if args[:4] == ["openclaw", "config", "get", "mcp.servers"] and self.sets:
+                return subprocess.CompletedProcess(args, 0, "{}", "")
+            return out
+
+    with pytest.raises(RuntimeError, match="readback_mismatch"):
+        sync.ensure_governed_mcp_servers(Lying(), env=ON)
+
+
+def test_consultation_deny_all_preserved_and_violation_rolls_back():
+    gw = FakeGateway()
+    sync.ensure_governed_mcp_servers(gw, env=ON)
+    assert sync.deny_all_agent_violations(gw.cfg["agents.list"]) == []
+    bad = {**CONSULT, "tools": {**CONSULT["tools"], "allow": ["pantheon-market-data-mcp__market_data_get_snapshot"]}}
+    gw2 = FakeGateway(servers={"keep": {"command": "k"}}, agents=[bad])
+    with pytest.raises(RuntimeError, match="deny_all_agent_policy_violation:consult-t1-p1"):
+        sync.ensure_governed_mcp_servers(gw2, env=ON)
+    assert gw2.cfg["mcp.servers"] == {"keep": {"command": "k"}}
+
+
+def test_no_persona_profile_gains_mcp_tools_from_registration():
+    """Registration adds no allow entry: every persona profile still needs its own Governance grant."""
+    profile = sync.build_governed_persona_tool_profile()
+    assert not any("mcp" in str(t).lower() or t in sync.GRANTABLE_PERSONA_BROKERED_TOOLS - {
+        "tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield",
+        "read_action_evidence_segment"} for t in profile["allow"])

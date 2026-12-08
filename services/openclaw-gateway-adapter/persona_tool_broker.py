@@ -935,6 +935,10 @@ class BrokerConfig:
     max_calls: int = MAX_CALLS
     market_data_connector_enabled: bool = False
     market_data_store_root: str = ""
+    # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: parquet reads run in a pyarrow-bearing owner
+    # container; the adapter image carries no pyarrow, so the in-process store root is only a fallback.
+    market_data_service_url: str = ""
+    market_data_service_token: str = ""
     research_worker_mcp_enabled: bool = False
     research_worker_gateway_url: str = ""
     research_worker_gateway_token: str = ""
@@ -987,6 +991,8 @@ class BrokerConfig:
                 or os.getenv("GOVERNED_MARKET_STORE_ROOT")
                 or ""
             ).strip(),
+            market_data_service_url=(os.getenv("PERSONA_TOOL_BROKER_MARKET_DATA_SERVICE_URL") or "").strip(),
+            market_data_service_token=(os.getenv("PERSONA_TOOL_BROKER_MARKET_DATA_SERVICE_TOKEN") or "").strip(),
             research_worker_mcp_enabled=(
                 os.getenv("PERSONA_RESEARCH_WORKER_MCP_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
             ),
@@ -2314,6 +2320,8 @@ class PersonaToolBroker:
             self._action_evidence_get = None
         if market_data_get is not None:
             self._market_data_get: Optional[MarketDataGet] = market_data_get
+        elif config.market_data_service_url:
+            self._market_data_get = http_market_data_get(config)
         elif config.market_data_store_root:
             self._market_data_get = governed_market_data_get(config)
         else:
@@ -7480,6 +7488,65 @@ def http_capability_get(config: BrokerConfig, *, timeout_seconds: float = 8.0) -
     return get
 
 
+class RemoteMarketDataError(RuntimeError):
+    """Fail-closed refusal reported by the market data owner service (mirrors ``GovernedMarketDatasetError``)."""
+
+    def __init__(self, code: str, detail: str = "", *, source_gap: bool = False,
+                 missing_fields: Sequence[str] = (), recommended_gap_type: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.source_gap = bool(source_gap)
+        self.missing_fields = tuple(str(f) for f in missing_fields if str(f))
+        self.recommended_gap_type = str(recommended_gap_type or "")
+
+
+MARKET_DATA_SERVICE_SNAPSHOT_PATH = "/internal/persona-market-data/v1/snapshot"
+
+
+def http_market_data_get(config: BrokerConfig) -> MarketDataGet:
+    """Read governed market snapshots from the pyarrow-bearing owner container over authenticated HTTP."""
+    import urllib.error
+    import urllib.request
+
+    def get(**kwargs: Any) -> Dict[str, Any]:
+        base = config.market_data_service_url.rstrip("/")
+        if not base or not config.market_data_service_token:
+            raise MarketDataCallError(503, "market_data_source_unconfigured", "market data service is not configured")
+        body = {k: v for k, v in kwargs.items() if v is not None}
+        req = urllib.request.Request(
+            f"{base}{MARKET_DATA_SERVICE_SNAPSHOT_PATH}",
+            data=json.dumps(body, default=str).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {config.market_data_service_token}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                err = json.loads(exc.read().decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                err = {}
+            code = str(err.get("code") or "") if isinstance(err, Mapping) else ""
+            if exc.code in (401, 403):
+                raise MarketDataCallError(503, "market_data_service_auth_failed", "market data service refused credentials") from exc
+            if not code:
+                raise MarketDataCallError(503, "market_data_service_error", f"market data service HTTP {exc.code}") from exc
+            raise RemoteMarketDataError(
+                code, str(err.get("detail") or ""), source_gap=bool(err.get("source_gap")),
+                missing_fields=err.get("missing_fields") or (),
+                recommended_gap_type=str(err.get("recommended_gap_type") or ""),
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise MarketDataCallError(503, "market_data_service_unreachable", type(exc).__name__) from exc
+        if not isinstance(parsed, dict):
+            raise MarketDataCallError(503, "market_data_service_invalid_response", "response is not an object")
+        return parsed
+
+    return get
+
+
 def governed_market_data_get(config: BrokerConfig) -> MarketDataGet:
     """Canonical read-only market data owner reader backed by ``services.research.governed_market_dataset``."""
 
@@ -7837,7 +7904,7 @@ __all__ = [
     "PRICING_ANALYTICS_PARAMETERS_SCHEMA", "PRICING_ANALYTICS_SCHEMA_DIGEST",
     "PRICING_ANALYTICS_REQUIRED_SCOPES",
     "RECALL_REQUIRED_BEFORE_PROPOSAL", "RECALL_REQUIRED_MESSAGE",
-    "http_memory_get", "http_capability_get", "http_action_evidence_get", "governed_market_data_get",
+    "http_memory_get", "http_capability_get", "http_action_evidence_get", "governed_market_data_get", "http_market_data_get", "RemoteMarketDataError",
     "http_research_worker_mcp_call", "governed_research_backtest_call",
     "governed_pricing_analytics_call",
 ]

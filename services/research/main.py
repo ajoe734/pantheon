@@ -1418,6 +1418,56 @@ def list_tasks(status: Optional[str] = Query(default=None)) -> List[Dict[str, An
     return [task for task in tasks if str(task.get("status") or "").lower() == status.lower()] if status else tasks
 
 
+# --- PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: governed market snapshot owner read ---
+# The adapter image carries no pyarrow, so the P2-A market snapshot read runs here (this image holds
+# pyarrow and mounts the source-ingest store read-only). Read-only; bearer-authenticated by a dedicated
+# service secret; request keys are an explicit allowlist, so identity and entitlement come from the
+# broker's verified grant only.
+_PERSONA_MARKET_SNAPSHOT_KEYS = frozenset({
+    "instruments", "tenant_id", "entitled_scopes", "owner_approved", "purpose", "start_date", "end_date",
+    "window_days", "frequency", "as_of", "fields", "snapshot_id", "adjustment_policy", "offset", "limit",
+    "expected_tenant_id", "trace_id",
+})
+
+
+@app.post("/internal/persona-market-data/v1/snapshot")
+def persona_market_data_snapshot(
+    body: Dict[str, Any] = Body(...),
+    authorization: str | None = Header(default=None),
+) -> Any:
+    import hmac
+
+    from fastapi.responses import JSONResponse
+
+    expected = (os.getenv("PERSONA_MARKET_DATA_SERVICE_TOKEN") or "").strip()
+    if not expected:
+        return JSONResponse(status_code=503, content={"code": "market_data_service_unconfigured"})
+    presented = (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
+    if not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
+        return JSONResponse(status_code=401, content={"code": "market_data_service_unauthorized"})
+    unknown = sorted(set(body) - _PERSONA_MARKET_SNAPSHOT_KEYS)
+    if unknown:
+        return JSONResponse(status_code=422, content={"code": "market_data_request_keys_forbidden",
+                                                      "detail": ",".join(unknown)[:200]})
+    from services.research.governed_market_dataset import (
+        GovernedMarketDatasetError,
+        read_governed_market_snapshot,
+    )
+
+    root = (os.getenv("GOVERNED_MARKET_STORE_ROOT") or "").strip()
+    if not root:
+        return JSONResponse(status_code=503, content={"code": "daily_bars_store_missing", "detail": "store root unset"})
+    try:
+        return read_governed_market_snapshot(root=root, **body)
+    except GovernedMarketDatasetError as exc:
+        return JSONResponse(status_code=422, content={
+            "code": exc.code, "detail": str(exc)[:300], "source_gap": exc.source_gap,
+            "missing_fields": list(exc.missing_fields), "recommended_gap_type": exc.recommended_gap_type})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=500, content={"code": "market_data_internal_error",
+                                                      "detail": type(exc).__name__})
+
+
 @app.post("/api/research-orchestrator/tasks", status_code=201)
 def create_task(body: CreateTaskBody) -> Dict[str, Any]:
     existing = _idempotent_match(store.list_tasks(), body.idempotency_key)

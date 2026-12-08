@@ -93,7 +93,7 @@ def governance_getter(cfg: Mapping[str, Any]) -> GovGet:
 def adapter_getter(cfg: Mapping[str, Any]) -> GovGet | None:
     if not cfg.get("adapter_url"):
         return None
-    headers = {"Authorization": f"Bearer {cfg['adapter_token']}"} if cfg.get("adapter_token") else {}
+    headers = {"X-Pantheon-Service-Token": cfg["adapter_token"]} if cfg.get("adapter_token") else {}
     return lambda path: http_get_json(cfg["adapter_url"] + path, headers)
 
 
