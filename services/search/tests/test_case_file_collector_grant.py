@@ -295,17 +295,16 @@ def test_rd_reader_is_refused_by_every_search_admin_route():
 
 def test_rd_reader_is_refused_by_admin_routes_over_http(client):
     token = _rd_token()
-    refused = 0
-    for route in client.app.routes:
-        path = getattr(route, "path", "")
-        methods = getattr(route, "methods", set()) or set()
-        if "/admin" in path or "/ingest" in path or "/materialize" in path or "/reindex" in path:
-            for method in methods & {"POST", "PUT", "DELETE"}:
-                url = re.sub(r"\{[^}]+\}", "x", path)
-                resp = client.request(method, url, json={}, headers={"Authorization": "Bearer " + token})
-                assert resp.status_code in {401, 403, 404, 405, 422} and resp.status_code != 200, (method, path)
-                refused += resp.status_code == 403
-    assert refused >= 1
+    headers = {"Authorization": "Bearer " + token}
+    routes = [("POST", "/api/search/index/refresh", {}),
+              ("POST", "/api/search/index/source-completions", {"ingest_run_id": "run-1"}),
+              ("POST", "/api/search/index/reload", {}),
+              ("POST", "/api/search/index/materialize", {})]
+    registered = {(m, getattr(r, "path", "")) for r in client.app.routes for m in (getattr(r, "methods", None) or ())}
+    for method, path, body in routes:
+        assert (method, path) in registered, (method, path)
+        resp = client.request(method, path, json=body, headers=headers)
+        assert resp.status_code == 403, (method, path, resp.status_code)
 
 
 def test_rd_reader_is_refused_by_memory_write_route(monkeypatch):

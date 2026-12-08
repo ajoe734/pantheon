@@ -51,6 +51,15 @@ def _is_test(row):
     return any(marker in blob for marker in TEST_MARKERS)
 
 
+def _is_search_excerpt(row):
+    """Real cited_evidence row shape: ref_kind knowledge_object/evidence_item, source_owner search, and
+    ref_id/cited_as 'evidence:search_excerpt:<source_id>' (services/control-plane/bff/management_read_models/cited_evidence.py)."""
+    if row.get("source_owner") != "search" or row.get("ref_kind") not in {"knowledge_object", "evidence_item"}:
+        return False
+    names = [str(row.get("ref_id") or "")] + [str(x) for x in (row.get("cited_as") or [])]
+    return any(n.startswith("evidence:search_excerpt:") for n in names)
+
+
 def _pages(fetch):
     token = None
     for _ in range(MAX_PAGES):
@@ -78,7 +87,7 @@ def run(fetch, after, source="constant"):
                 continue
             demand = str(by.get("entity_ref") or "")
             demands_after.add(demand)
-            if row.get("ref_kind") == "search_excerpt" and not row.get("redacted") and not _is_test(row):
+            if _is_search_excerpt(row) and not row.get("redacted") and not _is_test(row):
                 cited.setdefault(demand, set()).add(str(row.get("ref_id") or row.get("id") or "?"))
     report = {"after": after.isoformat(), "after_source": source,
               "research_demands_citing_after_release": len(demands_after),

@@ -3094,7 +3094,14 @@ def _rd_probe():
 
 
 def _rd_row(ref_id, kind, demands, redacted=False):
-    return {"id": ref_id, "ref_id": ref_id, "ref_kind": kind, "redacted": redacted,
+    """Row in the real cited_evidence shape (_parse_string_ref): search excerpts are knowledge_object/evidence_item."""
+    source_id = ref_id.split(":", 2)[2] if ref_id.count(":") >= 2 else ref_id
+    if kind == "search_excerpt":
+        kind, owner = ("knowledge_object" if source_id.startswith("ko-") else "evidence_item"), "search"
+    else:
+        kind, owner = kind, "memory"
+    return {"id": ref_id, "ref_id": ref_id, "ref_kind": kind, "source_owner": owner, "cited_as": [ref_id],
+            "redacted": redacted,
             "cited_by": [{"entity_type": "research_demand", "entity_ref": d, "time": t} for d, t in demands]}
 
 
@@ -3116,6 +3123,23 @@ def test_rd_case_file_probe_passes_on_post_release_non_test_excerpt_and_sends_no
     assert report["cited"] == [{"demand_id": "rd-new", "excerpt_ref_ids": ["evidence:search_excerpt:ko-news-1"],
                                 "excerpt_count": 1}]
     assert seen == [module.PATH] and all("/api/search" not in p for p in seen)
+
+
+def test_rd_case_file_probe_matches_real_compose_cited_evidence_rows():
+    from services.control_plane.bff.management_read_models import cited_evidence as ce
+
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    refs = ["evidence:search_excerpt:ko-evi-abc123", "evidence:search_excerpt:news-1"]
+    cits = [ce.Citation(ref=r, entity_type="research_demand", entity_ref="rd-new", label=None, route_href=None,
+                        time="2026-12-09T01:00:00Z") for r in refs]
+    ctx = ce.CitedReadContext(identity=None, tenant_id="t", is_operator=True, caller_user_id="u", read_store=None,
+                              snapshot_at="2026-12-09T02:00:00Z")
+    out = ce.compose_cited_evidence(ctx, readers={"research_demands": lambda c: ce.SourceResult(citations=cits, read_count=2)})
+    items = out["items"] if "items" in out else out["data"]["items"]
+    assert {r["ref_kind"] for r in items} == {"knowledge_object", "evidence_item"}
+    report = module.run(lambda path: {"data": {"items": items, "summary": {}}, "page_info": {}}, after)
+    assert report["passed"] and not report["skipped"] and report["cited"][0]["excerpt_count"] == 2
 
 
 def test_rd_case_file_probe_skips_without_post_release_citation_and_fails_without_excerpt():

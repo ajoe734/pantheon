@@ -51,10 +51,10 @@
   },
   "tests": {
     "scripts/test_issue_dev_paper_principals.py + scripts/test_dev_paper_principal_renewal.py": "passed (135 with the Search grant file)",
-    "services/search/tests/test_case_file_collector_grant.py": "16 passed (hosted row shapes: news/social/collector+social/macro/paper, E2E test-origin excluded, exact citation read, both entitlements needed, zero without claims, external audience blocked, admin routes and memory write route refuse the role)",
+    "services/search/tests/test_case_file_collector_grant.py": "16 passed (hosted row shapes: news/social/collector+social/macro/paper, E2E test-origin excluded, exact citation read, both entitlements needed, zero without claims, external audience blocked, all 4 Search admin routes (refresh, source-completions, reload, materialize) return HTTP 403 and memory write route refuse the role)",
     "services/research/test_research_demand_case_file_search.py": "3 passed",
-    "scripts/test_dev_acceptance_stage.py": "105 passed (new probe included)",
-    "services/search/tests (excluding test_qdrant_backend.py, which fails to import here), services/knowledge/test_case_file.py, research demand tests": "passed apart from the two out-of-contract assertions below",
+    "scripts/test_dev_acceptance_stage.py": "106 passed (new probe included; probe checked against real compose_cited_evidence rows: ref_kind knowledge_object/evidence_item, source_owner search, cited_as evidence:search_excerpt:*)",
+    "services/search/tests (excluding test_qdrant_backend.py, which fails to import here), services/knowledge/test_case_file.py, research demand tests": "passed",
     "services/research/tests/test_retrieval_influence_case_file.py + services/research/alpha_replication/test_evolution_executor_case_file.py": "41 passed",
     "combined run (principals, renewal, rd search, search grant, knowledge case_file, evolution, retrieval influence, acceptance stage)": "331 passed, 0 errors after the two superseded assertions were updated"
   },
@@ -70,14 +70,6 @@
       "justification": "same operator decision extends the identical grant to exactly this one additional principal; every other principal still must not carry them"
     }
   ],
-  "out_of_contract_assertions_still_failing": {
-    "files": [
-      "services/research/tests/test_retrieval_influence_case_file.py (line ~264, 7 tests)",
-      "services/research/alpha_replication/test_evolution_executor_case_file.py (line ~295, 2 tests)"
-    ],
-    "reason": "each asserts 'RESEARCH_CASE_FILE_SEARCH_READ_TOKEN not in issued'; neither file is in the task artifact contract, so they were not edited",
-    "required_edit": "replace with assert 'RESEARCH_CASE_FILE_SEARCH_READ_TOKEN' in issued plus monkeypatch.delenv('RESEARCH_CASE_FILE_SEARCH_READ_TOKEN_FILE', raising=False); with that edit all 44 tests in those two files and the new test file pass"
-  },
   "acceptance_probe": {
     "path": "acceptance/probes/case-file-research-demand-evidence",
     "owner_header": "acceptance-owner: RD-CASE-FILE-SEARCH-GRANT-20261208",
@@ -98,5 +90,6 @@
       "services/research/tests/test_retrieval_influence_case_file.py"
     ],
     "change": "'RESEARCH_CASE_FILE_SEARCH_READ_TOKEN not in issued' became 'in issued'; justified by the 2026-12-08 operator decision (AC5/AC10). Mount behaviour assertions are unchanged: default Search credential stays unset and the evolution executor still sends no Search credential."
-  }
+  },
+  "review_fixes": "probe search_excerpt check matches real cited_evidence row shape; HTTP admin-route test covers all 4 routes; stale out_of_contract block removed; retrieval_influence fixture delenv for RESEARCH_CASE_FILE_SEARCH_READ_TOKEN(_FILE)"
 }
