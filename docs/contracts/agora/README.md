@@ -94,6 +94,12 @@ reachable from `dev`, descend from the respective handoff runtime, and retain
 the exact generated frontend type bytes. This lets the manifest bind a later
 workflow/controller-only delivery commit without weakening the source
 contract proof or creating a self-referential handoff commit.
+When explicit runtime commits are given, `write` reads each Agora handoff at
+the commit the Root deploys (`git log -n1 <runtime> -- <handoff>`), not at the
+moving dev tip; the dev refs only prove those commits are on `dev`. A later
+handoff-binding merge therefore cannot reject an older exact pair, and a pair
+whose own handoff does not match it is still refused. The manifest records the
+handoff commit it read for each side, and `deployment-gate` reuses it.
 The two runtime arguments bind the actual deployment payloads to the accepted
 manifest instead of merely proving that older compatible commits remain in
 `dev` history. With both arguments present, `--evidence-out` records the exact

@@ -150,6 +150,20 @@ def latest_file_commit(repo_root: Path, dev_ref: str, rel_path: str) -> str:
     return value
 
 
+def handoff_commit_at_pair(repo_root: Path, runtime_commit: str, dev_ref: str, rel_path: str) -> str:
+    """Owning commit of a handoff as of the commit the Root deploys.
+
+    The dev ref is only a fallback when no deploy commit is given or it cannot
+    be resolved, so the reachability checks report the real reason.
+    """
+    if runtime_commit:
+        try:
+            return latest_file_commit(repo_root, runtime_commit, rel_path)
+        except ManifestError:
+            pass
+    return latest_file_commit(repo_root, dev_ref, rel_path)
+
+
 def commit_is_reachable(repo_root: Path, commit: str, dev_ref: str) -> bool:
     if not COMMIT_RE.fullmatch(commit):
         return False
@@ -499,16 +513,20 @@ def delivery_runtime_blocking_reasons(
 
 
 def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
+    # Each handoff is read at the commit the Root deploys (the runtime commit);
+    # the dev refs only prove those commits are on dev (handoff_blocking_reasons).
     frontend_root = Path(args.frontend_root).expanduser().resolve()
     require_git_repo(REPO_ROOT, "Pantheon root")
     require_git_repo(frontend_root, "execute-plans root")
-    backend_handoff_commit = args.backend_handoff_commit or latest_file_commit(
+    backend_handoff_commit = args.backend_handoff_commit or handoff_commit_at_pair(
         REPO_ROOT,
+        args.backend_runtime_commit,
         args.backend_dev_ref,
         BACKEND_HANDOFF_PATH,
     )
-    frontend_handoff_commit = args.frontend_handoff_commit or latest_file_commit(
+    frontend_handoff_commit = args.frontend_handoff_commit or handoff_commit_at_pair(
         frontend_root,
+        args.frontend_runtime_commit,
         args.frontend_dev_ref,
         FRONTEND_HANDOFF_PATH,
     )

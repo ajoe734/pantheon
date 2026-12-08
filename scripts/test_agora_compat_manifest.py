@@ -939,3 +939,104 @@ def test_gate_controller_checkout_old_floating_dev_fails_and_wrong_controller_re
         tmp_path / "new", lambda c: _gate_controller_checkout_ref(workflow, c)
     )
     assert _run_guard(workflow, controller2, "0" * 40).returncode == 1
+
+
+def _frontend_handoff_path(root: Path) -> Path:
+    return root / "docs/contracts/agora/frontend-generation-output.v1_13.json"
+
+
+def _write_args(frontend_root: Path, output: Path, frontend_runtime: str) -> list[str]:
+    return [
+        "write",
+        "--output",
+        str(output),
+        "--frontend-root",
+        str(frontend_root),
+        "--backend-dev-ref",
+        "HEAD",
+        "--frontend-dev-ref",
+        "refs/heads/dev",
+        "--backend-runtime-commit",
+        _git(ROOT, "rev-parse", "HEAD"),
+        "--frontend-runtime-commit",
+        frontend_runtime,
+        "--compatibility-status",
+        "accepted",
+    ]
+
+
+def test_write_reads_frontend_handoff_at_paired_commit_when_dev_tip_is_newer(
+    tmp_path: Path,
+    frontend_repo: dict[str, object],
+) -> None:
+    root = frontend_repo["root"]
+    assert isinstance(root, Path)
+    pair_commit = _git(root, "rev-parse", "HEAD")
+    # A later dev merge rebinds the handoff to a runtime the pair does not contain.
+    handoff_path = _frontend_handoff_path(root)
+    newer = json.loads(handoff_path.read_text(encoding="utf-8"))
+    (root / "later-runtime.txt").write_text("later\n", encoding="utf-8")
+    _git(root, "add", "later-runtime.txt")
+    _git(root, "commit", "-m", "test: later runtime")
+    newer["frontend"]["runtime_commit"] = _git(root, "rev-parse", "HEAD")
+    newer["frontend"]["generated_types_sha256"] = "f" * 64
+    _write_json(handoff_path, newer)
+    _git(root, "add", str(handoff_path.relative_to(root)))
+    _git(root, "commit", "-m", "test: rebind frontend handoff on dev tip")
+
+    _git(root, "checkout", "-q", pair_commit)  # the Root checks out the pair
+    output = tmp_path / "pinned.json"
+    result = _run(*_write_args(root, output, pair_commit))
+
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads(output.read_text(encoding="utf-8"))
+    assert manifest["compatibility_status"] == "accepted"
+    assert manifest["blocking_reasons"] == []
+    assert manifest["frontend"]["handoff_commit"] == frontend_repo["handoff_commit"]
+    assert manifest["frontend"]["runtime_commit"] == pair_commit
+
+
+def test_write_still_refuses_pair_whose_own_handoff_mismatches(
+    tmp_path: Path,
+    frontend_repo: dict[str, object],
+) -> None:
+    root = frontend_repo["root"]
+    assert isinstance(root, Path)
+    (root / TYPE_PATHS[1]).write_text("export type Drift = { drift: true };\n", encoding="utf-8")
+    _git(root, "add", TYPE_PATHS[1])
+    _git(root, "commit", "-m", "test: drift generated types")
+    pair_commit = _git(root, "rev-parse", "HEAD")
+
+    output = tmp_path / "mismatch.json"
+    result = _run(*_write_args(root, output, pair_commit))
+
+    assert result.returncode == 1
+    assert "frontend-delivery-generated-types-hash-mismatch" in result.stderr
+
+
+def test_build_manifest_resolves_each_handoff_at_its_runtime_commit(
+    tmp_path: Path,
+    frontend_repo: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_module()
+    root = frontend_repo["root"]
+    assert isinstance(root, Path)
+    seen: list[tuple[str, str]] = []
+    real = module.latest_file_commit
+
+    def spy(repo_root: Path, ref: str, rel_path: str) -> str:
+        seen.append((rel_path, ref))
+        return real(repo_root, ref, rel_path)
+
+    monkeypatch.setattr(module, "latest_file_commit", spy)
+    monkeypatch.setattr(module, "working_tree_binding_reasons", lambda **_: [])
+    backend_runtime = _git(ROOT, "rev-parse", "HEAD")
+    frontend_runtime = _git(root, "rev-parse", "HEAD")
+    args = module.build_arg_parser().parse_args(
+        _write_args(root, tmp_path / "m.json", frontend_runtime)
+    )
+    module.build_manifest(args)
+
+    assert (module.BACKEND_HANDOFF_PATH, backend_runtime) in seen
+    assert (module.FRONTEND_HANDOFF_PATH, frontend_runtime) in seen
