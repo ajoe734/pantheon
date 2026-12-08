@@ -3056,3 +3056,17 @@ def test_official_open_probe_receipt_finished_before_fixed_instant_does_not_qual
     assert report["official_receipt"]["qualifies"] is False
     assert report["official_receipt"]["reason"] == "before_deploy_cutoff"
     assert report["skipped"] is True and report["reason"] == "no_official_bar_delivered_after_deploy"
+
+
+def test_agora_viz_v22_probe_is_discovered_owned_and_executable():
+    probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parents[1] / "acceptance" / "probes")}
+    entry = probes["probe:agora-viz-v22-hosted-acceptance"]
+    assert entry["owner"] == "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207" and entry["executable"]
+
+
+def test_agora_viz_v22_probe_skips_without_urls_and_never_claims_acceptance(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_")}
+    res = subprocess.run([sys.executable, str(root / "acceptance/probes/agora-viz-v22-hosted-acceptance")],
+                         env=env, capture_output=True, text=True, timeout=60)
+    assert res.returncode == stage.SKIP_EXIT

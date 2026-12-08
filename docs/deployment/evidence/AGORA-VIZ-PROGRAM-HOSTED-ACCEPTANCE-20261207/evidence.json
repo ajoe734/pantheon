@@ -1,0 +1,8 @@
+{
+  "schema_version": "pantheon.agora.viz-v22-hosted-evidence.v1",
+  "status": "pending",
+  "reason": "No hosted run has produced per-area evidence for the exact FE/BFF/Registry/plugin identities yet. The probe is executable; acceptance stays 'no' (skipped, exit 77) until a real evidence document replaces this record. Merged/deployed/accepted are not claimed.",
+  "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"},
+  "probe": "scripts/verify_agora_viz_v22_hosted_acceptance.py",
+  "stage_probe": "acceptance/probes/agora-viz-v22-hosted-acceptance"
+}
