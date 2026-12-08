@@ -80,3 +80,31 @@ def test_zero_denominator_is_null_in_series_but_zero_in_live_evaluator():
     zs, _ = fr.evaluate_factor_series(
         {"op": "ts_zscore", "args": [{"ref": "a"}, {"const_param": "w"}]}, {"a": (5.0, 5.0, 5.0)}, {"w": 3}, stamps)
     assert zs[2][1] is None
+
+
+def test_zero_denominator_live_evaluator_stays_zero():
+    env = {"a": (1.0, 2.0, 3.0), "z": (0.0, 0.0, 0.0)}
+    expr = {"op": "div", "args": [{"ref": "a"}, {"ref": "z"}]}
+    assert fr.evaluate_factor_expression(expr, env, {}) == 0.0
+    pts, _ = fr.evaluate_factor_series(expr, env, {}, ["2026-11-02", "2026-11-03", "2026-11-04"])
+    assert pts[-1][1] is None
+
+
+def test_join_handles_none_inputs_and_rejects_non_monotonic_axes():
+    stamps = ["2026-11-02", "2026-11-03", "2026-11-04"]
+    expr = {"op": "add", "args": [{"ref": "a"}, {"ref": "b"}]}
+    pts, _ = fr.evaluate_factor_series(expr, {"a": (1.0, None, 3.0), "b": (1.0, 1.0, 1.0)}, {}, stamps)
+    assert [v for _, v in pts] == [2.0, None, 4.0]
+    with pytest.raises(fr.FactorRuleValidationError):
+        fr.evaluate_factor_series(expr, {"a": (1.0, 2.0), "b": (1.0, 1.0)}, {}, stamps[::-1][:2])
+    with pytest.raises(fr.FactorRuleValidationError):
+        fr.evaluate_factor_series(expr, {"a": (1.0, 2.0, 3.0), "b": (1.0, 2.0)}, {}, stamps,
+                                  {"b": ["2026-11-04", "2026-11-03"]})
+
+
+def test_rolling_cost_sums_across_ast():
+    e = {"op": "add", "args": [
+        {"op": "ts_mean", "args": [{"ref": "c"}, {"const_param": "w"}]},
+        {"op": "ts_std", "args": [{"ref": "c"}, {"const_param": "w"}]}]}
+    single = fr.rolling_cost({"op": "ts_mean", "args": [{"ref": "c"}, {"const_param": "w"}]}, {"w": 10}, 100)
+    assert fr.rolling_cost(e, {"w": 10}, 100) > 2 * single - 1

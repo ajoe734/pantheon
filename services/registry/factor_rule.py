@@ -1979,6 +1979,28 @@ def trailing_bars_required(
     return _required_bars(node)
 
 
+def rolling_cost(node: Mapping[str, Any], parameters: Mapping[str, Any], n_bars: int) -> int:
+    """Upper-bound CPU cost of evaluating ``node`` over ``n_bars``: the sum across the whole
+    AST of ``n_bars * window`` for rolling/correlation operators and ``n_bars`` otherwise."""
+    def _cost(n: Any) -> int:
+        if not isinstance(n, Mapping):
+            return 0
+        op = str(n.get("op", ""))
+        args = list(n.get("args", ()))
+        own = n_bars
+        if op in _ROLLING_OPERATORS or op in {"ts_corr", "ts_cov"}:
+            window_arg = args[2] if op in {"ts_corr", "ts_cov"} and len(args) > 2 else (
+                args[1] if len(args) > 1 else None
+            )
+            try:
+                own = n_bars * max(int(_resolve_scalar_param(window_arg, parameters)), 1)
+            except (FactorRuleValidationError, TypeError, ValueError):
+                raise FactorRuleValidationError("rolling window is not a bounded integer")
+        return own + sum(_cost(a) for a in args)
+
+    return _cost(node)
+
+
 def evaluate_factor_expression(
     node: Mapping[str, Any],
     env: Mapping[str, Sequence[float]],
@@ -2027,10 +2049,13 @@ def _join_inputs_on_timestamps(
     master = [_timestamp_utc(t) for t in timestamps]
     if len(set(master)) != len(master):
         raise FactorRuleValidationError("duplicate timestamps on master axis")
+    if any(a >= b for a, b in zip(master, master[1:])):
+        raise FactorRuleValidationError("master timestamps must be strictly increasing")
     index = {t: i for i, t in enumerate(master)}
     out: dict[str, tuple[float, ...]] = {}
     for name, seq in env.items():
-        values = [float(v) for v in seq]
+        # None / non-finite inputs are missing bars (NaN), never a crash or a zero fill.
+        values = [math.nan if v is None else float(v) for v in seq]
         own = (input_timestamps or {}).get(name)
         if own is None:
             if len(values) != len(master):
@@ -2042,12 +2067,14 @@ def _join_inputs_on_timestamps(
         if len(own) != len(values):
             raise FactorRuleValidationError(f"input '{name}' timestamps/values length mismatch")
         joined = [math.nan] * len(master)
-        seen: set[datetime] = set()
+        prev_u: datetime | None = None
         for ts, v in zip(own, values):
             u = _timestamp_utc(ts)
-            if u in seen:
-                raise FactorRuleValidationError(f"input '{name}' has duplicate timestamp")
-            seen.add(u)
+            if prev_u is not None and u <= prev_u:
+                raise FactorRuleValidationError(
+                    f"input '{name}' timestamps must be strictly increasing"
+                )
+            prev_u = u
             i = index.get(u)
             if i is not None:
                 joined[i] = v
@@ -2065,7 +2092,7 @@ def evaluate_factor_series(
     """Read-only per-bar series of a factor expression via the canonical evaluator.
 
     Returns ``(points, warmup_count)``. Non-finite evaluator values become ``None``
-    (never zero-filled); warm-up is the leading run of ``None``. When binary ops
+    (never zero-filled); warm-up is the leading run of ``None``.
     Inputs are joined on UTC timestamp (``input_timestamps``) onto ``timestamps``;
     zero denominators (div/ratio/pct_change/ts_zscore) yield ``None``, not 0.0.
     """

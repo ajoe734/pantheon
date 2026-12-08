@@ -1,1 +1,316 @@
-{"fixture_id": "factor_series_parity.v1", "source": "services/registry/factor_rule.py:_eval_node_series via parse_factor_expression", "inputs": {"close": [{"timestamp": "2026-11-02T05:30:00Z", "value": 100.0}, {"timestamp": "2026-11-03T05:30:00Z", "value": 102.0}, {"timestamp": "2026-11-04T05:30:00Z", "value": 101.0}, {"timestamp": "2026-11-05T05:30:00Z", "value": 105.0}, {"timestamp": "2026-11-06T05:30:00Z", "value": 103.0}, {"timestamp": "2026-11-09T05:30:00Z", "value": 99.0}, {"timestamp": "2026-11-10T05:30:00Z", "value": 104.0}, {"timestamp": "2026-11-11T05:30:00Z", "value": 108.0}], "input_name": "close", "note": "synthetic frozen inputs; unit-level canonical-evaluator parity only, not a governed-dataset claim"}, "cases": {"div_zero_denominator_is_null": {"expression": {"op": "div", "args": [{"ref": "close"}, {"op": "sub", "args": [{"ref": "close"}, {"ref": "close"}]}]}, "parameters": {}, "expected_points": [{"timestamp": "2026-11-02T05:30:00Z", "value": null}, {"timestamp": "2026-11-03T05:30:00Z", "value": null}, {"timestamp": "2026-11-04T05:30:00Z", "value": null}, {"timestamp": "2026-11-05T05:30:00Z", "value": null}, {"timestamp": "2026-11-06T05:30:00Z", "value": null}, {"timestamp": "2026-11-09T05:30:00Z", "value": null}, {"timestamp": "2026-11-10T05:30:00Z", "value": null}, {"timestamp": "2026-11-11T05:30:00Z", "value": null}], "warmup_count": 8, "evaluate_factor_expression_last": null, "live_evaluator_last": 0.0}, "null_log_nonpositive": {"expression": {"op": "log", "args": [{"op": "sub", "args": [{"ref": "close"}, {"const_param": "floor"}]}]}, "parameters": {"floor": 100}, "expected_points": [{"timestamp": "2026-11-02T05:30:00Z", "value": null}, {"timestamp": "2026-11-03T05:30:00Z", "value": 0.69314718056}, {"timestamp": "2026-11-04T05:30:00Z", "value": 0.0}, {"timestamp": "2026-11-05T05:30:00Z", "value": 1.609437912434}, {"timestamp": "2026-11-06T05:30:00Z", "value": 1.098612288668}, {"timestamp": "2026-11-09T05:30:00Z", "value": null}, {"timestamp": "2026-11-10T05:30:00Z", "value": 1.38629436112}, {"timestamp": "2026-11-11T05:30:00Z", "value": 2.07944154168}], "warmup_count": 1, "evaluate_factor_expression_last": 2.0794415416798357}, "real_ts_mean_3": {"expression": {"op": "ts_mean", "args": [{"ref": "close"}, {"const_param": "w"}]}, "parameters": {"w": 3}, "expected_points": [{"timestamp": "2026-11-02T05:30:00Z", "value": null}, {"timestamp": "2026-11-03T05:30:00Z", "value": null}, {"timestamp": "2026-11-04T05:30:00Z", "value": 101.0}, {"timestamp": "2026-11-05T05:30:00Z", "value": 102.666666666667}, {"timestamp": "2026-11-06T05:30:00Z", "value": 103.0}, {"timestamp": "2026-11-09T05:30:00Z", "value": 102.333333333333}, {"timestamp": "2026-11-10T05:30:00Z", "value": 102.0}, {"timestamp": "2026-11-11T05:30:00Z", "value": 103.666666666667}], "warmup_count": 2, "evaluate_factor_expression_last": 103.66666666666667}, "warmup_pct_change_1": {"expression": {"op": "pct_change", "args": [{"ref": "close"}, {"const_param": "k"}]}, "parameters": {"k": 1}, "expected_points": [{"timestamp": "2026-11-02T05:30:00Z", "value": null}, {"timestamp": "2026-11-03T05:30:00Z", "value": 0.02}, {"timestamp": "2026-11-04T05:30:00Z", "value": -0.009803921569}, {"timestamp": "2026-11-05T05:30:00Z", "value": 0.039603960396}, {"timestamp": "2026-11-06T05:30:00Z", "value": -0.019047619048}, {"timestamp": "2026-11-09T05:30:00Z", "value": -0.038834951456}, {"timestamp": "2026-11-10T05:30:00Z", "value": 0.050505050505}, {"timestamp": "2026-11-11T05:30:00Z", "value": 0.038461538462}], "warmup_count": 1, "evaluate_factor_expression_last": 0.038461538461538464}, "warmup_ts_zscore_3": {"expression": {"op": "ts_zscore", "args": [{"ref": "close"}, {"const_param": "w"}]}, "parameters": {"w": 3}, "expected_points": [{"timestamp": "2026-11-02T05:30:00Z", "value": null}, {"timestamp": "2026-11-03T05:30:00Z", "value": null}, {"timestamp": "2026-11-04T05:30:00Z", "value": 0.0}, {"timestamp": "2026-11-05T05:30:00Z", "value": 1.372812945967}, {"timestamp": "2026-11-06T05:30:00Z", "value": 0.0}, {"timestamp": "2026-11-09T05:30:00Z", "value": -1.336306209562}, {"timestamp": "2026-11-10T05:30:00Z", "value": 0.925820099773}, {"timestamp": "2026-11-11T05:30:00Z", "value": 1.176964698553}], "warmup_count": 2, "evaluate_factor_expression_last": 1.1769646985527396}}}
+{
+  "fixture_id": "factor_series_parity.v1",
+  "source": "services/registry/factor_rule.py:_eval_node_series via parse_factor_expression",
+  "inputs": {
+    "close": [
+      {
+        "timestamp": "2026-11-02T05:30:00Z",
+        "value": 100.0
+      },
+      {
+        "timestamp": "2026-11-03T05:30:00Z",
+        "value": 102.0
+      },
+      {
+        "timestamp": "2026-11-04T05:30:00Z",
+        "value": 101.0
+      },
+      {
+        "timestamp": "2026-11-05T05:30:00Z",
+        "value": 105.0
+      },
+      {
+        "timestamp": "2026-11-06T05:30:00Z",
+        "value": 103.0
+      },
+      {
+        "timestamp": "2026-11-09T05:30:00Z",
+        "value": 99.0
+      },
+      {
+        "timestamp": "2026-11-10T05:30:00Z",
+        "value": 104.0
+      },
+      {
+        "timestamp": "2026-11-11T05:30:00Z",
+        "value": 108.0
+      }
+    ],
+    "input_name": "close",
+    "note": "synthetic frozen inputs; canonical-evaluator parity (see factor_series_governed_parity.v1.json for the governed-dataset claim)"
+  },
+  "cases": {
+    "div_zero_denominator_is_null": {
+      "expression": {
+        "op": "div",
+        "args": [
+          {
+            "ref": "close"
+          },
+          {
+            "op": "sub",
+            "args": [
+              {
+                "ref": "close"
+              },
+              {
+                "ref": "close"
+              }
+            ]
+          }
+        ]
+      },
+      "parameters": {},
+      "expected_points": [
+        {
+          "timestamp": "2026-11-02T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-03T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-04T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-05T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-06T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-09T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-10T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-11T05:30:00Z",
+          "value": null
+        }
+      ],
+      "warmup_count": 8,
+      "evaluate_factor_expression_last": null,
+      "live_evaluator_last": 0.0
+    },
+    "null_log_nonpositive": {
+      "expression": {
+        "op": "log",
+        "args": [
+          {
+            "op": "sub",
+            "args": [
+              {
+                "ref": "close"
+              },
+              {
+                "const_param": "floor"
+              }
+            ]
+          }
+        ]
+      },
+      "parameters": {
+        "floor": 100
+      },
+      "expected_points": [
+        {
+          "timestamp": "2026-11-02T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-03T05:30:00Z",
+          "value": 0.69314718056
+        },
+        {
+          "timestamp": "2026-11-04T05:30:00Z",
+          "value": 0.0
+        },
+        {
+          "timestamp": "2026-11-05T05:30:00Z",
+          "value": 1.609437912434
+        },
+        {
+          "timestamp": "2026-11-06T05:30:00Z",
+          "value": 1.098612288668
+        },
+        {
+          "timestamp": "2026-11-09T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-10T05:30:00Z",
+          "value": 1.38629436112
+        },
+        {
+          "timestamp": "2026-11-11T05:30:00Z",
+          "value": 2.07944154168
+        }
+      ],
+      "warmup_count": 1,
+      "evaluate_factor_expression_last": 2.0794415416798357
+    },
+    "real_ts_mean_3": {
+      "expression": {
+        "op": "ts_mean",
+        "args": [
+          {
+            "ref": "close"
+          },
+          {
+            "const_param": "w"
+          }
+        ]
+      },
+      "parameters": {
+        "w": 3
+      },
+      "expected_points": [
+        {
+          "timestamp": "2026-11-02T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-03T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-04T05:30:00Z",
+          "value": 101.0
+        },
+        {
+          "timestamp": "2026-11-05T05:30:00Z",
+          "value": 102.666666666667
+        },
+        {
+          "timestamp": "2026-11-06T05:30:00Z",
+          "value": 103.0
+        },
+        {
+          "timestamp": "2026-11-09T05:30:00Z",
+          "value": 102.333333333333
+        },
+        {
+          "timestamp": "2026-11-10T05:30:00Z",
+          "value": 102.0
+        },
+        {
+          "timestamp": "2026-11-11T05:30:00Z",
+          "value": 103.666666666667
+        }
+      ],
+      "warmup_count": 2,
+      "evaluate_factor_expression_last": 103.66666666666667
+    },
+    "warmup_pct_change_1": {
+      "expression": {
+        "op": "pct_change",
+        "args": [
+          {
+            "ref": "close"
+          },
+          {
+            "const_param": "k"
+          }
+        ]
+      },
+      "parameters": {
+        "k": 1
+      },
+      "expected_points": [
+        {
+          "timestamp": "2026-11-02T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-03T05:30:00Z",
+          "value": 0.02
+        },
+        {
+          "timestamp": "2026-11-04T05:30:00Z",
+          "value": -0.009803921569
+        },
+        {
+          "timestamp": "2026-11-05T05:30:00Z",
+          "value": 0.039603960396
+        },
+        {
+          "timestamp": "2026-11-06T05:30:00Z",
+          "value": -0.019047619048
+        },
+        {
+          "timestamp": "2026-11-09T05:30:00Z",
+          "value": -0.038834951456
+        },
+        {
+          "timestamp": "2026-11-10T05:30:00Z",
+          "value": 0.050505050505
+        },
+        {
+          "timestamp": "2026-11-11T05:30:00Z",
+          "value": 0.038461538462
+        }
+      ],
+      "warmup_count": 1,
+      "evaluate_factor_expression_last": 0.038461538461538464
+    },
+    "warmup_ts_zscore_3": {
+      "expression": {
+        "op": "ts_zscore",
+        "args": [
+          {
+            "ref": "close"
+          },
+          {
+            "const_param": "w"
+          }
+        ]
+      },
+      "parameters": {
+        "w": 3
+      },
+      "expected_points": [
+        {
+          "timestamp": "2026-11-02T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-03T05:30:00Z",
+          "value": null
+        },
+        {
+          "timestamp": "2026-11-04T05:30:00Z",
+          "value": 0.0
+        },
+        {
+          "timestamp": "2026-11-05T05:30:00Z",
+          "value": 1.372812945967
+        },
+        {
+          "timestamp": "2026-11-06T05:30:00Z",
+          "value": 0.0
+        },
+        {
+          "timestamp": "2026-11-09T05:30:00Z",
+          "value": -1.336306209562
+        },
+        {
+          "timestamp": "2026-11-10T05:30:00Z",
+          "value": 0.925820099773
+        },
+        {
+          "timestamp": "2026-11-11T05:30:00Z",
+          "value": 1.176964698553
+        }
+      ],
+      "warmup_count": 2,
+      "evaluate_factor_expression_last": 1.1769646985527396
+    }
+  }
+}

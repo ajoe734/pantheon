@@ -31,6 +31,13 @@ MAX_ROLLING_COST = 2_000_000
 RATE_LIMIT_PER_MINUTE = 30
 CACHE_TTL_SECONDS = 15.0
 CACHE_MAX_ENTRIES = 256
+# Runtime Budget: caps on in-memory guard state. Rate-limit keys (tenant,user) are pruned
+# once their window is empty and the table is hard-capped; the cache is LRU-capped at
+# CACHE_MAX_ENTRIES with a CACHE_TTL_SECONDS TTL and is keyed per tenant+user+params+cutoff.
+HITS_MAX_KEYS = 4096
+# Governed point-in-time lag bound: a bar may become available at most this long after its
+# own timestamp (and never before it).
+MAX_PIT_LAG_SECONDS = 86400.0
 
 
 class FactorSeriesParams(BaseModel):
@@ -68,7 +75,9 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         rate_limit_per_minute: int = RATE_LIMIT_PER_MINUTE,
         cache_ttl_seconds: float = CACHE_TTL_SECONDS,
         clock: Any = time.monotonic,
+        max_pit_lag_seconds: float = MAX_PIT_LAG_SECONDS,
     ) -> None:
+        self._max_lag = max_pit_lag_seconds
         self._rules = rule_provider
         self._datasets = dataset_provider
         self._max_points = max_points
@@ -83,6 +92,11 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
     def _rate_limited(self, key: tuple) -> bool:
         now = self._clock()
         with self._lock:
+            if len(self._hits) >= HITS_MAX_KEYS and key not in self._hits:
+                for k in [k for k, d in self._hits.items() if not d or now - d[-1] >= 60.0]:
+                    del self._hits[k]
+                if len(self._hits) >= HITS_MAX_KEYS:
+                    return True  # fail closed when the guard table is saturated
             q = self._hits.setdefault(key, deque())
             while q and now - q[0] >= 60.0:
                 q.popleft()
@@ -160,9 +174,12 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
 
     def _compute(self, request, p, start, end, cut, now, cutoff) -> WidgetDataQueryResponse:
         R = WidgetUnavailableReason
-        rule = self._rules.get_rule(
-            tenant_id=request.tenant_id, user_id=request.user_id, rule_ref=p.rule_ref
-        )
+        try:
+            rule = self._rules.get_rule(
+                tenant_id=request.tenant_id, user_id=request.user_id, rule_ref=p.rule_ref
+            )
+        except Exception:  # fail closed on any backend error
+            return self._unavailable(now, cutoff, R.RULE_NOT_FOUND)
         if not rule:
             return self._unavailable(now, cutoff, R.RULE_NOT_FOUND)
         expression = rule["expression"]
@@ -189,6 +206,8 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
             )
         except PermissionError:
             return self._unavailable(now, cutoff, R.DATASET_NOT_ENTITLED)
+        except Exception:  # fail closed on any backend error
+            return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
         if not ds or not ds.get("timestamps"):
             return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
 
@@ -198,16 +217,29 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
             a >= b for a, b in zip(parsed, parsed[1:])
         ):
             return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
-        # Explicit PIT assertion: every bar must declare when it became available,
-        # and that must be >= the bar timestamp and <= the cutoff.
+        # Explicit per-bar PIT assertion: every bar declares when it became available;
+        # that must be >= its own timestamp, within the governed lag bound, and <= cutoff.
         avail = ds.get("available_at")
         if not isinstance(avail, list) or len(avail) != len(stamps):
             return self._unavailable(now, cutoff, R.PIT_VIOLATION)
         avail_p = [_parse_iso(a) if isinstance(a, str) else None for a in avail]
-        if any(a is None or a > cut or a < t for a, t in zip(avail_p, parsed)):
+        if any(
+            a is None or a > cut or a < t or (a - t).total_seconds() > self._max_lag
+            for a, t in zip(avail_p, parsed)
+        ):
             return self._unavailable(now, cutoff, R.PIT_VIOLATION)
-        if len(stamps) * max(bars, 1) > self._max_cost:
+        # A bar not yet available when a later bar is stamped would leak into earlier output.
+        for i, a in enumerate(avail_p):
+            if i + 1 < len(parsed) and a > parsed[i + 1]:
+                return self._unavailable(now, cutoff, R.PIT_VIOLATION)
+        try:
+            cost = fr.rolling_cost(expression, params, len(stamps))
+        except fr.FactorRuleValidationError:
+            return self._unavailable(now, cutoff, R.INVALID_RULE)
+        if cost > self._max_cost:
             return self._unavailable(now, cutoff, R.COST_CAP_EXCEEDED)
+        if len(stamps) < bars:
+            return self._unavailable(now, cutoff, R.INSUFFICIENT_HISTORY)
         in_window = sum(1 for t in parsed if start <= t < end)
         if in_window > self._max_points or len(stamps) > self._max_points + warmup_bars:
             return self._unavailable(now, cutoff, R.WINDOW_TOO_LARGE)
@@ -221,7 +253,7 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
 
         # Warm-up bars before the window are history only; drop them from the output.
         shown = [(t, v) for (t, v), pt in zip(points, parsed) if start <= pt < end]
-        if not shown or all(v is None for _, v in shown):
+        if not shown:
             return self._unavailable(now, cutoff, R.INSUFFICIENT_HISTORY)
         warmup_count = 0
         for _, v in shown:
