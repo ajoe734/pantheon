@@ -121,3 +121,15 @@ def test_unavailable_reasons_unchanged_when_cash_missing() -> None:
     )
     assert row["gross_exposure"] is None
     assert row["unavailable_reasons"]["gross_exposure"] == "missing_ledger_cash"
+
+
+def test_realized_pnl_negative_residue_is_served_as_positive_zero() -> None:
+    raw = _raw("rp", 100000.0, 100000.0)
+    raw["realized_pnl"] = -1e-9
+    row = extract_binding_ledger_performance(
+        _binding("persona-rp", "rp"), raw, snapshot_at=SNAP, persona={"persona_id": "persona-rp", "name": "rp"}
+    )
+    assert row["realized_pnl"] == 0.0 and not _is_neg_zero(row["realized_pnl"])
+    totals = compute_trading_portfolio_totals([row])
+    assert all(not _is_neg_zero(r.get("realized_pnl")) for r in totals["persona_breakdown"])
+    assert not NEG_ZERO_RE.search(json.dumps(totals["persona_breakdown"]))

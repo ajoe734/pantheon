@@ -3036,7 +3036,7 @@
     },
     {
       "file": "tests/test_portfolio_book_flat_exposure.py",
-      "layer": "unit",
+      "layer": "application",
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Hosted-shape flat-book gross_exposure and negative-zero normalization tests on the shared ledger performance helper with zero main.py imports."

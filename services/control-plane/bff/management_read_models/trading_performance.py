@@ -851,7 +851,7 @@ def extract_binding_ledger_performance(
             "return": round(return_on_capital, 8) if return_on_capital is not None else None,
             "return_on_capital": round(return_on_capital, 8) if return_on_capital is not None else None,
             "pnl_return": round(return_on_capital, 8) if return_on_capital is not None else None,
-            "realized_pnl": realized_pnl,
+            "realized_pnl": normalize_zero(realized_pnl),
             "unrealized_pnl": unrealized_pnl,
             "pnl_today": pnl_today,
             "fill_count": fill_count,
