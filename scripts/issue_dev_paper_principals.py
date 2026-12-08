@@ -45,6 +45,11 @@ GOVERNANCE_RUNTIME_READER_SUBJECT = "pantheon-dev-governance-runtime-binding-rea
 TTL_SECONDS = 24 * 60 * 60
 CASE_FILE_MEMORY_SUBJECT = "pantheon-dev-research-case-file-memory-reader"
 CASE_FILE_ACTOR_ROLES = "consultation_session"
+# Operator decision 2026-12-08 (chat e181450a, "同意"): the research demand case file (case-file-rd-*) gets the
+# same dev collector research grant as the persona case file. Dedicated Search-only read role: it is admitted by
+# the Search read routes alone and by no memory/Agora/other owner write route, and no Search admin route.
+CASE_FILE_SEARCH_SUBJECT = "pantheon-dev-research-case-file-search-reader"
+CASE_FILE_SEARCH_ROLE = "case_file_search_reader"
 READERS = {
     # Paper runtimes (via the fleet reconciler) -> registry owner entry GET ONLY, for the report-only
     # member baseline comparison. registry-reader is the existing read-only role; dev tenant only.
@@ -109,9 +114,10 @@ READERS = {
     "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN": ("pantheon-dev-research-case-file-telemetry-reader", "viewer"),
     "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN": ("pantheon-dev-research-case-file-registry-reader", "registry-reader"),
     "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN": ("pantheon-dev-research-case-file-persona-pool-reader", "persona_pool_reader"),
-    # No search reader is issued: every existing search read role can write (researcher is a memory write role;
-    # analyst writes Agora notes/signals), so the search owner stays unset and the case file records its own
-    # unavailable reason for search.
+    # Search reader for the research demand case file only (never the evolution executor case file), issued by
+    # operator decision 2026-12-08. It carries the dedicated Search-only read role, because every pre-existing
+    # search read role can write (researcher is a memory write role; analyst writes Agora notes/signals).
+    "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN": (CASE_FILE_SEARCH_SUBJECT, CASE_FILE_SEARCH_ROLE),
     # Meeting roster resolution -> persona owner directory (GET /api/personas) ONLY. viewer is the existing
     # read-only persona role (no write/admin/decide role); a file, never an env value.
     "CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN": ("pantheon-dev-consultation-persona-directory-reader", "viewer"),
@@ -255,7 +261,7 @@ TELEMETRY_PRODUCERS = {
         "control-plane-bff-health-monitor", "service", ["control-plane-bff"]),
 }
 SEARCH_ACCESS_SCOPES = ["operator", "research", "public"]
-SEARCH_SCOPED_VARIABLES = frozenset({"PERSONA_SEARCH_SERVICE_TOKEN"})
+SEARCH_SCOPED_VARIABLES = frozenset({"PERSONA_SEARCH_SERVICE_TOKEN", "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"})
 # Operator-approved dev-only grant (2026-12-07): the persona-internal case-file Search reader may read
 # collector_public_web research rows for decision_case_file. Only SEARCH_SCOPED_VARIABLES carry these.
 SEARCH_LICENSE_SCOPES = ["internal", "open", "collector_public_web"]
@@ -329,6 +335,7 @@ CONSUMER_FILES = {
         "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN",
+        "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
     ),
     "persona-evaluator-agent": (
         "PERSONA_EVALUATOR_BFF_TOKEN",

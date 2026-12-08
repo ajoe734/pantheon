@@ -80,7 +80,9 @@ class ResearchDemandStore:
                                          if r.strip()), session_id=record["demand_id"],
                        # The research-owned demand record being persisted.
                        source_event_id=record["demand_id"]),
-                Owners.from_env(), now=self._now,
+                # Dedicated read-only Search principal (falls back to the default key only if it is not configured);
+                # the evolution executor composes through its own Owners.from_env() and gains nothing.
+                Owners.from_env(token_keys={"search": "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"}), now=self._now,
             )
             influence = demand_case_file_influence(record, case_file)
         except (CaseFileError, ResearchRetrievalInfluenceError) as exc:

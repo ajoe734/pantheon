@@ -168,7 +168,9 @@ class AccessContextBody(BaseModel):
         )
 
 
-_SEARCH_READ_ROLES = ("researcher", "operator", "admin", "system", "analyst")
+# case_file_search_reader: read-only research demand case-file principal (dev, operator decision 2026-12-08);
+# deliberately absent from _SEARCH_ADMIN_ROLES and from every memory/Agora/owner write role list.
+_SEARCH_READ_ROLES = ("researcher", "operator", "admin", "system", "analyst", "case_file_search_reader")
 _SEARCH_ADMIN_ROLES = ("operator", "admin", "system", "ingest-writer")
 _REQUIRED_JWT_CLAIMS = ("sub", "exp")
 _TENANT_CLAIM_NAMES = ("tenant", "tenant_id")
