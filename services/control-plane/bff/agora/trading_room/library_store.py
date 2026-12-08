@@ -354,6 +354,14 @@ class LibraryStoreMixin:
             "expires_at": _iso(_parse(now) + timedelta(seconds=B.IDEMPOTENCY_TTL_SECONDS)),
         }
 
+    def record_idempotency_receipt(
+        self, tenant_id: str, user_id: str, ctx: Optional[IdempotencyContext], *, status: int,
+        etag: Optional[str], body: Dict[str, Any], ref: Dict[str, Any], now: str,
+    ) -> None:
+        """Record a completed receipt for a mutation that is not a Workspace CAS commit (shared receipt relation)."""
+        with self._atomic():
+            self._record_receipt(tenant_id, user_id, ctx, status=status, etag=etag, body=body, ref=ref, now=_norm(now))
+
     def idempotency_receipt_count(self, tenant_id: str, user_id: str) -> int:
         return sum(1 for key in self._rcpt if key.startswith(f"{tenant_id}|{user_id}|"))
 

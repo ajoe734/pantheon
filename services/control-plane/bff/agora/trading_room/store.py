@@ -428,14 +428,6 @@ class TradingRoomStore(LibraryStoreMixin):
     # Idempotency
     # ------------------------------------------------------------------
 
-    def check_and_record_idempotency_key(self, scope: str, key: str) -> bool:
-        """Return True if duplicate; False on first use and record the key."""
-        composite = f"{scope}:{key}"
-        if composite in self._idempotency_keys:
-            return True
-        self._idempotency_keys[composite] = True
-        return False
-
     # ------------------------------------------------------------------
     # Trading Room workspace proposals and workspaces
     # ------------------------------------------------------------------
@@ -951,6 +943,7 @@ class PostgresTradingRoomStore(TradingRoomStore):
     LIBRARY_PHYSICAL_CEILING_BYTES = None
     _RECEIPT_METHODS = frozenset({
         "commit_workspace_mutation", "idempotency_replay", "idempotency_receipt_count",
+        "record_idempotency_receipt",
     })
 
     def __init__(self, *, dsn: str, schema: str = DEFAULT_SCHEMA) -> None:
@@ -1114,11 +1107,11 @@ class PostgresTradingRoomStore(TradingRoomStore):
             "upsert_decision_event", "create_decision_event_if_absent", "record_trader_decision", "upsert_intent",
             "set_intent_state", "upsert_handoff", "withdraw_intent",
             "apply_paper_execution_state", "reconcile_paper_execution_fill",
-            "check_and_record_idempotency_key", "upsert_workspace_proposal",
+            "upsert_workspace_proposal",
             "upsert_workspace", "upsert_widget_revision_proposal",
             "record_workspace_version", "supersede_pending_proposals_for_workspace",
             "record_workspace_revision_decision",
-            "commit_workspace_mutation", "idempotency_replay",
+            "commit_workspace_mutation", "idempotency_replay", "record_idempotency_receipt",
         } | LIBRARY_MUTATORS
         readers = {
             "get_decision_event", "list_decision_events", "get_intent",
