@@ -263,7 +263,7 @@ def test_load_registry_unknown_version_raises():
 def test_registry_v2_carries_all_v1_types_and_validates_schema():
     v1, _ = wr.load_registry("widget_registry.v1")
     v2, _ = wr.load_registry(V2)
-    assert set(v1) == set(v2) and len(v2) == 42
+    assert set(v2) == set(v1) | {"factor_series"} and len(v2) == 43
     assert wr.check_registry_drift() == []
 
 
@@ -386,3 +386,21 @@ def test_registry2_neg_drift_checks_enforce_invariants(tmp_path, monkeypatch):
     p = tmp_path / "v2.json"; p.write_text(json.dumps(raw))
     monkeypatch.setitem(wr.REGISTRY_RELEASE_FILES, V2, str(p))
     assert any("phase" in x for x in wr.check_registry_drift())
+
+
+def test_factor_series_widget_spec_21_validates_against_registry_v2():
+    entries, checksum = wr.load_registry(V2)
+    e = entries["factor_series"]
+    w = {
+        "spec_version": "2.1", "widget_id": "w-fs", "widget_type": "factor_series", "title": "factor",
+        "data_source_id": e["allowed_data_sources"][0], "query": {"filters": {}, "limit": 100},
+        "registry_version": V2, "registry_checksum": checksum, "render_mode": "chart_spec",
+        "chart_spec": {"spec_version": "2.0", "chart": {"node_type": "leaf", "node_id": "root", "kind": "line", "encodings": {
+            "x": {"field": "timestamp", "type": "temporal"}, "y": {"field": "value", "type": "quantitative"}}}},
+        "renderer_adapter": "echarts",
+        "dependency_pins": {"registry": {"version": V2, "checksum": checksum}},
+        "interactions": [], "sensitivity": e["sensitivity"], "can_export": False, "version": 1,
+        "created_at": "2026-12-08T00:00:00Z",
+    }
+    res = wr.validate_widget_spec_v21(w)
+    assert res["valid"], res["errors"]

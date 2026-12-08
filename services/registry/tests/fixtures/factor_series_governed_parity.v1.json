@@ -1,0 +1,98 @@
+{
+  "fixture_id": "factor_series_governed_parity.v1",
+  "claim": "governed-dataset parity: dataset envelope (dataset_ref/version, adjustment, per-bar available_at) + rule digest; expected values from the canonical evaluator",
+  "dataset": {
+    "dataset_ref": "governed.daily_bars.v1",
+    "dataset_version": "2026-11-12.1",
+    "unit": "price",
+    "adjustment": "none",
+    "instrument": "X",
+    "frequency": "1d",
+    "timestamps": [
+      "2026-11-02T05:30:00Z",
+      "2026-11-03T05:30:00Z",
+      "2026-11-04T05:30:00Z",
+      "2026-11-05T05:30:00Z",
+      "2026-11-06T05:30:00Z",
+      "2026-11-09T05:30:00Z",
+      "2026-11-10T05:30:00Z",
+      "2026-11-11T05:30:00Z"
+    ],
+    "available_at": [
+      "2026-11-02T05:30:00Z",
+      "2026-11-03T05:30:00Z",
+      "2026-11-04T05:30:00Z",
+      "2026-11-05T05:30:00Z",
+      "2026-11-06T05:30:00Z",
+      "2026-11-09T05:30:00Z",
+      "2026-11-10T05:30:00Z",
+      "2026-11-11T05:30:00Z"
+    ],
+    "inputs": {
+      "close": [
+        100.0,
+        102.0,
+        101.0,
+        105.0,
+        103.0,
+        99.0,
+        104.0,
+        108.0
+      ]
+    }
+  },
+  "rule": {
+    "rule_ref": "r1",
+    "rule_version": "v1",
+    "expression": {
+      "op": "ts_mean",
+      "args": [
+        {
+          "ref": "close"
+        },
+        {
+          "const_param": "w"
+        }
+      ]
+    },
+    "parameters": {
+      "w": 3
+    },
+    "rule_digest": "ea5ce9cbd7b8257b2c8c63c092aa14bf7870e38b04d89b9b014bf5c1c2da80f4"
+  },
+  "expected_points": [
+    {
+      "timestamp": "2026-11-02T05:30:00Z",
+      "value": null
+    },
+    {
+      "timestamp": "2026-11-03T05:30:00Z",
+      "value": null
+    },
+    {
+      "timestamp": "2026-11-04T05:30:00Z",
+      "value": 101.0
+    },
+    {
+      "timestamp": "2026-11-05T05:30:00Z",
+      "value": 102.66666666666667
+    },
+    {
+      "timestamp": "2026-11-06T05:30:00Z",
+      "value": 103.0
+    },
+    {
+      "timestamp": "2026-11-09T05:30:00Z",
+      "value": 102.33333333333333
+    },
+    {
+      "timestamp": "2026-11-10T05:30:00Z",
+      "value": 102.0
+    },
+    {
+      "timestamp": "2026-11-11T05:30:00Z",
+      "value": 103.66666666666667
+    }
+  ],
+  "warmup_count": 2
+}
