@@ -1,0 +1,80 @@
+{
+  "task_id": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "base_commit": "9a8c0750491857ee43c8e599c934b04e47e0ac3a",
+  "spec_authority": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
+  "acceptance": {
+    "1_versioned_canonical_evaluator": {
+      "status": "implemented_and_verified",
+      "summary": "Replaced unversioned _NULL_ON_ZERO_DENOM ContextVar split with explicit evaluator_semantics_version ('factor_rule_eval.v2' for governed series/chart evaluation vs explicitly pinned 'factor_rule_eval.v1' for legacy scalar research/paper compatibility) inside the single canonical AST evaluator (_eval_node_series_with_reasons). Unknown versions fail closed with code='EVALUATOR_VERSION_UNSUPPORTED'. Added factor_execution_digest binding semantics/dataset/calendar/PIT pins while leaving factor_rule_digest unchanged."
+    },
+    "2_constant_ts_corr_and_ts_rsquare": {
+      "status": "implemented_and_verified",
+      "summary": "Under factor_rule_eval.v2, constant-series ts_corr (stdx <= 1e-12 or stdy <= 1e-12) and ts_rsquare (y_var <= 1e-12) emit null with validity_reason='zero_variance' instead of fake 0.0, while legitimate zeros (div(0,1), zero z-score with nonzero variance, uncorrelated non-constant ts_corr/ts_rsquare, constant ts_std/ts_cov/ts_slope/ts_resi) remain finite 0.0 with validity_reason=null. Explicitly pinned v1 retains legacy 0.0 compatibility."
+    },
+    "3_per_bar_pit_and_governed_lag": {
+      "status": "implemented_and_verified",
+      "summary": "Implemented per-output-bar PIT snapshot evaluation in evaluate_factor_series_detailed / evaluate_factor_series enforcing available_time <= min(bar_decision_time, cutoff) and event_time + governed_lag <= min(bar_decision_time, cutoff) with InputPITPolicy (catalogue minimum lag enforcement, days/minutes/seconds units, exact_bar vs explicit latest_as_of projection, intraday cross_session reset, late-revision non-leakage, and F15 later-history eligibility without rewriting earlier bars). Missing PIT metadata under require_pit_metadata=True and duplicate/unsorted timestamps fail closed with PIT_METADATA_REQUIRED / INVALID_TIME_AXIS / PIT_VIOLATION."
+    },
+    "4_validity_reason_and_exact_warmup_count": {
+      "status": "implemented_and_verified",
+      "summary": "Emits normative SD_FREEZE_DATA_FACTOR.md §4.3 closed validity_reason enum (null, missing_input, insufficient_history, not_yet_available, zero_denominator, zero_variance, non_finite) plus VALIDITY_REASON_CATEGORY 5-bucket mapping (ok, warmup, missing_input, pit_unavailable, arithmetic_undefined). Deterministic precedence (insufficient_history > not_yet_available > missing_input > arithmetic in AST argument order). compute_warmup_count counts strictly leading insufficient_history points (arithmetic-only nulls -> warmup_count=0; pct_change([0,1,2,4], 1) -> [null,null,1,1] with warmup_count=1)."
+    }
+  },
+  "artifacts_modified": [
+    "services/registry/factor_rule.py",
+    "services/registry/test_factor_rule.py",
+    "services/registry/tests/test_factor_series_contract_fixture.py",
+    "services/registry/tests/fixtures/factor_series_semantics.v2.json",
+    "docs/deployment/evidence/AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208/evidence.json"
+  ],
+  "verification": {
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/tests/test_factor_series_contract_fixture.py services/registry/tests/test_strategy_artifact_bar_frequency.py services/registry/test_alpha_template.py services/control-plane/bff/agora/trading_data/test_factor_series.py",
+        "exit_code": 0,
+        "result": "225 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_candidate_pool.py services/registry/test_strategy_artifact.py",
+        "exit_code": 0,
+        "result": "120 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py",
+        "exit_code": 0,
+        "result": "84 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_feature_catalogue.py",
+        "exit_code": 0,
+        "result": "50 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py -k factor",
+        "exit_code": 0,
+        "result": "4 passed (6 subtests)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/vectorbt/test_adapter.py -k factor_rule",
+        "exit_code": 0,
+        "result": "2 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/deployment/test_inline_paper_execution_projection.py -k factor_rule",
+        "exit_code": 0,
+        "result": "2 passed"
+      }
+    ],
+    "total_passed": 487,
+    "total_failed": 0
+  },
+  "runtime_budget": "Pure in-memory deterministic computation with no recurring jobs, emitters, caches, or persistent writers added.",
+  "downstream_consumers": [
+    "AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208"
+  ],
+  "residual_findings": [
+    "services/control-plane/bff/agora/trading_data/factor_series.py still invokes the backwards-compatible evaluate_factor_series tuple view, applies its legacy next-bar available_at check, and computes its own leading-null warmup heuristic; wiring evaluate_factor_series_detailed, require_pit_metadata=True, and per-point validity_reason into factor_series.py is explicitly owned by downstream task AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208."
+  ]
+}
