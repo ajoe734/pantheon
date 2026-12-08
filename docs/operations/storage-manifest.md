@@ -51,6 +51,8 @@ file contents or container environment, takes no environment lease and writes no
 The report (`hosted-storage-report` artifact, one per day, 30 days retention) lists, with the
 manifest entry id, owner, register class and task for each finding:
 
+Size of the `hosted-storage-report` entry: since `DEV-CONTAINER-CPU-DAILY-MEASUREMENT-20261205` it also carries one CPU row per running container (`cpu_table`/`container_cpu`, about 200 bytes each, about 60 containers = about 12 KB more per daily report); with 30-day retention that is about 360 KB more in total, removed by GitHub artifact expiry. Nothing is written on hosted. See `docs/deployment/dev-container-memory-budget.md` (CPU measurement).
+
 | finding | severity | meaning |
 |---|---|---|
 | `exceeded_size` / `exceeded_growth` | red | measured bytes or change per day since the previous run is over the numeric budget in `BUDGETS` |
