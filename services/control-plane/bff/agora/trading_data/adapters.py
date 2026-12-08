@@ -30,6 +30,34 @@ def _parse_iso(iso_str: str) -> Optional[datetime]:
         return None
 
 
+def _read_scoped_plans(store: Any, user_id: str, tenant_id: str, strategy_id: Optional[str]) -> List[Dict[str, Any]]:
+    """Tenant+user scoped research-plan read over the live research store.
+
+    Uses a store-provided ``list_research_plans`` when available; otherwise reads the
+    plan aggregate of the Memory (``_plans``) / Postgres (``_list('plan')``) stores.
+    Raises AttributeError when the store exposes no plan read path (caller reports
+    SOURCE_UNAVAILABLE rather than an empty ok payload).
+    """
+    reader = getattr(store, "list_research_plans", None)
+    if callable(reader):
+        return list(reader(user_id=user_id, tenant_id=tenant_id, strategy_id=strategy_id))
+    if hasattr(store, "_plans") and hasattr(store, "_lock"):
+        with store._lock:
+            raw = [dict(p) for p in store._plans.values()]
+    else:
+        raw = list(store._list("plan"))
+    out = []
+    for p in raw:
+        if p.get("user_id") != user_id or p.get("tenant_id") != tenant_id:
+            continue
+        if strategy_id:
+            meta = p.get("metadata") or {}
+            if strategy_id not in (p.get("strategy_id"), meta.get("strategy_id")):
+                continue
+        out.append(p)
+    return out
+
+
 class BaseWidgetDataAdapter(abc.ABC):
     """Abstract base class for all authoritative Agora widget query adapters."""
 
@@ -664,10 +692,8 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
                 if res_store is None:
                     raise RuntimeError("research_store not wired")
                 strategy_id = request.params.get("strategy_id")
-                plans = res_store.list_research_plans(
-                    user_id=request.user_id,
-                    tenant_id=request.tenant_id,
-                    strategy_id=strategy_id,
+                plans = _read_scoped_plans(
+                    res_store, request.user_id, request.tenant_id, strategy_id
                 )
                 for p in plans:
                     for ref in p.get("evidence_refs", []):

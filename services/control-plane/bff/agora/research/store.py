@@ -20,17 +20,6 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _plan_in_scope(plan: Dict[str, Any], user_id: str, tenant_id: str, strategy_id: Optional[str]) -> bool:
-    if plan.get("user_id") != user_id or plan.get("tenant_id") != tenant_id:
-        return False
-    if strategy_id:
-        meta = plan.get("metadata") or {}
-        sids = {plan.get("strategy_id"), meta.get("strategy_id")}
-        if strategy_id not in sids:
-            return False
-    return True
-
-
 class MemoryResearchPlanStore:
     """Thread-safe in-memory store for ResearchPlanExecution and ResearchRunProjection.
 
@@ -177,21 +166,6 @@ class MemoryResearchPlanStore:
                     continue
                 plans.append(dict(p))
             return plans
-
-    def list_research_plans(
-        self,
-        *,
-        user_id: str,
-        tenant_id: str,
-        strategy_id: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        """Tenant+user scoped plan read path (strict scope match; used by evidence_trace)."""
-        with self._lock:
-            return [
-                dict(p)
-                for p in self._plans.values()
-                if _plan_in_scope(p, user_id, tenant_id, strategy_id)
-            ]
 
     # ------------------------------------------------------------------
     # Candidate pools
@@ -807,18 +781,6 @@ class PostgresResearchPlanStore:
             p for p in plans
             if (tenant_id is None or not p.get("tenant_id") or p.get("tenant_id") == tenant_id)
             and (user_id is None or not p.get("user_id") or p.get("user_id") == user_id)
-        ]
-
-    def list_research_plans(
-        self,
-        *,
-        user_id: str,
-        tenant_id: str,
-        strategy_id: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        return [
-            p for p in self._list("plan")
-            if _plan_in_scope(p, user_id, tenant_id, strategy_id)
         ]
 
     # Candidate Pools
