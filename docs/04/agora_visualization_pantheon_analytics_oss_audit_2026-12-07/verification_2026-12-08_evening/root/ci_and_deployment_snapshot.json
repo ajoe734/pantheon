@@ -1,0 +1,190 @@
+{
+  "observed_at": "2026-12-08 13:34:34 UTC",
+  "backend_runs": [
+    {
+      "id": 48064342422,
+      "name": "Dev release cd5e5a44dc97501fe388bbf7eb134012a356a8e4 + 1f228445b71639d45729e6420c54a040d8726f6b",
+      "status": "in_progress",
+      "conclusion": null,
+      "head": "aa9d88d2858fa1d063f2ff24e04d9f0cf9b9bf4a",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48064342422",
+      "updated_at": "2026-12-08T12:53:58Z"
+    },
+    {
+      "id": 48039381445,
+      "name": "Dev release 468294c346e43efaa19beb8d00b2954da4873487 + 1f228445b71639d45729e6420c54a040d8726f6b",
+      "status": "completed",
+      "conclusion": "failure",
+      "head": "bcd14adef4c5f5e75ae6ebd8bc66266642af17e8",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445",
+      "updated_at": "2026-12-08T12:28:18Z"
+    }
+  ],
+  "frontend_runs": [
+    {
+      "id": 48068651599,
+      "name": "Publish Promote",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "schedule",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/48068651599",
+      "updated_at": "2026-12-08T13:18:24Z"
+    },
+    {
+      "id": 48066315583,
+      "name": "Hourly Publish Cut",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "schedule",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/48066315583",
+      "updated_at": "2026-12-08T13:06:00Z"
+    },
+    {
+      "id": 48055172178,
+      "name": "Deploy release candidate e46aaa68da9cd782d5d84e9c98dd2ede961dfb97aa6509f504f78e1e0525a2d1",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "workflow_dispatch",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/48055172178",
+      "updated_at": "2026-12-08T12:27:47Z"
+    },
+    {
+      "id": 48050598380,
+      "name": "Release candidate e46aaa68da9cd782d5d84e9c98dd2ede961dfb97aa6509f504f78e1e0525a2d1",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "workflow_dispatch",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/48050598380",
+      "updated_at": "2026-12-08T11:59:58Z"
+    },
+    {
+      "id": 48032635666,
+      "name": "Merge pull request #1209 from ajoe734/task/AGORA-VIZ-WP8-LIBRARY-FRONTEND-20261207\n\nAGORA-VIZ-WP8-LIBRARY-FRONTEND-20261207: Agora Library UX & journeys",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "push",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/48032635666",
+      "updated_at": "2026-12-08T10:16:26Z"
+    },
+    {
+      "id": 48032635719,
+      "name": "Branch CI Gate",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "push",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/48032635719",
+      "updated_at": "2026-12-08T10:18:26Z"
+    }
+  ],
+  "served_release_jobs": [
+    {
+      "name": "Deploy dev under shared environment lease",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445/job/147384380380",
+      "failed_steps": []
+    },
+    {
+      "name": "Isolated L1-L12 gate with approved provider",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445/job/147384383168",
+      "failed_steps": []
+    },
+    {
+      "name": "Hosted all-12 chain segment",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445/job/147384383368",
+      "failed_steps": []
+    },
+    {
+      "name": "Restore accepted baseline after failed compensation",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445/job/147384383605",
+      "failed_steps": []
+    },
+    {
+      "name": "Admit and switch exact FE/BFF release",
+      "status": "completed",
+      "conclusion": "failure",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445/job/147421530378",
+      "failed_steps": [
+        "Verify and seal admitted final candidate",
+        "Compensate rejected release to exact hosted baseline",
+        "Enforce accepted or proven compensated outcome"
+      ]
+    },
+    {
+      "name": "Post-deploy acceptance verdict",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445/job/147455169117",
+      "failed_steps": []
+    }
+  ],
+  "next_release_jobs": [
+    {
+      "name": "Deploy dev under shared environment lease",
+      "status": "in_progress",
+      "conclusion": null,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48064342422/job/147470319033"
+    },
+    {
+      "name": "Isolated L1-L12 gate with approved provider",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48064342422/job/147470321124"
+    },
+    {
+      "name": "Restore accepted baseline after failed compensation",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48064342422/job/147470321430"
+    },
+    {
+      "name": "Hosted all-12 chain segment",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/48064342422/job/147470321789"
+    }
+  ],
+  "artifacts": [
+    {
+      "id": 16168155568,
+      "name": "pantheon-cross-repo-release-48039381445-1",
+      "size": 11993
+    },
+    {
+      "id": 16162432928,
+      "name": "pantheon-dev-steady-restart-48039381445-1",
+      "size": 6552
+    },
+    {
+      "id": 16162272154,
+      "name": "pantheon-dev-artifact-candidate-48039381445-1",
+      "size": 1121
+    },
+    {
+      "id": 16161263734,
+      "name": "pantheon-dev-deployment-posture-48039381445-1",
+      "size": 699
+    },
+    {
+      "id": 16161079104,
+      "name": "pantheon-dev-advisory-checks-48039381445-1",
+      "size": 715
+    },
+    {
+      "id": 16159512322,
+      "name": "pantheon-dev-artifact-baseline-48039381445-1",
+      "size": 5331
+    },
+    {
+      "id": 16158307733,
+      "name": "pantheon-dev-release-admission-48039381445-1",
+      "size": 5383
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "source_sha": "3c188663bc0b45a84a9c0f8ac6b69662e07a74ce",
+  "old_published_version": "widget_registry.v2",
+  "old_checksum": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+  "current_checksum": "sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28",
+  "same_widget_current_pin": {
+    "valid": true,
+    "errors": [],
+    "warnings": [],
+    "registry_version": "widget_registry.v2",
+    "schema_hash": "sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28"
+  },
+  "same_widget_prior_pin": {
+    "valid": false,
+    "errors": [
+      {
+        "code": "REGISTRY_CHECKSUM_MISMATCH",
+        "path": "registry_checksum",
+        "message": "registry_checksum does not match the pinned release file"
+      }
+    ],
+    "warnings": [],
+    "registry_version": "widget_registry.v2",
+    "schema_hash": "sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28"
+  }
+}

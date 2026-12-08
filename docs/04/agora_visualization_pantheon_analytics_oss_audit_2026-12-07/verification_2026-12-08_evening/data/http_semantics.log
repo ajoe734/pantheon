@@ -1,0 +1,62 @@
+...........FFFFFFF                                                       [100%]
+=================================== FAILURES ===================================
+________ test_historical_candidate_cutoff_does_not_read_future_snapshot ________
+../audit4_evidence/data/test_http_semantics.py:167: in test_historical_candidate_cutoff_does_not_read_future_snapshot
+    assert data['status'] == 'unavailable' or data['as_of'] <= cutoff, data
+E   AssertionError: {'widget_type': 'candidate_funnel', 'status': 'ok', 'source': 'agora.candidate.members', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert ('ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok or '2026-12-08T00:00:00Z' <= '2026-12-02T00:00:00Z')
+________ test_historical_evidence_cutoff_does_not_read_future_evidence _________
+../audit4_evidence/data/test_http_semantics.py:174: in test_historical_evidence_cutoff_does_not_read_future_evidence
+    assert data['status'] == 'unavailable' or all(
+E   AssertionError: {'widget_type': 'evidence_trace', 'status': 'ok', 'source': 'agora.research.evidence_refs', 'as_of': '2026-12-08T12:00:00Z', ...}
+E   assert ('ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok or False)
+E    +  where False = all(<generator object test_historical_evidence_cutoff_does_not_read_future_evidence.<locals>.<genexpr> at 0x7f4b719d9a40>)
+__________ test_legacy_query_limit_is_honored_or_explicitly_rejected ___________
+../audit4_evidence/data/test_http_semantics.py:180: in test_legacy_query_limit_is_honored_or_explicitly_rejected
+    assert response.status_code in (400, 422) or (
+E   AssertionError: {"data":{"widget_type":"candidate_ranking_table","status":"ok","source":"agora.candidate.members","as_of":"2026-12-08T00:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.candidate.members","record_count":2,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"6aad8943c4fb0b6d","pipeline_version":"v1"}],"data":{"candidates":[{"artifact_id":"latest-a","symbol":"2330.TW","strategy_id":"s1","lifecycle_state":"shortlisted"},{"artifact_id":"latest-b","symbol":"2317.TW","strategy_id":"s1","lifecycle_state":"shortlisted"}],"total":2},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert (200 in (400, 422) or ('ok' == 'unavailable'
+E    +  where 200 = <Response [200 OK]>.status_code
+E     
+E     - unavailable <= 1))
+E     + ok or 2
+E    +  and   2 = len([{'artifact_id': 'latest-a', 'symbol': '2330.TW', 'strategy_id': 's1', 'lifecycle_state': 'shortlisted'}, {'artifact_id': 'latest-b', 'symbol': '2317.TW', 'strategy_id': 's1', 'lifecycle_state': 'shortlisted'}])
+____________ test_unsupported_query_filter_is_not_silently_ignored _____________
+../audit4_evidence/data/test_http_semantics.py:187: in test_unsupported_query_filter_is_not_silently_ignored
+    assert response.status_code in (400, 422) or response.json()['data']['unavailable_reason'] == 'INVALID_REQUEST', response.text
+E   AssertionError: {"data":{"widget_type":"candidate_funnel","status":"ok","source":"agora.candidate.members","as_of":"2026-12-08T00:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.candidate.members","record_count":2,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"6aad8943c4fb0b6d","pipeline_version":"v1"}],"data":{"funnel_stages":{"shortlisted":2},"total_candidates":2},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert (200 in (400, 422) or None == 'INVALID_REQUEST')
+E    +  where 200 = <Response [200 OK]>.status_code
+__________ test_ranking_projection_contains_registry_required_fields ___________
+../audit4_evidence/data/test_http_semantics.py:196: in test_ranking_projection_contains_registry_required_fields
+    assert all(required <= set(row) for row in response.json()['data']['data']['candidates']), response.text
+E   AssertionError: {"data":{"widget_type":"candidate_ranking_table","status":"ok","source":"agora.candidate.members","as_of":"2026-12-08T00:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.candidate.members","record_count":2,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"6aad8943c4fb0b6d","pipeline_version":"v1"}],"data":{"candidates":[{"artifact_id":"latest-a","symbol":"2330.TW","strategy_id":"s1","lifecycle_state":"shortlisted"},{"artifact_id":"latest-b","symbol":"2317.TW","strategy_id":"s1","lifecycle_state":"shortlisted"}],"total":2},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert False
+E    +  where False = all(<generator object test_ranking_projection_contains_registry_required_fields.<locals>.<genexpr> at 0x7f4b70859d20>)
+_ test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.members] _
+../audit4_evidence/data/test_http_semantics.py:210: in test_two_registry_allowed_sources_have_distinct_canonical_v2_requests
+    assert response.status_code == 200, response.text
+E   AssertionError: {"detail":[{"type":"missing","loc":["body","tenant_id"],"msg":"Field required","input":{"request_version":"2.0","widget_type":"candidate_ranking_table","data_source_id":"agora.candidate.members","query":{"limit":10},"registry_version":"widget_registry.v2","registry_checksum":"sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28","cutoff":"2026-12-08T12:00:00Z"}},{"type":"missing","loc":["body","user_id"],"msg":"Field required","input":{"request_version":"2.0","widget_type":"candidate_ranking_table","data_source_id":"agora.candidate.members","query":{"limit":10},"registry_version":"widget_registry.v2","registry_checksum":"sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28","cutoff":"2026-12-08T12:00:00Z"}},{"type":"extra_forbidden","loc":["body","request_version"],"msg":"Extra inputs are not permitted","input":"2.0"},{"type":"extra_forbidden","loc":["body","data_source_id"],"msg":"Extra inputs are not permitted","input":"agora.candidate.members"},{"type":"extra_forbidden","loc":["body","query"],"msg":"Extra inputs are not permitted","input":{"limit":10}},{"type":"extra_forbidden","loc":["body","registry_version"],"msg":"Extra inputs are not permitted","input":"widget_registry.v2"},{"type":"extra_forbidden","loc":["body","registry_checksum"],"msg":"Extra inputs are not permitted","input":"sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28"}]}
+E   assert 422 == 200
+E    +  where 422 = <Response [422 Unprocessable Entity]>.status_code
+_ test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.score_components] _
+../audit4_evidence/data/test_http_semantics.py:210: in test_two_registry_allowed_sources_have_distinct_canonical_v2_requests
+    assert response.status_code == 200, response.text
+E   AssertionError: {"detail":[{"type":"missing","loc":["body","tenant_id"],"msg":"Field required","input":{"request_version":"2.0","widget_type":"candidate_ranking_table","data_source_id":"agora.candidate.score_components","query":{"limit":10},"registry_version":"widget_registry.v2","registry_checksum":"sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28","cutoff":"2026-12-08T12:00:00Z"}},{"type":"missing","loc":["body","user_id"],"msg":"Field required","input":{"request_version":"2.0","widget_type":"candidate_ranking_table","data_source_id":"agora.candidate.score_components","query":{"limit":10},"registry_version":"widget_registry.v2","registry_checksum":"sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28","cutoff":"2026-12-08T12:00:00Z"}},{"type":"extra_forbidden","loc":["body","request_version"],"msg":"Extra inputs are not permitted","input":"2.0"},{"type":"extra_forbidden","loc":["body","data_source_id"],"msg":"Extra inputs are not permitted","input":"agora.candidate.score_components"},{"type":"extra_forbidden","loc":["body","query"],"msg":"Extra inputs are not permitted","input":{"limit":10}},{"type":"extra_forbidden","loc":["body","registry_version"],"msg":"Extra inputs are not permitted","input":"widget_registry.v2"},{"type":"extra_forbidden","loc":["body","registry_checksum"],"msg":"Extra inputs are not permitted","input":"sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28"}]}
+E   assert 422 == 200
+E    +  where 422 = <Response [422 Unprocessable Entity]>.status_code
+=========================== short test summary info ============================
+FAILED ../audit4_evidence/data/test_http_semantics.py::test_historical_candidate_cutoff_does_not_read_future_snapshot
+FAILED ../audit4_evidence/data/test_http_semantics.py::test_historical_evidence_cutoff_does_not_read_future_evidence
+FAILED ../audit4_evidence/data/test_http_semantics.py::test_legacy_query_limit_is_honored_or_explicitly_rejected
+FAILED ../audit4_evidence/data/test_http_semantics.py::test_unsupported_query_filter_is_not_silently_ignored
+FAILED ../audit4_evidence/data/test_http_semantics.py::test_ranking_projection_contains_registry_required_fields
+FAILED ../audit4_evidence/data/test_http_semantics.py::test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.members]
+FAILED ../audit4_evidence/data/test_http_semantics.py::test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.score_components]
+7 failed, 11 passed, 8 deselected, 1 warning in 1.03s

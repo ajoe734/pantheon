@@ -15,6 +15,8 @@ Revision 2.3 starts with [the correction decisions](./09_DESIGN_CORRECTIONS_AND_
 
 ## Implementation verification
 
+The latest [evening progress recheck](./11_IMPLEMENTATION_PROGRESS_RECHECK_2026-12-08.md) tests Pantheon `3c188663` and execute-plans `1f228445`, including the newly merged Factor, normalized Library, Vega, plugin wiring and Library UI changes. It separates verified repairs from remaining contract, transaction, Workspace admission and hosted acceptance gaps: 703 existing product cases pass; 73 additional cases produce 38 passes and 35 failures. Exact pins, later source-delta/readback limits, per-work-package status and existing-owner follow-through are in that report. These are selected fixed-source checks, not full-repository or hosted acceptance.
+
 The [2026-12-08 implementation verification](./10_IMPLEMENTATION_VERIFICATION_2026-12-08.md) publishes the fixed-source report and reproducible evidence. Read its publication note first: Factor #8605 merged after the test snapshot and Library #8606 was open at the publication readback. Historical tests do not prove the newer dev head passes.
 
 ## Approved architecture and product scope

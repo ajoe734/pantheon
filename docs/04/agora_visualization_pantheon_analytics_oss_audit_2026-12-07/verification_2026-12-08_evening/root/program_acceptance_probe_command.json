@@ -1,0 +1,15 @@
+{
+  "source_sha": "3c188663bc0b45a84a9c0f8ac6b69662e07a74ce",
+  "command": [
+    "python",
+    "scripts/verify_agora_viz_v22_hosted_acceptance.py",
+    "--fe-url",
+    "https://app.dev.mvl-cap.tw",
+    "--bff-url",
+    "https://api.dev.mvl-cap.tw",
+    "--json"
+  ],
+  "returncode": 77,
+  "output": "{\"overall_status\": \"pending\", \"reason\": \"No hosted run has produced per-area evidence for the exact FE/BFF/Registry/plugin identities yet. The probe is executable; acceptance stays 'no' (skipped, exit 77) until a real evidence document replaces this record. Merged/deployed/accepted are not claimed.\", \"delivery_states\": {\"merged\": \"unknown\", \"deployed\": \"unknown\", \"accepted\": \"no\"}}\n",
+  "stderr": ""
+}
