@@ -1,39 +1,44 @@
 # SD Freeze — Agora Library Operations, Atomic CAS Persistence, and Workspace Alias Inventory
 
 - **Task ID:** `AGORA-VIZ-SD-LIBRARY-PERSISTENCE-20261207`
-- **Contract Freeze ID:** `agora.sd-freeze.library-persistence.v1`
-- **Revision:** `1.0` (2026-12-07)
-- **Work Package:** WP-0 / WP-8 (`08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md §4 Card 3`)
+- **Original freeze provenance:** `agora.sd-freeze.library-persistence.v1`, revision `1.0` (2026-12-07); original task identity retained above.
+- **Corrected Contract Freeze ID:** `agora.sd-freeze.library-persistence.v2`
+- **Correction Revision:** `2.3` (2026-12-08) — replaces the conflicting repository, transaction, checksum, bundle and Alias A clauses in the original freeze.
+- **Work Package:** WP-0 / WP-8; actual task dependencies and thin wiring PRs are owned by [document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md).
 - **Contract State:** `SPECIFIED` *(design handoff label per SD §14.1 only — NOT a canonical TaskStore `done` state and NOT a `merged`, `deployed`, or `accepted` runtime claim; no application code, database migrations, dependency locks, or deployments are modified by this freeze document)*
-- **Owner / Reviewer:** `Antigravity` / `Claude`
+- **Original Owner / Reviewer attribution:** `Antigravity` / `Claude` (historical v1 attribution, not approval of this correction). Changed interfaces require regenerated contract fixtures and the normal current review/CI evidence before implementation freeze is treated as accepted.
 - **Parent Authorities:**
-  - [SD v2.2 §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract)
+  - [SD v2.3 §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract)
   - [ADR 2.1 — Scope Decision & Library Contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
   - [Existing Entry Points & Retirement Ledger (§§3, 4, 6, 7)](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md)
-  - [Agent Work Packages & Dependencies (§2, §3, §4 Card 3, §5, §7)](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md)
+  - [Agent Work Packages & Dependencies](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md)
 
 ## Verified Source Baselines & Cross-Stream Boundaries
 
+**Correction baseline:** Pantheon `ead9b7c60d5dfb4e74f9da9c4d588132a4a8914e`; execute-plans `03484ef46bdfeb953468ab39fce39f811b631ee6`. The table and original line references below preserve the v1 inspection provenance. Current implementation differences are explicitly recorded in §1.1 and [document 09](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md); historical absences are not repeated as current facts.
+
 | Artifact / Repository | Exact Verified Identity | Role in This Freeze |
 |---|---|---|
-| `ajoe734/pantheon` (`dev` base) | `d541fac0b7c7268667c5cff8138fa8fa42e3a6f9` | Inspected `TradingRoomService`, `TradingRoomStore`, `PostgresTradingRoomStore`, `workspaces.py`, `router.py`, `widget_registry.py`, `identity/scope.py`, `models.py`, `trading_data/service.py`, `storage-manifest.json`, and route snapshots |
-| `ajoe734/execute-plans` (`origin/dev`) | `d6c109ad29975d64d5227759f92c26c6888ddc14` | Inspected `tradingRoom.ts`, `TradingRoomWorkspace.tsx`, `GlobalDrawers.tsx`, `TradingDeskLayout.tsx`, `WorkspaceGridEditor.tsx`, unit tests, and E2E specs |
-| Canonical Widget Registry baseline | `services/control-plane/specs/agora/widget_registry.v1.json` (`sha256: add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4`) | Live registry checksum verified via `bff/agora/widget_registry.py:_load_widget_registry` |
-| Latest Agora spec bundle baseline | `services/control-plane/specs/agora/bundle_index.v1_14.json` | Current bundle predecessor for the WP-8 Library & atomic workspace schema additions (`bundle_index.v1_15.json` via Canonical Contract Owner) |
+| Original `ajoe734/pantheon` inspection | `d541fac0b7c7268667c5cff8138fa8fa42e3a6f9` | Inspected `TradingRoomService`, `TradingRoomStore`, `PostgresTradingRoomStore`, `workspaces.py`, `router.py`, `widget_registry.py`, `identity/scope.py`, `models.py`, `trading_data/service.py`, `storage-manifest.json`, and route snapshots |
+| Original `ajoe734/execute-plans` inspection | `d6c109ad29975d64d5227759f92c26c6888ddc14` | Inspected `tradingRoom.ts`, `TradingRoomWorkspace.tsx`, `GlobalDrawers.tsx`, `TradingDeskLayout.tsx`, `WorkspaceGridEditor.tsx`, unit tests, and E2E specs |
+| Canonical Widget Registry baseline | `services/control-plane/specs/agora/widget_registry.v1.json` (`sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4`) | Exact Registry file-byte digest rechecked at the correction baseline; wire spelling and algorithm belong to Schema Freeze |
+| Bundle predecessor and target | `services/control-plane/specs/agora/bundle_index.v1_14.json`; target `bundle_index.v1_15.json` is absent at the correction baseline | One successor bundle extends `v1_14` and combines Library `v16`, Registry/chart `v3_1`, and other required groups. The Canonical Contract Owner rechecks that `v1_15` is unused before claiming it and updates every producer/consumer together (§5) |
 
 ### Explicit Scope Guard & Deferred Commercial Boundary
 
-- **In scope (frozen here):** Personal Widget & Workspace Template collection, private drafts, authorized discovery/search, explicit sharing grants, tenant publication with sanitization preview, recipient-bound installation/reuse/upgrade/rollback/uninstall converging on `TradingRoomService`, portable `agora.library.package.v1` export/import, exact dependency pinning, deprecation/unlisting/safety revocation, Doc 06 §10 writer/scale/retention budgets, Doc 07 §4 atomic CAS/`If-Match`/idempotency gap closure, and complete `get_strategy_workspace` GET alias inventory with bounded `TEMP_COMPAT` retirement.
+- **In scope (frozen here):** Personal Widget & Workspace Template collection, private drafts, authorized discovery/search, explicit sharing grants, tenant publication with sanitization preview, recipient-bound installation/reuse/upgrade/rollback/uninstall coordinated by the existing `LibraryService` through the single Workspace revision operation, portable `agora.library.package.v1` export/import, exact dependency pinning, deprecation/unlisting/safety revocation, Doc 06 §10 writer/scale/retention budgets, Doc 07 §4 atomic CAS/`If-Match`/idempotency gap closure, and complete `get_strategy_workspace` GET alias inventory with bounded `TEMP_COMPAT` retirement.
 - **Deferred (out of scope):** Commercial marketplace payments, commissions, seller settlement, and paid billing/subscriptions remain **DEFERRED**. Optional in-product `follow_updates` preference on `agora.library_collections` is non-commercial read-time update visibility and IS in scope.
 - **No parallel authority:** No new microservice, no second Widget definition registry, no second recipe store, no second workspace mutation writer, and no new background scheduler are authorized.
 
 ### Cross-Stream Contract vs Runtime Dependencies
 
-| Boundary | Status in This Freeze | External Dependency |
+| Boundary | Corrected design contract | Required implementation dependency |
 |---|---|---|
-| Atomic CAS, `If-Match`, request-hash idempotency, and workspace mutation commit (`TradingRoomService` + `PostgresTradingRoomStore`) | `SPECIFIED` (ready for WP-8 / WP-3 backend implementation immediately) | None — self-contained under existing `trading_room` owner |
-| Library relational schema, keys, access predicates, REST API, sanitization, export/import envelope (`agora.library.package.v1`), recipient binding, revocation, and Doc 06 §10 writer budgets | `SPECIFIED` (ready for WP-8 Persistence and WP-8 Library UI immediately against `WidgetSpec 2.0` / `ChartSpec 1.0` / `widget_registry.v1` + `trading_room_workspace_v1_7.schema.json`) | **Contract-only subset for v2 payloads:** exact wire fields for `WidgetSpec 2.1`, `ChartSpec 2.0`, and `widget_registry.v2` plugin descriptors come from `AGORA-VIZ-SD-SCHEMA-REGISTRY-20261207` (WP-0/WP-2); exact Factor Rule series pin fields and allowlisted `data_source_id` map come from `AGORA-VIZ-SD-DATA-FACTOR-20261207` (WP-0/WP-1/WP-4). Library `dependency_lock` envelope and validator dispatch by `canonical_schema_id` and `registry_version` are frozen here so WP-8 does not block on those streams. |
-| `get_strategy_workspace` GET alias inventory and `TEMP_COMPAT` exit trigger | `SPECIFIED` | Coordinated cleanup PR across `pantheon` (Backend Integrator) and `execute-plans` (Frontend Integrator) before WP-8 closes |
+| Atomic CAS, `If-Match`, request-hash idempotency and Workspace mutation | One transaction through `WorkspaceRevisionPort` and a shared UoW, preserving the existing Workspace operation and API | Existing atomic helpers are reusable source groundwork. The port and shared-connection adapter, normalized receipt persistence and real PostgreSQL crash/concurrency evidence are still required |
+| Library relational schema, access predicates, API, export/import, recipient binding and budgets | `PostgresLibraryRepository` owns normalized Library tables in the same database/schema; `LibraryService` owns the existing operations | Repository/migration task follows the seam contract in document 08. Existing `library-v1` JSONB storage is not accepted as this target |
+| Schema/Registry/data contracts | Library dispatches on pinned schema and Registry versions; the package/API version remains `agora.library.package.v1` / `agora.library.v1` | Schema Freeze owns checksum and ChartSpec 2.1 `params` (historical 2.0 `args` reader); Data/Factor Freeze owns semantic-source resolution, series and PIT. Successor fixtures depend on their merged contract PR |
+| Plugin activation and revocation | D1 is governance; Registry descriptor validators are reusable groundwork, not an executable D1 pipeline | WP-7 implements proposal/review traceability, reviewed artifact/allowlist CI, host lifecycle and revocation through existing delivery systems. Library consumes those authorities |
+| Alias A removal | Canonical Alias B remains the one strategy-path read operation | Document 08's **Alias retirement wiring PR**, accountable to WP-8 Backend Workspace lifecycle, `depends_on` actual FE caller-migration tasks; prerequisite for overall acceptance |
 
 ---
 
@@ -41,7 +46,7 @@
 
 ### 1.1 Deployed vs Test Backend Truth and Single Selected Atomic Model (SD §14.4)
 
-Verified source configuration across deployment manifests:
+The original freeze inspected the following source configuration. Its line numbers belong to the historical baseline; the correction confirms the factory/compose distinction, not the live hosted environment:
 
 | Surface | Verified Source Path & Line | Configured Backend |
 |---|---|---|
@@ -53,38 +58,41 @@ Verified source configuration across deployment manifests:
 
 > **Evidence boundary:** Compose declarations prove target configuration in source; hosted runtime durability proof remains a separate delivery gate.
 
-#### Selected Atomic Persistence Architecture (ONE Decision — Zero Unresolved Alternatives)
+#### Current implementation and selected corrected architecture
 
-**Chosen design: Single-Database PostgreSQL ACID Transaction (`PostgresTradingRoomStore`) + Equivalent Copy-on-Write `RLock` Transaction (`TradingRoomStore`).**
+At `ead9b7c...`, `store.py:PostgresTradingRoomStore` has two state IDs in `trading_room_store_state`: `trading-room-v1` for Workspace state and a separate **global `library-v1` JSONB value**. `_call` avoids the Workspace lock for Library-only operations but reads/rewrites the Library value as a whole. `library_service.py:LibraryService.__init__` receives the whole `TradingRoomService` and assigns `self.store = trading_room_service.store`; `search_library` scans dictionary rows. `library_store.py` already has atomic Workspace/Library commits and request-hash replay. Those improvements must be preserved; normalization remains missing. The source also stores separate `libprev_*` preview records in `LibraryStoreMixin._lib_previews` (`LibraryService._preview_row` / `_put_preview`) rather than canonical Workspace proposals. `create_trading_room_router` accepts `library_entitlement_fn=None`, and `agora/router.py` does not inject it at this pin; `_allowed_sources` returning `None` currently makes missing-source checks pass. These are required correction inputs, not authorized alternate lifecycles or entitlement proof. The source's 512 MiB ceiling is checked **per tenant**, so several tenants can exceed the one global value's capacity. It is neither a global encoded-size guard nor acceptance of the 64 GiB design.
 
-No pending/reconciliation state machine or background reconciliation scheduler is selected or permitted, because **both** the existing workspace state (`"agora"."trading_room_store_state"`, `state_id = 'trading-room-v1'`) **and** the new normalized Library/idempotency tables (`"agora"."trading_room_idempotency"` and `"agora"."library_*"`) reside in the **exact same PostgreSQL database (`AGORA_TRADING_ROOM_STORE_DSN`) and schema (`AGORA_TRADING_ROOM_STORE_SCHEMA`, default `agora`)**, owned by `PostgresTradingRoomStore`.
+**Selected deployed design: normalized `PostgresLibraryRepository` + narrow `WorkspaceRevisionPort` + one PostgreSQL unit of work, inside the existing BFF process and `agora` schema.** Memory tests use equivalent transaction/rollback ports. A new deployed service, a second Library application implementation and a second Workspace writer are not part of this change.
 
-1. **PostgreSQL adapter (`PostgresTradingRoomStore`):**
-   - Every logical mutation opens **one** `psycopg` connection/transaction (`with self._connect() as conn:`) and commits or rolls back ALL participating writes atomically.
-   - **Deterministic lock acquisition order (deadlock-free):**
-     1. `"agora"."trading_room_idempotency"` — `SELECT ... FOR UPDATE` / `INSERT ... ON CONFLICT DO NOTHING` on the composite primary key `(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)` to serialize duplicate concurrent retries.
-     2. `"agora"."library_quota_usage"` — `SELECT ... FOR UPDATE` on `scope_key` (`tenant:<tenant_id>` then `user:<tenant_id>:<user_id>`) when the operation is a Library mutation, reserving mutation count and aggregate byte headroom before any write.
-     3. `"agora"."trading_room_store_state"` — `SELECT payload FROM "agora"."trading_room_store_state" WHERE state_id = 'trading-room-v1' FOR UPDATE` whenever workspace, workspace version, proposal, or revision decision state participates in the mutation. Library-only mutations (e.g., collection edit, draft save, grant update, search-only update) do **not** lock `trading_room_store_state`.
-     4. `"agora"."library_assets"` — `SELECT ... FOR UPDATE` ordered by `asset_id ASC`.
-     5. `"agora"."library_releases"` — `SELECT ... FOR UPDATE` ordered by `release_id ASC`.
-     6. `"agora"."library_installations"` — `SELECT ... FOR UPDATE` ordered by `installation_id ASC`.
-     7. Remaining writes (`library_asset_revisions`, `library_access_grants`, `library_collections`, `library_search_index`, `library_audit_events`, and `UPDATE trading_room_store_state` if workspace changed) followed by writing the final `(response_status, response_etag, response_body)` into `"agora"."trading_room_idempotency"`, then single `COMMIT`.
-   - **Why Library tables are normalized relational tables instead of inside the `trading-room-v1` JSONB blob:** Doc 06 §10 specifies up to 10,000 tenant releases, 260,000 search rows (~508 MiB), 32 MiB/user retained payload, and a 64 GiB aggregate tenant cap. Storing Library state inside the single `trading_room_store_state` JSONB row would hit PostgreSQL's 1 GiB field limit, cause full-blob rewrites on every read/write, and break bounded search projection and retention. Normalized `"agora"."library_*"` tables inside the same Postgres schema solve scale while retaining single-transaction ACID atomicity with `trading_room_store_state`.
+- `LibraryService` remains the single operation owner. Inject the Library repository, Workspace revision port, shared unit-of-work factory and existing identity/Registry policy interfaces. Remove the whole-`TradingRoomService`/`.store` dependency. The repository neither subclasses nor mixes into `TradingRoomStore` and cannot access its full domain state.
+- `PostgresLibraryRepository` reads and writes normalized `agora.library_*` tables and shared `agora.trading_room_idempotency` receipts. Search runs bounded indexed SQL with authorization predicates before pagination/counts/projection; it does not hydrate all tenant assets into Python.
+- `WorkspaceRevisionPort` wraps the existing canonical Workspace preview/revision operation. Its legacy PostgreSQL adapter can still lock/update `trading-room-v1`; only that adapter understands this storage detail. Library-only reads/mutations never acquire the global Workspace lock. Moving directories alone does not satisfy these dependency boundaries.
+- `LibraryService` opens one shared UoW. The repository and Workspace adapter receive **the same connection and transaction**; neither opens a nested independent connection nor commits early. Workspace CAS/version/proposal/decision, Library pins/quotas/search/local audit and the completed idempotency receipt commit or roll back together. API paths and response semantics in §3 stay unchanged.
+- No durable pending/apply state machine is selected. A failure before commit produces no receipt or active installation; a lost response after commit is recovered by replay. If external audit delivery needs a durable effect, append a bounded effect to the **existing outbox on the same connection**, then use that outbox's established delivery owner and retention manifest. There is no new reconciliation or polling scheduler.
 
-2. **In-memory adapter (`TradingRoomStore`):**
-   - Retains the exact same public store contract for unit tests and `"off"` mode.
-   - Adds `self._lock = threading.RLock()` and an internal `_atomic_transaction()` context manager that snapshots affected collections before applying the mutation and restores the snapshot on any exception before re-raising.
-   - Enforces the exact same CAS checks, idempotency request-hash/replay rules, quota checks, and cross-tenant guards as `PostgresTradingRoomStore`.
+**Deterministic lock order, required for every participating writer:**
 
-### 1.2 Closure of All Five Doc 07 §4 `TARGET_GAP` Items
+1. Acquire a transaction-scoped advisory lock for `(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)`, then look up the completed receipt. Derive the lock key from the first 8 bytes of SHA-256 of the UTF-8 canonical JSON array of those five strings, interpreted as a signed big-endian 64-bit integer. Hash collisions only serialize unrelated operations; receipt identity always uses the full composite primary key. This serializes absent keys without a durable placeholder receipt. Authenticate and reauthorize the receipt/resource scope before returning any replay. Matching committed hashes reconstruct the immutable response under §1.6 before quota reservation or Workspace CAS; different hashes fail. A replay may fail current read/export authorization, but must never rerun the committed mutation.
+2. Lock/create `library_quota_usage` rows in `tenant:<tenant_id>` then `user:<tenant_id>:<user_id>` order for a Library mutation, followed by any additional affected principals in stable key order. Reserve quota before committing any change.
+3. If the operation changes Workspace/revision/proposal state, the Workspace adapter locks its authoritative record and verifies CAS. With the current adapter this is `trading-room-v1 FOR UPDATE`. Library-only operations skip this step.
+4. Lock `library_assets` by `asset_id ASC`, then `library_releases` by `release_id ASC`, then `library_installations` by `installation_id ASC`. Grants, revision and search mutations take their parent asset/release lock; row sets are sorted. Do not reacquire an earlier-class lock from a later callback.
+5. Recheck authenticated scope, current grants/publication/revocation and all preconditions under those locks; apply normalized writes and the canonical Workspace mutation, local audit and any existing-outbox effect. Insert the **completed** receipt with exact status/ETag and the §1.6 inline body or immutable descriptor/ref protection, then commit once.
+
+Lock-order checks and two-tenant/concurrent install/revoke tests must demonstrate bounded contention and deadlock handling; the document itself does not prove deadlock freedom. Transaction retry is bounded and uses the same operation identity. This ordering does not require normalizing unrelated Workspace storage in the Library change.
+
+The test-only memory repository and Workspace adapter implement the same ports under one shared `RLock` and one rollback snapshot of the affected collections. CAS, hash/replay, scope, quota and rollback outcomes must match PostgreSQL. Passing memory tests cannot establish deployed persistence or scale.
+
+### 1.2 Historical Gap Ledger and Corrected Target Obligations
+
+The defect column is explicitly the original `d541fac0b7` inspection. At the correction baseline, atomic helpers, Library routes and models exist (§1.1); the rows below retain their required semantics and are not claims that all five original defects remain absent or that normalized persistence is implemented.
 
 | Doc 07 §4 Gap | Verified Baseline Defect (`d541fac0b7`) | Frozen Target Contract (`SPECIFIED`) |
 |---|---|---|
 | **Gap 1: Pre-read ETag check & unguarded `upsert_workspace`** | `service.py:422` (`require_workspace_etag`) validates a previously loaded workspace snapshot; `store.py:480` (`upsert_workspace`) accepts no expected version/ETag argument. Concurrent writers can overwrite each other. | Move authoritative CAS **inside** the `FOR UPDATE` / `RLock` transaction via `store.commit_workspace_mutation(...)` accepting `expected_workspace_etag: Optional[str]`, `expected_dashboard_version: Optional[int]`, and `create_if_absent: bool`. Keep `require_workspace_etag` only as a fast pre-check for `428 missing_if_match` syntax; the store transaction is the sole concurrency gate and raises `WorkspaceConflictError` (`412 PRECONDITION_FAILED`) on mismatch. |
 | **Gap 2: Non-atomic multi-call `persist_workspace_with_version`** | `service.py:480` calls `store.upsert_workspace(...)` then `store.record_workspace_version(...)` in two separate `PostgresTradingRoomStore._call` transactions; `accept_workspace_proposal` (`service.py:2116-2161`) and `accept_widget_revision_proposal` (`service.py:2776-2820`) execute 4 separate `_call` transactions (workspace, version, proposal status, revision decision log). | Replace multi-call sequences with single-transaction store operations: `commit_workspace_mutation(...)`, `commit_workspace_proposal_acceptance(...)`, `commit_widget_revision_acceptance(...)`, `commit_workspace_rollback(...)`, `commit_proposal_rejection(...)`, and `commit_library_install_apply(...)` / `commit_library_uninstall_apply(...)`. Every workspace write + `TradingRoomDashboardVersion` creation + proposal status transition + `workspace_revision_decisions` entry + Library installation/audit/search update + idempotency receipt commits in **one** transaction. `persist_workspace_with_version` delegates to `commit_workspace_mutation` and stops issuing separate `upsert_workspace` + `record_workspace_version` calls. |
-| **Gap 3: Boolean early `check_idempotency` without hash/replay** | `service.py:313` calls `store.check_and_record_idempotency_key` *before* validation/CAS/write and stores only `Dict[str, bool]`, returning `409 IDEMPOTENCY_CONFLICT` even on legitimate network retries of identical requests and permanently poisoning keys after 4xx validation errors. | Replace with `"agora"."trading_room_idempotency"` (and mirrored dict on `TradingRoomStore`). Composite key: `(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)`. Canonical request hash: `request_sha256 = sha256(canonical_json({"method", "normalized_path", "if_match", "body"}))` using `sort_keys=True, separators=(",", ":"), ensure_ascii=False`. Pre-commit validation/auth/CAS/4xx/5xx failures roll back and write **no** receipt. Committed mutations persist `(request_sha256, response_status, response_etag, response_body)` atomically in the same transaction. Retry with same key + same `request_sha256` replays exact persisted status/ETag/body with header `Idempotency-Replayed: true` and **0** new versions, **0** new audit rows, and **0** quota decrement. Same key + different `request_sha256` returns `409 IDEMPOTENCY_CONFLICT` (`detail_type: "idempotency_payload_mismatch"`). |
+| **Gap 3: Boolean early `check_idempotency` without hash/replay** | `service.py:313` calls `store.check_and_record_idempotency_key` *before* validation/CAS/write and stores only `Dict[str, bool]`, returning `409 IDEMPOTENCY_CONFLICT` even on legitimate network retries of identical requests and permanently poisoning keys after 4xx validation errors. | Replace with `"agora"."trading_room_idempotency"` (and mirrored dict on `TradingRoomStore`). Composite key: `(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)`. Canonical request hash: `request_sha256 = sha256(canonical_json({"method", "normalized_path", "if_match", "body"}))` using `sort_keys=True, separators=(",", ":"), ensure_ascii=False`. Pre-commit validation/auth/CAS/4xx/5xx failures roll back and write **no** receipt. Committed mutations persist `(request_sha256, response_status, response_etag, inline_body_or_immutable_descriptor)` atomically in the same transaction, using §1.6 for large responses. Retry with same key + same `request_sha256` replays exact persisted status/ETag/body with header `Idempotency-Replayed: true` and **0** new versions, **0** new audit rows, and **0** quota decrement. Same key + different `request_sha256` returns `409 IDEMPOTENCY_CONFLICT` (`detail_type: "idempotency_payload_mismatch"`). |
 | **Gap 4: Missing `If-Match` on `accept_workspace_proposal`** | `routes/workspaces.py:135` (`accept_workspace_proposal`), `service.py:2048`, and `execute-plans/src/lib/bff-v1/agora/tradingRoom.ts:1277` (`acceptTradingRoomWorkspaceProposalWithMeta`) have no `If-Match` parameter, unlike `accept_widget_revision_proposal` and `rollback_workspace_version`. | Add `if_match: Optional[str] = Header(default=None, alias="If-Match")` to `routes/workspaces.py:accept_workspace_proposal` and `service.py:accept_workspace_proposal`; extend `execute-plans/src/lib/bff-v1/agora/tradingRoom.ts:acceptTradingRoomWorkspaceProposalWithMeta` to accept `TradingRoomWorkspaceMutationOptions` (`ifMatch`, `idempotencyKey`) via `mutationHeaders(options)`. See §1.3 for exact Create vs Replace rules. |
-| **Gap 5: Missing Library persistence owner, schema, and migration** | No Library tables, models, access predicates, or routes exist at `d541fac0b7`. | Closed in §§2–5 below under existing `services/control-plane/bff/agora/trading_room/` owner (`PostgresTradingRoomStore` + exclusive `library_*.py` modules + `routes/library.py`), sharing the same `agora` Postgres schema and single-transaction boundary. |
+| **Gap 5: Missing Library persistence owner, schema, and migration** | No Library tables, models, access predicates, or routes exist at `d541fac0b7`. | Corrected by the normalized `PostgresLibraryRepository`, migration/backfill and shared UoW/Workspace revision port specified in §§1–5. Existing routes and `LibraryService` are retained; the `library-v1` JSONB branch is retired. This is the required target, not implementation closure. |
 
 ### 1.3 `If-Match` Contract on `accept_workspace_proposal` (Create vs Replace)
 
@@ -114,18 +122,41 @@ No pending/reconciliation state machine or background reconciliation scheduler i
 
 ### 1.4 Crash-Point, Retry, and Concurrency Proof Matrix
 
-| Scenario | Exact Behavior (Both `PostgresTradingRoomStore` and `TradingRoomStore`) | Observable HTTP / State Outcome |
+| Scenario | Exact Behavior (Shared PostgreSQL UoW and Equivalent Memory Ports) | Observable HTTP / State Outcome |
 |---|---|---|
 | **Crash before `COMMIT`** (validation, serialization, or DB error mid-transaction) | Transaction rolls back completely. Zero workspace, version, proposal, decision, Library, audit, or idempotency rows written. | `500 INTERNAL_ERROR` (or 4xx on validation); workspace remains at `vN`; client retries cleanly with same `Idempotency-Key`. |
-| **Crash after `COMMIT` before HTTP response reaches client** | All mutations AND the `(request_sha256, response_status, response_etag, response_body)` idempotency row are durably committed. | Client retries with same `Idempotency-Key` and identical payload → `200`/`201` with exact original `ETag` & body + `Idempotency-Replayed: true`; **0** duplicate versions, installations, or audit rows. |
-| **Concurrent retry with same `Idempotency-Key` & identical payload** | Request 2 blocks on idempotency PK lock / `RLock` until Request 1 commits, then reads committed receipt. | Request 1 executes once; Request 2 receives exact replay (`Idempotency-Replayed: true`). |
+| **Crash after `COMMIT` before HTTP response reaches client** | All mutations, immutable replay refs/payloads and the completed idempotency row are durably committed; current authorization and the persisted shape/hash determine replay. | Client retries with same `Idempotency-Key` and identical payload → `200`/`201` with exact original `ETag` & body + `Idempotency-Replayed: true`; **0** duplicate versions, installations, or audit rows. |
+| **Concurrent retry with same `Idempotency-Key` & identical payload** | Request 2 blocks on the transaction-scoped idempotency advisory lock / shared `RLock` until Request 1 commits, then reads the committed receipt by its full primary key. | Request 1 executes once; Request 2 receives exact replay (`Idempotency-Replayed: true`). |
 | **Reuse of `Idempotency-Key` with different payload or `If-Match`** | `request_sha256` differs from committed receipt for `(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)`. | `409 IDEMPOTENCY_CONFLICT` (`detail_type: "idempotency_payload_mismatch"`, `retryable: false`). |
 | **Two concurrent workspace edits with same `If-Match` (different keys)** | Transaction 1 acquires `FOR UPDATE` on `trading_room_store_state`, verifies CAS, commits `v(N+1)`. Transaction 2 acquires lock, observes `v(N+1) != vN` / ETag mismatch, rolls back. | Request 1 → `200`; Request 2 → `412 PRECONDITION_FAILED` (`workspace_etag_mismatch`) with latest ETag and version. |
 | **Two concurrent initial-create accepts (`If-Match: "tr-workspace:none"`)** | Transaction 1 creates `v1` for `(tenant_id, user_id, strategy_id)` and commits. Transaction 2 observes existing workspace inside `FOR UPDATE` and rolls back. | Request 1 → `200` (`v1`); Request 2 → `412 PRECONDITION_FAILED` (`workspace_already_exists`). |
 | **Validation/auth/CAS failure on first attempt with `Idempotency-Key: K`** | Transaction aborts before writing idempotency receipt. | `400`/`403`/`412`/`422`; key `K` is NOT poisoned and no receipt row is consumed. |
 | **Cross-tenant or cross-user workspace mutation attempt** | Authenticated scope from `resolve_canonical_agora_scope(identity)` checked inside transaction before any mutation. | Workspace routes → `403 FORBIDDEN` (`cross_user_workspace_access_forbidden`); Library private routes → `404 RESOURCE_NOT_FOUND` (masked); 0 writes. |
 
-### 1.5 Frozen Atomic Store & Service Method Signatures (`store.py` / `service.py` Patch Request for Backend Integrator)
+### 1.5 Atomic Operation Ports and Shared Unit of Work
+
+These are target internal interfaces, published by the seam task before dependent repository/wiring PRs. Keep existing public Workspace service/API signatures and route behavior; internal adapters may change. The existing Workspace mutation implementation remains the only writer. Library orchestration calls it through a narrow port, never by taking the entire service/store object.
+
+```python
+class LibraryUnitOfWork(Protocol):
+    connection: Connection  # one connection; repositories must not commit or replace it
+    library: LibraryRepository
+    workspace_revisions: WorkspaceRevisionPort
+    def __enter__(self) -> "LibraryUnitOfWork": ...
+    def __exit__(self, exc_type, exc, tb) -> None: ...  # commit once or rollback everything
+
+class WorkspaceRevisionPort(Protocol):
+    def preview(self, *, tx: LibraryUnitOfWork, scope: AuthenticatedScope, request: WorkspacePreviewRequest) -> WorkspacePreview: ...
+    def commit_workspace_mutation(self, *, tx: LibraryUnitOfWork, request: WorkspaceMutationRequest) -> AtomicCommitResult: ...
+
+class LibraryRepository(Protocol):
+    # Implemented by independent PostgresLibraryRepository / MemoryLibraryRepository.
+    def search(self, *, tx: LibraryUnitOfWork, scope: AuthenticatedScope, query: LibrarySearchQuery) -> LibrarySearchPage: ...
+    def lock_release(self, *, tx: LibraryUnitOfWork, scope: AuthenticatedScope, release_id: str) -> LibraryRelease: ...
+    def write_installation(self, *, tx: LibraryUnitOfWork, installation: LibraryInstallation) -> None: ...
+```
+
+`WorkspaceMutationRequest` carries the existing mutation arguments below. Other Library repository methods mirror the existing §3 operations and must use the same transaction/access contract; this sketch is not a new generic CRUD API. The seam PR must publish concrete types and runnable adapter fixtures before downstream writers consume it.
 
 ```python
 @dataclass(frozen=True)
@@ -151,27 +182,29 @@ class WorkspaceCasConflictError(Exception):
 class IdempotencyPayloadMismatchError(Exception):
     def __init__(self, *, operation_id: str, idempotency_key: str) -> None: ...
 
-# New single-transaction methods on TradingRoomStore & PostgresTradingRoomStore:
-def commit_workspace_mutation(
-    self,
-    *,
-    tenant_id: str,
-    user_id: str,
-    workspace_id: Optional[str],
-    expected_etag: Optional[str],
-    expected_dashboard_version: Optional[int],
-    create_if_absent: bool,
-    strategy_id_for_create: Optional[str],
-    idempotency: Optional[IdempotencyContext],
-    mutate_fn: Callable[[Optional[Dict[str, Any]]], Tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]], int, Dict[str, Any]]],
-    # mutate_fn(current_workspace) -> (next_workspace, version_kwargs, proposal_update, decision_entry, http_status, response_body)
-) -> AtomicCommitResult: ...
+# Internal request for the one WorkspaceRevisionPort.commit_workspace_mutation method.
+# Public Workspace APIs retain their existing fields; the adapter maps them once.
+@dataclass(frozen=True)
+class WorkspaceMutationRequest:
+    tenant_id: str
+    user_id: str
+    workspace_id: Optional[str]
+    expected_etag: Optional[str]
+    expected_dashboard_version: Optional[int]
+    create_if_absent: bool
+    strategy_id_for_create: Optional[str]
+    idempotency: Optional[IdempotencyContext]
+    mutate_fn: Callable[[Optional[Dict[str, Any]]], Tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]], int, Dict[str, Any]]]
+    # mutate_fn(current_workspace) -> (next_workspace, version_kwargs,
+    # proposal_update, decision_entry, http_status, response_body)
 
+# Existing Workspace rejection operation also joins the same transaction adapter:
 def commit_proposal_rejection(
     self,
     *,
     tenant_id: str,
     user_id: str,
+    tx: LibraryUnitOfWork,
     proposal_kind: Literal["workspace_proposal", "widget_revision_proposal"],
     proposal_id: str,
     reason: str,
@@ -181,9 +214,26 @@ def commit_proposal_rejection(
 ```
 
 - `mutate_fn` runs **inside** the `FOR UPDATE` / `RLock` transaction on the freshly loaded authoritative workspace record so derived fields (`dashboardVersion`, `_touch_workspace`, `beforeSpec` hash verification, and ETag) are computed against live locked state, never against a stale pre-read snapshot.
-- Library installation/upgrade/rollback/uninstall calls `store.commit_library_workspace_operation(...)` which executes **both** `library_*` checks/writes (rechecking `publication_state == 'published'`, `revocation_state`, quota reservation, installation pin upsert, audit, search projection) **and** the workspace CAS + version + proposal + decision writes inside that **single** transaction!
+- Preserve the current `commit_library_workspace_operation` atomic semantics while moving Library orchestration behind the `LibraryService` UoW and the narrow ports. Library publication/revocation/quota checks and normalized pin/audit/search writes participate in the same transaction as the existing Workspace CAS/version/proposal/decision operation. Retire the old mixin/global-JSONB implementation after callers switch; do not retain two authoritative apply paths.
 
 ---
+
+### 1.6 Exact replay with bounded receipts and immutable payload references
+
+The **4 KiB receipt budget is not a 4 KiB limit on the public response**. A Library export can be 256 KiB and a Workspace response can reference a larger retained immutable version. The current `_record_receipt` truncates large bodies to `_ref`, while `LibraryService.render_result` may call `get_asset` / `_build_package` on current state. That source behavior is not exact replay and must be replaced; a retry after a later edit must not return a different payload, timestamp or ETag.
+
+| Internal receipt mode | Persisted content | Replay rule |
+|---|---|---|
+| `inline` | Original small body plus status/ETag, shape/serializer identity, body SHA-256 and byte count within the 4 KiB logical receipt budget | Return the original serialized body after current authorization |
+| `immutable_refs` | Closed `agora.idempotency-replay.v1` descriptor within that same 4 KiB budget | Resolve exact immutable refs, assemble the versioned response and verify its byte count/hash before returning original status/ETag/body |
+
+The descriptor fixes `descriptor_version`, `response_shape_id`, `serializer_version`, `body_sha256` (raw lowercase 64-hex), `body_bytes`, the original operation's bounded frozen envelope fields and at most **8** typed immutable references. Each ref has an allowed kind (`library_revision`, `workspace_version`, or `receipt_payload`), exact identity/version and digest. `response_shape_id` selects only the closed generated response of an existing §3/Workspace operation; no generic template, arbitrary JSONPath, expression or serializer plugin is accepted. The canonical response serializer is versioned UTF-8 JSON (`sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=False`, finite numbers only). Persist original `exported_at`, response metadata and other nondeterministic fields. Never substitute a new clock value, latest revision, current installation status or mutable release listing. This is internal receipt storage, not another public response format.
+
+When existing immutable owner versions and bounded frozen fields suffice, reference them without another payload copy. Otherwise persist **at most one** immutable `trading_room_idempotency_payloads` artifact of at most **256 KiB** for that receipt, in the same database/schema/UoW. It is a frozen response fragment/package of the shared receipt owner, not another Library definition/store or external object-storage service. Larger Workspace content is referenced through its existing immutable version; fail admission before commit if the closed response cannot be represented within the bounded descriptor/artifact and existing owner response limits.
+
+Before commit, construct the emitted body through this same replayer, verify its shape/byte count/hash, reserve retention bytes, persist artifact/ref protection and receipt, then commit the business effect once. Replay first authenticates and reauthorizes receipt/resource/export scope; loss of access returns the normal masked/denied result with no mutation. Otherwise replay performs **zero** new quota/audit/artifact writes and skips fresh Workspace CAS. Missing/hash-mismatched immutable data is an integrity failure, never permission to re-execute the mutation or fetch mutable latest state.
+
+Protect referenced artifacts, exact Workspace/Library versions and the serializer/shape implementation until the last referring receipt's **7-day expiry**. Existing bounded cleanup removes expired receipts first, then unreferenced replay payloads; normal draft/release/Workspace cleanup honors those references. New replay payloads share the existing **32 MiB/user retained payload** and **64 GiB/tenant aggregate** budgets, counting unique bytes once. The artifact bytes, descriptor bytes, any newly retained canonical-version bytes and measured database/index overhead are all reserved before commit; existing already-accounted bytes are not counted twice. A mutation needing a new replay payload consumes the existing **20 payload-writing operations/user/day** allowance as well as the 200 total mutation allowance. At most one new payload per receipt and 1,400 retained receipts means at most 1,400 retained payload artifacts/user, subject to the stricter shared byte cap. Historical legacy receipts without recoverable original bytes are migration defects, not fixtures to silently rewrite.
 
 ## 2. Frozen Library Data Model, Normalized PostgreSQL Schema, Keys, Indexes, and Access Predicates
 
@@ -192,19 +242,34 @@ def commit_proposal_rejection(
 | Logical Object | Canonical Authority (Reused — Never Duplicated) | Library Table / Responsibility |
 |---|---|---|
 | Widget definition & renderer/data/interaction allowlists | A3 Canonical Registry (`services/control-plane/specs/agora/widget_registry.v1.json`, successor `widget_registry.v2` via WP-2) | Read-only reference via `(widget_type, registry_version, registry_checksum)`; Library never defines or weakens allowlists |
-| Widget configuration | `WidgetSpecV2` (`https://pantheon/agora/widget_spec/v2`, successor `2.1`) / `TradingRoomWidgetSpec` | `agora.library_asset_revisions.canonical_payload` stores immutable validated snapshot + `content_sha256` |
-| Workspace template | `DashboardRecipeV2` (`https://pantheon/agora/dashboard_recipe/v2`) / `TradingRoomViewSpec[]` with declared `parameter_slots` | `agora.library_asset_revisions.canonical_payload` stores sanitized recipe/views + slots; active workspaces remain solely in `trading_room_store_state` |
-| Asset identity & private draft pointer | Agora Trading Room owner | `agora.library_assets` (stable `asset_id`, kind, visibility, owner, status) |
-| Immutable publication release | Agora Trading Room owner | `agora.library_releases` (monotonic `release_number`, SemVer `release_version`, sanitized `revision_id` FK, `dependency_lock`, `publication_state`) |
-| Explicit sharing grants | Agora Trading Room owner | `agora.library_access_grants` (tenant-scoped user/role/group grants) |
-| Personal collection & update-following preference | Agora Trading Room owner | `agora.library_collections` (bookmarks, personal folders/tags, `follow_updates` boolean — never copies payload or grants access) |
-| Installed pin & workspace binding | Agora Trading Room owner | `agora.library_installations` (exact pinned `release_id`, `dependency_lock`, `recipient_bindings`, `workspace_id`, `workspace_version_id`) |
-| Authorized search projection | Agora Trading Room owner | `agora.library_search_index` (bounded 2 KiB rows, zero per-recipient duplication of shared releases) |
-| Shared idempotency & audit & quotas | Agora Trading Room owner | `agora.trading_room_idempotency`, `agora.library_audit_events`, `agora.library_quota_usage` |
+| Widget configuration | Published WidgetSpec 2.0 / 2.1 readers and Workspace projection; new-write target **WidgetSpec 2.2 + ChartSpec 2.1** from Schema Freeze | `agora.library_asset_revisions.canonical_payload` stores immutable validated snapshot + `content_sha256` |
+| Workspace template | `DashboardRecipeV2` (`https://pantheon/agora/dashboard_recipe/v2`) / `TradingRoomViewSpec[]` with declared `parameter_slots` | `agora.library_asset_revisions.canonical_payload` stores sanitized recipe/views + slots; active workspaces remain solely under the existing Workspace revision authority, accessed through its port |
+| Asset identity & private draft pointer | Existing Library application owner / independent normalized repository | `agora.library_assets` (stable `asset_id`, kind, visibility, owner, status) |
+| Immutable publication release | Existing Library application owner / independent normalized repository | `agora.library_releases` (monotonic `release_number`, SemVer `release_version`, sanitized `revision_id` FK, `dependency_lock`, `publication_state`) |
+| Explicit sharing grants | Existing Library application owner / independent normalized repository | `agora.library_access_grants` (tenant-scoped user/role/group grants) |
+| Personal collection & update-following preference | Existing Library application owner / independent normalized repository | `agora.library_collections` (bookmarks, personal folders/tags, `follow_updates` boolean — never copies payload or grants access) |
+| Installed pin & workspace binding | Existing Library application owner / independent normalized repository | `agora.library_installations` (exact pinned `release_id`, `dependency_lock`, `recipient_bindings`, `workspace_id`, `workspace_version_id`) |
+| Authorized search projection | Existing Library application owner / independent normalized repository | `agora.library_search_index` (bounded 2 KiB rows, zero per-recipient duplication of shared releases) |
+| Shared idempotency & audit & quotas | Existing Library application owner / independent normalized repository | `agora.trading_room_idempotency`, `agora.library_audit_events`, `agora.library_quota_usage` |
 
 ### 2.2 Exact Relational Schema in `"agora"` Schema (DDL-Grade Contract)
 
-All tables are created in `"${AGORA_TRADING_ROOM_STORE_SCHEMA}"` (default `"agora"`), bootstrapped idempotently by `PostgresTradingRoomStore._bootstrap()` delegating to `library_store.bootstrap_library_schema(conn, schema)` and tracked by `services/control-plane/bff/agora/trading_room/migrations/001_agora_library_and_idempotency.sql`.
+All tables are in `"${AGORA_TRADING_ROOM_STORE_SCHEMA}"` (default `"agora"`) on `AGORA_TRADING_ROOM_STORE_DSN`, accessed by the independent `PostgresLibraryRepository`. The **target** versioned migration is `services/control-plane/bff/agora/trading_room/migrations/001_agora_library_and_idempotency.sql`; it does not exist at the correction baseline. It must be delivered with migration/backfill verification, not described as already applied or hidden inside `PostgresTradingRoomStore._bootstrap()`.
+
+Reuse the existing release migration contract: versioned SQL, exact migration bytes/digest in `migration-spec.json`, and live catalog readback (`scripts/deploy/prod_preflight.py` and `deploy/staging/pantheon-staging-collect-gates`). Those tools explicitly do not establish a pre-existing `schema_migrations` ledger. Any added migration bookkeeping needs an explicit, compatible migration-owner change; do not invent evidence that a runner/ledger already exists.
+
+**Required migration/cutover sequence:**
+
+1. Create and verify normalized tables, constraints and indexes from the versioned SQL. Keep current Library API behavior during preparation.
+2. Run a bounded, restartable backfill under the existing migration/deployment owner. Capture **both** `trading-room-v1` and `library-v1` with their source digests. `LibraryStoreMixin._rcpt` selects `_lib_receipts` in `library-v1` for Library-only operations and `_idempotency_receipts` in `trading-room-v1` for Workspace/cross-domain operations. Migrate both sets of non-expired receipts to one normalized authority, preserving full scoped key, request hash/algorithm, status/ETag/result, original timestamps/expiry and immutable replay refs. Identical duplicate keys deduplicate only after exact verification; conflicting hashes/results block cutover. A committed install receipt must not disappear merely because it is absent from `library-v1`.
+3. Migrate assets/revisions/releases/grants/collections/installations/audit without changing public IDs or pins. Convert live source `libprev_*` objects from `_lib_previews` to canonical Workspace/Widget proposals via `WorkspaceRevisionPort` on the migration UoW, preserving base ETags, bindings, expiry, original operation IDs and bounded old-ID mapping in existing proposal metadata. No second preview table/lifecycle remains. Rebuild authorized search/quotas and retain revocation tombstones. Reconstruct legacy replay payloads only from recoverable original immutable records, never today's asset/export. Unrecoverable `_truncated` results block a claim of replay-equivalent cutover and require an explicit existing-owner migration/retirement disposition; never discard their keys and rerun a committed effect.
+4. At final cutover, gate **all affected Workspace and Library mutation writers**, including proposals/previews and receipt cleanup, through the existing deployment operation; fence incompatible old BFF instances before resuming writes. Acquire legacy rows in their existing order: **`trading-room-v1 FOR UPDATE` first, then `library-v1 FOR UPDATE`**. Reconcile final digests and both receipt sets; validate tenant-scoped counts/keys/content/lock hashes, canonical proposal refs, ACL queries, quotas and exact replay of Library-only, Workspace-only and already-committed install operations. Atomically switch shared receipt authority and Library persistence so no new commit lands in an omitted old dictionary. This gated maintenance order applies to the legacy snapshot; ordinary normalized operations retain §1.1 order.
+5. Before writes resume, failure leaves the old writer authoritative and rolls back cutover. After normalized writes resume, rollback requires a tested reverse migration or restore/replay plan covering **both** Workspace and Library receipts; stale JSONB copies cannot become a fallback writer. Record both source digests, SQL digest, parity artifact and release/commit identities. No permanent dual writer or new scheduler is introduced.
+6. Delete the `library-v1` runtime reader/writer, `_LIBRARY_STATE_ID`, Library hydration/serialization branch and PostgreSQL mixin coupling. Remove `_lib_receipts` / `_idempotency_receipts` as durable receipt reader/writer authorities after parity verification. Keep the legacy Workspace state adapter and its Workspace/version/proposal semantics. Delete the retired Library row after required backup/retention checks; keep only a bounded migration backup. Update `storage-manifest.json` to normalized physical tables and measured costs, removing the conditional “normalize only if near 1 GiB” exemption.
+
+**Remaining boolean pre-mark callers are separately verified work.** At the correction source `TradingRoomService.check_idempotency` is defined at line 417 and called by `record_trader_decision` (851), `submit_intent_handoff` (1604), `withdraw_intent` (2024), `create_workspace_proposal` (2121), `reject_workspace_proposal` (2440), `create_widget_revision_proposal` (2831), `reject_widget_revision_proposal` (3103) and `evaluate_workspace_revision_triggers` (3417). Inventory each operation's actual effect/transaction owner; replace early boolean marks with that operation's canonical atomic receipt/outbox contract before treating shared receipt cutover as complete. These are not all Library/Workspace mutations: preserve decision/intent rules and broker/approval boundaries instead of moving them into Library or blindly deleting methods. Historical boolean-only keys have no request/result proof and cannot become fabricated successful replay receipts. Any retained reject-only compatibility guard must name its owner, consumers, retirement condition and have no new boolean writes. Remove superseded live pre-mark branches after caller migration, with proof that a failed new first attempt does not poison its key.
+
+The following DDL is the target contract. All JSONB columns contain **one bounded record/payload**, never an all-tenant Library document.
 
 #### Table 1: `"agora"."trading_room_idempotency"` (Shared by Workspace + Library Mutations)
 - **Columns:**
@@ -214,16 +279,35 @@ All tables are created in `"${AGORA_TRADING_ROOM_STORE_SCHEMA}"` (default `"agor
   - `resource_scope_id TEXT NOT NULL`
   - `idempotency_key TEXT NOT NULL CHECK (char_length(idempotency_key) BETWEEN 1 AND 128)`
   - `request_sha256 CHAR(64) NOT NULL`
-  - `state TEXT NOT NULL CHECK (state IN ('completed', 'unresolved'))`
+  - `state TEXT NOT NULL CHECK (state = 'completed')`
   - `response_status INTEGER NOT NULL`
   - `response_etag TEXT`
-  - `response_body JSONB NOT NULL CHECK (octet_length(response_body::text) <= 4096)`
+  - `response_mode TEXT NOT NULL CHECK (response_mode IN ('inline', 'immutable_refs'))`
+  - `response_body JSONB` *(only for inline original response)*
+  - `replay_descriptor JSONB` *(only for immutable refs; closed §1.6 descriptor)*
+  - `response_sha256 CHAR(64) NOT NULL`, `response_bytes BIGINT NOT NULL CHECK (response_bytes > 0)`
+  - `response_shape_id TEXT NOT NULL`, `serializer_version TEXT NOT NULL`
+  - `replay_payload_sha256 CHAR(64)`, `replay_payload_shape_id TEXT`, `replay_payload_serializer_version TEXT` *(nullable FK to the one optional immutable replay payload; must equal its descriptor ref)*
+  - `receipt_bytes INTEGER NOT NULL CHECK (receipt_bytes BETWEEN 1 AND 4096)` *(computed server-side and independently validated against canonical receipt encoding at insertion; not caller-supplied and not a 4 KiB public-response limit)*
+  - `CHECK ((response_mode = 'inline' AND response_body IS NOT NULL AND replay_descriptor IS NULL) OR (response_mode = 'immutable_refs' AND response_body IS NULL AND replay_descriptor IS NOT NULL))`
   - `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`
-  - `expires_at TIMESTAMPTZ NOT NULL` *(default `created_at + INTERVAL '7 days'` for `completed`; `NULL`/non-expiring while `unresolved`)*
+  - `expires_at TIMESTAMPTZ NOT NULL` *(set to `created_at + INTERVAL '7 days'`; only completed receipts are persisted)*
 - **Primary Key:** `(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)`
+- **Foreign key:** `(tenant_id, user_id, replay_payload_sha256, replay_payload_shape_id, replay_payload_serializer_version)` references the corresponding immutable payload key with `ON DELETE RESTRICT`; all three optional reference columns are null together or present together.
 - **Indexes:**
   - `idx_tr_idem_user_created ON (tenant_id, user_id, created_at DESC)` *(enforces 1,400 retained cap per user)*
   - `idx_tr_idem_expires ON (expires_at) WHERE state = 'completed'` *(daily bounded TTL cleanup)*
+  - GIN index over the closed immutable-reference descriptor for owner cleanup/reference checks; those checks also filter tenant/user and unexpired receipts. Receipt insertion/reference protection and ordinary owner cleanup serialize under the existing owner row locks.
+
+#### Shared receipt payload relation: `"agora"."trading_room_idempotency_payloads"`
+
+This bounded immutable relation belongs to the **same shared idempotency repository/UoW**. It is used only when existing immutable owner versions cannot represent an exact response.
+
+- **Columns:** `tenant_id TEXT NOT NULL`, `user_id TEXT NOT NULL`, `payload_sha256 CHAR(64) NOT NULL`, `response_shape_id TEXT NOT NULL`, `serializer_version TEXT NOT NULL`, `payload BYTEA NOT NULL`, `payload_bytes INTEGER NOT NULL CHECK (payload_bytes BETWEEN 1 AND 262144)`, `created_at TIMESTAMPTZ NOT NULL`.
+- **Primary key:** `(tenant_id, user_id, payload_sha256, response_shape_id, serializer_version)`; deduplicate only within that authenticated scope after byte/digest verification.
+- **Constraints:** `payload_bytes = octet_length(payload)`; immutable after insertion. At most one new payload and 8 total refs/receipt. Normalized receipt reference fields/foreign keys protect this payload; Workspace/Library version references are validated through their owning ports in the same UoW.
+- **Retention/count:** at most 1,400 referenced replay payloads/user, sharing the 32 MiB/user payload and 64 GiB tenant ceilings. Artifact/ref/receipt insertion is atomic: no orphan committed payload. Existing bounded cleanup deletes only after no unexpired receipt refers to it. Serializer/shape support has the same retention obligation.
+- **Scope:** never serialize an entire Library/Workspace state collection into this relation; original canonical records remain authoritative.
 
 #### Table 2: `"agora"."library_assets"`
 - **Columns:**
@@ -272,7 +356,7 @@ All tables are created in `"${AGORA_TRADING_ROOM_STORE_SCHEMA}"` (default `"agor
   - `can_export BOOLEAN NOT NULL DEFAULT FALSE`
   - `payload_bytes INTEGER NOT NULL CHECK (payload_bytes BETWEEN 2 AND 262144)` *(256 KiB ceiling; each constituent widget config also validated <= 131072 bytes / 128 KiB per SD §8.5)*
   - `created_at TIMESTAMPTZ NOT NULL`
-  - `prunable_after TIMESTAMPTZ` *(NULL for current draft or referenced by any release/installation; set to `now() + INTERVAL '30 days'` when superseded and unreferenced)*
+  - `prunable_after TIMESTAMPTZ` *(NULL for current draft or referenced by any release/installation/unexpired replay receipt; set to `now() + INTERVAL '30 days'` when superseded and unreferenced)*
 - **Unique Constraints:** `UNIQUE (asset_id, revision_number)`
 - **Indexes:**
   - `idx_lib_revs_asset_rev ON (asset_id, revision_number DESC)` *(enforces 20 retained revisions per asset)*
@@ -442,7 +526,11 @@ All tables are created in `"${AGORA_TRADING_ROOM_STORE_SCHEMA}"` (default `"agor
 
 ### 2.3 Authoritative Access Predicates (Enforced Before Projection)
 
-Authenticated scope is resolved exclusively via `services/control-plane/bff/agora/identity/scope.py:resolve_canonical_agora_scope(identity)` returning `(tenant_id, user_id)`, plus authenticated `roles = TradingRoomService._identity_roles(identity)` and verified JWT `groups` claim (if present on verified token claims; **never** read from request headers/body).
+**Required source-entitlement wiring:** `TradingDataService.list_allowlist()` enumerates capabilities; it is not a recipient entitlement decision. The existing data-owner authorization interface must receive authenticated tenant/user scope, selected source/query and dataset requirements, validate Registry/source membership and return an explicit allowed/denied/unavailable result. Inject it through the existing `agora/router.py` → Trading Room router → Library service boundary. An absent callback, `None`, provider exception or unknown source fails closed for activation; a user may still explicitly save a clearly unavailable private draft. Preview and apply both recheck the recipient's entitlement, and live data reads always reauthorize through the same data owner. No cached allowlist or preview result grants data rights.
+
+**Explicit revoke permission:** target the centrally mapped `agora:security:revoke` permission or an already authorized tenant administrator, resolved through `services/control-plane/bff/agora/identity/scope.py` and injected policy. It is a required mapping/wiring change, not a claim that the permission already exists. Retire Library-local ad hoc broad role aliases after caller/policy migration; owning an asset or presenting an unverified `security`/group string does not grant revocation authority. Verified `groups` extraction remains fail closed until supplied by the existing identity owner.
+
+Authenticated scope is resolved exclusively via `services/control-plane/bff/agora/identity/scope.py:resolve_canonical_agora_scope(identity)` returning `(tenant_id, user_id)`, plus authenticated roles exposed by the existing identity policy through an injected scope/policy interface (no call to a private `TradingRoomService` helper) and verified JWT `groups` claim (if present on verified token claims; **never** read from request headers/body).
 
 | Resource / Visibility | Authorized Read / Discovery Predicate | Authorized Install Predicate | Unauthorized Response |
 |---|---|---|---|
@@ -450,7 +538,7 @@ Authenticated scope is resolved exclusively via `services/control-plane/bff/agor
 | `visibility = 'shared'` | `row.tenant_id == caller.tenant_id AND (row.owner_user_id == caller.user_id OR EXISTS active grant in library_access_grants matching caller.user_id OR authenticated caller.roles/groups)` | Read predicate + grant permission IN `('install', 'export')` (or owner) + `release.publication_state IN ('published', 'deprecated')` | `404 RESOURCE_NOT_FOUND` if no read access; `403 FORBIDDEN` (`library_install_permission_required`) if only `view` grant exists |
 | `visibility = 'tenant_published'` | `row.tenant_id == caller.tenant_id AND release.publication_state IN ('published', 'deprecated')` *(owner may still read their own `unlisted`/`revoked` release detail)* | Same + `release.publication_state IN ('published', 'deprecated')` *(for `deprecated`, requires `acknowledgeDeprecation: true`)* | `404 RESOURCE_NOT_FOUND` across tenants or for non-owner on `unlisted`; `409 RESOURCE_CONFLICT` (`library_release_unlisted` / `library_release_revoked`) on install attempt against known release ID |
 | `library_collections` entry | `col.tenant_id == caller.tenant_id AND col.user_id == caller.user_id` **JOIN** active read predicate on underlying asset/release | Collection entry NEVER grants access on its own; if underlying grant was revoked or release unlisted, entry surfaces as `access_status: "unavailable"` without leaking updated private title/payload and blocks install | `404 RESOURCE_NOT_FOUND` for foreign `collection_entry_id` |
-| Search / counts / autocomplete / thumbnails | Filter `library_search_index` by `tenant_id = caller.tenant_id` AND (`owner_scope_user_id = caller.user_id` OR `visibility = 'tenant_published'` OR `EXISTS active library_access_grants`) **before** `COUNT(*)`, pagination, faceting, or snippet extraction | N/A | Zero rows / zero count contribution for unauthorized assets |
+| Search / counts / autocomplete / thumbnails | Filter `library_search_index` by `tenant_id = caller.tenant_id` AND (`owner_scope_user_id = caller.user_id` OR `visibility = 'tenant_published'` OR `EXISTS active library_access_grants`) AND joined current asset/release/grant eligibility **before** `COUNT(*)`, pagination, faceting, or snippet extraction (stale index rows never override revoke/unlist/grant removal) | N/A | Zero rows / zero count contribution for unauthorized assets |
 
 ---
 
@@ -466,13 +554,13 @@ All routes share `TradingRoomRouteContext` (`extract_identity`, `require_read_ro
 | `library.assets.create` | `POST /bff/agora/library/assets` | Auth, `Idempotency-Key` | `create_asset` | Creates private asset (`visibility='private'`) + revision 1 (`private_draft`) from workspace widget/workspace ref or canonical spec; single Postgres TX + search + audit + idempotency |
 | `library.assets.get` | `GET /bff/agora/library/assets/{asset_id}` | Auth | `get_asset` | Returns asset metadata, authorized releases, update-available indicator, and `ETag`; 404-masked if unauthorized |
 | `library.assets.update` | `PATCH /bff/agora/library/assets/{asset_id}` | Auth, `If-Match`, `Idempotency-Key` | `update_asset` | Owner-only; updates metadata and/or appends next `private_draft` revision (`<= 20` retained); CAS on asset `ETag` inside TX |
-| `library.assets.delete` | `DELETE /bff/agora/library/assets/{asset_id}` | Auth, `If-Match`, `Idempotency-Key` | `delete_asset` | Owner-only; hard-deletes if 0 shared releases/installations reference it; otherwise sets `status='deleted_tombstone'` preserving referenced releases/revisions & revocation tombstones |
+| `library.assets.delete` | `DELETE /bff/agora/library/assets/{asset_id}` | Auth, `If-Match`, `Idempotency-Key` | `delete_asset` | Owner-only; hard-deletes only if no shared release, installation or unexpired replay reference protects it; otherwise sets `status='deleted_tombstone'` preserving referenced releases/revisions & revocation tombstones |
 | `library.assets.publish_preview` | `POST /bff/agora/library/assets/{asset_id}/publish-preview` | Auth | `preview_publish` | Read-only; runs sanitization & redaction scanner on draft payload + metadata; returns `sanitizedPayload`, `redactedFields[]`, `audienceSummary`, `sanitizationRequired: bool`, `previewDigest` (`sha256`), and signed/bounded short-lived `confirmationToken` (15 min TTL, bound to `(tenant_id, user_id, asset_id, draft_revision_id, previewDigest, targetVisibility)`) |
 | `library.releases.publish` | `POST /bff/agora/library/assets/{asset_id}/releases` | Auth, `If-Match`, `Idempotency-Key` | `publish_release` | Verifies `confirmationToken` + `previewDigest`; if sanitization modified content, persists a NEW `revision_kind='sanitized_publication'` row so listing NEVER exposes author's private draft revision ID; creates monotonic immutable `library_releases` row + optional initial grants + search row + audit in 1 TX |
 | `library.releases.get` | `GET /bff/agora/library/releases/{release_id}` | Auth | `get_release` | Returns immutable release, exact `dependency_lock`, compatibility status for caller, and newer eligible release summary if any |
 | `library.releases.deprecate` | `POST /bff/agora/library/releases/{release_id}/deprecate` | Auth, `Idempotency-Key` | `deprecate_release` | Publisher/admin; transitions `published -> deprecated` with optional `replacementReleaseId` & `reason`; updates search `compatibility_status='deprecated'` |
 | `library.releases.unlist` | `POST /bff/agora/library/releases/{release_id}/unlist` | Auth, `Idempotency-Key` | `unlist_release` | Publisher/admin; transitions `published|deprecated -> unlisted`; deletes `shared_release` row from `library_search_index` in same TX; denies all new installs (including direct ID & post-preview apply); preserves existing installations |
-| `library.releases.revoke` | `POST /bff/agora/library/releases/{release_id}/revoke` | Auth (admin / D1 security role), `Idempotency-Key` | `revoke_release` | Transitions any non-revoked state → `revoked`; deletes search row; marks active `library_installations` referencing `release_id` as `revoked_blocked` (preserving layout/config for repair); blocks new installs AND runtime activation/execution |
+| `library.releases.revoke` | `POST /bff/agora/library/releases/{release_id}/revoke` | Auth (centrally mapped target `agora:security:revoke` or authorized tenant admin), `Idempotency-Key` | `revoke_release` | Transitions the authoritative release to `revoked` and retains its safety tombstone/version in one bounded TX; removes its shared search row. Install reads derive effective `revoked_blocked` from that authority instead of rewriting every installation. New installs/activation fail immediately against committed state; mounted instances obey the Plugin Runtime freshness/disposal contract. Explicit identity-role mapping and runtime status integration are required |
 | `library.grants.put` | `PUT /bff/agora/library/assets/{asset_id}/grants` | Auth, `If-Match`, `Idempotency-Key` | `upsert_grant` | Owner-only; adds/updates explicit `(principalType, principalId, permission)` grant inside same tenant; rejects cross-tenant principals |
 | `library.grants.delete` | `DELETE /bff/agora/library/assets/{asset_id}/grants/{grant_id}` | Auth, `Idempotency-Key` | `revoke_grant` | Owner-only; sets `revoked_at = now()`; immediately stops further reads/downloads/installs under that grant |
 | `library.collections.list` | `GET /bff/agora/library/collections` | Auth | `list_collections` | Lists caller's personal bookmarks, folders, personal tags, `followUpdates`, and read-time `updateAvailable` badge (computed on Library read — ZERO background polling scheduler) |
@@ -481,14 +569,18 @@ All routes share `TradingRoomRouteContext` (`extract_identity`, `require_read_ro
 | `library.collections.delete` | `DELETE /bff/agora/library/collections/{entry_id}` | Auth, `Idempotency-Key` | `remove_collection_entry` | Deletes personal bookmark + its `collection_entry` search row only; does NOT affect shared release or installed workspace |
 | `library.export` | `POST /bff/agora/library/assets/{asset_id}/export` and `POST /bff/agora/library/releases/{release_id}/export` | Auth, `Idempotency-Key` | `export_package` | Checks separate export permission + A3 sensitivity rules + redaction; returns signed-digest `agora.library.package.v1` JSON (<= 256 KiB); writes bounded audit event |
 | `library.import` | `POST /bff/agora/library/import` | Auth, `Idempotency-Key` | `import_package` | Runs 8-step untrusted validation pipeline (§3.3); creates private draft asset (`origin_type='imported'`, `attribution_verified=false` unless publisher release verified locally); NEVER mutates active workspace |
-| `library.install.preview` | `POST /bff/agora/library/installations/preview` | Auth, `Idempotency-Key` | `preview_installation` | Resolves release, rechecks auth + `publication_state` + revocation + Registry checksum + recipient source entitlements (`TradingDataService.list_allowlist()`), binds `parameterSlots` to recipient context, and delegates to `TradingRoomService` to create a canonical `TradingRoomWorkspaceProposal` (for `workspace_template` or full-workspace install) or `WidgetRevisionProposal` / widget-add proposal (for `widget`) with `sourceKind='library_install'` and captured `baseWorkspaceEtag` |
+| `library.install.preview` | `POST /bff/agora/library/installations/preview` | Auth, `Idempotency-Key` | `preview_installation` | Resolves release, rechecks auth + `publication_state` + revocation + Registry checksum + recipient source/query/dataset entitlements through the injected scoped data-owner authorization interface, binds `parameterSlots` to recipient context, and delegates through `WorkspaceRevisionPort.preview(tx=...)` to create a canonical `TradingRoomWorkspaceProposal` (for `workspace_template` or full-workspace install) or `WidgetRevisionProposal` / widget-add proposal (for `widget`) with `sourceKind='library_install'` and captured `baseWorkspaceEtag` |
 | `library.install.apply` | `POST /bff/agora/library/installations/apply` | Auth, `If-Match`, `Idempotency-Key` | `apply_installation` | Rechecks auth + `publication_state == 'published'` (or acknowledged `deprecated`) + non-revoked + Registry checksum + workspace `If-Match` CAS **inside the single atomic Postgres TX**, committing workspace + `TradingRoomDashboardVersion` + proposal `accepted` + `workspace_revision_decisions` + `library_installations` + audit + idempotency together |
 | `library.install.list` / `get` | `GET /bff/agora/library/installations`, `GET /bff/agora/library/installations/{installation_id}` | Auth | `list_installations`, `get_installation` | Lists/gets recipient's installations + read-time `updateAvailable` diff summary (`newerReleaseId`, `newerReleaseVersion`, `compatibilityClass`, `dataDelta`, `rendererDelta`, `factorRuleDelta`) |
 | `library.install.upgrade_preview` / `upgrade_apply` | `POST /bff/agora/library/installations/{installation_id}/upgrade-preview`, `.../upgrade-apply` | Auth, (`If-Match` on apply), `Idempotency-Key` | `preview_upgrade`, `apply_upgrade` | Compares installed pin vs target exact release; explicit apply creates new workspace version + new active installation row linking `previous_installation_id` (marking prior `upgraded`); NEVER mutates an existing pin in place |
-| `library.install.rollback_preview` / `rollback_apply` | `POST /bff/agora/library/installations/{installation_id}/rollback-preview`, `.../rollback-apply` | Auth, (`If-Match` on apply), `Idempotency-Key` | `preview_rollback`, `apply_rollback` | Validates target prior installation/version lock is compatible, authorized, and NOT revoked; delegates apply atomically to `TradingRoomService.rollback_workspace_version` core + installation pointer update |
+| `library.install.rollback_preview` / `rollback_apply` | `POST /bff/agora/library/installations/{installation_id}/rollback-preview`, `.../rollback-apply` | Auth, (`If-Match` on apply), `Idempotency-Key` | `preview_rollback`, `apply_rollback` | Validates target prior installation/version lock is compatible, authorized, and NOT revoked; delegates through `WorkspaceRevisionPort` to the existing canonical rollback semantics in the shared UoW + installation pointer update |
 | `library.install.uninstall_preview` / `uninstall_apply` | `POST /bff/agora/library/installations/{installation_id}/uninstall-preview`, `.../uninstall-apply` | Auth, (`If-Match` on apply), `Idempotency-Key` | `preview_uninstall`, `apply_uninstall` | Previews removal of selected installed widgets/views while preserving unrelated widgets; explicit apply commits new `TradingRoomDashboardVersion` + `installation.status='uninstalled'` atomically, keeping rollback history intact |
 
 ### 3.2 Exact Dependency Lock Envelope (`LibraryDependencyLockV1`)
+
+`registry_checksum` uses **`sha256:` + 64 lowercase hex**, hashing the exact pinned Registry file bytes by the sole algorithm in [Schema Freeze](./SD_FREEZE_SCHEMA_REGISTRY.md). It is not a parsed/re-serialized JSON digest. Existing Library runtime code already uses this prefix; the raw-hex examples in the original freeze were inconsistent. Separate `request_sha256`, `content_sha256`, `package_sha256` and parameter-schema digest contracts remain raw hex where declared.
+
+Historical ChartSpec 2.0 `args` is a reader-only compatibility branch. Newly authored/migrated ChartSpec 2.1 interactions use `params`; rollout and canonical interaction types come from Schema Freeze. Library validates and retains an old immutable pin by its actual version, and creates a new release for migration rather than silently rewriting an old package.
 
 Every persisted `library_asset_revisions.dependency_lock`, `library_releases.dependency_lock`, `library_installations.dependency_lock`, and `agora.library.package.v1` envelope MUST conform to `LibraryDependencyLockV1`:
 
@@ -497,7 +589,7 @@ Every persisted `library_asset_revisions.dependency_lock`, `library_releases.dep
   "lock_schema_version": "1.0",
   "registry": {
     "registry_version": "widget_registry.v1",
-    "registry_checksum": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
+    "registry_checksum": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
   },
   "widget_definitions": [
     {
@@ -521,7 +613,7 @@ Every persisted `library_asset_revisions.dependency_lock`, `library_releases.dep
     }
   ],
   "vega_runtime": {
-    "chart_spec_version": "2.0",
+    "chart_spec_version": "2.1",
     "adapter_contract_version": "<exact SemVer X.Y.Z>",
     "release_build_manifest_ref": "<immutable frontend build/manifest ID>"
   },
@@ -529,7 +621,8 @@ Every persisted `library_asset_revisions.dependency_lock`, `library_releases.dep
     {
       "rule_ref": "<canonical rule id>",
       "rule_version": "<exact rule version>",
-      "rule_digest": "sha256:<64-hex>",
+      "rule_digest": "<64-lowercase-hex-from-canonical-factor_rule_digest>",
+      "evaluator_semantics_version": "factor_rule_eval.v2",
       "parameter_schema_digest": "<64-hex>"
     }
   ],
@@ -551,6 +644,8 @@ Every persisted `library_asset_revisions.dependency_lock`, `library_releases.dep
   ]
 }
 ```
+
+Factor `rule_digest` follows `services/registry/factor_rule.py:factor_rule_digest`'s raw lowercase hexadecimal contract, not the Registry checksum prefix. For new chart calculations the dependency lock also pins `evaluator_semantics_version: "factor_rule_eval.v2"` and must agree with `FactorSeriesQueryV2` and its returned execution identity. Historical unversioned releases retain their original bytes/provenance; they are not retroactively labeled v2. Migrating a calculation lock creates an explicit new Library revision/release and uses the supported historical reader until then. Plugin artifact digests retain their separately specified prefixed format.
 
 **Hard Pinning Invariants:**
 1. Exact versions only: any `latest`, `*`, `^`, `~`, `>=`, or range token in `release_version`, `plugin_version`, `host_api_version`, `registry_version`, or `rule_version` fails validation with `422 VALIDATION_FAILED` (`detail_type: "library_unpinned_dependency_rejected"`).
@@ -576,25 +671,26 @@ Every persisted `library_asset_revisions.dependency_lock`, `library_releases.dep
   2. Validate closed JSON Schema (`agora.library.package.v1`, `additionalProperties: false`).
   3. Recompute `package_sha256` and `content_sha256`; mismatch → reject `422 VALIDATION_FAILED` (`library_import_digest_mismatch`).
   4. Run forbidden-content / URL / script / internal-identity / forbidden-interaction scanner; any hit → reject `422 VALIDATION_FAILED` (`library_import_forbidden_content`). Zero outbound network fetches ever occur during import.
-  5. Validate canonical payload(s) against pinned Registry release & `_validate_widget_spec` (plus WP-2 successor validator when `spec_version == "2.1"` / `ChartSpec 2.0`), verifying no sensitivity downgrade and no unpinned version tokens.
+  5. Validate canonical payload(s) against pinned Registry release & `_validate_widget_spec` (plus WP-2 successor validator when successor WidgetSpec / `ChartSpec 2.1`, with the explicit historical-version readers defined in Schema Freeze), verifying no sensitivity downgrade and no unpinned version tokens.
   6. Check plugin/release revocation table; revoked plugin/release → reject or flag `revoked_dependency` (cannot activate).
-  7. Check caller's source entitlements (`TradingDataService.list_allowlist()` + tenant/user scope) and record explicit `missingDependencies[]` / `unavailableSources[]` without granting new rights.
+  7. Check caller's source/query/dataset entitlements through the injected authenticated data-owner authorization interface (Registry/source membership is a separate validation) and record explicit `missingDependencies[]` / `unavailableSources[]` without granting new rights.
   8. Persist as **private draft** (`visibility='private'`, `status='draft'`, `origin_type='imported'`). Set `attribution_verified = true` ONLY if `origin_release_id` resolves in caller's own tenant AND its stored `content_sha256` matches the imported `content_sha256`; otherwise `attribution_verified = false` (displayed as unverified). Never modifies any active workspace.
 
 ### 3.4 Recipient Binding, Partial Draft Handling, and Post-Preview Race Protection
 
 1. **Preview (`POST /bff/agora/library/installations/preview`):**
+   - `WorkspaceRevisionPort.preview` joins the caller's UoW; canonical proposal creation, any recipient draft, quota, audit and immutable replay receipt commit together. A preview does not modify the active Workspace. Source `libprev_*` objects converge to canonical `TradingRoomWorkspaceProposal` / `WidgetRevisionProposal` records with Library metadata; there is no new preview table/state machine. Existing public `previewId` remains the transport field. The migration maps old IDs to canonical proposal IDs in the existing proposal metadata/lookup and supports only still-valid historical previews; new previews use the canonical proposal identity. Preserve the current limits of 50 live previews/user, 1-hour expiry and 4 KiB preview metadata (canonical proposal payload is separately budgeted). A replay of an expired preview reproduces its original response but cannot reactivate it.
    - Verifies caller read + install permission, `publication_state == 'published'` (or `deprecated` with `acknowledgeDeprecation: true`), and non-revoked status.
-   - Evaluates every `data_requirements[]` entry against the recipient's authenticated scope and `TradingDataService.list_allowlist()`; binds every `parameter_slots[]` entry to recipient-supplied values (validated against slot schema) — **never** copying author `tenant_id`, `user_id`, `strategy_id`, or credentials.
+   - Evaluates every `data_requirements[]` entry through the scope-aware data-owner authorization interface, including Registry/source membership and dataset rights; absent/unknown decisions fail closed; binds every `parameter_slots[]` entry to recipient-supplied values (validated against slot schema) — **never** copying author `tenant_id`, `user_id`, `strategy_id`, or credentials.
    - **Whole-template consistency:** If any required dependency (source, plugin, Registry checksum, or Factor Rule) is unavailable, `canActivate = false` and `missingDependencies[]` lists the affected Widgets in Agora product language.
      - The recipient may explicitly pass `saveUnavailableDraft: true` (or `deselectedOptionalWidgetIds: [...]`) to produce a **new recipient-owned private draft/revision** (`origin_type='copied'`) clearly marking unavailable Widgets; this NEVER creates an active `library_installations` record claiming the original release installed intact.
-   - Otherwise, calls `TradingRoomService` to materialize a standard `TradingRoomWorkspaceProposal` (for `workspace_template` or workspace-level install) or `WidgetRevisionProposal` (for `widget` install) tagged with `generation_meta.sourceKind = "library_install"`, `libraryReleaseId`, `recipientBindings`, and captured `baseWorkspaceEtag` / `acceptanceMode`.
+   - Otherwise, calls the canonical Workspace preview operation through `WorkspaceRevisionPort` to materialize a standard `TradingRoomWorkspaceProposal` (for `workspace_template` or workspace-level install) or `WidgetRevisionProposal` (for `widget` install) tagged with `generation_meta.sourceKind = "library_install"`, `libraryReleaseId`, `recipientBindings`, and captured `baseWorkspaceEtag` / `acceptanceMode`.
 2. **Apply (`POST /bff/agora/library/installations/apply`):**
    - Requires `If-Match` (`"tr-workspace:none"` for new workspace creation, or exact current workspace ETag for existing workspace update) and `Idempotency-Key`.
-   - Inside **one** atomic Postgres transaction (`commit_library_workspace_operation`):
-     1. Re-reads `library_releases` `FOR UPDATE` and re-verifies caller authorization, `publication_state == 'published'` (or acknowledged `deprecated`), and non-revoked plugin/release status. **If the release was unlisted or revoked between preview and apply → abort with `409 RESOURCE_CONFLICT` (`library_release_unlisted` / `library_release_revoked`) and leave workspace untouched!**
-     2. Re-verifies workspace `If-Match` CAS inside `trading_room_store_state FOR UPDATE`.
-     3. Commits workspace + `TradingRoomDashboardVersion` + proposal `accepted` + `workspace_revision_decisions` + `library_installations` (`status='active'`) + `library_audit_events` + `trading_room_idempotency` atomically.
+   - Inside **one** shared PostgreSQL UoW (preserving the existing `commit_library_workspace_operation` semantics through the narrow ports, with locks acquired in §1.1 order):
+     1. Acquire locks in §1.1 order: idempotency, quotas, Workspace adapter, then asset/release/installation rows. Replay any matching completed receipt before mutation. Verify Workspace `If-Match` CAS through the port against its locked authoritative state.
+     2. Re-verify authenticated recipient source/query/dataset authorization through the data owner, `publication_state == 'published'` (or acknowledged `deprecated`) and non-revoked plugin/release status using the already locked rows. If the release was unlisted or revoked after preview, abort with `409 RESOURCE_CONFLICT` (`library_release_unlisted` / `library_release_revoked`) and leave Workspace untouched. No callback acquires a preceding lock class out of order.
+     3. Commit Workspace + `TradingRoomDashboardVersion` + proposal `accepted` + `workspace_revision_decisions` + `library_installations` (`status='active'`) + quota/search/local audit + completed idempotency result atomically; any required existing-outbox effect is part of the same commit.
 
 ### 3.5 Deprecation, Unlisting, Grant Removal, Revocation, Entitlement Loss, and Author Deletion Matrix
 
@@ -603,10 +699,14 @@ Every persisted `library_asset_revisions.dependency_lock`, `library_releases.dep
 | **Unlist release** (`published -> unlisted`) | Immediately removed from `library_search_index` in same TX; hidden from all discovery | **DENIED** (`409 library_release_unlisted`) for direct ID, stale search result, AND apply after earlier preview | Existing active installations, pins, copies, and rollback history remain intact; no implicit upgrade | Release row kept while referenced by installations; unreferenced retired releases eligible for 30-day cleanup |
 | **Remove sharing grant** (`revoked_at = now()`) | Immediately excluded by access predicate on search/read | **DENIED** (`404 library_resource_not_found`) | Previously exported/imported copies cannot be recalled; recipient's own live data queries still checked independently by `TradingDataService` | Grant row soft-revoked for audit lineage |
 | **Deprecate release** (`published -> deprecated`) | Visible with `compatibility_status='deprecated'` and `replacement_release_id` | Permitted ONLY with explicit `acknowledgeDeprecation: true`; otherwise `409 library_release_deprecated_ack_required` | Continue working while dependencies remain supported/authorized; UI shows explicit upgrade comparison | Preserved per normal release retention |
-| **Security/safety revoke** (`* -> revoked`) | Removed from `library_search_index` in same TX | **BLOCKED** (`409 library_release_revoked`) | **BLOCKED despite exact pins:** active installations marked `revoked_blocked`; workspace open/refresh & plugin activation refuse execution, dispose affected instance, preserve layout/config for repair, and offer compatible replacement preview | **NEVER deleted** by quota cleanup or author deletion (permanent safety tombstone) |
+| **Security/safety revoke** (`* -> revoked`) | Removed from `library_search_index` in same TX | **BLOCKED** (`409 library_release_revoked`) | **BLOCKED despite exact pins:** effective installation state is derived as `revoked_blocked` from the committed release/plugin authority. Workspace open/refresh and activation check that authority; mounted disposal uses the explicit Plugin Runtime freshness policy. Preserve layout/config and offer a compatible replacement preview; no unbounded installation fan-out write | **NEVER deleted** by quota cleanup or author deletion (permanent safety tombstone) |
 | **Lose source entitlement** | Source capability marked unavailable per owner | Install preview marks `canActivate: false` with missing capability | Future reads denied by `TradingDataService` / BFF owner; clear protected cached results per owner policy | No mutation to shared release |
 | **Delete private asset** (`DELETE /assets/{id}`) | Removed from owner's private search rows | No new releases; existing shared releases remain governed by their own state | Never cascade-deletes other users' authorized copies or referenced immutable releases | If unreferenced: hard-delete asset + private drafts; if referenced by any release/installation: transition to `status='deleted_tombstone'` retaining minimal tombstone + referenced revisions |
 | **Uninstall from workspace** | No change to shared release | No change | New `TradingRoomDashboardVersion` removes selected installed widgets/views; unrelated widgets & rollback record preserved; `installation.status='uninstalled'` | Keeps audit + rollback reference; frees 1 slot against user's 200 active installation cap |
+
+A release revoke/unlist updates its one authority row, bounded local audit/receipt and at most the permitted search rows; it cannot synchronously rewrite every collection or installation. Search/count projections join current release/grant policy before projection, so stale materialized collection rows cannot leak revoked visibility. If status materialization is useful, the existing owner may process bounded batches within §4 limits; enforcement never waits for that work. Revocation generation/status checks and mounted-host invalidation are the WP-7 release-control contract, not a new Library scheduler.
+
+The typed live plugin status/freshness boundary is owned by the Plugin Runtime freeze and its WP-7 release-control task; Library supplies the authoritative release tombstone to that operation. This document defines no competing status endpoint or authority.
 
 ### 3.6 Complete Error & Status Mapping (Doc 06 §9 → Pantheon `ErrorCode`)
 
@@ -641,9 +741,10 @@ All constants below are frozen in `services/control-plane/bff/agora/trading_room
 | Constant (`library_budgets.py`) | Frozen Ceiling | Enforcement Point |
 |---|---|---|
 | `LIBRARY_DAILY_MUTATIONS_PER_USER` | `200` / user / UTC day | Checked & incremented atomically in `agora.library_quota_usage` inside commit TX (retries replay without consuming quota) |
-| `LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER` | `20` / user / UTC day (subset of 200) | Applies to draft revision create, publish with new sanitized revision, and import |
-| `LIBRARY_MAX_METADATA_BYTES_PER_OP` | `16,384` bytes (16 KiB) aggregate changed metadata | Pre-write validation (excludes separately bounded canonical payload, idempotency, audit, and search rows) |
+| `LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER` | `20` / user / UTC day (subset of 200) | Applies to draft revision create, publish with a sanitized revision, import, and any operation needing a new immutable replay payload (§1.6); an operation creating both counts once |
+| `LIBRARY_MAX_METADATA_BYTES_PER_OP` | `16,384` bytes (16 KiB) aggregate changed metadata | Pre-write validation (excludes separately bounded canonical payload, separately bounded immutable replay payload, idempotency, audit, and search rows) |
 | `LIBRARY_MAX_PORTABLE_PACKAGE_BYTES` | `262,144` bytes (256 KiB) | Pre-write validation on save/publish/export/import |
+| `LIBRARY_MAX_REPLAY_PAYLOAD_BYTES` | `262,144` bytes (256 KiB) per immutable replay artifact | At most one new artifact/receipt; scope/count/TTL/ref integrity and shared retained-byte quotas apply (§1.6) |
 | `LIBRARY_MAX_WIDGET_CONFIG_BYTES` | `131,072` bytes (128 KiB) | Per-widget SD §8.5 cap validated independently inside packages and templates |
 | `LIBRARY_TENANT_AGGREGATE_CAP_BYTES` | `68,719,476,736` bytes (64 GiB) | Atomic pre-write byte reservation in `library_quota_usage` (`tenant:<id>`) calibrated against measured `pg_total_relation_size` overhead |
 
@@ -657,51 +758,67 @@ All constants below are frozen in `services/control-plane/bff/agora/trading_room
 | `library_assets` + `library_asset_revisions` | Explicit save / publish / import (within 20 payload ops/day) | <= 50 saved assets/user, <= 20 retained revisions/asset, <= 256 KiB/payload, <= 32 MiB retained payload/user | `4.88 GiB/day` gross (`1,000 × 20 × 256 KiB`) before dedup/quota/cleanup | `31.25 GiB` personal retained (`1,000 × 32 MiB`) | Existing persistence owner cleanup pass (<= 1×/day + quota-triggered): prune unreferenced superseded drafts > 30 days; NEVER prune current drafts, active installs, rollback versions, or artifact lineage |
 | `library_releases` + `library_access_grants` | Explicit publish / grant / state change | <= 10,000 retained tenant releases, <= 8 KiB listing metadata/release | Subset of daily metadata & payload caps | `78.13 MiB` listing metadata + `2.44 GiB` max independent shared-only payload | Reclaim unreferenced retired releases > 30 days; NEVER delete referenced releases or `revoked` safety tombstones |
 | `library_search_index` | Synchronous in same commit as metadata write | <= 2 KiB/row; <= 8 row changes (16 KiB) per admitted op; **0** per-recipient duplication of shared releases | <= `3.05 GiB/day` write churn | `260,000` rows (`1,000 × (50 + 200) + 10,000`) = `507.82 MiB` | Revoked/unlisted rows deleted synchronously in source TX; rebuild replaces rows in place under same cap (never creates duplicate index generations) |
-| `trading_room_idempotency` | 1 row per admitted mutation (retries update/replay same row) | <= 4 KiB/row; <= 200 new/user/day; <= 1,400 retained/user | `781.25 MiB/day` | `5.34 GiB` (`1,000 × 1,400 × 4 KiB`) | Completed rows TTL 7 days via existing persistence cleanup; `unresolved` rows count toward 1,400 cap and block new admission if full (no silent expiry) |
+| `trading_room_idempotency` | 1 row per admitted mutation (retries only replay the same immutable result) | <= 4 KiB/row; <= 200 new/user/day; <= 1,400 retained/user | `781.25 MiB/day` | `5.34 GiB` (`1,000 × 1,400 × 4 KiB`) | Completed rows TTL 7 days via existing persistence cleanup; all rows count toward the 1,400 cap and block new admission if full. Failed pre-commit attempts leave no durable pending receipt |
+| `trading_room_idempotency_payloads` | <= 1 new immutable payload/admitted op needing it; consumes the same 20 payload-writing ops/user/day | <= 256 KiB/artifact, <= 1,400 artifacts/user; bytes share the existing 32 MiB/user and 64 GiB tenant caps | <= `4.88 GiB/day` additional gross bytes (`1,000 × 20 × 256 KiB`), before dedup/quota admission; not a new 20-op allowance | **Not additive to 31.25 GiB personal retained payload:** canonical + replay payloads share that cap, with no separate replay retention allowance | Exact immutable refs and serializer/shape protected for the referring 7-day receipt TTL; existing bounded receipt-first/orphan cleanup |
 | `library_audit_events` | 1 final row per admitted mutation (0 on retries; denied excess uses existing diagnostic counters) | <= 2 KiB/row; <= 200/user/day | `390.625 MiB/day` | `11.45 GiB` over 30-day operational retention | 30-day operational retention via existing persistence cleanup; mandatory longer retention remains under central audit owner |
 
 ### 4.3 `docs/operations/storage-manifest.json` Registration Blueprint (For WP-8 Implementation PR)
 
 WP-8 implementation MUST register one `runtime_budgets` entry in `docs/operations/storage-manifest.json` citing:
 - `name`: `"Agora Widget & Workspace Template Library persistence and atomic idempotency (agora.trading_room_idempotency, agora.library_*)"`
-- `owner`: `"Agora trading-room persistence owner (services/control-plane/bff/agora/trading_room/store.py + library_store.py)"`
+- `owner`: `"Agora Library application owner / PostgresLibraryRepository with shared UoW and WorkspaceRevisionPort"`
 - `register_class`: `"RC4"`
 - `cadence`, `cap`, `size`, `growth_per_day`, `count_at_hosted_scale`, `cleanup`, `readers` matching §§4.1–4.2 above
 - `bound_proof`: `{"file": "services/control-plane/bff/agora/trading_room/library_budgets.py", "contains": "LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736"}`
+
+The storage manifest must register `trading_room_idempotency_payloads` count/byte/TTL/cleanup limits, the 4 KiB descriptor distinction, pinned-version retention and measured physical/index overhead; counting only 4 KiB receipts understates replay retention. Canonical payload writes and optional replay payload writes may together reach 9.77 GiB/day gross at the illustrative load, while their combined retained payload remains capped at 31.25 GiB before other tenant-budget terms. Admission rejects writes when required retained refs prevent reclamation.
+
+The current `storage-manifest.json` entry documents global Library JSONB storage and a conditional normalization follow-up. The implementation PR must replace that physical description after verified cutover; a 512 MiB per-tenant cap cannot satisfy the aggregate/multi-tenant design or excuse missing tables. Acceptance includes actual SQL query plans, ACL-before-projection checks, concurrent tenants, index/row measurements and bounded cleanup. Existing external audit outbox effects remain under that outbox's declared budget; no unbounded duplicate audit queue is introduced.
 
 > **Residual note (out of scope, already tracked):** `docs/operations/storage-manifest.json` (lines 6922–6966) already documents an existing RC4 residual for unbounded terminal decision events inside `agora.trading_room_store_state`. This Library contract does NOT add any Library records to `trading_room_store_state` and preserves that RC4 residual disposition intact.
 
 ---
 
-## 5. Exclusive New Filenames & Write-Ownership Assignment (Doc 08 §§2, 4, 5)
+## 5. PR Ownership and TaskStore Dependencies (Document 08)
 
-Zero files overlap between component workers and shared integration owners. Component workers author only their exclusive files and hand exact patch requests to the named Integration Owner for shared surfaces.
+Each worker authors its own reviewable PR through the existing Supervisor, CI and cross-family review flow. Shared changes are actual thin wiring PRs with one accountable author and TaskStore `depends_on` edges on their merged producers; there is no patch-request transport to a permanent manual Integration Owner. File ownership is exclusive for an active task/PR, not permanent ownership by an agent. Document 08 is the single DAG/claim authority; the table below provides the Library-specific boundaries. Claimed paths are checked against current source before scheduling.
 
-### 5.1 `ajoe734/pantheon` Exclusive Ownership Map
+### 5.1 `ajoe734/pantheon` ownership boundaries
 
-| Lane / Owner | Exclusive Files | Rule |
+Paths are relative to the repository. New files below are **target paths**, not evidence of implementation. Keeping them inside `trading_room/` minimizes relocation; the repair is independent SQL/port/UoW dependencies, not a directory rename.
+
+| Task / PR boundary | Owned files / surfaces | Dependency and completion evidence |
 |---|---|---|
-| **WP-8 Backend Library Persistence Worker** *(exclusive new files under existing `trading_room` owner)* | `services/control-plane/bff/agora/trading_room/library_budgets.py`<br>`services/control-plane/bff/agora/trading_room/library_models.py`<br>`services/control-plane/bff/agora/trading_room/library_store.py`<br>`services/control-plane/bff/agora/trading_room/library_service.py`<br>`services/control-plane/bff/agora/trading_room/routes/library.py`<br>`services/control-plane/bff/agora/trading_room/migrations/001_agora_library_and_idempotency.sql`<br>`services/control-plane/bff/agora/trading_room/test_workspace_atomic_cas.py`<br>`services/control-plane/bff/agora/trading_room/test_library_persistence.py` | Creates and owns all Library logic, DDL, budgets, and focused tests; submits exact wiring patch request to Backend Integrator |
-| **Backend Integration Owner** *(shared existing files)* | `services/control-plane/bff/agora/trading_room/store.py`<br>`services/control-plane/bff/agora/trading_room/service.py`<br>`services/control-plane/bff/agora/trading_room/router.py`<br>`services/control-plane/bff/agora/trading_room/routes/workspaces.py`<br>`services/control-plane/bff/agora/trading_room/routes/common.py`<br>`services/control-plane/bff/agora/trading_room/test_agora_projections_workspace_pool_identity.py`<br>`services/control-plane/bff/contract_snapshots/backend_routes_manifest.json`<br>`docs/bff/contract_snapshots/route-diff-baseline.json`<br>`docs/operations/storage-manifest.json` | Sole writer applying atomic CAS/`If-Match`/idempotency hooks, mounting `build_library_router(ctx)`, registering `storage-manifest.json`, and retiring Alias A |
-| **Canonical Contract Owner** *(shared spec files)* | `services/control-plane/specs/agora/v16/agora_library_v1.schema.json`<br>`services/control-plane/specs/agora/v16/capability_manifest_v1_15.json`<br>`services/control-plane/specs/agora/bundle_index.v1_15.json`<br>`services/control-plane/openapi/agora_v1_15.openapi.yaml` | Publishes canonical Library JSON Schemas and OpenAPI bundle consumed by `execute-plans/scripts/contract-drift-check.mjs --write` |
+| **BE Library/Workspace seam PR** (Workspace lifecycle owner) | Target `services/control-plane/bff/agora/trading_room/workspace_revision_port.py` and `transaction.py`; minimal adapter extraction from existing `service.py` / `store.py` | Merge concrete port/request/result types, shared-connection transaction semantics and consumer fixtures first. Preserve canonical Workspace API and operation behavior. No Library domain mixin on `TradingRoomStore` |
+| **Normalized Library repository/migration PR** | Target `services/control-plane/bff/agora/trading_room/library_repository.py` and `migrations/001_agora_library_and_idempotency.sql`; existing `library_models.py`, `library_budgets.py`; focused repository/migration tests | `depends_on` seam PR. Implement normalized tables/indexes/ACL SQL, quota/receipt operations, equivalent memory adapter, bounded backfill/cutover and rollback evidence. Do not edit shared routes or add a competing `LibraryService` |
+| **Library domain PR (`LIB-DOMAIN`)** | Existing `library_service.py` and focused import/export/access/replay tests; model/budget changes belong to `LIB-REPOSITORY` | `depends_on` merged port/UoW/repository-interface seam and applicable canonical contracts. Refactor the one existing Library service to narrow dependencies. It can run in parallel with normalized repository work against those merged interfaces; no shared-route edits |
+| **Library wiring / JSONB retirement PR (`LIB-BE-WIRE`)** | Existing `routes/library.py`, `router.py`, `routes/common.py`, necessary injection changes in `library_service.py`, `library_store.py` and affected `service.py` / `store.py` branches; `docs/operations/storage-manifest.json`; corresponding tests | `depends_on` `LIB-PORT`, `LIB-REPOSITORY` and `LIB-DOMAIN`, including migration/backfill/receipt parity proof. Wire the merged domain/repository, gate affected writers, switch one authority and remove global Library JSONB/receipt branches and obsolete wrappers. This is the subsequent sole writer for any already-touched service file |
+| **Alias retirement wiring PR** (WP-8 Backend Workspace lifecycle correction task `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208`) | `routes/workspaces.py`, `test_agora_projections_workspace_pool_identity.py`, `bff/contract_snapshots/backend_routes_manifest.json`, `docs/bff/contract_snapshots/route-diff-baseline.json` | `depends_on` actual FE caller/test migration task(s); perform the §6 removal and source/route checks. Overall acceptance requires this PR and its dependencies. This is distinct from Library storage cutover |
+| **Canonical Contract PR** (one contract owner) | Library schema group `services/control-plane/specs/agora/v16/agora_library_v1.schema.json` / `capability_manifest_v1_15.json`; combined `services/control-plane/specs/agora/bundle_index.v1_15.json`; `services/control-plane/openapi/agora_v1_15.openapi.yaml`; affected schema/build consumers | Library stays in `v16`; Registry/chart members stay in `v3_1`. One `v1_15` extends `v1_14` and includes all required members. Verify `v1_15` is unused at implementation start, or allocate one agreed unused successor and update every reference. Do not create competing bundle files or two owners for one bundle |
 
-### 5.2 `ajoe734/execute-plans` Exclusive Ownership Map
+The combined contract PR explicitly updates every pinned consumer, including FE `scripts/contract-drift-check.mjs` (still reading `v1_13` at the correction baseline), its generator inputs, generated `types.ts`/`contract-snapshot.json`, CI snapshot checks, OpenAPI and build/deployment packaging. Existing `v1_14` on disk does not prove any consumer selects it. Cross-repository changes use linked PRs and actual TaskStore dependencies; generated consumers never guess the next bundle identity.
 
-*(Separate repository `ajoe734/execute-plans` — NEVER materialized inside Pantheon)*
+### 5.2 `ajoe734/execute-plans` ownership boundaries
 
-| Lane / Owner | Exclusive Files | Rule |
+This is a separate repository, never nested in Pantheon. Library UI and client workers can use the merged schema/seam fixtures in parallel with SQL implementation; production fixtures remain forbidden.
+
+| Task / PR boundary | Owned files / surfaces | Dependency and completion evidence |
 |---|---|---|
-| **WP-8 Frontend Library UI Worker** *(exclusive new files under existing `src/agora/` & `src/lib/bff-v1/agora/` owners)* | `src/lib/bff-v1/agora/library.ts`<br>`src/lib/bff-v1/agora/library.test.ts`<br>`src/agora/library/LibraryBrowserPanel.tsx`<br>`src/agora/library/LibraryAssetDetailDrawer.tsx`<br>`src/agora/library/LibrarySavePublishDialog.tsx`<br>`src/agora/library/LibraryInstallBindingDialog.tsx`<br>`src/agora/library/LibraryImportExportDialog.tsx`<br>`src/agora/library/LibraryBrowserPanel.test.tsx`<br>`src/agora/library/LibraryWorkflows.test.tsx`<br>`src/agora/library/fixtures/libraryContractFixtures.ts` | Test fixtures live strictly under `fixtures/` and are NEVER imported in production bundles; Library install delegates to existing workspace preview/accept client |
-| **Frontend Integration Owner** *(shared existing files)* | `src/lib/bff-v1/agora/tradingRoom.ts`<br>`src/lib/bff-v1/agora/tradingRoom.test.ts`<br>`src/agora/TradingDeskLayout.tsx`<br>`src/agora/pages/trading-room/TradingRoomWorkspace.tsx`<br>`src/agora/trading-room/WorkspaceGridEditor.tsx`<br>`src/agora/drawers/GlobalDrawers.tsx`<br>`e2e/agora-shell-hosted.spec.ts` | Sole writer wiring `If-Match` onto `acceptTradingRoomWorkspaceProposalWithMeta`, mounting Library panels/triggers in Trading Desk navigation/workspace, and deleting Alias A E2E stub |
-| **Canonical Contract Owner (FE generated outputs)** | `src/lib/bff-v1/agora/types.ts`<br>`src/lib/bff-v1/agora/contract-snapshot.json` | Regenerated exclusively via `scripts/contract-drift-check.mjs --write` |
+| **Library UI/client PR** | Existing/planned `src/lib/bff-v1/agora/library.ts` / `library.test.ts`; `src/agora/library/LibraryBrowserPanel.tsx`, `LibraryAssetDetailDrawer.tsx`, `LibrarySavePublishDialog.tsx`, `LibraryInstallBindingDialog.tsx`, `LibraryImportExportDialog.tsx`; corresponding tests and `fixtures/libraryContractFixtures.ts` | `depends_on` merged canonical contract and client seam. Fixtures are test-only. Installation delegates to the existing preview/accept operation contract and requires real backend/runtime evidence before acceptance |
+| **FE Library wiring/caller migration PR** | `src/lib/bff-v1/agora/tradingRoom.ts` / tests, `src/agora/TradingDeskLayout.tsx`, `src/agora/pages/trading-room/TradingRoomWorkspace.tsx`, `src/agora/trading-room/WorkspaceGridEditor.tsx`, `src/agora/drawers/GlobalDrawers.tsx`, `e2e/agora-shell-hosted.spec.ts` | `depends_on` UI/client producer(s); wire headers and panels through existing entry points, migrate all Alias A uses to B and remove redundant stubs. Its actual task/merge identity is an upstream dependency of the BE Alias retirement PR |
+| **Canonical Contract consumer PR** | `scripts/contract-drift-check.mjs`, `src/lib/bff-v1/agora/types.ts`, `src/lib/bff-v1/agora/contract-snapshot.json` and all discovered pinned consumers | Same contract owner as BE bundle; regenerate through the existing tool against the single selected successor. No independently edited schema copy |
+
+The Library module plan does not assert D1 proposal/review storage or allowlist CI already exists. WP-7 first publishes the reviewed plugin release-record/ABI seam and executable fixtures; compatible artifact CI, host lifecycle and activation/revocation implementations can then proceed in parallel according to document 08. Required missing pipeline work is implementation scope, not documentation reuse.
 
 ---
 
-## 6. Exhaustive Caller Inventory of Both `get_strategy_workspace` GET Aliases & `TEMP_COMPAT` Retirement Trigger
+## 6. Strategy Workspace Alias Inventory and One Retirement Owner
 
-### 6.1 Complete Verified Caller Inventory
+### 6.1 Historical Verified Caller Inventory and Required Current Recheck
 
-Inspected via full-repository `git grep` across `ajoe734/pantheon@d541fac0b7c7268667c5cff8138fa8fa42e3a6f9` and `ajoe734/execute-plans@d6c109ad29975d64d5227759f92c26c6888ddc14`:
+The following original inventory was inspected via full-repository `git grep` across `ajoe734/pantheon@d541fac0b7c7268667c5cff8138fa8fa42e3a6f9` and `ajoe734/execute-plans@d6c109ad29975d64d5227759f92c26c6888ddc14`:
+
+The correction baseline still exposes Alias A; the original list below is provenance, not proof of zero current external callers or completed removal. Before deletion, the retirement PR reruns source/consumer/route inventory against both actual PR heads and records any real supported external consumers and their migration. Historical line numbers must not be treated as current edit offsets.
 
 #### Alias B — `GET /bff/agora/strategies/{strategy_id}/trading-room/workspace` → **CANONICAL (`KEEP`)**
 
@@ -738,7 +855,7 @@ Inspected via full-repository `git grep` across `ajoe734/pantheon@d541fac0b7c726
 | `execute-plans` | `e2e/agora-shell-hosted.spec.ts:742` | E2E test stub | Delete redundant `\|\| path === \`/bff/agora/trading-room/strategies/${STRATEGY_ID}/workspace\`` branch |
 | `pantheon` / `execute-plans` | Production FE, production BE, OpenClaw skills, scripts | **0 production callers** | Verified 0 active production callers across both repositories |
 
-#### Related Strategy Lookup Route (Explicitly Inventoried — Zero Blind Spots)
+#### Related Strategy Lookup Route (Historical Inventory)
 
 - `GET /bff/agora/trading-room/workspaces/lookup?strategy_id=...&strategy_version=...` (`workspaces.py:202`, `service.py:2230`):
   - **Callers:** 0 production FE callers in `execute-plans`; 1 BE unit test (`test_agora_projections_workspace_pool_identity.py:91,123`); 2 route manifests (`backend_routes_manifest.json:545`, `route-diff-baseline.json:1413-1415`).
@@ -749,28 +866,27 @@ Inspected via full-repository `git grep` across `ajoe734/pantheon@d541fac0b7c726
 | Required Field | Frozen Decision |
 |---|---|
 | **Artifact / Symbol** | `pantheon:services/control-plane/bff/agora/trading_room/routes/workspaces.py:229` (`@router.get("/bff/agora/trading-room/strategies/{strategy_id}/workspace")`) |
-| **Accountable Owner** | Backend Integration Owner (`pantheon` `workspaces.py` + route snapshots + BE test) & Frontend Integration Owner (`execute-plans` `e2e/agora-shell-hosted.spec.ts:742`) |
-| **Supported Consumers During Window** | Only the 2 test call sites listed above (`test_agora_projections_workspace_pool_identity.py:86,110` and `e2e/agora-shell-hosted.spec.ts:742`) plus any pre-cutover dev browser sessions in flight |
+| **Accountable Owner** | **One WP-8 Backend Workspace lifecycle owner**, using the existing correction task `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` for document 08's **Alias retirement wiring PR**; do not create a competing Alias task. Its TaskStore `depends_on` names the actual FE caller/test migration task(s); FE contributors do not become a second accountable retirement owner. The canonical workflow must verify/update actual artifact scope and dependencies; this document does not claim those TaskStore writes occurred |
+| **Supported Consumers During Window** | The historical test sites above plus any supported consumers discovered by the current PR-head/deployment inventory; list each migrated caller and its replacement. Do not infer a new universal retention window from possible browser sessions |
 | **Behavior During Window** | Strictly delegates to `ctx.service.get_strategy_workspace` (zero independent validation or logic); emits `Deprecation: true` and `Link: </bff/agora/strategies/{strategy_id}/trading-room/workspace>; rel="successor-version"` |
-| **Exact Removal Trigger** | All four conditions satisfied: (1) `e2e/agora-shell-hosted.spec.ts:742` branch deleted on `execute-plans` `dev`; (2) `test_agora_projections_workspace_pool_identity.py:86,110` migrated to Alias B + 404 assertion added; (3) `backend_routes_manifest.json` & `route-diff-baseline.json` regenerated; (4) hosted dev BFF access logs show `0` non-synthetic requests to `/bff/agora/trading-room/strategies/*/workspace` for 7 consecutive calendar days after WP-8 lifecycle PR deploys |
-| **Exact Release Boundary / Hard Deadline** | Must be removed **before WP-8 closes** (hard ceiling: `agora.library.v1` WP-8 hosted acceptance release; cannot be deferred to a post-WP-8 cleanup task) |
-| **Required Removal Evidence** | `git grep` across `pantheon` and `execute-plans` returning 0 active source/test/manifest hits, regenerated route snapshots, green `test_agora_projections_workspace_pool_identity.py` + `e2e/agora-shell-hosted.spec.ts`, and merge commit SHAs recorded in Doc 07 §6 ledger |
+| **Exact Removal Trigger** | All supported callers are migrated to Alias B and the actual FE migration dependencies have merged; BE callers/tests switch, the Alias A decorator is removed, route manifests are regenerated, and the old route returns 404 while B retains its scope/query behavior. Recheck observed deployment traffic for real supported consumers where available; there is no arbitrary seven-calendar-day prerequisite |
+| **Exact Release Boundary / Hard Deadline** | Removal and dependent caller migrations are a **prerequisite for overall implementation acceptance**. One retirement task owns completion; WP-3 and Library storage lanes must not each assume the other deletes it, and no merged component PR implies retirement is complete |
+| **Required Removal Evidence** | Current source/manifest inventory showing no active Alias A callers or registration (an explicit negative 404 test and historical documentation may mention the string), regenerated route snapshots, targeted BE/FE route tests, and dependency/merge identities recorded in the document 07 ledger and TaskStore |
 
-### 6.3 Updated Doc 07 §6 Disposition Ledger Rows (Ready for SD Integrator Sync)
+### 6.3 Current Disposition Obligations for Document 07
 
-| Repo + Base SHA | File + Symbol | All Callers | Target Owner | Action | Migration Dependency & Responsible Lane | Verification & Deletion Timing |
-|---|---|---|---|---|---|---|
-| `pantheon@d541fac0b7` | `services/control-plane/bff/agora/trading_room/routes/workspaces.py:229` (`GET /bff/agora/trading-room/strategies/{strategy_id}/workspace`) | `test_agora_projections_workspace_pool_identity.py:86,110`, `e2e/agora-shell-hosted.spec.ts:742`, 2 route snapshots (0 prod callers) | `TradingRoomService.get_strategy_workspace` via Alias B | `TEMP_COMPAT` | Migrate 2 test sites + 7d 0-traffic dev log check; Backend + Frontend Integrators | Delete before WP-8 closes (see §6.2) |
-| `pantheon@d541fac0b7` | `services/control-plane/bff/agora/trading_room/routes/workspaces.py:230` (`GET /bff/agora/strategies/{strategy_id}/trading-room/workspace`) | `tradingRoom.ts:1353`, `TradingRoomWorkspace.tsx:732`, `GlobalDrawers.tsx:1653,2014`, 3 E2E specs, 7 test files | Same (`TradingRoomService.get_strategy_workspace`) | `KEEP` | None (canonical alias); migrate `?version=` test param to `?strategy_version=` | Retain permanently |
-| `pantheon@d541fac0b7` | `services/control-plane/bff/agora/trading_room/service.py:313` (`check_idempotency`) & `store.py:422` (`check_and_record_idempotency_key` boolean dict) | All workspace/decision/intent mutation methods in `service.py` | Atomic `agora.trading_room_idempotency` in `TradingRoomStore` / `PostgresTradingRoomStore` | `MIGRATE_DELETE` | WP-8 / WP-3 Backend Integrator | Migrate callers to `IdempotencyContext` + request-hash replay; delete boolean-only `_idempotency_keys` path in same PR |
-| `pantheon@d541fac0b7` | `services/control-plane/bff/agora/trading_room/service.py:480` (`persist_workspace_with_version` split 2-call write) | `accept_workspace_proposal`, `update_workspace_layout`, `add/patch_workspace_view`, `add/patch_workspace_widget`, `accept_widget_revision_proposal`, `rollback_workspace_version` | Single-TX `store.commit_workspace_mutation` | `EXTEND` | WP-8 / WP-3 Backend Integrator | Refactor all callers to single atomic TX; prove via `test_workspace_atomic_cas.py` |
-| `pantheon@d541fac0b7` | `services/control-plane/bff/agora/trading_room/routes/library.py` & `library_*.py` | Planned Library UI (`execute-plans/src/agora/library/*`) & Servant flows | `TradingRoomService` + `PostgresTradingRoomStore` (`agora.library_*`) | `EXTEND` *(replaces Doc 07 `NOT_FOUND`)* | WP-8 Persistence & Library UI lanes | Frozen in §§2–5; verified via `test_library_persistence.py` & `LibraryWorkflows.test.tsx` |
+| Correction baseline / surface | Current source fact | Target owner and action | Required evidence |
+|---|---|---|---|
+| `ead9b7c...` / Alias A route, tests and manifests | Legacy route remains registered; old freeze did not remove it | WP-8 Backend Workspace lifecycle **Alias retirement wiring PR**, `depends_on` actual FE migration; `MIGRATE_DELETE` | §6.2 removal/404/canonical-B checks and merged dependency identities before overall acceptance |
+| Canonical Alias B | Existing strategy-scoped Workspace lookup | Existing Workspace read operation; `KEEP` | Current inventory plus canonical `strategy_version` client/query behavior |
+| Workspace atomic helpers / request-hash replay | `library_store.py:commit_workspace_mutation` and `commit_library_workspace_operation` already exist; original d541 gaps are historical | Seam/wiring PR preserves those behaviors through Workspace revision port + shared UoW and normalized receipt storage; `EXTEND` | CAS/create/replace/concurrent-retry/crash parity on PostgreSQL and memory; delete only superseded boolean/idempotency paths after all live callers migrate |
+| Library application/routes | Existing `LibraryService`, routes and global JSONB implementation | Keep single application API; normalized repository/migration + wiring retirement chain; `MIGRATE_DELETE` old persistence branch | Actual table/index migration, backfill identity/quota/ACL/receipt checks, no `library-v1` runtime writer and no second Workspace operation |
 
 ---
 
 ## 7. Frozen Contract Fixtures & Verification Matrix (SD §14.2 Row 9)
 
-All digests below were computed and verified programmatically against `services/control-plane/bff/agora/widget_registry.py:_validate_widget_spec` at `d541fac0b7c7268667c5cff8138fa8fa42e3a6f9`.
+The original freeze recorded request/payload fixture verification at `d541fac0b7c7268667c5cff8138fa8fa42e3a6f9`. Fixture C below corrects the Registry checksum spelling and recomputes the canonical package digest at revision 2.3. These document calculations are distinct from executing the full current schema/import/hosted acceptance suite.
 
 ### 7.1 Fixture A — Valid `accept_workspace_proposal` (Initial Create + Idempotency Request Hash)
 
@@ -795,12 +911,14 @@ All digests below were computed and verified programmatically against `services/
   - Matching current ETag & `baseDashboardVersion == 2`: `200 OK`, advances atomically to `dashboardVersion: 3`, records `trdv_trw_112233445566_v3`, marks proposal `"accepted"`, appends `workspace_revision_decisions`.
   - Stale ETag (workspace moved to `v3` concurrently): `412 PRECONDITION_FAILED` (`detail_type: "workspace_etag_mismatch"`), includes `current_etag`, `current_version: 3`, `latest_href`.
 
-### 7.3 Fixture C — Valid `agora.library.package.v1` Export/Import Envelope (Validated Against Live `widget_registry.v1`)
+### 7.3 Fixture C — Corrected `agora.library.package.v1` Export/Import Envelope
 
-- **Live validator result (`_validate_widget_spec`):** `{"valid": true, "errors": [], "registry_version": "widget_registry.v1", "schema_hash": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"}`
+The original freeze recorded the payload validator result below. At correction revision 2.3 the pinned Registry file digest and the content/package canonical byte hashes were recomputed; this is not a claim that the corrected complete package passed a hosted end-to-end import. Implementing consumer fixtures must validate it against the selected schema/Registry and actual import pipeline.
+
+- **Original recorded payload validator result (`_validate_widget_spec`):** `{"valid": true, "errors": [], "registry_version": "widget_registry.v1", "schema_hash": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"}`
 - **Verified `content_sha256`:** `a972930f88d29f9ae2d3aa0fd21ba261e8975217e5ebb015f1d6e48bd10f0f9b` (`1,067` bytes <= 128 KiB)
-- **Verified `query_param_schema_digest`:** `4e1ed1651cb6c609d5fa254f781d4e66676144dc346f57ee35d28d9960f72ebe`
-- **Verified `package_sha256`:** `7b70a0a942e2fd5261a293f85ff442cb0ea867f86f501b95521c57b1fe267cd5` (`2,621` bytes <= 256 KiB)
+- **Original recorded `query_param_schema_digest`:** `4e1ed1651cb6c609d5fa254f781d4e66676144dc346f57ee35d28d9960f72ebe`
+- **Verified `package_sha256`:** `0aca498dd2820e7a86d6504e77b2a1e7e1c0c16e8c172dd6b2daf5a446abee88` (`2,628` canonical bytes before the digest field; `2,712` full canonical envelope bytes <= 256 KiB)
 
 ```json
 {
@@ -835,7 +953,7 @@ All digests below were computed and verified programmatically against `services/
     "lock_schema_version": "1.0",
     "registry": {
       "registry_version": "widget_registry.v1",
-      "registry_checksum": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
+      "registry_checksum": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
     },
     "widget_definitions": [
       {
@@ -899,7 +1017,7 @@ All digests below were computed and verified programmatically against `services/
     "version": 1,
     "created_at": "2026-12-07T00:00:00Z"
   },
-  "package_sha256": "7b70a0a942e2fd5261a293f85ff442cb0ea867f86f501b95521c57b1fe267cd5"
+  "package_sha256": "0aca498dd2820e7a86d6504e77b2a1e7e1c0c16e8c172dd6b2daf5a446abee88"
 }
 ```
 
@@ -916,8 +1034,10 @@ All digests below were computed and verified programmatically against `services/
 | `NEG-IMP-SIZE` | Package > `262,144` bytes OR single widget > `131,072` bytes | `413 REQUEST_TOO_LARGE` (`library_package_too_large`) |
 | `NEG-EXPORT-RESTRICTED` | Export `related_branch_network` (`sensitivity: "restricted"`) | `403 FORBIDDEN` (`library_export_forbidden_by_sensitivity`) |
 | `NEG-INSTALL-UNLISTED-RACE` | Release unlisted between `installations/preview` and `installations/apply` | `409 RESOURCE_CONFLICT` (`library_release_unlisted`); workspace untouched |
-| `NEG-INSTALL-REVOKED` | Release or pinned plugin revoked before `apply` or before runtime mount | `409 RESOURCE_CONFLICT` (`library_release_revoked`); existing installation marked `revoked_blocked` |
+| `NEG-INSTALL-REVOKED` | Release or pinned plugin revoked before `apply` or before runtime mount | `409 RESOURCE_CONFLICT` (`library_release_revoked`); effective installation read is `revoked_blocked` from the authoritative release tombstone; no unbounded fan-out mutation |
 | `NEG-AUTH-PRIVATE-MASK` | User B (same or foreign tenant) reads/searches User A's private `asset_id` | `404 RESOURCE_NOT_FOUND` (`library_resource_not_found`); 0 search hits, 0 count leak |
+
+Additional receipt/migration fixtures cover: a 256 KiB export whose original timestamp/body/ETag replay identically after its asset changes; a large Workspace response from the exact immutable version; access loss denying replay without a new commit; receipt-pinned payload/serializer surviving normal cleanup; byte-quota exhaustion rolling back the effect; a committed install receipt held only in `trading-room-v1`; and racing Workspace/Library writers fenced during the two-row cutover. A truncated legacy receipt without provable original bytes is a migration failure, never silently compared with today's asset. Revocation tests use more installations than the per-operation metadata budget and verify immediate authoritative blocking without fan-out writes.
 
 ### 7.5 Verification & Acceptance Gate Mapping (Doc 06 §11 + Doc 07 §4)
 
@@ -925,22 +1045,25 @@ All digests below were computed and verified programmatically against `services/
 |---|---|---|
 | **Local Unit & Contract (Memory + Postgres)** | `test_workspace_atomic_cas.py` + `test_library_persistence.py` + `test_postgres_store.py` (`TEST_DATABASE_URL`) | Doc 07 §4 gaps 1–5 (CAS, single-TX rollback on injected crash, request-hash replay, `If-Match` create/replace) + Doc 06 §11 journeys 1–10 + quota/cleanup enforcement + 100% adapter parity |
 | **Frontend Component & Client** | `library.test.ts` + `LibraryBrowserPanel.test.tsx` + `LibraryWorkflows.test.tsx` + updated `tradingRoom.test.ts` | Exact client headers (`If-Match`, `Idempotency-Key`), recipient binding UX, denied/unlisted/revoked states, zero production fixture fallback |
-| **Integrated Source & Alias Retirement** | `test_agora_projections_workspace_pool_identity.py` + `e2e/agora-shell-hosted.spec.ts` + `scripts/contract-drift-check.mjs` + `git grep` | Single canonical workspace mutation path, regenerated contract types/manifests, Alias A retirement |
-| **Hosted Dev Read-Only Acceptance Probe** *(separate delivery gate)* | Executable read-only probe verifying hosted `AGORA_TRADING_ROOM_STORE_BACKEND=postgres`, `agora.library_*` tables present, `GET /bff/agora/library/search` auth boundary, `storage-manifest.json` bounds, and 0 Alias A traffic | Required before reporting WP-8 as `accepted` on hosted dev (never claimed by this doc freeze) |
+| **Integrated Source & Alias Retirement** | Targeted BE/FE route tests, `scripts/contract-drift-check.mjs`, current source inventory and TaskStore dependency/merge records | One canonical Workspace operation, single selected bundle/types, Alias A retirement by its one owner after actual FE caller migration |
+| **Migration and Normalized Scale** | Versioned SQL + exact migration-spec digest, bounded backfill/rollback artifacts, catalog readback, SQL plans and concurrent-tenant tests | Normalized tables/constraints/indexes, both legacy receipt sets and immutable response reconstruction, IDs/pins/ACL parity, gated atomic cutover, quotas/search and old Library JSONB retirement |
+| **Hosted Dev Read-Only Acceptance Probe** *(separate delivery gate)* | Executable read-only probe verifying hosted `AGORA_TRADING_ROOM_STORE_BACKEND=postgres`, `agora.library_*` tables present, `GET /bff/agora/library/search` auth boundary, `storage-manifest.json` bounds, and the actual Alias retirement/canonical-B behavior | Required before reporting WP-8 as `accepted` on hosted dev (never claimed by this doc freeze) |
 
 ---
 
-## 8. Downstream Consumer Handoff & Residual Findings (Doc 08 §7)
+## 8. Downstream Consumer Handoff and Runtime Dependencies
 
-| Consumer Lane | Unblocked Immediately by This Freeze | Remaining Dependency Before Integrated Acceptance |
+| Consumer | Available contract | Required producer/runtime evidence |
 |---|---|---|
-| **WP-8 Library Persistence (BE)** | Full relational schema, atomic transaction helpers, REST API, access predicates, sanitization, export/import v1, budgets, exclusive filenames | Backend Integrator wiring into `store.py`/`service.py`/`router.py`/`workspaces.py`; WP-2 v2 schema plugin/Vega validator hook when `spec_version == "2.1"` lands |
-| **WP-8 Library UI (FE)** | Full REST API contract, error codes, ETag/`If-Match`/`Idempotency-Key` headers, exclusive filenames, frozen contract fixtures for unit tests | Generated `types.ts` from Canonical Contract Owner; real hosted backend + Frontend Integrator wiring |
-| **WP-3 Proposal Factory & Shared BE Integrator** | Atomic CAS/`If-Match` (`create` vs `replace`)/request-hash idempotency spec on `TradingRoomService` + `PostgresTradingRoomStore` and Alias A `TEMP_COMPAT` retirement plan | Coordinated FE `acceptTradingRoomWorkspaceProposalWithMeta` `If-Match` update |
-| **WP-6 Boundary Review** | Access predicate truth table, 404 existence masking, redaction rules, zero-OpenClaw-on-Library-read guarantee, Agora-only error vocabulary | Live call traces once WP-8 wires to `TradingRoomService` |
-| **SD Integrator** | Doc 07 §6 updated ledger rows (§6.3) and Doc 06/SD §14 closure cross-reference | Reconcile sibling freezes (`AGORA-VIZ-SD-SCHEMA-REGISTRY-20261207`, `AGORA-VIZ-SD-DATA-FACTOR-20261207`) into `02_SD` §14.3 closure table |
+| **WP-8 Library repository/migration** | Existing API semantics, normalized DDL, ACLs, budgets and selected atomic transaction | Merged Workspace port/UoW seam, migration/backfill fixtures, production PostgreSQL adapter evidence and the single combined schema bundle |
+| **WP-8 Library UI/client** | API/errors/headers, recipient binding, stable operation identities and corrected fixtures | Merged generated contracts; actual backend wiring and plugin/Vega/data capabilities for the respective journeys. Test fixtures never become production data |
+| **Workspace lifecycle / BE wiring** | CAS/create-vs-replace/replay contract and narrow port | Single shared-connection adapter, repository migration checks and compatible caller updates; no second Workspace writer |
+| **Alias retirement wiring PR** | §6 inventory and removal criteria, canonical Alias B | Explicit `depends_on` actual FE migration tasks; one WP-8 Backend Workspace lifecycle owner; current source/route and release evidence |
+| **WP-7 plugin implementation** | Dependency pin/revocation consumption contract; D1 governance only | Implemented release-record seam, reviewed artifact/CI allowlist, host lifecycle and activation/revocation before Library plugin journey can pass |
+| **Boundary review** | ACL-before-projection, existence masking, sanitization and recipient authority rules | Live call traces through normalized repository and existing Workspace operation, with no OpenClaw/MCP chart-refresh path |
+| **Canonical contract / SD owner** | Corrected freeze and current-source distinctions | Reconcile Schema/Data freezes, one bundle and generated consumers; update document 08 actual task DAG and document 09 correction evidence. Original v1 reviewer attribution is not new approval |
 
 ### Residual Findings Outside This Task Scope
 
-1. **`agora.trading_room_store_state` terminal decision-event retention (existing RC4 residual):** Confirmed in `docs/operations/storage-manifest.json:6944-6966` (`AGORA-DECISION-PROJECTION-TRADING-ROOM-WIRE-20261203`), terminal decision events in `trading_room_store_state` remain uncapped. Already attached to RC4; this Library freeze avoids adding any Library data to `trading_room_store_state` and bounds all new `agora.library_*` and `agora.trading_room_idempotency` tables explicitly under §4.
+1. **`agora.trading_room_store_state` terminal decision-event retention (existing RC4 residual):** Confirmed in `docs/operations/storage-manifest.json:6944-6966` (`AGORA-DECISION-PROJECTION-TRADING-ROOM-WIRE-20261203`), terminal decision events in `trading_room_store_state` remain uncapped. Already attached to RC4; the corrected normalized design removes the existing global Library JSONB branch and avoids adding Library data to the retained Workspace value and bounds all new `agora.library_*` and `agora.trading_room_idempotency` tables explicitly under §4.
 2. **Group-based sharing claims in `identity/scope.py`:** Verified `services/control-plane/bff/agora/identity/scope.py` currently resolves `tenant_id`, `user_id`, and `capabilities`/`roles`, with no standardized JWT `groups` claim extractor yet. This freeze defines `principal_type IN ('user', 'role', 'group')` so `user` and `role` grants work immediately against existing authenticated claims while `group` grants fail closed unless a verified `groups` claim is present on the authenticated token.
