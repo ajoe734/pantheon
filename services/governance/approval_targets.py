@@ -105,53 +105,47 @@ TOOL_CAPABILITY_DECISION_KINDS = frozenset({
     'worker_activation',
     'data_entitlement',
 })
-_FORBIDDEN_ENGINEERING_SCOPE_PREFIXES = (
-    # Execution / LEAN / trading / broker / capital / promotion surfaces
-    'services/execution/',
-    'services/broker/',
-    'services/capital/',
-    'services/trade_journey/',
-    'services/promotion/',
-    'services/paper_fleet_reconciler/',
-    'services/reconciliation-drift/',
-    'lean/',
-    # Governance / permissions / auth / principal / service-token surfaces
-    'services/governance/',
-    'services/control-plane/governance/',
-    'services/control-plane/permissions/',
-    'services/control-plane/internal/',
-    'services/control_plane/internal/',
-    'services/auth/',
-    'services/dev-paper-principal-issuer/',
-    'services/runtime_auth.py',
-    'services/runtime_auth_inbound.py',
-    'services/service_token_file.py',
-    'services/external_egress.py',
-    # BFF / RuntimeBinding / runtime-manager / deployment control surfaces
-    'services/control-plane/bff/',
-    'services/bff/',
-    'services/runtime-manager/',
-    'services/runtime_manager/',
-    'services/deployment/',
-    'services/loop-control/',
-    # Repository / CI / orchestrator / secrets / deploy infrastructure
-    '.git/',
-    '.github/',
-    '.orchestrator/',
-    'secrets/',
-    'deploy/',
-    'env/',
+# Strict explicit allowlist of engineering scope prefixes permitted for DEV-A tool-gap tasks.
+# Any path outside these prefixes (including scripts/ai_status.py, scripts/human-ops-status.sh,
+# deploy scripts, ai-task-archive/, services/persona/, persona_tool_broker.py, docker-compose.yml,
+# governance/execution/capital/auth/BFF/.orchestrator) is rejected fail-closed.
+ALLOWED_ENGINEERING_SCOPE_PREFIXES = (
+    'services/research-worker-gateway/',
+    'services/research/adapters/',
+    'services/research/mcp/',
+    'services/source_ingestion/',
+    'integrations/openclaw/plugins/pantheon-persona-tools/',
 )
-_FORBIDDEN_GRANT_TOOL_TOKEN_RE = re.compile(
-    r'(?:^|[^a-z0-9])('
-    r'shell|exec|bash|sh|process|write|edit|apply_patch|patch|browser|web_fetch|web_search|cron|'
-    r'secret|secrets|token|credential|credentials|admin|administrator|'
-    r'order|orders|place_order|submit_order|trade|trading|broker|capital|capital_pool|'
-    r'capital_binding|runtime_binding|runtimebinding|lifecycle|lifecycle_promote|promote|deploy|'
-    r'live_execute|kill_switch|sandbox_escape|profile_patch'
-    r')(?:$|[^a-z0-9])',
-    re.I,
-)
+# Strict explicit allowlist of governed brokered / native tools eligible for dynamic Persona grants.
+# Rejects all OpenClaw admin/remote/group tools (gateway, nodes, message, sessions_send, canvas,
+# group:*, exec, shell, browser, web_fetch, etc.) and any unregistered tool name fail-closed.
+GRANTABLE_PERSONA_BROKERED_TOOLS = frozenset({
+    'tool_search',
+    'tool_describe',
+    'tool_call',
+    'sessions_spawn',
+    'sessions_yield',
+    'read_action_evidence_segment',
+    'market_data_get_snapshot',
+    'quant_research_run_diagnostics',
+    'research_run_backtest',
+    'pricing_run_analytics',
+})
+# Exact canonical capability tokens that bind a ToolCapabilityRequest (requested_operation or
+# candidate_capability_ref) to each grantable tool.
+GRANTABLE_TOOL_CAPABILITY_BINDINGS: dict[str, frozenset[str]] = {
+    'tool_search': frozenset({'tool_search', 'native_tool_search', 'tool_discovery'}),
+    'tool_describe': frozenset({'tool_describe', 'tool_search', 'native_tool_search', 'tool_discovery'}),
+    'tool_call': frozenset({'tool_call', 'native_tool_search'}),
+    'sessions_spawn': frozenset({'sessions_spawn', 'native_subagent', 'research_child_delegation'}),
+    'sessions_yield': frozenset({'sessions_yield', 'sessions_spawn', 'native_subagent', 'research_child_delegation'}),
+    'read_action_evidence_segment': frozenset({'read_action_evidence_segment', 'action_evidence_segment', 'evidence_segment_read'}),
+    'market_data_get_snapshot': frozenset({'market_data_get_snapshot', 'market_data.get_snapshot'}),
+    'quant_research_run_diagnostics': frozenset({'quant_research_run_diagnostics', 'quant_research.run_diagnostics', 'quant_diagnostics'}),
+    'research_run_backtest': frozenset({'research_run_backtest', 'research.run_backtest', 'research_backtest'}),
+    'pricing_run_analytics': frozenset({'pricing_run_analytics', 'pricing.run_analytics', 'pricing_analytics'}),
+}
+_CAPABILITY_BINDING_TOKEN_RE = re.compile(r'[a-z0-9]+(?:[._][a-z0-9]+)*', re.I)
 _GRANT_SCOPE_READ_WRITE = frozenset({'read_only', 'staged_artifact_write'})
 _GRANT_SCOPE_ALLOWED_KEYS = frozenset({
     'decision_kind',
@@ -275,36 +269,87 @@ def classify_tool_capability_gap(gap_type: Any) -> dict[str, Any]:
     return dict(TOOL_CAPABILITY_GAP_ROUTING[clean])
 
 
-def is_forbidden_engineering_scope_path(path: str) -> bool:
-    """Reject traversal, wildcards, absolute paths, and capital/trading/auth/BFF/RuntimeBinding/bridge surfaces."""
+def normalize_engineering_scope_path(path: str) -> str | None:
+    """Return canonical posix relative path (preserving trailing '/' for dirs) or None if invalid."""
     clean = str(path or '').strip()
-    if not clean or clean.startswith('/') or clean.startswith('\\'):
-        return True
+    if not clean or clean.startswith('/') or clean.startswith('\\') or '\\' in clean:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        return None
     if any(ch in clean for ch in ('*', '?', '[', ']')):
-        return True
-    normalized = clean.replace('\\', '/')
-    parts = [part for part in normalized.split('/') if part]
+        return None
+    is_dir = clean.endswith('/')
+    parts = [part for part in clean.split('/') if part]
     if not parts or any(part in {'.', '..'} for part in parts):
+        return None
+    return '/'.join(parts) + ('/' if is_dir else '')
+
+
+_ALLOWED_TOOL_GAP_EVIDENCE_RE = re.compile(
+    r'^docs/deployment/evidence/persona-tool-gap-[a-z0-9._-]+/evidence\.json$'
+)
+
+
+def is_allowed_engineering_scope_path(path: str) -> bool:
+    """Allow ONLY explicitly allowlisted research/MCP/adapter engineering scope paths."""
+    normalized = normalize_engineering_scope_path(path)
+    if normalized is None:
+        return False
+    lowered = normalized.lower()
+    if _ALLOWED_TOOL_GAP_EVIDENCE_RE.fullmatch(lowered):
         return True
-    lowered = '/'.join(parts).lower()
-    if lowered in {'ai-status.json', 'current-work.md'} or lowered.startswith('ai-activity-log.'):
-        return True
-    for prefix in _FORBIDDEN_ENGINEERING_SCOPE_PREFIXES:
+    stripped = lowered.rstrip('/')
+    for prefix in ALLOWED_ENGINEERING_SCOPE_PREFIXES:
         norm_prefix = prefix.rstrip('/')
-        if (
-            lowered == norm_prefix
-            or lowered.startswith(norm_prefix + '/')
-            or norm_prefix.startswith(lowered + '/')
-        ):
+        if stripped == norm_prefix or lowered.startswith(norm_prefix + '/'):
             return True
     return False
 
 
-def is_forbidden_grant_tool(name: str) -> bool:
+def is_forbidden_engineering_scope_path(path: str) -> bool:
+    """Strict allowlist inverse: reject every path outside ALLOWED_ENGINEERING_SCOPE_PREFIXES."""
+    return not is_allowed_engineering_scope_path(path)
+
+
+def is_allowed_grant_tool(name: str) -> bool:
+    """Strict explicit allowlist for dynamically grantable brokered/native Persona tools."""
     clean = str(name or '').strip()
-    if not clean:
-        return True
-    return bool(_FORBIDDEN_GRANT_TOOL_TOKEN_RE.search(clean))
+    return bool(clean) and clean in GRANTABLE_PERSONA_BROKERED_TOOLS
+
+
+def is_forbidden_grant_tool(name: str) -> bool:
+    return not is_allowed_grant_tool(name)
+
+
+def _extract_requested_capability_tokens(subject: Optional[Mapping[str, Any]]) -> set[str]:
+    if not isinstance(subject, Mapping):
+        return set()
+    tokens: set[str] = set()
+    for field_name in ('requested_operation', 'candidate_capability_ref'):
+        raw = str(subject.get(field_name) or '').strip()
+        if not raw:
+            continue
+        # Strip optional '@version' suffix on candidate refs (e.g. pricing_run_analytics@1.0.0).
+        head = raw.split('@', 1)[0].strip()
+        if head:
+            tokens.add(head.lower())
+        for match in _CAPABILITY_BINDING_TOKEN_RE.findall(raw):
+            tok = match.strip().lower()
+            if tok:
+                tokens.add(tok)
+    return tokens
+
+
+def tool_matches_requested_capability(tool_name: str, subject: Optional[Mapping[str, Any]]) -> bool:
+    """Verify a grantable tool is strictly bound to the ToolCapabilityRequest's requested capability."""
+    clean = str(tool_name or '').strip()
+    bindings = GRANTABLE_TOOL_CAPABILITY_BINDINGS.get(clean)
+    if not bindings:
+        return False
+    requested_tokens = _extract_requested_capability_tokens(subject)
+    if not requested_tokens:
+        return False
+    return bool(requested_tokens & bindings)
 
 
 def grant_scope_of(metadata: Optional[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
@@ -374,6 +419,11 @@ def grant_scope_errors(
                 seen_tools.add(clean)
                 if is_forbidden_grant_tool(clean):
                     errors.append(f'grant_scope.granted_tools contains forbidden capability: {clean}')
+                elif subj and (subj.get('requested_operation') or subj.get('candidate_capability_ref')):
+                    if not tool_matches_requested_capability(clean, subj):
+                        errors.append(
+                            f'grant_scope.granted_tools tool {clean} does not match requested capability'
+                        )
         for req_field in ('tool_version', 'schema_digest', 'server_id'):
             val = str(grant_scope.get(req_field) or '').strip()
             if not val or val.lower() == 'unknown':

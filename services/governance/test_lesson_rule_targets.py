@@ -218,7 +218,7 @@ def test_p3c_tool_replace_and_tool_revoke_grant_scope_contracts() -> None:
         "request_id": "tcr-p3c-001",
         "persona_id": "persona-alpha",
         "capability_gap_type": "existing_tool_permission",
-        "requested_operation": "replace pricing tool v1 with v2",
+        "requested_operation": "replace quant_research_run_diagnostics v1 with pricing_run_analytics v2",
         "content_digest": "b" * 64,
         "run_purpose": "daily_cycle",
         "read_write_behavior": "read_only",
@@ -323,3 +323,113 @@ def test_p3c_tool_replace_and_tool_revoke_grant_scope_contracts() -> None:
             {**good_revoke, "target_decision_id": ""}, subject=base_subject
         )
     )
+
+
+def test_r3_strict_brokered_tool_allowlist_capability_binding_and_engineering_scope_allowlist() -> None:
+    """R3: strict brokered-tool allowlist blocks OpenClaw admin/remote tools, binds grants to requested capability, and enforces DEV-A scope allowlist."""
+    from services.governance import approval_targets
+
+    digest = "c" * 64
+    base_subject = {
+        "request_id": "tcr-r3-001",
+        "persona_id": "persona-alpha",
+        "capability_gap_type": "existing_tool_permission",
+        "requested_operation": "tool_search",
+        "content_digest": digest,
+        "run_purpose": "daily_cycle",
+        "read_write_behavior": "read_only",
+        "data_classes": ["market_ohlcv"],
+    }
+    base_scope = {
+        "decision_kind": "tool_use_grant",
+        "tenant_id": "tenant-alpha",
+        "persona_id": "persona-alpha",
+        "request_id": "tcr-r3-001",
+        "request_version": "1",
+        "content_digest": digest,
+        "run_purpose": "daily_cycle",
+        "granted_tools": ["tool_search"],
+        "tool_version": "2026.7.1",
+        "schema_digest": "sha256:" + ("e" * 64),
+        "server_id": "openclaw-gateway-core",
+        "data_classes": ["market_ohlcv"],
+        "read_write_behavior": "read_only",
+    }
+    assert approval_targets.grant_scope_errors(base_scope, subject=base_subject) == []
+
+    # OpenClaw admin/remote/group tools and arbitrary unregistered names MUST be rejected fail-closed.
+    for admin_or_unknown in (
+        "gateway",
+        "nodes",
+        "message",
+        "sessions_send",
+        "canvas",
+        "group:*",
+        "group:runtime",
+        "group:nodes",
+        "group:messaging",
+        "*",
+        "corporate_events_read",
+        "custom_unregistered_tool",
+    ):
+        assert approval_targets.is_allowed_grant_tool(admin_or_unknown) is False
+        errs = approval_targets.grant_scope_errors(
+            {**base_scope, "granted_tools": [admin_or_unknown]},
+            subject=base_subject,
+        )
+        assert any("forbidden capability" in e for e in errs), (admin_or_unknown, errs)
+
+    # Granted tools MUST bind strictly to the requested capability (unrelated allowlisted tools rejected!).
+    for unrelated_tool in (
+        "market_data_get_snapshot",
+        "pricing_run_analytics",
+        "research_run_backtest",
+        "quant_research_run_diagnostics",
+        "sessions_spawn",
+        "read_action_evidence_segment",
+    ):
+        assert approval_targets.is_allowed_grant_tool(unrelated_tool) is True
+        errs = approval_targets.grant_scope_errors(
+            {**base_scope, "granted_tools": [unrelated_tool]},
+            subject=base_subject,
+        )
+        assert any("does not match requested capability" in e for e in errs), (unrelated_tool, errs)
+
+    # Matching requested capability passes for each allowlisted research/evidence tool.
+    for tool_id in (
+        "read_action_evidence_segment",
+        "market_data_get_snapshot",
+        "quant_research_run_diagnostics",
+        "research_run_backtest",
+        "pricing_run_analytics",
+    ):
+        subj = {**base_subject, "requested_operation": tool_id}
+        assert approval_targets.grant_scope_errors(
+            {**base_scope, "granted_tools": [tool_id]},
+            subject=subj,
+        ) == []
+
+    # DEV-A strict path allowlist blocks governance/tooling/deploy/archive/persona/broker/compose paths.
+    for blocked in (
+        "scripts/ai_status.py",
+        "scripts/human-ops-status.sh",
+        "scripts/deploy_nonprod_vm.sh",
+        "ai-task-archive/",
+        "ai-task-archive/tasks/T1.json",
+        "services/persona/",
+        "services/persona/write_owner.py",
+        "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "persona_tool_broker.py",
+        "docker-compose.yml",
+        "docs/operations/example-ops-doc.md",
+    ):
+        assert approval_targets.is_forbidden_engineering_scope_path(blocked) is True, blocked
+    for allowed in (
+        "services/research-worker-gateway/",
+        "services/research-worker-gateway/main.py",
+        "services/research/adapters/",
+        "services/research/adapters/statsmodels_adapter.py",
+        "services/source_ingestion/",
+        "docs/deployment/evidence/PERSONA-TOOL-GAP-ABC123-V1/evidence.json",
+    ):
+        assert approval_targets.is_forbidden_engineering_scope_path(allowed) is False, allowed

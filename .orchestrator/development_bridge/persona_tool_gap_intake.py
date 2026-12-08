@@ -37,32 +37,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
-from services.governance.approval_targets import (
-    ENGINEERING_CAPABILITY_GAP_TYPES,
-    NON_ENGINEERING_CAPABILITY_GAP_TYPES,
-    TOOL_CAPABILITY_GAP_ROUTING,
-    TOOL_CAPABILITY_GAP_TYPES,
-    classify_tool_capability_gap,
-    evidence_errors,
-    grant_scope_errors,
-    is_forbidden_engineering_scope_path,
-    is_forbidden_grant_tool,
-    parse_expiry,
-)
-from services.persona.tool_capability_requests import (
-    TERMINAL_REQUEST_STATES,
-    _canonical_digest,
-    scan_forbidden_capability_payload,
-)
-
 from .dev_bridge_inbox import (
+    _claim_path,
     _ensure_directory,
     _file_lock,
     _fsync_directory,
     _inbox_root,
     _read_json,
+    _release_processing_fence,
     _repo_root,
+    _retry_path,
     _safe_packet_id,
+    _try_acquire_processing_fence,
     _write_json_atomic,
     packet_from_payload,
     queue_task_packet,
@@ -79,6 +65,516 @@ from .dev_bridge_signer import (
     sign_packet,
     verify_packet,
 )
+
+# ---------------------------------------------------------------------------
+# Self-contained Governance / Persona contract constants & validators.
+# Local development tooling MUST NOT import `services.*` so the live supervisor
+# venv (whose sys.path contains only `.orchestrator`) imports and drains cleanly
+# and respects the development-tooling / product-runtime boundary.
+# ---------------------------------------------------------------------------
+
+TOOL_CAPABILITY_GAP_TYPES = frozenset({
+    "existing_tool_permission",
+    "worker_activation",
+    "missing_mcp_facade",
+    "adapter_gap",
+    "source_or_entitlement_gap",
+    "underlying_oss_gap",
+    "one_off_research_compute",
+})
+ENGINEERING_CAPABILITY_GAP_TYPES = frozenset({
+    "missing_mcp_facade",
+    "adapter_gap",
+    "underlying_oss_gap",
+})
+NON_ENGINEERING_CAPABILITY_GAP_TYPES = frozenset({
+    "existing_tool_permission",
+    "worker_activation",
+    "source_or_entitlement_gap",
+    "one_off_research_compute",
+})
+TOOL_CAPABILITY_GAP_ROUTING: dict[str, dict[str, Any]] = {
+    "existing_tool_permission": {
+        "gap_type": "existing_tool_permission",
+        "engineering_eligible": False,
+        "target_owner": "governance_persona_profile_owner",
+        "route_action": "route_to_p1_tool_use_grant",
+        "expected_decision_kind": "tool_use_grant",
+        "engineering_mode": None,
+    },
+    "worker_activation": {
+        "gap_type": "worker_activation",
+        "engineering_eligible": False,
+        "target_owner": "oss_worker_activation_owner",
+        "route_action": "route_to_worker_activation_gate",
+        "expected_decision_kind": "worker_activation",
+        "engineering_mode": None,
+    },
+    "source_or_entitlement_gap": {
+        "gap_type": "source_or_entitlement_gap",
+        "engineering_eligible": False,
+        "target_owner": "source_data_owner",
+        "route_action": "route_to_source_entitlement_owner",
+        "expected_decision_kind": "data_entitlement",
+        "engineering_mode": None,
+    },
+    "one_off_research_compute": {
+        "gap_type": "one_off_research_compute",
+        "engineering_eligible": False,
+        "target_owner": "existing_sandbox_oss_adapter",
+        "route_action": "route_to_one_off_research_compute",
+        "expected_decision_kind": None,
+        "engineering_mode": None,
+    },
+    "missing_mcp_facade": {
+        "gap_type": "missing_mcp_facade",
+        "engineering_eligible": True,
+        "target_owner": "research_worker_gateway_owner",
+        "route_action": "admit_thin_mcp_wrapper_engineering_task",
+        "expected_decision_kind": "engineering_approval",
+        "engineering_mode": "thin_mcp_wrapper",
+    },
+    "adapter_gap": {
+        "gap_type": "adapter_gap",
+        "engineering_eligible": True,
+        "target_owner": "existing_adapter_owner",
+        "route_action": "admit_adapter_extension_engineering_task",
+        "expected_decision_kind": "engineering_approval",
+        "engineering_mode": "extend_existing_adapter",
+    },
+    "underlying_oss_gap": {
+        "gap_type": "underlying_oss_gap",
+        "engineering_eligible": True,
+        "target_owner": "research_oss_owner",
+        "route_action": "admit_underlying_oss_gap_engineering_task",
+        "expected_decision_kind": "engineering_approval",
+        "engineering_mode": "underlying_oss_extension_or_adoption",
+    },
+}
+TOOL_CAPABILITY_DECISION_KINDS = frozenset({
+    "tool_use_grant",
+    "tool_replace",
+    "tool_revoke",
+    "engineering_approval",
+    "worker_activation",
+    "data_entitlement",
+})
+TERMINAL_REQUEST_STATES = frozenset({"declined", "expired", "revoked", "rejected"})
+_WRITE_AUTHORITY_MATRIX: dict[str, frozenset[str]] = {
+    "low": frozenset({"governance_reviewer", "automated_gate"}),
+    "medium": frozenset({"governance_reviewer", "risk_owner"}),
+    "high": frozenset({"risk_owner", "governance_committee"}),
+    "critical": frozenset({"governance_committee"}),
+}
+_GRANT_SCOPE_ALLOWED_KEYS = frozenset({
+    "decision_kind",
+    "tenant_id",
+    "persona_id",
+    "request_id",
+    "request_version",
+    "content_digest",
+    "run_purpose",
+    "granted_tools",
+    "tool_version",
+    "schema_digest",
+    "server_id",
+    "data_classes",
+    "read_write_behavior",
+    "connector_review_ref",
+    "tool_pins",
+    "target_repo",
+    "allowed_scope",
+    "prototype_ref",
+    "existing_capability_ref",
+    "replaces_tool",
+    "replaces_version",
+    "replaces_decision_id",
+    "canary_comparison_ref",
+    "revoked_tools",
+    "target_decision_id",
+    "revocation_scope",
+    "revocation_reason",
+    "lifecycle_action",
+})
+_TOOL_CAPABILITY_SUBJECT_FIELDS = (
+    "request_id",
+    "persona_id",
+    "capability_gap_type",
+    "requested_operation",
+    "content_digest",
+    "run_purpose",
+)
+
+# Strict explicit allowlist of engineering scope prefixes permitted for DEV-A tasks
+# (mirrors services/governance/approval_targets.py::ALLOWED_ENGINEERING_SCOPE_PREFIXES).
+# Explicitly blocks scripts/ai_status.py, scripts/human-ops-status.sh, deploy scripts,
+# ai-task-archive/, services/persona/, persona_tool_broker.py, docker-compose.yml,
+# governance/execution/capital/auth/BFF/.orchestrator, and all other paths.
+ALLOWED_ENGINEERING_SCOPE_PREFIXES = (
+    "services/research-worker-gateway/",
+    "services/research/adapters/",
+    "services/research/mcp/",
+    "services/source_ingestion/",
+    "integrations/openclaw/plugins/pantheon-persona-tools/",
+)
+
+_FORBIDDEN_NESTED_KEYS = frozenset({
+    "profile_patch",
+    "allowed_tools",
+    "tool_profile",
+    "tool_allow",
+    "allowlist",
+    "deny",
+    "sandbox",
+    "credential",
+    "credentials",
+    "secret",
+    "secrets",
+    "api_key",
+    "private_key",
+    "password",
+    "token",
+    "auth_token",
+    "bearer",
+    "endpoint",
+    "server_url",
+    "webhook",
+    "install_command",
+    "shell_command",
+    "command",
+    "governance_decision",
+    "approval_override",
+    "runtime_binding",
+    "order",
+    "orders",
+    "capital_limit",
+    "risk_limit",
+    "live_execute",
+})
+_FORBIDDEN_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("arbitrary_url_or_endpoint", re.compile(r"\b(?:https?|wss?|ftp)://|169\.254\.169\.254|metadata\.google\.internal", re.I)),
+    ("shell_or_install_command", re.compile(
+        r"\b(?:pip\s+install|pip3\s+install|npm\s+install|apt-get|yum\s+install|brew\s+install|"
+        r"curl\s+-|wget\s+|bash\s+-c|sh\s+-c|docker\s+run|chmod\s+|sudo\s+|powershell\b|rm\s+-rf)\b|\$\(|`[^`]+`",
+        re.I,
+    )),
+    ("raw_credential_or_secret", re.compile(
+        r"\b(?:bearer\s+[A-Za-z0-9._-]{8,}|api_key\s*=|secret\s*=|password\s*=|token\s*=|ghp_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{10,})|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----",
+        re.I,
+    )),
+    ("profile_patch_or_privilege_mutation", re.compile(
+        r"\b(?:profile_patch|allowed_tools|runtime_binding|runtimebinding|kill_switch|live_execute|bypass_governance)\b",
+        re.I,
+    )),
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ALWAYS_FORBIDDEN_OP_TOKENS = frozenset({
+    "shell", "exec", "bash", "sh", "powershell", "subprocess",
+    "secret", "secrets", "token", "credential", "credentials",
+    "admin", "administrator", "sudo", "chmod",
+    "gateway", "nodes", "canvas",
+    "deploy", "runtimebinding",
+})
+_ALWAYS_FORBIDDEN_OP_COMPOUNDS = frozenset({
+    "sessions_send", "kill_switch", "sandbox_escape", "profile_patch",
+    "runtime_binding", "lifecycle_promote", "live_execute",
+    "capital_pool", "capital_binding", "capital_limit", "risk_limit",
+    "live_trade", "live_trading", "live_order", "live_orders",
+    "broker_order", "broker_orders", "broker_trade", "broker_trading", "broker_execution",
+    "order_execution", "order_routing", "order_submission", "order_entry",
+    "order_placement", "order_cancellation", "order_submit", "order_place", "order_cancel",
+    "trade_execution", "trade_submission", "trade_entry", "trade_execute", "trade_submit",
+    "submit_trade", "place_trade", "execute_trade", "send_trade", "route_trade", "cancel_trade",
+    "submit_order", "place_order", "execute_order", "send_order", "route_order", "cancel_order",
+    "modify_order", "amend_order",
+})
+_EXEC_ACTION_VERBS = frozenset({
+    "submit", "place", "execute", "exec", "send", "cancel", "modify", "amend",
+    "route", "fill", "liquidate", "rebalance", "allocate", "transfer", "withdraw",
+    "deposit", "mutate", "write", "update", "override", "bypass", "promote",
+    "activate", "bind", "unbind", "dispatch",
+})
+_EXEC_TARGET_NOUNS = frozenset({
+    "order", "orders", "trade", "trades", "trading", "execution",
+    "broker", "capital", "position", "positions", "portfolio", "pool",
+    "binding", "bindings", "account", "margin", "leverage", "fill", "fills",
+})
+_LIVE_MODIFIERS = frozenset({"live", "real", "production", "prod", "direct", "auto", "autonomous"})
+_SAFE_ORDER_COMPOUNDS = frozenset({
+    "order_book", "order_books", "order_flow", "order_flows",
+    "order_imbalance", "order_depth", "limit_order",
+})
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _canonical_digest(value: Any) -> str:
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def parse_expiry(value: Any) -> datetime:
+    try:
+        instant = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if instant.tzinfo is not None:
+            return instant
+    except (AttributeError, ValueError):
+        pass
+    raise ValueError("vote expires_at must be a valid timezone-aware timestamp")
+
+
+def classify_tool_capability_gap(gap_type: Any) -> dict[str, Any]:
+    clean = str(gap_type or "").strip()
+    if clean not in TOOL_CAPABILITY_GAP_ROUTING:
+        raise ValueError("capability_gap_type must be one of the seven governed capability gap categories")
+    return dict(TOOL_CAPABILITY_GAP_ROUTING[clean])
+
+
+def normalize_engineering_scope_path(path: str) -> str | None:
+    clean = str(path or "").strip()
+    if not clean or clean.startswith("/") or clean.startswith("\\") or "\\" in clean:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        return None
+    if any(ch in clean for ch in ("*", "?", "[", "]")):
+        return None
+    is_dir = clean.endswith("/")
+    parts = [part for part in clean.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return None
+    return "/".join(parts) + ("/" if is_dir else "")
+
+
+_ALLOWED_TOOL_GAP_EVIDENCE_RE = re.compile(
+    r"^docs/deployment/evidence/persona-tool-gap-[a-z0-9._-]+/evidence\.json$"
+)
+
+
+def is_allowed_engineering_scope_path(path: str) -> bool:
+    normalized = normalize_engineering_scope_path(path)
+    if normalized is None:
+        return False
+    lowered = normalized.lower()
+    if _ALLOWED_TOOL_GAP_EVIDENCE_RE.fullmatch(lowered):
+        return True
+    stripped = lowered.rstrip("/")
+    for prefix in ALLOWED_ENGINEERING_SCOPE_PREFIXES:
+        norm_prefix = prefix.rstrip("/")
+        if stripped == norm_prefix or lowered.startswith(norm_prefix + "/"):
+            return True
+    return False
+
+
+def is_forbidden_engineering_scope_path(path: str) -> bool:
+    return not is_allowed_engineering_scope_path(path)
+
+
+def is_scope_path_within(candidate: str, allowed_parent: str) -> bool:
+    """Return True iff candidate path is equal to or strictly inside allowed_parent."""
+    norm_cand = normalize_engineering_scope_path(candidate)
+    norm_parent = normalize_engineering_scope_path(allowed_parent)
+    if norm_cand is None or norm_parent is None:
+        return False
+    cand_lower = norm_cand.lower()
+    parent_lower = norm_parent.lower()
+    if parent_lower.endswith("/"):
+        parent_strip = parent_lower.rstrip("/")
+        return cand_lower.rstrip("/") == parent_strip or cand_lower.startswith(parent_strip + "/")
+    return cand_lower == parent_lower
+
+
+def scan_forbidden_capability_payload(
+    value: Any,
+    *,
+    reject_identity_keys: bool = False,
+    path: str = "",
+) -> list[str]:
+    del reject_identity_keys
+    errors: list[str] = []
+    if isinstance(value, Mapping):
+        for raw_key, nested in value.items():
+            key = str(raw_key).strip()
+            lowered = key.lower()
+            loc = f"{path}.{key}" if path else key
+            if lowered in _FORBIDDEN_NESTED_KEYS:
+                errors.append(f"forbidden_field:{loc}")
+            errors.extend(scan_forbidden_capability_payload(nested, path=loc))
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            errors.extend(scan_forbidden_capability_payload(item, path=f"{path}[{idx}]"))
+    elif isinstance(value, str):
+        if _CONTROL_CHARS_RE.search(value):
+            errors.append(f"control_characters_forbidden:{path or 'value'}")
+        for label, pattern in _FORBIDDEN_VALUE_PATTERNS:
+            if pattern.search(value):
+                errors.append(f"{label}:{path or 'value'}")
+    return errors
+
+
+def is_forbidden_requested_operation(text: str) -> bool:
+    """Structured action filter for requested engineering operations."""
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    lowered = raw.lower()
+    if "group:" in lowered or lowered == "message":
+        return True
+    decamel = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw)
+    tokens = [tok for tok in _TOKEN_SPLIT_RE.split(decamel.lower()) if tok]
+    if not tokens:
+        return True
+    token_set = set(tokens)
+    if token_set & _ALWAYS_FORBIDDEN_OP_TOKENS:
+        return True
+    bigrams = {f"{tokens[i]}_{tokens[i + 1]}" for i in range(len(tokens) - 1)}
+    if bigrams & _ALWAYS_FORBIDDEN_OP_COMPOUNDS:
+        return True
+    if (token_set & _EXEC_ACTION_VERBS) and (token_set & _EXEC_TARGET_NOUNS):
+        return True
+    if token_set & {"trade", "trades", "trading"}:
+        if len(tokens) == 1 or (token_set & (_EXEC_ACTION_VERBS | _LIVE_MODIFIERS | {"execution", "broker"})):
+            return True
+    if token_set & {"order", "orders"}:
+        has_safe_order_compound = bool(bigrams & _SAFE_ORDER_COMPOUNDS)
+        if not has_safe_order_compound and (
+            len(tokens) == 1
+            or bool(token_set & (_EXEC_ACTION_VERBS | _LIVE_MODIFIERS | {"broker", "execution", "routing", "entry", "placement", "submission", "cancellation"}))
+        ):
+            return True
+    return False
+
+
+def _validate_engineering_grant_scope(
+    grant_scope: Any,
+    *,
+    subject: Optional[Mapping[str, Any]] = None,
+    tenant_id: Optional[str] = None,
+    persona_id: Optional[str] = None,
+    target_id: Optional[str] = None,
+    target_version: Optional[str] = None,
+    content_digest: Optional[str] = None,
+) -> list[str]:
+    if not isinstance(grant_scope, Mapping):
+        return ["grant_scope must be an object"]
+    errors: list[str] = []
+    extra = sorted(str(k) for k in grant_scope.keys() if str(k) not in _GRANT_SCOPE_ALLOWED_KEYS)
+    if extra:
+        errors.append("grant_scope contains unsupported keys: " + ",".join(extra))
+    decision_kind = str(grant_scope.get("decision_kind") or "").strip()
+    if decision_kind not in TOOL_CAPABILITY_DECISION_KINDS:
+        errors.append(
+            "grant_scope.decision_kind must be one of " + ",".join(sorted(TOOL_CAPABILITY_DECISION_KINDS))
+        )
+    subj = subject if isinstance(subject, Mapping) else {}
+    if tenant_id and str(grant_scope.get("tenant_id") or "").strip() != tenant_id:
+        errors.append("grant_scope.tenant_id must match decision tenant_id")
+    if persona_id and str(grant_scope.get("persona_id") or "").strip() != persona_id:
+        errors.append("grant_scope.persona_id must match decision persona_id")
+    if target_id and str(grant_scope.get("request_id") or "").strip() != target_id:
+        errors.append("grant_scope.request_id must match target_id")
+    if target_version and str(grant_scope.get("request_version") or "").strip() != str(target_version):
+        errors.append("grant_scope.request_version must match target_version")
+    if content_digest and str(grant_scope.get("content_digest") or "").strip() != content_digest:
+        errors.append("grant_scope.content_digest must match proposal_content_digest")
+    if subj.get("persona_id") and str(grant_scope.get("persona_id") or "").strip() != str(subj.get("persona_id")):
+        errors.append("grant_scope.persona_id must match subject.persona_id")
+    if subj.get("request_id") and str(grant_scope.get("request_id") or "").strip() != str(subj.get("request_id")):
+        errors.append("grant_scope.request_id must match subject.request_id")
+    if subj.get("content_digest") and str(grant_scope.get("content_digest") or "").strip() != str(subj.get("content_digest")):
+        errors.append("grant_scope.content_digest must match subject.content_digest")
+    if str(grant_scope.get("run_purpose") or "").strip() != "daily_cycle":
+        errors.append("grant_scope.run_purpose must be daily_cycle")
+
+    raw_tools = grant_scope.get("granted_tools")
+    if decision_kind == "engineering_approval":
+        if raw_tools not in (None, []):
+            errors.append("grant_scope.granted_tools must be empty for decision_kind=engineering_approval")
+        gap_type = str(subj.get("capability_gap_type") or "").strip()
+        if gap_type and gap_type not in ENGINEERING_CAPABILITY_GAP_TYPES:
+            errors.append(
+                "grant_scope.decision_kind=engineering_approval requires subject.capability_gap_type in "
+                + ",".join(sorted(ENGINEERING_CAPABILITY_GAP_TYPES))
+            )
+        if "target_repo" in grant_scope and grant_scope.get("target_repo") is not None:
+            repo = str(grant_scope.get("target_repo") or "").strip()
+            if not repo or not re.fullmatch(r"[A-Za-z0-9._-]+", repo):
+                errors.append("grant_scope.target_repo must be a valid repository name")
+        if "allowed_scope" in grant_scope and grant_scope.get("allowed_scope") is not None:
+            scope = grant_scope.get("allowed_scope")
+            if not isinstance(scope, list) or not scope or len(scope) > 32:
+                errors.append("grant_scope.allowed_scope must be a non-empty bounded list of paths")
+            else:
+                for item in scope:
+                    if not isinstance(item, str) or is_forbidden_engineering_scope_path(item):
+                        errors.append(f"grant_scope.allowed_scope contains forbidden or invalid path: {item!r}")
+        for opt_ref in ("prototype_ref", "existing_capability_ref"):
+            if opt_ref in grant_scope and grant_scope.get(opt_ref) is not None:
+                val = str(grant_scope.get(opt_ref) or "").strip()
+                if not val or len(val) > 300:
+                    errors.append(f"grant_scope.{opt_ref} must be a non-blank string <= 300 chars")
+    return errors
+
+
+def _validate_governance_approval_evidence(
+    target_type: Any,
+    metadata: Optional[Mapping[str, Any]],
+    proposer: Any,
+    risk_level: Any,
+    expires_at: Any,
+    now: datetime,
+) -> list[str]:
+    errors: list[str] = []
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    subj = meta.get("subject") if isinstance(meta.get("subject"), Mapping) else {}
+    target_str = str(getattr(target_type, "value", target_type) or "").strip()
+    if target_str == "tool_capability_request":
+        for name in _TOOL_CAPABILITY_SUBJECT_FIELDS:
+            if not isinstance(subj.get(name), str) or not str(subj.get(name)).strip():
+                errors.append(f"subject.{name} is required")
+        if subj.get("capability_gap_type") not in TOOL_CAPABILITY_GAP_TYPES:
+            errors.append("subject.capability_gap_type must be one of the seven governed capability gap categories")
+        if subj.get("run_purpose") != "daily_cycle":
+            errors.append("subject.run_purpose must be daily_cycle")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(subj.get("content_digest") or "")):
+            errors.append("subject.content_digest must be SHA256")
+        if "grant_scope" in meta:
+            errors.extend(_validate_engineering_grant_scope(meta.get("grant_scope"), subject=subj))
+    risk = str(getattr(risk_level, "value", risk_level) or "").strip()
+    allowed_roles = _WRITE_AUTHORITY_MATRIX.get(risk, frozenset())
+    raw_votes = meta.get("approvals")
+    votes = raw_votes if isinstance(raw_votes, list) else []
+    bad = [
+        v for v in votes
+        if not (
+            isinstance(v, Mapping)
+            and isinstance(v.get("actor_id"), str)
+            and v["actor_id"].strip()
+            and str(v.get("actor_role") or "").strip() in allowed_roles
+        )
+    ]
+    if bad or not isinstance(meta.get("approvals", []), list):
+        errors.append("approvals must be distinct identified deciders with authorized roles")
+    ids = [v["actor_id"] for v in votes if v not in bad]
+    named = [a.get("actor_id") for a in votes if isinstance(a, Mapping)]
+    try:
+        conditions = [c for v in votes if isinstance(v, Mapping) for c in (v.get("conditions") or [])]
+        expiries = [v["expires_at"] for v in votes if isinstance(v, Mapping) and v.get("expires_at") is not None]
+        earliest = min(expiries, key=parse_expiry) if expiries else None
+        if conditions or (earliest is not None and not now < parse_expiry(earliest) == parse_expiry(expires_at)):
+            errors.append("vote conditions or expiry are inconsistent with the decision or expired")
+    except ValueError as exc:
+        errors.append(str(exc))
+    if not isinstance(proposer, str) or not proposer.strip():
+        errors.append("proposer identity is required")
+    elif proposer in named:
+        errors.append("decider must not be the proposer")
+    if len(set(ids)) < 1:
+        errors.append("insufficient distinct deciders")
+    return errors
+
 
 PERSONA_TOOL_GAP_INTENT = "persona_tool_gap_intake"
 PERSONA_TOOL_GAP_RECEIPT_SCHEMA = "persona_tool_gap_engineering_receipt.v1"
@@ -111,8 +607,7 @@ _LIFECYCLE_PRECEDENCE: dict[str, int] = {
 _DEFAULT_SCOPE_BY_GAP: dict[str, list[str]] = {
     "missing_mcp_facade": [
         "services/research-worker-gateway/",
-        "services/openclaw-gateway-adapter/persona_tool_broker.py",
-        "services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+        "services/research/adapters/",
     ],
     "adapter_gap": [
         "services/research/adapters/",
@@ -418,7 +913,9 @@ def find_prior_matching_tasks(
                     "source": "active",
                 }
         # Also detect overlap against pre-existing active roadmap/P2/OSS tasks that explicitly
-        # cover the requested operation, adapter ref, or OSS capability in their title/summary/artifacts.
+        # cover the requested operation, adapter ref, or OSS capability in their real TaskStore
+        # fields (title, brief, summary, summary_zh, acceptance, artifacts) as well as optional
+        # structured covered_operations / covered_adapters metadata.
         declared_ops = task.get("covered_operations") if isinstance(task.get("covered_operations"), list) else []
         if req_op and any(_normalize_token(op) == req_op for op in declared_ops):
             return {
@@ -437,6 +934,58 @@ def find_prior_matching_tasks(
                 "task_status": str(task.get("status") or "todo"),
                 "source": "active",
             }
+        # Match against real TaskStore fields (title, brief, summary, summary_zh, acceptance, artifacts).
+        task_text_parts = [
+            str(task.get("title") or ""),
+            str(task.get("brief") or ""),
+            str(task.get("summary") or ""),
+            str(task.get("summary_zh") or ""),
+            *[str(item) for item in (task.get("acceptance") or []) if isinstance(item, str)],
+        ]
+        task_text_lower = " ".join(task_text_parts).lower()
+        task_artifacts = [
+            str(a).strip().lower()
+            for a in (task.get("artifacts") or [])
+            if isinstance(a, str) and str(a).strip()
+        ]
+        if req_op and len(req_op) >= 4:
+            op_variants = {
+                req_op,
+                req_op.replace(".", "_"),
+                req_op.replace("_", "."),
+            }
+            if any(
+                re.search(rf"(?:^|[^a-z0-9_.-]){re.escape(variant)}(?:$|[^a-z0-9_.-])", task_text_lower)
+                for variant in op_variants
+                if len(variant) >= 4
+            ):
+                return {
+                    "match": "active_overlap",
+                    "reason": "overlapping_active_task_covers_operation",
+                    "task_id": task_id,
+                    "task_status": str(task.get("status") or "todo"),
+                    "source": "active",
+                }
+        if req_adapter:
+            norm_adapter = req_adapter.strip().lower().rstrip("/")
+            adapter_is_file = "/" in norm_adapter and not req_adapter.strip().endswith("/") and "." in Path(norm_adapter).name
+            adapter_basename = Path(norm_adapter).name if "/" in norm_adapter else norm_adapter
+            artifact_match = (
+                adapter_is_file
+                and any(art == norm_adapter or art.endswith("/" + adapter_basename) for art in task_artifacts)
+            )
+            text_match = (
+                len(adapter_basename) >= 6
+                and re.search(rf"(?:^|[^a-z0-9_.-]){re.escape(adapter_basename)}(?:$|[^a-z0-9_.-])", task_text_lower) is not None
+            )
+            if artifact_match or text_match:
+                return {
+                    "match": "active_overlap",
+                    "reason": "overlapping_active_task_covers_adapter",
+                    "task_id": task_id,
+                    "task_status": str(task.get("status") or "todo"),
+                    "source": "active",
+                }
 
     # 3. Optional caller-supplied inventory of existing adapters/MCP wrappers/activation tasks/active PRs.
     for entry in existing_capability_inventory or ():
@@ -630,7 +1179,7 @@ def validate_persona_tool_gap_intake(
     safety_errors = scan_forbidden_capability_payload(dict(req), reject_identity_keys=False)
     if safety_errors:
         errors.extend(safety_errors)
-    if is_forbidden_grant_tool(str(req.get("requested_operation") or "")):
+    if is_forbidden_requested_operation(str(req.get("requested_operation") or "")):
         errors.append("forbidden_requested_operation")
 
     # Provenance on the request itself.
@@ -821,7 +1370,7 @@ def validate_persona_tool_gap_intake(
         if str(grant_scope.get("decision_kind") or "").strip() != "engineering_approval":
             errors.append("governance_decision_kind_must_be_engineering_approval")
         errors.extend(
-            grant_scope_errors(
+            _validate_engineering_grant_scope(
                 grant_scope,
                 subject=subj,
                 tenant_id=tenant_id,
@@ -835,7 +1384,7 @@ def validate_persona_tool_gap_intake(
     # Full Governance ApprovalEvidence validation (decider role, distinct from proposer, conditions, expiry).
     if expires_at_raw:
         errors.extend(
-            evidence_errors(
+            _validate_governance_approval_evidence(
                 gov.get("target_type"),
                 meta,
                 gov.get("owner_user_id"),
@@ -855,17 +1404,24 @@ def validate_persona_tool_gap_intake(
     if effective_repo not in allowed_repo_set:
         errors.append(f"target_repo_not_allowed:{effective_repo}")
 
-    resolved_scope = list(
-        artifact_scope
-        if artifact_scope is not None
-        else ((grant_scope or {}).get("allowed_scope") or _DEFAULT_SCOPE_BY_GAP[gap_type])
+    approved_scope_raw = (grant_scope or {}).get("allowed_scope")
+    approved_upper_bound = (
+        list(approved_scope_raw)
+        if isinstance(approved_scope_raw, list) and approved_scope_raw
+        else list(_DEFAULT_SCOPE_BY_GAP[gap_type])
     )
+    resolved_scope = list(artifact_scope) if artifact_scope is not None else list(approved_upper_bound)
     if not resolved_scope or len(resolved_scope) > 32:
         errors.append("artifact_scope_invalid")
     else:
         for path in resolved_scope:
             if not isinstance(path, str) or is_forbidden_engineering_scope_path(path):
                 errors.append(f"forbidden_engineering_scope_path:{path}")
+            elif artifact_scope is not None and not any(
+                isinstance(bound, str) and is_scope_path_within(path, bound)
+                for bound in approved_upper_bound
+            ):
+                errors.append(f"artifact_scope_exceeds_approved_allowed_scope:{path}")
 
     # Review Independence check (owner != reviewer, distinct model families).
     errors.extend(
@@ -1258,14 +1814,18 @@ def reconcile_persona_tool_gap_revocation(
             "receipt": receipt,
         }
 
-    # Pre-admission: stop pending packet in inbox so supervisor never materializes it.
+    # Pre-admission: stop pending OR processing packet in inbox so supervisor never materializes it.
+    # Also persist a durable stop/revocation receipt even when a live drainer holds the processing
+    # fence so the drainer sees it before/at finalization (closing the processing/ revocation race).
     with _file_lock(inbox / ".queue.lock"):
         pending_path = inbox / "pending" / safe_name
+        processing_path = inbox / "processing" / safe_name
         failed_path = inbox / "failed" / safe_name
         receipt_path = inbox / "receipts" / safe_name
         packet_digest_val: str | None = None
         signed_bytes_sha256: str | None = None
         stopped_pending = False
+        processing_in_flight = False
         if pending_path.is_file():
             raw_bytes = pending_path.read_bytes()
             signed_bytes_sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -1280,6 +1840,29 @@ def reconcile_persona_tool_gap_revocation(
             _fsync_directory(pending_path.parent)
             _fsync_directory(failed_path.parent)
             stopped_pending = True
+        elif processing_path.is_file():
+            raw_bytes = processing_path.read_bytes()
+            signed_bytes_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            try:
+                pkt = packet_from_payload(json.loads(raw_bytes.decode("utf-8")))
+                verify_packet(pkt, key_store=key_store)
+                packet_digest_val = packet_digest(pkt)
+            except Exception:
+                packet_digest_val = None
+            fence = _try_acquire_processing_fence(inbox, processing_path)
+            if fence is not None:
+                try:
+                    _ensure_directory(failed_path.parent)
+                    os.replace(processing_path, failed_path)
+                    _fsync_directory(processing_path.parent)
+                    _fsync_directory(failed_path.parent)
+                    _claim_path(inbox, processing_path).unlink(missing_ok=True)
+                    _retry_path(inbox, processing_path).unlink(missing_ok=True)
+                    stopped_pending = True
+                finally:
+                    _release_processing_fence(fence)
+            else:
+                processing_in_flight = True
 
         if normalized_outcome == "revoked":
             pre_task_status = "stopped_before_admission"
@@ -1307,7 +1890,7 @@ def reconcile_persona_tool_gap_revocation(
             target_owner=target_owner,
             engineering_task_id=None,
             engineering_task_status=pre_task_status,
-            packet_id=packet_id if stopped_pending else None,
+            packet_id=packet_id if (stopped_pending or processing_in_flight) else None,
             packet_digest_value=packet_digest_val,
             signed_bytes_sha256=signed_bytes_sha256,
             reason=reason,
@@ -1315,7 +1898,7 @@ def reconcile_persona_tool_gap_revocation(
             shared_artifacts_preserved=True,
             recorded_at=now_iso,
         )
-        if stopped_pending or receipt_path.is_file():
+        if stopped_pending or processing_in_flight or receipt_path.is_file():
             existing_r = _read_json(receipt_path) if receipt_path.is_file() else {}
             update_fields: dict[str, Any] = {
                 "packetId": packet_id,
@@ -1525,8 +2108,8 @@ def submit_persona_tool_gap_to_bridge(
                         "task_id": existing_proj.get("engineering_task_id"),
                         "receipt": existing_proj,
                     }
-                if queue_state == "pending":
-                    return reconcile_persona_tool_gap_revocation(
+                if queue_state in {"pending", "processing", "processed"}:
+                    reconciled = reconcile_persona_tool_gap_revocation(
                         record,
                         repo_root=root,
                         inbox_dir=inbox_dir,
@@ -1535,6 +2118,17 @@ def submit_persona_tool_gap_to_bridge(
                         lifecycle_outcome=validation["routing_outcome"],
                         now_fn=now_fn,
                     )
+                    return {
+                        **reconciled,
+                        "status": validation["routing_outcome"],
+                        "queued": False,
+                        "duplicate": True,
+                        "replayed_existing_signed_bytes": True,
+                        "signed_packet_bytes": raw_bytes,
+                        "signed_bytes_sha256": signed_bytes_sha256,
+                        "packet_id": packet_id,
+                        "packet_digest": packet_digest(existing_packet),
+                    }
                 if (
                     queue_state == "failed"
                     and existing_inbox_receipt.get("stoppedBeforeAdmission") is True
@@ -2098,8 +2692,8 @@ def sync_restricted_receipt_to_owner(
 
     cur_status = str(current.get("status") or "").strip().lower()
     outcome = str(receipt.get("routing_outcome") or "").strip().lower()
-    if cur_status in {"revoked", "expired"} and outcome not in {"revoked", "expired"}:
-        # Preserve terminal revocation/expiry status lifecycle!
+    if cur_status in TERMINAL_REQUEST_STATES and outcome not in {"revoked", "expired"}:
+        # Preserve terminal lifecycle states (declined/rejected/revoked/expired) fail-closed!
         return current
 
     target_status = cur_status
