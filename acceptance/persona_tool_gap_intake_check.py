@@ -17,6 +17,46 @@ APPROVED_OUTCOMES = frozenset({"approved", "approved_with_conditions"})
 DEAD_REQUEST_STATES = frozenset({"declined", "rejected", "expired", "revoked"})
 
 
+PENDING_REQUEST_STATES = frozenset({"proposed", "under_review"})
+REJECTED_REQUEST_STATES = frozenset({"rejected", "declined"})
+
+
+def _grant_kind(gov: Mapping[str, Any]) -> Any:
+    meta = gov.get("metadata") if isinstance(gov.get("metadata"), Mapping) else {}
+    grant = meta.get("grant_scope") if isinstance(meta.get("grant_scope"), Mapping) else {}
+    return grant.get("decision_kind")
+
+
+def governance_disposition(req: Mapping[str, Any], gov: Mapping[str, Any]) -> str:
+    """approved | rejected | pending | other, from the Governance decision (no network)."""
+    state = str(gov.get("decision_state") or "")
+    decision = str(gov.get("decision") or "").lower()
+    revoked = state == "revoked" or bool(gov.get("revoked_at"))
+    if state == "decided" and not revoked:
+        if decision in APPROVED_OUTCOMES:
+            return "approved"
+        if decision == "rejected":
+            return "rejected"
+    if (not revoked and state != "decided" and not decision
+            and str(req.get("status") or "") in PENDING_REQUEST_STATES):
+        return "pending"
+    return "other"
+
+
+def rejection_reconciliation_failures(req: Mapping[str, Any], gov: Mapping[str, Any]) -> list[str]:
+    """A decided, unrevoked rejection must be cleanly reflected on the Persona owner."""
+    out: list[str] = []
+    if str(req.get("status") or "") not in REJECTED_REQUEST_STATES:
+        out.append(f"rejection_not_reconciled_on_owner:{req.get('status')}")
+    if req.get("profile_changed") is not False:
+        out.append("rejected_request_must_not_mutate_persona_profile")
+    if _grant_kind(gov) == "engineering_approval":
+        out.append("rejected_request_leaks_engineering_approval")
+    if "engineering_outcome=" in str(req.get("persona_summary") or ""):
+        out.append("rejected_request_leaks_engineering_outcome")
+    return out
+
+
 def admission_failures(req: Mapping[str, Any], gov: Mapping[str, Any], *, eligible: bool) -> list[str]:
     """Failures for the Governance admission of one request (no network)."""
     out: list[str] = []
@@ -44,52 +84,28 @@ def admission_failures(req: Mapping[str, Any], gov: Mapping[str, Any], *, eligib
     return out
 
 
-def verify_tool_gap_intake_http(
-    *,
-    persona_get: Callable[[str], dict[str, Any]],
-    governance_get: Callable[[str], dict[str, Any]],
-    tenant_id: str,
-    persona_id: str,
-    request_id: str | None = None,
-) -> dict[str, Any]:
+def _verify_request(req: Mapping[str, Any], *, governance_get: Callable[[str], dict[str, Any]], tenant_id: str,
+                    persona_id: str, report: dict[str, Any], sweep: bool = False) -> tuple[list[str], str]:
+    """Verify one listed/read request; returns (failures, disposition)."""
     failures: list[str] = []
-    report: dict[str, Any] = {"probe": "persona-tool-gap-intake-readback", "passed": False,
-                              "tenant_id": tenant_id, "persona_id": persona_id, "request_id": request_id,
-                              "capability_gap_type": None, "engineering_eligible": None, "failures": failures}
-    pid = quote(persona_id, safe="")
-    try:
-        if request_id:
-            req = persona_get(f"/api/personas/{pid}/tool-capability-requests/{quote(request_id, safe='')}")
-        else:
-            listed = persona_get(f"/api/personas/{pid}/tool-capability-requests?limit=50")
-            rows = [r for r in (listed.get("requests") or []) if isinstance(r, Mapping) and isinstance(r.get("request"), Mapping)
-                    and r["request"].get("capability_gap_type") in ENGINEERING_ELIGIBLE]
-            if not rows:
-                report.update({"not_applicable": True, "reason": "no_engineering_eligible_request"})
-                return report
-            req = dict(rows[0])
-            report["request_id"] = request_id = str(req.get("request_id") or "")
-    except Exception as exc:
-        failures.append(f"persona_request_read_failed:{type(exc).__name__}")
-        return report
     if req.get("tenant_id") != tenant_id or req.get("persona_id") != persona_id:
         failures.append("request_scope_mismatch")
     gap = str((req.get("request") or {}).get("capability_gap_type") or "")
     report["capability_gap_type"] = gap or None
     if gap not in ENGINEERING_ELIGIBLE and gap not in NON_ENGINEERING:
         failures.append("unknown_capability_gap_type")
-        return report
+        return failures, "other"
     eligible = gap in ENGINEERING_ELIGIBLE
     report["engineering_eligible"] = eligible
     decision_id = str(req.get("governance_decision_id") or "").strip()
     if not decision_id:
         failures.append("governance_decision_id_missing")
-        return report
+        return failures, "other"
     try:
         gov = governance_get(f"/api/governance/approvals/{quote(decision_id, safe='')}")
     except Exception as exc:
         failures.append(f"governance_decision_read_failed:{type(exc).__name__}")
-        return report
+        return failures, "other"
     report["governance_decision_state"] = gov.get("decision_state")
     if gov.get("target_type") != "tool_capability_request":
         failures.append("governance_target_type_mismatch")
@@ -101,10 +117,100 @@ def verify_tool_gap_intake_http(
         failures.append("governance_revision_mismatch")
     if gov.get("proposal_content_digest") != req.get("content_digest"):
         failures.append("governance_content_digest_mismatch")
-    failures.extend(admission_failures(req, gov, eligible=eligible))
+    disposition = governance_disposition(req, gov) if eligible else "other"
+    if eligible and disposition == "rejected":
+        failures.extend(rejection_reconciliation_failures(req, gov))
+        if any(f.startswith("rejection_not_reconciled") for f in failures):
+            failures.append("engineering_gap_not_approved_by_governance")
+        return failures, "rejected"
+    admission = admission_failures(req, gov, eligible=eligible)
+    if sweep and disposition == "pending":  # awaiting the operator: honest skip, not a failure (explicit mode stays strict)
+        admission = [f for f in admission if f != "engineering_gap_not_approved_by_governance"]
+    failures.extend(admission)
     if eligible and not failures:
         # The persona must be able to read the engineering outcome back from its own owner record.
-        if "engineering_outcome=" not in str(req.get("persona_summary") or ""):
+        if disposition == "approved" and "engineering_outcome=" not in str(req.get("persona_summary") or ""):
             failures.append("engineering_receipt_not_synced_to_owner")
+    return failures, disposition
+
+
+def _created_key(r: Mapping[str, Any]) -> str:
+    return str(r.get("created_at") or r.get("updated_at") or "")
+
+
+def verify_tool_gap_intake_http(
+    *,
+    persona_get: Callable[[str], dict[str, Any]],
+    governance_get: Callable[[str], dict[str, Any]],
+    tenant_id: str,
+    persona_id: str,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Explicit ``request_id``: strict. Sweep (``request_id`` None): inspect every listed request; prefer the newest
+    approved live engineering request, else pass on a reconciled Governance rejection, else skip while only clean
+    proposed/under_review requests await the operator."""
+    failures: list[str] = []
+    report: dict[str, Any] = {"probe": "persona-tool-gap-intake-readback", "passed": False,
+                              "tenant_id": tenant_id, "persona_id": persona_id, "request_id": request_id,
+                              "capability_gap_type": None, "engineering_eligible": None, "failures": failures}
+    pid = quote(persona_id, safe="")
+    if request_id:
+        try:
+            req = persona_get(f"/api/personas/{pid}/tool-capability-requests/{quote(request_id, safe='')}")
+        except Exception as exc:
+            failures.append(f"persona_request_read_failed:{type(exc).__name__}")
+            return report
+        fails, disposition = _verify_request(req, governance_get=governance_get, tenant_id=tenant_id,
+                                             persona_id=persona_id, report=report)
+        failures.extend(fails)
+        if disposition == "rejected" and not failures:
+            report["disposition"] = "rejected_reconciled"
+        report["passed"] = not failures
+        return report
+    try:
+        listed = persona_get(f"/api/personas/{pid}/tool-capability-requests?limit=50")
+    except Exception as exc:
+        failures.append(f"persona_request_read_failed:{type(exc).__name__}")
+        return report
+    rows = [r for r in (listed.get("requests") or []) if isinstance(r, Mapping) and isinstance(r.get("request"), Mapping)]
+    eligible_rows = sorted((r for r in rows if r["request"].get("capability_gap_type") in ENGINEERING_ELIGIBLE),
+                           key=_created_key, reverse=True)
+    for r in rows:  # non-engineering requests must never hold an engineering approval
+        if r["request"].get("capability_gap_type") in NON_ENGINEERING and str(r.get("governance_decision_id") or "").strip():
+            scratch: dict[str, Any] = {}
+            fails, _ = _verify_request(r, governance_get=governance_get, tenant_id=tenant_id, persona_id=persona_id,
+                                       report=scratch)
+            failures.extend(f"{f}:{r.get('request_id')}" for f in fails if "engineering" in f)
+    if not eligible_rows:
+        if failures:
+            return report
+        report.update({"not_applicable": True, "reason": "no_engineering_eligible_request"})
+        return report
+    results = []
+    for r in eligible_rows:
+        scratch = {}
+        fails, disp = _verify_request(r, governance_get=governance_get, tenant_id=tenant_id, persona_id=persona_id,
+                                      report=scratch, sweep=True)
+        results.append((r, fails, disp, scratch))
+    chosen = next((x for x in results if x[2] == "approved"), None)
+    if chosen is None:
+        for r, fails, disp, _s in results:
+            if fails:  # an anomalous request (leak, mismatch, revoked, unreconciled rejection) fails closed
+                failures.extend(f"{f}:{r.get('request_id')}" for f in fails)
+        if failures:
+            return report
+        chosen = next((x for x in results if x[2] == "rejected"), None)
+        if chosen is not None:
+            report.update(chosen[3])
+            report["request_id"] = str(chosen[0].get("request_id") or "")
+            report["disposition"] = "rejected_reconciled"
+            report["passed"] = True
+            return report
+        report.update({"not_applicable": True, "reason": "pending_governance_disposition"})
+        return report
+    r, fails, _d, scratch = chosen
+    report.update(scratch)
+    report["request_id"] = str(r.get("request_id") or "")
+    failures.extend(fails)
     report["passed"] = not failures
     return report

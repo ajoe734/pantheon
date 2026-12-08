@@ -1,0 +1,14 @@
+{
+  "task_id": "PERSONA-TOOL-R1-DEVA-PROBE-DISPOSITION-20261208",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "date": "2026-12-08",
+  "changed": ["acceptance/persona_tool_gap_intake_check.py", "acceptance/test_persona_tool_probes.py", "docs/operations/problem-register.md"],
+  "behavior": {
+    "rejected_reconciled": "decided+rejected+unrevoked, owner status rejected|declined, profile_changed False, no engineering_approval grant, no engineering_outcome= receipt -> passed, disposition rejected_reconciled; any mismatch/leak fails closed",
+    "sweep": "request_id None: scan all engineering-eligible requests, check non-engineering requests hold no engineering_approval; newest approved live > reconciled rejection (pass) > only clean proposed/under_review (not_applicable, reason pending_governance_disposition, exit 77)",
+    "explicit_request_id": "unchanged strict fail-closed"
+  },
+  "verification": {"command": "pytest acceptance/test_persona_tool_probes.py -q", "result": "38 passed"},
+  "hosted_claims": "none; source and focused tests only, not merged, deployed or accepted"
+}

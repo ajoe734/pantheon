@@ -193,6 +193,81 @@ def test_deva_fails_closed(kwargs, failure):
     assert report["passed"] is False and failure in report["failures"], report["failures"]
 
 
+def test_deva_reconciled_governance_rejection_passes():
+    report = _deva(decision="rejected", status="rejected", kind="tool_use_grant", summary="Rejected by Governance.")
+    assert report["passed"] is True and report["disposition"] == "rejected_reconciled", report
+    assert _deva(decision="rejected", status="declined", kind="x", summary="")["passed"] is True
+
+
+@pytest.mark.parametrize("kwargs,failure", [
+    (dict(status="approved", kind="x", summary=""), "rejection_not_reconciled_on_owner:approved"),
+    (dict(kind="engineering_approval", summary=""), "rejected_request_leaks_engineering_approval"),
+    (dict(kind="x", summary="[engineering_outcome=pending_engineering_pickup task=T-1]"), "rejected_request_leaks_engineering_outcome"),
+    (dict(kind="x", summary="", profile_changed=True), "rejected_request_must_not_mutate_persona_profile"),
+    (dict(kind="x", summary="", revoked_at="2026-12-08T00:00:00Z"), "engineering_decision_revoked"),
+])
+def test_deva_rejection_fails_closed_on_mismatch_or_leak(kwargs, failure):
+    base = dict(decision="rejected", status="rejected")
+    report = _deva(**{**base, **kwargs})
+    assert report["passed"] is False and failure in report["failures"], report["failures"]
+
+
+def _sweep(rows, govs):
+    listed = _routes({f"/api/personas/{P}/tool-capability-requests": {"requests": rows}})
+    return verify_tool_gap_intake_http(persona_get=listed, governance_get=lambda path: govs[path.rsplit("/", 1)[-1]],
+                                       tenant_id=T, persona_id=P)
+
+
+def _row(rid, did, *, gap="missing_mcp_facade", status="proposed", created="2026-12-01", summary="", profile_changed=False):
+    return {"request_id": rid, "version": 1, "tenant_id": T, "persona_id": P, "content_digest": DIGEST, "status": status,
+            "profile_changed": profile_changed, "governance_decision_id": did, "persona_summary": summary,
+            "created_at": created, "request": {"capability_gap_type": gap}}
+
+
+def _gov(rid, did, *, state="proposed", decision=None, kind=None, revoked_at=None):
+    return {"decision_id": did, "tenant_id": T, "persona_id": P, "target_type": "tool_capability_request", "target_id": rid,
+            "target_version": "1", "proposal_content_digest": DIGEST, "decision_state": state, "decision": decision,
+            "revoked_at": revoked_at, "metadata": {"grant_scope": {"decision_kind": kind}} if kind else {}}
+
+
+OUT = "[engineering_outcome=pending_engineering_pickup task=T-1]"
+
+
+def test_deva_sweep_only_pending_requests_is_skipped_pending_disposition():
+    report = _sweep([_row("r1", "d1"), _row("r2", "d2", status="under_review")],
+                    {"d1": _gov("r1", "d1"), "d2": _gov("r2", "d2")})
+    assert report["not_applicable"] is True and report["reason"] == "pending_governance_disposition" and not report["passed"]
+
+
+def test_deva_sweep_prefers_newest_approved_over_rejected_and_pending():
+    rows = [_row("r1", "d1", status="rejected", created="2026-12-03"), _row("r2", "d2", status="approved", created="2026-12-02", summary=OUT),
+            _row("r3", "d3", status="approved", created="2026-12-01", summary=OUT), _row("r4", "d4", created="2026-12-04")]
+    govs = {"d1": _gov("r1", "d1", state="decided", decision="rejected"), "d4": _gov("r4", "d4"),
+            "d2": _gov("r2", "d2", state="decided", decision="approved", kind="engineering_approval"),
+            "d3": _gov("r3", "d3", state="decided", decision="approved", kind="engineering_approval")}
+    report = _sweep(rows, govs)
+    assert report["passed"] is True and report["request_id"] == "r2"
+
+
+def test_deva_sweep_passes_on_reconciled_rejection_with_pending_sibling():
+    rows = [_row("r1", "d1", status="rejected"), _row("r2", "d2")]
+    report = _sweep(rows, {"d1": _gov("r1", "d1", state="decided", decision="rejected"), "d2": _gov("r2", "d2")})
+    assert report["passed"] is True and report["disposition"] == "rejected_reconciled" and report["request_id"] == "r1"
+
+
+def test_deva_sweep_fails_closed_on_unreconciled_rejection_and_non_engineering_leak():
+    bad = _sweep([_row("r1", "d1", status="proposed")], {"d1": _gov("r1", "d1", state="decided", decision="rejected")})
+    assert bad["passed"] is False and not bad.get("not_applicable")
+    leak = _sweep([_row("r1", "d1"), _row("r2", "d2", gap="existing_tool_permission", status="approved")],
+                  {"d1": _gov("r1", "d1"), "d2": _gov("r2", "d2", state="decided", decision="approved", kind="engineering_approval")})
+    assert leak["passed"] is False and any("non_engineering_gap_must_not_hold_engineering_approval" in f for f in leak["failures"])
+
+
+def test_deva_explicit_request_id_pending_stays_strict():
+    report = _deva(state="proposed", decision=None, status="proposed")
+    assert report["passed"] is False and "engineering_gap_not_approved_by_governance" in report["failures"]
+
+
 def test_deva_no_engineering_request_is_not_applicable():
     listed = _routes({f"/api/personas/{P}/tool-capability-requests": {"requests": [
         {"request_id": R, "request": {"capability_gap_type": "worker_activation"}}]}})
