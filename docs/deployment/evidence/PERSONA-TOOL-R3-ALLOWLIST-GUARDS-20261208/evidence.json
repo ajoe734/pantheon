@@ -1,0 +1,199 @@
+{
+  "task_id": "PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208",
+  "title": "Replace Persona Tool denylist guards with strict allowlists across P1-B, P1-A, and DEV-A (R3/R5)",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_dev_sha": "b3b1ca852a429c8b85932b2b305e813ff997c4e9",
+  "source_head": "4f3110076a656956f3cc6ca577d1c6621e53a890",
+  "implementation_commit": "874725d963b9385e9689b1fa4ad4ef338bec5379",
+  "problem_register_classes": [
+    "R3",
+    "R5"
+  ],
+  "delivery_state": "source_ready_for_review",
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "review_independence": {
+    "owner": "Antigravity",
+    "reviewer": "Claude",
+    "cross_family": true
+  },
+  "summary": "Replaced RC4 denylist guards with strict allowlists across P1-B, P1-A, and DEV-A (problem-register R3), fixed P1-B grant lifecycle and DEV-A intake/revocation/import defects, and truthfully corrected P1-A evidence manifest reviewer metadata to Antigravity2 (problem-register R5).",
+  "acceptance_mapping": {
+    "ac1_p1b_strict_brokered_tool_allowlist_and_capability_binding": "Replaced word-boundary denylists with strict GRANTABLE_PERSONA_BROKERED_TOOLS allowlist (10 brokered/research tools) and GRANTABLE_TOOL_CAPABILITY_BINDINGS across services/governance/approval_targets.py, services/governance/main.py, integrations/openclaw/persona_agent_sync.py, services/control-plane/persona/persona_policy_resolver.py, services/persona/tool_profile_revisions.py, services/persona/tool_lifecycle_governance.py, and services/openclaw-gateway-adapter/persona_tool_broker.py. Rejects OpenClaw admin/remote tools (gateway, nodes, message, sessions_send, canvas, group:*) at decide, apply, sync, and authorize while requiring non-null grant_scope bound strictly to the requested capability.",
+    "ac2_p1b_grant_lifecycle_defects": "Fixed services/persona/tool_profile_revisions.py and services/openclaw-gateway-adapter/persona_tool_broker.py: (1) re-grant after revoke/rollback works per revision by allowing fresh apply when prior applied_decisions points to a superseded/rolled-back revision; (2) _mark_decision_revoked_local supersedes pending revisions that inherited the revoked decision or have revision_number <= safe revision without wedging on 409 downgrade; (3) tenant-less daily_cycle runs and unconfigured capability_owner fail closed (403/503) for granted tools; (4) _verify_granted_tool_pins verifies governance_decision_id, tool_version, schema_digest, server_id, and expires_at at authorize for ordinary granted tools and tool_call targets; (5) sync_and_activate_revision reconciles Gateway back to owner active_revision on any post-sync verify/readback/governance/CAS failure; (6) revoke and rollback raise HTTP 409 concurrent_profile_update if CAS never commits.",
+    "ac3_p1a_structured_action_filter_retry_timeout_and_r5_manifest": "Replaced crude substring forbidden-word regex in services/persona/tool_capability_requests.py with structured action filter is_forbidden_capability_identifier allowing order_book, order_flow, broker_branch, and capital_flows while refusing submit_trade, place_order, cancel_order, execute_order, order_execution, trade_execution, broker_order, capital_pool_rebalance, capital_transfer, and OpenClaw admin tools. Aligned Governance delivery timeouts (4s per step, 12s shared monotonic total in owner vs 20s HTTP timeout + 1 transient-503 retry in services/persona/persona_cycle_controller.py) and added bounded retry_pending_governance_deliveries / POST /api/personas/{persona_id}/tool-capability-requests/retry-pending invoked opportunistically by controller observation. Corrected docs/deployment/evidence/PERSONA-TOOL-P1-A-20261201/manifest.json truthfully to reviewer='Antigravity2' matching canonical archive PR #8523 (R5).",
+    "ac4_deva_strict_path_allowlist_scope_upper_bound_revoke_race_overlap_and_supervisor_import": "Replaced path denylist in services/governance/approval_targets.py and .orchestrator/development_bridge/persona_tool_gap_intake.py with strict ALLOWED_ENGINEERING_SCOPE_PREFIXES (blocking scripts/ai_status.py, scripts/human-ops-status.sh, deploy/, ai-task-archive/, services/persona/, persona_tool_broker.py, docker-compose.yml) plus narrow docs/deployment/evidence/persona-tool-gap-*/evidence.json pattern. Enforced approved Governance allowed_scope as an immutable upper bound (caller artifact_scope may only narrow via is_scope_path_within). Closed processing/ revocation races in persona_tool_gap_intake.py and .orchestrator/development_bridge/dev_bridge_inbox.py (lock-free atomic pre-dispatch/pre-commit receipt revocation checks preserving .queue.lock -> processing_fence ordering, durable stop tombstones, terminal state preservation in sync_restricted_receipt_to_owner). Fixed find_prior_matching_tasks to match real active TaskStore tasks (title, brief, summary, summary_zh, acceptance, artifacts). Removed all services.* imports from persona_tool_gap_intake.py so live supervisor Python imports cleanly in isolated mode.",
+    "ac5_focused_pytest_problem_register_and_zero_new_writers": "All positive and negative regression suites pass (464 passed across 11 pytest suites), isolated supervisor-venv import passes with 'services' absent from sys.modules, docs/operations/problem-register.md attaches PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208 to R3 and R5 with truthful delivery state, and scripts/check_storage_manifest.py confirms zero new recurring jobs or unregistered writers."
+  },
+  "changed_files_and_symbols": {
+    "services/governance/approval_targets.py": [
+      "GRANTABLE_PERSONA_BROKERED_TOOLS",
+      "GRANTABLE_TOOL_CAPABILITY_BINDINGS",
+      "is_allowed_grant_tool",
+      "tool_matches_requested_capability",
+      "grant_scope_errors",
+      "ALLOWED_ENGINEERING_SCOPE_PREFIXES",
+      "is_allowed_engineering_scope_path"
+    ],
+    "services/governance/main.py": [
+      "decide_approval (requires non-null grant_scope for tool_capability_request approval validated via grant_scope_errors)"
+    ],
+    "integrations/openclaw/persona_agent_sync.py": [
+      "_PERSONA_EXPLICIT_ALLOWLIST",
+      "assert_persona_agent_tool_profile"
+    ],
+    "services/control-plane/persona/persona_policy_resolver.py": [
+      "_GRANTABLE_PERSONA_BROKERED_TOOLS",
+      "resolve_persona_tool_policy"
+    ],
+    "services/persona/tool_profile_revisions.py": [
+      "_active_non_revoked_grants",
+      "apply_approved_decision",
+      "apply_replacement_decision",
+      "_reconcile_gateway_to_owner_active",
+      "_invalidate_tainted_pending_revision",
+      "sync_and_activate_revision",
+      "_mark_decision_revoked_local",
+      "rollback_to_safe_revision"
+    ],
+    "services/persona/tool_lifecycle_governance.py": [
+      "validate_candidate_ref (strict tool_id allowlist check before @version plus strict version token regex)"
+    ],
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": [
+      "_EXPLICIT_ALLOWED_BROKER_TOOLS",
+      "_verify_live_run_tool_authority (require_owner_for_daily_cycle fail-closed for granted tools)",
+      "_verify_granted_tool_pins (version/schema_digest/server_id/expires_at verification at authorize)"
+    ],
+    "services/persona/tool_capability_requests.py": [
+      "is_forbidden_capability_identifier",
+      "GOVERNANCE_DELIVERY_STEP_TIMEOUT_SECONDS",
+      "GOVERNANCE_DELIVERY_TOTAL_TIMEOUT_SECONDS",
+      "PersistentToolCapabilityRequestOwner.retry_pending_governance_deliveries",
+      "register_tool_capability_request_routes (+POST /api/personas/{persona_id}/tool-capability-requests/retry-pending)"
+    ],
+    "services/persona/persona_cycle_controller.py": [
+      "CycleOwners.submit_tool_capability_request (20s timeout + 1 retry on transient 503 with same idempotency_key)",
+      "CycleOwners.retry_pending_tool_capability_requests",
+      "PersonaCycleController._observe_tool_capability_requests (advisory retry of stranded pending rows + governance_delivery_status projection)"
+    ],
+    "docs/deployment/evidence/PERSONA-TOOL-P1-A-20261201/manifest.json": [
+      "reviewer='Antigravity2'",
+      "review_independence_note",
+      "resolved_findings[RES-P1A-001]"
+    ],
+    ".orchestrator/development_bridge/persona_tool_gap_intake.py": [
+      "Zero services.* imports",
+      "ALLOWED_ENGINEERING_SCOPE_PREFIXES",
+      "is_scope_path_within",
+      "build_restricted_task_packet (approved allowed_scope immutable upper bound)",
+      "revoke_or_expire_intake_packet (processing/ revocation closure + durable stop tombstone + terminal state persistence)",
+      "find_prior_matching_tasks (real TaskStore title/brief/summary/acceptance/artifacts matching)",
+      "sync_restricted_receipt_to_owner (preserves all TERMINAL_REQUEST_STATES)"
+    ],
+    ".orchestrator/development_bridge/dev_bridge_inbox.py": [
+      "drain_task_packet_inbox (lock-free atomic pre-dispatch and pre-commit receipt revocation checks preserving .queue.lock -> processing_fence ordering)"
+    ],
+    "docs/operations/problem-register.md": [
+      "R5 row attached to PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208",
+      "R3 row attached to PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208"
+    ],
+    "services/governance/test_lesson_rule_targets.py": [
+      "test_r3_strict_brokered_tool_allowlist_capability_binding_and_engineering_scope_allowlist"
+    ],
+    "services/persona/test_tool_profile_revisions.py": [
+      "test_r3_p1b_strict_allowlist_capability_binding_and_lifecycle_repros"
+    ],
+    "services/persona/test_tool_capability_requests.py": [
+      "test_r3_p1a_structured_action_filter_retry_timeout_alignment_and_manifest_truth"
+    ],
+    ".orchestrator/development_bridge/tests/test_persona_tool_gap_intake.py": [
+      "test_r3_deva_allowed_scope_upper_bound_processing_revoke_race_real_overlap_and_no_services_import"
+    ]
+  },
+  "verification": [
+    {
+      "command": "PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q services/governance/test_lesson_rule_targets.py services/persona/test_tool_profile_revisions.py services/persona/test_tool_capability_requests.py .orchestrator/development_bridge/tests/test_persona_tool_gap_intake.py services/persona/test_tool_lifecycle_governance.py integrations/openclaw/test_persona_agent_sync.py --tb=short",
+      "exit_code": 0,
+      "result": "93 passed, 0 failed (post-merge on 4f3110076)",
+      "proves": "All new and existing P1-B, P1-A, DEV-A, Governance, lifecycle, and agent-sync allowlist/lifecycle/intake/R5-manifest tests pass."
+    },
+    {
+      "command": "env -u PANTHEON_* -u AI_NAME -u ORCH_* PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q .orchestrator/development_bridge/tests/test_dev_bridge_reliability.py --tb=short",
+      "exit_code": 0,
+      "result": "59 passed, 0 failed (post-merge on 4f3110076)",
+      "proves": "dev_bridge_inbox.py lock-free pre-dispatch/pre-commit revocation checks preserve strict .queue.lock -> processing_fence lock ordering and all authoritative supervisor/bridge reliability contracts."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py --tb=short",
+      "exit_code": 0,
+      "result": "67 passed, 4 skipped, 0 failed (on 874725d96; unchanged across merge 4f3110076)",
+      "proves": "Broker strict allowlist, tenant-less daily_cycle fail-closed, grant pin verification at authorize, and full end-to-end broker suites pass."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_persona_owner_read_roles.py --tb=short",
+      "exit_code": 0,
+      "result": "153 passed, 0 failed (on 874725d96; unchanged across merge 4f3110076)",
+      "proves": "Cycle controller timeout alignment, transient-503 retry, advisory retry-pending trigger, and owner read-role contracts pass."
+    },
+    {
+      "command": "PYTHONPATH=services/control-plane/governance .venv-pantheon/bin/python3 -m pytest -q services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey' --tb=short",
+      "exit_code": 0,
+      "result": "92 passed, 4 deselected (PG-DSN-only), 0 failed (on 874725d96; unchanged across merge 4f3110076)",
+      "proves": "Governance approval target validation remains green across all non-PG unit/contract tests."
+    },
+    {
+      "command": "$PANTHEON_DEPENDENCY_PYTHON -I -c 'import sys; sys.path.insert(0, \".orchestrator\"); import development_bridge.persona_tool_gap_intake as m; assert \"services\" not in sys.modules; assert hasattr(m, \"ALLOWED_ENGINEERING_SCOPE_PREFIXES\"); print(\"ISOLATED_SUPERVISOR_IMPORT_OK\")'",
+      "exit_code": 0,
+      "result": "ISOLATED_SUPERVISOR_IMPORT_OK (post-merge on 4f3110076)",
+      "proves": "Live supervisor Python runtime imports .orchestrator/development_bridge/persona_tool_gap_intake.py with zero services.* dependency."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+      "exit_code": 0,
+      "result": "storage_manifest passed=true (entries=390, bounded=40, failures=[]); ci_stage0 validate exit 0 (post-merge on 4f3110076)",
+      "proves": "Zero new unregistered persistent writers and valid stage0 configuration."
+    },
+    {
+      "command": "Re-ran Claude 2026-12-07 R3 repros from ~/claude-evidence/persona-tool-rereview-20261207/test_review_8526_repro.py",
+      "exit_code": 0,
+      "result": "All 7 R3 bugs confirmed fixed (only the 1 R1 daily-ensure repro remains, owned by PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208).",
+      "proves": "Independent reviewer reproductions for R3 no longer reproduce."
+    }
+  ],
+  "negative_samples": [
+    "P1-B decide/apply/sync/authorize reject gateway, nodes, message, sessions_send, canvas, group:*, exec, and tools unbound to requested capability_gap_type/requested_operation.",
+    "P1-B revoke/rollback followed by re-grant on a newer revision succeeds without stale applied_decisions rejection; pending revision inheriting a revoked grant is superseded cleanly without 409 downgrade wedging.",
+    "P1-B broker authorize rejects tenant-less daily_cycle granted-tool calls (403 session_tenant_binding_missing), unconfigured capability_owner (503), and mismatched tool_version/schema_digest/server_id/governance_decision_id pins.",
+    "P1-B sync_and_activate_revision reconciles Gateway back to owner active_revision when post-sync verify, live Governance check (503/revoked), or CAS commit fails; revoke/rollback raise 409 when CAS never commits.",
+    "P1-A accepts order_book, order_flow, broker_branch, and capital_flows while refusing submit_trade, place_order, cancel_order, execute_order, order_execution, trade_execution, broker_order, capital_pool_rebalance, capital_transfer, and OpenClaw admin tools.",
+    "DEV-A rejects scripts/ai_status.py, scripts/human-ops-status.sh, deploy/, ai-task-archive/, services/persona/, services/openclaw-gateway-adapter/persona_tool_broker.py, docker-compose.yml, and any caller artifact_scope widening beyond Governance allowed_scope.",
+    "DEV-A revocation during processing/ stops pending/processing packets or records durable stop tombstone so drain_task_packet_inbox refuses admission before dispatch/commit and preserves terminal state on owner sync."
+  ],
+  "runtime_budget_and_storage": {
+    "new_recurring_jobs": 0,
+    "new_tables_or_persistent_writers": 0,
+    "storage_manifest_check": "passed=true, failures=[], entries=390, bounded=40"
+  },
+  "residual_findings": [
+    {
+      "id": "RES-R3-001",
+      "category": "sibling_scope_r1_daily_ensure",
+      "register_class": "R1",
+      "owner": "PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208",
+      "summary": "P1-B daily-ensure reset (sync_persona_agents overwriting granted tools on baseline sync) and hosted Gateway syncer wiring remain owned by sibling task PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208 and are intentionally excluded from this PR."
+    },
+    {
+      "id": "RES-R3-002",
+      "category": "hosted_deployment_and_acceptance",
+      "register_class": "R3/R5",
+      "owner": "Deployment coordinator / Persona & Governance owners",
+      "summary": "This PR delivers source changes, focused local regression suites, isolated supervisor import proof, and problem-register/manifest updates only. Delivery state remains merged=false, deployed=false, accepted=false until cross-family Claude review, merge to dev, hosted dev deployment, R1 daily-ensure landing, and hosted acceptance probe verification complete."
+    }
+  ]
+}
