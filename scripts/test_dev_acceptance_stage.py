@@ -138,7 +138,7 @@ def test_readme_example_probe_satisfies_contract(tmp_path):
 
 
 def test_repo_probes_dir_has_no_daily_state_probe():
-    repo_probes = Path(__file__).resolve().parent.parent / "acceptance" / "probes"
+    repo_probes = Path(__file__).resolve().parent.parent / "scripts" / "acceptance"
     assert "probe:persona-day" not in {p["id"] for p in stage.discover_probes(repo_probes)}
 
 
@@ -173,7 +173,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         return done.returncode, done.stdout, done.stderr
 
     results = stage.run_stage(checks=[], probes=stage.discover_probes(
-        repo_root / "acceptance" / "probes"), identity=IDENT,
+        repo_root / "scripts" / "acceptance"), identity=IDENT,
         base_env=stripped_env, lease_held=False,
         container_transport=local_container_transport, identity_fn=OK)
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
@@ -652,7 +652,7 @@ def test_manifest_without_pinned_transport_keeps_exact_artifact_and_verdict_shap
 
 
 # --- probe:persona-member-book-official-open (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201) ---------
-_OO_PATH = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "persona-member-book-official-open"
+_OO_PATH = Path(__file__).resolve().parent.parent / "scripts" / "acceptance" / "persona-member-book-official-open"
 
 
 def _official_open_probe(fixed=None):
@@ -1867,7 +1867,7 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
     assert all(r["status"] == "failed" for r in results[1:])
 
     # The six hosted-input probes in the repository declare their exact compose services; all others stay runner-side.
-    repo_probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parent.parent / "acceptance" / "probes")}
+    repo_probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parent.parent / "scripts" / "acceptance")}
     expected_container = {
         "probe:paper-corporate-action-quantity": "paper-fleet-reconciler",
         "probe:paper-ledger-carry-across-bindings": "paper-fleet-reconciler",
@@ -2313,7 +2313,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
     base_url = f"http://127.0.0.1:{server.server_port}"
     try:
         # 1. daily-bars-volume streamed on stdin with source-ingest-scheduler's SOURCE_INGEST_API_URL
-        dbv_path = repo_root / "acceptance" / "probes" / "daily-bars-volume"
+        dbv_path = repo_root / "scripts" / "acceptance" / "daily-bars-volume"
         _, dbv_stdin = stage._probe_exec_plan(dbv_path, dbv_path.read_text(encoding="utf-8"))
         dbv_run = subprocess.run(
             [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
@@ -2325,7 +2325,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
         assert "passed: days over 5% null traded value: 0" in dbv_run.stdout
 
         # 2. paper-parked-decision-superseded streamed on stdin with paper-signal-producer's env vars
-        sup_path = repo_root / "acceptance" / "probes" / "paper-parked-decision-superseded"
+        sup_path = repo_root / "scripts" / "acceptance" / "paper-parked-decision-superseded"
         _, sup_stdin = stage._probe_exec_plan(sup_path, sup_path.read_text(encoding="utf-8"))
         sup_run = subprocess.run(
             [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
@@ -2348,7 +2348,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
         assert "missing read-only probe configuration" not in sup_run.stdout
 
         # 3. paper-parked-operator-pause streamed on stdin with paper-signal-producer's env vars
-        pause_path = repo_root / "acceptance" / "probes" / "paper-parked-operator-pause"
+        pause_path = repo_root / "scripts" / "acceptance" / "paper-parked-operator-pause"
         _, pause_stdin = stage._probe_exec_plan(pause_path, pause_path.read_text(encoding="utf-8"))
         pause_run = subprocess.run(
             [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
@@ -2369,7 +2369,7 @@ def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_n
 
         # 4. paper-ledger-carry-across-bindings streamed on stdin with paper-fleet-reconciler's env vars:
         # verifies stdin streaming preserves len(sys.argv)==1 and reads PANTHEON_PERFORMANCE_STATE_ROOT / URLs.
-        led_path = repo_root / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+        led_path = repo_root / "scripts" / "acceptance" / "paper-ledger-carry-across-bindings"
         _, led_stdin = stage._probe_exec_plan(led_path, led_path.read_text(encoding="utf-8"))
         led_run = subprocess.run(
             [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
@@ -2400,7 +2400,7 @@ def test_superseded_probe_resolves_producer_telemetry_env_and_sends_tenant_heade
     from importlib.machinery import SourceFileLoader
     from importlib.util import module_from_spec, spec_from_loader
 
-    probe_path = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "paper-parked-decision-superseded"
+    probe_path = Path(__file__).resolve().parent.parent / "scripts" / "acceptance" / "paper-parked-decision-superseded"
     loader = SourceFileLoader("paper_parked_decision_superseded_probe", str(probe_path))
     mod = module_from_spec(spec_from_loader(loader.name, loader))
     loader.exec_module(mod)
@@ -2434,7 +2434,7 @@ def _load_paper_ledger_probe():
     from importlib.machinery import SourceFileLoader
     from importlib.util import module_from_spec, spec_from_loader
 
-    probe_path = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+    probe_path = Path(__file__).resolve().parent.parent / "scripts" / "acceptance" / "paper-ledger-carry-across-bindings"
     loader = SourceFileLoader("paper_ledger_carry_across_bindings_probe", str(probe_path))
     mod = module_from_spec(spec_from_loader(loader.name, loader))
     loader.exec_module(mod)
@@ -2526,7 +2526,7 @@ def test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_reject
 
     mod = _load_paper_ledger_probe()
     repo_root = Path(__file__).resolve().parent.parent
-    probe_path = repo_root / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+    probe_path = repo_root / "scripts" / "acceptance" / "paper-ledger-carry-across-bindings"
     fake_ws = tmp_path / "container_ws"
     fake_ws.mkdir()
     os.symlink(repo_root / "services", fake_ws / "services")
@@ -2742,7 +2742,7 @@ def test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_reject
         server.server_close()
 
 
-_CF_PATH = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "case-file-research-evidence"
+_CF_PATH = Path(__file__).resolve().parent.parent / "scripts" / "acceptance" / "case-file-research-evidence"
 
 
 def _case_file_probe():
@@ -3059,7 +3059,7 @@ def test_official_open_probe_receipt_finished_before_fixed_instant_does_not_qual
 
 
 def test_agora_viz_v22_probe_is_discovered_owned_and_executable():
-    probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parents[1] / "acceptance" / "probes")}
+    probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parents[1] / "scripts" / "acceptance")}
     entry = probes["probe:agora-viz-v22-hosted-acceptance"]
     assert entry["owner"] == "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207" and entry["executable"]
 
@@ -3067,6 +3067,6 @@ def test_agora_viz_v22_probe_is_discovered_owned_and_executable():
 def test_agora_viz_v22_probe_skips_without_urls_and_never_claims_acceptance(tmp_path):
     root = Path(__file__).resolve().parents[1]
     env = {k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_")}
-    res = subprocess.run([sys.executable, str(root / "acceptance/probes/agora-viz-v22-hosted-acceptance")],
+    res = subprocess.run([sys.executable, str(root / "scripts/acceptance/agora-viz-v22-hosted-acceptance")],
                          env=env, capture_output=True, text=True, timeout=60)
     assert res.returncode == stage.SKIP_EXIT
