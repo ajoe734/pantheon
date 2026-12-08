@@ -5,9 +5,10 @@
   "reviewer": "Claude",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_dev_sha": "b3b1ca852a429c8b85932b2b305e813ff997c4e9",
-  "source_head": "4f3110076a656956f3cc6ca577d1c6621e53a890",
+  "base_dev_sha": "5e319bb2c6b04c352081141651d2369a1d430939",
+  "source_head": "5282851623241fefb59626b4332ce16be878b756",
   "implementation_commit": "874725d963b9385e9689b1fa4ad4ef338bec5379",
+  "ci_fix_commit": "5282851623241fefb59626b4332ce16be878b756",
   "problem_register_classes": [
     "R3",
     "R5"
@@ -118,10 +119,16 @@
   },
   "verification": [
     {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py --tb=short",
+      "exit_code": 0,
+      "result": "41 passed, 0 failed (post-CI-fix on 528285162)",
+      "proves": "No test file in this PR triggers docs/operations/problem-register.md reader detection in CI docs-only classification."
+    },
+    {
       "command": "PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q services/governance/test_lesson_rule_targets.py services/persona/test_tool_profile_revisions.py services/persona/test_tool_capability_requests.py .orchestrator/development_bridge/tests/test_persona_tool_gap_intake.py services/persona/test_tool_lifecycle_governance.py integrations/openclaw/test_persona_agent_sync.py --tb=short",
       "exit_code": 0,
-      "result": "93 passed, 0 failed (post-merge on 4f3110076)",
-      "proves": "All new and existing P1-B, P1-A, DEV-A, Governance, lifecycle, and agent-sync allowlist/lifecycle/intake/R5-manifest tests pass."
+      "result": "93 passed, 0 failed (post-CI-fix on 528285162)",
+      "proves": "All new and existing P1-B, P1-A, DEV-A, Governance, lifecycle, and agent-sync allowlist/lifecycle/intake/R5-manifest tests pass, including portable python3 -I -S isolated supervisor-venv import proof."
     },
     {
       "command": "env -u PANTHEON_* -u AI_NAME -u ORCH_* PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q .orchestrator/development_bridge/tests/test_dev_bridge_reliability.py --tb=short",
@@ -156,7 +163,7 @@
     {
       "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
       "exit_code": 0,
-      "result": "storage_manifest passed=true (entries=390, bounded=40, failures=[]); ci_stage0 validate exit 0 (post-merge on 4f3110076)",
+      "result": "storage_manifest passed=true (entries=390, bounded=40, failures=[]); ci_stage0 validate exit 0 (post-CI-fix on 528285162)",
       "proves": "Zero new unregistered persistent writers and valid stage0 configuration."
     },
     {
