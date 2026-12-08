@@ -4451,13 +4451,13 @@ def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch
 @pytest.mark.parametrize(
     ("stamp", "schedule", "expected"),
     [
-        ("2026-12-08T11:30:00+00:00", "broker_window", (3600, 30)),
-        ("2026-12-08T13:30:00+00:00", "broker_window", (3600, 30)),
-        ("2026-12-04T19:52:00+00:00", "broker_window", (3600, 30)),
-        ("2026-12-08T22:00:00+00:00", "broker_window", (1169, 30)),
-        ("2026-12-08T22:10:00+00:00", "broker_window", (569, 30)),
-        ("2026-12-08T22:19:30+00:00", "broker_window", (0, 5)),
-        ("2026-12-08T22:19:59+00:00", "broker_window", (0, 5)),
+        ("2026-12-08T11:30:00+00:00", "broker_window", (3600, 60)),
+        ("2026-12-08T13:30:00+00:00", "broker_window", (3600, 60)),
+        ("2026-12-04T19:52:00+00:00", "broker_window", (3600, 60)),
+        ("2026-12-08T22:00:00+00:00", "broker_window", (1139, 60)),
+        ("2026-12-08T22:10:00+00:00", "broker_window", (539, 60)),
+        ("2026-12-08T22:19:00+00:00", "broker_window", (0, 60)),
+        ("2026-12-08T22:19:59+00:00", "broker_window", (0, 60)),
         ("2026-12-08T22:20:00+00:00", "broker_window", None),
         ("2026-12-08T00:43:00+00:00", "broker_window", None),
         ("2026-12-08T11:30:00+00:00", "", (0, 5)),
@@ -4475,9 +4475,222 @@ def test_broker_lease_wait_seconds_respects_admission_cutoff(stamp, schedule, ex
     assert got == expected
     if schedule == summary.BROKER_WINDOW_SLOT and got is not None:
         wait_s, poll_s = got
+        assert poll_s >= 60
         # Worst-case wakeup after one poll sleep must still satisfy the 3900s admission window.
         worst_case_acquire = now + timedelta(seconds=wait_s + (poll_s if wait_s > 0 else 0))
         assert broker_collection_window_open(worst_case_acquire, summary.DEDICATED_BROKER_LEASE_BUDGET_SECONDS)
+
+
+# TW-REFRESH-BROKER-WINDOW-ROOT-LEASE-GAP-20261208: unit tests for deploy-run-aware broker lease polling.
+@pytest.mark.parametrize("active_status", ["queued", "waiting", "in_progress"])
+def test_acquire_dedicated_broker_lease_waits_for_active_deploy_then_acquires_with_zero_cli_wait(
+    tmp_path, active_status
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    clock = [datetime(2026, 12, 8, 11, 30, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    deploy_checks: list[datetime] = []
+    acquire_cmds: list[list[str]] = []
+
+    def now_fn():
+        return clock[0]
+
+    def mono_fn():
+        return mono[0]
+
+    def sleep_fn(seconds: float):
+        sleeps.append(seconds)
+        mono[0] += seconds
+        clock[0] += timedelta(seconds=seconds)
+
+    def check_deploy():
+        deploy_checks.append(clock[0])
+        if len(deploy_checks) <= 2:
+            return {
+                "id": "48039381445",
+                "status": active_status,
+                "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445",
+            }
+        return None
+
+    def run_acquire(cmd: list[str]) -> tuple[int, str]:
+        acquire_cmds.append(cmd)
+        return 0, ""
+
+    rc, summary_line = summary.acquire_dedicated_broker_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:48049000001:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/48049000001",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=now_fn,
+        monotonic_fn=mono_fn,
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+    )
+    assert rc == 0 and summary_line == ""
+    assert sleeps == [60.0, 60.0]
+    assert len(deploy_checks) == 3
+    # Never called acquire while deploy run was active; called once after completion with --wait-seconds 0.
+    assert len(acquire_cmds) == 1
+    cmd = acquire_cmds[0]
+    assert cmd[cmd.index("--wait-seconds") + 1] == "0"
+
+
+def test_acquire_dedicated_broker_lease_handles_non_deploy_holder_release_and_clamp_exhaustion(tmp_path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    # 1. Non-deploy lease holder holds for 2 polls then releases on poll 3.
+    clock = [datetime(2026, 12, 8, 13, 30, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    acquire_attempts: list[list[str]] = []
+
+    def sleep_fn(s: float):
+        sleeps.append(s)
+        mono[0] += s
+        clock[0] += timedelta(seconds=s)
+
+    def run_acquire_release(cmd: list[str]) -> tuple[int, str]:
+        acquire_attempts.append(cmd)
+        if len(acquire_attempts) <= 2:
+            return (
+                75,
+                "environment lease busy: dev environment is leased by "
+                "pantheon:ajoe734/pantheon:99900001:1 (deployment) until 2026-12-08T13:35:00Z\n",
+            )
+        return 0, ""
+
+    rc, line = summary.acquire_dedicated_broker_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:48049000002:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/48049000002",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=run_acquire_release,
+    )
+    assert rc == 0 and line == ""
+    assert sleeps == [60.0, 60.0]
+    assert len(acquire_attempts) == 3
+    assert all(cmd[cmd.index("--wait-seconds") + 1] == "0" for cmd in acquire_attempts)
+
+    # 2. Clamp exhaustion while deploy run stays active names the blocking deploy run URL.
+    clock2 = [datetime(2026, 12, 8, 22, 10, 0, tzinfo=timezone.utc)]
+    mono2 = [0.0]
+    sleeps2: list[float] = []
+    acquires2: list[list[str]] = []
+
+    def sleep_fn2(s: float):
+        sleeps2.append(s)
+        mono2[0] += s
+        clock2[0] += timedelta(seconds=s)
+
+    rc2, line2 = summary.acquire_dedicated_broker_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:48049000003:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/48049000003",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock2[0],
+        monotonic_fn=lambda: mono2[0],
+        sleep_fn=sleep_fn2,
+        check_deploy_fn=lambda: {
+            "id": "48039381445",
+            "status": "in_progress",
+            "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445",
+        },
+        acquire_cli_fn=lambda cmd: (acquires2.append(cmd) or (0, "")),
+    )
+    assert rc2 == 75
+    assert acquires2 == []
+    assert sum(sleeps2) <= 539 and all(s == 60.0 for s in sleeps2)
+    assert "https://github.com/ajoe734/pantheon/actions/runs/48039381445" in line2
+    assert "exit 75" in line2 and "durable cursor" in line2
+
+
+@pytest.mark.parametrize(
+    ("bad_payload", "expected_fragment"),
+    [
+        ("not-a-dict", "expected JSON object"),
+        ({}, "missing workflow_runs list"),
+        ({"workflow_runs": ["bad-entry"]}, "not an object"),
+        ({"workflow_runs": [{"id": 1}]}, "missing status"),
+        ({"workflow_runs": [{"id": 1, "status": "bogus"}]}, "unrecognized status"),
+        ({"workflow_runs": [{"status": "in_progress"}]}, "missing html_url"),
+    ],
+)
+def test_parse_active_dev_deploy_run_rejects_malformed_replies(bad_payload, expected_fragment):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    with pytest.raises(summary.DeployRunReadError, match=expected_fragment):
+        summary.parse_active_dev_deploy_run(bad_payload, repository="ajoe734/pantheon")
+
+
+def test_fetch_active_dev_deploy_run_handles_http_rate_limit_and_malformed_json():
+    from scripts import tw_refresh_outcome_summary as summary
+
+    with pytest.raises(summary.DeployRunReadError, match="missing GITHUB_TOKEN"):
+        summary.fetch_active_dev_deploy_run(repository="ajoe734/pantheon", token="")
+
+    def _rate_limit_opener(req, timeout=30):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            {"X-RateLimit-Remaining": "0", "Retry-After": "120"},
+            io.BytesIO(b'{"message":"API rate limit exceeded"}'),
+        )
+
+    with pytest.raises(summary.DeployRunReadError, match="HTTP 403 rate limit"):
+        summary.fetch_active_dev_deploy_run(
+            repository="ajoe734/pantheon",
+            token="ghs_test",
+            opener=_rate_limit_opener,
+        )
+
+    class _BadJsonResp:
+        status = 200
+        def read(self):
+            return b"{not-json"
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    with pytest.raises(summary.DeployRunReadError, match="malformed JSON"):
+        summary.fetch_active_dev_deploy_run(
+            repository="ajoe734/pantheon",
+            token="ghs_test",
+            opener=lambda req, timeout=30: _BadJsonResp(),
+        )
 
 
 def test_format_lease_busy_summary_names_holder_and_cursor_resume(tmp_path, capsys):
