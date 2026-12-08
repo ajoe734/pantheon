@@ -3,7 +3,7 @@
   "owner": "Codex2",
   "reviewer": "Antigravity",
   "result": "implemented_pending_review_and_hosted_acceptance",
-  "source_commit": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+  "source_commit": "a8f6d3900755be3bafb824a87a45d5335f9d0601",
   "register_class": "RC3 WP3.1 remaining writers: runtime_bindings.json",
   "scope": "Static reader-contract investigation; this is not functional or hosted acceptance evidence.",
   "reader_inventory": {
@@ -115,7 +115,8 @@
       "pytest services/runtime-manager services/runtime_manager: 340 passed",
       "pytest test_runtime_binding_store_bound.py: 9 passed (store, crash, lineage, eviction, legacy cleanup, HTTP detail/pool/desired-state)",
       "pytest dispatch adapter + telemetry routes + storage manifest check: 155 passed",
-      "scripts/check_storage_manifest.py passed"
+      "scripts/check_storage_manifest.py passed",
+      "Rebased on origin/dev c8b44e8aa (2026-12-08): pytest services/runtime_manager services/runtime-manager: 341 passed; paper_fleet_reconciler + paper_signal_producer + paper_runtime: 509 passed, 1 env-only failure (test_idle_cycle_is_admissible_after_projection, ModuleNotFoundError asyncpg; fails identically on origin/dev)"
     ],
     "hosted_verification_run": false,
     "existing_tests_changed": false,
