@@ -61,6 +61,36 @@ or uses the runner wall clock as ownership evidence; the GitHub `Date` header
 remains authoritative. Guarded commands retain their periodic remote checks
 and process-group termination on actual ownership or heartbeat loss.
 
+### Primary GitHub quota exhaustion during an active lease
+
+Each successful heartbeat renewal reads `x-ratelimit-remaining` and
+`x-ratelimit-reset` from its own GitHub API responses without adding any lease
+JSON field or extra write (still one lease file write per renewal). When
+`x-ratelimit-remaining` is below `PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA`
+(default `1500`), renewal writes `expiresAt` to at least `reset + 120s` and
+never beyond the existing `3600s` TTL limit (`min(reset + 120s, now + 3600s)`).
+
+If a later primary quota HTTP `403` (`x-ratelimit-remaining: 0` with
+`x-ratelimit-reset` and authoritative `Date`) reaches the heartbeat or the
+wrapper's remote `verify`, each waits for the reset only while server `now` and
+the scheduled wakeup (`reset + bounded jitter`) stay strictly earlier than the
+last verified `expiresAt` minus a `30s` safety margin. Each wait logs one
+structured JSON line with `phase`, `rateLimitResetAt`, `waitSeconds`, and
+`verifiedExpiresAt` (and `lease_cleanup` prints the heartbeat log into the Root
+log on completion). After the reset, ownership is proved again with a fresh
+authoritative read and a fresh CAS renewal before the Root continues. Resets
+beyond the verified `expiresAt` minus the `30s` safety margin, secondary rate
+limits (`429` or `Retry-After`), and `401`/`403` responses without rate-limit
+evidence keep the fail-closed behavior unchanged.
+
+Mutual exclusion is unchanged: `acquire` and stale takeover still treat any
+lease with `expiresAt > now` as busy. Consequently, if a Root dies mid-run (or
+is quarantined without releasing) after a low-quota renewal extended its
+`expiresAt`, the extended lease can stay held until that written `expiresAt` —
+up to `reset + 120s` and at most `3600s` (60 minutes) from the last successful
+renewal (compared with `300s` for an unextended lease) — before another holder
+can take it over.
+
 ## OpenClaw acceptance after deployment
 
 The dev release deploys and verifies the exact FE/BFF pair before provider
