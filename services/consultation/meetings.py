@@ -4798,6 +4798,10 @@ def _screen_formal_case_for_prompts(
     return screened_case, screened_items, eligible_primary_aliases, blocked_aliases, withheld_reasons
 
 
+# Runtime budget: an explicit chair wait may never park a meeting (and be re-polled) beyond 24h.
+MAX_WAIT_DEADLINE_SECONDS = 86400
+
+
 def _wait_deadline_reached(deadline_at: Any) -> bool:
     raw = str(deadline_at or "").strip()
     if not raw:
@@ -4818,7 +4822,8 @@ def _resolve_wait_deadline(wait_for: Mapping[str, Any]) -> str:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            cap = datetime.now(timezone.utc) + timedelta(seconds=MAX_WAIT_DEADLINE_SECONDS)
+            return min(parsed.astimezone(timezone.utc), cap).isoformat().replace("+00:00", "Z")
         except ValueError:
             pass
     raw_secs = wait_for.get("wait_seconds")
@@ -4969,10 +4974,12 @@ def execute_persona_meeting(
     )
     if resuming_wait:
         waited_tid = str(wait_state.get("ticket_id") or "").strip()
+        waited_evidence_arrived = False
         if waited_tid:
             from .meeting_outputs import read_same_meeting_waited_ticket
             waited_read = read_same_meeting_waited_ticket(meeting, waited_tid)
             if waited_read.get("status") == "ok":
+                waited_evidence_arrived = True
                 existing_ids = {
                     str(i.get("item_id") or i.get("id") or "")
                     for i in (meeting.get("new_evidence") or [])
@@ -5005,11 +5012,14 @@ def execute_persona_meeting(
                 ev_list.extend(waited_read.get("evidence_records") or [])
                 meeting["prior_action_evidence"] = ev_list
                 store.put_meeting(meeting)
-        has_new_ev = bool(meeting.get("new_evidence"))
+        # Only evidence for the explicitly waited ticket ends the wait; earlier chair evidence
+        # (already present when the wait began) must not terminate it prematurely.
+        has_new_ev = waited_evidence_arrived if waited_tid else bool(meeting.get("new_evidence"))
         timed_out = _wait_deadline_reached(wait_state.get("deadline_at"))
         if not has_new_ev and not timed_out:
-            # Keep lease released without running model turns or publishing terminal output.
-            return meeting
+            # Unchanged poll: return the stored record so the executor sync is an idempotent
+            # no-op (store.put_meeting dedupes equal records) instead of a new ~14KB lifecycle upsert.
+            return store.get_meeting(meeting_id) or meeting
         meeting["wait_state"] = {
             **dict(wait_state),
             "status": "resumed" if has_new_ev else "timed_out",
