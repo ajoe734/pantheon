@@ -830,6 +830,46 @@ CASE_FILE_RESEARCH_TOKEN_ENV = "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN"
 CASE_FILE_TOKEN_KEYS = {"research": CASE_FILE_RESEARCH_TOKEN_ENV}
 
 
+PUBLISH_HISTORY_URL_ENV = "PANTHEON_BFF_URL"
+CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV = "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN"
+
+
+def _removed_running_member_refs(
+    owners: Any, config: ExecutorConfig, persona: str, pool: Mapping[str, Any]
+) -> list[str]:
+    """Subject of an empty-pool envelope publication: the removed members it takes off the runtime.
+
+    Only owner reads: the persona pool owner's removed members, intersected with the pins of the
+    newest confirmed publication (the publish-history owner read). A member removed earlier and
+    no longer pinned by the running envelope is not included; nothing comes from the caller.
+    """
+    removed = [str(m["artifact_ref"]) for m in pool.get("members", [])
+               if m.get("stage") == "removed" and m.get("artifact_ref")]
+    if not removed:
+        return []
+    url = os.getenv(PUBLISH_HISTORY_URL_ENV, "").strip().rstrip("/")
+    if not url:
+        raise WorkflowBlocked(
+            f"panel_case_file: publish history owner unconfigured: {PUBLISH_HISTORY_URL_ENV} "
+            "is not set for consultation-svc, so the running envelope's members are unknown")
+    try:
+        token = decision_case.configured_service_token(CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV)
+    except RuntimeError:
+        token = ""
+    history = _owner_read(
+        decision_case.OwnerEndpoint(url, token), "publication", CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV,
+        f"/bff/personas/{urllib.parse.quote(persona, safe='')}/strategy-pool/publish-history",
+        tenant_id=config.tenant_id)
+    history = history.get("data", history) if isinstance(history, Mapping) else {}
+    confirmed = [e for e in (history.get("published") or {}).values()
+                 if isinstance(e, Mapping) and e.get("status") == "published"]
+    if not confirmed:
+        return []
+    running = max(confirmed, key=lambda e: int(e.get("pool_version") or 0))
+    pinned = {str(p.get("artifact_ref")) for p in running.get("members") or [] if isinstance(p, Mapping)}
+    return [ref for ref in dict.fromkeys(removed) if ref in pinned]
+
+
 def _compose_panel_case_file(
     config: ExecutorConfig, request: Mapping[str, Any], decision: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -857,6 +897,12 @@ def _compose_panel_case_file(
                 tenant_id=config.tenant_id)
             refs = [str(m["artifact_ref"]) for m in pool.get("members", [])
                     if m.get("stage") != "removed" and m.get("artifact_ref")]
+        if not refs and decision["type"] == "envelope_publication":
+            refs = _removed_running_member_refs(owners, config, persona, pool)
+            if not refs:
+                raise WorkflowBlocked(
+                    "panel_case_file: no subject member artifacts: pool has no live member and the "
+                    "running envelope holds no removed member")
         if not refs:
             raise WorkflowBlocked("panel_case_file: no subject member artifacts")
         if len(set(refs)) > decision_case.Budgets().max_items_per_group:
