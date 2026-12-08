@@ -10,12 +10,14 @@ handoff record has the canonical no_order_route_proof for its schema.
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from .library_pg import LibraryRelationalCodec, run_migrations
+from .transaction import current_uow, postgres_transaction
 from .library_store import (
     LIBRARY_ATTRS, LIBRARY_ONLY_METHODS, is_library_preview_record,
     LIBRARY_MUTATORS,
@@ -955,7 +957,6 @@ class PostgresTradingRoomStore(TradingRoomStore):
         self.dsn = dsn
         self.schema = schema
         self._table = f'"{schema}"."trading_room_store_state"'
-        self._codec = LibraryRelationalCodec(schema)
         self._bootstrap()
 
     def _connect(self) -> Any:
@@ -993,6 +994,36 @@ class PostgresTradingRoomStore(TradingRoomStore):
             run_migrations(conn, self.schema)
             self._backfill_legacy(conn)
 
+    def _new_working_store(self) -> "TradingRoomStore":
+        """A fresh, private in-memory working copy for ONE call/transaction.
+
+        The Postgres store never hydrates mutable state into ``self`` (shared across threads/requests): every
+        call builds its own working copy from the connection's snapshot, runs the unchanged method body on it,
+        writes it back through the same connection and drops it.
+        """
+        work = TradingRoomStore()
+        work._db_transaction_scoped = True  # rollback is the DB transaction's job, not a snapshot's
+        return work
+
+    def _load_into(self, work: "TradingRoomStore", payload: Any) -> None:
+        payload = _json_payload(payload)
+        for attr in self._STATE_ATTRS:
+            setattr(work, attr, copy.deepcopy(payload.get(attr, {})))
+
+    def _payload_of(self, work: "TradingRoomStore") -> Dict[str, Any]:
+        return {attr: copy.deepcopy(getattr(work, attr)) for attr in self._STATE_ATTRS}
+
+    def transaction(self) -> Any:
+        """Request-scoped unit of work: every store call inside shares one connection and one COMMIT."""
+        return postgres_transaction(self._connect)
+
+    def lock_idempotency(
+        self, tenant_id: str, user_id: str, operation_id: str, resource_scope_id: str, idempotency_key: str
+    ) -> None:
+        uow = current_uow()
+        if uow is not None:
+            uow.lock_idempotency(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)
+
     def _backfill_legacy(self, conn: Any) -> None:
         """One-time, restartable cutover of ``library-v1`` + legacy receipts into the normalized tables.
 
@@ -1013,9 +1044,10 @@ class PostgresTradingRoomStore(TradingRoomStore):
         legacy_ws_receipts = ws_payload.get("_idempotency_receipts") or {}
         if not lib_row and not legacy_ws_receipts:
             return
-        self._codec.lock_tenant(conn, None)
-        self._init_library_state()
-        self._codec.load(conn, self, None, with_library=True, with_receipts=True)
+        work = self._new_working_store()
+        codec = LibraryRelationalCodec(self.schema)
+        codec.lock_tenant(conn, None)
+        codec.load(conn, work, None, with_library=True, with_receipts=True)
         for attr in self._LIBRARY_ATTRS:
             if attr in ("_lib_previews", "_lib_receipts"):
                 continue
@@ -1023,27 +1055,27 @@ class PostgresTradingRoomStore(TradingRoomStore):
             if not legacy:
                 continue
             if attr == "_lib_audit":
-                known = {a["audit_id"] for a in self._lib_audit}
-                self._lib_audit.extend(a for a in legacy if a["audit_id"] not in known)
+                known = {a["audit_id"] for a in work._lib_audit}
+                work._lib_audit.extend(a for a in legacy if a["audit_id"] not in known)
             else:
-                getattr(self, attr).update(copy.deepcopy(legacy))
+                getattr(work, attr).update(copy.deepcopy(legacy))
         for incoming in (lib_payload.get("_lib_receipts") or {}, legacy_ws_receipts):
             for rkey, rval in incoming.items():
-                existing = self._lib_receipts.get(rkey) or self._idempotency_receipts.get(rkey)
+                existing = work._lib_receipts.get(rkey) or work._idempotency_receipts.get(rkey)
                 if existing is not None and existing != rval:
                     raise RuntimeError(f"legacy receipt backfill conflict for {rkey!r}; refusing to overwrite")
-        self._lib_receipts.update(copy.deepcopy(lib_payload.get("_lib_receipts") or {}))
-        self._idempotency_receipts.update(copy.deepcopy(legacy_ws_receipts))
+        work._lib_receipts.update(copy.deepcopy(lib_payload.get("_lib_receipts") or {}))
+        work._idempotency_receipts.update(copy.deepcopy(legacy_ws_receipts))
         # libprev_* -> canonical Workspace proposals (same IDs, bases, bindings, expiry preserved)
-        self._load_payload(ws_payload)
+        self._load_into(work, ws_payload)
         for row in (lib_payload.get("_lib_previews") or {}).values():
-            self.previews[row["preview_id"]] = copy.deepcopy(row)
-        self.previews.sync_status()
-        self._codec.save(conn, self, with_library=True, with_receipts=True)
-        ws_payload = {a: copy.deepcopy(getattr(self, a)) for a in self._STATE_ATTRS}
+            work.previews[row["preview_id"]] = copy.deepcopy(row)
+        work.previews.sync_status()
+        codec.save(conn, work, with_library=True, with_receipts=True)
+        ws_out = self._payload_of(work)
         conn.execute(
             f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
-            (Jsonb(ws_payload), self._STATE_ID),
+            (Jsonb(ws_out), self._STATE_ID),
         )
         if lib_row:
             conn.execute(
@@ -1051,15 +1083,16 @@ class PostgresTradingRoomStore(TradingRoomStore):
                 (self._RETIRED_LIBRARY_STATE_ID, self._LEGACY_LIBRARY_STATE_ID),
             )
 
-    def _load_payload(self, payload: Any) -> None:
-        payload = _json_payload(payload)
-        for attr in self._STATE_ATTRS:
-            setattr(self, attr, copy.deepcopy(payload.get(attr, {})))
-
-    def _payload(self) -> Dict[str, Any]:
-        return {attr: copy.deepcopy(getattr(self, attr)) for attr in self._STATE_ATTRS}
-
     def _call(self, method: str, *args: Any, write: bool = False, **kwargs: Any) -> Any:
+        """Run one store method on a private working copy inside the ambient (or a fresh) transaction."""
+        uow = current_uow()
+        if uow is not None:
+            return self._run(uow.connection, method, args, kwargs, write, own_connection=False)
+        with self._connect() as conn:
+            return self._run(conn, method, args, kwargs, write, own_connection=True)
+
+    def _run(self, conn: Any, method: str, args: Tuple[Any, ...], kwargs: Dict[str, Any], write: bool,
+             *, own_connection: bool) -> Any:
         uses_library = method in LIBRARY_MUTATORS or method in LIBRARY_READERS
         uses_receipts = uses_library or method in self._RECEIPT_METHODS
         workspace_scope = bool(kwargs.get("workspace_scope", method == "library_cleanup"))
@@ -1070,73 +1103,72 @@ class PostgresTradingRoomStore(TradingRoomStore):
         if tenant_id is None and method in {
                 "idempotency_replay", "idempotency_receipt_count", "record_idempotency_receipt"} and args:
             tenant_id = args[0]
-        if method == "library_cleanup":
-            tenant_id = kwargs.get("tenant_id")
-        with self._connect() as conn:
-            if uses_receipts and not write:
-                import psycopg  # type: ignore[import]
-                conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
-            suffix = " FOR UPDATE" if write else ""
-            if not library_only:
-                row = conn.execute(
-                    f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
-                    (self._STATE_ID,),
-                ).fetchone()
-                self._load_payload(row[0] if row else {})
-            else:
-                self._load_payload({})  # never leak a previous call's trading-room-v1 state into a library-only call
-            if uses_receipts:
-                self._init_library_state()
-                if write:
-                    self._codec.lock_tenant(conn, tenant_id)
-                self._codec.load(conn, self, tenant_id, with_library=uses_library, with_receipts=True)
-            self._inside_persisted_call = True
-            try:
-                result = getattr(super(), method)(*args, **kwargs)
-            finally:
-                self._inside_persisted_call = False
+        work = self._new_working_store()
+        codec = LibraryRelationalCodec(self.schema)
+        if uses_receipts and not write and own_connection:
+            import psycopg  # type: ignore[import]
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        suffix = " FOR UPDATE" if write else ""
+        if not library_only:
+            row = conn.execute(
+                f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
+                (self._STATE_ID,),
+            ).fetchone()
+            self._load_into(work, row[0] if row else {})
+        if uses_receipts:
             if write:
-                from psycopg.types.json import Jsonb  # type: ignore[import]
-                if not library_only:
-                    conn.execute(
-                        f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
-                        (Jsonb(self._payload()), self._STATE_ID),
-                    )
-                if uses_receipts:
-                    self._codec.save(conn, self, with_library=uses_library, with_receipts=True)
-            return copy.deepcopy(result)
+                codec.lock_tenant(conn, tenant_id)
+            codec.load(conn, work, tenant_id, with_library=uses_library, with_receipts=True)
+            work._receipt_payload_loader = lambda key: codec.load_receipt_payload(conn, key)
+        result = getattr(work, method)(*args, **kwargs)
+        if write:
+            from psycopg.types.json import Jsonb  # type: ignore[import]
+            if not library_only:
+                conn.execute(
+                    f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
+                    (Jsonb(self._payload_of(work)), self._STATE_ID),
+                )
+            if uses_receipts:
+                codec.save(conn, work, with_library=uses_library, with_receipts=True)
+        return copy.deepcopy(result)
 
-    def __getattribute__(self, name: str) -> Any:
-        if name not in {"_inside_persisted_call", "__dict__"} and object.__getattribute__(
-            self, "__dict__"
-        ).get("_inside_persisted_call", False):
-            return super().__getattribute__(name)
-        mutators = {
-            "upsert_decision_event", "create_decision_event_if_absent", "record_trader_decision", "upsert_intent",
-            "set_intent_state", "upsert_handoff", "withdraw_intent",
-            "apply_paper_execution_state", "reconcile_paper_execution_fill",
-            "upsert_workspace_proposal",
-            "upsert_workspace", "upsert_widget_revision_proposal",
-            "record_workspace_version", "supersede_pending_proposals_for_workspace",
-            "record_workspace_revision_decision",
-            "commit_workspace_mutation", "idempotency_replay", "record_idempotency_receipt",
-        } | LIBRARY_MUTATORS
-        readers = {
-            "get_decision_event", "list_decision_events", "get_intent",
-            "get_intent_state", "get_handoff", "list_handoffs_for_intent",
-            "list_paper_execution_handoffs", "list_trader_paper_book_records",
-            "get_workspace_proposal_record", "get_workspace_proposal_generation_meta",
-            "get_workspace_record", "get_workspace_for_strategy", "list_workspaces",
-            "get_widget_revision_proposal_record",
-            "list_workspace_version_records", "get_workspace_version_record",
-            "list_workspace_revision_decisions", "list_workspace_revision_proposals",
-            "idempotency_receipt_count",
-        } | LIBRARY_READERS
-        if name in mutators or name in readers:
-            return lambda *args, **kwargs: object.__getattribute__(self, "_call")(
-                name, *args, write=name in mutators, **kwargs
-            )
-        return super().__getattribute__(name)
+
+_DELEGATED_MUTATORS = frozenset({
+    "upsert_decision_event", "create_decision_event_if_absent", "record_trader_decision", "upsert_intent",
+    "set_intent_state", "upsert_handoff", "withdraw_intent",
+    "apply_paper_execution_state", "reconcile_paper_execution_fill",
+    "upsert_workspace_proposal",
+    "upsert_workspace", "upsert_widget_revision_proposal",
+    "record_workspace_version", "supersede_pending_proposals_for_workspace",
+    "record_workspace_revision_decision",
+    "commit_workspace_mutation", "idempotency_replay", "record_idempotency_receipt",
+}) | LIBRARY_MUTATORS
+_DELEGATED_READERS = frozenset({
+    "get_decision_event", "list_decision_events", "get_intent",
+    "get_intent_state", "get_handoff", "list_handoffs_for_intent",
+    "list_paper_execution_handoffs", "list_trader_paper_book_records",
+    "get_workspace_proposal_record", "get_workspace_proposal_generation_meta",
+    "get_workspace_record", "get_workspace_for_strategy", "list_workspaces",
+    "get_widget_revision_proposal_record",
+    "list_workspace_version_records", "get_workspace_version_record",
+    "list_workspace_revision_decisions", "list_workspace_revision_proposals",
+    "idempotency_receipt_count",
+}) | LIBRARY_READERS
+
+
+def _make_delegate(name: str, write: bool) -> Any:
+    inner = getattr(TradingRoomStore, name)
+
+    @functools.wraps(inner)
+    def delegate(self: "PostgresTradingRoomStore", *args: Any, **kwargs: Any) -> Any:
+        return self._call(name, *args, write=write, **kwargs)
+
+    return delegate
+
+
+for _name in sorted(_DELEGATED_MUTATORS | _DELEGATED_READERS):
+    setattr(PostgresTradingRoomStore, _name, _make_delegate(_name, _name in _DELEGATED_MUTATORS))
+del _name
 
 
 def _json_payload(payload: Any) -> Dict[str, Any]:

@@ -248,7 +248,7 @@ class LibraryStoreMixin:
     # ------------------------------------------------------------------
 
     def _snapshot_attrs(self) -> Tuple[str, ...]:
-        skip = {"_atomic_lock", "_inside_persisted_call"}
+        skip = {"_atomic_lock", "_db_transaction_scoped"}
         return tuple(
             k for k, v in self.__dict__.items()
             if k.startswith("_") and k not in skip and isinstance(v, (dict, list))
@@ -258,11 +258,11 @@ class LibraryStoreMixin:
     def _atomic(self) -> Iterator[None]:
         """Serialize writers and restore a pre-image if the section raises.
 
-        Inside a Postgres ``_call`` the surrounding DB transaction already
-        provides rollback, so the snapshot is skipped there.
+        A request-scoped working copy created by the Postgres adapter is
+        rolled back by its DB transaction, so the snapshot is skipped there.
         """
         with self._atomic_lock:
-            if self.__dict__.get("_inside_persisted_call", False):
+            if self.__dict__.get("_db_transaction_scoped", False):
                 yield
                 return
             snapshot = {a: copy.deepcopy(getattr(self, a)) for a in self._snapshot_attrs()}
@@ -312,11 +312,17 @@ class LibraryStoreMixin:
             raise IdempotencyPayloadMismatchError(
                 operation_id=ctx.operation_id, idempotency_key=ctx.idempotency_key
             )
+        body = row["response_body"]
+        if isinstance(body, dict) and body.get("__lazy_receipt_payload__"):
+            loader = getattr(self, "_receipt_payload_loader", None)
+            if loader is None:
+                raise RuntimeError("immutable receipt payload cannot be resolved without a loader")
+            body = loader(key)
         return AtomicCommitResult(
             replayed=True,
             status_code=int(row["response_status"]),
             etag=row.get("response_etag"),
-            response_body=copy.deepcopy(row["response_body"]),
+            response_body=copy.deepcopy(body),
         )
 
     def _record_receipt(
@@ -341,9 +347,14 @@ class LibraryStoreMixin:
         )
         if retained >= B.IDEMPOTENCY_MAX_RETAINED_PER_USER:
             raise quota_error("library_quota_reached", "Idempotency receipt quota reached")
+        # Exact immutable response (SD §1.6): never a truncation stub. Bodies above the inline budget are
+        # persisted by the Postgres codec as one immutable payload artifact; this cap fails admission pre-commit.
         stored = body
-        if json_bytes(body) > B.LIBRARY_MAX_IDEMPOTENCY_BODY_BYTES:
-            stored = {"_truncated": True, "_ref": copy.deepcopy(ref)}
+        if json_bytes(body) > B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES:
+            raise LibraryError(
+                413, "REQUEST_TOO_LARGE", "idempotency_response_too_large",
+                f"Response exceeds the {B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES}-byte immutable replay payload cap",
+            )
         self._rcpt[self._receipt_key(tenant_id, user_id, ctx)] = {
             "request_sha256": ctx.request_sha256,
             "state": "completed",
@@ -361,6 +372,22 @@ class LibraryStoreMixin:
         """Record a completed receipt for a mutation that is not a Workspace CAS commit (shared receipt relation)."""
         with self._atomic():
             self._record_receipt(tenant_id, user_id, ctx, status=status, etag=etag, body=body, ref=ref, now=_norm(now))
+
+    # ------------------------------------------------------------------
+    # unit of work (request scoped)
+    # ------------------------------------------------------------------
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """One atomic section spanning several store calls (memory double: RLock + rollback snapshot)."""
+        with self._atomic():
+            yield
+
+    def lock_idempotency(
+        self, tenant_id: str, user_id: str, operation_id: str, resource_scope_id: str, idempotency_key: str
+    ) -> None:
+        """Serialize same-key writers. Memory: the transaction RLock already serializes."""
+        return None
 
     def idempotency_receipt_count(self, tenant_id: str, user_id: str) -> int:
         return sum(1 for key in self._rcpt if key.startswith(f"{tenant_id}|{user_id}|"))
@@ -410,7 +437,11 @@ class LibraryStoreMixin:
         prefix = f"{tenant_id}|"
         merged_receipts = dict(self._idempotency_receipts) if not self._library_only else {}
         merged_receipts.update(self._lib_receipts)
-        total += sum(json_bytes(r) for k, r in merged_receipts.items() if k.startswith(prefix))
+        total += sum(
+            json_bytes(r) + int((r.get("response_body") or {}).get("payload_bytes") or 0)
+            if (r.get("response_body") or {}).get("__lazy_receipt_payload__") else json_bytes(r)
+            for k, r in merged_receipts.items() if k.startswith(prefix)
+        )
         return total
 
     def tenant_release_count(self, tenant_id: str) -> int:
@@ -842,6 +873,9 @@ class LibraryStoreMixin:
                 "versionId": version["id"],
                 "dashboardVersion": workspace.get("dashboardVersion"),
                 "etag": etag,
+                # exact immutable response state (SD §1.6): replay after a later mutation returns THIS body/ETag
+                "workspaceSnapshot": copy.deepcopy(workspace),
+                "versionSnapshot": copy.deepcopy(version),
                 **(receipt_extra or {}),
             }
             self._record_receipt(

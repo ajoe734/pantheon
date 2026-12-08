@@ -553,7 +553,9 @@ def test_user_payload_cap_tenant_cap_release_cap_and_asset_cap(env, monkeypatch)
     r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
     assert r.status_code == 429 and r.json()["detail"]["reason"] == "library_quota_reached"
     monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
-    monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", store.tenant_retained_bytes("t1") + 5)
+    with store._library_only_scope():  # Library operations account Library-owned bytes (exact receipts are no longer stubs)
+        retained_now = store.tenant_retained_bytes("t1")
+    monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", retained_now + 5)
     r = client.post(f"{A}/assets", headers=h("u2", **K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
     assert r.status_code == 429 and "tenant aggregate" in r.json()["detail"]["message"]
     monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", 64 * 1024 ** 3)

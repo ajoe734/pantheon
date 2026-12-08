@@ -23,6 +23,10 @@ from .library_models import json_bytes
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 LEDGER_TABLE = "trading_room_schema_migrations"
+INLINE_RECEIPT_BODY_BYTES = 3_500  # 4 KiB logical receipt budget minus envelope; larger bodies use one payload artifact
+_PK = "(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)"
+_RECEIPT_UPSERT = ""  # key rewrites delete-then-insert so the response_mode CHECK always holds
+_RECEIPT_UPSERT_REFS = ""
 _SCHEMA_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TS_FMT = 'YYYY-MM-DD"T"HH24:MI:SS"Z"'
 
@@ -302,15 +306,18 @@ class LibraryRelationalCodec:
         where, params = self._where("tenant_id", tenant_id)
         cur = conn.execute(
             "SELECT tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, request_sha256, "
-            "response_status, response_etag, response_body, "
+            "response_status, response_etag, response_body, response_mode, response_bytes, "
             f"to_char(created_at AT TIME ZONE 'UTC', '{_TS_FMT}'), to_char(expires_at AT TIME ZONE 'UTC', '{_TS_FMT}') "
             f"FROM {_q(self.schema, 'trading_room_idempotency')}{where}",
             params,
         )
         receipts: Dict[str, Dict[str, Any]] = {}
-        for (t, u, op, scope, key, sha, status, etag, body, created, expires) in cur.fetchall():
+        for (t, u, op, scope, key, sha, status, etag, body, mode, nbytes, created, expires) in cur.fetchall():
             if isinstance(body, str):
                 body = json.loads(body)
+            if mode == "immutable_refs":
+                # Exact immutable payload is resolved lazily on replay; hydration never pulls up to 256 KiB per receipt.
+                body = {"__lazy_receipt_payload__": True, "payload_bytes": int(nbytes)}
             receipts["|".join((t, u, op, scope, key))] = {
                 "request_sha256": sha.strip(), "state": "completed", "response_status": status,
                 "response_etag": etag, "response_body": body, "created_at": created, "expires_at": expires,
@@ -318,6 +325,25 @@ class LibraryRelationalCodec:
         store._idempotency_receipts = receipts
         store._lib_receipts = copy.deepcopy(receipts)
         self._loaded_receipts = {k: _canon(v) for k, v in receipts.items()}
+
+    def load_receipt_payload(self, conn: Any, receipt_key: str) -> Dict[str, Any]:
+        """Resolve one receipt's immutable exact response; integrity failure is never a reason to re-execute."""
+        t, u, op, scope, idem = receipt_key.split("|", 4)
+        row = conn.execute(
+            "SELECT p.payload, p.payload_sha256, p.payload_bytes "
+            f"FROM {_q(self.schema, 'trading_room_idempotency')} r JOIN "
+            f"{_q(self.schema, 'trading_room_idempotency_payloads')} p ON "
+            "(p.tenant_id, p.user_id, p.payload_sha256, p.response_shape_id, p.serializer_version) = "
+            "(r.tenant_id, r.user_id, r.replay_payload_sha256, r.replay_payload_shape_id, "
+            "r.replay_payload_serializer_version) "
+            "WHERE r.tenant_id=%s AND r.user_id=%s AND r.operation_id=%s AND r.resource_scope_id=%s "
+            "AND r.idempotency_key=%s", (t, u, op, scope, idem)).fetchone()
+        if row is None:
+            raise RuntimeError(f"immutable replay payload missing for receipt {receipt_key!r}")
+        raw = bytes(row[0])
+        if hashlib.sha256(raw).hexdigest() != str(row[1]).strip() or len(raw) != int(row[2]):
+            raise RuntimeError(f"immutable replay payload integrity failure for receipt {receipt_key!r}")
+        return json.loads(raw.decode("utf-8"))
 
     def _save_receipts(self, conn: Any, store: Any) -> None:
         from psycopg.types.json import Jsonb  # type: ignore[import]
@@ -335,29 +361,63 @@ class LibraryRelationalCodec:
         new_keys = {k for k in after if self._loaded_receipts.get(k) != _canon(after[k])}
         gone = set(self._loaded_receipts) - set(after)
         tbl = _q(self.schema, "trading_room_idempotency")
+        ptbl = _q(self.schema, "trading_room_idempotency_payloads")
         for key in gone:
             t, u, op, scope, idem = key.split("|", 4)
             conn.execute(
                 f"DELETE FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
                 "AND resource_scope_id=%s AND idempotency_key=%s", (t, u, op, scope, idem))
+        if gone:
+            # unreferenced immutable payloads go after their last receipt (bounded cleanup, never orphaned)
+            conn.execute(
+                f"DELETE FROM {ptbl} p WHERE NOT EXISTS (SELECT 1 FROM {tbl} r WHERE "
+                "(r.tenant_id, r.user_id, r.replay_payload_sha256, r.replay_payload_shape_id, "
+                "r.replay_payload_serializer_version) = "
+                "(p.tenant_id, p.user_id, p.payload_sha256, p.response_shape_id, p.serializer_version))")
         for key in sorted(new_keys):
             t, u, op, scope, idem = key.split("|", 4)
             r = after[key]
             body = r["response_body"]
-            body_bytes = json_bytes(body)
+            if isinstance(body, dict) and body.get("__lazy_receipt_payload__"):
+                continue  # untouched immutable receipt re-saved verbatim is never rewritten
+            raw = _canon(body).encode("utf-8")
+            body_sha = hashlib.sha256(raw).hexdigest()
+            inline = len(raw) <= INLINE_RECEIPT_BODY_BYTES
+            common = (t, u, op, scope, idem, r["request_sha256"], r["response_status"], r.get("response_etag"))
             conn.execute(
-                f"INSERT INTO {tbl} (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, "
-                "request_sha256, state, response_status, response_etag, response_mode, response_body, "
-                "response_sha256, response_bytes, response_shape_id, serializer_version, receipt_bytes, "
-                "created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,'inline',%s,%s,%s,"
-                "'inline.v1','json.v1',%s,%s,%s) ON CONFLICT (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key) DO UPDATE SET "
-                "request_sha256=EXCLUDED.request_sha256, response_status=EXCLUDED.response_status, "
-                "response_etag=EXCLUDED.response_etag, response_body=EXCLUDED.response_body, "
-                "response_sha256=EXCLUDED.response_sha256, response_bytes=EXCLUDED.response_bytes, "
-                "receipt_bytes=EXCLUDED.receipt_bytes, created_at=EXCLUDED.created_at, expires_at=EXCLUDED.expires_at",
-                (t, u, op, scope, idem, r["request_sha256"], r["response_status"], r.get("response_etag"),
-                 Jsonb(body), hashlib.sha256(_canon(body).encode()).hexdigest(), max(body_bytes, 1),
-                 max(1, min(4096, body_bytes + 256)), _parse_ts(r["created_at"]), _parse_ts(r["expires_at"])))
+                f"DELETE FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
+                "AND resource_scope_id=%s AND idempotency_key=%s", (t, u, op, scope, idem))
+            if inline:
+                conn.execute(
+                    f"INSERT INTO {tbl} (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, "
+                    "request_sha256, state, response_status, response_etag, response_mode, response_body, "
+                    "response_sha256, response_bytes, response_shape_id, serializer_version, receipt_bytes, "
+                    "created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,'inline',%s,%s,%s,"
+                    "'inline.v1','json.v1',%s,%s,%s) " + _RECEIPT_UPSERT,
+                    (*common, Jsonb(body), body_sha, len(raw), min(4096, len(raw) + 256),
+                     _parse_ts(r["created_at"]), _parse_ts(r["expires_at"])))
+            else:
+                # Exact immutable payload artifact (<= 256 KiB, same UoW). No truncation stub.
+                conn.execute(
+                    f"INSERT INTO {ptbl} (tenant_id, user_id, payload_sha256, response_shape_id, "
+                    "serializer_version, payload, payload_bytes) VALUES (%s,%s,%s,'inline.v1','json.v1',%s,%s) "
+                    "ON CONFLICT DO NOTHING", (t, u, body_sha, raw, len(raw)))
+                descriptor = {
+                    "descriptor_version": "agora.idempotency-replay.v1", "response_shape_id": "inline.v1",
+                    "serializer_version": "json.v1", "body_sha256": body_sha, "body_bytes": len(raw),
+                    "refs": [{"kind": "receipt_payload", "sha256": body_sha, "payload_bytes": len(raw)}],
+                }
+                conn.execute(
+                    f"INSERT INTO {tbl} (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, "
+                    "request_sha256, state, response_status, response_etag, response_mode, replay_descriptor, "
+                    "response_sha256, response_bytes, response_shape_id, serializer_version, "
+                    "replay_payload_sha256, replay_payload_shape_id, replay_payload_serializer_version, "
+                    "receipt_bytes, created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,"
+                    "'immutable_refs',%s,%s,%s,'inline.v1','json.v1',%s,'inline.v1','json.v1',%s,%s,%s) "
+                    + _RECEIPT_UPSERT_REFS,
+                    (*common, Jsonb(descriptor), body_sha, len(raw), body_sha,
+                     min(4096, len(_canon(descriptor)) + 256), _parse_ts(r["created_at"]),
+                     _parse_ts(r["expires_at"])))
 
     # ---- save -----------------------------------------------------------
 

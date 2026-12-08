@@ -352,20 +352,28 @@ def idempotent_receipt_call(
                 resource=resource.format(**arguments), if_match=arguments.get("if_match"),
                 body=_jsonable_body(arguments.get("body")),
             )
-            try:
-                replay = self.store.idempotency_replay(scope["tenant_id"], scope["user_id"], ctx, self.utc_now())
-            except IdempotencyPayloadMismatchError as exc:
-                raise self._idempotency_mismatch_error(exc)
-            if replay is not None:
-                _mstate().replayed = True
-                return decode(self, replay.response_body, arguments, identity)
-            result = func(self, *args, **kwargs)
-            body, ref = encode(self, result, arguments)
-            self.store.record_idempotency_receipt(
-                scope["tenant_id"], scope["user_id"], ctx, status=200, etag=None, body=body, ref=ref,
-                now=self.utc_now(),
-            )
-            return result
+            # ONE transaction: advisory key lock -> replay lookup -> mutation -> receipt (+ exact payload).
+            # Any failure before the receipt insert rolls the mutation back, so a retry never duplicates it.
+            with self.store.transaction():
+                self.store.lock_idempotency(
+                    scope["tenant_id"], scope["user_id"], ctx.operation_id, ctx.resource_scope_id,
+                    ctx.idempotency_key,
+                )
+                try:
+                    replay = self.store.idempotency_replay(
+                        scope["tenant_id"], scope["user_id"], ctx, self.utc_now())
+                except IdempotencyPayloadMismatchError as exc:
+                    raise self._idempotency_mismatch_error(exc)
+                if replay is not None:
+                    _mstate().replayed = True
+                    return decode(self, replay.response_body, arguments, identity)
+                result = func(self, *args, **kwargs)
+                body, ref = encode(self, result, arguments)
+                self.store.record_idempotency_receipt(
+                    scope["tenant_id"], scope["user_id"], ctx, status=200, etag=None, body=body, ref=ref,
+                    now=self.utc_now(),
+                )
+                return result
 
         return wrapper
 
@@ -764,10 +772,15 @@ class TradingRoomService:
         body = result.response_body
         workspace_id = str(body.get("workspaceId") or "")
         workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
-        version = self.store.get_workspace_version_record(
-            workspace_id, str(body.get("versionId") or ""),
-            tenant_id=scope["tenant_id"], user_id=scope["user_id"],
-        )
+        # Exact immutable replay (SD §1.6): the committed snapshot, never today's (possibly newer) workspace.
+        if isinstance(body.get("workspaceSnapshot"), dict):
+            workspace = copy.deepcopy(body["workspaceSnapshot"])
+        version = copy.deepcopy(body.get("versionSnapshot")) if isinstance(body.get("versionSnapshot"), dict) else None
+        if version is None:
+            version = self.store.get_workspace_version_record(
+                workspace_id, str(body.get("versionId") or ""),
+                tenant_id=scope["tenant_id"], user_id=scope["user_id"],
+            )
         if shape == "pair":
             return workspace, version
         if shape == "rollback":
