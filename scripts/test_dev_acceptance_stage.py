@@ -179,6 +179,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
     assert [r["id"] for r in results] == [
         "check:deployed-pair-identity",
+        "probe:case-file-research-demand-evidence",
         "probe:case-file-research-evidence",
         "probe:cockpit-roster-under-concurrent-reads",
         "probe:daily-bars-volume",
@@ -3077,3 +3078,84 @@ def test_default_probe_dirs_discover_both_acceptance_locations():
     ids = {p["id"] for p in stage.discover_probes_in([root / d for d in stage.DEFAULT_PROBE_DIRS])}
     assert "probe:agora-viz-v22-hosted-acceptance" in ids
     assert "probe:daily-bars-volume" in ids
+
+
+_RD_PATH = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "case-file-research-demand-evidence"
+
+
+def _rd_probe():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    loader = SourceFileLoader("case_file_research_demand_evidence_probe", str(_RD_PATH))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def _rd_row(ref_id, kind, demands, redacted=False):
+    return {"id": ref_id, "ref_id": ref_id, "ref_kind": kind, "redacted": redacted,
+            "cited_by": [{"entity_type": "research_demand", "entity_ref": d, "time": t} for d, t in demands]}
+
+
+def test_rd_case_file_probe_passes_on_post_release_non_test_excerpt_and_sends_no_search():
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    seen = []
+    rows = [_rd_row("evidence:search_excerpt:ko-news-1", "search_excerpt", [("rd-new", "2026-12-09T01:00:00Z")]),
+            _rd_row("evidence:search_excerpt:ko-old", "search_excerpt", [("rd-old", "2026-12-07T01:00:00Z")]),
+            _rd_row("evidence:search_excerpt:urn:pantheon:l12-e2e:h", "search_excerpt",
+                    [("rd-e2e", "2026-12-09T02:00:00Z")]),
+            _rd_row("memory:memory_lesson:m1", "memory_lesson", [("rd-new", "2026-12-09T01:00:00Z")])]
+
+    def fetch(path):
+        seen.append(path)
+        return {"data": {"items": rows, "summary": {}}, "page_info": {"next_page_token": None}}
+    report = module.run(fetch, after)
+    assert report["passed"] and not report["skipped"]
+    assert report["cited"] == [{"demand_id": "rd-new", "excerpt_ref_ids": ["evidence:search_excerpt:ko-news-1"],
+                                "excerpt_count": 1}]
+    assert seen == [module.PATH] and all("/api/search" not in p for p in seen)
+
+
+def test_rd_case_file_probe_skips_without_post_release_citation_and_fails_without_excerpt():
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    page = lambda rows: (lambda path: {"data": {"items": rows}, "page_info": {}})
+    none_yet = module.run(page([_rd_row("evidence:search_excerpt:x", "search_excerpt",
+                                        [("rd-old", "2026-12-07T01:00:00Z")])]), after)
+    assert none_yet["skipped"] and not none_yet["passed"] and none_yet["reason"] == module.NO_DEMAND
+    memory_only = module.run(page([_rd_row("memory:memory_lesson:m1", "memory_lesson",
+                                           [("rd-new", "2026-12-09T01:00:00Z")])]), after)
+    assert not memory_only["skipped"] and not memory_only["passed"]
+
+
+def test_rd_case_file_probe_paginates_and_fails_closed_when_demand_source_not_ok():
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    pages = {None: {"data": {"items": []}, "page_info": {"next_page_token": "t2"}},
+             "t2": {"data": {"items": [_rd_row("evidence:search_excerpt:k", "search_excerpt",
+                                               [("rd-new", "2026-12-09T01:00:00Z")])]}, "page_info": {}}}
+    report = module.run(lambda path: pages[path.split("page_token=")[1] if "page_token=" in path else None], after)
+    assert report["passed"]
+    bad = {"data": {"items": [], "summary": {"incomplete": True, "sources_not_ok": ["research_demands"]}}}
+    with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
+        module.run(lambda path: bad, after)
+
+
+def test_rd_case_file_probe_is_executable_owned_and_skips_without_variables():
+    found = {p["id"]: p for p in stage.discover_probes(_RD_PATH.parent)}
+    entry = found["probe:case-file-research-demand-evidence"]
+    assert entry["owner"] == "RD-CASE-FILE-SEARCH-GRANT-20261208" and entry["executable"]
+    run = subprocess.run([str(_RD_PATH)], capture_output=True, text=True, timeout=30, check=False,
+                         env={"PATH": os.environ["PATH"]})
+    assert run.returncode == 77 and "ACCEPTANCE_BFF_URL" in run.stdout
+
+
+def test_rd_case_file_probe_rejects_invalid_override(monkeypatch, capsys):
+    module = _rd_probe()
+    for k, v in (("ACCEPTANCE_BFF_URL", "http://bff.invalid"), ("ACCEPTANCE_VIEWER_CLIENT_ID", "id"),
+                 ("ACCEPTANCE_VIEWER_CLIENT_SECRET", "secret"), ("ACCEPTANCE_RD_CASE_FILE_AFTER", "not-a-time")):
+        monkeypatch.setenv(k, v)
+    assert module.main() == 1
+    assert "ACCEPTANCE_RD_CASE_FILE_AFTER" in capsys.readouterr().out
