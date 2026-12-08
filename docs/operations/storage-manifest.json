@@ -6699,6 +6699,19 @@
    "writer": "scripts/run_dev_trading_pulse_readonly_qa.py (viewer GET reads only, plus the viewer login POST)"
   },
   {
+   "cadence": "event-driven: one write per opt-in Dev exact-artifact roundtrip (verify --target final --scope images); 0 writes on ordinary releases and 0 periodic writes",
+   "cap": "one file per baseline folder; the folder is already capped by dev_release_artifact_retention (accepted-keep policy)",
+   "cleanup": "removed with its baseline-<run>-<attempt>-<candidate> folder by the existing scripts/dev_release_artifact_retention.py prune run before each root build (deploy_nonprod_vm.sh)",
+   "count_at_hosted_scale": "1 file per opt-in roundtrip; 0 on ordinary releases; at most the kept baseline folders (a handful)",
+   "growth_per_day": "0 B/day idle; <=16 KiB per opt-in roundtrip (event-driven, a few per week at most)",
+   "name": "roundtrip-candidate-stack.json",
+   "owner": "dev release artifact driver (opt-in roundtrip drill)",
+   "register_class": "RC6",
+   "size": "one validated stack manifest, <=16 KiB (bounded by <=16 KiB; ~58 services x <=250 B measured)",
+   "task": "DEV-ROUNDTRIP-STEADY-READBACK-20261204",
+   "writer": "scripts/dev_release_artifact_driver.py _seal_roundtrip_stack inside the existing baseline folder, published atomically via _publish; no new scheduler or recurring writer"
+  },
+  {
    "bound_proof": {
     "contains": "RETENTION_TRADING_DAYS = 400",
     "file": "services/telemetry/pool_risk_snapshot.py"
