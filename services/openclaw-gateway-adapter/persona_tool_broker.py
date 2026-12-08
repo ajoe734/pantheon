@@ -67,6 +67,10 @@ from integrations.openclaw.persona_agent_sync import (
     persona_tool_profile_revision,
 )
 from integrations.openclaw.persona_memory_bridge import normalize_retrieval_hits
+from services.governance.approval_targets import (
+    GRANTABLE_PERSONA_BROKERED_TOOLS,
+    is_allowed_grant_tool,
+)
 from services.service_token_file import configured_service_token
 from integrations.openclaw.persona_ooda_runtime import CycleProposal
 
@@ -106,7 +110,15 @@ DEFAULT_CHILD_MAX_DEADLINE_SECONDS = 300
 _CHILD_DELEGATION_MARKER = "_child_delegation"
 _CHILD_ANNOUNCE_MARKER = "_child_announce"
 _CHILD_REVOKE_MARKER = "_child_revoke"
-_INTERNAL_CHILD_MARKERS = frozenset({_CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER})
+_REVOKED_RESULT_QUARANTINE_MARKER = "_revoked_result_quarantined"
+_CHILD_RESULT_QUARANTINE_MARKER = "_child_result_quarantined"
+_INTERNAL_CHILD_MARKERS = frozenset({
+    _CHILD_DELEGATION_MARKER,
+    _CHILD_ANNOUNCE_MARKER,
+    _CHILD_REVOKE_MARKER,
+    _REVOKED_RESULT_QUARANTINE_MARKER,
+    _CHILD_RESULT_QUARANTINE_MARKER,
+})
 _TOOL_CALL_DISALLOWED_TARGETS = frozenset({
     PERSONA_PROPOSAL_TOOL,
     *NATIVE_SUBAGENT_TOOLS,
@@ -659,7 +671,13 @@ _FORBIDDEN_CAPABILITY_MARKERS = (
     "shell", "exec", "bash", "secret", "token", "credential", "admin",
     "order", "trade", "trading", "broker", "capital", "runtime_binding",
     "runtimebinding", "lifecycle_promote", "deploy", "live_execute",
+    "gateway", "nodes", "message", "sessions_send", "canvas", "group:",
 )
+_EXPLICIT_ALLOWED_BROKER_TOOLS = frozenset({
+    "read",
+    *PERSONA_BROKERED_TOOLS,
+    *GRANTABLE_PERSONA_BROKERED_TOOLS,
+})
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # Pantheon-owned static governance descriptors only (effect class, data scope, human summary).
@@ -1670,6 +1688,187 @@ class _Store:
                 })
         return events
 
+    def cancel_queued_authorizations(
+        self,
+        *,
+        agent_id: Optional[str] = None,
+        session_keys: Optional[Sequence[str]] = None,
+        tool: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Atomically cancel queued one-time authorizations matching agent/sessions/tool."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if agent_id:
+            clauses.append("agent_id=?")
+            params.append(agent_id)
+        if session_keys:
+            clean_sessions = [str(s).strip() for s in session_keys if str(s).strip()]
+            if clean_sessions:
+                placeholders = ",".join("?" for _ in clean_sessions)
+                clauses.append(f"session_key IN ({placeholders})")
+                params.extend(clean_sessions)
+        if tool:
+            clauses.append("tool=?")
+            params.append(tool)
+        if not clauses:
+            return []
+        where = " AND ".join(clauses)
+        with self._lock, self._db:
+            rows = self._db.execute(
+                f"SELECT agent_id, session_key, tool_call_id, tool, run_id, at FROM authorizations WHERE {where}",
+                tuple(params),
+            ).fetchall()
+            if rows:
+                self._db.execute(f"DELETE FROM authorizations WHERE {where}", tuple(params))
+        return [
+            {
+                "agent_id": r["agent_id"],
+                "session_key": r["session_key"],
+                "tool_call_id": r["tool_call_id"],
+                "tool": r["tool"],
+                "run_id": r["run_id"],
+                "queued_at_epoch": float(r["at"]),
+                "disposition": "cancelled_before_start",
+                "deliverable_to_persona": False,
+                "readable_by": ["owner", "audit"],
+            }
+            for r in rows
+        ]
+
+    def list_runs_for_persona(self, persona_id: str, *, tenant_id: str, now: float) -> List[Dict[str, Any]]:
+        with self._lock, self._db:
+            self._prune_locked(now)
+            rows = self._db.execute(
+                "SELECT * FROM runs WHERE persona_id=? AND (tenant_id=? OR ?='') ORDER BY expires_at DESC",
+                (persona_id, tenant_id, tenant_id),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_quarantined_results_for_persona(
+        self,
+        persona_id: str,
+        *,
+        tenant_id: str,
+        tool: Optional[str] = None,
+        now: float,
+    ) -> List[Dict[str, Any]]:
+        with self._lock, self._db:
+            self._prune_locked(now)
+            rows = self._db.execute(
+                "SELECT c.run_ref, c.tool, c.outcome, c.reason, c.proposal, c.at "
+                "FROM calls c JOIN runs r ON c.run_ref = r.run_ref "
+                "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool IN (?,?) "
+                "ORDER BY c.id",
+                (
+                    persona_id,
+                    tenant_id,
+                    tenant_id,
+                    _REVOKED_RESULT_QUARANTINE_MARKER,
+                    _CHILD_RESULT_QUARANTINE_MARKER,
+                ),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            if not r["proposal"]:
+                continue
+            try:
+                payload = json.loads(r["proposal"])
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if tool and str(payload.get("tool") or "") not in {"", tool}:
+                continue
+            out.append({
+                "run_ref": r["run_ref"],
+                "marker": r["tool"],
+                "recorded_at": r["at"],
+                **payload,
+            })
+        return out
+
+    def revocation_audit_window(
+        self,
+        persona_id: str,
+        *,
+        tenant_id: str,
+        tool: Optional[str] = None,
+        now: float,
+    ) -> Dict[str, Any]:
+        """Summarize last_allowed_at, first_denied_at, and owner-metered costs from persisted broker calls."""
+        with self._lock, self._db:
+            self._prune_locked(now)
+            if tool:
+                rows = self._db.execute(
+                    "SELECT c.tool, c.outcome, c.reason, c.at, c.measurement "
+                    "FROM calls c JOIN runs r ON c.run_ref = r.run_ref "
+                    "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool=? "
+                    "ORDER BY c.id",
+                    (persona_id, tenant_id, tenant_id, tool),
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT c.tool, c.outcome, c.reason, c.at, c.measurement "
+                    "FROM calls c JOIN runs r ON c.run_ref = r.run_ref "
+                    "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool NOT IN (?,?,?,?,?) "
+                    "ORDER BY c.id",
+                    (
+                        persona_id,
+                        tenant_id,
+                        tenant_id,
+                        _CHILD_DELEGATION_MARKER,
+                        _CHILD_ANNOUNCE_MARKER,
+                        _CHILD_REVOKE_MARKER,
+                        _REVOKED_RESULT_QUARANTINE_MARKER,
+                        _CHILD_RESULT_QUARANTINE_MARKER,
+                    ),
+                ).fetchall()
+        last_allowed_at: Optional[str] = None
+        first_denied_at: Optional[str] = None
+        allowed_count = 0
+        denied_count = 0
+        metered_totals: Dict[str, float] = {}
+        unknown_cost_calls = 0
+        for r in rows:
+            oc = str(r["outcome"] or "")
+            at_val = str(r["at"] or "")
+            if oc in {"ok", "recorded"}:
+                allowed_count += 1
+                last_allowed_at = at_val
+            elif oc in {"refused", "quarantined"}:
+                denied_count += 1
+                if first_denied_at is None or (last_allowed_at is not None and at_val >= last_allowed_at):
+                    if last_allowed_at is None or first_denied_at is None or first_denied_at < last_allowed_at:
+                        first_denied_at = at_val
+            raw_meas = str(r["measurement"] or "").strip()
+            if raw_meas:
+                try:
+                    meas = json.loads(raw_meas)
+                except ValueError:
+                    meas = {}
+                cost = meas.get("cost") if isinstance(meas, dict) and isinstance(meas.get("cost"), dict) else {}
+                amt = cost.get("amount")
+                if (
+                    isinstance(amt, (int, float))
+                    and not isinstance(amt, bool)
+                    and str(cost.get("billing_kind") or "") == "owner_metered"
+                ):
+                    curr = str(cost.get("currency") or "unknown")
+                    metered_totals[curr] = round(metered_totals.get(curr, 0.0) + float(amt), 8)
+                elif oc in {"ok", "recorded", "quarantined"}:
+                    unknown_cost_calls += 1
+        return {
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "tool": tool,
+            "allowed_count": allowed_count,
+            "denied_count": denied_count,
+            "last_allowed_at": last_allowed_at,
+            "first_denied_at": first_denied_at,
+            "owner_metered_cost_by_currency": metered_totals,
+            "unknown_cost_calls": unknown_cost_calls,
+        }
+
 
 def compute_research_child_intersection(
     *,
@@ -2169,6 +2368,8 @@ class PersonaToolBroker:
         persona_id: str,
         run: Mapping[str, Any],
         tool: str,
+        *,
+        require_owner_for_daily_cycle: bool = False,
     ) -> tuple[Optional[Mapping[str, Any]], Optional[set[str]]]:
         """Enforce live Persona owner authority (bound ceiling ∩ current authority) at tool entry."""
         purpose = str(run.get("purpose") or "")
@@ -2229,21 +2430,209 @@ class PersonaToolBroker:
                 )
                 return raw_owner, eff_tools & RESEARCH_CHILD_ALLOWED_TOOLS
             return None, None
-        if purpose == PURPOSE_DAILY_CYCLE and bound_tenant and self._capability_get is not None:
-            raw_owner = self._fetch_owner_capability(
-                persona_id,
-                tenant_id=bound_tenant,
-                run_purpose=PURPOSE_DAILY_CYCLE,
-                snapshot_id=bound_snapshot or None,
-            )
-            _, _, eff_tools = self._verify_daily_cycle_owner_payload(
-                persona_id,
-                raw_owner,
-                expected_snapshot_id=bound_snapshot,
-                required_tool=tool,
-            )
-            return raw_owner, eff_tools
+        if purpose == PURPOSE_DAILY_CYCLE:
+            if require_owner_for_daily_cycle:
+                if not bound_tenant:
+                    raise BrokerRefusal(
+                        403,
+                        "session_tenant_binding_missing",
+                        f"verified host tenant_id is required for granted tool {tool}",
+                    )
+                if self._capability_get is None:
+                    raise BrokerRefusal(
+                        503,
+                        "capability_owner_unconfigured",
+                        f"Persona owner capability verification is required for granted tool {tool}",
+                    )
+            if bound_tenant and self._capability_get is not None:
+                raw_owner = self._fetch_owner_capability(
+                    persona_id,
+                    tenant_id=bound_tenant,
+                    run_purpose=PURPOSE_DAILY_CYCLE,
+                    snapshot_id=bound_snapshot or None,
+                )
+                _, _, eff_tools = self._verify_daily_cycle_owner_payload(
+                    persona_id,
+                    raw_owner,
+                    expected_snapshot_id=bound_snapshot,
+                    required_tool=tool,
+                )
+                return raw_owner, eff_tools
         return None, None
+
+    def _verify_granted_tool_pins(
+        self,
+        tool: str,
+        *,
+        persona_id: str,
+        session_key: str,
+        agent: Mapping[str, Any],
+        run: Mapping[str, Any],
+        prefetched_owner_data: Optional[Mapping[str, Any]],
+        runtime_hint: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Verify strict allowlist and version/schema/server/decision/expiry pins at authorize for any granted tool."""
+        if not is_allowed_grant_tool(tool):
+            raise BrokerRefusal(
+                403,
+                "tool_outside_profile",
+                f"tool {tool} is not on the strict brokered-tool allowlist",
+            )
+        bound_tenant = str(run.get("tenant_id") or "").strip()
+        if not bound_tenant:
+            raise BrokerRefusal(
+                403,
+                "session_tenant_binding_missing",
+                f"verified host tenant_id is required for granted tool {tool}",
+            )
+        agent_tenant = str(agent.get("tenant_id") or "").strip()
+        if agent_tenant and agent_tenant != bound_tenant:
+            raise BrokerRefusal(403, "tenant_mismatch", "agent tenant does not match registered run tenant")
+
+        agent_grants = agent.get("pantheon_tool_grants")
+        agent_grant = (
+            dict(agent_grants.get(tool))
+            if isinstance(agent_grants, Mapping) and isinstance(agent_grants.get(tool), Mapping)
+            else None
+        )
+        if agent_grant is None:
+            raise BrokerRefusal(
+                403,
+                "owner_approval_required",
+                f"granted tool {tool} requires an approved Governance tool_use_grant",
+            )
+        if prefetched_owner_data is None:
+            raise BrokerRefusal(
+                403,
+                "owner_approval_required",
+                f"live Persona owner capability verification is required for granted tool {tool}",
+            )
+
+        raw_active_grants = prefetched_owner_data.get("active_grants")
+        raw_tool_pins = prefetched_owner_data.get("tool_pins")
+        owner_pin: Dict[str, Any] = {}
+        if isinstance(raw_tool_pins, Mapping) and isinstance(raw_tool_pins.get(tool), Mapping):
+            owner_pin.update(raw_tool_pins[tool])
+        if isinstance(raw_active_grants, Mapping) and isinstance(raw_active_grants.get(tool), Mapping):
+            owner_pin.update(raw_active_grants[tool])
+        if not owner_pin:
+            raise BrokerRefusal(
+                403,
+                "grant_pin_missing",
+                f"live Persona owner capability response is missing grant pins for {tool}",
+            )
+
+        revoked_decisions = {
+            str(d).strip()
+            for d in (prefetched_owner_data.get("revoked_decisions") or [])
+            if str(d).strip()
+        }
+        agent_dec = str(agent_grant.get("governance_decision_id") or "").strip()
+        owner_dec = str(owner_pin.get("governance_decision_id") or "").strip()
+        if not agent_dec and not owner_dec:
+            raise BrokerRefusal(403, "owner_approval_required", f"grant for {tool} missing governance_decision_id")
+        if owner_dec and agent_dec and agent_dec != owner_dec:
+            raise BrokerRefusal(403, "grant_decision_mismatch", f"agent grant decision for {tool} does not match owner")
+        decision_id = owner_dec or agent_dec
+        if decision_id in revoked_decisions:
+            raise BrokerRefusal(403, "capability_access_revoked", f"grant decision {decision_id} for {tool} is revoked")
+
+        now_ts = self._clock()
+        for src in (owner_pin, agent_grant):
+            exp_raw = str(src.get("expires_at") or "").strip()
+            if exp_raw:
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                    if exp_dt.tzinfo is None:
+                        raise ValueError("naive expires_at")
+                    if exp_dt.timestamp() <= now_ts:
+                        raise BrokerRefusal(403, "capability_expired", f"grant for {tool} has expired")
+                except BrokerRefusal:
+                    raise
+                except ValueError as exc:
+                    raise BrokerRefusal(403, "capability_expired", f"invalid expires_at for {tool}") from exc
+
+        owner_ver = str(owner_pin.get("tool_version") or owner_pin.get("version") or "").strip()
+        owner_schema = str(owner_pin.get("schema_digest") or "").strip()
+        owner_srv = str(owner_pin.get("server_id") or "").strip()
+        if not owner_ver or owner_ver.lower() == "unknown":
+            raise BrokerRefusal(403, "tool_version_mismatch", f"owner tool_version pin for {tool} is missing or unknown")
+        if not owner_schema or owner_schema.lower() == "unknown":
+            raise BrokerRefusal(403, "schema_digest_mismatch", f"owner schema_digest pin for {tool} is missing or unknown")
+        if not owner_srv or owner_srv.lower() == "unknown":
+            raise BrokerRefusal(403, "server_identity_mismatch", f"owner server_id pin for {tool} is missing or unknown")
+
+        agent_ver = str(agent_grant.get("tool_version") or agent_grant.get("version") or "").strip()
+        if agent_ver:
+            if agent_ver.lower() == "unknown" or agent_ver != owner_ver:
+                raise BrokerRefusal(403, "tool_version_mismatch", f"agent grant tool_version mismatch for {tool}")
+        agent_schema = str(agent_grant.get("schema_digest") or "").strip()
+        if agent_schema:
+            if agent_schema.lower() == "unknown" or agent_schema != owner_schema:
+                raise BrokerRefusal(403, "schema_digest_mismatch", f"agent grant schema_digest mismatch for {tool}")
+        agent_srv = str(agent_grant.get("server_id") or "").strip()
+        if agent_srv:
+            if agent_srv.lower() == "unknown" or agent_srv != owner_srv:
+                raise BrokerRefusal(403, "server_identity_mismatch", f"agent grant server_id mismatch for {tool}")
+
+        # Verify live Gateway runtime tool metadata against owner pins when gateway catalog is available.
+        if self._gateway_catalog_get is not None:
+            try:
+                raw_gw = self._gateway_catalog_get(persona_id, session_key=session_key)
+            except Exception as exc:  # noqa: BLE001
+                raise BrokerRefusal(
+                    503,
+                    "gateway_catalog_unavailable",
+                    f"unable to verify live gateway pins for {tool}: {type(exc).__name__}",
+                ) from exc
+            if isinstance(raw_gw, Mapping) and str(raw_gw.get("status") or "ok").lower() == "ok":
+                for item in raw_gw.get("tools") or []:
+                    if not isinstance(item, Mapping):
+                        continue
+                    tname = str(item.get("name") or item.get("id") or "").strip()
+                    if tname != tool:
+                        continue
+                    gw_ver = str(item.get("version") or item.get("tool_version") or "").strip()
+                    if gw_ver and gw_ver != owner_ver:
+                        raise BrokerRefusal(
+                            403,
+                            "tool_version_mismatch",
+                            f"live gateway version {gw_ver!r} != pinned {owner_ver!r} for {tool}",
+                        )
+                    gw_schema = str(item.get("schema_digest") or "").strip()
+                    if gw_schema and gw_schema != owner_schema:
+                        raise BrokerRefusal(
+                            403,
+                            "schema_digest_mismatch",
+                            f"live gateway schema_digest {gw_schema!r} != pinned {owner_schema!r} for {tool}",
+                        )
+                    gw_srv = str(item.get("server_id") or "").strip()
+                    if gw_srv and gw_srv != owner_srv:
+                        raise BrokerRefusal(
+                            403,
+                            "server_identity_mismatch",
+                            f"live gateway server_id {gw_srv!r} != pinned {owner_srv!r} for {tool}",
+                        )
+                    break
+
+        if isinstance(runtime_hint, Mapping):
+            for hint_key, pin_val, err_reason in (
+                ("tool_version", owner_ver, "tool_version_mismatch"),
+                ("version", owner_ver, "tool_version_mismatch"),
+                ("schema_digest", owner_schema, "schema_digest_mismatch"),
+                ("server_id", owner_srv, "server_identity_mismatch"),
+            ):
+                hv = str(runtime_hint.get(hint_key) or "").strip()
+                if hv and hv != pin_val:
+                    raise BrokerRefusal(403, err_reason, f"runtime {hint_key} mismatch for {tool}")
+
+        return {
+            "governance_decision_id": decision_id,
+            "tool_version": owner_ver,
+            "schema_digest": owner_schema,
+            "server_id": owner_srv,
+            "expires_at": str(owner_pin.get("expires_at") or agent_grant.get("expires_at") or "").strip(),
+        }
 
     @staticmethod
     def _profile_allows(profile: Mapping[str, Any], tool: str) -> bool:
@@ -2549,12 +2938,93 @@ class PersonaToolBroker:
             return {
                 "status": "revoked_ignored",
                 "adopted": False,
+                "deliverable_to_persona": False,
+                "historical_evidence_preserved": True,
                 "duplicate": False,
                 "late": bool(late),
                 "child_run_id": clean_child_run,
                 "result_id": clean_result_id,
                 "case_ref": clean_case,
             }
+        # P3-C: Re-verify live parent owner/tenant grant authority BEFORE adopting/delivering child results.
+        # If the parent's tenant or delegated tool grant was revoked while the child ran, quarantine the
+        # completed-undelivered result so historical evidence is preserved for owner/audit without delivering
+        # it to the revoked Persona.
+        parent_tenant = str(parent_run.get("tenant_id") or "").strip()
+        if (
+            parent_run.get("purpose") == PURPOSE_DAILY_CYCLE
+            and parent_tenant
+            and self._capability_get is not None
+        ):
+            deleg_tools = [
+                str(t).strip()
+                for t in ((deleg.get("intersection") or {}).get("allowed_tools") or [])
+                if str(t).strip()
+            ]
+            quarantine_reason = ""
+            try:
+                raw_owner = self._fetch_owner_capability(
+                    parent_run["persona_id"],
+                    tenant_id=parent_tenant,
+                    run_purpose=PURPOSE_DAILY_CYCLE,
+                    snapshot_id=str(parent_run.get("snapshot_id") or "").strip() or None,
+                )
+                _, _, live_eff_tools = self._verify_daily_cycle_owner_payload(
+                    parent_run["persona_id"],
+                    raw_owner,
+                    expected_snapshot_id=str(parent_run.get("snapshot_id") or "").strip(),
+                )
+                revoked_tools = {
+                    str(t).strip() for t in (raw_owner.get("revoked_tools") or []) if str(t).strip()
+                }
+                if raw_owner.get("kill_switch_active") is True:
+                    quarantine_reason = "capability_grant_kill_switch"
+                elif deleg_tools and (
+                    any(t in revoked_tools for t in deleg_tools)
+                    or any(
+                        t not in NATIVE_GOVERNED_TOOLS
+                        and t not in PERSONA_BROKERED_TOOLS
+                        and t not in live_eff_tools
+                        for t in deleg_tools
+                    )
+                ):
+                    quarantine_reason = "capability_access_revoked"
+            except BrokerRefusal as exc:
+                quarantine_reason = exc.reason or "capability_access_revoked"
+            if quarantine_reason:
+                quarantine_rec: Dict[str, Any] = {
+                    "parent_run_ref": parent_run_ref,
+                    "child_run_id": clean_child_run,
+                    "result_id": clean_result_id,
+                    "case_ref": clean_case,
+                    "artifact_id": str(artifact_id or "").strip(),
+                    "checksum": str(checksum or "").strip(),
+                    "delegated_tools": deleg_tools,
+                    "quarantine_reason": quarantine_reason,
+                    "disposition": "quarantined_no_delivery_to_revoked_persona",
+                    "deliverable_to_persona": False,
+                    "historical_evidence_preserved": True,
+                    "readable_by": ["owner", "research_audit"],
+                    "quarantined_at": _utc_now(),
+                }
+                self._store.record(
+                    parent_run_ref,
+                    str(parent_run.get("bound_run_id") or clean_child_run),
+                    _CHILD_RESULT_QUARANTINE_MARKER,
+                    parent_run["persona_id"],
+                    _digest(quarantine_rec),
+                    [clean_child_run, clean_result_id],
+                    "quarantined",
+                    quarantine_reason,
+                    quarantine_rec,
+                )
+                return {
+                    **quarantine_rec,
+                    "status": "revoked_quarantined",
+                    "adopted": False,
+                    "duplicate": False,
+                    "late": bool(late),
+                }
         existing = next(
             (ev["payload"] for ev in events
              if ev["kind"] == _CHILD_ANNOUNCE_MARKER and ev["payload"].get("child_run_id") == clean_child_run),
@@ -2648,6 +3118,122 @@ class PersonaToolBroker:
             "revoked": revoked_items,
         }
 
+    def reconcile_revoked_work(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        tool_name: Optional[str] = None,
+        decision_id: Optional[str] = None,
+        reason: str = "revoked",
+    ) -> Dict[str, Any]:
+        """P3-C owner reconciliation on tool/grant revocation: cancel queued auths, revoke in-flight children,
+        and report quarantined completed-undelivered work & owner-metered cost."""
+        clean_persona = str(persona_id or "").strip()
+        clean_tenant = str(tenant_id or "").strip()
+        clean_tool = str(tool_name or "").strip() or None
+        now = self._clock()
+        self.invalidate_registry_cache(clean_persona)
+        active_runs = self._store.list_runs_for_persona(clean_persona, tenant_id=clean_tenant, now=now)
+        session_keys = [str(r.get("session_user") or "").strip() for r in active_runs if str(r.get("session_user") or "").strip()]
+
+        # 1. Cancel queued authorizations waiting to execute in SQLite authorizations table.
+        queued_cancelled = self._store.cancel_queued_authorizations(
+            session_keys=session_keys or None,
+            tool=clean_tool,
+        )
+        # Also cancel by agent_id if a persona agent exists in registry without an active run row match.
+        try:
+            agent = self.resolve_agent(clean_persona)
+            agent_id = str(agent.get("id") or agent.get("agent_id") or "").strip()
+        except BrokerRefusal:
+            agent_id = ""
+        if agent_id:
+            extra_cancelled = self._store.cancel_queued_authorizations(agent_id=agent_id, tool=clean_tool)
+            seen_ids = {c["tool_call_id"] for c in queued_cancelled}
+            for item in extra_cancelled:
+                if item["tool_call_id"] not in seen_ids:
+                    queued_cancelled.append(item)
+
+        # 2. Mark active/in-flight child delegations revoked for controlled abort & announce quarantine.
+        in_flight_children_revoked: List[Dict[str, Any]] = []
+        for r in active_runs:
+            run_ref = str(r.get("run_ref") or "")
+            if not run_ref:
+                continue
+            events = self._store.list_child_events_for_run(run_ref)
+            delegated: Dict[str, Dict[str, Any]] = {}
+            terminal: set[str] = set()
+            for ev in events:
+                cid = str(ev["payload"].get("child_run_id") or "")
+                if not cid:
+                    continue
+                if ev["kind"] == _CHILD_DELEGATION_MARKER:
+                    delegated[cid] = ev["payload"]
+                elif ev["kind"] in {_CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER}:
+                    terminal.add(cid)
+            for cid, deleg in delegated.items():
+                if cid in terminal:
+                    continue
+                deleg_tools = set((deleg.get("intersection") or {}).get("allowed_tools") or [])
+                if clean_tool and deleg_tools and clean_tool not in deleg_tools:
+                    continue
+                rec = self.revoke_child_delegation(
+                    run_ref,
+                    child_run_id=cid,
+                    reason=f"{reason}:{decision_id}" if decision_id else reason,
+                )
+                in_flight_children_revoked.append({
+                    **rec,
+                    "disposition": "controlled_stop_or_quarantine_on_finish",
+                    "deliverable_to_persona": False,
+                    "readable_by": ["owner", "research_audit"],
+                })
+
+        # 3. Collect completed-undelivered quarantined results & owner-metered cost audit window.
+        quarantined = self._store.list_quarantined_results_for_persona(
+            clean_persona,
+            tenant_id=clean_tenant,
+            tool=clean_tool,
+            now=now,
+        )
+        audit_window = self._store.revocation_audit_window(
+            clean_persona,
+            tenant_id=clean_tenant,
+            tool=clean_tool,
+            now=now,
+        )
+        return {
+            "persona_id": clean_persona,
+            "tenant_id": clean_tenant,
+            "tool_name": clean_tool,
+            "decision_id": decision_id,
+            "reconciled_at": _utc_now(),
+            "active_run_count": len(active_runs),
+            "queued_cancelled": queued_cancelled,
+            "in_flight_children_revoked": in_flight_children_revoked,
+            "completed_undelivered_quarantined": quarantined,
+            "cost_reconciliation": {
+                "owner_metered_cost_by_currency": audit_window["owner_metered_cost_by_currency"],
+                "unknown_cost_calls": audit_window["unknown_cost_calls"],
+            },
+            "audit_window": {
+                "allowed_count": audit_window["allowed_count"],
+                "denied_count": audit_window["denied_count"],
+                "last_allowed_at": audit_window["last_allowed_at"],
+                "first_denied_at": audit_window["first_denied_at"],
+            },
+            "disposition_policy": {
+                "queued": {"action": "cancelled_before_start", "readable_by": ["owner", "audit"]},
+                "in_flight": {"action": "controlled_stop_or_quarantine_on_finish", "readable_by": ["owner", "research_audit"]},
+                "completed_undelivered": {
+                    "action": "quarantined_no_delivery_to_revoked_persona",
+                    "historical_evidence_preserved": True,
+                    "readable_by": ["owner", "research_audit"],
+                },
+            },
+        }
+
     # -- internal HTTP surface: authorize (no side effect) and call --
     def handle(self, *, authorization: Optional[str], body: Any, authorize_only: bool = False) -> BrokerResponse:
         if not self.config.enabled or not self.config.token:
@@ -2720,30 +3306,39 @@ class PersonaToolBroker:
             is_quant_diagnostics_tool = tool == PERSONA_QUANT_DIAGNOSTICS_TOOL
             is_research_backtest_tool = tool == PERSONA_RESEARCH_BACKTEST_TOOL
             is_pricing_analytics_tool = tool == PERSONA_PRICING_ANALYTICS_TOOL
+            agent_tool_grants = agent.get("pantheon_tool_grants") or {}
             is_granted_tool_auth = (
                 authorize_only
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
             )
             is_market_data_granted = (
                 is_market_data_tool
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
             )
             is_quant_diagnostics_granted = (
                 is_quant_diagnostics_tool
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
             )
             is_research_backtest_granted = (
                 is_research_backtest_tool
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
             )
             is_pricing_analytics_granted = (
                 is_pricing_analytics_tool
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
+            )
+            is_any_granted_tool = (
+                tool in agent_tool_grants
+                or is_granted_tool_auth
+                or is_market_data_granted
+                or is_quant_diagnostics_granted
+                or is_research_backtest_granted
+                or is_pricing_analytics_granted
             )
             if (
                 tool not in PERSONA_BROKERED_TOOLS
@@ -2754,6 +3349,8 @@ class PersonaToolBroker:
                 and not is_research_backtest_granted
                 and not is_pricing_analytics_granted
             ) or not self._profile_allows(agent["profile"], tool):
+                raise BrokerRefusal(403, "tool_outside_profile")
+            if tool in agent_tool_grants and not is_allowed_grant_tool(tool):
                 raise BrokerRefusal(403, "tool_outside_profile")
             run = self._store.find_for_session(persona_id, session_key, self._clock())
             if run is None:
@@ -2786,7 +3383,28 @@ class PersonaToolBroker:
                 or is_pricing_analytics_tool
             ) and run["purpose"] != PURPOSE_DAILY_CYCLE:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
-            prefetched_owner_data, owner_eff_tools = self._verify_live_run_tool_authority(persona_id, run, tool)
+            prefetched_owner_data, owner_eff_tools = self._verify_live_run_tool_authority(
+                persona_id,
+                run,
+                tool,
+                require_owner_for_daily_cycle=is_any_granted_tool,
+            )
+            if (
+                is_granted_tool_auth
+                and not is_market_data_tool
+                and not is_quant_diagnostics_tool
+                and not is_research_backtest_tool
+                and not is_pricing_analytics_tool
+            ):
+                self._verify_granted_tool_pins(
+                    tool,
+                    persona_id=persona_id,
+                    session_key=session_key,
+                    agent=agent,
+                    run=run,
+                    prefetched_owner_data=prefetched_owner_data,
+                    runtime_hint=body_plugin_runtime if isinstance(body_plugin_runtime, Mapping) else None,
+                )
             market_data_grant: Optional[Dict[str, Any]] = None
             if is_market_data_tool:
                 self._reject_forged_market_params(params)
@@ -2843,7 +3461,11 @@ class PersonaToolBroker:
                 )
                 if not target:
                     raise BrokerRefusal(403, "tool_call_target_required", "tool_call requires a target tool name")
-                if target in _TOOL_CALL_DISALLOWED_TARGETS or _is_forbidden_capability(target):
+                if (
+                    target in _TOOL_CALL_DISALLOWED_TARGETS
+                    or target not in _EXPLICIT_ALLOWED_BROKER_TOOLS
+                    or _is_forbidden_capability(target)
+                ):
                     raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {target} is forbidden")
                 if run["purpose"] == PURPOSE_RESEARCH_CHILD and target not in RESEARCH_CHILD_ALLOWED_TOOLS:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"research_child cannot invoke {target}")
@@ -2908,6 +3530,24 @@ class PersonaToolBroker:
                         agent=agent,
                         run=run,
                         prefetched_owner_data=prefetched_owner_data,
+                    )
+                if (
+                    target in agent_tool_grants
+                    and target not in {
+                        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+                        PERSONA_QUANT_DIAGNOSTICS_TOOL,
+                        PERSONA_RESEARCH_BACKTEST_TOOL,
+                        PERSONA_PRICING_ANALYTICS_TOOL,
+                    }
+                ):
+                    self._verify_granted_tool_pins(
+                        target,
+                        persona_id=persona_id,
+                        session_key=session_key,
+                        agent=agent,
+                        run=run,
+                        prefetched_owner_data=prefetched_owner_data,
+                        runtime_hint=body_plugin_runtime if isinstance(body_plugin_runtime, Mapping) else None,
                     )
             if authorize_only and tool == "sessions_spawn":
                 target_agent_id = str(
@@ -3001,7 +3641,7 @@ class PersonaToolBroker:
                 granted_set = set((agent.get("pantheon_tool_grants") or {}).keys())
                 allowed_tools = [
                     t for t in agent["profile"]["allow"]
-                    if (t in PERSONA_BROKERED_TOOLS or (t in granted_set and not _is_forbidden_capability(t)))
+                    if (t in PERSONA_BROKERED_TOOLS or (t in granted_set and is_allowed_grant_tool(t)))
                     and self._profile_allows(agent["profile"], t)
                     and (run["purpose"] != PURPOSE_PANEL_INTERPRETATION or t in PANEL_ALLOWED_TOOLS)
                     and (run["purpose"] != PURPOSE_RESEARCH_READONLY or t in RESEARCH_READONLY_ALLOWED_TOOLS)
@@ -3063,6 +3703,88 @@ class PersonaToolBroker:
                 research_backtest_grant=research_backtest_grant,
                 pricing_analytics_grant=pricing_analytics_grant,
             )
+            # P3-C: Re-verify live grant authority BEFORE delivering result for dynamically granted
+            # research tools (closes the revoke-while-in-flight / completed-undelivered race).
+            if (
+                tool not in PERSONA_BROKERED_TOOLS
+                and tool != "read"
+                and self._capability_get is not None
+                and run["purpose"] in {PURPOSE_DAILY_CYCLE, PURPOSE_RESEARCH_CHILD, PURPOSE_RESEARCH_READONLY}
+            ):
+                try:
+                    self._verify_live_run_tool_authority(persona_id, run, tool)
+                except BrokerRefusal as post_refusal:
+                    # Quarantine completed-undelivered receipt for owner reconciliation & historical
+                    # evidence while refusing result delivery to the revoked Persona.
+                    quarantine_meas = self._build_call_measurement(
+                        run=run,
+                        run_id=run_id,
+                        tool=tool,
+                        persona_id=persona_id,
+                        tool_call_id=clean_tool_call_id,
+                        digest=digest,
+                        params=params,
+                        canonical_ids=canonical_ids,
+                        outcome="quarantined",
+                        reason=post_refusal.reason or "capability_access_revoked_before_delivery",
+                        status_code=403,
+                        started_at=call_started_at,
+                        started_mono=call_started_mono,
+                        started_wall=call_started_wall,
+                        auth_queued_epoch=auth_queued_epoch,
+                        result=result if isinstance(result, Mapping) else None,
+                        dispatched_upstream=True,
+                    )
+                    res_map = result if isinstance(result, Mapping) else {}
+                    quarantine_rec = {
+                        "tool": tool,
+                        "persona_id": persona_id,
+                        "tenant_id": str(run.get("tenant_id") or ""),
+                        "run_ref": str(run.get("run_ref") or ""),
+                        "run_id": run_id,
+                        "tool_call_id": clean_tool_call_id,
+                        "canonical_ids": list(canonical_ids),
+                        "artifact_id": str(res_map.get("artifact_id") or res_map.get("snapshot_id") or "").strip(),
+                        "receipt_ref": str(
+                            res_map.get("receipt_ref")
+                            or res_map.get("work_ref")
+                            or res_map.get("snapshot_ref")
+                            or ""
+                        ).strip(),
+                        "quarantine_reason": post_refusal.reason or "capability_access_revoked",
+                        "disposition": "quarantined_no_delivery_to_revoked_persona",
+                        "deliverable_to_persona": False,
+                        "historical_evidence_preserved": True,
+                        "readable_by": ["owner", "research_audit"],
+                        "quarantined_at": _utc_now(),
+                    }
+                    self._store.record(
+                        run["run_ref"],
+                        run_id,
+                        _REVOKED_RESULT_QUARANTINE_MARKER,
+                        persona_id,
+                        _digest(quarantine_rec),
+                        list(canonical_ids),
+                        "quarantined",
+                        quarantine_rec["quarantine_reason"],
+                        quarantine_rec,
+                        measurement=quarantine_meas,
+                    )
+                    self._finish(
+                        run, run_id, tool, persona_id, digest, canonical_ids,
+                        "quarantined", "capability_access_revoked_before_delivery", None,
+                        measurement=quarantine_meas,
+                    )
+                    return BrokerResponse(
+                        403,
+                        {
+                            "error": "refused",
+                            "reason": "capability_access_revoked_before_delivery",
+                            "message": "tool grant revoked during execution; completed result quarantined and not delivered",
+                            "delivery_quarantined": True,
+                            "historical_evidence_preserved": True,
+                        },
+                    )
         except BrokerRefusal as refusal:
             meas = self._build_call_measurement(
                 run=run,

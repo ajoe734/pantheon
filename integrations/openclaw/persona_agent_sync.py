@@ -28,6 +28,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+from services.governance.approval_targets import GRANTABLE_PERSONA_BROKERED_TOOLS
 from services.persona.runtime_profile import build_persona_runtime_profile, chain_from_gateway_model
 
 # Workspaces for synced persona agents live under the gateway state dir.
@@ -272,22 +273,9 @@ PERSONA_RESEARCH_CHILD_TOOL_PROFILE: Dict[str, Any] = {
     "exec": {"security": "deny", "ask": "always"},
     "toolSearch": {"mode": "tools"},
 }
-_FORBIDDEN_TOOL_MARKERS = (
-    "order", "broker", "capital", "lifecycle", "runtime", "bind", "promote",
-    "trade", "exec", "write", "edit", "patch", "process", "cron", "deploy",
-)
-_FORBIDDEN_TOOL_TOKEN_RE = re.compile(
-    r"(?:^|[^a-z0-9])("
-    r"shell|exec|bash|sh|process|write|edit|apply_patch|patch|browser|web_fetch|web_search|cron|"
-    r"secret|secrets|token|credential|credentials|admin|administrator|"
-    r"order|orders|place_order|submit_order|trade|trading|broker|capital|capital_pool|"
-    r"capital_binding|runtime_binding|runtimebinding|lifecycle|lifecycle_promote|promote|deploy|"
-    r"live_execute|kill_switch|sandbox_escape|profile_patch"
-    r")(?:$|[^a-z0-9])",
-    re.I,
-)
 _PERSONA_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS))
 _PERSONA_NATIVE_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS, *NATIVE_PERSONA_GOVERNED_TOOLS))
+_PERSONA_EXPLICIT_ALLOWLIST = frozenset(_PERSONA_ALLOWED_TOOLS | GRANTABLE_PERSONA_BROKERED_TOOLS)
 _PERSONA_REQUIRED_DENY = frozenset(PERSONA_AGENT_TOOL_PROFILE["deny"])
 _PERSONA_RESEARCH_READONLY_ALLOWED_TOOLS = frozenset(PERSONA_RESEARCH_READONLY_BROKERED_TOOLS)
 _PERSONA_RESEARCH_READONLY_REQUIRED_DENY = frozenset(PERSONA_RESEARCH_READONLY_TOOL_PROFILE["deny"])
@@ -296,13 +284,13 @@ _PERSONA_RESEARCH_CHILD_REQUIRED_DENY = frozenset(PERSONA_RESEARCH_CHILD_TOOL_PR
 
 
 def is_forbidden_persona_tool(name: str) -> bool:
-    """True when a tool name touches shell/secrets/admin/trading/capital/runtime-binding or required deny."""
+    """Strict allowlist inverse: true for any tool outside baseline + GRANTABLE_PERSONA_BROKERED_TOOLS."""
     clean = str(name or "").strip()
     if not clean:
         return True
     if clean in _PERSONA_REQUIRED_DENY:
         return True
-    return bool(_FORBIDDEN_TOOL_TOKEN_RE.search(clean))
+    return clean not in _PERSONA_EXPLICIT_ALLOWLIST
 
 
 def persona_tool_profile_config_digest(profile: Mapping[str, Any]) -> str:
@@ -392,7 +380,7 @@ def assert_persona_agent_tool_profile(
     permitted = set(_PERSONA_NATIVE_ALLOWED_TOOLS if allow_native else _PERSONA_ALLOWED_TOOLS)
     for extra in extra_allowed_tools or ():
         clean = str(extra or "").strip()
-        if not clean or is_forbidden_persona_tool(clean):
+        if not clean or clean not in GRANTABLE_PERSONA_BROKERED_TOOLS:
             raise ValueError(f"persona_agent_tool_profile_forbidden_tool:{clean or 'empty'}")
         permitted.add(clean)
     for tool in allow:
@@ -1194,6 +1182,7 @@ def sync_and_verify_persona_tool_profile(
     expected_revision: str,
     tenant_id: str,
     tool_grants: Optional[Mapping[str, Any]] = None,
+    must_exclude_tools: Optional[Sequence[str]] = None,
     runner: Optional[CliRunner] = None,
     soul_writer: Optional[SoulWriter] = None,
     memory_materializer: Optional[MemoryMaterializer] = None,
@@ -1206,6 +1195,15 @@ def sync_and_verify_persona_tool_profile(
     if not pid or not clean_tenant or not clean_rev:
         raise ValueError("persona_id, tenant_id, and expected_revision are required")
     grants_dict = json.loads(json.dumps(dict(tool_grants or {})))
+    excluded_set = {str(t).strip() for t in (must_exclude_tools or []) if str(t).strip()}
+    if excluded_set:
+        allow_set = {str(t).strip() for t in (tool_profile.get("allow") or []) if str(t).strip()}
+        leaked_allow = sorted(allow_set & excluded_set)
+        leaked_grants = sorted(set(grants_dict.keys()) & excluded_set)
+        if leaked_allow or leaked_grants:
+            raise ValueError(
+                f"revoked_or_replaced_tool_still_present:{','.join(sorted(set(leaked_allow) | set(leaked_grants)))}"
+            )
     extra_tools = [
         t for t in (tool_profile.get("allow") or [])
         if str(t) not in _PERSONA_NATIVE_ALLOWED_TOOLS
@@ -1248,14 +1246,19 @@ def sync_and_verify_persona_tool_profile(
             raise RuntimeError("gateway_readback_tenant_mismatch")
         if readback["pantheon_tool_grants"] != grants_dict:
             raise RuntimeError("gateway_readback_grants_mismatch")
+        rb_allow = {str(t).strip() for t in (readback["tools"].get("allow") or []) if str(t).strip()}
+        rb_grants = set(readback["pantheon_tool_grants"].keys())
+        if excluded_set and ((rb_allow & excluded_set) or (rb_grants & excluded_set)):
+            raise RuntimeError("gateway_readback_excluded_tool_still_present")
         return {
             "verified": True,
             "agent_id": pid,
             "tenant_id": clean_tenant,
             "profile_revision": readback["profile_revision"],
             "config_digest": readback["config_digest"],
-            "allowed_tools": sorted(str(t) for t in (readback["tools"].get("allow") or [])),
+            "allowed_tools": sorted(rb_allow),
             "denied_tools": sorted(str(t) for t in (readback["tools"].get("deny") or [])),
             "pantheon_tool_grants": readback["pantheon_tool_grants"],
+            "excluded_tools_verified": sorted(excluded_set),
             "sync_report": report.to_dict(),
         }

@@ -1525,6 +1525,30 @@ and retain full-read fallback for older served BFF versions.
   yields `unavailable`, null scalars, an empty breakdown, and a reason in
   `unavailable_reasons.capital_snapshot`; no synthetic zero balances are used.
 
+- `GET /bff/management/cockpit?view=overview` section last-good
+  (BFF-COCKPIT-SECTION-LAST-GOOD-20261207): when `trading_pulse`, `today`,
+  `attention` or `capital_snapshot` is missing because the read budget ran out
+  or its read timed out, and a last complete value of that section exists for
+  the same caller (credential digest), tenant and view no older than the maximum
+  age, the response carries that value. Its surface in `meta.surfaces` has
+  `status: degraded` and `staleness: {served_from: "cache", last_known_at}`
+  where `last_known_at` is when that value was computed; the section is absent
+  from `incomplete_sections` and listed in `meta.last_good_sections` (always
+  present in overview, empty when nothing was served from cache). Without such
+  a value the section stays unavailable with `reason: read_timeout`.
+  `runtime_health`, `system_health` and `health_status` are never served from
+  the store. Only completed values whose own surface is not `unavailable` and
+  whose reason is not `read_timeout`, `section_error` or `capital_read_error`
+  are remembered (a real data state such as `no_current_session_valuation` is
+  remembered unchanged); a computation finishing after the request deadline is
+  remembered when it finishes. Maximum age:
+  `PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS`, default **300**,
+  capped at **600**; `0` disables serving. The store is in-process
+  (`ReadSnapshots`, 256 entries, 16 MiB, oldest-write eviction), keyed by a
+  digest of the credential, tenant, view and section; served values are private
+  copies. No file, table, queue or recurring job is added. The default cockpit
+  (no `view`) is unchanged.
+
 These views add no writers, recurring jobs or persistent caches. They reuse
 existing bounded owner snapshots; no additional snapshot keys are retained.
 Hosted performance acceptance belongs to the coordinated round-7 release,

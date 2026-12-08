@@ -22,6 +22,7 @@ State invariants:
 from __future__ import annotations
 
 import copy
+import inspect
 import os
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
@@ -54,6 +55,7 @@ PROFILE_STATE_SCHEMA_VERSION = "persona_tool_profile_state.v1"
 MAX_PROFILE_REVISIONS_PER_PERSONA = 50
 MAX_REVOKED_DECISIONS_PER_PERSONA = 200
 MAX_APPLIED_DECISIONS_PER_PERSONA = 200
+MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA = 50
 
 
 def _utc_now(now_fn: Callable[[], datetime] | None = None) -> str:
@@ -121,6 +123,9 @@ class ReconcileRevocationRequest(_Strict):
     decision_id: str = Field(min_length=1, max_length=200, pattern=r"\S")
     reason: str = Field(default="", max_length=500)
     emergency_revoke: bool = False
+    policy_sla_seconds: float = Field(default=60.0, ge=1.0, le=86400.0)
+    last_allowed_at: str | None = Field(default=None, max_length=80)
+    first_denied_at: str | None = Field(default=None, max_length=80)
 
 
 class RollbackToolProfileRequest(_Strict):
@@ -259,6 +264,20 @@ def _prune_bounded_state(state: dict[str, Any]) -> None:
                 mapping.pop(old_key, None)
             state[key] = mapping
 
+    recs = state.get("lifecycle_recommendations")
+    if isinstance(recs, list) and len(recs) > MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
+        terminal_states = {"retained", "deprioritised", "executed", "revoked", "replaced", "rejected", "blocked", "risk_clue_recorded"}
+        to_drop = len(recs) - MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA
+        kept: list[dict[str, Any]] = []
+        for item in recs:
+            if to_drop > 0 and isinstance(item, Mapping) and str(item.get("status") or "") in terminal_states:
+                to_drop -= 1
+                continue
+            kept.append(item)
+        if len(kept) > MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:
+            kept = kept[-MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA:]
+        state["lifecycle_recommendations"] = kept
+
 
 def _active_non_revoked_grants(
     rev: Mapping[str, Any],
@@ -272,7 +291,12 @@ def _active_non_revoked_grants(
     live: dict[str, dict[str, Any]] = {}
     for tool_name, pin in raw.items():
         clean = str(tool_name).strip()
-        if not clean or is_forbidden_persona_tool(clean) or not isinstance(pin, Mapping):
+        if (
+            not clean
+            or not approval_targets.is_allowed_grant_tool(clean)
+            or is_forbidden_persona_tool(clean)
+            or not isinstance(pin, Mapping)
+        ):
             continue
         dec_id = str(pin.get("governance_decision_id") or "").strip()
         exp = _parse_iso_aware(pin.get("expires_at"))
@@ -416,6 +440,7 @@ class PersistentToolProfileRevisionOwner:
         tenant_id: str,
         request_id: str,
         decision_id: str,
+        allowed_decision_kinds: frozenset[str] = frozenset({"tool_use_grant"}),
     ) -> tuple[Any, dict[str, Any], ApprovalEvidence, dict[str, Any]]:
         """Step 2: Canonical Governance readback + exact subject/version/digest/scope/expiry checks."""
         from services.persona.tool_capability_requests import ToolCapabilityRequestError
@@ -455,8 +480,11 @@ class PersistentToolProfileRevisionOwner:
                 422,
                 "Approval carries unsatisfied conditions and cannot be applied automatically",
             )
+        ev_meta_pre = getattr(evidence, "metadata", None)
+        pre_scope = approval_targets.grant_scope_of(ev_meta_pre if isinstance(ev_meta_pre, Mapping) else None)
+        pre_kind = str((pre_scope or {}).get("decision_kind") or "").strip()
         exp_dt = _parse_iso_aware(evidence.expires_at)
-        if exp_dt is None or exp_dt <= now_dt:
+        if pre_kind != "tool_revoke" and (exp_dt is None or exp_dt <= now_dt):
             raise ToolProfileRevisionError("approval_expired", 409, "Governance decision is missing expiry or expired")
 
         req_params = req_record.get("request") if isinstance(req_record.get("request"), Mapping) else {}
@@ -488,17 +516,17 @@ class PersistentToolProfileRevisionOwner:
                 "Governance approval is missing locked grant_scope binding",
             )
         decision_kind = str(grant_scope.get("decision_kind") or "").strip()
-        if decision_kind != "tool_use_grant":
+        if decision_kind not in allowed_decision_kinds:
             raise ToolProfileRevisionError(
                 "decision_not_tool_use_grant",
                 422,
-                f"Governance decision_kind={decision_kind!r} does not grant Persona tool usage",
+                f"Governance decision_kind={decision_kind!r} is not permitted for this profile action",
             )
-        if str(req_params.get("capability_gap_type") or "") != "existing_tool_permission":
+        if decision_kind in {"tool_use_grant", "tool_replace"} and str(req_params.get("capability_gap_type") or "") != "existing_tool_permission":
             raise ToolProfileRevisionError(
                 "decision_not_tool_use_grant",
                 422,
-                "Only existing_tool_permission requests with a tool_use_grant decision can modify a Persona profile",
+                "Only existing_tool_permission requests with a tool_use_grant or tool_replace decision can modify a Persona profile",
             )
         scope_errs = approval_targets.grant_scope_errors(
             grant_scope,
@@ -678,14 +706,17 @@ class PersistentToolProfileRevisionOwner:
                         or existing_binding.get("content_digest") != req_record["content_digest"]
                     ):
                         raise ToolProfileRevisionError("decision_replay_conflict", 409)
-                    result_holder["replay"] = {
-                        **existing_rev,
-                        "active_revision": st["active_revision"],
-                        "pending_revision": st.get("pending_revision"),
-                        "effective": existing_rev.get("state") == "effective",
-                        "idempotent_replay": True,
-                    }
-                    return False
+                    if existing_rev.get("state") in {"applied", "effective"}:
+                        result_holder["replay"] = {
+                            **existing_rev,
+                            "active_revision": st["active_revision"],
+                            "pending_revision": st.get("pending_revision"),
+                            "effective": existing_rev.get("state") == "effective",
+                            "idempotent_replay": True,
+                        }
+                        return False
+                    # If the previous pending revision was superseded/invalidated (for example after an
+                    # upstream inherited grant was revoked), allow clean re-application onto expected_base_revision.
 
                 current_head = str(st.get("pending_revision") or st.get("active_revision") or "")
                 if expected_base_revision != current_head:
@@ -820,6 +851,334 @@ class PersistentToolProfileRevisionOwner:
 
         raise ToolProfileRevisionError("concurrent_profile_update", 409, "Concurrent profile update lost CAS retries")
 
+    def _invoke_gateway_syncer(
+        self,
+        persona_dict: dict[str, Any],
+        *,
+        tool_profile: dict[str, Any],
+        expected_revision: str,
+        tenant_id: str,
+        tool_grants: dict[str, Any],
+        must_exclude_tools: list[str] | None = None,
+    ) -> dict[str, Any]:
+        assert self._gateway_syncer is not None
+        kwargs: dict[str, Any] = {
+            "tool_profile": tool_profile,
+            "expected_revision": expected_revision,
+            "tenant_id": tenant_id,
+            "tool_grants": tool_grants,
+        }
+        if must_exclude_tools:
+            try:
+                sig = inspect.signature(self._gateway_syncer)
+                if "must_exclude_tools" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs["must_exclude_tools"] = list(must_exclude_tools)
+            except (TypeError, ValueError):
+                pass
+        return self._gateway_syncer(persona_dict, **kwargs)
+
+    def apply_replacement_decision(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        request_id: str,
+        decision_id: str,
+        expected_base_revision: str,
+        actor_id: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """P3-C: Apply a Governance-approved tool_replace decision via CAS (swaps old tool/decision for pinned candidate)."""
+        from services.persona.write_owner import PersonaConcurrentUpdate
+
+        if not apply_grants_enabled():
+            raise ToolProfileRevisionError(
+                "tool_profile_grants_frozen",
+                503,
+                "New tool profile grant applications are currently frozen by rollback switch",
+            )
+
+        persona, req_record, evidence, grant_scope = self.verify_decision_for_request(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            decision_id=decision_id,
+            allowed_decision_kinds=frozenset({"tool_replace"}),
+        )
+        replaces_tool = str(grant_scope.get("replaces_tool") or "").strip()
+        replaces_version = str(grant_scope.get("replaces_version") or "").strip()
+        replaces_decision_id = str(grant_scope.get("replaces_decision_id") or "").strip()
+        baseline_allow = set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+        if replaces_tool in baseline_allow:
+            raise ToolProfileRevisionError(
+                "cannot_replace_baseline_tool",
+                422,
+                f"Baseline tool {replaces_tool!r} cannot be removed by tool_replace",
+            )
+        now_dt = self.now()
+        now_iso = _utc_now(self.now)
+        new_pins = _extract_tool_pins_from_grant_scope(
+            grant_scope,
+            decision_id=decision_id,
+            expires_at=str(evidence.expires_at),
+        )
+        result_holder: dict[str, Any] = {}
+
+        for _attempt in range(5):
+            def _guard(cur: Any) -> bool:
+                result_holder.clear()
+                st = self._ensure_state_dict(cur)
+                if st.get("frozen_new_grants") is True:
+                    raise ToolProfileRevisionError("tool_profile_grants_frozen", 503, "Persona tool profile new grants are frozen")
+                if decision_id in (st.get("revoked_decisions") or {}):
+                    raise ToolProfileRevisionError("approval_revoked", 409, "Governance decision is already revoked")
+                applied_map = st.get("applied_decisions") or {}
+                if decision_id in applied_map:
+                    existing_rev = _find_revision(st, str(applied_map[decision_id]))
+                    if existing_rev is None:
+                        raise ToolProfileRevisionError("decision_replay_conflict", 409)
+                    existing_binding = existing_rev.get("grant_binding") or {}
+                    if (
+                        existing_binding.get("request_id") != request_id
+                        or existing_binding.get("content_digest") != req_record["content_digest"]
+                    ):
+                        raise ToolProfileRevisionError("decision_replay_conflict", 409)
+                    if existing_rev.get("state") in {"applied", "effective"}:
+                        result_holder["replay"] = {
+                            **existing_rev,
+                            "active_revision": st["active_revision"],
+                            "pending_revision": st.get("pending_revision"),
+                            "effective": existing_rev.get("state") == "effective",
+                            "idempotent_replay": True,
+                        }
+                        return False
+                current_head = str(st.get("pending_revision") or st.get("active_revision") or "")
+                if expected_base_revision != current_head:
+                    raise ToolProfileRevisionError(
+                        "base_revision_conflict",
+                        409,
+                        f"expected_base_revision={expected_base_revision!r} does not match current head={current_head!r}",
+                        extra={
+                            "expected_base_revision": expected_base_revision,
+                            "current_active_revision": st.get("active_revision"),
+                            "current_pending_revision": st.get("pending_revision"),
+                        },
+                    )
+                return True
+
+            def _updates(cur: Any) -> dict[str, Any]:
+                st = self._ensure_state_dict(cur)
+                revoked_set = set((st.get("revoked_decisions") or {}).keys())
+                head_id = str(st.get("pending_revision") or st.get("active_revision") or "")
+                base_rev = _find_revision(st, head_id)
+                if base_rev is None:
+                    raise ToolProfileRevisionError("base_revision_not_found", 409)
+                inherited_grants = _active_non_revoked_grants(base_rev, revoked_decisions=revoked_set, now=now_dt)
+                # Strip the replaced tool and any grant bound to replaces_decision_id before adding candidate pin(s).
+                filtered_grants = {
+                    t: pin
+                    for t, pin in inherited_grants.items()
+                    if t != replaces_tool and str(pin.get("governance_decision_id") or "") != replaces_decision_id
+                }
+                merged_grants = {**filtered_grants, **new_pins}
+                base_allow = list(base_rev.get("allowed_tools") or PERSONA_AGENT_TOOL_PROFILE["allow"])
+                extra_tools = sorted(t for t in merged_grants.keys() if t not in baseline_allow)
+                try:
+                    new_profile = build_governed_persona_tool_profile(extra_granted_tools=extra_tools)
+                except ValueError as exc:
+                    raise ToolProfileRevisionError("profile_validation_failed", 422, str(exc)) from exc
+                next_num = max(
+                    [int(r.get("revision_number") or 0) for r in (st.get("revisions") or []) if isinstance(r, Mapping)],
+                    default=1,
+                ) + 1
+                cfg_digest = persona_tool_profile_config_digest(new_profile)
+                rev_id = f"ptp-{persona_id}-r{next_num}:{cfg_digest[:12]}"
+                added_tools = [t for t in new_profile["allow"] if t not in set(base_allow)]
+                removed_tools = [t for t in base_allow if t not in set(new_profile["allow"])]
+                new_rev: dict[str, Any] = {
+                    "revision_id": rev_id,
+                    "revision_number": next_num,
+                    "base_revision_id": head_id,
+                    "state": "applied",
+                    "allowed_tools": list(new_profile["allow"]),
+                    "denied_tools": list(new_profile["deny"]),
+                    "exec_policy": dict(new_profile["exec"]),
+                    "tool_search": dict(new_profile["toolSearch"]) if isinstance(new_profile.get("toolSearch"), Mapping) else None,
+                    "config_digest": cfg_digest,
+                    "approved_delta": {
+                        "added_tools": added_tools,
+                        "removed_tools": removed_tools,
+                        "tool_pins": new_pins,
+                    },
+                    "active_grants": merged_grants,
+                    "grant_binding": {
+                        "decision_id": decision_id,
+                        "decision_version": int(evidence.version),
+                        "decision_event_id": str(evidence.event_id),
+                        "decision_kind": "tool_replace",
+                        "request_id": request_id,
+                        "request_version": str(req_record["version"]),
+                        "content_digest": str(req_record["content_digest"]),
+                        "tenant_id": tenant_id,
+                        "persona_id": persona_id,
+                        "run_purpose": "daily_cycle",
+                        "actor_id": str(evidence.actor_id or ""),
+                        "actor_role": str(evidence.actor_role or ""),
+                        "decided_at": str(evidence.decided_at or ""),
+                        "expires_at": str(evidence.expires_at or ""),
+                    },
+                    "replacement_binding": {
+                        "replaces_tool": replaces_tool,
+                        "replaces_version": replaces_version,
+                        "replaces_decision_id": replaces_decision_id,
+                        "candidate_tools": sorted(new_pins.keys()),
+                        "canary_comparison_ref": str(grant_scope.get("canary_comparison_ref") or "").strip() or None,
+                    },
+                    "snapshot_id": None,
+                    "gateway_sync": None,
+                    "applied_by": actor_id,
+                    "applied_at": now_iso,
+                    "effective_at": None,
+                    "revoked_at": None,
+                    "revoked_by": None,
+                    "revocation_reason": None,
+                }
+                st["revisions"] = [*list(st.get("revisions") or []), new_rev]
+                st["pending_revision"] = rev_id
+                st["applied_decisions"] = {**(st.get("applied_decisions") or {}), decision_id: rev_id}
+                _prune_bounded_state(st)
+                result_holder["created"] = {
+                    **new_rev,
+                    "active_revision": st["active_revision"],
+                    "pending_revision": rev_id,
+                    "effective": False,
+                    "idempotent_replay": False,
+                }
+                return {PROFILE_STATE_KEY: st}
+
+            try:
+                committed, _ = self.personas.try_metadata_cas(
+                    persona_id,
+                    guard=_guard,
+                    metadata_updates=_updates,
+                    actor_id=actor_id,
+                )
+            except PersonaConcurrentUpdate:
+                continue
+            if not committed and "replay" in result_holder:
+                return result_holder["replay"], False
+            if committed and "created" in result_holder:
+                created_rec = result_holder["created"]
+                self.requests.record_apply_transition(
+                    request_id=request_id,
+                    status="applied",
+                    actor_id=actor_id,
+                    applied_revision_id=created_rec["revision_id"],
+                    profile_changed=False,
+                    apply_last_error=None,
+                    governance_decision_state="decided",
+                    governance_rationale=getattr(evidence, "rationale", None),
+                    persona_summary="Tool replacement applied to pending profile revision; awaiting Gateway sync and readback.",
+                )
+                return created_rec, True
+
+        raise ToolProfileRevisionError("concurrent_profile_update", 409, "Concurrent profile update lost CAS retries")
+
+    def _reconcile_gateway_to_owner_active(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        fallback_persona: Any | None = None,
+        fallback_state: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Reconcile Gateway agent config back to the Persona owner's current active_revision."""
+        if self._gateway_syncer is None:
+            return
+        target_persona = None
+        try:
+            target_persona = self.personas.get(persona_id)
+        except Exception:
+            target_persona = fallback_persona
+        if target_persona is None:
+            target_persona = fallback_persona
+        if target_persona is None:
+            return
+        cur_state = self._ensure_state_dict(target_persona) if fallback_state is None else dict(fallback_state)
+        try:
+            fresh_state = self._ensure_state_dict(target_persona)
+            if fresh_state.get("active_revision"):
+                cur_state = fresh_state
+        except Exception:
+            pass
+        cur_active = _find_revision(cur_state, cur_state.get("active_revision"))
+        if cur_active is None:
+            return
+        cur_profile = {
+            "allow": list(cur_active["allowed_tools"]),
+            "deny": list(cur_active["denied_tools"]),
+            "exec": dict(cur_active["exec_policy"]),
+            **(
+                {"toolSearch": dict(cur_active["tool_search"])}
+                if isinstance(cur_active.get("tool_search"), Mapping)
+                else {}
+            ),
+        }
+        try:
+            self._invoke_gateway_syncer(
+                target_persona.model_dump(mode="json"),
+                tool_profile=cur_profile,
+                expected_revision=cur_active["revision_id"],
+                tenant_id=tenant_id,
+                tool_grants=cur_active.get("active_grants") or {},
+            )
+        except Exception:
+            pass
+
+    def _invalidate_tainted_pending_revision(
+        self,
+        *,
+        persona_id: str,
+        revision_id: str,
+        decision_id: str,
+        reason: str,
+        actor_id: str,
+    ) -> None:
+        """Supersede a pending revision tainted by an inherited revocation and free its decision for clean re-apply."""
+        from services.persona.write_owner import PersonaConcurrentUpdate
+
+        now_iso = _utc_now(self.now)
+        for _ in range(5):
+            def _upd(cur: Any) -> dict[str, Any]:
+                st = self._ensure_state_dict(cur)
+                applied_map = dict(st.get("applied_decisions") or {})
+                updated_revs: list[dict[str, Any]] = []
+                for item in st.get("revisions") or []:
+                    row = copy.deepcopy(dict(item))
+                    if str(row.get("revision_id") or "") == revision_id and row.get("state") == "applied":
+                        row["state"] = "superseded"
+                        row["revoked_at"] = now_iso
+                        row["revoked_by"] = actor_id
+                        row["revocation_reason"] = reason
+                        if st.get("pending_revision") == revision_id:
+                            st["pending_revision"] = None
+                        if applied_map.get(decision_id) == revision_id:
+                            applied_map.pop(decision_id, None)
+                    updated_revs.append(row)
+                st["revisions"] = updated_revs
+                st["applied_decisions"] = applied_map
+                return {PROFILE_STATE_KEY: st}
+
+            try:
+                ok, _ = self.personas.try_metadata_cas(
+                    persona_id, guard=lambda _c: True, metadata_updates=_upd, actor_id=actor_id
+                )
+                if ok:
+                    return
+            except PersonaConcurrentUpdate:
+                continue
+
     def sync_and_activate_revision(
         self,
         *,
@@ -865,12 +1224,18 @@ class PersistentToolProfileRevisionOwner:
                 )
 
         # Pre-sync live Governance verification (catches revocations/expiries before touching Gateway).
+        allowed_kinds = (
+            frozenset({"tool_replace"})
+            if str(binding.get("decision_kind") or "") == "tool_replace"
+            else frozenset({"tool_use_grant"})
+        )
         try:
             self.verify_decision_for_request(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 request_id=request_id,
                 decision_id=decision_id,
+                allowed_decision_kinds=allowed_kinds,
             )
         except ToolProfileRevisionError as exc:
             if exc.reason in {"approval_revoked", "approval_expired", "approval_superseded"}:
@@ -884,6 +1249,62 @@ class PersistentToolProfileRevisionOwner:
                     governance_state=exc.reason,
                 )
             raise
+
+        # Pre-sync check on ALL active_grants carried by this revision (strict allowlist + no inherited revoked/expired grants).
+        now_dt = self.now()
+        revoked_map = state.get("revoked_decisions") if isinstance(state.get("revoked_decisions"), Mapping) else {}
+        rev_grants = rev.get("active_grants") if isinstance(rev.get("active_grants"), Mapping) else {}
+        for tool_name, pin in rev_grants.items():
+            clean_tool = str(tool_name).strip()
+            if not approval_targets.is_allowed_grant_tool(clean_tool) or is_forbidden_persona_tool(clean_tool):
+                raise ToolProfileRevisionError(
+                    "grant_scope_invalid",
+                    422,
+                    f"Revision carries disallowed tool outside strict brokered allowlist: {clean_tool}",
+                )
+            if not isinstance(pin, Mapping):
+                raise ToolProfileRevisionError("grant_scope_invalid", 422, f"Malformed grant pin for {clean_tool}")
+            pin_dec = str(pin.get("governance_decision_id") or "").strip()
+            pin_exp = _parse_iso_aware(pin.get("expires_at"))
+            if not pin_dec or pin_dec in revoked_map or pin_exp is None or pin_exp <= now_dt:
+                if not is_active_effective:
+                    self._invalidate_tainted_pending_revision(
+                        persona_id=persona_id,
+                        revision_id=revision_id,
+                        decision_id=decision_id,
+                        reason=f"inherited_grant_invalid:{pin_dec or clean_tool}",
+                        actor_id=actor_id,
+                    )
+                raise ToolProfileRevisionError(
+                    "inherited_grant_revoked",
+                    409,
+                    f"Revision inherits revoked or expired grant for tool {clean_tool!r} (decision={pin_dec!r}); reapply onto current active revision",
+                )
+            if pin_dec != decision_id:
+                inherited_ev = self._read_governance_decision(pin_dec)
+                try:
+                    inherited_ev.require_valid(
+                        expected={
+                            "tenant_id": tenant_id,
+                            "persona_id": persona_id,
+                            "target_type": "tool_capability_request",
+                        },
+                        now=now_dt,
+                    )
+                except ApprovalInvalid as exc:
+                    if not is_active_effective:
+                        self._invalidate_tainted_pending_revision(
+                            persona_id=persona_id,
+                            revision_id=revision_id,
+                            decision_id=decision_id,
+                            reason=f"inherited_grant_revoked:{pin_dec}",
+                            actor_id=actor_id,
+                        )
+                    raise ToolProfileRevisionError(
+                        "inherited_grant_revoked",
+                        409,
+                        f"Inherited Governance decision {pin_dec!r} is no longer valid: {exc}",
+                    ) from exc
 
         # Already synced and effective -> idempotent readback.
         if is_active_effective:
@@ -908,13 +1329,19 @@ class PersistentToolProfileRevisionOwner:
             "exec": dict(rev["exec_policy"]),
             **({"toolSearch": dict(rev["tool_search"])} if isinstance(rev.get("tool_search"), Mapping) else {}),
         }
+        removed_tools = [
+            str(t).strip()
+            for t in ((rev.get("approved_delta") or {}).get("removed_tools") or [])
+            if str(t).strip()
+        ]
         try:
-            sync_receipt = self._gateway_syncer(
+            sync_receipt = self._invoke_gateway_syncer(
                 persona.model_dump(mode="json"),
                 tool_profile=tool_profile,
                 expected_revision=revision_id,
                 tenant_id=tenant_id,
                 tool_grants=rev.get("active_grants") or {},
+                must_exclude_tools=removed_tools or None,
             )
         except Exception as exc:
             self.requests.record_apply_transition(
@@ -937,41 +1364,36 @@ class PersistentToolProfileRevisionOwner:
             or str(sync_receipt.get("profile_revision") or "") != revision_id
             or str(sync_receipt.get("config_digest") or "") != str(rev.get("config_digest") or "")
         ):
+            self._reconcile_gateway_to_owner_active(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                fallback_persona=persona,
+                fallback_state=state,
+            )
             raise ToolProfileRevisionError(
                 "gateway_readback_mismatch",
                 502,
                 "Gateway sync readback did not verify exact profile_revision and config_digest",
             )
 
-        # Post-sync Governance re-check closes the revoke-during-sync race window!
+        # Post-sync Governance re-check closes the revoke-during-sync race window and
+        # reconciles Gateway back to owner active_revision on ANY post-sync verification failure!
         try:
             self.verify_decision_for_request(
                 persona_id=persona_id,
                 tenant_id=tenant_id,
                 request_id=request_id,
                 decision_id=decision_id,
+                allowed_decision_kinds=allowed_kinds,
             )
         except ToolProfileRevisionError as exc:
+            self._reconcile_gateway_to_owner_active(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                fallback_persona=persona,
+                fallback_state=state,
+            )
             if exc.reason in {"approval_revoked", "approval_expired", "approval_superseded"}:
-                # Roll back Gateway agent to the safe current active_revision immediately.
-                prev_active = _find_revision(state, state.get("active_revision"))
-                if prev_active is not None:
-                    prev_profile = {
-                        "allow": list(prev_active["allowed_tools"]),
-                        "deny": list(prev_active["denied_tools"]),
-                        "exec": dict(prev_active["exec_policy"]),
-                        **({"toolSearch": dict(prev_active["tool_search"])} if isinstance(prev_active.get("tool_search"), Mapping) else {}),
-                    }
-                    try:
-                        self._gateway_syncer(
-                            persona.model_dump(mode="json"),
-                            tool_profile=prev_profile,
-                            expected_revision=prev_active["revision_id"],
-                            tenant_id=tenant_id,
-                            tool_grants=prev_active.get("active_grants") or {},
-                        )
-                    except Exception:
-                        pass
                 self._mark_decision_revoked_local(
                     persona_id=persona_id,
                     tenant_id=tenant_id,
@@ -987,16 +1409,37 @@ class PersistentToolProfileRevisionOwner:
                     "Governance decision became invalid during Gateway sync; rolled back to safe revision",
                 ) from exc
             raise
+        except Exception:
+            self._reconcile_gateway_to_owner_active(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                fallback_persona=persona,
+                fallback_state=state,
+            )
+            raise
 
         now_iso = _utc_now(self.now)
         revoked_set = set((state.get("revoked_decisions") or {}).keys())
-        snapshot = self._issue_capability_snapshot(
-            persona=persona,
-            tenant_id=tenant_id,
-            revision=rev,
-            revoked_decisions=revoked_set,
-            actor_id=actor_id,
-        )
+        rep_binding = rev.get("replacement_binding") if isinstance(rev.get("replacement_binding"), Mapping) else {}
+        replaces_dec_id = str(rep_binding.get("replaces_decision_id") or "").strip()
+        if replaces_dec_id:
+            revoked_set.add(replaces_dec_id)
+        try:
+            snapshot = self._issue_capability_snapshot(
+                persona=persona,
+                tenant_id=tenant_id,
+                revision=rev,
+                revoked_decisions=revoked_set,
+                actor_id=actor_id,
+            )
+        except Exception:
+            self._reconcile_gateway_to_owner_active(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                fallback_persona=persona,
+                fallback_state=state,
+            )
+            raise
         snapshot_id = str(snapshot["snapshot_id"])
 
         activated_holder: dict[str, Any] = {}
@@ -1040,11 +1483,21 @@ class PersistentToolProfileRevisionOwner:
             def _activate_updates(cur: Any) -> dict[str, Any]:
                 st = self._ensure_state_dict(cur)
                 prev_active_id = str(st.get("active_revision") or "")
+                revoked_map = copy.deepcopy(dict(st.get("revoked_decisions") or {}))
+                if replaces_dec_id:
+                    revoked_map[replaces_dec_id] = {
+                        "revoked_at": now_iso,
+                        "revoked_by": actor_id,
+                        "reason": f"replaced_by_decision:{decision_id}",
+                        "governance_state": "replaced",
+                        "replaced_by_revision": revision_id,
+                    }
                 updated_revs: list[dict[str, Any]] = []
                 activated_rev: dict[str, Any] | None = None
                 for item in st.get("revisions") or []:
                     row = copy.deepcopy(dict(item))
                     rid = str(row.get("revision_id") or "")
+                    row_binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
                     if rid == revision_id:
                         row["state"] = "effective"
                         row["effective_at"] = now_iso
@@ -1054,14 +1507,21 @@ class PersistentToolProfileRevisionOwner:
                             "config_digest": sync_receipt["config_digest"],
                             "verified_revision": sync_receipt["profile_revision"],
                             "verified_tools": list(sync_receipt.get("allowed_tools") or rev["allowed_tools"]),
+                            "excluded_tools_verified": list(sync_receipt.get("excluded_tools_verified") or removed_tools),
                         }
                         activated_rev = row
+                    elif replaces_dec_id and str(row_binding.get("decision_id") or "") == replaces_dec_id:
+                        row["state"] = "replaced"
+                        row["revoked_at"] = now_iso
+                        row["revoked_by"] = actor_id
+                        row["revocation_reason"] = f"replaced_by_decision:{decision_id}"
                     elif rid == prev_active_id and rid != revision_id and row.get("state") == "effective":
                         row["state"] = "superseded"
                     updated_revs.append(row)
                 if activated_rev is None:
                     raise ToolProfileRevisionError("profile_revision_not_found", 404)
                 st["revisions"] = updated_revs
+                st["revoked_decisions"] = revoked_map
                 st["active_revision"] = revision_id
                 st["active_revision_number"] = int(activated_rev["revision_number"])
                 if st.get("pending_revision") == revision_id:
@@ -1074,6 +1534,7 @@ class PersistentToolProfileRevisionOwner:
                     "effective": True,
                     "idempotent_replay": False,
                     "snapshot": snapshot,
+                    "revoked_decisions": sorted(revoked_map.keys()),
                 }
                 return {
                     PROFILE_STATE_KEY: st,
@@ -1087,34 +1548,13 @@ class PersistentToolProfileRevisionOwner:
                     metadata_updates=_activate_updates,
                     actor_id=actor_id,
                 )
-            except ToolProfileRevisionError as exc:
-                if exc.reason in {"revision_not_activatable", "revision_downgrade_rejected", "approval_revoked"}:
-                    # Restore Gateway to the current active revision so a concurrent race cannot leave Gateway drifted.
-                    fresh_persona = self.personas.get(persona_id)
-                    if fresh_persona is not None:
-                        fresh_state = self._ensure_state_dict(fresh_persona)
-                        cur_active = _find_revision(fresh_state, fresh_state.get("active_revision"))
-                        if cur_active is not None:
-                            cur_profile = {
-                                "allow": list(cur_active["allowed_tools"]),
-                                "deny": list(cur_active["denied_tools"]),
-                                "exec": dict(cur_active["exec_policy"]),
-                                **(
-                                    {"toolSearch": dict(cur_active["tool_search"])}
-                                    if isinstance(cur_active.get("tool_search"), Mapping)
-                                    else {}
-                                ),
-                            }
-                            try:
-                                self._gateway_syncer(
-                                    fresh_persona.model_dump(mode="json"),
-                                    tool_profile=cur_profile,
-                                    expected_revision=cur_active["revision_id"],
-                                    tenant_id=tenant_id,
-                                    tool_grants=cur_active.get("active_grants") or {},
-                                )
-                            except Exception:
-                                pass
+            except ToolProfileRevisionError:
+                self._reconcile_gateway_to_owner_active(
+                    persona_id=persona_id,
+                    tenant_id=tenant_id,
+                    fallback_persona=persona,
+                    fallback_state=state,
+                )
                 raise
             except PersonaConcurrentUpdate:
                 continue
@@ -1134,6 +1574,12 @@ class PersistentToolProfileRevisionOwner:
                 )
                 return activated_holder["rev"]
 
+        self._reconcile_gateway_to_owner_active(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            fallback_persona=persona,
+            fallback_state=state,
+        )
         raise ToolProfileRevisionError("concurrent_profile_update", 409)
 
     def _mark_decision_revoked_local(
@@ -1154,6 +1600,7 @@ class PersistentToolProfileRevisionOwner:
         persona = self.personas.get(persona_id)
         out_holder: dict[str, Any] = {}
 
+        did_commit = False
         for _attempt in range(5):
             def _revoke_updates(cur: Any) -> dict[str, Any]:
                 st = self._ensure_state_dict(cur)
@@ -1165,31 +1612,49 @@ class PersistentToolProfileRevisionOwner:
                     "governance_state": governance_state,
                 }
                 revoked_set = set(revoked_map.keys())
+                applied_map = dict(st.get("applied_decisions") or {})
 
                 updated_revs: list[dict[str, Any]] = []
                 active_affected = False
                 prev_active_rev: dict[str, Any] | None = None
+                revoked_rev_ids: set[str] = set()
                 for item in st.get("revisions") or []:
                     row = copy.deepcopy(dict(item))
                     rid = str(row.get("revision_id") or "")
                     binding = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
-                    if str(binding.get("decision_id") or "") == decision_id:
+                    row_dec = str(binding.get("decision_id") or "").strip()
+                    grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
+                    inherits_revoked = any(
+                        isinstance(p, Mapping) and str(p.get("governance_decision_id") or "").strip() == decision_id
+                        for p in grants.values()
+                    )
+                    if row_dec == decision_id:
                         row["state"] = "revoked"
                         row["revoked_at"] = now_iso
                         row["revoked_by"] = actor_id
                         row["revocation_reason"] = reason or governance_state
+                        revoked_rev_ids.add(rid)
                         if rid == st.get("pending_revision"):
                             st["pending_revision"] = None
                         if rid == st.get("active_revision"):
                             active_affected = True
+                    elif row.get("state") == "applied" and (
+                        inherits_revoked or str(row.get("base_revision_id") or "") in revoked_rev_ids
+                    ):
+                        # Pending revision inherited the revoked grant: supersede it so it can NEVER sync
+                        # the revoked grant to Gateway, and free its still-valid decision_id for clean re-apply.
+                        row["state"] = "superseded"
+                        row["revoked_at"] = now_iso
+                        row["revoked_by"] = actor_id
+                        row["revocation_reason"] = f"inherited_revoked_decision:{decision_id}"
+                        revoked_rev_ids.add(rid)
+                        if rid == st.get("pending_revision"):
+                            st["pending_revision"] = None
+                        if row_dec and applied_map.get(row_dec) == rid:
+                            applied_map.pop(row_dec, None)
                     if rid == st.get("active_revision"):
                         prev_active_rev = row
-                        # Also check if any inherited grant in active_revision used this decision_id.
-                        grants = row.get("active_grants") if isinstance(row.get("active_grants"), Mapping) else {}
-                        if any(
-                            isinstance(p, Mapping) and str(p.get("governance_decision_id") or "") == decision_id
-                            for p in grants.values()
-                        ):
+                        if inherits_revoked:
                             active_affected = True
                     updated_revs.append(row)
 
@@ -1236,12 +1701,28 @@ class PersistentToolProfileRevisionOwner:
                         "revoked_by": None,
                         "revocation_reason": f"revoked_decision:{decision_id}",
                     }
+                    # Supersede any remaining pending revision whose revision_number <= next_num so it
+                    # cannot become permanently wedged by revision_downgrade_rejected.
+                    for row in updated_revs:
+                        if row.get("state") == "applied" and int(row.get("revision_number") or 0) <= next_num:
+                            row_rid = str(row.get("revision_id") or "")
+                            row_b = row.get("grant_binding") if isinstance(row.get("grant_binding"), Mapping) else {}
+                            row_dec = str(row_b.get("decision_id") or "").strip()
+                            row["state"] = "superseded"
+                            row["revoked_at"] = now_iso
+                            row["revoked_by"] = actor_id
+                            row["revocation_reason"] = f"superseded_by_safe_rev:{new_rev_id}"
+                            if st.get("pending_revision") == row_rid:
+                                st["pending_revision"] = None
+                            if row_dec and applied_map.get(row_dec) == row_rid:
+                                applied_map.pop(row_dec, None)
                     updated_revs.append(new_safe_rev)
                     st["active_revision"] = new_rev_id
                     st["active_revision_number"] = next_num
 
                 st["revisions"] = updated_revs
                 st["revoked_decisions"] = revoked_map
+                st["applied_decisions"] = applied_map
                 _prune_bounded_state(st)
                 out_holder["state"] = copy.deepcopy(st)
                 out_holder["new_safe_rev"] = copy.deepcopy(new_safe_rev)
@@ -1260,7 +1741,15 @@ class PersistentToolProfileRevisionOwner:
             except PersonaConcurrentUpdate:
                 continue
             if committed:
+                did_commit = True
                 break
+
+        if not did_commit:
+            raise ToolProfileRevisionError(
+                "concurrent_profile_update",
+                409,
+                "Revocation failed to commit CAS update to Persona owner",
+            )
 
         st = out_holder.get("state") or self._ensure_state_dict(self.personas.get(persona_id))
         new_safe_rev = out_holder.get("new_safe_rev")
@@ -1285,12 +1774,18 @@ class PersistentToolProfileRevisionOwner:
                     **({"toolSearch": dict(new_safe_rev["tool_search"])} if isinstance(new_safe_rev.get("tool_search"), Mapping) else {}),
                 }
                 try:
-                    self._gateway_syncer(
+                    rev_removed = [
+                        str(t).strip()
+                        for t in ((new_safe_rev.get("approved_delta") or {}).get("removed_tools") or [])
+                        if str(t).strip()
+                    ]
+                    self._invoke_gateway_syncer(
                         persona.model_dump(mode="json"),
                         tool_profile=safe_profile,
                         expected_revision=new_safe_rev["revision_id"],
                         tenant_id=tenant_id,
                         tool_grants=new_safe_rev.get("active_grants") or {},
+                        must_exclude_tools=rev_removed or None,
                     )
                     gateway_status = "synced"
                 except Exception:
@@ -1353,6 +1848,9 @@ class PersistentToolProfileRevisionOwner:
         actor_id: str,
         reason: str = "",
         emergency_revoke: bool = False,
+        policy_sla_seconds: float = 60.0,
+        last_allowed_at: str | None = None,
+        first_denied_at: str | None = None,
     ) -> dict[str, Any]:
         """Step 5: Read Governance canonical revocation/expiry and enforce immediate owner+snapshot+gateway revoke."""
         persona = self._require_ordinary_active_persona(persona_id, tenant_id)
@@ -1366,6 +1864,7 @@ class PersistentToolProfileRevisionOwner:
                     break
 
         governance_state = "emergency_revoked"
+        governance_revoked_at: str | None = None
         if not emergency_revoke:
             evidence = self._read_governance_decision(decision_id)
             if evidence.tenant_id != tenant_id or evidence.persona_id != persona_id:
@@ -1374,6 +1873,7 @@ class PersistentToolProfileRevisionOwner:
             exp_dt = _parse_iso_aware(evidence.expires_at)
             if evidence.decision_state == "revoked" or evidence.revoked_at:
                 governance_state = "revoked"
+                governance_revoked_at = str(evidence.revoked_at or "") or None
             elif evidence.decision_state == "superseded" or evidence.superseded_by:
                 governance_state = "superseded"
             elif exp_dt is None or exp_dt <= now_dt:
@@ -1385,7 +1885,7 @@ class PersistentToolProfileRevisionOwner:
                     "Governance decision is still active; revoke in Governance first or pass emergency_revoke=true",
                 )
 
-        return self._mark_decision_revoked_local(
+        res = self._mark_decision_revoked_local(
             persona_id=persona_id,
             tenant_id=tenant_id,
             decision_id=decision_id,
@@ -1394,6 +1894,39 @@ class PersistentToolProfileRevisionOwner:
             reason=reason or governance_state,
             governance_state=governance_state,
         )
+        effective_dt = self.now()
+        effective_iso = effective_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        revoked_origin_iso = governance_revoked_at or effective_iso
+        revoked_origin_dt = _parse_iso_aware(revoked_origin_iso) or effective_dt
+        first_denied_dt = _parse_iso_aware(first_denied_at) if first_denied_at else None
+        end_dt = first_denied_dt if (first_denied_dt is not None and first_denied_dt >= revoked_origin_dt) else effective_dt
+        propagation_latency_ms = max(0, int(round((end_dt - revoked_origin_dt).total_seconds() * 1000.0)))
+        sla_sec = max(1.0, float(policy_sla_seconds))
+        sla_breached = propagation_latency_ms > int(round(sla_sec * 1000.0))
+        sla_alert = (
+            {
+                "alert_code": "tool_revocation_sla_breached",
+                "severity": "high",
+                "persona_id": persona_id,
+                "tenant_id": tenant_id,
+                "decision_id": decision_id,
+                "propagation_latency_ms": propagation_latency_ms,
+                "policy_sla_seconds": sla_sec,
+            }
+            if sla_breached
+            else None
+        )
+        res["revocation_timing"] = {
+            "revoked_at": revoked_origin_iso,
+            "effective_at": effective_iso,
+            "last_allowed_at": last_allowed_at,
+            "first_denied_at": first_denied_at,
+            "propagation_latency_ms": propagation_latency_ms,
+            "policy_sla_seconds": sla_sec,
+            "sla_breached": sla_breached,
+            "sla_alert": sla_alert,
+        }
+        return res
 
     def rollback_to_safe_revision(
         self,
@@ -1413,6 +1946,7 @@ class PersistentToolProfileRevisionOwner:
         now_iso = _utc_now(self.now)
         out_holder: dict[str, Any] = {}
 
+        did_commit = False
         for _attempt in range(5):
             def _rb_guard(cur: Any) -> bool:
                 st = self._ensure_state_dict(cur)
@@ -1513,7 +2047,15 @@ class PersistentToolProfileRevisionOwner:
             except PersonaConcurrentUpdate:
                 continue
             if committed:
+                did_commit = True
                 break
+
+        if not did_commit or "rev" not in out_holder:
+            raise ToolProfileRevisionError(
+                "concurrent_profile_update",
+                409,
+                "Rollback failed to commit CAS update to Persona owner",
+            )
 
         rev = out_holder["rev"]
         st = out_holder["state"]
@@ -1806,6 +2348,9 @@ def register_tool_profile_revision_routes(
                 actor_id=authority.actor_id,
                 reason=body.reason,
                 emergency_revoke=body.emergency_revoke,
+                policy_sla_seconds=body.policy_sla_seconds,
+                last_allowed_at=body.last_allowed_at,
+                first_denied_at=body.first_denied_at,
             )
         except ToolProfileRevisionError as exc:
             raise HTTPException(

@@ -691,3 +691,17 @@ def test_p2c_quantlib_real_analytics_and_negative_controls() -> None:
         assert ql1["governance"]["direct_live_influence"] is False
         assert ql1["result_digest"] == ql2["result_digest"]
         assert ql1["input_digest"] == ql2["input_digest"]
+
+
+def test_research_store_caps_records_and_prunes_oldest_terminal(tmp_path) -> None:
+    from services.research.store import ResearchOrchestratorStore
+
+    store = ResearchOrchestratorStore(tmp_path)
+    store._record_caps = {"research_tasks.json": 3, "research_runs.json": 3, "research_artifacts.json": 3}
+    store.put_task({"task_id": "t-active", "status": "running", "created_at": "2026-01-01T00:00:00Z"})
+    for i in range(1, 6):
+        store.put_task({"task_id": f"t{i}", "status": "completed", "created_at": f"2026-01-0{i + 1}T00:00:00Z"})
+        store.put_artifact({"artifact_id": f"a{i}", "created_at": f"2026-01-0{i + 1}T00:00:00Z"})
+    task_ids = {t["task_id"] for t in store.list_tasks()}
+    assert len(task_ids) == 3 and "t-active" in task_ids and "t5" in task_ids
+    assert {a["artifact_id"] for a in store.list_artifacts()} == {"a3", "a4", "a5"}

@@ -1131,3 +1131,149 @@ def test_readonly_acceptance_probe_skips_with_77_when_env_incomplete(monkeypatch
     assert payload["status"] == "skipped"
     assert payload["reason"] == "probe_env_incomplete"
     assert "PANTHEON_PERSONA_API_URL" in payload["missing_env"]
+
+
+def test_r3_p1a_structured_action_filter_retry_timeout_alignment_and_manifest_truth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """R3/R5: P1-A structured action filter allows order_book/order_flow/broker_branch/capital_flows
+    while blocking submit_trade/execution actions; retries stranded pending Governance rows;
+    aligns timeouts; and P1-A manifest truthfully records reviewer Antigravity2."""
+    from services.foundation.reliable_delivery import AtomicJsonRecordStore
+    from services.persona.tool_capability_requests import (
+        GOVERNANCE_DELIVERY_TOTAL_TIMEOUT_SECONDS,
+        is_forbidden_capability_identifier,
+    )
+
+    # 1. Positive research capabilities MUST be allowed.
+    for safe_op in (
+        "order_book",
+        "order_flow",
+        "broker_branch",
+        "capital_flows",
+        "twse_order_book_imbalance_read",
+        "broker_branch_net_flow_daily",
+        "institutional_capital_flows_read",
+    ):
+        assert is_forbidden_capability_identifier(safe_op) is False, safe_op
+        parsed = validate_tool_capability_proposal_parameters(
+            _valid_request_params(requested_operation=safe_op, capability_tags=[safe_op], data_classes=[safe_op])
+        )
+        assert parsed.requested_operation == safe_op
+
+    # 2. Execution / trading / capital-mutation / OpenClaw admin actions MUST be refused.
+    for bad_op in (
+        "submit_trade",
+        "place_order",
+        "cancel_order",
+        "execute_order",
+        "send_order",
+        "order_execution",
+        "trade_execution",
+        "broker_order",
+        "capital_pool_rebalance",
+        "capital_transfer",
+        "submitTrade",
+        "placeOrder",
+        "gateway",
+        "nodes",
+        "sessions_send",
+        "canvas",
+        "group:runtime",
+    ):
+        assert is_forbidden_capability_identifier(bad_op) is True, bad_op
+        with pytest.raises(ValueError, match="forbidden_capability_surface"):
+            validate_tool_capability_proposal_parameters(_valid_request_params(requested_operation=bad_op))
+
+    # 3. Stranded pending Governance deliveries recover via retry_pending_governance_deliveries & HTTP route.
+    persona_owner, cap_owner, _, _, req_path = _make_persona_and_snapshot(tmp_path)
+    gov_available = {"up": False, "calls": 0}
+
+    def flaky_gov_sender(payload: dict[str, Any]) -> dict[str, Any]:
+        gov_available["calls"] += 1
+        if not gov_available["up"]:
+            raise ToolCapabilityRequestError("governance_unavailable", 503)
+        return {
+            "decision_id": payload["decision_id"],
+            "tenant_id": payload["tenant_id"],
+            "target_type": payload["target_type"],
+            "target_id": payload["target_id"],
+            "target_version": payload["target_version"],
+            "persona_id": payload["persona_id"],
+            "proposal_content_digest": payload["proposal_content_digest"],
+            "decision_state": "proposed",
+        }
+
+    req_owner = PersistentToolCapabilityRequestOwner(
+        AtomicJsonRecordStore(tmp_path / "tcr-r3.json"),
+        persona_owner,
+        capability_owner=cap_owner,
+        governance_sender=flaky_gov_sender,
+    )
+    body = CreateToolCapabilityRequestBody.model_validate(
+        _valid_create_body(request_overrides={"requested_operation": "twse_order_book_imbalance_read"})
+    )
+    with pytest.raises(ToolCapabilityRequestError) as exc_info:
+        req_owner.submit(
+            persona_id=PERSONA_ID,
+            tenant_id=TENANT_A,
+            body=body,
+            idempotency_key="r3-pending-retry-1",
+            actor_id="persona-cycle-controller",
+        )
+    assert exc_info.value.status_code == 503
+    listed_before = req_owner.list_for_persona(persona_id=PERSONA_ID, tenant_id=TENANT_A)
+    assert len(listed_before) == 1
+    assert listed_before[0]["governance_delivery_status"] == "pending"
+
+    # Governance comes back online -> bounded retry drains stranded pending row cleanly.
+    gov_available["up"] = True
+    retry_out = req_owner.retry_pending_governance_deliveries(
+        persona_id=PERSONA_ID,
+        tenant_id=TENANT_A,
+        actor_id="persona-cycle-controller",
+    )
+    assert retry_out["attempted"] == 1
+    assert retry_out["delivered"] == 1
+    assert retry_out["still_pending"] == 0
+    listed_after = req_owner.list_for_persona(persona_id=PERSONA_ID, tenant_id=TENANT_A)
+    assert listed_after[0]["governance_delivery_status"] == "submitted"
+    assert listed_after[0]["status"] == "under_review"
+
+    # 4. Timeout alignment: owner total Governance delivery timeout is strictly < controller's 20s HTTP timeout.
+    assert GOVERNANCE_DELIVERY_TOTAL_TIMEOUT_SECONDS < 20.0
+    observed_timeouts: list[float] = []
+
+    class _FakeResp:
+        def __init__(self, obj: dict[str, Any]) -> None:
+            self._raw = json.dumps(obj).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _recording_urlopen(req, timeout=None):
+        observed_timeouts.append(float(timeout))
+        if req.get_method() == "GET":
+            raise HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)
+        return _FakeResp({"decision_id": "toolcap-to-1", "decision_state": "proposed"})
+
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_API_URL", "http://gov.local")
+    monkeypatch.setenv("TOOL_CAPABILITY_PROPOSER_TOKEN", "tok-test")
+    http_tool_capability_governance_sender(
+        {"decision_id": "toolcap-to-1"},
+        urlopen_fn=_recording_urlopen,
+        step_timeout_seconds=4.0,
+        total_timeout_seconds=12.0,
+    )
+    assert observed_timeouts and all(t <= 4.0 for t in observed_timeouts)
+
+    # 5. R5: P1-A manifest truthfully records reviewer Antigravity2 (not Claude).
+    manifest_path = Path(__file__).resolve().parents[2] / "docs" / "deployment" / "evidence" / "PERSONA-TOOL-P1-A-20261201" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["owner"] == "Antigravity"
+    assert manifest["reviewer"] == "Antigravity2"
+    assert "Antigravity2" in manifest["review_independence_note"]

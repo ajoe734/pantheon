@@ -2091,6 +2091,7 @@ def create_app(
     tool_profile_revision_owner: Any | None = None,
     tool_measurement_owner: Any | None = None,
     tool_experience_owner: Any | None = None,
+    tool_lifecycle_owner: Any | None = None,
 ) -> FastAPI:
     persistent_owner = owner or build_persona_owner()
     governance_decision_verifier = (
@@ -2181,6 +2182,22 @@ def create_app(
         active_tool_measurement_owner,
         experience_owner=active_tool_experience_owner,
     )
+    from services.persona.tool_lifecycle_governance import (
+        PersistentToolLifecycleOwner,
+        register_tool_lifecycle_routes,
+    )
+    active_tool_lifecycle_owner = (
+        tool_lifecycle_owner
+        or PersistentToolLifecycleOwner(
+            persistent_owner,
+            profile_owner=active_tool_profile_owner,
+            request_owner=active_tool_capability_owner,
+            measurement_owner=active_tool_measurement_owner,
+            harness_owner=active_harness,
+        )
+    )
+    app.state.tool_lifecycle_owner = active_tool_lifecycle_owner
+    register_tool_lifecycle_routes(app, active_tool_lifecycle_owner)
 
     @app.get("/api/personas/{persona_id}/action-capability")
     def action_capability(

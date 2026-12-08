@@ -16,6 +16,7 @@ capital, or approval authority.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import importlib
 import json
@@ -1684,6 +1685,7 @@ class _HttpMeetingStoreProxy:
         self.meeting_id = meeting_id
         self.trace_id = trace_id
         self._cached_meeting: dict[str, Any] | None = None
+        self._loaded_snapshot: dict[str, Any] | None = None
         self._attached_ids: set[str] = set()
 
     def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
@@ -1718,8 +1720,18 @@ class _HttpMeetingStoreProxy:
             meeting.pop("chair_review_readback", None)
             meeting.pop("prior_action_review_failures", None)
             self._cached_meeting = meeting
+            if self._loaded_snapshot is None:
+                self._loaded_snapshot = copy.deepcopy(meeting)
             return dict(meeting)
         return None
+
+    def unchanged_since_load(self, meeting: Mapping[str, Any]) -> bool:
+        """True when the run left the meeting identical to the first owner read.
+
+        The detail view embeds volatile execution_state, so syncing an unchanged
+        projection back would append a full lifecycle snapshot on every wait poll.
+        """
+        return self._loaded_snapshot is not None and dict(meeting) == self._loaded_snapshot
 
     def freeze_evidence(self, meeting_id: str) -> dict[str, Any] | None:
         """Ask the owner to freeze the evidence set at the cutoff and return its record."""
@@ -1936,13 +1948,14 @@ def _execute_meeting_claim(
         }
 
     if completed_meeting.get("status") == "waiting_for_evidence":
-        _api_post(
-            config,
-            f"/api/consult/meetings/{claim.request_id}/sync",
-            {
-                "meeting": completed_meeting,
-            },
-        )
+        if not proxy_store.unchanged_since_load(completed_meeting):
+            _api_post(
+                config,
+                f"/api/consult/meetings/{claim.request_id}/sync",
+                {
+                    "meeting": completed_meeting,
+                },
+            )
         wait_state = completed_meeting.get("wait_state") if isinstance(completed_meeting.get("wait_state"), Mapping) else {}
         now_ts = time.time()
         deadline_ts = now_ts + max(1.0, float(config.retry_after_seconds))

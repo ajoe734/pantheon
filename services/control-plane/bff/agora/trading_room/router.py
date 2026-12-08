@@ -16,6 +16,7 @@ from .routes import (
     build_workspaces_router,
     build_decisions_router,
     build_intents_router,
+    build_library_router,
     TradingDecisionEvent,
     TradingRoomAggregate,
     QueueSummary,
@@ -77,6 +78,7 @@ def create_trading_room_router(
     paper_book_order_client: Optional[Any] = None,
     binding_telemetry_client: Optional[Any] = None,
     paper_book_reader: Optional[Callable[..., Any]] = None,
+    library_entitlement_fn: Optional[Callable[[str, str], Any]] = None,
 ) -> APIRouter:
     """Trading-room router — agora.trading.v1.
 
@@ -106,8 +108,10 @@ def create_trading_room_router(
         service=service,
         workshop_store=workshop_store,
     )
+    ctx.library_entitlement_fn = library_entitlement_fn  # type: ignore[attr-defined]
     router = APIRouter(tags=["agora-trading"])
     router.routes.extend(build_workspaces_router(ctx).routes)
     router.routes.extend(build_decisions_router(ctx).routes)
     router.routes.extend(build_intents_router(ctx).routes)
+    router.routes.extend(build_library_router(ctx).routes)
     return router

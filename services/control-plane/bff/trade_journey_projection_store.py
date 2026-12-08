@@ -422,11 +422,16 @@ class TradeJourneyProjectionStore:
         for item in ids:
             match_params.extend((json.dumps({"persona_id": [item]}), json.dumps({"persona_id": item})))
         where = ' AND '.join(clauses)
+        # The single ?| test is the exact exclusion predicate and is cheap, so non-probe rows
+        # short-circuit under a status filter; the containment OR is kept so the default view
+        # can still use idx_journeys_summary_gin.
+        persona_ref = f"({summary_ref} -> 'persona_id')"
+        cheap = f"COALESCE({persona_ref} ?| %s::text[], false)"
         sql = (
             f"SELECT (SELECT COUNT(*) FROM {journeys} WHERE {where}) - "
-            f"(SELECT COUNT(*) FROM {journeys} WHERE {where} AND ({match})) AS total"
+            f"(SELECT COUNT(*) FROM {journeys} WHERE {where} AND {cheap} AND ({match})) AS total"
         )
-        return sql, [*params, *params, *match_params]
+        return sql, [*params, *params, [str(item) for item in ids], *match_params]
 
     def _journey_page_query(self, clauses: Sequence[str], params: Sequence[Any], *, sort: str, page_size: int) -> tuple[str, list[Any]]:
         """Build the actual bounded list read, also used by capacity EXPLAIN."""

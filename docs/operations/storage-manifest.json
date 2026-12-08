@@ -322,14 +322,15 @@
     "file": "services/consultation/store.py"
    },
    "bound_status": "unreviewed",
-   "cap": "none verified in code for whole-writer historical row/byte retention (append-only JSONL journal of full record snapshots tracked under RC3 WP3.1); incremental operator_review field on persona_meeting (MEETING-REVIEW-DISPOSITION-20261121, RC2) is bounded per record (note <= 2000 Unicode chars via MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000, operator_review object <= 16384 UTF-8 bytes via MEETING_OPERATOR_REVIEW_MAX_BYTES = 16384 in _validate_meeting_operator_review_write), immutable once status=reviewed, and bounded to at most 1 full-snapshot persona_meeting upsert per closed REVIEW meeting; CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203 adds one full-snapshot upsert per accepted chair evidence POST (replays/refusals write 0) and one evidence_cutoff freeze upsert per meeting at the round-2 boundary; a chair POST carries <= the existing request body cap and new_evidence/case_file copies stay inside the same record (~1-8 KB per item)",
+   "cap": "none verified in code for whole-writer historical row/byte retention (append-only JSONL journal of full record snapshots tracked under RC3 WP3.1); incremental operator_review field on persona_meeting (MEETING-REVIEW-DISPOSITION-20261121, RC2) is bounded per record (note <= 2000 Unicode chars via MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000, operator_review object <= 16384 UTF-8 bytes via MEETING_OPERATOR_REVIEW_MAX_BYTES = 16384 in _validate_meeting_operator_review_write), immutable once status=reviewed, and bounded to at most 1 full-snapshot persona_meeting upsert per closed REVIEW meeting; CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203 adds one full-snapshot upsert per accepted chair evidence POST (replays/refusals write 0) and one evidence_cutoff freeze upsert per meeting at the round-2 boundary; a chair POST carries <= the existing request body cap and new_evidence/case_file copies stay inside the same record (~1-8 KB per item); PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208: round-2 chair wait deadline_at is capped at MAX_WAIT_DEADLINE_SECONDS = 86400 (24 h) ahead of now, and an unchanged waiting re-claim poll (every retry_after_seconds, 15 s) returns the stored meeting so the executor sync is a store.put_meeting no-op that writes 0 lifecycle events; writes happen only on real transitions (park, resume, timeout)",
    "cleanup": "none in this task: startup replay into in-memory map and duplicate suppression do not delete or compact historical JSONL lines (whole-writer compaction/retention remains open under RC3 WP3.1); unchanged put_meeting calls, idempotent operator_review retries and replayed chair evidence write 0 new lifecycle events; no cleanup added for chair evidence upserts (same RC3 WP3.1 compaction applies)",
-   "growth_driver": "append-only consultation lifecycle full-record upserts (persona_meeting convene, rounds, close, plus at most 1 full-snapshot upsert when operator_review is recorded on a closed REVIEW meeting; no recurring background emitter; chair evidence POST and freeze upserts are event-driven only, no new cadence)",
-   "growth_per_day": "whole-writer total unmeasured on hosted (RC3 WP3.3); at hosted scale (3 enrolled trading personas, <= 3 meetings/persona/ISO week = <= 9 meetings/week, ~1.3 meetings/day), each persona_meeting upsert writes a full meeting snapshot (~15-40 KB base snapshot, up to ~45-56 KB with a max 2000-char Unicode operator_review <= 16 KB): base meeting lifecycle is ~4-6 full-snapshot upserts/meeting (~90-320 KB/day) and incremental operator_review disposition adds at most 1 full-snapshot upsert per closed REVIEW meeting (~20-75 KB/day worst case); chair in-round evidence adds <= (1 freeze + N accepted POSTs) upserts per meeting, N usually 0-2 (<= ~3 x 40-56 KB per meeting, <= ~160 KB/day at ~1.3 meetings/day); growth is bounded by meeting count and 1 frozen cutoff per meeting",
+   "growth_driver": "append-only consultation lifecycle full-record upserts (persona_meeting convene, rounds, close, plus at most 1 full-snapshot upsert when operator_review is recorded on a closed REVIEW meeting; no recurring background emitter; chair evidence POST and freeze upserts are event-driven only, no new cadence); waiting_for_evidence park (1 upsert), and resume or timeout (1 upsert) only; unchanged polls write 0",
+   "growth_per_day": "whole-writer total unmeasured on hosted (RC3 WP3.3); at hosted scale (3 enrolled trading personas, <= 3 meetings/persona/ISO week = <= 9 meetings/week, ~1.3 meetings/day), each persona_meeting upsert writes a full meeting snapshot (~15-40 KB base snapshot, up to ~45-56 KB with a max 2000-char Unicode operator_review <= 16 KB): base meeting lifecycle is ~4-6 full-snapshot upserts/meeting (~90-320 KB/day) and incremental operator_review disposition adds at most 1 full-snapshot upsert per closed REVIEW meeting (~20-75 KB/day worst case); chair in-round evidence adds <= (1 freeze + N accepted POSTs) upserts per meeting, N usually 0-2 (<= ~3 x 40-56 KB per meeting, <= ~160 KB/day at ~1.3 meetings/day); growth is bounded by meeting count and 1 frozen cutoff per meeting; waiting polls: 0 lifecycle events (was about 5,760 x ~14 KB per waiting meeting per day before PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208)",
    "kind": "jsonl",
    "name": "consult_lifecycle_events.jsonl",
    "owner": "consultation",
    "readers": [
+    "services/consultation/meetings.py",
     "services/consultation/store.py"
    ],
    "register_class": "RC3",
@@ -6699,6 +6700,19 @@
    "writer": "scripts/run_dev_trading_pulse_readonly_qa.py (viewer GET reads only, plus the viewer login POST)"
   },
   {
+   "cadence": "event-driven: one write per opt-in Dev exact-artifact roundtrip (verify --target final --scope images); 0 writes on ordinary releases and 0 periodic writes",
+   "cap": "one file per baseline folder; the folder is already capped by dev_release_artifact_retention (accepted-keep policy)",
+   "cleanup": "removed with its baseline-<run>-<attempt>-<candidate> folder by the existing scripts/dev_release_artifact_retention.py prune run before each root build (deploy_nonprod_vm.sh)",
+   "count_at_hosted_scale": "1 file per opt-in roundtrip; 0 on ordinary releases; at most the kept baseline folders (a handful)",
+   "growth_per_day": "0 B/day idle; <=16 KiB per opt-in roundtrip (event-driven, a few per week at most)",
+   "name": "roundtrip-candidate-stack.json",
+   "owner": "dev release artifact driver (opt-in roundtrip drill)",
+   "register_class": "RC6",
+   "size": "one validated stack manifest, <=16 KiB (bounded by <=16 KiB; ~58 services x <=250 B measured)",
+   "task": "DEV-ROUNDTRIP-STEADY-READBACK-20261204",
+   "writer": "scripts/dev_release_artifact_driver.py _seal_roundtrip_stack inside the existing baseline folder, published atomically via _publish; no new scheduler or recurring writer"
+  },
+  {
    "bound_proof": {
     "contains": "RETENTION_TRADING_DAYS = 400",
     "file": "services/telemetry/pool_risk_snapshot.py"
@@ -7627,6 +7641,138 @@
    "size": "~1.2-1.8 KB/call typical (hard capped at MAX_MEASUREMENT_BYTES = 8192 bytes; empty string on legacy pre-P3-A rows or when projection disabled).",
    "task": "PERSONA-TOOL-P3-A-20261201",
    "writer": "PersonaToolBroker._Store.record populates calls.measurement on existing SQLite calls rows; no new table, file, queue, or recurring job."
+  },
+  {
+   "name": "Agora Widget & Workspace Template Library persistence and atomic idempotency (agora.trading_room_store_state row library-v1 and trading-room-v1 idempotency receipts; Library assets, revisions, releases, grants, collections, installations, previews, search projection, audit, quota)",
+   "owner": "Agora trading-room persistence owner (services/control-plane/bff/agora/trading_room/store.py + library_store.py + library_service.py)",
+   "writer": "LibraryStoreMixin.library_commit / commit_library_workspace_operation / commit_workspace_mutation: one atomic commit per admitted user mutation (RLock + snapshot in memory; Library-only ops (library_commit / library_cleanup / library_read) lock and rewrite ONLY the library-v1 row, with Library idempotency receipts stored in library-v1 (_lib_receipts); only workspace-spanning commits (commit_library_workspace_operation) lock trading-room-v1 then library-v1); LibraryStoreMixin.library_cleanup runs from the same commit path at most once per UTC day and on quota pressure (no new scheduler)",
+   "task": "AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207",
+   "register_class": "RC4",
+   "cadence": "User action only: at most 200 admitted mutations per user per UTC day (LIBRARY_DAILY_MUTATIONS_PER_USER), of which at most 20 may write payload (draft revision, sanitized publication, import); retries with the same Idempotency-Key replay the committed receipt and consume 0 quota, 0 audit rows and 0 versions; search projection is written synchronously in the same commit (<= 8 row changes per op)",
+   "cap": "LIBRARY_DAILY_MUTATIONS_PER_USER = 200; LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER = 20; LIBRARY_MAX_METADATA_BYTES_PER_OP = 16384 (16 KiB); LIBRARY_MAX_PORTABLE_PACKAGE_BYTES = 262144 (256 KiB) with LIBRARY_MAX_WIDGET_CONFIG_BYTES = 131072 per widget; LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER = 32 MiB; LIBRARY_MAX_TENANT_RELEASES = 10000; LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736 (64 GiB); 50 assets, 20 retained revisions per asset, 200 collection entries and 200 active installations per user; idempotency receipts <= 4 KiB and <= 1400 retained per user; search rows <= 2 KiB; audit rows <= 2 KiB. Every cap is checked inside the committing transaction and rejects with 429 library_daily_quota_exceeded / library_quota_reached before any write. Additional bounds: pending install/upgrade/rollback/uninstall previews <= 50 per user with 1 h TTL (LIBRARY_PREVIEW_TTL_SECONDS / LIBRARY_MAX_PENDING_PREVIEWS_PER_USER, oldest evicted at write); tenant_retained_bytes() counts previews, grants, audit rows and idempotency receipts in addition to payloads/listings/records. Postgres effective tenant cap = min(64 GiB, 512 MiB) because library-v1 is a single JSONB cell (LIBRARY_PHYSICAL_CEILING_BYTES); admission fails closed with 429 library_quota_reached",
+   "size": "Idempotency receipt <= 4 KiB; asset metadata <= 4 KiB; release listing <= 8 KiB; collection / installation record <= 4 KiB; search row <= 2 KiB; audit row <= 2 KiB; canonical payload <= 256 KiB. Hosted row sizes are not measured yet (pg_total_relation_size calibration is a WP-8 hosted-acceptance step)",
+   "size_per_day": "Pessimistic at N=1000 users: 1000 x 20 x 256 KiB = 4.88 GiB/day gross payload before cleanup, 1000 x 200 x 16 KiB = 3.05 GiB/day metadata bound, receipts 781 MiB/day, audit 391 MiB/day",
+   "growth_per_day": "Bounded by the per-user daily admission cap and the 32 MiB/user + 64 GiB tenant retained-byte caps; retained ceiling at N=1000 about 31.25 GiB personal payload + 5.34 GiB receipts + 11.45 GiB audit + 507.82 MiB search rows",
+   "count_at_hosted_scale": "0 Library rows before this task; acceptance ceiling at N=1000: <= 260000 search rows, <= 10000 tenant releases, <= 400000 collection + installation rows",
+   "cleanup": "Daily + quota-triggered pass inside the existing commit path (LibraryStoreMixin._admit_mutation / admit_payload_bytes -> _prune): superseded unreferenced draft revisions after 30 days, retired unreferenced releases after 30 days, audit rows after 30 days, completed idempotency receipts after 7 days. Also pruned in the same pass: expired previews (TTL 1 h), revoked grants after 30 days (REVOKED_GRANT_PRUNE_SECONDS), and uninstalled/upgraded/rolled_back/retired installations after 30 days unless they are a rollback target of an active installation or referenced by a pending preview (INSTALLATION_RETIRED_PRUNE_SECONDS). Never prunes a current draft, an installed or released revision, rollback versions, or a revoked release tombstone. Deviation recorded: Library state is stored as a separate JSONB row (state_id library-v1) in agora.trading_room_store_state, not as normalized agora.library_* tables, so the existing trading-room-v1 row does not grow with Library payloads; the normalized-table split in SD_FREEZE_LIBRARY_PERSISTENCE section 2 remains a follow-up if hosted measurement shows the 1 GiB JSONB limit is approached",
+   "readers": [
+    "services/control-plane/bff/agora/trading_room/library_service.py",
+    "services/control-plane/bff/agora/trading_room/routes/library.py (GET /bff/agora/library/*)"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/agora/trading_room/library_budgets.py",
+    "contains": "LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736"
+   }
+  },
+  {
+   "bound_proof": {
+    "contains": "RESEARCH_WORKER_GATEWAY_MAX_STORED_JOBS",
+    "file": "services/research-worker-gateway/store.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "Event-driven, one rewrite per job state transition (about 2 to 4 per job); no timer. P2-B tools are off on hosted, so 0 jobs/day today; design ceiling is persona-invoked jobs only.",
+   "cap": "At most 500 job records (env RESEARCH_WORKER_GATEWAY_MAX_STORED_JOBS); active (non-terminal) jobs are never pruned and remain bounded by MAX_ACTIVE_JOBS admission",
+   "cleanup": "put_job prunes the oldest terminal jobs (by updated/completed/created time, then id) beyond the cap in the same atomic rewrite, and drops the outputs of pruned jobs",
+   "count_at_hosted_scale": "One file in the gateway data dir plus one transient .tmp sibling; at most RESEARCH_WORKER_GATEWAY_MAX_STORED_JOBS (default 500) job records",
+   "growth_per_day": "0 today (flags off on hosted); at most (jobs/day) x about 4 KB net until the 500-record cap, then 0 net (oldest terminal job dropped per new job)",
+   "kind": "owner_json_store",
+   "name": "worker_jobs.json",
+   "owner": "research-worker-gateway",
+   "readers": [
+    "services/research-worker-gateway/store.py"
+   ],
+   "register_class": "RC3",
+   "size": "A job record is under about 4 KB; file at cap about 2 MB",
+   "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
+   "writer": "services/research-worker-gateway/store.py ResearchWorkerGatewayStore.put_job/update_job (whole-file atomic rewrite)"
+  },
+  {
+   "bound_proof": {
+    "contains": "RESEARCH_WORKER_GATEWAY_MAX_STORED_OUTPUTS",
+    "file": "services/research-worker-gateway/store.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "Event-driven, one rewrite per completed job output; no timer",
+   "cap": "At most 500 output records (env RESEARCH_WORKER_GATEWAY_MAX_STORED_OUTPUTS)",
+   "cleanup": "put_output prunes the oldest outputs beyond the cap; pruning a job also drops its outputs",
+   "count_at_hosted_scale": "One file plus one transient .tmp sibling; at most RESEARCH_WORKER_GATEWAY_MAX_STORED_OUTPUTS (default 500) output records",
+   "growth_per_day": "0 today (flags off on hosted); at most (jobs/day) x output size until the cap, then 0 net",
+   "kind": "owner_json_store",
+   "name": "worker_outputs.json",
+   "owner": "research-worker-gateway",
+   "readers": [
+    "services/research-worker-gateway/store.py"
+   ],
+   "register_class": "RC3",
+   "size": "Each output is capped at 256 KiB by the worker output limit; worst case file about 128 MB at the count cap, typical outputs a few KB",
+   "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
+   "writer": "services/research-worker-gateway/store.py ResearchWorkerGatewayStore.put_output (whole-file atomic rewrite)"
+  },
+  {
+   "bound_proof": {
+    "contains": "RESEARCH_STORE_MAX_TASKS",
+    "file": "services/research/store.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "Event-driven, one rewrite per research task create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer",
+   "cap": "At most 5000 task records (env RESEARCH_STORE_MAX_TASKS); non-terminal tasks/runs are never pruned",
+   "cleanup": "_put_record calls prune_record_map, which drops the oldest terminal (or status-less) records beyond the cap, ordered by updated/completed/created time then id",
+   "count_at_hosted_scale": "One file plus one transient .tmp sibling; at most RESEARCH_STORE_MAX_TASKS (default 5000) records",
+   "growth_per_day": "0 today from P2-C (tools off on hosted); at most (records/day) x record size until the cap, then 0 net",
+   "kind": "owner_json_store",
+   "name": "research_tasks.json",
+   "owner": "research",
+   "readers": [
+    "services/research/store.py"
+   ],
+   "register_class": "RC3",
+   "size": "about 2 KB per task; file at cap about 10 MB",
+   "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
+   "writer": "services/research/store.py ResearchOrchestratorStore._put_record (whole-file atomic rewrite; P2-C persona_research_workflow creates formal records through it)"
+  },
+  {
+   "bound_proof": {
+    "contains": "RESEARCH_STORE_MAX_RUNS",
+    "file": "services/research/store.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "Event-driven, one rewrite per research run create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer",
+   "cap": "At most 5000 run records (env RESEARCH_STORE_MAX_RUNS); non-terminal tasks/runs are never pruned",
+   "cleanup": "_put_record calls prune_record_map, which drops the oldest terminal (or status-less) records beyond the cap, ordered by updated/completed/created time then id",
+   "count_at_hosted_scale": "One file plus one transient .tmp sibling; at most RESEARCH_STORE_MAX_RUNS (default 5000) records",
+   "growth_per_day": "0 today from P2-C (tools off on hosted); at most (records/day) x record size until the cap, then 0 net",
+   "kind": "owner_json_store",
+   "name": "research_runs.json",
+   "owner": "research",
+   "readers": [
+    "services/research/store.py"
+   ],
+   "register_class": "RC3",
+   "size": "about 2 KB per run; file at cap about 10 MB",
+   "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
+   "writer": "services/research/store.py ResearchOrchestratorStore._put_record (whole-file atomic rewrite; P2-C persona_research_workflow creates formal records through it)"
+  },
+  {
+   "bound_proof": {
+    "contains": "RESEARCH_STORE_MAX_ARTIFACTS",
+    "file": "services/research/store.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "Event-driven, one rewrite per research artifact create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer",
+   "cap": "At most 10000 artifact records (env RESEARCH_STORE_MAX_ARTIFACTS); non-terminal tasks/runs are never pruned",
+   "cleanup": "_put_record calls prune_record_map, which drops the oldest terminal (or status-less) records beyond the cap, ordered by updated/completed/created time then id",
+   "count_at_hosted_scale": "One file plus one transient .tmp sibling; at most RESEARCH_STORE_MAX_ARTIFACTS (default 10000) records",
+   "growth_per_day": "0 today from P2-C (tools off on hosted); at most (records/day) x record size until the cap, then 0 net",
+   "kind": "owner_json_store",
+   "name": "research_artifacts.json",
+   "owner": "research",
+   "readers": [
+    "services/research/store.py"
+   ],
+   "register_class": "RC3",
+   "size": "about 2 to 8 KB per artifact; file at cap about 20 to 80 MB",
+   "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
+   "writer": "services/research/store.py ResearchOrchestratorStore._put_record (whole-file atomic rewrite; P2-C persona_research_workflow creates formal records through it)"
   }
  ]
 }

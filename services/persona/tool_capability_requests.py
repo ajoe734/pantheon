@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Mapping, Protocol
 from urllib.error import HTTPError
@@ -135,16 +136,55 @@ _FORBIDDEN_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     )),
 )
 
-# Capability-identifier tokens forbidden in requested_operation, candidate_capability_ref, capability_tags, etc.
-_FORBIDDEN_CAPABILITY_TOKEN_RE = re.compile(
-    r"(?:^|[^a-z0-9])("
-    r"shell|exec|bash|sh|secret|secrets|token|credential|credentials|admin|administrator|"
-    r"order|orders|place_order|submit_order|trade_execute|execute_trade|broker_order|"
-    r"live_trade|live_trading|capital|capital_pool|capital_binding|runtime_binding|runtimebinding|"
-    r"lifecycle_promote|deploy|live_execute|kill_switch|sandbox_escape|profile_patch"
-    r")(?:$|[^a-z0-9])",
-    re.I,
-)
+# Structured action & privilege-surface filter for capability identifiers.
+# Allows legitimate read-only market/research terms (order_book, order_flow, broker_branch,
+# capital_flows, limit_order_book, order_imbalance) while refusing shell/exec/secret/admin/
+# OpenClaw-admin tools and order/trade/capital execution or mutation actions (submit_trade,
+# place_order, execute_order, cancel_order, broker_order, capital_pool_rebalance, etc.).
+_ALWAYS_FORBIDDEN_CAPABILITY_TOKENS = frozenset({
+    "shell", "exec", "bash", "sh", "powershell", "subprocess",
+    "secret", "secrets", "token", "credential", "credentials",
+    "admin", "administrator", "sudo", "chmod",
+    "gateway", "nodes", "canvas",
+    "deploy", "runtimebinding",
+})
+_ALWAYS_FORBIDDEN_CAPABILITY_COMPOUNDS = frozenset({
+    "sessions_send", "kill_switch", "sandbox_escape", "profile_patch",
+    "runtime_binding", "lifecycle_promote", "live_execute",
+    "capital_pool", "capital_binding", "capital_limit", "risk_limit",
+    "live_trade", "live_trading", "live_order", "live_orders",
+    "broker_order", "broker_orders", "broker_trade", "broker_trading", "broker_execution",
+    "order_execution", "order_routing", "order_submission", "order_entry",
+    "order_placement", "order_cancellation", "order_submit", "order_place", "order_cancel",
+    "trade_execution", "trade_submission", "trade_entry", "trade_execute", "trade_submit",
+    "submit_trade", "place_trade", "execute_trade", "send_trade", "route_trade", "cancel_trade",
+    "submit_order", "place_order", "execute_order", "send_order", "route_order", "cancel_order",
+    "modify_order", "amend_order",
+})
+_EXECUTION_ACTION_VERBS = frozenset({
+    "submit", "place", "execute", "exec", "send", "cancel", "modify", "amend",
+    "route", "fill", "liquidate", "rebalance", "allocate", "transfer", "withdraw",
+    "deposit", "mutate", "write", "update", "override", "bypass", "promote",
+    "activate", "bind", "unbind", "dispatch",
+})
+_EXECUTION_TARGET_NOUNS = frozenset({
+    "order", "orders", "trade", "trades", "trading", "execution",
+    "broker", "capital", "position", "positions", "portfolio", "pool",
+    "binding", "bindings", "account", "margin", "leverage", "fill", "fills",
+})
+_LIVE_EXECUTION_MODIFIERS = frozenset({
+    "live", "real", "production", "prod", "direct", "auto", "autonomous",
+})
+_SAFE_ORDER_RESEARCH_COMPOUNDS = frozenset({
+    "order_book", "order_books", "order_flow", "order_flows",
+    "order_imbalance", "order_depth", "limit_order",
+})
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+# Bounded Governance HTTP delivery timeouts (aligned strictly below controller's 20s timeout).
+GOVERNANCE_DELIVERY_STEP_TIMEOUT_SECONDS = 4.0
+GOVERNANCE_DELIVERY_TOTAL_TIMEOUT_SECONDS = 12.0
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
@@ -234,8 +274,50 @@ def scan_forbidden_capability_payload(
     return errors
 
 
+def _tokenize_capability_text(text: str) -> list[str]:
+    decamel = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", str(text or "").strip())
+    return [tok for tok in _TOKEN_SPLIT_RE.split(decamel.lower()) if tok]
+
+
+def is_forbidden_capability_identifier(text: str) -> bool:
+    """Structured action filter: allows research nouns like order_book/order_flow/broker_branch/capital_flows
+    while blocking OpenClaw admin/group tools, shell/secrets, and trade/order/capital execution actions."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    lowered = raw.lower()
+    if "group:" in lowered or lowered == "message":
+        return True
+    tokens = _tokenize_capability_text(raw)
+    if not tokens:
+        return False
+    token_set = set(tokens)
+    if token_set & _ALWAYS_FORBIDDEN_CAPABILITY_TOKENS:
+        return True
+    # Check adjacent bigram compounds (e.g. submit_trade, place_order, capital_pool, runtime_binding).
+    bigrams = {f"{tokens[i]}_{tokens[i + 1]}" for i in range(len(tokens) - 1)}
+    if bigrams & _ALWAYS_FORBIDDEN_CAPABILITY_COMPOUNDS:
+        return True
+    # Structured action check: execution/mutation verb + trading/order/broker/capital noun anywhere in identifier.
+    if (token_set & _EXECUTION_ACTION_VERBS) and (token_set & _EXECUTION_TARGET_NOUNS):
+        return True
+    # Trading actions with live/execution modifiers or bare trade/trading identifier.
+    if token_set & {"trade", "trades", "trading"}:
+        if len(tokens) == 1 or (token_set & (_EXECUTION_ACTION_VERBS | _LIVE_EXECUTION_MODIFIERS | {"execution", "broker"})):
+            return True
+    # Bare 'order'/'orders' or order combined with execution/live/broker modifiers unless purely safe market-microstructure compound.
+    if token_set & {"order", "orders"}:
+        has_safe_order_compound = bool(bigrams & _SAFE_ORDER_RESEARCH_COMPOUNDS)
+        if not has_safe_order_compound and (
+            len(tokens) == 1
+            or bool(token_set & (_EXECUTION_ACTION_VERBS | _LIVE_EXECUTION_MODIFIERS | {"broker", "execution", "routing", "entry", "placement", "submission", "cancellation"}))
+        ):
+            return True
+    return False
+
+
 def _check_capability_identifier_surface(field_name: str, text: str) -> list[str]:
-    if _FORBIDDEN_CAPABILITY_TOKEN_RE.search(text):
+    if is_forbidden_capability_identifier(text):
         return [f"forbidden_capability_surface:{field_name}"]
     return []
 
@@ -371,6 +453,8 @@ def http_tool_capability_governance_sender(
     payload: dict[str, Any],
     *,
     urlopen_fn: Callable[..., Any] = urlopen,
+    step_timeout_seconds: float = GOVERNANCE_DELIVERY_STEP_TIMEOUT_SECONDS,
+    total_timeout_seconds: float = GOVERNANCE_DELIVERY_TOTAL_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """GET-first + idempotent POST to existing Governance approvals API (propose-only principal)."""
     from services.service_token_file import configured_service_token
@@ -404,11 +488,20 @@ def http_tool_capability_governance_sender(
     }
     base_url = f"{base}/api/governance/approvals"
     get_url = f"{base_url}/{quote(decision_id, safe='')}"
+    deadline = time.monotonic() + max(0.5, float(total_timeout_seconds))
+
+    def _next_timeout() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolCapabilityRequestError("governance_unavailable", 503, "governance delivery timeout budget exceeded")
+        return min(max(0.5, float(step_timeout_seconds)), remaining)
 
     # 1. GET-first readback by stable decision_id so restarts/timeouts never duplicate proposals.
     try:
-        with urlopen_fn(Request(get_url, headers=headers, method="GET"), timeout=10) as resp:
+        with urlopen_fn(Request(get_url, headers=headers, method="GET"), timeout=_next_timeout()) as resp:
             return json.load(resp)
+    except ToolCapabilityRequestError:
+        raise
     except HTTPError as exc:
         if exc.code != 404:
             raise ToolCapabilityRequestError("governance_unavailable", 503) from exc
@@ -420,13 +513,13 @@ def http_tool_capability_governance_sender(
         try:
             with urlopen_fn(
                 Request(base_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"),
-                timeout=10,
+                timeout=_next_timeout(),
             ) as resp:
                 return json.load(resp)
         except HTTPError as exc:
             if exc.code != 409:
                 raise
-            with urlopen_fn(Request(get_url, headers=headers, method="GET"), timeout=10) as resp:
+            with urlopen_fn(Request(get_url, headers=headers, method="GET"), timeout=_next_timeout()) as resp:
                 return json.load(resp)
     except ToolCapabilityRequestError:
         raise
@@ -902,6 +995,64 @@ class PersistentToolCapabilityRequestOwner:
         matches.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
         return matches[:bounded]
 
+    def retry_pending_governance_deliveries(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        actor_id: str,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Bounded idempotent retry for stranded pending Governance deliveries (0 new tables or jobs)."""
+        from services.persona.write_owner import PersonaNotFound
+
+        try:
+            persona = self.personas.get(persona_id)
+        except PersonaNotFound as exc:
+            raise ToolCapabilityRequestError("persona_not_found", 404) from exc
+        if not persona.tenant_id or persona.tenant_id != tenant_id:
+            raise ToolCapabilityRequestError("persona_not_found", 404)
+        bounded = max(1, min(int(limit), 50))
+        pending = [
+            copy.deepcopy(dict(row))
+            for row in self.records.list_all()
+            if isinstance(row, Mapping)
+            and row.get("tenant_id") == tenant_id
+            and row.get("persona_id") == persona_id
+            and row.get("governance_delivery_status") != "submitted"
+            and row.get("status") not in TERMINAL_REQUEST_STATES
+        ]
+        pending.sort(key=lambda r: str(r.get("created_at") or ""))
+        attempted = 0
+        delivered_ids: list[str] = []
+        still_pending_ids: list[str] = []
+        errors: list[dict[str, str]] = []
+        for row in pending[:bounded]:
+            attempted += 1
+            rid = str(row.get("request_id") or "")
+            try:
+                updated = self._deliver_to_governance(row, actor_id)
+                if updated.get("governance_delivery_status") == "submitted":
+                    delivered_ids.append(rid)
+                else:
+                    still_pending_ids.append(rid)
+            except ToolCapabilityRequestError as exc:
+                still_pending_ids.append(rid)
+                errors.append({"request_id": rid, "reason": exc.reason})
+            except Exception as exc:
+                still_pending_ids.append(rid)
+                errors.append({"request_id": rid, "reason": type(exc).__name__})
+        return {
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "attempted": attempted,
+            "delivered": len(delivered_ids),
+            "still_pending": len(still_pending_ids),
+            "delivered_request_ids": delivered_ids,
+            "pending_request_ids": still_pending_ids,
+            "errors": errors,
+        }
+
 
 def build_tool_capability_request_owner(
     persona_owner: Any,
@@ -1028,3 +1179,27 @@ def register_tool_capability_request_routes(
         except ToolCapabilityRequestError as exc:
             raise HTTPException(exc.status_code, detail={"reason": exc.reason, "message": exc.detail}) from exc
         return {"requests": items, "count": len(items)}
+
+    @app.post("/api/personas/{persona_id}/tool-capability-requests/retry-pending")
+    def retry_pending_tool_capability_requests(
+        persona_id: str,
+        limit: int = Query(default=10, ge=1, le=50),
+        authorization: str | None = Header(default=None),
+        tenant_id: str = Header(alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        try:
+            authority, admitted_tenant = resolve_persona_tenant_scope(
+                authorization, tenant_id, _AUTHENTICATED_MUTATION_ROLES
+            )
+            _require_persona_plane_owner(authority)
+        except PersonaAuthorityError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.code, "message": exc.message}) from exc
+        try:
+            return request_owner.retry_pending_governance_deliveries(
+                persona_id=persona_id,
+                tenant_id=admitted_tenant,
+                actor_id=authority.actor_id,
+                limit=limit,
+            )
+        except ToolCapabilityRequestError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.reason, "message": exc.detail}) from exc

@@ -2820,3 +2820,64 @@ def test_formal_late_denied_prior_round_positions_do_not_reenter_later_prompts(
         assert [p['persona_id'] for p in completed['rounds'][2]['positions']] == ['persona-risk-officer']
         assert len(completed['rejected_positions']) == 1
         assert completed['rejected_positions'][0]['round'] == 3
+
+
+def test_wait_deadline_is_capped_and_unchanged_poll_is_noop_write() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from services.consultation import meetings as m
+
+    far = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    resolved = datetime.fromisoformat(m._resolve_wait_deadline({"deadline_at": far}).replace("Z", "+00:00"))
+    assert resolved <= datetime.now(timezone.utc) + timedelta(seconds=m.MAX_WAIT_DEADLINE_SECONDS + 5)
+    near = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    kept = datetime.fromisoformat(m._resolve_wait_deadline({"deadline_at": near}).replace("Z", "+00:00"))
+    assert abs((kept - datetime.fromisoformat(near)).total_seconds()) < 1
+
+
+def test_waiting_poll_ignores_unrelated_chair_evidence_and_returns_stored_record() -> None:
+    from unittest import mock
+    from datetime import datetime, timedelta, timezone
+
+    from services.consultation import meetings as m
+
+    deadline = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    stored = {
+        "meeting_id": "mtg-wait", "tenant_id": "t1", "status": "waiting_for_evidence",
+        "meeting_type": "persona_meeting", "meeting_code": "persona_meeting", "topic": "x",
+        "chair_persona_id": "chair", "participants": [],
+        "new_evidence": [{"item_id": "earlier-chair-evidence"}],
+        "wait_state": {"status": "waiting", "ticket_id": "tk-1", "deadline_at": deadline, "resumed_once": False},
+    }
+
+    class Store:
+        puts = 0
+
+        def get_meeting(self, _mid):
+            import copy
+            return copy.deepcopy(stored)
+
+        def put_meeting(self, _meeting):
+            Store.puts += 1
+
+    with mock.patch.object(m, "resolve_meeting_type_spec", return_value={"meeting_type": "persona_meeting"}), \
+         mock.patch.object(m, "load_meeting_catalogue", return_value={}), \
+         mock.patch("services.consultation.meeting_outputs.read_same_meeting_waited_ticket",
+                    return_value={"status": "pending"}):
+        result = m.execute_persona_meeting(store=Store(), meeting_id="mtg-wait", tenant_id="t1", provider=object())
+    assert result == stored
+    assert result["wait_state"]["status"] == "waiting"
+    assert Store.puts == 0
+
+
+def test_http_proxy_detects_unchanged_wait_poll_so_executor_skips_sync(monkeypatch):
+    from services.consultation import workflow_executor as we
+
+    detail = {"meeting_id": "mtg-wait", "status": "waiting_for_evidence",
+              "execution_state": {"attempt_count": 1, "updated_at": "t1"}}
+    monkeypatch.setattr(we, "_api_get", lambda *_a, **_k: copy.deepcopy(detail))
+    proxy = we._HttpMeetingStoreProxy(object(), "mtg-wait", "trace")  # type: ignore[arg-type]
+    meeting = proxy.get_meeting("mtg-wait")
+    assert proxy.unchanged_since_load(meeting)  # volatile execution_state alone never forces a /sync
+    meeting["status"] = "round_2"
+    assert not proxy.unchanged_since_load(meeting)

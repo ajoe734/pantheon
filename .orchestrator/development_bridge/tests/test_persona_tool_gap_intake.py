@@ -1268,16 +1268,34 @@ def test_forbidden_engineering_scope_blocks_all_repo_control_auth_bff_execution_
         )
         assert any("forbidden or invalid path" in e for e in errs), (bad_path, errs)
 
-    # Verify legitimate research / adapter / gateway / source scopes remain allowed.
+    # Verify legitimate research / adapter / source / gap-evidence scopes remain allowed
+    # while persona_tool_broker.py, scripts/ai_status.py, human-ops-status.sh, deploy scripts,
+    # ai-task-archive/, services/persona/, and docker-compose.yml are strictly blocked.
+    for extra_blocked in (
+        "scripts/ai_status.py",
+        "scripts/human-ops-status.sh",
+        "scripts/deploy_nonprod_vm.sh",
+        "ai-task-archive/",
+        "ai-task-archive/tasks/T1.json",
+        "services/persona/",
+        "services/persona/write_owner.py",
+        "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "persona_tool_broker.py",
+        "docker-compose.yml",
+        "docs/operations/example-ops-doc.md",
+    ):
+        assert approval_targets.is_forbidden_engineering_scope_path(extra_blocked) is True, extra_blocked
+        assert intake.is_forbidden_engineering_scope_path(extra_blocked) is True, extra_blocked
+
     allowed_paths = (
         "services/research-worker-gateway/",
         "services/research/adapters/statsmodels_adapter.py",
-        "services/openclaw-gateway-adapter/persona_tool_broker.py",
         "services/source_ingestion/",
         "docs/deployment/evidence/PERSONA-TOOL-GAP-TEST-V1/evidence.json",
     )
     for good_path in allowed_paths:
         assert approval_targets.is_forbidden_engineering_scope_path(good_path) is False, good_path
+        assert intake.is_forbidden_engineering_scope_path(good_path) is False, good_path
 
     # Also prove end-to-end rejection in validate_persona_tool_gap_intake for one of the newly blocked paths.
     env = _build_service_stack(tmp_path, monkeypatch)
@@ -1291,3 +1309,208 @@ def test_forbidden_engineering_scope_blocks_all_repo_control_auth_bff_execution_
     )
     assert not v_bad["admissible"]
     assert any("forbidden_engineering_scope_path" in e for e in v_bad["errors"])
+
+
+def test_r3_deva_allowed_scope_upper_bound_processing_revoke_race_real_overlap_and_no_services_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3/R2 DEV-A fixes: approved allowed_scope is immutable upper bound; processing/ revocation race closed;
+    real active-task overlap matches title/brief/artifacts; zero services.* imports so supervisor venv drains cleanly."""
+    import subprocess
+    import sys
+
+    env = _build_service_stack(tmp_path, monkeypatch)
+
+    # 1. Approved allowed_scope is an immutable upper bound: narrowing passes, widening/replacing fails closed!
+    rec_scope = _submit_via_http(
+        env,
+        idem_key="r3-scope-upper-1",
+        gap_type="missing_mcp_facade",
+        operation="order_book_imbalance_mcp",
+    )
+    gov_scope = _approve_in_governance(
+        env,
+        rec_scope,
+        decision_kind="engineering_approval",
+        allowed_scope=["services/research-worker-gateway/"],
+    )
+    narrow_ok = intake.validate_persona_tool_gap_intake(
+        rec_scope,
+        governance_decision=gov_scope,
+        artifact_scope=["services/research-worker-gateway/order_book_mcp.py"],
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert narrow_ok["admissible"] is True, narrow_ok
+
+    widen_bad = intake.validate_persona_tool_gap_intake(
+        rec_scope,
+        governance_decision=gov_scope,
+        artifact_scope=["services/research/adapters/statsmodels_adapter.py"],
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert widen_bad["admissible"] is False
+    assert any("artifact_scope_exceeds_approved_allowed_scope" in e for e in widen_bad["errors"])
+
+    # 2. Close processing/ revocation race: a packet already moved into processing/ MUST be stopped
+    #    and MUST NOT be admitted to TaskStore when drain runs afterwards.
+    rec_race = _submit_via_http(
+        env,
+        idem_key="r3-proc-race-1",
+        gap_type="missing_mcp_facade",
+        operation="capital_flows_mcp_wrapper",
+    )
+    gov_race = _approve_in_governance(
+        env,
+        rec_race,
+        decision_kind="engineering_approval",
+        allowed_scope=["services/research-worker-gateway/"],
+    )
+    queued = intake.submit_persona_tool_gap_to_bridge(
+        rec_race,
+        governance_decision=gov_race,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        engineering_owner="Claude2",
+        engineering_reviewer="Codex2",
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert queued["queued"] is True
+    inbox = dev_bridge_inbox._inbox_root(str(env["repo_root"]))
+    safe_name = f"{dev_bridge_inbox._safe_packet_id(queued['packet_id'])}.json"
+    pending_leaf = inbox / "pending" / safe_name
+    processing_leaf = inbox / "processing" / safe_name
+    processing_leaf.parent.mkdir(parents=True, exist_ok=True)
+    pending_leaf.replace(processing_leaf)
+    assert processing_leaf.is_file()
+
+    rev_out = intake.reconcile_persona_tool_gap_revocation(
+        rec_race,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        reason="revoked_while_in_processing",
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert rev_out["status"] == "revoked_before_admission"
+    assert rev_out["stopped_pending"] is True
+    assert not processing_leaf.exists()
+    assert (inbox / "failed" / safe_name).is_file()
+
+    drain_after = dev_bridge_inbox.drain_task_packet_inbox(repo_root=str(env["repo_root"]))
+    assert drain_after["processedCount"] == 0
+    status_after = json.loads((env["repo_root"] / "ai-status.json").read_text(encoding="utf-8"))
+    assert all(t.get("id") != queued["task_id"] for t in status_after.get("tasks", []))
+
+    # 2b. Even if a drainer already claimed processing/ (fence held), writing a stop tombstone prevents admission!
+    rec_race2 = _submit_via_http(
+        env,
+        idem_key="r3-proc-race-2",
+        gap_type="missing_mcp_facade",
+        operation="broker_branch_flow_mcp_wrapper",
+    )
+    gov_race2 = _approve_in_governance(
+        env,
+        rec_race2,
+        decision_kind="engineering_approval",
+        allowed_scope=["services/research-worker-gateway/"],
+    )
+    queued2 = intake.submit_persona_tool_gap_to_bridge(
+        rec_race2,
+        governance_decision=gov_race2,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        engineering_owner="Claude2",
+        engineering_reviewer="Codex2",
+        now_fn=lambda: _FIXED_NOW,
+    )
+    safe_name2 = f"{dev_bridge_inbox._safe_packet_id(queued2['packet_id'])}.json"
+    proc_leaf2 = inbox / "processing" / safe_name2
+    (inbox / "pending" / safe_name2).replace(proc_leaf2)
+    fence = dev_bridge_inbox._try_acquire_processing_fence(inbox, proc_leaf2)
+    assert fence is not None
+    try:
+        rev_inflight = intake.reconcile_persona_tool_gap_revocation(
+            rec_race2,
+            repo_root=env["repo_root"],
+            key_store=_KEY_STORE,
+            reason="revoked_with_live_fence",
+            now_fn=lambda: _FIXED_NOW,
+        )
+        assert rev_inflight["status"] == "revoked_before_admission"
+        assert (inbox / "receipts" / safe_name2).is_file()
+    finally:
+        dev_bridge_inbox._release_processing_fence(fence)
+    # Now drain runs -> sees stoppedBeforeAdmission tombstone BEFORE dispatch and moves leaf to failed/ with 0 admissions!
+    drain_after2 = dev_bridge_inbox.drain_task_packet_inbox(repo_root=str(env["repo_root"]))
+    assert (inbox / "failed" / safe_name2).is_file()
+    status_after2 = json.loads((env["repo_root"] / "ai-status.json").read_text(encoding="utf-8"))
+    assert all(t.get("id") != queued2["task_id"] for t in status_after2.get("tasks", []))
+
+    # 3. Real active-task overlap check matches real TaskStore fields (title/brief/artifacts, NO synthetic covered_operations).
+    status_path = env["repo_root"] / "ai-status.json"
+    st_data = json.loads(status_path.read_text(encoding="utf-8"))
+    st_data.setdefault("tasks", []).append({
+        "id": "REAL-ACTIVE-TASK-001",
+        "title": "Expose twse_order_flow_microstructure MCP facade",
+        "brief": "Thin wrapper over services/research/adapters/order_flow_adapter.py",
+        "status": "in_progress",
+        "owner": "Claude2",
+        "reviewer": "Antigravity",
+        "artifacts": ["services/research/adapters/order_flow_adapter.py"],
+    })
+    status_path.write_text(json.dumps(st_data, indent=2), encoding="utf-8")
+
+    rec_overlap = _submit_via_http(
+        env,
+        idem_key="r3-real-overlap-1",
+        gap_type="missing_mcp_facade",
+        operation="twse_order_flow_microstructure",
+        adapter_ref="services/research/adapters/order_flow_adapter.py",
+    )
+    gov_overlap = _approve_in_governance(
+        env,
+        rec_overlap,
+        decision_kind="engineering_approval",
+        allowed_scope=["services/research-worker-gateway/"],
+    )
+    overlap_res = intake.submit_persona_tool_gap_to_bridge(
+        rec_overlap,
+        governance_decision=gov_overlap,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        engineering_owner="Claude2",
+        engineering_reviewer="Codex2",
+        now_fn=lambda: _FIXED_NOW,
+    )
+    assert overlap_res["status"] == "reused_existing_task"
+    assert overlap_res["task_id"] == "REAL-ACTIVE-TASK-001"
+    assert overlap_res["queued"] is False
+
+    # 4. Verify zero services.* imports in persona_tool_gap_intake.py and isolated supervisor-venv import succeeds!
+    intake_source = Path(intake.__file__).read_text(encoding="utf-8")
+    assert "from services." not in intake_source
+    assert "import services." not in intake_source
+    orch_dir = str(Path(intake.__file__).resolve().parents[1])
+    # Use interpreter's portable stdlib (-I -S skips editable .pth hooks that expose `services`)
+    # plus site-packages from current interpreter without repo root on sys.path (matches live supervisor venv).
+    site_paths = [p for p in sys.path if "site-packages" in p or "dist-packages" in p]
+    isolated_script = (
+        "import sys\n"
+        f"sys.path = [{orch_dir!r}] + list(sys.path) + {site_paths!r}\n"
+        "from development_bridge import persona_tool_gap_intake as m\n"
+        "assert 'services' not in sys.modules\n"
+        "try:\n"
+        "    import services\n"
+        "except ModuleNotFoundError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('services must not be importable in isolated supervisor venv')\n"
+        "assert m.is_forbidden_engineering_scope_path('scripts/ai_status.py') is True\n"
+        "print('SUPERVISOR_ISOLATED_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", isolated_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0 and "SUPERVISOR_ISOLATED_OK" in proc.stdout, (proc.stdout, proc.stderr)

@@ -1735,31 +1735,37 @@ def _approval_command(operation, decision_id, body, authorization, idempotency_k
             if body.grant_scope is not None and target_str != TOOL_CAPABILITY_REQUEST_TARGET:
                 raise ValueError('grant_scope is only supported for tool_capability_request')
             if target_str == TOOL_CAPABILITY_REQUEST_TARGET and outcome_str in ('approved', 'approved_with_conditions'):
+                is_tool_revoke = (
+                    isinstance(body.grant_scope, dict)
+                    and str(body.grant_scope.get('decision_kind') or '').strip() == 'tool_revoke'
+                )
                 effective_exp = body.expires_at or decision.expires_at
-                if not effective_exp:
+                if not is_tool_revoke and not effective_exp:
                     raise ValueError('tool_capability_request approval requires expires_at')
-                try:
-                    exp_instant = approval_targets.parse_expiry(effective_exp)
-                except ValueError as exc:
-                    raise ValueError('tool_capability_request expires_at must be a valid timezone-aware timestamp') from exc
-                if exp_instant <= now:
-                    raise ValueError('tool_capability_request expires_at must be in the future')
-                if body.grant_scope is not None:
-                    scope_errs = approval_targets.grant_scope_errors(
-                        body.grant_scope,
-                        subject=approval_targets.subject_of(decision.metadata),
-                        tenant_id=decision.tenant_id,
-                        persona_id=decision.persona_id,
-                        target_id=decision.target_id,
-                        target_version=decision.target_version,
-                        content_digest=decision.proposal_content_digest,
-                    )
-                    if scope_errs:
-                        raise ValueError('; '.join(scope_errs))
-                    decision.metadata = {
-                        **(decision.metadata or {}),
-                        'grant_scope': json.loads(json.dumps(body.grant_scope)),
-                    }
+                if effective_exp:
+                    try:
+                        exp_instant = approval_targets.parse_expiry(effective_exp)
+                    except ValueError as exc:
+                        raise ValueError('tool_capability_request expires_at must be a valid timezone-aware timestamp') from exc
+                    if exp_instant <= now:
+                        raise ValueError('tool_capability_request expires_at must be in the future')
+                if body.grant_scope is None:
+                    raise ValueError('tool_capability_request approval requires grant_scope')
+                scope_errs = approval_targets.grant_scope_errors(
+                    body.grant_scope,
+                    subject=approval_targets.subject_of(decision.metadata),
+                    tenant_id=decision.tenant_id,
+                    persona_id=decision.persona_id,
+                    target_id=decision.target_id,
+                    target_version=decision.target_version,
+                    content_digest=decision.proposal_content_digest,
+                )
+                if scope_errs:
+                    raise ValueError('; '.join(scope_errs))
+                decision.metadata = {
+                    **(decision.metadata or {}),
+                    'grant_scope': json.loads(json.dumps(body.grant_scope)),
+                }
             decision.decide(actor_role=role, actor_id=ctx.actor_id, evidence_refs=refs or None, **fields)
         errors = decision.validate()
         if errors:

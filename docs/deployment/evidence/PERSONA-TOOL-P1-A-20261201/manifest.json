@@ -1,8 +1,8 @@
 {
   "task_id": "PERSONA-TOOL-P1-A-20261201",
   "owner": "Antigravity",
-  "reviewer": "Claude",
-  "review_independence_note": "Cross-family independent review satisfied: owner=Antigravity, reviewer=Claude (restored by Human/Ops, resolving RES-P1A-001).",
+  "reviewer": "Antigravity2",
+  "review_independence_note": "Corrected truthfully under PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208 (problem-register R5): canonical task archive (ai-task-archive/tasks/PERSONA-TOOL-P1-A-20261201.json, PR #8523, head 1106ca4620b710ff77a643e5fcf8834256f8392a) was reviewed and approved by Antigravity2 (same model family as owner Antigravity, recorded under R5 / RC4 WP4.3). Prior manifest text naming Claude was inaccurate; subsequent independent cross-family re-review was completed by Claude on 2026-12-07 (~/claude-evidence/persona-tool-rereview-20261207/findings-summary.md).",
   "base_branch": "dev",
   "base_dev_sha": "79b7a75de729a4292ddc68922cd449e128d52466",
   "source_head": "c7c5533ae55a8b0a0107336587aad4f7f2b0a962",
@@ -245,7 +245,7 @@
     {
       "id": "RES-P1A-001",
       "category": "review_independence",
-      "resolution": "Resolved by Human/Ops restoring cross-family reviewer=Claude (owner=Antigravity, reviewer=Claude)."
+      "resolution": "Corrected truthfully under PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208 (R5): PR #8523 merged with same-family reviewer Antigravity2 (owner=Antigravity, reviewer=Antigravity2), not Claude as previously misstated here. Independent cross-family re-review was performed by Claude on 2026-12-07 and tracked in docs/operations/problem-register.md (R5)."
     },
     {
       "id": "RES-P1A-003",

@@ -98,6 +98,23 @@ class PostgresWorkerEventStore:
         return records
 
 
+_TERMINAL_JOB_STATUSES = frozenset(
+    {"completed", "complete", "succeeded", "success", "failed", "canceled", "cancelled", "rejected", "expired", "error", "timeout", "timed_out"}
+)
+
+
+def _cap_from_env(env_name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(env_name, str(default)))
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+def _record_stamp(record: Dict[str, Any]) -> str:
+    return str(record.get("updated_at") or record.get("completed_at") or record.get("created_at") or "")
+
+
 class ResearchWorkerGatewayStore:
     def __init__(self, data_dir: str | Path, event_store: PostgresWorkerEventStore | None = None) -> None:
         self.data_dir = Path(data_dir)
@@ -107,6 +124,32 @@ class ResearchWorkerGatewayStore:
         self.outputs_path = self.data_dir / "worker_outputs.json"
         self.event_store = event_store
         self._lock = threading.RLock()
+        # Runtime budget: bounded counts; oldest terminal jobs (and their outputs) pruned on write.
+        self.max_jobs = _cap_from_env("RESEARCH_WORKER_GATEWAY_MAX_STORED_JOBS", 500)
+        self.max_outputs = _cap_from_env("RESEARCH_WORKER_GATEWAY_MAX_STORED_OUTPUTS", 500)
+
+    def _prune_jobs(self, jobs: Dict[str, Dict[str, Any]]) -> List[str]:
+        overflow = len(jobs) - self.max_jobs
+        if overflow <= 0:
+            return []
+        terminal = [
+            (job_id, job) for job_id, job in jobs.items()
+            if str(job.get("status") or "").strip().lower() in _TERMINAL_JOB_STATUSES
+        ]
+        dropped = [jid for jid, _ in sorted(terminal, key=lambda it: (_record_stamp(it[1]), it[0]))[:overflow]]
+        for jid in dropped:
+            jobs.pop(jid, None)
+        return dropped
+
+    def _prune_outputs(self, outputs: Dict[str, Dict[str, Any]], dropped_job_ids: List[str] | None = None) -> None:
+        if dropped_job_ids:
+            gone = set(dropped_job_ids)
+            for oid in [o for o, rec in outputs.items() if rec.get("job_id") in gone]:
+                outputs.pop(oid, None)
+        overflow = len(outputs) - self.max_outputs
+        if overflow > 0:
+            for oid, _ in sorted(outputs.items(), key=lambda it: (_record_stamp(it[1]), it[0]))[:overflow]:
+                outputs.pop(oid, None)
 
     def _read_map(self, path: Path) -> Dict[str, Dict[str, Any]]:
         if not path.exists():
@@ -161,9 +204,15 @@ class ResearchWorkerGatewayStore:
             job["id"] = job_id
             job["job_id"] = job_id
             jobs = self._read_map(self.jobs_path)
-            jobs[job_id] = json.loads(json.dumps(job))
+            stored = json.loads(json.dumps(job))
+            jobs[job_id] = stored
+            dropped = self._prune_jobs(jobs)
             self._write_map(self.jobs_path, jobs)
-            return json.loads(json.dumps(jobs[job_id]))
+            if dropped and self.outputs_path.exists():
+                outputs = self._read_map(self.outputs_path)
+                self._prune_outputs(outputs, dropped)
+                self._write_map(self.outputs_path, outputs)
+            return json.loads(json.dumps(stored))
 
     def update_job(
         self,
@@ -184,7 +233,12 @@ class ResearchWorkerGatewayStore:
             serialized_updated = json.loads(json.dumps(updated))
             if serialized_updated != existing:
                 jobs[job_id] = serialized_updated
+                dropped = self._prune_jobs(jobs)
                 self._write_map(self.jobs_path, jobs)
+                if dropped and self.outputs_path.exists():
+                    outputs = self._read_map(self.outputs_path)
+                    self._prune_outputs(outputs, dropped)
+                    self._write_map(self.outputs_path, outputs)
             return json.loads(json.dumps(serialized_updated))
 
     def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -228,9 +282,11 @@ class ResearchWorkerGatewayStore:
             output["id"] = output_id
             output["output_id"] = output_id
             outputs = self._read_map(self.outputs_path)
-            outputs[output_id] = json.loads(json.dumps(output))
+            stored = json.loads(json.dumps(output))
+            outputs[output_id] = stored
+            self._prune_outputs(outputs)
             self._write_map(self.outputs_path, outputs)
-            return json.loads(json.dumps(outputs[output_id]))
+            return json.loads(json.dumps(stored))
 
     def list_outputs(self, job_id: str | None = None) -> List[Dict[str, Any]]:
         with self._lock:

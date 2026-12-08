@@ -12,6 +12,7 @@ __STAGING_BFF_HOST__ {
 	tls internal
 	header {
 		Strict-Transport-Security "max-age=31536000"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
 		X-Pantheon-Environment "staging"
 		-Server
 	}
@@ -23,11 +24,13 @@ __STAGING_BFF_HOST__ {
 
 (staging_fe_routes) {
 	root * __STAGING_FE_ROOT__/current
+	# Strict CSP per SD_FREEZE_VEGA_LITE §1 & §4 (script-src locked strictly to 'self').
 	header {
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy no-referrer
 		Strict-Transport-Security "max-age=31536000"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://__STAGING_BFF_HOST__ wss://__STAGING_BFF_HOST__ https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://*.web.app; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 		X-Pantheon-Environment "staging"
 		-Server
 	}
