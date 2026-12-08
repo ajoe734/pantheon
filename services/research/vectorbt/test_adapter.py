@@ -648,6 +648,157 @@ class TestZeroActivitySharpe(unittest.TestCase):
             "zero_return_variance",
         )
 
+    def test_mixed_basket_excludes_untraded_instrument_from_aggregate_mean(self) -> None:
+        from adapter.vectorbt_adapter import VectorbtBackend
+
+        def rows(instrument: str, closes: list[float]):
+            return [
+                {
+                    "instrument": instrument,
+                    "date": (date(2024, 1, 1) + timedelta(days=i)).isoformat(),
+                    "open": c, "high": c, "low": c, "close": c, "volume": 1_000,
+                }
+                for i, c in enumerate(closes)
+            ]
+
+        oscillating = [100.0 + 10.0 * math.sin(i / 4.0) for i in range(60)]
+        flat = [100.0] * 60
+        dataset = {
+            "dataset_id": "dataset:mixed-basket-zero-trade",
+            "strategy_id": "strategy-mixed-basket",
+            "source_dataset_refs": ["dataset:test-source"],
+            "data_frequency": "daily",
+            "records": rows("TRADED", oscillating) + rows("FLAT", flat),
+        }
+        with mock.patch.dict(os.environ, {"PANTHEON_VECTORBT_BACKEND": "real"}):
+            result = run_vectorbt_workflow(
+                dataset,
+                backend=VectorbtBackend(),
+                config=BacktestConfig(strategy_params={"short_window": 3, "long_window": 10}),
+            ).backtest_result
+
+        traded = result.per_instrument_metrics["TRADED"]
+        untraded = result.per_instrument_metrics["FLAT"]
+        self.assertGreater(traded["trade_count"], 0)
+        self.assertTrue(math.isfinite(traded["sharpe_ratio"]))
+        self.assertEqual(untraded["trade_count"], 0)
+        self.assertFalse(math.isfinite(untraded["sharpe_ratio"]))
+        self.assertEqual(untraded["sharpe_undefined_reason"], "no_trading_activity")
+
+        agg = result.aggregate_metrics
+        self.assertTrue(math.isfinite(agg["mean_sharpe_ratio"]))
+        self.assertEqual(agg["mean_sharpe_ratio"], traded["sharpe_ratio"])
+        self.assertEqual(agg["sharpe_instruments_defined"], 1)
+        self.assertEqual(agg["sharpe_instruments_excluded"], {"no_trading_activity": 1})
+        self.assertNotIn("sharpe_undefined_reason", agg)
+
+    def test_all_flat_reports_zero_defined_and_excluded_counts(self) -> None:
+        result = self._run([100.0] * 35)
+        agg = result.aggregate_metrics
+        self.assertFalse(math.isfinite(agg["mean_sharpe_ratio"]))
+        self.assertEqual(agg["sharpe_undefined_reason"], "no_trading_activity")
+        self.assertEqual(agg["sharpe_instruments_defined"], 0)
+        self.assertEqual(agg["sharpe_instruments_excluded"], {"no_trading_activity": 2})
+
+    def test_unexplained_nonfinite_instrument_keeps_aggregate_nonfinite(self) -> None:
+        from adapter.vectorbt_adapter import _aggregate_sharpe_metrics
+
+        agg = _aggregate_sharpe_metrics(
+            {
+                "FINITE": {"sharpe_ratio": 1.25, "trade_count": 4, "total_return": 0.08, "max_drawdown": 0.02},
+                "EXPLAINED": {
+                    "sharpe_ratio": float("nan"),
+                    "trade_count": 0,
+                    "total_return": 0.0,
+                    "max_drawdown": 0.0,
+                    "sharpe_undefined_reason": "no_trading_activity",
+                },
+                "UNEXPLAINED": {
+                    "sharpe_ratio": float("inf"),
+                    "trade_count": 3,
+                    "total_return": 0.02,
+                    "max_drawdown": 0.01,
+                },
+            }
+        )
+        self.assertFalse(math.isfinite(agg["mean_sharpe_ratio"]))
+        self.assertEqual(agg["sharpe_instruments_defined"], 1)
+        self.assertEqual(agg["sharpe_instruments_excluded"], {"no_trading_activity": 1})
+        self.assertNotIn("sharpe_undefined_reason", agg)
+
+    def test_daily_degenerate_variance_constant_nonzero_and_all_zero_returns(self) -> None:
+        import pandas as pd
+        import vectorbt as vbt
+        from adapter.vectorbt_adapter import (
+            SHARPE_STD_EPSILON,
+            _annotate_sharpe_reason,
+            _portfolio_daily_sharpe,
+        )
+
+        idx = pd.date_range("2024-01-01", periods=30, freq="1D")
+        const_returns = pd.Series([0.001] * 30, index=idx)
+        zero_returns = pd.Series([0.0] * 30, index=idx)
+
+        # Reproduce vectorbt 1.1.1 behavior: huge finite Sharpe for constant 0.1% returns, inf for zeros.
+        raw_const_sharpe = float(const_returns.vbt.returns(freq="1D").sharpe_ratio())
+        raw_zero_sharpe = float(zero_returns.vbt.returns(freq="1D").sharpe_ratio())
+        self.assertGreater(raw_const_sharpe, 1e15)
+        self.assertTrue(math.isinf(raw_zero_sharpe))
+
+        class _FakePortfolio:
+            def __init__(self, series, raw_sharpe):
+                self._series = series
+                self._raw_sharpe = raw_sharpe
+
+            def returns(self):
+                return self._series
+
+            def sharpe_ratio(self):
+                return self._raw_sharpe
+
+        const_sharpe, const_std = _portfolio_daily_sharpe(_FakePortfolio(const_returns, raw_const_sharpe))
+        self.assertFalse(math.isfinite(const_sharpe))
+        self.assertIsNotNone(const_std)
+        self.assertLessEqual(const_std, SHARPE_STD_EPSILON)
+        const_metrics = {
+            "sharpe_ratio": const_sharpe,
+            "trade_count": 2,
+            "total_return": 0.030439,
+            "max_drawdown": 0.0,
+        }
+        _annotate_sharpe_reason(const_metrics, return_std=const_std)
+        self.assertEqual(const_metrics["sharpe_undefined_reason"], "zero_return_variance")
+
+        zero_sharpe, zero_std = _portfolio_daily_sharpe(_FakePortfolio(zero_returns, raw_zero_sharpe))
+        self.assertFalse(math.isfinite(zero_sharpe))
+        self.assertEqual(zero_std, 0.0)
+        zero_untraded = {
+            "sharpe_ratio": zero_sharpe,
+            "trade_count": 0,
+            "total_return": 0.0,
+            "max_drawdown": 0.0,
+        }
+        _annotate_sharpe_reason(zero_untraded, return_std=zero_std)
+        self.assertEqual(zero_untraded["sharpe_undefined_reason"], "no_trading_activity")
+
+        zero_traded = {
+            "sharpe_ratio": zero_sharpe,
+            "trade_count": 2,
+            "total_return": 0.0,
+            "max_drawdown": 0.0,
+        }
+        _annotate_sharpe_reason(zero_traded, return_std=zero_std)
+        self.assertEqual(zero_traded["sharpe_undefined_reason"], "zero_return_variance")
+
+        # Verify StubVectorbtBackend uses the same aggregate Sharpe helper and reports counts.
+        stub_result = run_vectorbt_workflow(
+            self._dataset([100.0] * 35),
+            backend=StubVectorbtBackend(),
+            config=BacktestConfig(strategy_params={"short_window": 7, "long_window": 21}),
+        ).backtest_result
+        self.assertEqual(stub_result.aggregate_metrics["sharpe_instruments_defined"], 2)
+        self.assertEqual(stub_result.aggregate_metrics["sharpe_instruments_excluded"], {})
+
 
 def _canonical_dataset_with_opens(closes: list[float], opens: list[float]) -> dict:
     start = date(2024, 1, 1)
