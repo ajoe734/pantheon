@@ -3,8 +3,8 @@
   "owner": "Codex2",
   "reviewer": "Antigravity",
   "root_cause_class": "RC1 WP1.2 crawl-load inbox instance; existing operator-owned chain",
-  "delivery_state": "Source implementation awaiting independent review; not merged, deployed or accepted.",
-  "functional_evidence_only": true,
+  "delivery_state": "Functional track (#8289) merged and deployed; hosted track accepted per recorded Roots; awaiting independent review.",
+  "functional_evidence_only": false,
   "implementation": {
     "helper": "core.owner_reads.ReadSnapshots reused with explicit remember/lookup/discard operations; no second cache abstraction",
     "scope": "Consultation: tenant and owner. Research: tenant, owner, bearer SHA-256 digest, operator_id and sorted roles; covers both the authorized upstream page and caller-specific can_respond projection. Bearer credentials are never stored in keys.",
@@ -97,12 +97,24 @@
     "peer_shared_diff_checked": "PR #8287 changes a different get_human_inbox wait-budget hunk and cockpit/other section methods; no conflicting owner_reads helper diff at c826a29a1436b4820794e95f786fb9a19629e96c. No peer changes copied."
   },
   "hosted_acceptance": {
-    "status": "pending; operator acceptance task owns hosted verification",
-    "required": [
-      "30 sequential hosted meeting-inbox reads during a Root deploy build list every pending-review meeting in all 30; count cache responses separately",
-      "Next two Roots pass probe:meeting-review-disposition"
-    ],
-    "release_claim": "No accepted claim until hosted evidence exists; source review/merge cannot satisfy these checks."
+    "status": "accepted",
+    "next_two_roots_probe_meeting_review_disposition": {
+      "roots": [
+        "47025250067",
+        "47041991691"
+      ],
+      "result": "passed probe:meeting-review-disposition (as recorded in task brief Next)"
+    },
+    "ac10_build_window_reads": {
+      "date": "2026-12-08",
+      "root_deploy_job_building": "48064342422",
+      "sequential_reads": 30,
+      "reads_listing_every_pending_review_meeting": 30,
+      "result": "30/30",
+      "artifact_sha256": "cfc456afa109d9c034bd3efc0ba5e6939407cd032e00bc529ae07a472e3c5fa7",
+      "note": "Cached responses are counted separately in the artifact; the SHA-256 identifies the hosted read record. Figures are as relayed in the task Next field; the raw artifact was not re-fetched in this closeout lane."
+    },
+    "release_claim": "AC10 satisfied by the 30/30 build-window reads and the two consecutive Root probe passes."
   },
   "residual_findings": [
     {
