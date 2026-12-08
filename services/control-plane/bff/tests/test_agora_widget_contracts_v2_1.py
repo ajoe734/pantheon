@@ -263,7 +263,7 @@ def test_load_registry_unknown_version_raises():
 def test_registry_v2_carries_all_v1_types_and_validates_schema():
     v1, _ = wr.load_registry("widget_registry.v1")
     v2, _ = wr.load_registry(V2)
-    assert set(v1) == set(v2) and len(v2) == 42
+    assert set(v2) == set(v1) | {"factor_series"} and len(v2) == 43
     assert wr.check_registry_drift() == []
 
 

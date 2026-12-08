@@ -5,6 +5,9 @@ evaluator). Never creates Research Runs / StrategyArtifacts and never zero-fills
 """
 from __future__ import annotations
 
+import threading
+import time
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Protocol
 
@@ -23,6 +26,11 @@ from .models import (
 
 ALLOWED_FREQUENCIES = ("1d", "1m", "5m", "15m", "30m", "60m")
 MAX_POINTS = 5000
+# Bounded CPU cost: rolling operators cost ~ bars * window, capped per request.
+MAX_ROLLING_COST = 2_000_000
+RATE_LIMIT_PER_MINUTE = 30
+CACHE_TTL_SECONDS = 15.0
+CACHE_MAX_ENTRIES = 256
 
 
 class FactorSeriesParams(BaseModel):
@@ -56,10 +64,32 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         rule_provider: Optional[FactorRuleProvider] = None,
         dataset_provider: Optional[FactorDatasetProvider] = None,
         max_points: int = MAX_POINTS,
+        max_rolling_cost: int = MAX_ROLLING_COST,
+        rate_limit_per_minute: int = RATE_LIMIT_PER_MINUTE,
+        cache_ttl_seconds: float = CACHE_TTL_SECONDS,
+        clock: Any = time.monotonic,
     ) -> None:
         self._rules = rule_provider
         self._datasets = dataset_provider
         self._max_points = max_points
+        self._max_cost = max_rolling_cost
+        self._rate_limit = rate_limit_per_minute
+        self._ttl = cache_ttl_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._hits: Dict[tuple, deque] = {}
+        self._cache: "OrderedDict[tuple, tuple[float, WidgetDataQueryResponse]]" = OrderedDict()
+
+    def _rate_limited(self, key: tuple) -> bool:
+        now = self._clock()
+        with self._lock:
+            q = self._hits.setdefault(key, deque())
+            while q and now - q[0] >= 60.0:
+                q.popleft()
+            if len(q) >= self._rate_limit:
+                return True
+            q.append(now)
+            return False
 
     @property
     def widget_type(self) -> str:
@@ -108,6 +138,28 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
         ):
             return self._unavailable(now, cutoff, R.INVALID_REQUEST)
 
+        # Cache is keyed by tenant+user+full params+cutoff, so it never crosses scopes.
+        ckey = (
+            request.tenant_id, request.user_id, cutoff,
+            tuple(sorted((k, repr(v)) for k, v in request.params.items())),
+        )
+        with self._lock:
+            hit = self._cache.get(ckey)
+            if hit and self._clock() - hit[0] < self._ttl:
+                return hit[1]
+        if self._rate_limited((request.tenant_id, request.user_id)):
+            return self._unavailable(now, cutoff, R.RATE_LIMITED)
+
+        resp = self._compute(request, p, start, end, cut, now, cutoff)
+        if resp.status == WidgetDataStatus.OK.value and self._ttl > 0:
+            with self._lock:
+                self._cache[ckey] = (self._clock(), resp)
+                while len(self._cache) > CACHE_MAX_ENTRIES:
+                    self._cache.popitem(last=False)
+        return resp
+
+    def _compute(self, request, p, start, end, cut, now, cutoff) -> WidgetDataQueryResponse:
+        R = WidgetUnavailableReason
         rule = self._rules.get_rule(
             tenant_id=request.tenant_id, user_id=request.user_id, rule_ref=p.rule_ref
         )
@@ -146,12 +198,24 @@ class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
             a >= b for a, b in zip(parsed, parsed[1:])
         ):
             return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
+        # Explicit PIT assertion: every bar must declare when it became available,
+        # and that must be >= the bar timestamp and <= the cutoff.
+        avail = ds.get("available_at")
+        if not isinstance(avail, list) or len(avail) != len(stamps):
+            return self._unavailable(now, cutoff, R.PIT_VIOLATION)
+        avail_p = [_parse_iso(a) if isinstance(a, str) else None for a in avail]
+        if any(a is None or a > cut or a < t for a, t in zip(avail_p, parsed)):
+            return self._unavailable(now, cutoff, R.PIT_VIOLATION)
+        if len(stamps) * max(bars, 1) > self._max_cost:
+            return self._unavailable(now, cutoff, R.COST_CAP_EXCEEDED)
         in_window = sum(1 for t in parsed if start <= t < end)
         if in_window > self._max_points or len(stamps) > self._max_points + warmup_bars:
             return self._unavailable(now, cutoff, R.WINDOW_TOO_LARGE)
 
         try:
-            points, _ = fr.evaluate_factor_series(expression, ds.get("inputs") or {}, params, stamps)
+            points, _ = fr.evaluate_factor_series(expression, ds.get("inputs") or {}, params, stamps,
+                ds.get("input_timestamps"),
+            )
         except fr.FactorRuleValidationError:
             return self._unavailable(now, cutoff, R.INVALID_RULE)
 

@@ -1,0 +1,11 @@
+{
+  "task_id": "AGORA-VIZ-P0-FACTOR-HARDENING-20261208",
+  "acceptance": {
+    "1_utc_join_and_pit": "factor_rule._join_inputs_on_timestamps (UTC join, length-mismatch rejected); adapter asserts available_at in [bar_ts, cutoff] else PIT_VIOLATION",
+    "2_null_on_zero_denom": "evaluate_factor_series emits null for div/ratio/pct_change/ts_zscore (ContextVar; live evaluator keeps 0.0); fixture case renamed div_zero_denominator_is_null",
+    "3_guards_and_providers": "rolling cost cap (COST_CAP_EXCEEDED), per-user rate limit (RATE_LIMITED), short-TTL scoped cache; GovernedFactorRuleProvider/GovernedFactorDatasetProvider wired in agora/router.py (fail-closed unless backends injected)",
+    "4_registry": "factor_series added to widget_registry.v2.json (43 entries), release manifest sha256 updated"
+  },
+  "tests": "pytest services/registry/tests services/control-plane/bff/agora/trading_data services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py: all pass",
+  "known_unrelated_failures": ["test_cockpit_idle_and_routes_cpu::test_unchanged_health_registry_is_resolved_per_pass_not_per_target", "test_persona_paper_owner_lifecycle_contract (postgres env)"]
+}

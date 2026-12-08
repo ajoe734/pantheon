@@ -27,7 +27,11 @@ def test_series_matches_frozen_fixture(case_id):
         else:
             assert value == pytest.approx(exp["value"], abs=1e-9)
     assert warmup == case["warmup_count"]
-    assert points[-1][1] == pytest.approx(case["evaluate_factor_expression_last"])
+    last = case["evaluate_factor_expression_last"]
+    if last is None:
+        assert points[-1][1] is None
+    else:
+        assert points[-1][1] == pytest.approx(last)
     assert all(v is None or math.isfinite(v) for _, v in points)
 
 
@@ -43,3 +47,36 @@ def test_scalar_only_expression_broadcasts_across_timestamps():
     )
     assert [t for t, _ in points] == _STAMPS
     assert all(v == 2.5 for _, v in points) and warmup == 0
+
+
+def test_timestamp_join_aligns_on_utc_not_tail_index():
+    stamps = ["2026-11-02T00:00:00Z", "2026-11-03T00:00:00Z", "2026-11-04T00:00:00Z"]
+    expr = {"op": "add", "args": [{"ref": "a"}, {"ref": "b"}]}
+    # b is missing the first bar and uses a +08:00 offset for the same instants.
+    points, _ = fr.evaluate_factor_series(
+        expr, {"a": (1.0, 2.0, 3.0), "b": (20.0, 30.0)}, {}, stamps,
+        {"b": ["2026-11-03T08:00:00+08:00", "2026-11-04T00:00:00Z"]},
+    )
+    assert [v for _, v in points] == [None, 22.0, 33.0]
+
+
+def test_unaligned_lengths_without_axis_are_rejected():
+    expr = {"op": "add", "args": [{"ref": "a"}, {"ref": "b"}]}
+    with pytest.raises(fr.FactorRuleValidationError):
+        fr.evaluate_factor_series(expr, {"a": (1.0, 2.0, 3.0), "b": (1.0, 2.0)}, {}, ["2026-11-02", "2026-11-03", "2026-11-04"])
+
+
+def test_zero_denominator_is_null_in_series_but_zero_in_live_evaluator():
+    stamps = ["2026-11-02", "2026-11-03", "2026-11-04"]
+    for op_node in (
+        {"op": "div", "args": [{"ref": "a"}, {"ref": "z"}]},
+        {"op": "ratio", "args": [{"ref": "a"}, {"ref": "z"}]},
+    ):
+        pts, _ = fr.evaluate_factor_series(op_node, {"a": (1.0, 2.0, 3.0), "z": (0.0, 0.0, 0.0)}, {}, stamps)
+        assert all(v is None for _, v in pts)
+    pc, _ = fr.evaluate_factor_series(
+        {"op": "pct_change", "args": [{"ref": "a"}, {"const_param": "k"}]}, {"a": (0.0, 1.0, 2.0)}, {"k": 1}, stamps)
+    assert pc[1][1] is None and pc[2][1] == 1.0
+    zs, _ = fr.evaluate_factor_series(
+        {"op": "ts_zscore", "args": [{"ref": "a"}, {"const_param": "w"}]}, {"a": (5.0, 5.0, 5.0)}, {"w": 3}, stamps)
+    assert zs[2][1] is None

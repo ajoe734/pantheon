@@ -40,7 +40,7 @@ class Data:
         if self.deny:
             raise PermissionError
         return {"dataset_version": "ds1", "unit": "price", "adjustment": "none",
-                "as_of": CUT, "timestamps": self.s, "inputs": {"close": self.c}}
+                "as_of": CUT, "timestamps": self.s, "available_at": list(self.s), "inputs": {"close": self.c}}
 
 
 def _req(case, **over):
@@ -64,6 +64,9 @@ def _run(case_id, data=None, req_over=None, max_points=5000):
 @pytest.mark.parametrize("case_id", sorted(_FIX["cases"]))
 def test_parity_with_frozen_fixture(case_id):
     case, r = _run(case_id)
+    if case["warmup_count"] == len(case["expected_points"]):
+        assert r.status == "unavailable" and r.unavailable_reason == "INSUFFICIENT_HISTORY"
+        return
     assert r.status == "ok"
     d = r.data
     assert d["missing_value_policy"] == "null" and d["warmup_count"] == case["warmup_count"]
@@ -119,6 +122,7 @@ class LimitData(Data):
         out = super().get_inputs(**kw)
         n = kw["limit"]
         out["timestamps"] = out["timestamps"][:n]
+        out["available_at"] = out["available_at"][:n]
         out["inputs"] = {"close": out["inputs"]["close"][:n]}
         return out
 
@@ -126,3 +130,49 @@ class LimitData(Data):
 def test_limit_honoring_provider_cannot_hide_over_limit_window():
     _, r = _run("real_ts_mean_3", data=LimitData(), max_points=5)
     assert r.status == "unavailable" and r.unavailable_reason == "WINDOW_TOO_LARGE"
+
+
+def test_pit_violation_missing_or_future_available_at():
+    class NoAvail(Data):
+        def get_inputs(self, **kw):
+            out = super().get_inputs(**kw); out.pop("available_at"); return out
+
+    class Early(Data):
+        def get_inputs(self, **kw):
+            out = super().get_inputs(**kw)
+            out["available_at"] = ["2000-01-01T00:00:00+00:00"] * len(out["timestamps"]); return out
+
+    class Late(Data):
+        def get_inputs(self, **kw):
+            out = super().get_inputs(**kw)
+            out["available_at"] = ["2027-01-01T00:00:00+00:00"] * len(out["timestamps"]); return out
+
+    for d in (NoAvail(), Early(), Late()):
+        assert _run("real_ts_mean_3", data=d)[1].unavailable_reason == "PIT_VIOLATION"
+
+
+def test_rate_limit_and_cache_guard():
+    case = _FIX["cases"]["real_ts_mean_3"]
+    d = Data()
+    a = FactorSeriesWidgetAdapter(Rules(case), d, rate_limit_per_minute=2, cache_ttl_seconds=60)
+    r1 = a.query(_req(case), utc_now=CUT); r2 = a.query(_req(case), utc_now=CUT)
+    assert r1.status == r2.status == "ok" and len(d.calls) == 1  # second is cached
+    other = _req(case, instrument="Y")
+    assert a.query(other, utc_now=CUT).status == "ok"
+    third = _req(case, instrument="Z")
+    assert a.query(third, utc_now=CUT).unavailable_reason == "RATE_LIMITED"
+
+
+def test_cpu_cost_cap():
+    case = _FIX["cases"]["real_ts_mean_3"]
+    a = FactorSeriesWidgetAdapter(Rules(case), Data(), max_rolling_cost=5)
+    assert a.query(_req(case), utc_now=CUT).unavailable_reason == "COST_CAP_EXCEEDED"
+
+
+def test_governed_providers_fail_closed_and_entitled():
+    from .factor_providers import GovernedFactorDatasetProvider, GovernedFactorRuleProvider
+    rp = GovernedFactorRuleProvider(lambda **kw: None)
+    assert rp.get_rule(tenant_id="t", user_id="u", rule_ref="x") is None
+    dp = GovernedFactorDatasetProvider(lambda **kw: {"timestamps": []}, lambda **kw: False)
+    with pytest.raises(PermissionError):
+        dp.get_inputs(tenant_id="t", user_id="u", dataset_ref="d")
