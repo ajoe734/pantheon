@@ -25,13 +25,25 @@ SYNC_CADDY_SCRIPT = REPO_ROOT / "deploy" / "caddy" / "sync-caddy.sh"
 _CSP_LINE_RE = re.compile(r'^\s*Content-Security-Policy\s+"([^"]+)"\s*$', re.MULTILINE)
 _PLACEHOLDER_RE = re.compile(r"__[A-Z0-9_]+__|\{\$[A-Z0-9_]+\}")
 
+_EXPECTED_FIREBASE_SCRIPT_ORIGINS = (
+    "https://apis.google.com",
+    "https://www.gstatic.com/recaptcha/",
+    "https://www.google.com/recaptcha/",
+)
 _EXPECTED_GCP_IDENTITY_CONNECT_ORIGINS = (
     "https://identitytoolkit.googleapis.com",
     "https://securetoken.googleapis.com",
+    "https://www.googleapis.com",
+    "https://apis.google.com",
+    "https://*.firebaseapp.com",
+    "https://*.web.app",
 )
 _EXPECTED_GCP_IDENTITY_FRAME_ORIGINS = (
     "https://*.firebaseapp.com",
     "https://*.web.app",
+    "https://accounts.google.com",
+    "https://www.google.com/recaptcha/",
+    "https://recaptcha.google.com/recaptcha/",
 )
 
 
@@ -176,10 +188,12 @@ def test_fe_spa_csp_enforces_strict_vega_lite_and_vite_bff_contract(
 
     directives = _parse_csp(csp)
 
-    # Core strict script execution rules (SD_FREEZE_VEGA_LITE §4.2 & SD_FREEZE_PLUGIN_RUNTIME §1).
+    # Core strict script execution rules (SD_FREEZE_VEGA_LITE §4.2, SD_FREEZE_PLUGIN_RUNTIME §1,
+    # and Firebase 12.16.0 signInWithPopup / reCAPTCHA allowlist).
     assert directives.get("default-src") == ["'self'"]
-    assert directives.get("script-src") == ["'self'"], (
-        f"{env_name} script-src must be strictly 'self' (no unsafe-eval, no unsafe-inline, no remote scripts)"
+    assert directives.get("script-src") == ["'self'", *_EXPECTED_FIREBASE_SCRIPT_ORIGINS], (
+        f"{env_name} script-src must allow only 'self' + explicit Firebase 12.16.0 OAuth/reCAPTCHA origins "
+        "(no unsafe-eval, no unsafe-inline, no arbitrary remote scripts)"
     )
     for forbidden in ("'unsafe-eval'", "'unsafe-inline'", "*", "http:", "https:", "data:", "blob:"):
         assert forbidden not in directives["script-src"]

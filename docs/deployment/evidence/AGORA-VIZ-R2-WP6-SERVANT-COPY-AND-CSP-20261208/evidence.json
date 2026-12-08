@@ -1,0 +1,126 @@
+{
+  "task_id": "AGORA-VIZ-R2-WP6-SERVANT-COPY-AND-CSP-20261208",
+  "title": "WP-6 & CSP: Remove internal OpenClaw/vendor leaks from Servant & verify strict Caddy CSP",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "9a8c0750491857ee43c8e599c934b04e47e0ac3a",
+  "delivery_state": "source_ready_for_review",
+  "governing_contracts": [
+    "2026-12-08 evening audit §2 WP-6 & §10 CSP",
+    "docs/operations/problem-register.md RC6 Agora Dynamic Visualization v2.3 UI/copy & boundary exposure row",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_VEGA_LITE.md §1 & §4",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_PLUGIN_RUNTIME.md §1 & §4"
+  ],
+  "summary": "Removed internal OpenClaw, vendor, model, workspace_ref, and raw upstream error prose from trader-facing Servant HTTP responses and error payloads in services/control-plane/bff/agora/servant/router.py while preserving internal structured server logging and backward-safe internal Persona Registry telemetry; audited and updated strict Caddy CSP headers in deploy/caddy/dev.Caddyfile.tmpl (with exact dev/staging/production FE CSP parity) to support Firebase 12.16.0 OAuth signInWithPopup + GCP Identity Platform, Vega-Lite AST interpreter (vega-interpreter), and bundled PluginHost without ever adding unsafe-eval or unsafe-inline scripts; added positive/negative Servant leak regression tests and rendered Caddy CSP security-header tests.",
+  "servant_boundary_changes": {
+    "file": "services/control-plane/bff/agora/servant/router.py",
+    "removed_trader_facing_leaks": [
+      "Replaced _OPENCLAW_DEGRADED_CODE='OPENCLAW_UPSTREAM_DEGRADED' with _SERVANT_RUNTIME_DEGRADED_CODE='SERVANT_RUNTIME_DEGRADED'",
+      "Removed model_id and model strings from persisted internal metadata['openclaw_agent'] while preserving minimal internal Persona Registry telemetry (status, agent_id, workspace_ref, last_synced_at) required by services/persona/runtime_profile.py and internal tests",
+      "Removed metadata['openclaw_agent'] from trader-facing ServantProfile.metadata in _profile_from_persona, replacing it with sanitized Agora-neutral servant_runtime ({status, last_synced_at}) using an allowlisted status set",
+      "Removed openclaw_session_id and openclaw_lifecycle (including agent_id, operator_id, raw last_error) from trader-facing _session_view, replacing with Agora-neutral session_lifecycle ({state, has_error}) and structured server-side warning logs when last_error is present",
+      "Replaced _raise_openclaw_error with _raise_servant_runtime_error: logs full upstream status_code/source_error_code/message/audit server-side via logger.warning while returning Agora-neutral error messages, safe mapped reasons, precondition_failed ('servant_session_create'|'servant_session_get'|'servant_session_terminate'), and sanitized details.runtime ({code: 'SERVANT_RUNTIME_DEGRADED', status_code})",
+      "Replaced 'OpenClaw servant agent provisioning failed' / raw str(exc) / precondition_failed='openclaw_agent_sync' in _reconcile_servant_persona_for_scope with structured logger.exception server logging and Agora-neutral 503 response ('Servant provisioning is temporarily unavailable', precondition_failed='servant_runtime_sync')"
+    ]
+  },
+  "caddy_csp_audit": {
+    "frontend_spa_policy": "default-src 'self'; script-src 'self' https://apis.google.com https://www.gstatic.com/recaptcha/ https://www.google.com/recaptcha/; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://<BFF_HOST> wss://<BFF_HOST> https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://apis.google.com https://*.firebaseapp.com https://*.web.app; frame-src 'self' https://*.firebaseapp.com https://*.web.app https://accounts.google.com https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    "bff_api_policy": "default-src 'none'; frame-ancestors 'none'",
+    "directive_rationale": {
+      "script_src": "'self' (Vite /assets/*.js bundles, lazy Vega-Lite + vega-interpreter AST engine, bundled PluginHost + D1-reviewed plugins, /runtime-config.js) + https://apis.google.com (verified in execute-plans node_modules/@firebase/auth 1.13.3 / firebase 12.16.0: signInWithPopup dynamically injects https://apis.google.com/js/api.js?onload=... and gapi.iframes modules) + path-scoped https://www.gstatic.com/recaptcha/ and https://www.google.com/recaptcha/ (Firebase Auth reCAPTCHA v2/Enterprise verification scripts). Strictly forbids unsafe-eval, unsafe-inline, wildcards, data:, and blob:.",
+      "style_src": "'self' 'unsafe-inline' for Vite CSS bundles, React/Radix/ECharts/Vega-Lite inline container styles, and Firebase gapi iframe inline style attributes; zero remote style origins.",
+      "img_src": "'self' data: blob: for static SVG/assets, canvas.toDataURL()/inline SVG data URIs, and URL.createObjectURL(blob).",
+      "font_src": "'self' data: for local bundled fonts only; zero external font CDNs.",
+      "connect_src": "'self', exact environment BFF https:// and wss:// origin, GCP Identity Platform / Firebase Auth endpoints (identitytoolkit.googleapis.com, securetoken.googleapis.com, www.googleapis.com, apis.google.com), and Firebase authDomain (*.firebaseapp.com, *.web.app). Zero wildcards or open schemes.",
+      "frame_src": "'self', Firebase Auth hidden /__/auth/iframe relay (*.firebaseapp.com, *.web.app), Google OAuth (accounts.google.com), and path-scoped reCAPTCHA challenge frames (www.google.com/recaptcha/, recaptcha.google.com/recaptcha/).",
+      "lockdown": "worker-src 'self' (no blob: worker loaders per SD_FREEZE_PLUGIN_RUNTIME §4); object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'."
+    },
+    "parity_templates_updated": [
+      "deploy/caddy/dev.Caddyfile.tmpl",
+      "deploy/staging/Caddyfile.staging.tmpl",
+      "deploy/production/Caddyfile"
+    ]
+  },
+  "artifacts": [
+    "services/control-plane/bff/agora/servant/router.py",
+    "services/control-plane/bff/agora/servant/test_servant_status.py",
+    "services/control-plane/bff/agora/servant/test_servant_research_proposal.py",
+    "deploy/caddy/dev.Caddyfile.tmpl",
+    "deploy/staging/Caddyfile.staging.tmpl",
+    "deploy/production/Caddyfile",
+    "deploy/caddy/test_caddy_security_headers.py",
+    "services/control-plane/bff/tests/test_caddy_csp_baseline.py",
+    "tests/deploy/test_caddy_csp_headers.py",
+    "docs/deployment/evidence/AGORA-VIZ-R2-WP6-SERVANT-COPY-AND-CSP-20261208/evidence.json"
+  ],
+  "acceptance_mapping": {
+    "ac1_servant_vendor_leak_removal": "Removed all OpenClaw/vendor/model identifiers and raw upstream error prose from trader-facing Servant responses and errors in services/control-plane/bff/agora/servant/router.py while retaining structured server logging and backward-safe internal Persona Registry telemetry; added positive and negative regression tests in test_servant_status.py and test_servant_research_proposal.py asserting zero leaks across ensure, profile read, session lifecycle, error paths, and research proposal responses.",
+    "ac2_strict_caddy_csp_compatibility": "Audited Firebase 12.16.0 (@firebase/auth 1.13.3) OAuth popup/iframe/reCAPTCHA requirements alongside Vega-Lite AST interpreter (vega-interpreter) and bundled PluginHost requirements; updated deploy/caddy/dev.Caddyfile.tmpl (and staging/production templates for parity) with exact allowed origins and zero unsafe-eval or unsafe-inline scripts; documented directive rationale in-template and in evidence.",
+    "ac3_rendered_csp_and_servant_boundary_evidence": "Added tests/deploy/test_caddy_csp_headers.py and updated deploy/caddy/test_caddy_security_headers.py + services/control-plane/bff/tests/test_caddy_csp_baseline.py; verified all rendered Caddy CSP tests, Servant boundary tests (test_agora_servant_boundary_wp6.py), Agora router/session suites, CI test inventory, and storage manifest checks pass."
+  },
+  "verification": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q deploy/caddy/test_caddy_security_headers.py services/control-plane/bff/tests/test_caddy_csp_baseline.py tests/deploy/test_caddy_csp_headers.py scripts/test_deploy_nonprod_caddy_bootstrap_contract.py services/control-plane/bff/test_security_headers.py services/control-plane/bff/agora/servant/test_servant_status.py services/control-plane/bff/agora/servant/test_servant_research_proposal.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py",
+      "exit_code": 0,
+      "result": "65 passed, 4 skipped (caddy binary not installed on worker host; structural Caddyfile syntax, CSP directive parsing, Firebase 12.16.0 origin assertions, Servant leak tests, and WP-6 boundary suite all passed)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -v services/control-plane/bff/agora/servant/test_servant_status.py services/control-plane/bff/agora/servant/test_servant_research_proposal.py services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_sessions.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py",
+      "exit_code": 0,
+      "result": "76 passed"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_production_release.py -k test_caddy && .venv-pantheon/bin/python3 -m pytest -q tests/deployment/test_staging_release.py -k \"runtime_config or caddy\"",
+      "exit_code": 0,
+      "result": "2 passed (147 deselected) + 2 passed (84 deselected)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "exit_code": 0,
+      "result": "179 passed, 1 skipped"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_agora_servant_clarify.py services/control-plane/bff/tests/test_agora_servant_data_tools.py services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py services/control-plane/bff/tests/test_agora_trader_habit_profile.py",
+      "exit_code": 0,
+      "result": "all 82 tests passed (90 passed total when run alongside test_agora_servant_production_write_owner.py, whose 2 failures are pre-existing inventory-excluded items in docs/operations/ci-test-inventory.json lines 774-775)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "test inventory ok"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-wp6-csp-final.json",
+      "exit_code": 0,
+      "result": "passed=true, failures=[]"
+    },
+    {
+      "command": "bash -n deploy/caddy/sync-caddy.sh && git diff --check",
+      "exit_code": 0,
+      "result": "syntax valid, zero whitespace/diff errors"
+    }
+  ],
+  "runtime_budget": "No recurring jobs, emitters, or persistent writers added or modified (scripts/check_storage_manifest.py passed with 0 failures).",
+  "residual_findings": [
+    {
+      "id": "WP6-RESIDUAL-TURN-WORKER-VENDOR-CODE",
+      "register_class": "RC6",
+      "owner_lane": "servant_owner",
+      "file": "services/control-plane/bff/agora/servant/turn_worker.py:43, tool_turn.py:622",
+      "detail": "OPENCLAW_DEGRADED_CODE='OPENCLAW_UPSTREAM_DEGRADED' is still written into durable degraded turn metadata by turn_worker.py and replayed by router.py _message_event (pinned by services/control-plane/bff/tests/test_agora_servant_sessions.py:588). Outside this task's scoped artifacts; remediate alongside test_agora_servant_sessions.py in a follow-up RC6 servant-worker slice."
+    },
+    {
+      "id": "WP6-RESIDUAL-RESEARCH-PROPOSAL-UPSTREAM-ERROR",
+      "register_class": "RC6",
+      "owner_lane": "servant_owner",
+      "file": "services/control-plane/bff/agora/servant/research_proposal.py:171",
+      "detail": "draft_research_plan forwards raw OpenClawOpsClientError.message into ServantDraftError, which services/control-plane/bff/agora/research/routes/plans.py:127 surfaces as the HTTP error reason. Outside this task's scoped artifacts; sanitize upstream error message and log server-side in a follow-up RC6 servant slice."
+    }
+  ],
+  "not_claimed": [
+    "Live hosted dev/staging/production VM Caddy reload (takes effect on next deploy_nonprod_vm.sh / sync-caddy.sh / staging bootstrap / prod release after merge)",
+    "Live caddy binary validation on this worker host (caddy binary is not installed locally; caddy validate runs on target VMs during deploy and in CI/hosts with caddy installed)"
+  ]
+}
