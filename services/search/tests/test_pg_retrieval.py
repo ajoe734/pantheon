@@ -6,9 +6,12 @@ CJK full-text search, semantic vector retrieval, and hybrid RRF retrieval.
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import unittest
 import uuid
+from unittest.mock import MagicMock, patch
 
 from services.search.filters import SearchAccessContext, SearchFilters
 from services.search.pg_retrieval import (
@@ -281,6 +284,307 @@ class TestPostgresRetrievalBackend(unittest.TestCase):
 
         with self.assertRaises(SearchCapabilityUnavailableError):
             unready_backend.search(query="test fail closed", mode="hybrid", access_context=context)
+
+    @staticmethod
+    def _unit_vector(angle: float) -> list[float]:
+        return [math.cos(angle), math.sin(angle)] + [0.0] * 1022
+
+    @staticmethod
+    def _hnsw_record(
+        *,
+        doc_id: str,
+        tenant_id: str,
+        license_scope: str,
+        embedding: list[float],
+        title: str = "HNSW test document",
+        search_text: str = "deterministic vector fixture",
+    ) -> RetrievalIndexRecord:
+        return RetrievalIndexRecord(
+            id=doc_id,
+            record_kind="knowledge_object",
+            tenant_id=tenant_id,
+            persona_id=None,
+            workspace_id=None,
+            environment_scope=["paper"],
+            access_scope=["public"],
+            license_scope=license_scope,
+            role_scope=[],
+            sensitivity="public",
+            capital_pool_scope=[],
+            source_type="research_paper",
+            asset_class=["crypto"],
+            strategy_id=None,
+            title=title,
+            search_text=search_text,
+            content_ref=f"/docs/{doc_id}",
+            citation_label=f"hnsw:{doc_id}",
+            evidence_bundle_id="bundle-hnsw",
+            evidence_item_id=f"item-{doc_id}",
+            event_time="2026-08-20T00:00:00Z",
+            available_time="2026-08-20T00:00:00Z",
+            relevance_score=0.5,
+            embedding=embedding,
+            metadata={},
+        )
+
+    def _delete_tenant_rows(self, tenant_id: str) -> None:
+        with self.backend._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (tenant_id,))
+                cur.execute("DELETE FROM search_retrieval_index WHERE tenant_id = %s", (tenant_id,))
+            conn.commit()
+
+    def test_semantic_and_hybrid_candidate_plans_use_hnsw_index(self):
+        tenant_id = f"test-hnsw-plan-{uuid.uuid4().hex[:8]}"
+        query_vec = self._unit_vector(0.0)
+        records = [
+            self._hnsw_record(
+                doc_id=f"{tenant_id}-{i}",
+                tenant_id=tenant_id,
+                license_scope="collector_public_web" if i % 2 == 0 else "open",
+                embedding=self._unit_vector(0.05 * (i + 1)),
+            )
+            for i in range(12)
+        ]
+        self.backend.index_documents(records)
+        try:
+            captured: dict[str, str] = {}
+            original = self.backend._get_connection
+
+            def explain_conn(*args, **kwargs):
+                conn = original(*args, **kwargs)
+                real_cursor = conn.cursor
+
+                class _ExplainCursor:
+                    def __init__(self, cur):
+                        self._cur = cur
+
+                    def __enter__(self):
+                        self._cur.__enter__()
+                        return self
+
+                    def __exit__(self, *exc):
+                        return self._cur.__exit__(*exc)
+
+                    def execute(self, sql, params=None):
+                        text = str(sql)
+                        if "raw_sem" in text or "semantic_raw" in text:
+                            # Run EXPLAIN with the exact transaction settings issued by search()
+                            # (no test-only planner overrides).
+                            self._cur.execute("EXPLAIN " + text, params)
+                            captured["plan"] = "\n".join(
+                                str(next(iter(row.values()))) for row in self._cur.fetchall()
+                            )
+                            return None
+                        return self._cur.execute(sql, params)
+
+                    def fetchall(self):
+                        return []
+
+                conn.cursor = lambda *ca, **ck: _ExplainCursor(real_cursor(*ca, **ck))
+                return conn
+
+            context = SearchAccessContext(
+                tenant_id=tenant_id,
+                environment="paper",
+                access_scopes=["public"],
+                license_scopes=["internal", "open", "collector_public_web"],
+            )
+            filters = SearchFilters(source_types=["research_paper"])
+            with patch.object(self.backend.embedding_engine, "embed_query", return_value=query_vec):
+                for mode in ("semantic", "hybrid"):
+                    captured.clear()
+                    with patch.object(self.backend, "_get_connection", side_effect=explain_conn):
+                        self.backend.search(
+                            query="hnsw index scan plan",
+                            mode=mode,
+                            access_context=context,
+                            filters=filters,
+                            limit=5,
+                        )
+                    plan = captured.get("plan", "")
+                    self.assertIn("Index Scan using idx_search_retrieval_embedding", plan, f"{mode} plan:\n{plan}")
+        finally:
+            self._delete_tenant_rows(tenant_id)
+
+    def test_filtered_minority_eligible_query_returns_top_k_in_distance_order(self):
+        tenant_id = f"test-hnsw-minority-{uuid.uuid4().hex[:8]}"
+        prefix = f"hnswmin-{uuid.uuid4().hex[:8]}"
+        query_vec = self._unit_vector(0.0)
+        # 120 ineligible rows strictly closer to query_vec than all 6 eligible rows
+        # (exceeds ef_search=40 and hybrid candidate_limit=60 so iterative scan is required).
+        ineligible = [
+            self._hnsw_record(
+                doc_id=f"{prefix}-ineligible-{i}",
+                tenant_id=tenant_id,
+                license_scope="internal",
+                embedding=self._unit_vector(0.001 * (i + 1)),
+            )
+            for i in range(120)
+        ]
+        eligible = [
+            self._hnsw_record(
+                doc_id=f"{prefix}-open-{j}",
+                tenant_id=tenant_id,
+                license_scope="open",
+                embedding=self._unit_vector(0.40 + 0.10 * j),
+            )
+            for j in range(6)
+        ]
+        self.backend.index_documents(ineligible + eligible)
+        try:
+            context = SearchAccessContext(
+                tenant_id=tenant_id,
+                environment="paper",
+                access_scopes=["public"],
+                license_scopes=["open"],
+            )
+            expected_ids = [f"{prefix}-open-{j}" for j in range(5)]
+            with patch.object(self.backend.embedding_engine, "embed_query", return_value=query_vec):
+                sem_hits = self.backend.search(
+                    query="unmatchedtokenforsemanticordering",
+                    mode="semantic",
+                    access_context=context,
+                    limit=5,
+                )
+                self.assertEqual([h.id for h in sem_hits], expected_ids)
+                sem_scores = [h.component_scores["semantic_cosine_score"] for h in sem_hits]
+                self.assertEqual(sem_scores, sorted(sem_scores, reverse=True))
+                self.assertGreater(sem_scores[0], sem_scores[-1])
+
+                hyb_hits = self.backend.search(
+                    query="unmatchedtokenforhybridordering",
+                    mode="hybrid",
+                    access_context=context,
+                    limit=5,
+                )
+                self.assertEqual([h.id for h in hyb_hits], expected_ids)
+                hyb_scores = [h.component_scores["semantic_score"] for h in hyb_hits]
+                self.assertEqual(hyb_scores, sorted(hyb_scores, reverse=True))
+                self.assertGreater(hyb_scores[0], hyb_scores[-1])
+        finally:
+            self._delete_tenant_rows(tenant_id)
+
+
+class TestSemanticCandidateHnswQueryShape(unittest.TestCase):
+    """Database-free contract tests for semantic candidate HNSW query shape and settings."""
+
+    def _capture_executed(self, mode: str, *, limit: int = 10) -> list[str]:
+        engine = MagicMock(dimension=1024)
+        engine.is_ready.return_value = True
+        engine.embed_query.return_value = [0.0] * 1024
+        backend = PostgresRetrievalBackend(dsn="postgresql://unused", embedding_engine=engine)
+        executed: list[str] = []
+        cur = MagicMock()
+        cur.execute.side_effect = lambda sql, *a, **k: executed.append(str(sql))
+        cur.fetchall.return_value = []
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.cursor.return_value.__enter__.return_value = cur
+        context = SearchAccessContext(
+            tenant_id="tenant-dev",
+            environment="paper",
+            access_scopes=["public"],
+            license_scopes=["internal", "open", "collector_public_web"],
+        )
+        with patch.object(backend, "_get_connection", return_value=conn), patch(
+            "services.search.pg_retrieval._format_lexical_query", return_value="case file evidence"
+        ):
+            backend.search(query="case file evidence", mode=mode, access_context=context, limit=limit)
+        return executed
+
+    @staticmethod
+    def _extract_cte(sql: str, cte_name: str) -> str:
+        match = re.search(rf"\b{cte_name}\s+AS\s*\(", sql)
+        if not match:
+            raise AssertionError(f"CTE {cte_name!r} not found in SQL:\n{sql}")
+        start = match.end()
+        depth = 1
+        idx = start
+        while idx < len(sql) and depth > 0:
+            ch = sql[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            idx += 1
+        if depth != 0:
+            raise AssertionError(f"Unbalanced parentheses in CTE {cte_name!r}")
+        return sql[start : idx - 1]
+
+    def test_semantic_candidate_cte_orders_by_distance_only_and_keeps_post_limit_tiebreaks(self):
+        sem_sql = self._capture_executed("semantic")[-1]
+        raw_sem = self._extract_cte(sem_sql, "raw_sem")
+        order_match = re.search(r"ORDER BY\s+([^\n]+)", raw_sem)
+        self.assertIsNotNone(order_match, raw_sem)
+        self.assertEqual(order_match.group(1).strip(), "(embedding <=> %(query_vector)s::vector) ASC")
+        self.assertIn("ROW_NUMBER() OVER (ORDER BY sem_score DESC, updated_at DESC) AS sem_rank", sem_sql)
+        self.assertIn("ORDER BY sem_score DESC, updated_at DESC;", sem_sql)
+
+        hyb_sql = self._capture_executed("hybrid")[-1]
+        semantic_raw = self._extract_cte(hyb_sql, "semantic_raw")
+        hyb_order_match = re.search(r"ORDER BY\s+([^\n]+)", semantic_raw)
+        self.assertIsNotNone(hyb_order_match, semantic_raw)
+        self.assertEqual(hyb_order_match.group(1).strip(), "(embedding <=> %(query_vector)s::vector) ASC")
+        # Lexical branch and fused post-LIMIT tie-break remain unchanged.
+        lexical_raw = self._extract_cte(hyb_sql, "lexical_raw")
+        self.assertIn("ORDER BY lex_score DESC, updated_at DESC", lexical_raw)
+        self.assertIn("ORDER BY f.raw_rrf DESC, p.updated_at DESC", hyb_sql)
+
+    def test_iterative_scan_settings_issued_in_query_transaction(self):
+        cases = (
+            ("semantic", 10, 40),
+            ("semantic", 75, 75),
+            ("hybrid", 10, 60),
+            ("hybrid", 25, 125),
+            ("hybrid", 500, 1000),
+        )
+        for mode, limit, expected_ef in cases:
+            executed = self._capture_executed(mode, limit=limit)
+            normalized = [" ".join(stmt.lower().split()) for stmt in executed]
+            tenant_idx = next(i for i, s in enumerate(normalized) if "set_config('pantheon.current_tenant'" in s)
+            iter_idx = next(i for i, s in enumerate(normalized) if s == "set local hnsw.iterative_scan = relaxed_order")
+            ef_idx = next(i for i, s in enumerate(normalized) if s == f"set local hnsw.ef_search = {expected_ef}")
+            sort_idx = next(i for i, s in enumerate(normalized) if s == "set local enable_sort = off")
+            jit_idx = next(i for i, s in enumerate(normalized) if s == "set local jit = off")
+            query_idx = len(executed) - 1
+            self.assertLess(tenant_idx, iter_idx)
+            self.assertLess(iter_idx, query_idx)
+            self.assertLess(ef_idx, query_idx)
+            self.assertLess(sort_idx, query_idx)
+            self.assertLess(jit_idx, query_idx)
+
+        for lex_mode in ("keyword", "full_text"):
+            executed = self._capture_executed(lex_mode, limit=10)
+            self.assertFalse(any("hnsw." in stmt.lower() for stmt in executed), lex_mode)
+            self.assertFalse(any("enable_sort" in stmt.lower() for stmt in executed), lex_mode)
+            self.assertIn("ORDER BY lex_score DESC, updated_at DESC", executed[-1])
+
+    def test_semantic_where_clause_filters_unchanged(self):
+        required_predicates = (
+            "is_active = TRUE",
+            "tenant_id = %(tenant_id)s::text",
+            "environment_scope",
+            "access_scope",
+            "license_scope = ANY(%(license_scopes)s::text[])",
+            "entitlement_tags",
+            "persona_id",
+            "workspace_id",
+            "role_scope",
+            "sensitivity = ANY(%(sensitivity)s::text[])",
+            "capital_pool_scope",
+            "source_type = ANY(%(source_types)s::text[])",
+            "asset_class",
+            "strategy_id",
+            "event_time",
+            "available_time",
+            "include_test_origin",
+            "index_test_origin_key",
+        )
+        for mode, cte_name in (("semantic", "raw_sem"), ("hybrid", "semantic_raw")):
+            cte = self._extract_cte(self._capture_executed(mode)[-1], cte_name)
+            for predicate in required_predicates:
+                self.assertIn(predicate, cte, f"{mode}/{cte_name} missing {predicate}")
 
 
 if __name__ == "__main__":

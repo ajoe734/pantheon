@@ -1,0 +1,139 @@
+{
+ "task_id": "SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202",
+ "owner": "Claude",
+ "reviewer": "Codex",
+ "market_data_pre_review": "cb4f6795 pre-reviews services/source_ingestion/{candidate_pool_market_feed,survivorship_attestation}.py and re-measures on hosted after the first serving Root (not done here)",
+ "implementation": {
+  "attestation": "candidate_pool_market_feed._suspension_captures tags each known (session,venue) with no_close_row and suspension_record; survivorship_attestation.attest_survivorship adds suspended.non_traded {sessions:{session:{venue:{ref,no_close_row,suspension_record}}}, status_unknown:{venue:[sessions]}} (schema_version unchanged, evidence_digest unchanged in construction: it already binds every status/suspension partition the field is derived from). attest_daily_bars_window reads captures with include_symbols=True. No new source, fetch, writer or file.",
+  "market": "template_demand_search.market_from_dataset adds non_traded_sessions (non_traded_sessions.v1, canonical symbols) and corporate_action_halts (corporate_action_halts.v1 from read_corporate_actions, chunked <=800 days, 10 s bound). Missing owner block, reader error or timeout = status unknown.",
+  "replay": "vectorbt _screened_artifact_replay: a non-HOLD decision on a session without a bar is unfilled only if the market status lists the symbol (no_close_row / suspension_record) or a half-open [halt_start,resume_date) window covers it; position and holding-bar roll unchanged; each is listed in artifact_bundle.unfilled_decisions and the protocol result unfilled_decisions with explained_by[{input,ref}]. Otherwise the existing 'lacks an execution bar' error (now suffixed with why). Screen eligibility/factors/selection do not read the status.",
+  "windows": "run_replication_backtest_protocol (screened only): IS/OOS and walk-forward cutoffs are governed trading-calendar sessions; each instrument keeps every actual bar inside the window (_slice_prepared_dataset_by_sessions). Non-screened path unchanged."
+ },
+ "data": {
+  "export": "~/pantheon-collector-real-fixtures-20261110/twse_daily_2y_20241111_20261113/twse_daily_2y.json.gz",
+  "sha256": "7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
+  "gaps_found_in_export": {
+   "0050": [
+    "2025-06-11",
+    "2025-06-12",
+    "2025-06-13",
+    "2025-06-16",
+    "2025-06-17"
+   ],
+   "00631L": [
+    "2026-03-25",
+    "2026-03-26",
+    "2026-03-27",
+    "2026-03-30"
+   ],
+   "2317": [
+    "2025-07-30"
+   ],
+   "3665": [
+    "2026-06-10"
+   ]
+  },
+  "committed_cases": "services/research/tests/fixtures/non_traded_sessions/cases.json (made by measure/make_fixture.py; real rows +-16 sessions, 3 peers)"
+ },
+ "local_full_evaluation": {
+  "command": "python3 docs/deployment/evidence/SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202/measure/full_eval_non_traded.py [--control]",
+  "with_status": {
+   "symbols": 62,
+   "sessions": 487,
+   "seconds": 100.33,
+   "baseline_rss_mib": 125.6,
+   "peak_rss_mib": 549.2,
+   "increment_mib": 423.6,
+   "error": null,
+   "protocols": [
+    {
+     "run_id": "",
+     "status": "completed",
+     "backend": "vectorbt_portfolio"
+    },
+    {
+     "run_id": "vbt-real-c8dbca266dca-entry-only",
+     "status": "completed",
+     "backend": "vectorbt_portfolio"
+    }
+   ],
+   "real_backtest_evidence": "Screen adds nothing out of sample after costs: dropped and candidate re-registered as entry-only (screened oos_sharpe improvement 0.0000 does not exceed required 0.0000 over the whole-boundary entry-only run (screened -0.0831 vs control -0.0831))"
+  },
+  "unfilled_decisions": [
+   {
+    "symbol": "0050.TW",
+    "session": "2025-06-11",
+    "action": "BUY",
+    "explained_by": [
+     "corporate_action_halt_window@tw_corporate_action/TWSE:0050:split:2025-06-18#rev1"
+    ]
+   },
+   {
+    "symbol": "0050.TW",
+    "session": "2025-06-12",
+    "action": "SELL",
+    "explained_by": [
+     "corporate_action_halt_window@tw_corporate_action/TWSE:0050:split:2025-06-18#rev1"
+    ]
+   },
+   {
+    "symbol": "0050.TW",
+    "session": "2025-06-13",
+    "action": "SELL",
+    "explained_by": [
+     "corporate_action_halt_window@tw_corporate_action/TWSE:0050:split:2025-06-18#rev1"
+    ]
+   },
+   {
+    "symbol": "0050.TW",
+    "session": "2025-06-16",
+    "action": "SELL",
+    "explained_by": [
+     "corporate_action_halt_window@tw_corporate_action/TWSE:0050:split:2025-06-18#rev1"
+    ]
+   },
+   {
+    "symbol": "0050.TW",
+    "session": "2025-06-17",
+    "action": "SELL",
+    "explained_by": [
+     "corporate_action_halt_window@tw_corporate_action/TWSE:0050:split:2025-06-18#rev1"
+    ]
+   },
+   {
+    "symbol": "3665.TW",
+    "session": "2026-06-10",
+    "action": "BUY",
+    "explained_by": [
+     "suspension_record@TWTAWU 20260601-20260630 row 246"
+    ]
+   }
+  ],
+  "note_no_decision_on_2317_and_00631L": "the recorded screen produced no non-HOLD decision on 2317 2025-07-30 nor 00631L 2026-03-25..30, so nothing was left unfilled there; they are covered by tests/recorded cases with forced decisions",
+  "control_without_status": {
+   "seconds": 13.0,
+   "increment_mib": 311.3,
+   "refusal": "Check failed with error: screen evaluation failed: screen decision for 0050.TW lacks an execution bar on 2025-06-11 and no governed non-trading status is attached to the market"
+  },
+  "admission": "rejected by the existing numeric check ('Screen adds nothing out of sample', screened -0.0831 == control -0.0831), not a protocol error; numerical acceptance is out of scope",
+  "time_and_memory": "with status 100 s = two protocols (screened + entry-only, ~50 s each; one protocol 48.0 s at 58 symbols vs 50.7 s at 62 with gaps) ; peak RSS increment 423.6 MiB (prior evidence 58x487 +404.5..421 MiB; EVALUATION_MEMORY_INCREMENT_BYTES 448 MiB unchanged). Control 13 s because it refuses in the first window."
+ },
+ "attestation_budget": {
+  "memo_bound_estimate": "_memo_size of the new field for 486 sessions x 2 venues: 2.1 MB at 20 no-close symbols per venue-day, 6.6 MB at 100, 23.5 MB at 400 (limit 8 MiB; hosted today 752 KB without the field). Fits up to ~100 per venue-day; the hosted owner re-measure decides (warm<1 s, peak<256 MiB, cold 52.9 s baseline). Build 5-19 ms, deepcopy 18-200 ms.",
+  "hosted_measure": "pending: cb4f6795 after the first serving Root"
+ },
+ "runtime_budget": "no recurring job, emitter, persistent writer or new cache; only the existing bounded attestation memo",
+ "tests": [
+  "services/research/vectorbt/test_adapter.py (unexplained refuses, unknown refuses, three inputs, half-open halt, bar kept, bundle list, paper parity expired_no_price, session-aligned windows, 4 recorded cases)",
+  "services/research/tests/test_template_demand_search.py (market fields, unknown on failure, reader timeout)",
+  "services/source_ingestion/tests/test_survivorship_attestation.py (field, unknown, memo bound, feed tags)"
+ ],
+ "validation": "271 passed (vectorbt adapter, candidate pool parity/registry/portfolio parity, survivorship, feed, corporate-action intake) + 271 passed (research replication, alpha_replication, pool_admission) + 67 template_demand_search passed",
+ "residual_findings": [
+  "Price adjustment across splits and capital changes is out of scope (governed dataset adjustment, same register row). 0050 (4:1 on 2025-06-18) and 00631L (22:1) bars are unadjusted in this evaluation.",
+  "Hosted attestation memo size/warm/peak with the new field must be re-measured by the market-data owner; hosted real non-traded counts per page are unknown locally.",
+  "A halted ETF is explained only by the corporate-action store; any other missing bar without TWTAWU/no-close/halt evidence still refuses (none found in the recorded export beyond the four symbols above).",
+  "run_replication_backtest_protocol's replication gate does not yet echo unfilled_decisions in its details (gate.py out of scope); they are in the protocol result and artifact_bundle.",
+  "Corporate-action reader uses as_of=None (latest observed correction); a point-in-time as_of is not threaded."
+ ]
+}

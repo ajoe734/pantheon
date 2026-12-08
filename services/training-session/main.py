@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import math
@@ -2253,12 +2254,33 @@ def _job_is_claimable(
         return True
 
 
+_PREVIEW_JOBS_MAX_PAGE_SIZE = 200
+
+
+def _encode_preview_jobs_cursor(job: Dict[str, Any]) -> str:
+    raw = json.dumps([str(job.get("requested_at") or ""), str(job.get("job_id") or "")])
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_preview_jobs_cursor(token: str) -> tuple:
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        value = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if isinstance(value, list) and len(value) == 2 and all(isinstance(v, str) for v in value):
+            return (value[0], value[1])
+    except (ValueError, UnicodeError):
+        pass
+    raise HTTPException(status_code=400, detail="invalid page_token")
+
+
 @app.get("/api/training/preview-jobs")
 def list_preview_jobs(
     session_id: Optional[str] = None,
     status: Optional[str] = None,
     limit: int = Query(default=50, ge=1, le=200),
-) -> List[Dict[str, Any]]:
+    page_size: Optional[int] = Query(default=None, ge=1, le=_PREVIEW_JOBS_MAX_PAGE_SIZE),
+    page_token: Optional[str] = Query(default=None, max_length=256),
+) -> Any:
     jobs = _tenant_records(store.list_preview_jobs())
     if session_id:
         jobs = [job for job in jobs if job.get("session_id") == session_id]
@@ -2266,9 +2288,33 @@ def list_preview_jobs(
         now = _trusted_now().astimezone(timezone.utc)
         jobs = [job for job in jobs if _job_is_claimable(job, now)]
     elif status:
-        jobs = [job for job in jobs if str(job.get("status") or "").lower() == status.lower()]
-    jobs.sort(key=lambda job: str(job.get("requested_at") or ""))
-    return jobs[:limit]
+        wanted_statuses = {part.strip().lower() for part in status.split(",") if part.strip()}
+        jobs = [job for job in jobs if str(job.get("status") or "").lower() in wanted_statuses]
+    if page_size is None and page_token is None:
+        # Legacy shape: bare list, oldest first, first ``limit`` rows.
+        jobs.sort(key=lambda job: str(job.get("requested_at") or ""))
+        return jobs[:limit]
+    # Bounded owner envelope: newest first, keyset cursor so rows inserted
+    # between page reads never repeat or skip an already-visible row.
+    def sort_key(job: Dict[str, Any]) -> tuple:
+        return (str(job.get("requested_at") or ""), str(job.get("job_id") or ""))
+
+    jobs.sort(key=sort_key, reverse=True)
+    total = len(jobs)
+    size = page_size or _PREVIEW_JOBS_MAX_PAGE_SIZE
+    if page_token:
+        cursor = _decode_preview_jobs_cursor(page_token)
+        jobs = [job for job in jobs if sort_key(job) < cursor]
+    page = jobs[:size]
+    has_more = len(jobs) > size
+    return {
+        "jobs": page,
+        "page_info": {
+            "total": total,
+            "page_size": size,
+            "next_page_token": _encode_preview_jobs_cursor(page[-1]) if has_more and page else None,
+        },
+    }
 
 
 @app.get("/api/training/preview-jobs/{job_id}")

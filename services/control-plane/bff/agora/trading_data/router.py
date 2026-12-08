@@ -18,9 +18,17 @@ def create_trading_data_router(
     bff_error: Callable[..., HTTPException],
     utc_now: Callable[[], str],
     service: Optional[TradingDataService] = None,
+    trading_room_store: Optional[Any] = None,
+    research_store: Optional[Any] = None,
+    factor_rule_provider: Optional[Any] = None,
+    factor_dataset_provider: Optional[Any] = None,
 ) -> APIRouter:
     router = APIRouter(tags=["agora-trading-data"])
-    data_service = service or TradingDataService()
+    data_service = service or TradingDataService(
+        trading_room_store=trading_room_store, research_store=research_store,
+        factor_rule_provider=factor_rule_provider,
+        factor_dataset_provider=factor_dataset_provider,
+    )
 
     @router.post("/bff/agora/trading-data/query")
     def query_trading_data(

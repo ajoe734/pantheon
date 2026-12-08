@@ -290,6 +290,10 @@ services:
       PANTHEON_TELEMETRY_SERVICE_TOKEN_FILE: ${CONSULTATION_TELEMETRY_READ_TOKEN_FILE:-/run/pantheon-principals/CONSULTATION_TELEMETRY_READ_TOKEN}
       PANTHEON_SEARCH_API_URL: http://search-svc:8098
       PANTHEON_SEARCH_SERVICE_TOKEN: ${PANTHEON_SEARCH_SERVICE_TOKEN:-}
+      # Meeting case-file Search reader: the persona_cycle_controller principal (with the dev collector research
+      # grant claims) from the rotating file; wins over the env value above, which is no longer the live path.
+      PERSONA_SEARCH_SERVICE_TOKEN_FILE: ${PERSONA_SEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/PERSONA_SEARCH_SERVICE_TOKEN}
+      PANTHEON_SEARCH_SERVICE_TOKEN_FILE: ${PERSONA_SEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/PERSONA_SEARCH_SERVICE_TOKEN}
       # Issued consultation-svc memory READ principal (consultation_session: retrieve only). Reads present this
       # credential and send the matching actor id/roles; the write principal above stays write-only.
       PANTHEON_MEMORY_ACTOR_ID: ${PANTHEON_MEMORY_ACTOR_ID:-}
@@ -997,7 +1001,7 @@ services:
 
   research-orchestrator-svc:
     profiles: ["research", "root"]
-    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-1024m}
+    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-1536m}
     build:
       context: .
       dockerfile: services/research/Dockerfile
@@ -2773,6 +2777,11 @@ services:
       PORT: "8093"
       EVOLUTION_DATA_DIR: /data/evolution
       INCIDENT_DATA_DIR: /data/incidents
+      # Verify bound proposal attribution through the existing Capital GET reader.
+      # Delivered on Evolution's own read-only principal volume, without scheduler writes.
+      AUTO_CONSUMER_CAPITAL_URL: ${AUTO_CONSUMER_CAPITAL_URL:-http://capital:8092}
+      AUTO_CONSUMER_CAPITAL_TOKEN: ${AUTO_CONSUMER_CAPITAL_TOKEN:-}
+      AUTO_CONSUMER_CAPITAL_TOKEN_FILE: ${AUTO_CONSUMER_CAPITAL_TOKEN_FILE:-/run/pantheon-principals/AUTO_CONSUMER_CAPITAL_TOKEN}
       EVOLUTION_GOVERNANCE_BASE_URL: ${EVOLUTION_GOVERNANCE_BASE_URL:-http://governance:8082}
       EVOLUTION_GOVERNANCE_SERVICE_TOKEN: ${EVOLUTION_GOVERNANCE_SERVICE_TOKEN:-}
       EVOLUTION_GOVERNANCE_SERVICE_TOKEN_FILE: ${EVOLUTION_GOVERNANCE_SERVICE_TOKEN_FILE:-}

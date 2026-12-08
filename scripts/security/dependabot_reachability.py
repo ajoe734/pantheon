@@ -155,6 +155,21 @@ def render_markdown(results: Iterable[AlertResult]) -> str:
     return "\n".join(rows)
 
 
+def flatten_alert_pages(payload: Any) -> list[dict[str, Any]]:
+    """Accept a flat alert array or `gh api --paginate --slurp` (array of page arrays)."""
+    if not isinstance(payload, list):
+        raise SystemExit("Dependabot alerts JSON must be an array")
+    alerts: list[dict[str, Any]] = []
+    for item in payload:
+        if isinstance(item, list):
+            alerts.extend(entry for entry in item if isinstance(entry, dict))
+        elif isinstance(item, dict):
+            alerts.append(item)
+        else:
+            raise SystemExit("Dependabot alerts JSON contains a non-object entry")
+    return alerts
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--alerts-json", type=Path, required=True)
@@ -172,8 +187,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     payload = json.loads(args.alerts_json.read_text(encoding="utf-8"))
-    if not isinstance(payload, list):
-        raise SystemExit("Dependabot alerts JSON must be an array")
+    payload = flatten_alert_pages(payload)
+    print(f"Alerts evaluated (all pages): {len(payload)}\n")
     fail_severities = {value.lower() for value in args.fail_on} or {"critical", "high"}
     results = reconcile_alerts(payload, args.repo_root.resolve(), fail_severities)
     print(render_markdown(results))
