@@ -182,10 +182,20 @@ def _default_http_get(url: str) -> Tuple[bool, Any]:
         return False, None
     try:
         tenant_id = bound_tenant({}, tenant_id=selected_tenant.get(), auth_token=caller_token)
+        # The research worker gateway authenticates internal callers with its own service token
+        # (fail-closed) and takes the tenant from the verified BFF binding; the end-user token
+        # is never valid there.
+        upstream_token = caller_token
+        if "/api/research-worker-gateway/" in url:
+            service_token = (os.getenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN") or "").strip()
+            if not service_token:
+                log.warning("job source GET %s failed: gateway service token not configured", url)
+                return False, None
+            upstream_token = service_token
         _, _, body = http_request_json_with_headers(
             url,
             method="GET",
-            auth_token=caller_token,
+            auth_token=upstream_token,
             tenant_id=tenant_id,
             timeout=_timeout_seconds(),
         )

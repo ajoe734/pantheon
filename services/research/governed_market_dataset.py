@@ -333,6 +333,33 @@ def verify_snapshot(snapshot_id: str, root: str | Path | None = None, *, policy:
     return digests[-1][0] == end and _snapshot_id(digests, policy) == snapshot_id
 
 
+def _manifest_digest_of(entries: Sequence[Sequence[Any]]) -> str:
+    return "sha256:" + hashlib.sha256(json.dumps(list(entries), separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def snapshot_manifest_digest(snapshot_id: str, root: str | Path | None = None, *, policy: MarketPolicy | None = None,
+                             env: Mapping[str, str] | None = None) -> str | None:
+    """Owner-side manifest digest of a snapshot, or ``None`` when the id does not re-derive.
+
+    Consumers (e.g. the research worker gateway) use this to check a caller-supplied
+    ``dataset_manifest_digest`` against the Source owner instead of trusting it.
+    """
+    from services.source_ingestion.daily_bars_store import read_daily_bars_day_provenance  # local: optional dependency
+
+    if not verify_snapshot(snapshot_id, root, policy=policy, env=env):
+        return None
+    active = policy or MarketPolicy()
+    resolved = Path(root) if root is not None else store_root(env)
+    reader = _reader(resolved)
+    end = "-".join(str(snapshot_id).split("-")[1:4])
+    _, digests = _window_manifests(reader, end, active)
+    entries = []
+    for day, _d in digests:
+        prov = read_daily_bars_day_provenance(resolved, day, manifest=reader._manifest(day))
+        entries.append([day, int(prov["generation"]), prov["content_digest"]])
+    return _manifest_digest_of(entries)
+
+
 def _iso(value: Any) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if isinstance(value, datetime) else None
 
@@ -959,10 +986,7 @@ def read_governed_market_snapshot(
             if prov["survivorship_verified"]:
                 survivorship_days_verified += 1
 
-        manifest_digest_hex = hashlib.sha256(
-            json.dumps(manifest_entries, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        manifest_digest = f"sha256:{manifest_digest_hex}"
+        manifest_digest = _manifest_digest_of(manifest_entries)
         gen_vector_hex = hashlib.sha256(
             json.dumps([[d, g] for d, g, _ in manifest_entries], separators=(",", ":")).encode("utf-8")
         ).hexdigest()[:12]

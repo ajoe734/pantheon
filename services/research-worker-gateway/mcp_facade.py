@@ -44,6 +44,9 @@ MAX_PRICE_SERIES = 20
 MAX_FACTOR_SERIES = 10
 MIN_OBSERVATIONS = 10
 MAX_OBSERVATIONS = 2000
+# markov_switching: the model needs >=100 obs and its per-session output must stay under the 256 KiB worker output cap.
+MARKOV_MIN_OBSERVATIONS = 100
+MARKOV_MAX_OBSERVATIONS = 250
 
 DEFERRED_WORKER_TOOL_MAP: Dict[str, str] = {
     "qlib": "qlib",
@@ -420,6 +423,15 @@ def validate_diagnostics_arguments(arguments: Mapping[str, Any]) -> Dict[str, An
     lengths = {len(vals) for vals in (*price_series.values(), *factor_series.values())}
     if len(lengths) != 1:
         raise McpFacadeRefusal(422, "invalid_parameters", "all price_series and factor_series must have equal length")
+
+    if "markov_switching" in analysis_paths:
+        n_obs = next(iter(lengths))
+        if n_obs < MARKOV_MIN_OBSERVATIONS or n_obs > MARKOV_MAX_OBSERVATIONS:
+            raise McpFacadeRefusal(
+                422,
+                "invalid_parameters",
+                f"markov_switching requires {MARKOV_MIN_OBSERVATIONS}..{MARKOV_MAX_OBSERVATIONS} observations; got {n_obs}",
+            )
 
     raw_seed = arguments.get("seed", 0)
     if isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or raw_seed < 0 or raw_seed > 2_147_483_647:
