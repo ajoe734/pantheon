@@ -1277,3 +1277,159 @@ def test_r3_p1a_structured_action_filter_retry_timeout_alignment_and_manifest_tr
     assert manifest["owner"] == "Antigravity"
     assert manifest["reviewer"] == "Antigravity2"
     assert "Antigravity2" in manifest["review_independence_note"]
+
+
+def test_r4_p1a_tenant_cap_isolation_cross_cycle_dedup_and_real_terminal_transitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC3 (R4 P1-A): Per-tenant cap isolates tenants, cross-cycle dedup prevents duplicate open Governance rows,
+    and real terminal transitions (declined/rejected/expired/revoked) + 30d expiry work end-to-end."""
+    from services.foundation.reliable_delivery import AtomicJsonRecordStore
+
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", PERSONA_SECRET)
+    owner, cap_owner, _, _, _ = _make_persona_and_snapshot(tmp_path)
+    owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="persona-tenant-b",
+            name="Tenant B Persona",
+            mandate="TW equity",
+            tenant_id=TENANT_B,
+        )
+    )
+    raw_tb = owner._records.get("persona-tenant-b")
+    assert owner._records.compare_and_set("persona-tenant-b", raw_tb, {**raw_tb, "lifecycle_state": "paper_owner"})[0]
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            snapshot_id="snap-tenant-b-1",
+            persona_id="persona-tenant-b",
+            actor_id="owner-actor",
+            generated_at="2026-12-08T00:00:00Z",
+            effective_tools=["persona_capability_snapshot"],
+            effective_skills=[],
+            capabilities=["research_read"],
+            restrictions=[],
+            source_refs=["persona-svc:snap-tenant-b-1"],
+            metadata={
+                "tenant_id": TENANT_B,
+                "run_purpose": "daily_cycle",
+                "profile_revision": PROFILE_REV,
+                "access_status": "active",
+            },
+        )
+    )
+
+    gov_calls: list[dict[str, Any]] = []
+    now_box = [datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)]
+
+    def _gov(payload: dict[str, Any]) -> dict[str, Any]:
+        gov_calls.append(payload)
+        return {
+            "decision_id": payload["decision_id"],
+            "tenant_id": payload["tenant_id"],
+            "target_type": payload["target_type"],
+            "target_id": payload["target_id"],
+            "target_version": payload["target_version"],
+            "persona_id": payload["persona_id"],
+            "proposal_content_digest": payload["proposal_content_digest"],
+            "decision_state": "proposed",
+        }
+
+    records = AtomicJsonRecordStore(tmp_path / "tcr-r4.json")
+    tcr_owner = PersistentToolCapabilityRequestOwner(
+        records,
+        owner,
+        capability_owner=cap_owner,
+        governance_sender=_gov,
+        now=lambda: now_box[0],
+        max_per_persona=10,
+        max_per_tenant=2,
+        max_total=10,
+    )
+    client = TestClient(create_app(owner=owner, capability_owner=cap_owner, tool_capability_request_owner=tcr_owner))
+
+    # 1. Cross-cycle dedup: same normalized capability gap across DIFFERENT Idempotency-Key / packet_id / run_ref
+    #    reuses the existing open request with 0 extra Governance rows!
+    r1 = client.post(
+        f"/api/personas/{PERSONA_ID}/tool-capability-requests",
+        headers=_persona_headers(tenant=TENANT_A, idempotency_key="r4-cycle-1"),
+        json=_valid_create_body(request_overrides={"requested_operation": "broker_branch_net_flow"}),
+    )
+    assert r1.status_code == 201, r1.text
+    req1_id = r1.json()["request_id"]
+    assert len(gov_calls) == 1
+
+    r1_dup = client.post(
+        f"/api/personas/{PERSONA_ID}/tool-capability-requests",
+        headers=_persona_headers(tenant=TENANT_A, idempotency_key="r4-cycle-2"),
+        json={
+            **_valid_create_body(request_overrides={"requested_operation": "broker_branch_net_flow"}),
+            "packet_id": "pkt-day-2",
+            "run_ref": "run-day-2",
+        },
+    )
+    assert r1_dup.status_code == 200, r1_dup.text
+    assert r1_dup.json()["request_id"] == req1_id
+    assert r1_dup.json().get("deduplicated_existing") is True or r1_dup.json().get("idempotent_replay") is True
+    assert len(gov_calls) == 1  # Zero duplicate Governance rows!
+
+    # 2. Per-tenant cap isolation: fill tenant-a to cap=2 -> 3rd distinct op fails 429 tenant_cap_reached,
+    #    while tenant-b still submits cleanly!
+    r2 = client.post(
+        f"/api/personas/{PERSONA_ID}/tool-capability-requests",
+        headers=_persona_headers(tenant=TENANT_A, idempotency_key="r4-op-2"),
+        json=_valid_create_body(request_overrides={"requested_operation": "order_book_imbalance_read"}),
+    )
+    assert r2.status_code == 201, r2.text
+    req2_id = r2.json()["request_id"]
+
+    r3_capped = client.post(
+        f"/api/personas/{PERSONA_ID}/tool-capability-requests",
+        headers=_persona_headers(tenant=TENANT_A, idempotency_key="r4-op-3"),
+        json=_valid_create_body(request_overrides={"requested_operation": "capital_flows_daily_read"}),
+    )
+    assert r3_capped.status_code == 429
+    assert r3_capped.json()["detail"]["reason"] == "tool_capability_request_tenant_cap_reached"
+
+    rb = client.post(
+        "/api/personas/persona-tenant-b/tool-capability-requests",
+        headers=_persona_headers(tenant=TENANT_B, idempotency_key="r4-tb-1"),
+        json=_valid_create_body(snapshot_id="snap-tenant-b-1", request_overrides={"requested_operation": "capital_flows_daily_read"}),
+    )
+    assert rb.status_code == 201, rb.text
+
+    # 3. Real terminal status transitions via HTTP route + reconcile_terminal_statuses + 30d expiry!
+    decline = client.post(
+        f"/api/personas/{PERSONA_ID}/tool-capability-requests/{req1_id}/status",
+        headers=_persona_headers(tenant=TENANT_A),
+        json={"status": "declined", "reason": "not needed after P0-C v3"},
+    )
+    assert decline.status_code == 200, decline.text
+    assert decline.json()["status"] == "declined"
+
+    # Reconcile Governance rejected status on req2_id -> sets real terminal status='rejected'.
+    rec_out = tcr_owner.reconcile_terminal_statuses(
+        persona_id=PERSONA_ID,
+        tenant_id=TENANT_A,
+        governance_reader=lambda did: {"decision_id": did, "decision_state": "rejected"},
+    )
+    assert rec_out["transitioned"] == {req2_id: "rejected"}
+    assert tcr_owner.get(persona_id=PERSONA_ID, tenant_id=TENANT_A, request_id=req2_id)["status"] == "rejected"
+
+    # Advance 31 days -> tenant-b open request expires via expire_overdue_requests!
+    now_box[0] = now_box[0] + timedelta(days=31)
+    exp_ids = tcr_owner.expire_overdue_requests(tenant_id=TENANT_B)
+    assert exp_ids == [rb.json()["request_id"]]
+    assert tcr_owner.get(persona_id="persona-tenant-b", tenant_id=TENANT_B, request_id=rb.json()["request_id"])["status"] == "expired"
+
+    # Advance past 90-day terminal retention -> tenant-a terminal rows prune and allow a fresh submission!
+    now_box[0] = now_box[0] + timedelta(days=95)
+    r_after_prune = client.post(
+        f"/api/personas/{PERSONA_ID}/tool-capability-requests",
+        headers=_persona_headers(tenant=TENANT_A, idempotency_key="r4-after-prune"),
+        json=_valid_create_body(request_overrides={"requested_operation": "broker_branch_net_flow"}),
+    )
+    assert r_after_prune.status_code == 201, r_after_prune.text
+    assert records.get(req1_id) is None and records.get(req2_id) is None
+

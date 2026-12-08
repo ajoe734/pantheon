@@ -1060,3 +1060,166 @@ def test_p1b_governed_tool_profile_sync_and_verified_readback(tmp_path, monkeypa
             runner=runner,
             soul_writer=lambda *_: None,
         )
+
+
+def test_r1_p0c_default_v3_activation_for_dev_cohort_rollback_and_p1b_grant_preservation(tmp_path, monkeypatch):
+    """AC1+AC2: Dev cohort activates v3 by default, rolls back via single flag, and daily ensure preserves P1-B grants."""
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", raising=False)
+
+    state: Dict[str, Any] = {"agents": [{"id": "main"}]}
+    gateway_model = {"primary": "gw-a/one", "fallbacks": ["gw-b/two"]}
+    gateway_models = {
+        "gw-a/one": {"agentRuntime": {"id": "openclaw"}},
+        "gw-b/two": {"agentRuntime": {"id": "openclaw"}},
+    }
+
+    def runner(args: List[str]):
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:3] == ["openclaw", "agents", "add"]:
+            aid = args[3]
+            if not any(a.get("id") == aid for a in state["agents"]):
+                state["agents"].append({"id": aid, "model": "gw-a/one"})
+            return _cp("{}")
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return _cp(json.dumps(gateway_model))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.models"]:
+            return _cp(json.dumps(gateway_models))
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            state["agents"] = json.loads(args[4])
+            return _cp("{}")
+        return _cp("{}")
+
+    cohort_personas = [
+        {"persona_id": pid, "name": f"Cohort {i}", "mandate": "TW equity"}
+        for i, pid in enumerate(sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS, 1)
+    ]
+    non_cohort = {"persona_id": "persona-other-v2", "name": "Other", "mandate": "TW equity"}
+
+    # 1. Default activation (no env flags): all 3 dev cohort personas get v3 + read_action_evidence_segment; non-cohort stays v2.
+    report = sync.sync_persona_agents(
+        [*cohort_personas, non_cohort],
+        runner=runner,
+        soul_writer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    assert not report.failed, report.failed
+    by_id = {a["id"]: a for a in state["agents"]}
+    for pid in sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS:
+        entry = by_id[pid]
+        assert entry["profile_revision"].startswith(f"{sync.PERSONA_NATIVE_TOOL_PROFILE_REVISION}:")
+        assert set(sync.NATIVE_TOOL_SEARCH_TOOLS) <= set(entry["tools"]["allow"])
+        assert set(sync.NATIVE_SUBAGENT_TOOLS) <= set(entry["tools"]["allow"])
+        assert sync.PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL in entry["tools"]["allow"]
+        assert entry["tools"]["toolSearch"] == {"mode": "tools"}
+    assert by_id["persona-other-v2"]["profile_revision"].startswith(f"{sync.PERSONA_TOOL_PROFILE_REVISION}:")
+    assert "tool_search" not in by_id["persona-other-v2"]["tools"]["allow"]
+
+    # 2. Single rollback switch reverts cohort back to v2 at next ensure.
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    rb_report = sync.sync_persona_agents(
+        cohort_personas,
+        runner=runner,
+        soul_writer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    assert not rb_report.failed, rb_report.failed
+    by_id_rb = {a["id"]: a for a in state["agents"]}
+    for pid in sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS:
+        entry = by_id_rb[pid]
+        assert entry["profile_revision"].startswith(f"{sync.PERSONA_TOOL_PROFILE_REVISION}:")
+        assert "tool_search" not in entry["tools"]["allow"]
+        assert sync.PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in entry["tools"]["allow"]
+        assert "toolSearch" not in entry["tools"]
+
+    # 3. AC2: P1-B grant synced to Gateway MUST survive subsequent ordinary daily ensure!
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    granted_profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["market_data_get_snapshot"])
+    rev_id = "ptp-persona-other-v2-r2:112233445566"
+    grants = {"market_data_get_snapshot": {"governance_decision_id": "toolcap-md-1", "tool_version": "1.0.0"}}
+    receipt = sync.sync_and_verify_persona_tool_profile(
+        non_cohort,
+        tool_profile=granted_profile,
+        expected_revision=rev_id,
+        tenant_id="tenant-alpha",
+        tool_grants=grants,
+        runner=runner,
+        soul_writer=lambda *_: None,
+    )
+    assert receipt["verified"] is True
+    # Run ordinary daily ensure (exact call made by adapter /agents/persona/ensure before every turn).
+    ensure_report = sync.sync_persona_agents(
+        [non_cohort],
+        runner=runner,
+        soul_writer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    assert not ensure_report.failed, ensure_report.failed
+    after_ensure = next(a for a in state["agents"] if a["id"] == "persona-other-v2")
+    assert "market_data_get_snapshot" in after_ensure["tools"]["allow"]
+    assert "sessions_spawn" not in after_ensure["tools"]["allow"]
+    assert "tool_search" not in after_ensure["tools"]["allow"]
+    assert after_ensure["profile_revision"] == rev_id
+    assert after_ensure["pantheon_tool_grants"] == grants
+
+    # 3b. Single native grant (tool_search only) on a v2 persona MUST preserve tool_search WITHOUT widening to sessions_spawn!
+    single_native_profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search"])
+    rev_single = "ptp-persona-other-v2-r2b:223344556677"
+    grants_single = {"tool_search": {"governance_decision_id": "toolcap-ts-1", "tool_version": "2026.7.1"}}
+    sync.sync_and_verify_persona_tool_profile(
+        non_cohort,
+        tool_profile=single_native_profile,
+        expected_revision=rev_single,
+        tenant_id="tenant-alpha",
+        tool_grants=grants_single,
+        runner=runner,
+        soul_writer=lambda *_: None,
+    )
+    non_cohort_with_state = {
+        **non_cohort,
+        "metadata": {
+            "tool_profile_state": {
+                "active_revision": rev_single,
+                "revisions": [
+                    {"revision_id": "persona-tool-profile-v2:base", "revision_number": 1, "state": "superseded", "allowed_tools": list(sync.PERSONA_AGENT_TOOL_PROFILE["allow"]), "active_grants": {}},
+                    {"revision_id": rev_single, "revision_number": 2, "state": "effective", "allowed_tools": [*sync.PERSONA_AGENT_TOOL_PROFILE["allow"], "tool_search"], "active_grants": grants_single},
+                ],
+                "revoked_decisions": {},
+            }
+        },
+    }
+    sync.sync_persona_agents(
+        [non_cohort_with_state],
+        runner=runner,
+        soul_writer=lambda *_: None,
+        runtime_policy=sync.persona_agent_runtime_policy(),
+    )
+    after_single = next(a for a in state["agents"] if a["id"] == "persona-other-v2")
+    assert "tool_search" in after_single["tools"]["allow"]
+    assert "sessions_spawn" not in after_single["tools"]["allow"]
+    assert "tool_call" not in after_single["tools"]["allow"]
+    assert sync.PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in after_single["tools"]["allow"]
+    assert after_single["profile_revision"] == rev_single
+
+    # 4. Authoritative P1-B revocation sync (explicit empty grants + new revision) removes the grant cleanly.
+    revoked_profile = sync.build_governed_persona_tool_profile(extra_granted_tools=[])
+    rev_revoked = "ptp-persona-other-v2-r3:aabbccddeeff"
+    rev_receipt = sync.sync_and_verify_persona_tool_profile(
+        non_cohort,
+        tool_profile=revoked_profile,
+        expected_revision=rev_revoked,
+        tenant_id="tenant-alpha",
+        tool_grants={},
+        runner=runner,
+        soul_writer=lambda *_: None,
+    )
+    assert rev_receipt["verified"] is True
+    after_revoke = next(a for a in state["agents"] if a["id"] == "persona-other-v2")
+    assert "market_data_get_snapshot" not in after_revoke["tools"]["allow"]
+    assert after_revoke["profile_revision"] == rev_revoked
+    assert after_revoke["pantheon_tool_grants"] == {}
+

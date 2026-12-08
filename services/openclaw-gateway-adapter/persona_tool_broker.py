@@ -51,12 +51,14 @@ from integrations.openclaw.persona_agent_sync import (
     NATIVE_PERSONA_GOVERNED_TOOLS,
     NATIVE_SUBAGENT_TOOLS,
     NATIVE_TOOL_SEARCH_TOOLS,
+    PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL,
     PERSONA_AGENT_TOOL_PROFILE,
     PERSONA_BROKERED_TOOLS,
     PERSONA_CAPABILITY_SNAPSHOT_TOOL,
     PERSONA_MEMORY_RECALL_TOOL,
     PERSONA_MENTAL_MODEL_READ_TOOL,
     PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+    PERSONA_PLUGIN_BROKERED_TOOLS,
     PERSONA_PROPOSAL_TOOL,
     PERSONA_RESEARCH_CHILD_ALLOWED_TOOLS,
     PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
@@ -107,6 +109,23 @@ MAX_CHILD_DEPTH = 1
 MAX_CONCURRENT_CHILDREN_PER_RUN = 2
 DEFAULT_CHILD_MAX_CALLS = 8
 DEFAULT_CHILD_MAX_DEADLINE_SECONDS = 300
+MAX_CHILD_DELEGATION_EVENTS = 2000
+CHILD_DELEGATION_TTL_SECONDS = 7 * 86400
+ACTION_EVIDENCE_SEGMENT_MAX_BYTES = 1200
+_ACTION_EVIDENCE_FORBIDDEN_PARAM_KEYS = frozenset({
+    "tenant_id",
+    "persona_id",
+    "actor_id",
+    "actor_roles",
+    "session_key",
+    "run_id",
+    "endpoint",
+    "url",
+    "server_url",
+    "token",
+    "credential",
+    "secret",
+})
 _CHILD_DELEGATION_MARKER = "_child_delegation"
 _CHILD_ANNOUNCE_MARKER = "_child_announce"
 _CHILD_REVOKE_MARKER = "_child_revoke"
@@ -648,6 +667,7 @@ DEFAULT_RUN_LIMITS = {
     PERSONA_MEMORY_RECALL_TOOL: 12,
     PERSONA_MENTAL_MODEL_READ_TOOL: 4,
     PERSONA_CAPABILITY_SNAPSHOT_TOOL: 8,
+    PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL: 12,
     PERSONA_PROPOSAL_TOOL: 20,
     PERSONA_MARKET_DATA_SNAPSHOT_TOOL: 10,
     PERSONA_QUANT_DIAGNOSTICS_TOOL: 6,
@@ -715,6 +735,14 @@ _BUILTIN_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
         "data_scope": "session_bound_capability_projection",
         "side_effects": "read_only",
         "schema_ref": "schema:pantheon-persona-tools:persona_capability_snapshot",
+    },
+    PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL: {
+        "applicable_questions": "Read the next bounded UTF-8 slice of a truncated Research ticket note or artifact attached to your own meeting action (when excerpt_truncated=true with continuation_hint).",
+        "input_type": "object{ticket_id:string,kind?:research_note|research_artifact,artifact_id:string,checksum?:string,expected_revision?:int,offset_bytes?:int,max_bytes?:int(1..1200)}",
+        "output_type": "object{ticket_id:string,revision:int,kind:string,artifact_id:string,checksum:string,excerpt:string,excerpt_truncated?:bool,continuation_hint?:object}",
+        "data_scope": "persona_own_meeting_action_evidence",
+        "side_effects": "read_only",
+        "schema_ref": "schema:pantheon-persona-tools:read_action_evidence_segment",
     },
     PERSONA_PROPOSAL_TOOL: {
         "applicable_questions": "Record one daily-cycle proposal for owner review; never applies actions or places orders.",
@@ -1072,6 +1100,16 @@ class ResearchWorkerCallError(Exception):
         self.extra = dict(extra) if isinstance(extra, Mapping) else {}
 
 
+class ActionEvidenceCallError(Exception):
+    """Persona owner refused or could not serve a read_action_evidence_segment slice."""
+
+    def __init__(self, status_code: int, reason: str, message: str = "") -> None:
+        super().__init__(message or reason)
+        self.status_code = status_code
+        self.reason = reason
+        self.message = message or reason
+
+
 class BrokerRefusal(Exception):
     def __init__(
         self,
@@ -1104,6 +1142,21 @@ ResearchWorkerCall = Callable[..., Dict[str, Any]]
 ResearchBacktestCall = Callable[..., Dict[str, Any]]
 # pricing_analytics_call(**kwargs) -> governed QuantLib result dict; raises ResearchWorkerCallError / PersonaResearchWorkflowError.
 PricingAnalyticsCall = Callable[..., Dict[str, Any]]
+# action_evidence_get(persona_id, *, tenant_id, ticket_id, kind, artifact_id, ...) -> JSON slice; raises ActionEvidenceCallError.
+ActionEvidenceGet = Callable[..., Dict[str, Any]]
+
+
+class _ActionEvidenceSegmentInput(BaseModel):
+    """Read-only continuation read of a Research ticket note/artifact attached to this persona."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ticket_id: str = Field(min_length=1, max_length=160, pattern=r"\S")
+    kind: str = Field(default="research_note", pattern=r"^(research_note|research_artifact)$")
+    artifact_id: str = Field(min_length=1, max_length=200, pattern=r"\S")
+    checksum: Optional[str] = Field(default=None, max_length=128)
+    expected_revision: Optional[int] = Field(default=None, ge=0)
+    offset_bytes: int = Field(default=0, ge=0, le=10_000_000)
+    max_bytes: int = Field(default=ACTION_EVIDENCE_SEGMENT_MAX_BYTES, ge=1, le=ACTION_EVIDENCE_SEGMENT_MAX_BYTES)
 
 
 class _ProposalInput(CycleProposal):
@@ -1270,6 +1323,20 @@ class _Store:
                     tool TEXT NOT NULL, run_id TEXT NOT NULL, at REAL NOT NULL,
                     runtime_meta TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(agent_id, session_key, tool_call_id));
+                CREATE TABLE IF NOT EXISTS child_delegations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    parent_run_ref TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    persona_id TEXT NOT NULL,
+                    case_ref TEXT NOT NULL,
+                    child_run_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    at TEXT NOT NULL,
+                    expires_at REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS child_delegations_case ON child_delegations(tenant_id, persona_id, case_ref);
+                CREATE INDEX IF NOT EXISTS child_delegations_parent ON child_delegations(parent_run_ref);
                 """
             )
             call_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(calls)").fetchall()}
@@ -1366,6 +1433,15 @@ class _Store:
         self._delete_runs_locked(over_refs)
         self._db.execute("DELETE FROM calls WHERE run_ref NOT IN (SELECT run_ref FROM runs)")
         cap_evicted = self._evict_oldest_runs_for_calls_cap_locked(target_calls=self._max_calls)
+        # Durable child_delegations survive 1h run TTL and prune strictly on 7d TTL + MAX_CHILD_DELEGATION_EVENTS cap.
+        self._db.execute("DELETE FROM child_delegations WHERE expires_at<=?", (now,))
+        self._db.execute(
+            "DELETE FROM child_delegations WHERE id IN ("
+            "  SELECT id FROM child_delegations ORDER BY expires_at ASC, id ASC "
+            "  LIMIT max(0, (SELECT count(*) FROM child_delegations) - ?)"
+            ")",
+            (MAX_CHILD_DELEGATION_EVENTS,),
+        )
         return len(expired_refs) + len(over_refs) + cap_evicted
 
     def prune_expired(self, now: float) -> int:
@@ -1621,21 +1697,107 @@ class _Store:
             row = self._db.execute("SELECT * FROM runs WHERE run_ref=?", (run_ref,)).fetchone()
         return dict(row) if row is not None else None
 
-    def list_child_events_for_run(self, run_ref: str) -> List[Dict[str, Any]]:
+    def count_calls_for_run(self, run_ref: str) -> int:
         with self._lock:
-            rows = self._db.execute(
+            row = self._db.execute(
+                "SELECT COUNT(*) FROM calls WHERE run_ref=? AND tool NOT IN (?,?,?,?,?)",
+                (
+                    run_ref,
+                    _CHILD_DELEGATION_MARKER,
+                    _CHILD_ANNOUNCE_MARKER,
+                    _CHILD_REVOKE_MARKER,
+                    _REVOKED_RESULT_QUARANTINE_MARKER,
+                    _CHILD_RESULT_QUARANTINE_MARKER,
+                ),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def record_child_event(
+        self,
+        *,
+        parent_run_ref: str,
+        tenant_id: str,
+        persona_id: str,
+        case_ref: str,
+        child_run_id: str,
+        kind: str,
+        outcome: str,
+        payload: Mapping[str, Any],
+        now: float,
+    ) -> None:
+        encoded = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO child_delegations("
+                "parent_run_ref, tenant_id, persona_id, case_ref, child_run_id, kind, outcome, payload, at, expires_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    parent_run_ref,
+                    tenant_id,
+                    persona_id,
+                    case_ref,
+                    child_run_id,
+                    kind,
+                    outcome,
+                    encoded,
+                    _utc_now(),
+                    now + CHILD_DELEGATION_TTL_SECONDS,
+                ),
+            )
+            self._db.execute(
+                "DELETE FROM child_delegations WHERE expires_at<=?",
+                (now,),
+            )
+            self._db.execute(
+                "DELETE FROM child_delegations WHERE id IN ("
+                "  SELECT id FROM child_delegations ORDER BY expires_at ASC, id ASC "
+                "  LIMIT max(0, (SELECT count(*) FROM child_delegations) - ?)"
+                ")",
+                (MAX_CHILD_DELEGATION_EVENTS,),
+            )
+
+    def list_child_events_for_run(self, run_ref: str, *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            if now is not None:
+                d_rows = self._db.execute(
+                    "SELECT kind, outcome, payload, at FROM child_delegations "
+                    "WHERE parent_run_ref=? AND expires_at>? AND kind IN (?,?,?) ORDER BY id",
+                    (run_ref, now, _CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER),
+                ).fetchall()
+            else:
+                d_rows = self._db.execute(
+                    "SELECT kind, outcome, payload, at FROM child_delegations "
+                    "WHERE parent_run_ref=? AND kind IN (?,?,?) ORDER BY id",
+                    (run_ref, _CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER),
+                ).fetchall()
+            c_rows = self._db.execute(
                 "SELECT tool, outcome, proposal, at FROM calls WHERE run_ref=? AND tool IN (?,?,?) ORDER BY id",
                 (run_ref, _CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER),
             ).fetchall()
         events: List[Dict[str, Any]] = []
-        for r in rows:
+        seen: set[tuple[str, str, str]] = set()
+        for r in d_rows:
+            try:
+                payload = json.loads(r["payload"])
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                key = (r["kind"], str(payload.get("child_run_id") or ""), r["payload"])
+                if key not in seen:
+                    seen.add(key)
+                    events.append({"kind": r["kind"], "outcome": r["outcome"], "at": r["at"], "payload": payload})
+        for r in c_rows:
             if r["proposal"]:
                 try:
                     payload = json.loads(r["proposal"])
                 except ValueError:
                     continue
                 if isinstance(payload, dict):
-                    events.append({"kind": r["tool"], "outcome": r["outcome"], "at": r["at"], "payload": payload})
+                    canon = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+                    key = (r["tool"], str(payload.get("child_run_id") or ""), canon)
+                    if key not in seen:
+                        seen.add(key)
+                        events.append({"kind": r["tool"], "outcome": r["outcome"], "at": r["at"], "payload": payload})
         return events
 
     def is_child_revoked(self, parent_run_ref: str, child_run_id: str) -> bool:
@@ -1656,7 +1818,23 @@ class _Store:
     ) -> List[Dict[str, Any]]:
         with self._lock, self._db:
             self._prune_locked(now)
-            rows = self._db.execute(
+            d_rows = self._db.execute(
+                "SELECT parent_run_ref, kind, outcome, payload, at "
+                "FROM child_delegations "
+                "WHERE persona_id=? AND (tenant_id=? OR ?='') AND case_ref=? AND expires_at>? "
+                "AND kind IN (?,?,?) ORDER BY id",
+                (
+                    persona_id,
+                    tenant_id,
+                    tenant_id,
+                    case_ref,
+                    now,
+                    _CHILD_DELEGATION_MARKER,
+                    _CHILD_ANNOUNCE_MARKER,
+                    _CHILD_REVOKE_MARKER,
+                ),
+            ).fetchall()
+            c_rows = self._db.execute(
                 "SELECT c.run_ref, c.tool, c.outcome, c.proposal, c.at "
                 "FROM calls c JOIN runs r ON c.run_ref = r.run_ref "
                 "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool IN (?,?,?) "
@@ -1671,7 +1849,24 @@ class _Store:
                 ),
             ).fetchall()
         events: List[Dict[str, Any]] = []
-        for r in rows:
+        seen: set[tuple[str, str, str, str]] = set()
+        for r in d_rows:
+            try:
+                payload = json.loads(r["payload"])
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                key = (r["parent_run_ref"], r["kind"], str(payload.get("child_run_id") or ""), r["payload"])
+                if key not in seen:
+                    seen.add(key)
+                    events.append({
+                        "run_ref": r["parent_run_ref"],
+                        "kind": r["kind"],
+                        "outcome": r["outcome"],
+                        "at": r["at"],
+                        "payload": payload,
+                    })
+        for r in c_rows:
             if not r["proposal"]:
                 continue
             try:
@@ -1679,13 +1874,17 @@ class _Store:
             except ValueError:
                 continue
             if isinstance(payload, dict) and str(payload.get("case_ref") or "") == case_ref:
-                events.append({
-                    "run_ref": r["run_ref"],
-                    "kind": r["tool"],
-                    "outcome": r["outcome"],
-                    "at": r["at"],
-                    "payload": payload,
-                })
+                canon = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+                key = (r["run_ref"], r["tool"], str(payload.get("child_run_id") or ""), canon)
+                if key not in seen:
+                    seen.add(key)
+                    events.append({
+                        "run_ref": r["run_ref"],
+                        "kind": r["tool"],
+                        "outcome": r["outcome"],
+                        "at": r["at"],
+                        "payload": payload,
+                    })
         return events
 
     def cancel_queued_authorizations(
@@ -1998,7 +2197,7 @@ def _validate_plugin_runtime(
 ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Fail-closed validation of host-authenticated plugin runtime metadata.
 
-    Only attests tools owned by `pantheon-persona-tools` (`PERSONA_BROKERED_TOOLS`);
+    Only attests tools owned by `pantheon-persona-tools` (`PERSONA_PLUGIN_BROKERED_TOOLS`);
     core/MCP/foreign entries are always ignored so they remain `unknown`.
     """
     if raw is None:
@@ -2051,7 +2250,7 @@ def _validate_plugin_runtime(
         if not isinstance(item, Mapping):
             continue
         name = str(item.get("name") or "").strip()
-        if not name or name not in PERSONA_BROKERED_TOOLS or name in verified_tools:
+        if not name or name not in PERSONA_PLUGIN_BROKERED_TOOLS or name in verified_tools:
             # Core/MCP/foreign tools are outside this plugin's authority and stay unknown.
             continue
         parameters = item.get("parameters")
@@ -2099,6 +2298,7 @@ class PersonaToolBroker:
         research_worker_call: Optional[ResearchWorkerCall] = None,
         research_backtest_call: Optional[ResearchBacktestCall] = None,
         pricing_analytics_call: Optional[PricingAnalyticsCall] = None,
+        action_evidence_get: Optional[ActionEvidenceGet] = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config
@@ -2106,6 +2306,12 @@ class PersonaToolBroker:
         self._memory_get = memory_get
         self._capability_get = capability_get
         self._gateway_catalog_get = gateway_catalog_get
+        if action_evidence_get is not None:
+            self._action_evidence_get: Optional[ActionEvidenceGet] = action_evidence_get
+        elif config.persona_api_url:
+            self._action_evidence_get = http_action_evidence_get(config)
+        else:
+            self._action_evidence_get = None
         if market_data_get is not None:
             self._market_data_get: Optional[MarketDataGet] = market_data_get
         elif config.market_data_store_root:
@@ -2206,6 +2412,8 @@ class PersonaToolBroker:
         }
         if isinstance(entry.get("tenant_id"), str) and entry["tenant_id"].strip():
             resolved["tenant_id"] = entry["tenant_id"].strip()
+        if isinstance(entry.get("parent_persona_id"), str) and entry["parent_persona_id"].strip():
+            resolved["parent_persona_id"] = entry["parent_persona_id"].strip()
         if isinstance(entry.get("workspace"), str) and entry["workspace"].strip():
             resolved["workspace"] = entry["workspace"].strip()
         return resolved
@@ -2862,22 +3070,36 @@ class PersonaToolBroker:
             "",
             delegation,
         )
+        self._store.record_child_event(
+            parent_run_ref=parent_run_ref,
+            tenant_id=parent_tenant,
+            persona_id=parent_run["persona_id"],
+            case_ref=clean_case,
+            child_run_id=clean_child_run,
+            kind=_CHILD_DELEGATION_MARKER,
+            outcome="delegated",
+            payload=delegation,
+            now=now,
+        )
         return delegation
 
     def revoke_child_delegation(self, parent_run_ref: str, *, child_run_id: str, reason: str = "revoked") -> Dict[str, Any]:
         """Revoke or cancel a child delegation so any subsequent/late announce cannot be adopted."""
         now = self._clock()
         parent_run = self._store.get_run(parent_run_ref, now)
-        if parent_run is None:
-            raise BrokerRefusal(403, "run_not_registered", "parent run not registered")
         clean_child_run = str(child_run_id or "").strip()
+        events = self._store.list_child_events_for_run(parent_run_ref, now=now)
         deleg = next(
-            (ev["payload"] for ev in self._store.list_child_events_for_run(parent_run_ref)
+            (ev["payload"] for ev in events
              if ev["kind"] == _CHILD_DELEGATION_MARKER and ev["payload"].get("child_run_id") == clean_child_run),
             None,
         )
+        if parent_run is None and deleg is None:
+            raise BrokerRefusal(403, "run_not_registered", "parent run not registered")
         if deleg is None:
             raise BrokerRefusal(404, "child_delegation_not_found", "unknown child_run_id for parent run")
+        parent_persona_id = str((parent_run or {}).get("persona_id") or deleg.get("parent_persona_id") or "")
+        parent_tenant_id = str((parent_run or {}).get("tenant_id") or deleg.get("tenant_id") or "")
         revoke_rec = {
             "parent_run_ref": parent_run_ref,
             "child_run_id": clean_child_run,
@@ -2885,16 +3107,28 @@ class PersonaToolBroker:
             "reason": _sanitize_data_text(reason, max_chars=200) or "revoked",
             "revoked_at": _utc_now(),
         }
-        self._store.record(
-            parent_run_ref,
-            str(parent_run.get("bound_run_id") or clean_child_run),
-            _CHILD_REVOKE_MARKER,
-            parent_run["persona_id"],
-            _digest(revoke_rec),
-            [clean_child_run, deleg["case_ref"]],
-            "revoked",
-            revoke_rec["reason"],
-            revoke_rec,
+        if parent_run is not None:
+            self._store.record(
+                parent_run_ref,
+                str(parent_run.get("bound_run_id") or clean_child_run),
+                _CHILD_REVOKE_MARKER,
+                parent_persona_id,
+                _digest(revoke_rec),
+                [clean_child_run, deleg["case_ref"]],
+                "revoked",
+                revoke_rec["reason"],
+                revoke_rec,
+            )
+        self._store.record_child_event(
+            parent_run_ref=parent_run_ref,
+            tenant_id=parent_tenant_id,
+            persona_id=parent_persona_id,
+            case_ref=str(deleg["case_ref"]),
+            child_run_id=clean_child_run,
+            kind=_CHILD_REVOKE_MARKER,
+            outcome="revoked",
+            payload=revoke_rec,
+            now=now,
         )
         return revoke_rec
 
@@ -2913,19 +3147,19 @@ class PersonaToolBroker:
         """Idempotently correlate one native OpenClaw child announce (once-only per child_run_id+result_id)."""
         now = self._clock()
         parent_run = self._store.get_run(parent_run_ref, now)
-        if parent_run is None:
-            raise BrokerRefusal(403, "run_not_registered", "parent run not registered")
         clean_child_run = str(child_run_id or "").strip()
         clean_result_id = str(result_id or "").strip()
         clean_case = str(case_ref or "").strip()
         if not (clean_child_run and clean_result_id and clean_case):
             raise BrokerRefusal(422, "invalid_parameters", "child_run_id, result_id, and case_ref are required")
-        events = self._store.list_child_events_for_run(parent_run_ref)
+        events = self._store.list_child_events_for_run(parent_run_ref, now=now)
         deleg = next(
             (ev["payload"] for ev in events
              if ev["kind"] == _CHILD_DELEGATION_MARKER and ev["payload"].get("child_run_id") == clean_child_run),
             None,
         )
+        if parent_run is None and deleg is None:
+            raise BrokerRefusal(403, "run_not_registered", "parent run not registered")
         if deleg is None:
             raise BrokerRefusal(404, "child_delegation_not_found", "no registered delegation for child_run_id")
         if deleg.get("case_ref") != clean_case:
@@ -2947,13 +3181,15 @@ class PersonaToolBroker:
                 "case_ref": clean_case,
             }
         # P3-C: Re-verify live parent owner/tenant grant authority BEFORE adopting/delivering child results.
-        # If the parent's tenant or delegated tool grant was revoked while the child ran, quarantine the
-        # completed-undelivered result so historical evidence is preserved for owner/audit without delivering
-        # it to the revoked Persona.
-        parent_tenant = str(parent_run.get("tenant_id") or "").strip()
+        # Works both while parent_run is active AND after the 1h run TTL via durable child_delegations.
+        parent_persona_id = str((parent_run or {}).get("persona_id") or deleg.get("parent_persona_id") or "")
+        parent_purpose = str((parent_run or {}).get("purpose") or PURPOSE_DAILY_CYCLE)
+        parent_tenant = str((parent_run or {}).get("tenant_id") or deleg.get("tenant_id") or "").strip()
+        parent_snapshot_id = str((parent_run or {}).get("snapshot_id") or deleg.get("parent_snapshot_id") or "").strip()
         if (
-            parent_run.get("purpose") == PURPOSE_DAILY_CYCLE
+            parent_purpose == PURPOSE_DAILY_CYCLE
             and parent_tenant
+            and parent_persona_id
             and self._capability_get is not None
         ):
             deleg_tools = [
@@ -2964,15 +3200,15 @@ class PersonaToolBroker:
             quarantine_reason = ""
             try:
                 raw_owner = self._fetch_owner_capability(
-                    parent_run["persona_id"],
+                    parent_persona_id,
                     tenant_id=parent_tenant,
                     run_purpose=PURPOSE_DAILY_CYCLE,
-                    snapshot_id=str(parent_run.get("snapshot_id") or "").strip() or None,
+                    snapshot_id=parent_snapshot_id or None,
                 )
                 _, _, live_eff_tools = self._verify_daily_cycle_owner_payload(
-                    parent_run["persona_id"],
+                    parent_persona_id,
                     raw_owner,
-                    expected_snapshot_id=str(parent_run.get("snapshot_id") or "").strip(),
+                    expected_snapshot_id=parent_snapshot_id,
                 )
                 revoked_tools = {
                     str(t).strip() for t in (raw_owner.get("revoked_tools") or []) if str(t).strip()
@@ -3007,16 +3243,28 @@ class PersonaToolBroker:
                     "readable_by": ["owner", "research_audit"],
                     "quarantined_at": _utc_now(),
                 }
-                self._store.record(
-                    parent_run_ref,
-                    str(parent_run.get("bound_run_id") or clean_child_run),
-                    _CHILD_RESULT_QUARANTINE_MARKER,
-                    parent_run["persona_id"],
-                    _digest(quarantine_rec),
-                    [clean_child_run, clean_result_id],
-                    "quarantined",
-                    quarantine_reason,
-                    quarantine_rec,
+                if parent_run is not None:
+                    self._store.record(
+                        parent_run_ref,
+                        str(parent_run.get("bound_run_id") or clean_child_run),
+                        _CHILD_RESULT_QUARANTINE_MARKER,
+                        parent_persona_id,
+                        _digest(quarantine_rec),
+                        [clean_child_run, clean_result_id],
+                        "quarantined",
+                        quarantine_reason,
+                        quarantine_rec,
+                    )
+                self._store.record_child_event(
+                    parent_run_ref=parent_run_ref,
+                    tenant_id=parent_tenant,
+                    persona_id=parent_persona_id,
+                    case_ref=clean_case,
+                    child_run_id=clean_child_run,
+                    kind=_CHILD_RESULT_QUARANTINE_MARKER,
+                    outcome="quarantined",
+                    payload=quarantine_rec,
+                    now=now,
                 )
                 return {
                     **quarantine_rec,
@@ -3050,22 +3298,34 @@ class PersonaToolBroker:
             "artifact_id": str(artifact_id or "").strip(),
             "checksum": str(checksum or "").strip(),
             "outcome_status": str(status or "completed").strip(),
-            "late": bool(late),
+            "late": bool(late or parent_run is None),
             "recorded_at": _utc_now(),
         }
-        cap_err = self._store.ensure_call_capacity(parent_run_ref, now)
-        if cap_err:
-            raise BrokerRefusal(429 if cap_err == "call_store_cap_reached" else 403, cap_err)
-        self._store.record(
-            parent_run_ref,
-            str(parent_run.get("bound_run_id") or clean_child_run),
-            _CHILD_ANNOUNCE_MARKER,
-            parent_run["persona_id"],
-            _digest(announce_rec),
-            [clean_child_run, clean_result_id],
-            "announced",
-            "late" if late else "",
-            announce_rec,
+        if parent_run is not None:
+            cap_err = self._store.ensure_call_capacity(parent_run_ref, now)
+            if cap_err:
+                raise BrokerRefusal(429 if cap_err == "call_store_cap_reached" else 403, cap_err)
+            self._store.record(
+                parent_run_ref,
+                str(parent_run.get("bound_run_id") or clean_child_run),
+                _CHILD_ANNOUNCE_MARKER,
+                parent_persona_id,
+                _digest(announce_rec),
+                [clean_child_run, clean_result_id],
+                "announced",
+                "late" if announce_rec["late"] else "",
+                announce_rec,
+            )
+        self._store.record_child_event(
+            parent_run_ref=parent_run_ref,
+            tenant_id=parent_tenant,
+            persona_id=parent_persona_id,
+            case_ref=clean_case,
+            child_run_id=clean_child_run,
+            kind=_CHILD_ANNOUNCE_MARKER,
+            outcome="announced",
+            payload=announce_rec,
+            now=now,
         )
         return {**announce_rec, "status": "recorded", "duplicate": False, "adopted": True}
 
@@ -3302,6 +3562,7 @@ class PersonaToolBroker:
             persona_id = agent["persona_id"]
             is_native_read_auth = authorize_only and tool == "read"
             is_native_governed_auth = authorize_only and tool in NATIVE_GOVERNED_TOOLS
+            is_action_evidence_tool = tool == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL
             is_market_data_tool = tool == PERSONA_MARKET_DATA_SNAPSHOT_TOOL
             is_quant_diagnostics_tool = tool == PERSONA_QUANT_DIAGNOSTICS_TOOL
             is_research_backtest_tool = tool == PERSONA_RESEARCH_BACKTEST_TOOL
@@ -3342,6 +3603,7 @@ class PersonaToolBroker:
             )
             if (
                 tool not in PERSONA_BROKERED_TOOLS
+                and not is_action_evidence_tool
                 and not is_native_governed_auth
                 and not is_granted_tool_auth
                 and not is_market_data_granted
@@ -3377,7 +3639,8 @@ class PersonaToolBroker:
             if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL and run["purpose"] not in _CAPABILITY_SNAPSHOT_PURPOSES:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             if (
-                is_market_data_tool
+                is_action_evidence_tool
+                or is_market_data_tool
                 or is_quant_diagnostics_tool
                 or is_research_backtest_tool
                 or is_pricing_analytics_tool
@@ -3445,6 +3708,7 @@ class PersonaToolBroker:
                     prefetched_owner_data=prefetched_owner_data,
                 )
             child_intersection: Optional[Dict[str, Any]] = None
+            spawned_child_run_id: Optional[str] = None
             if authorize_only and tool == "tool_call":
                 target = str(
                     params.get("name") or params.get("tool") or params.get("tool_name") or params.get("capability_id") or ""
@@ -3469,6 +3733,8 @@ class PersonaToolBroker:
                     raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {target} is forbidden")
                 if run["purpose"] == PURPOSE_RESEARCH_CHILD and target not in RESEARCH_CHILD_ALLOWED_TOOLS:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"research_child cannot invoke {target}")
+                if target == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL and run["purpose"] != PURPOSE_DAILY_CYCLE:
+                    raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"{target} is allowed only for daily_cycle")
                 deny_set = {str(t) for t in (agent["profile"].get("deny") or [])}
                 if target in deny_set or "*" in deny_set:
                     raise BrokerRefusal(403, "tool_outside_profile", f"target tool {target} is denied")
@@ -3551,11 +3817,13 @@ class PersonaToolBroker:
                     )
             if authorize_only and tool == "sessions_spawn":
                 target_agent_id = str(
-                    params.get("agent_id") or params.get("target_agent_id")
-                    or params.get("child_agent_id") or params.get("agent") or ""
+                    params.get("agentId") or params.get("agent_id")
+                    or params.get("targetAgentId") or params.get("target_agent_id")
+                    or params.get("childAgentId") or params.get("child_agent_id")
+                    or params.get("agent") or ""
                 ).strip()
                 if not target_agent_id:
-                    raise BrokerRefusal(403, "spawn_target_not_approved_research_child", "target agent_id required")
+                    raise BrokerRefusal(403, "spawn_target_not_approved_research_child", "target agentId/agent_id required")
                 try:
                     target_agent = self.resolve_agent(target_agent_id)
                 except BrokerRefusal as exc:
@@ -3567,6 +3835,13 @@ class PersonaToolBroker:
                         403,
                         "spawn_target_not_approved_research_child",
                         "sessions_spawn may only target an approved research_child agent",
+                    )
+                target_parent_id = str(target_agent.get("parent_persona_id") or "").strip()
+                if target_parent_id and target_parent_id != persona_id:
+                    raise BrokerRefusal(
+                        403,
+                        "spawn_target_not_approved_research_child",
+                        "research_child agent belongs to a different parent persona",
                     )
                 parent_tenant = str(run.get("tenant_id") or "").strip()
                 if not parent_tenant:
@@ -3583,14 +3858,15 @@ class PersonaToolBroker:
                         "parent agent tenant differs from registered run tenant",
                     )
                 target_tenant = str(target_agent.get("tenant_id") or "").strip()
-                if "tenant_id" in params and params.get("tenant_id") is not None:
-                    if not isinstance(params.get("tenant_id"), str) or not params["tenant_id"].strip():
+                param_tenant_key = "tenantId" if "tenantId" in params else ("tenant_id" if "tenant_id" in params else None)
+                if param_tenant_key is not None and params.get(param_tenant_key) is not None:
+                    if not isinstance(params.get(param_tenant_key), str) or not params[param_tenant_key].strip():
                         raise BrokerRefusal(
                             403,
                             "cross_tenant_spawn_forbidden",
                             "requested tenant_id must be a non-empty string matching parent tenant",
                         )
-                    req_param_tenant = params["tenant_id"].strip()
+                    req_param_tenant = params[param_tenant_key].strip()
                     if req_param_tenant != parent_tenant or (target_tenant and req_param_tenant != target_tenant):
                         raise BrokerRefusal(
                             403,
@@ -3598,28 +3874,116 @@ class PersonaToolBroker:
                             "requested tenant_id differs from verified parent or target agent tenant",
                         )
                 budget = params.get("budget") if isinstance(params.get("budget"), Mapping) else {}
-                req_tools_raw = params.get("allowed_tools") or budget.get("allowed_tools")
+                req_tools_raw = (
+                    params.get("allowed_tools") or params.get("allowedTools")
+                    or budget.get("allowed_tools") or budget.get("allowedTools")
+                )
                 req_tools = [str(t) for t in req_tools_raw] if isinstance(req_tools_raw, list) else None
-                raw_depth = params.get("depth", 1)
-                raw_max_calls = budget.get("max_calls", params.get("max_calls"))
-                raw_deadline = budget.get("deadline_seconds", params.get("deadline_seconds"))
+                # Server-derived lineage depth: child runs are already depth 1, so spawning is depth 2 (> cap 1).
+                server_depth = (
+                    2
+                    if (
+                        run.get("purpose") == PURPOSE_RESEARCH_CHILD
+                        or bool(str(run.get("parent_run_ref") or "").strip())
+                        or bool(str(run.get("parent_persona_id") or "").strip())
+                    )
+                    else 1
+                )
+                raw_depth = params.get("depth", params.get("childDepth", server_depth))
+                effective_depth = max(server_depth, raw_depth) if type(raw_depth) is int else 99
+                raw_max_calls = budget.get(
+                    "max_calls",
+                    budget.get("maxCalls", params.get("max_calls", params.get("maxCalls"))),
+                )
+                raw_deadline = budget.get(
+                    "deadline_seconds",
+                    budget.get("deadlineSeconds", params.get("deadline_seconds", params.get("deadlineSeconds"))),
+                )
+                effective_limits = self.config.limits if isinstance(self.config.limits, Mapping) and self.config.limits else DEFAULT_RUN_LIMITS
+                parent_total_budget = max(1, sum(int(v) for v in effective_limits.values()))
+                parent_used_calls = self._store.count_calls_for_run(run["run_ref"])
+                parent_remaining = parent_total_budget - parent_used_calls
+                if parent_remaining <= 0:
+                    raise BrokerRefusal(429, "run_call_limit_exceeded", "parent run call budget exhausted")
                 child_intersection = compute_research_child_intersection(
                     parent_profile=agent["profile"],
                     child_profile=target_agent["profile"],
                     parent_tenant=parent_tenant,
                     child_tenant=target_tenant,
-                    parent_remaining_calls=max(1, DEFAULT_CHILD_MAX_CALLS),
+                    parent_remaining_calls=min(parent_remaining, DEFAULT_CHILD_MAX_CALLS),
                     parent_effective_tools=owner_eff_tools,
                     requested_tools=req_tools,
                     requested_max_calls=raw_max_calls if type(raw_max_calls) is int else None,
                     requested_deadline_seconds=raw_deadline if type(raw_deadline) is int else None,
-                    depth=raw_depth if type(raw_depth) is int else 99,
+                    depth=effective_depth,
                     active_children=self._active_child_count(run["run_ref"]),
                 )
+                # Enforce concurrency & durable delegation recovery on native sessions_spawn authorization
+                # so active_children increments immediately and survives 1h run TTL.
+                spawn_child_run_id = str(
+                    params.get("child_run_id") or params.get("childRunId")
+                    or clean_tool_call_id
+                    or f"spawn-{uuid.uuid4().hex[:16]}"
+                ).strip()
+                spawn_case_ref = str(
+                    params.get("case_ref") or params.get("caseRef")
+                    or run.get("session_user") or run["run_ref"]
+                ).strip()
+                spawn_now = self._clock()
+                spawn_delegation: Dict[str, Any] = {
+                    "parent_run_ref": run["run_ref"],
+                    "parent_persona_id": persona_id,
+                    "parent_session_user": run["session_user"],
+                    "parent_snapshot_id": str(run.get("snapshot_id") or "").strip(),
+                    "tenant_id": parent_tenant,
+                    "child_agent_id": target_agent_id,
+                    "child_run_id": spawn_child_run_id,
+                    "case_ref": spawn_case_ref,
+                    "ticket_id": str(params.get("ticket_id") or params.get("ticketId") or "").strip(),
+                    "question": _sanitize_data_text(params.get("task") or params.get("question") or "", max_chars=400),
+                    "deadline_at": str(params.get("deadline_at") or params.get("deadlineAt") or "").strip(),
+                    "intersection": child_intersection,
+                    "status": "pending",
+                    "recorded_at": _utc_now(),
+                }
+                existing_spawn = next(
+                    (
+                        ev["payload"]
+                        for ev in self._store.list_child_events_for_run(run["run_ref"], now=spawn_now)
+                        if ev["kind"] == _CHILD_DELEGATION_MARKER
+                        and str(ev["payload"].get("child_run_id") or "") == spawn_child_run_id
+                    ),
+                    None,
+                )
+                if existing_spawn is None:
+                    self._store.record(
+                        run["run_ref"],
+                        str(run.get("bound_run_id") or run_id or spawn_child_run_id),
+                        _CHILD_DELEGATION_MARKER,
+                        persona_id,
+                        _digest(spawn_delegation),
+                        [spawn_child_run_id, spawn_case_ref],
+                        "delegated",
+                        "",
+                        spawn_delegation,
+                    )
+                    self._store.record_child_event(
+                        parent_run_ref=run["run_ref"],
+                        tenant_id=parent_tenant,
+                        persona_id=persona_id,
+                        case_ref=spawn_case_ref,
+                        child_run_id=spawn_child_run_id,
+                        kind=_CHILD_DELEGATION_MARKER,
+                        outcome="delegated",
+                        payload=spawn_delegation,
+                        now=spawn_now,
+                    )
+                spawned_child_run_id = spawn_child_run_id
             if authorize_only:
                 if (
                     (
                         (not is_native_governed_auth and not is_granted_tool_auth)
+                        or is_action_evidence_tool
                         or is_market_data_tool
                         or is_quant_diagnostics_tool
                         or is_research_backtest_tool
@@ -3641,12 +4005,17 @@ class PersonaToolBroker:
                 granted_set = set((agent.get("pantheon_tool_grants") or {}).keys())
                 allowed_tools = [
                     t for t in agent["profile"]["allow"]
-                    if (t in PERSONA_BROKERED_TOOLS or (t in granted_set and is_allowed_grant_tool(t)))
+                    if (
+                        t in PERSONA_BROKERED_TOOLS
+                        or t == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL
+                        or (t in granted_set and is_allowed_grant_tool(t))
+                    )
                     and self._profile_allows(agent["profile"], t)
                     and (run["purpose"] != PURPOSE_PANEL_INTERPRETATION or t in PANEL_ALLOWED_TOOLS)
                     and (run["purpose"] != PURPOSE_RESEARCH_READONLY or t in RESEARCH_READONLY_ALLOWED_TOOLS)
                     and (run["purpose"] != PURPOSE_RESEARCH_CHILD or t in RESEARCH_CHILD_ALLOWED_TOOLS)
                     and (t != PERSONA_CAPABILITY_SNAPSHOT_TOOL or run["purpose"] in _CAPABILITY_SNAPSHOT_PURPOSES)
+                    and (t != PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL or run["purpose"] == PURPOSE_DAILY_CYCLE)
                     and (owner_eff_tools is None or t in owner_eff_tools)
                 ]
                 allowed_native_tools = [
@@ -3678,6 +4047,8 @@ class PersonaToolBroker:
                 }
                 if child_intersection is not None:
                     auth_resp["child_intersection"] = child_intersection
+                if spawned_child_run_id is not None:
+                    auth_resp["child_run_id"] = spawned_child_run_id
                 return BrokerResponse(200, auth_resp)
             if self._store.count(run["run_ref"], tool) >= self.config.limit_for(tool):
                 raise BrokerRefusal(429, "run_call_limit_exceeded")
@@ -4482,6 +4853,8 @@ class PersonaToolBroker:
             )
         if tool == PERSONA_PROPOSAL_TOOL:
             return self._proposal(params, persona_id, run)
+        if tool == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL:
+            return self._action_evidence_segment(params, persona_id, run)
         if tool == PERSONA_MARKET_DATA_SNAPSHOT_TOOL:
             return self._market_data_snapshot(
                 params,
@@ -4514,6 +4887,56 @@ class PersonaToolBroker:
                 grant=pricing_analytics_grant or {},
             )
         raise BrokerRefusal(403, "unknown_tool", f"unknown persona tool: {tool}")
+
+    def _action_evidence_segment(
+        self,
+        params: Dict[str, Any],
+        persona_id: str,
+        run: Dict[str, Any],
+    ):
+        if run.get("purpose") != PURPOSE_DAILY_CYCLE:
+            raise BrokerRefusal(403, "tool_not_allowed_for_purpose", "read_action_evidence_segment requires daily_cycle")
+        for key in params.keys():
+            clean = str(key).strip().lower()
+            if clean in _ACTION_EVIDENCE_FORBIDDEN_PARAM_KEYS:
+                raise BrokerRefusal(
+                    403,
+                    "forged_identity_parameter",
+                    f"model parameters must not supply host-bound field: {clean}",
+                )
+        try:
+            inp = _ActionEvidenceSegmentInput.model_validate(params)
+        except ValidationError as exc:
+            raise BrokerRefusal(422, "invalid_parameters", str(exc)[:240]) from exc
+        bound_tenant = str(run.get("tenant_id") or "").strip()
+        if not bound_tenant:
+            raise BrokerRefusal(403, "tenant_binding_required", "daily_cycle run requires verified tenant_id")
+        if self._action_evidence_get is None:
+            raise BrokerRefusal(503, "action_evidence_unconfigured", "action evidence owner reader is not configured")
+        try:
+            segment = self._action_evidence_get(
+                persona_id,
+                tenant_id=bound_tenant,
+                ticket_id=inp.ticket_id.strip(),
+                kind=inp.kind,
+                artifact_id=inp.artifact_id.strip(),
+                checksum=inp.checksum.strip() if isinstance(inp.checksum, str) and inp.checksum.strip() else None,
+                expected_revision=inp.expected_revision,
+                offset_bytes=inp.offset_bytes,
+                max_bytes=inp.max_bytes,
+            )
+        except ActionEvidenceCallError as exc:
+            raise BrokerRefusal(exc.status_code, exc.reason, exc.message) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise BrokerRefusal(503, "action_evidence_unavailable", type(exc).__name__) from exc
+        if not isinstance(segment, Mapping):
+            raise BrokerRefusal(502, "action_evidence_response_invalid")
+        out = _sanitize_rfc8259_json(dict(segment))
+        canonical_ids = [
+            f"research_ticket:{inp.ticket_id.strip()}",
+            f"{inp.kind}:{inp.artifact_id.strip()}",
+        ]
+        return out, canonical_ids, None
 
     @staticmethod
     def _reject_forged_quant_params(params: Mapping[str, Any]) -> None:
@@ -6109,7 +6532,7 @@ class PersonaToolBroker:
         gw = gateway_entry if isinstance(gateway_entry, Mapping) else {}
         quota: Any = "unknown"
         if tool_name in (
-            *PERSONA_BROKERED_TOOLS,
+            *PERSONA_PLUGIN_BROKERED_TOOLS,
             PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
             PERSONA_QUANT_DIAGNOSTICS_TOOL,
             PERSONA_RESEARCH_BACKTEST_TOOL,
@@ -6385,7 +6808,7 @@ class PersonaToolBroker:
                     degraded_reasons.append("plugin_runtime_version_mismatch")
                 else:
                     for tool_name, gw_entry in list(gateway_tools.items()):
-                        if tool_name not in PERSONA_BROKERED_TOOLS:
+                        if tool_name not in PERSONA_PLUGIN_BROKERED_TOOLS:
                             continue
                         gw_source = str(gw_entry.get("source") or "").strip().lower()
                         gw_plugin_id = str(gw_entry.get("plugin_id") or "").strip()
@@ -7314,12 +7737,84 @@ def governed_pricing_analytics_call(config: BrokerConfig) -> PricingAnalyticsCal
     return call
 
 
+def http_action_evidence_get(config: BrokerConfig, *, timeout_seconds: float = 15.0) -> ActionEvidenceGet:
+    """Persona-owner authenticated read-only continuation reader: POST action-evidence-segment."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    def get(
+        persona_id: str,
+        *,
+        tenant_id: str,
+        ticket_id: str,
+        kind: str = "research_note",
+        artifact_id: str,
+        checksum: Optional[str] = None,
+        expected_revision: Optional[int] = None,
+        offset_bytes: int = 0,
+        max_bytes: int = ACTION_EVIDENCE_SEGMENT_MAX_BYTES,
+    ) -> Dict[str, Any]:
+        if not config.persona_api_url:
+            raise ActionEvidenceCallError(503, "persona_api_unconfigured")
+        encoded_persona = urllib.parse.quote(persona_id, safe="")
+        url = f"{config.persona_api_url.rstrip('/')}/api/personas/{encoded_persona}/action-evidence-segment"
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Tenant-Id": tenant_id,
+        }
+        try:
+            credential = config.persona_auth_token or adapter_persona_credential()
+        except RuntimeError as exc:
+            raise ActionEvidenceCallError(503, "persona_credential_unavailable") from exc
+        if credential:
+            headers["Authorization"] = f"Bearer {credential}"
+        body: Dict[str, Any] = {
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "artifact_id": artifact_id,
+            "offset_bytes": int(offset_bytes),
+            "max_bytes": int(max_bytes),
+        }
+        if checksum:
+            body["checksum"] = checksum
+        if expected_revision is not None:
+            body["expected_revision"] = int(expected_revision)
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(
+                    url,
+                    data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                ),
+                timeout=timeout_seconds,
+            ) as resp:
+                return json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            reason = f"persona_http_{exc.code}"
+            try:
+                detail = json.loads(exc.read().decode("utf-8") or "{}").get("detail")
+                if isinstance(detail, dict):
+                    reason = str(detail.get("reason") or detail.get("error") or reason)[:120]
+            except (ValueError, AttributeError):
+                pass
+            raise ActionEvidenceCallError(exc.code, reason) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise ActionEvidenceCallError(503, f"action_evidence_unavailable:{type(exc).__name__}") from exc
+
+    return get
+
+
 # Re-exported so the adapter and tests share one profile definition.
 __all__ = [
     "BrokerConfig", "BrokerResponse", "BrokerRefusal", "MemoryCallError",
     "CapabilityCallError", "GatewayCatalogError", "MarketDataCallError",
-    "ResearchWorkerCallError", "PersonaToolBroker",
+    "ResearchWorkerCallError", "ActionEvidenceCallError", "PersonaToolBroker",
     "MAX_RUNS", "MAX_CALLS", "MAX_MEASUREMENT_BYTES", "MAX_AUTHORIZATIONS", "AUTHORIZATION_TTL_SECONDS",
+    "MAX_CHILD_DELEGATION_EVENTS", "CHILD_DELEGATION_TTL_SECONDS",
+    "PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL", "ACTION_EVIDENCE_SEGMENT_MAX_BYTES",
     "MAX_CAPABILITY_CURSOR_CHARS", "MAX_CAPABILITY_QUERY_CHARS",
     "MAX_MARKET_DATA_CURSOR_CHARS", "MARKET_DATA_CURSOR_TTL_SECONDS",
     "PLUGIN_ID", "MAX_PLUGIN_RUNTIME_BYTES", "PLUGIN_RUNTIME_MAX_AGE_SECONDS",
@@ -7342,7 +7837,7 @@ __all__ = [
     "PRICING_ANALYTICS_PARAMETERS_SCHEMA", "PRICING_ANALYTICS_SCHEMA_DIGEST",
     "PRICING_ANALYTICS_REQUIRED_SCOPES",
     "RECALL_REQUIRED_BEFORE_PROPOSAL", "RECALL_REQUIRED_MESSAGE",
-    "http_memory_get", "http_capability_get", "governed_market_data_get",
+    "http_memory_get", "http_capability_get", "http_action_evidence_get", "governed_market_data_get",
     "http_research_worker_mcp_call", "governed_research_backtest_call",
     "governed_pricing_analytics_call",
 ]

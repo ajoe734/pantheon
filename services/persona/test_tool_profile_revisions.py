@@ -1657,3 +1657,207 @@ def test_r3_p1b_strict_allowlist_capability_binding_and_lifecycle_repros(
     finally:
         monkeypatch.setattr(store, "compare_and_set", real_cas)
 
+
+def test_r1_r4_http_gateway_sync_without_cli_and_revision_snapshot_pruning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC1+AC2+AC3:
+    1. Hosted P1-B HTTP Gateway syncer works over authenticated HTTP without any local openclaw CLI.
+    2. _prune_bounded_state strictly enforces <= 50 revisions while protecting baseline r1, active, and pending.
+    3. PersistentCapabilitySnapshotOwner.upsert prunes excess snapshots to <= 50/persona preserving latest per scope.
+    4. persona_policy_resolver authorizes v3 + read_action_evidence_segment by default for dev cohort daily_cycle,
+       reverts to v2 under PANTHEON_PERSONA_NATIVE_V3_ENABLED=false, and keeps panel/research_readonly/consultation locked."""
+    import importlib
+    from integrations.openclaw.persona_agent_sync import (
+        DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS,
+        PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL,
+        persona_agent_runtime_policy,
+    )
+    from services.persona.tool_profile_revisions import (
+        MAX_PROFILE_REVISIONS_PER_PERSONA,
+        _prune_bounded_state,
+        http_gateway_tool_profile_syncer,
+    )
+    from services.persona.write_owner import (
+        CreatePersonaRequest,
+        MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA,
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+    )
+
+    # 1. Hosted HTTP Gateway syncer wired to real openclaw-gateway-adapter route (no container-local openclaw CLI).
+    env = _build_stack(tmp_path, monkeypatch)
+    adapter_dir = str(Path(__file__).resolve().parents[1] / "openclaw-gateway-adapter")
+    if adapter_dir not in sys.path:
+        sys.path.insert(0, adapter_dir)
+    adapter_main = importlib.import_module("main")
+    adapter_client = TestClient(adapter_main.app)
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "r1-adapter-tok")
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_AUTH_REQUIRED", True)
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", env["gw"].runner)
+    monkeypatch.setattr(adapter_main, "_gateway_state_soul_writer", lambda *_: None)
+    monkeypatch.setattr(adapter_main, "_OPENCLAW_AGENT_WORKSPACE_ROOT", tmp_path / "workspaces")
+
+    def _adapter_transport(req, timeout=15.0):
+        path = req.full_url.replace("http://adapter.local", "")
+        headers = {k: v for k, v in req.header_items()}
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        resp = adapter_client.post(path, json=body, headers=headers)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    http_syncer = http_gateway_tool_profile_syncer(
+        "http://adapter.local",
+        "r1-adapter-tok",
+        transport=_adapter_transport,
+    )
+    env["profile_owner"]._gateway_syncer = http_syncer
+
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="market_data_get_snapshot"),
+        headers={**admin_hdr, "Idempotency-Key": "r1-http-sync-1"},
+    ).json()
+    assert _approve_in_governance(
+        env, req, grant_scope=_make_grant_scope(req, tools=["market_data_get_snapshot"])
+    ).status_code == 200
+    applied = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": req["request_id"],
+            "decision_id": req["governance_decision_id"],
+            "expected_base_revision": env["base_rev"],
+        },
+        headers={**admin_hdr, "Idempotency-Key": "r1-http-sync-a1"},
+    )
+    assert applied.status_code == 201, applied.text
+    synced = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": applied.json()["revision_id"], "decision_id": req["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert synced.status_code == 200 and synced.json()["effective"] is True, synced.text
+    assert "market_data_get_snapshot" in env["gw"].lookup("persona-alpha")["tools"]["allow"]
+
+    # 2. _prune_bounded_state strictly enforces <= 50 revisions even with 65 non-terminal historical revisions!
+    revs = [
+        {
+            "revision_id": f"ptp-p-r{i}:digest",
+            "revision_number": i,
+            "state": "effective" if i < 65 else "pending",
+            "active_grants": {"tool_search": {"governance_decision_id": f"dec-{i}"}} if i in (60, 65) else {},
+        }
+        for i in range(1, 66)
+    ]
+    state = {
+        "active_revision": "ptp-p-r60:digest",
+        "pending_revision": "ptp-p-r65:digest",
+        "revisions": revs,
+        "revoked_decisions": {f"rev-{i}": {"revoked_at": f"2026-12-01T00:00:{i:02d}Z"} for i in range(250)},
+        "applied_decisions": {f"dec-{i}": f"ptp-p-r{i}:digest" for i in range(250)},
+    }
+    _prune_bounded_state(state)
+    pruned = state
+    assert len(pruned["revisions"]) == MAX_PROFILE_REVISIONS_PER_PERSONA
+    kept_ids = {r["revision_id"] for r in pruned["revisions"]}
+    assert "ptp-p-r1:digest" in kept_ids
+    assert "ptp-p-r60:digest" in kept_ids
+    assert "ptp-p-r65:digest" in kept_ids
+    assert len(pruned["revoked_decisions"]) <= 200
+    assert len(pruned["applied_decisions"]) <= 200
+    assert "dec-60" in pruned["applied_decisions"] and "dec-65" in pruned["applied_decisions"]
+
+    # 3. PersistentCapabilitySnapshotOwner prunes snapshots to <= 50/persona while preserving latest per scope!
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_prune.json")
+    for idx in range(60):
+        scope = "research_readonly" if idx == 0 else "daily_cycle"
+        ts = (datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc) + timedelta(minutes=idx)).isoformat().replace("+00:00", "Z")
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                snapshot_id=f"snap-{idx:03d}",
+                persona_id="persona-prune-cap",
+                actor_id="test-actor",
+                generated_at=ts,
+                effective_tools=["persona_capability_snapshot"],
+                effective_skills=[],
+                capabilities=["research_read"],
+                restrictions=[],
+                source_refs=[f"persona-svc:snap-{idx:03d}"],
+                metadata={"tenant_id": "tenant-alpha", "scope": scope, "run_purpose": scope},
+            )
+        )
+    remaining = [
+        r for r in cap_owner._records.list_all()
+        if isinstance(r, dict) and r.get("persona_id") == "persona-prune-cap"
+    ]
+    assert len(remaining) <= MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA
+    # Latest snapshot for BOTH scopes preserved!
+    assert cap_owner.get("snap-000").snapshot_id == "snap-000"
+    assert cap_owner.get_for_persona("persona-prune-cap", "daily_cycle").snapshot_id == "snap-059"
+
+    # 4. persona_policy_resolver: cohort daily_cycle authorizes v3 + read_action_evidence_segment by default,
+    #    reverts on rollback flag, and keeps panel_interpretation / research_readonly / consultation locked!
+    cohort_pid = DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS[0]
+    env["persona_owner"].create(
+        CreatePersonaRequest(
+            actor_id="test-actor",
+            persona_id=cohort_pid,
+            name="Cohort Alpha",
+            mandate="TW equity",
+            tenant_id="tenant-alpha",
+        )
+    )
+    raw_cohort = env["persona_owner"]._records.get(cohort_pid)
+    assert env["persona_owner"]._records.compare_and_set(
+        cohort_pid, raw_cohort, {**raw_cohort, "lifecycle_state": "paper_owner"}
+    )[0]
+    env["harness_owner"].initialize(cohort_pid, HarnessSurface.model_validate(_baseline_harness_surface()), "test-actor")
+    env["cap_owner"].upsert(
+        UpsertCapabilitySnapshotRequest(
+            snapshot_id=f"snap-{cohort_pid}-legacy",
+            persona_id=cohort_pid,
+            actor_id="test-actor",
+            generated_at="2026-12-07T00:00:00Z",
+            effective_tools=list(persona_agent_runtime_policy()["tools"]["allow"]),
+            effective_workflows=["persona_daily_cycle"],
+            effective_skills=[],
+            capabilities=["research_note"],
+            restrictions=[],
+            source_refs=["persona-svc:legacy-v2"],
+            metadata={"tenant_id": "tenant-alpha", "scope": "daily_cycle", "run_purpose": "daily_cycle", "access_status": "active"},
+        )
+    )
+    viewer_hdr = {"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"}
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    cap_daily = env["persona_client"].get(
+        f"/api/personas/{cohort_pid}/action-capability?run_purpose=daily_cycle", headers=viewer_hdr
+    ).json()
+    assert "tool_search" in cap_daily["effective_tools"]
+    assert "sessions_spawn" in cap_daily["effective_tools"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL in cap_daily["effective_tools"]
+
+    cap_panel = env["persona_client"].get(
+        f"/api/personas/{cohort_pid}/action-capability?run_purpose=panel_interpretation", headers=viewer_hdr
+    ).json()
+    assert "tool_search" not in cap_panel["effective_tools"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in cap_panel["effective_tools"]
+
+    cap_consult = env["persona_client"].get(
+        f"/api/personas/{cohort_pid}/action-capability?run_purpose=consultation", headers=viewer_hdr
+    ).json()
+    assert "tool_search" not in cap_consult["effective_tools"]
+    assert "sessions_spawn" not in cap_consult["effective_tools"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in cap_consult["effective_tools"]
+    cap_consult_persona = env["persona_client"].get(
+        "/api/personas/persona-panel/action-capability?run_purpose=consultation", headers=viewer_hdr
+    ).json()
+    assert cap_consult_persona["effective_tools"] == []
+
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    cap_rb = env["persona_client"].get(
+        f"/api/personas/{cohort_pid}/action-capability?run_purpose=daily_cycle", headers=viewer_hdr
+    ).json()
+    assert "tool_search" not in cap_rb["effective_tools"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in cap_rb["effective_tools"]
+    assert set(cap_rb["effective_tools"]) <= set(persona_agent_runtime_policy()["tools"]["allow"])
+
+

@@ -125,7 +125,14 @@ export const TOOL_RECALL = "persona_memory_recall";
 export const TOOL_MENTAL_MODEL = "persona_mental_model_read";
 export const TOOL_CAPABILITY_SNAPSHOT = "persona_capability_snapshot";
 export const TOOL_PROPOSAL = "persona_proposal_submit";
-export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL] as const;
+export const TOOL_ACTION_EVIDENCE_SEGMENT = "read_action_evidence_segment";
+export const PANTHEON_TOOLS = [
+  TOOL_RECALL,
+  TOOL_MENTAL_MODEL,
+  TOOL_CAPABILITY_SNAPSHOT,
+  TOOL_PROPOSAL,
+  TOOL_ACTION_EVIDENCE_SEGMENT,
+] as const;
 export type PantheonTool = (typeof PANTHEON_TOOLS)[number];
 export const NATIVE_TOOL_SEARCH_TOOLS = ["tool_search", "tool_describe", "tool_call"] as const;
 export const NATIVE_SUBAGENT_TOOLS = ["sessions_spawn", "sessions_yield"] as const;
@@ -226,6 +233,17 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "idempotency_conflict",
   "unknown_worker",
   "missing_owner_receipt",
+  "ticket_scope_mismatch",
+  "ticket_revision_mismatch",
+  "evidence_not_attached_to_ticket",
+  "evidence_checksum_mismatch",
+  "evidence_content_missing",
+  "evidence_tenant_mismatch",
+  "evidence_ticket_scope_mismatch",
+  "private_source_forbidden",
+  "unproven_memory_sharing_scope",
+  "action_evidence_unconfigured",
+  "action_evidence_unavailable",
 ]);
 
 const NON_PERSONA_AGENT_REASONS = new Set([
@@ -369,6 +387,25 @@ const proposalParameters = {
   },
 } as const;
 
+const actionEvidenceSegmentParameters = {
+  type: "object",
+  additionalProperties: false,
+  required: ["ticket_id", "artifact_id"],
+  properties: {
+    ticket_id: { type: "string", minLength: 1, maxLength: 160, description: "Research ticket_id from continuation_hint." },
+    kind: {
+      type: "string",
+      enum: ["research_note", "research_artifact"],
+      description: "Evidence kind from continuation_hint (default research_note).",
+    },
+    artifact_id: { type: "string", minLength: 1, maxLength: 200, description: "Attached note/artifact id from continuation_hint." },
+    checksum: { type: "string", maxLength: 128, description: "Expected evidence checksum from continuation_hint." },
+    expected_revision: { type: "integer", minimum: 0, description: "Expected ticket revision for consistency." },
+    offset_bytes: { type: "integer", minimum: 0, maximum: 10000000, description: "UTF-8 byte offset (next_offset_bytes)." },
+    max_bytes: { type: "integer", minimum: 1, maximum: 1200, description: "Maximum UTF-8 bytes to return (<=1200)." },
+  },
+} as const;
+
 interface ToolSpec {
   name: PantheonTool;
   label: string;
@@ -409,6 +446,15 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
       "Record one proposal. It is only recorded for the daily-cycle controller; nothing is applied and " +
       "deterministic gates decide. Cite case_file_item_ids or give none_applicable_reason.",
     parameters: proposalParameters,
+  },
+  {
+    name: TOOL_ACTION_EVIDENCE_SEGMENT,
+    label: "Read action evidence segment",
+    description:
+      "Read the next bounded UTF-8 continuation slice from a truncated Research ticket note or artifact " +
+      "attached to your own meeting action (when excerpt_truncated=true with continuation_hint). " +
+      "Read-only; authorized daily-cycle runs only; subject and tenant are bound by the host.",
+    parameters: actionEvidenceSegmentParameters,
   },
 ];
 

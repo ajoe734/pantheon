@@ -10,6 +10,7 @@ import plugin, {
   PERSONA_CACHE_TTL_MS,
   PLUGIN_ID,
   PLUGIN_RUNTIME_TTL_MS,
+  TOOL_ACTION_EVIDENCE_SEGMENT,
   TOOL_CAPABILITY_SNAPSHOT,
   TOOL_MENTAL_MODEL,
   TOOL_PROPOSAL,
@@ -126,10 +127,13 @@ test("manifest contracts.tools lists exactly the registered tools and they are o
   assert.deepEqual(pkg.openclaw.extensions, ["./dist/src/index.js"]);
 });
 
-test("registers four tools with JSON-schema parameters and no reflect tool", () => {
+test("registers five brokered tools with JSON-schema parameters and no reflect tool", () => {
   const { factory, toolOptions } = harness();
   const tools = factory({ agentId: "persona-alpha", sessionKey: "k" });
-  assert.deepEqual(tools.map((t: any) => t.name), [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL]);
+  assert.deepEqual(
+    tools.map((t: any) => t.name),
+    [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL, TOOL_ACTION_EVIDENCE_SEGMENT],
+  );
   assert.deepEqual(toolOptions, { names: [...PANTHEON_TOOLS], optional: true });
   for (const tool of tools) {
     assert.equal(tool.parameters.type, "object");
@@ -152,6 +156,13 @@ test("registers four tools with JSON-schema parameters and no reflect tool", () 
     assert.equal(snapshot.properties[forbidden], undefined);
   }
   assert.ok(tools[3].parameters.properties.kind.enum.includes("meeting_action"));
+  const seg = tools[4].parameters;
+  assert.deepEqual(seg.required, ["ticket_id", "artifact_id"]);
+  assert.deepEqual(seg.properties.kind.enum, ["research_note", "research_artifact"]);
+  assert.equal(seg.properties.max_bytes.maximum, 1200);
+  for (const forbidden of ["tenant_id", "persona_id", "endpoint", "url", "token"]) {
+    assert.equal(seg.properties[forbidden], undefined);
+  }
 });
 
 test("no identity from the host means no tool is exposed", () => {

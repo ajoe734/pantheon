@@ -33,7 +33,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
@@ -93,6 +93,13 @@ NON_ENGINEERING_CAPABILITY_GAP_TYPES = frozenset({
     "source_or_entitlement_gap",
     "one_off_research_compute",
 })
+
+# Enforced DEV-A inbox runtime-budget caps & cleanup (registered in docs/operations/storage-manifest.json).
+DEV_BRIDGE_TOOL_GAP_PACKET_PREFIX = "persona-tool-gap-"
+DEV_BRIDGE_MAX_PENDING_TOOL_GAP_PACKETS = 50
+DEV_BRIDGE_MAX_RETAINED_TERMINAL_PACKETS = 200
+DEV_BRIDGE_MAX_RETAINED_RECEIPTS = 200
+DEV_BRIDGE_TERMINAL_RETENTION_DAYS = 90
 TOOL_CAPABILITY_GAP_ROUTING: dict[str, dict[str, Any]] = {
     "existing_tool_permission": {
         "gap_type": "existing_tool_permission",
@@ -1927,6 +1934,128 @@ def reconcile_persona_tool_gap_revocation(
     }
 
 
+def _inbox_file_timestamp(path: Path) -> datetime:
+    try:
+        payload = _read_json(path)
+        for key in ("recordedAt", "stoppedAt", "revokedAt", "emittedAt", "updatedAt"):
+            raw = payload.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).astimezone(timezone.utc)
+        rec = payload.get("personaToolGapReceipt")
+        if isinstance(rec, Mapping) and isinstance(rec.get("recorded_at"), str):
+            return datetime.fromisoformat(rec["recorded_at"].strip().replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        return datetime.now(timezone.utc)
+
+
+def prune_persona_tool_gap_inbox(
+    repo_root: str | Path,
+    *,
+    inbox_dir: str | None = None,
+    max_retained_terminal: int = DEV_BRIDGE_MAX_RETAINED_TERMINAL_PACKETS,
+    max_retained_receipts: int = DEV_BRIDGE_MAX_RETAINED_RECEIPTS,
+    retention_days: int = DEV_BRIDGE_TERMINAL_RETENTION_DAYS,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """Enforce real age- and count-based cleanup caps for persona-tool-gap inbox artifacts.
+
+    Strictly scoped to ``persona-tool-gap-*.json`` leaves; never removes active ``pending/``
+    or ``processing/`` packets or unrelated assistant dev packets.
+    """
+    root = _repo_root(str(repo_root))
+    inbox = _inbox_root(str(root), inbox_dir)
+    now_dt = (now_fn or (lambda: datetime.now(timezone.utc)))().astimezone(timezone.utc)
+    cutoff = now_dt - timedelta(days=max(1, int(retention_days)))
+    cap_terminal = max(1, int(max_retained_terminal))
+    cap_receipts = max(1, int(max_retained_receipts))
+    pattern = f"{DEV_BRIDGE_TOOL_GAP_PACKET_PREFIX}*.json"
+
+    pruned_terminal = 0
+    pruned_receipts = 0
+    with _file_lock(inbox / ".queue.lock"):
+        active_names: set[str] = set()
+        pending_count = 0
+        for state_dir in ("pending", "processing"):
+            d = inbox / state_dir
+            if d.is_dir():
+                for p in d.glob(pattern):
+                    if p.is_file() and not p.is_symlink():
+                        active_names.add(p.name)
+                        if state_dir == "pending":
+                            pending_count += 1
+
+        terminal_files: list[tuple[datetime, Path]] = []
+        for state_dir in ("processed", "failed"):
+            d = inbox / state_dir
+            if d.is_dir():
+                for p in d.glob(pattern):
+                    if p.is_file() and not p.is_symlink() and p.name not in active_names:
+                        terminal_files.append((_inbox_file_timestamp(p), p))
+        terminal_files.sort(key=lambda item: (item[0], item[1].name))
+
+        def _unlink_sidecars(name: str) -> int:
+            removed_r = 0
+            r_path = inbox / "receipts" / name
+            if r_path.is_file() and not r_path.is_symlink():
+                r_path.unlink(missing_ok=True)
+                removed_r = 1
+            for side_dir in ("recoveries", "claims", "retries"):
+                s_path = inbox / side_dir / name
+                if s_path.is_file() and not s_path.is_symlink():
+                    s_path.unlink(missing_ok=True)
+            return removed_r
+
+        kept_terminal: list[tuple[datetime, Path]] = []
+        for ts, leaf in terminal_files:
+            if ts <= cutoff:
+                leaf.unlink(missing_ok=True)
+                pruned_terminal += 1
+                pruned_receipts += _unlink_sidecars(leaf.name)
+            else:
+                kept_terminal.append((ts, leaf))
+
+        if len(kept_terminal) > cap_terminal:
+            excess = len(kept_terminal) - cap_terminal
+            for _, leaf in kept_terminal[:excess]:
+                leaf.unlink(missing_ok=True)
+                pruned_terminal += 1
+                pruned_receipts += _unlink_sidecars(leaf.name)
+            kept_terminal = kept_terminal[excess:]
+
+        receipt_files: list[tuple[datetime, Path]] = []
+        r_dir = inbox / "receipts"
+        if r_dir.is_dir():
+            for p in r_dir.glob(pattern):
+                if p.is_file() and not p.is_symlink() and p.name not in active_names:
+                    receipt_files.append((_inbox_file_timestamp(p), p))
+        receipt_files.sort(key=lambda item: (item[0], item[1].name))
+        kept_receipts: list[tuple[datetime, Path]] = []
+        for ts, r_path in receipt_files:
+            if ts <= cutoff:
+                r_path.unlink(missing_ok=True)
+                pruned_receipts += 1
+            else:
+                kept_receipts.append((ts, r_path))
+        if len(kept_receipts) > cap_receipts:
+            excess_r = len(kept_receipts) - cap_receipts
+            for _, r_path in kept_receipts[:excess_r]:
+                r_path.unlink(missing_ok=True)
+                pruned_receipts += 1
+            kept_receipts = kept_receipts[excess_r:]
+
+    return {
+        "pruned_terminal_packets": pruned_terminal,
+        "pruned_receipts": pruned_receipts,
+        "remaining_terminal_packets": len(kept_terminal),
+        "remaining_receipts": len(kept_receipts),
+        "pending_packets": pending_count,
+    }
+
+
 def submit_persona_tool_gap_to_bridge(
     record: Mapping[str, Any],
     *,
@@ -1944,6 +2073,9 @@ def submit_persona_tool_gap_to_bridge(
     expected_tenant_id: str | None = None,
     expected_persona_id: str | None = None,
     existing_capability_inventory: Iterable[Mapping[str, Any]] | None = None,
+    max_pending_packets: int = DEV_BRIDGE_MAX_PENDING_TOOL_GAP_PACKETS,
+    max_retained_terminal: int = DEV_BRIDGE_MAX_RETAINED_TERMINAL_PACKETS,
+    max_retained_receipts: int = DEV_BRIDGE_MAX_RETAINED_RECEIPTS,
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Classify, validate, sign (or replay exact signed bytes), and queue one Persona tool-gap packet."""
@@ -2503,6 +2635,42 @@ def submit_persona_tool_gap_to_bridge(
             "packet_id": prior.get("packet_id") or None,
             "task_id": prior.get("task_id"),
             "receipt": reused_receipt,
+        }
+
+    # 3.5 Enforce DEV-A inbox retention/cleanup caps and pending queue cap before queuing.
+    prune_stats = prune_persona_tool_gap_inbox(
+        root,
+        inbox_dir=inbox_dir,
+        max_retained_terminal=max_retained_terminal,
+        max_retained_receipts=max_retained_receipts,
+        now_fn=now_fn,
+    )
+    if prune_stats["pending_packets"] >= max(1, int(max_pending_packets)):
+        cap_receipt = project_restricted_engineering_receipt(
+            request_id=request_id,
+            version=version,
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+            work_ref=str(record.get("case_file_id") or ""),
+            capability_gap_type=raw_gap,
+            content_digest=content_digest,
+            governance_decision_id=validation["governance_decision_id"],
+            routing_outcome="rejected",
+            target_owner=target_owner,
+            engineering_task_id=None,
+            engineering_task_status=None,
+            reason="dev_bridge_pending_inbox_cap_reached",
+            recorded_at=now_iso,
+        )
+        return {
+            "status": "inbox_cap_reached",
+            "queued": False,
+            "duplicate": False,
+            "replayed_existing_signed_bytes": False,
+            "packet_id": None,
+            "task_id": None,
+            "prune_stats": prune_stats,
+            "receipt": cap_receipt,
         }
 
     # 4. Build, sign with Ed25519, and queue into existing Development Bridge inbox.
