@@ -218,7 +218,8 @@ def test_one_venue_closed_does_not_account_for_a_day(official_files, tmp_path, m
     only_twse = [p for p in feed._partitions(root, "tw_trading_holidays")]
     rows = []
     for path in only_twse:
-        rows += [json.loads(line) for line in path.read_text().splitlines() if '"venue": "TWSE"' in line]
+        rows += [row for row in feed._iter_normalized_rows(path)
+                 if (row.get("metadata") or {}).get("normalized_row", {}).get("venue") == "TWSE"]
     twse_dir = tmp_path / "twse_only" / "normalized" / "tw_trading_holidays" / "date=2026-11-15"
     twse_dir.mkdir(parents=True)
     (twse_dir / "r.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")

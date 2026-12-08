@@ -2845,9 +2845,146 @@ def test_status_only_bundle_uses_normal_intake_without_price_writes(tmp_path, mo
         connector=a.connector())
     assert manifest.to_dict()['summary']['normalized_row_count'] == 1
     assert not list((store / 'normalized' / 'tw_price_daily').rglob('*'))
+    assert not list((store / 'normalized' / 'tw_market_status_capture').rglob('*'))
     assert not list((store / 'daily_bars' / '_manifest').glob('*.json'))
-    [capture] = list(_status_captures(list((store / 'normalized' / 'tw_market_status_capture').rglob('*.jsonl'))))
+    [capture] = list(_status_captures(list((store / 'keyed' / 'tw_market_status_capture').rglob('part-*.jsonl.gz'))))
     assert capture[0] == ('2026-11-10', 'TWSE') and capture[1]['status_known']
+
+
+def test_identical_suspension_bundle_redelivery_writes_zero_files_and_keeps_healthy_boundary(tmp_path, monkeypatch):
+    """AC1 & AC7: re-delivering an identical suspension collector bundle writes zero new files and
+    zero new bytes across raw/, normalized/, and keyed/, advances cursor cleanly, and stays healthy
+    on subsequent boundary revalidation; a later bundle with a new endDate still records new coverage."""
+    from types import SimpleNamespace
+    from services.source_ingestion.connectors.collector_bundle import _DEFER_ACK
+    from services.source_ingestion.daily_bars_store import KEYED_DATASETS, KeyedDatasetStore, valid_keyed_survivorship_summary
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    ep1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261110&response=json"
+    ep2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261111&response=json"
+
+    def _susp_bundle(run_id: str, finished: str, ep: str):
+        raw_bytes = json.dumps({"title": "TWTAWU", "row": [1, "2314", "台揚", "115/11/10", "8:00", "115/11/11", "8:00"]},
+                               ensure_ascii=False, sort_keys=True).encode("utf-8")
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        item = {
+            "id": "twse-suspension-2314-2026-11-10-2026-11-11-1",
+            "url": ep,
+            "fetched_at": finished,
+            "published_at": "2026-11-10T05:30:00Z",
+            "text": "TWSE TWTAWU 2314",
+            "lang": "zh-TW",
+            "dataset": "tw_trading_suspension",
+            "venue": "TWSE",
+            "exchange": "TWSE",
+            "symbol": "2314",
+            "security_name": "台揚",
+            "trade_date": "2026-11-10",
+            "suspended_date": "2026-11-10",
+            "resumed_date": "2026-11-11",
+            "api_endpoint": ep,
+        }
+        bsha = compute_bundle_sha256([sha])
+        manifest = {
+            "schema_version": "collector_bundle.v1",
+            "source_id": "collector-tw-trading-suspension",
+            "run_id": run_id,
+            "date": "2026-11-10",
+            "started_at": finished,
+            "finished_at": finished,
+            "status": "complete",
+            "terms_ref": "terms://twse",
+            "robots_decision": "allow",
+            "attribution": "TWSE",
+            "collector_version": "1.0.0",
+            "fetch_policy_hash": "f" * 64,
+            "bundle_sha256": bsha,
+            "items": [{
+                "item_id": item["id"], "url": ep, "content_sha256": sha,
+                "http_status": 200, "raw_path": f"raw/{sha}.json", "bytes": len(raw_bytes),
+            }],
+        }
+        prefix = f"bundles/collector-tw-trading-suspension/2026-11-10/{run_id}"
+        bfiles = {
+            f"{prefix}/manifest.json": json.dumps(manifest).encode("utf-8"),
+            f"{prefix}/items.jsonl": (json.dumps(item) + "\n").encode("utf-8"),
+            f"{prefix}/raw/{sha}.json": raw_bytes,
+        }
+        entry = {
+            "source_id": "collector-tw-trading-suspension", "date": "2026-11-10", "run_id": run_id,
+            "status": "complete", "finished_at": finished, "bundle_sha256": bsha,
+            "manifest_path": f"{prefix}/manifest.json", "items_path": f"{prefix}/items.jsonl",
+        }
+        return bfiles, entry
+
+    f1, e1 = _susp_bundle("run-1", "2026-11-10T07:05:00Z", ep1)
+    f2, e2 = _susp_bundle("run-2", "2026-11-10T08:05:00Z", ep1)  # identical bundle!
+    f3, e3 = _susp_bundle("run-3", "2026-11-11T07:05:00Z", ep2)  # new endDate!
+
+    store_root = tmp_path / "transport" / "store"
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(store_root))
+
+    def _run_pull(files, entries, cursor=None):
+        latest_finished = entries[-1]["finished_at"]
+        status_doc = {
+            "schema_version": "collector_status.v1",
+            "collector_version": "1.0.0",
+            "sources": {
+                "collector-tw-trading-suspension": {
+                    "source_id": "collector-tw-trading-suspension",
+                    "status": "ok",
+                    "last_run_at": latest_finished,
+                    "last_status": "complete",
+                    "last_run_id": entries[-1]["run_id"],
+                },
+            },
+        }
+        all_files = {**files, "status.json": json.dumps(status_doc).encode("utf-8")}
+        a = adapter_for(all_files, entries, tmp_path / "transport",
+                        source_id="collector-tw-trading-suspension", source_type="market",
+                        dataset="tw_trading_suspension", cadence_seconds=10**8)
+        token = _DEFER_ACK.set(True)
+        try:
+            res = a.pull(cursor=cursor, max_records=100)
+            if res.records:
+                MarketDataStorageWriter(store_root).write_run(
+                    result=SimpleNamespace(records=list(res.records), run=SimpleNamespace(ingest_run_id=f"ing-{entries[-1]['run_id']}")),
+                    connector=a.connector(),
+                )
+            if res.delivery is not None:
+                res.delivery.acknowledge()
+            return res
+        finally:
+            _DEFER_ACK.reset(token)
+
+    # 1. First bundle ingests into keyed store and writes raw boundary.
+    res1 = _run_pull(f1, [e1])
+    assert len(res1.records) == 1 and res1.complete is True
+    assert not (store_root / "normalized").exists()
+    snap_before = {p: (p.stat().st_size, p.stat().st_mtime_ns)
+                   for p in store_root.rglob("*") if p.is_file() and p.name != ".lock"}
+
+    # 2. Identical re-delivered bundle writes ZERO new files and ZERO new bytes!
+    res2 = _run_pull({**f1, **f2}, [e1, e2], cursor=res1.next_cursor)
+    assert res2.records == () and res2.no_new_data is True and res2.complete is True
+    assert res2.next_cursor != res1.next_cursor
+    snap_after = {p: (p.stat().st_size, p.stat().st_mtime_ns)
+                  for p in store_root.rglob("*") if p.is_file() and p.name != ".lock"}
+    assert snap_after == snap_before
+
+    # 3. Subsequent boundary revalidation at cursor=res2.next_cursor stays healthy with zero writes.
+    res2_check = _run_pull({**f1, **f2}, [e1, e2], cursor=res2.next_cursor)
+    assert res2_check.records == () and res2_check.no_new_data is True
+    assert res2_check.observed["health_state"] == "healthy"
+    assert {p: (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in store_root.rglob("*") if p.is_file() and p.name != ".lock"} == snap_before
+
+    # 4. New bundle with endDate=20261111 is NOT skipped and records 2026-11-11 coverage without rewriting 2026-11-10.
+    res3 = _run_pull({**f1, **f2, **f3}, [e1, e2, e3], cursor=res2.next_cursor)
+    assert len(res3.records) == 1
+    susp_store = KeyedDatasetStore(store_root, KEYED_DATASETS["tw_trading_suspension"])
+    cov_summary = valid_keyed_survivorship_summary(susp_store.read_manifest("2026-11-11"), base_dir=susp_store.base)
+    assert cov_summary is not None and cov_summary["windows"]["TWSE"] == [["2026-01-01", "2026-11-11", ep2]]
 
 
 def test_newest_price_precedes_recollection_even_with_later_fetch_timestamp(tmp_path, monkeypatch):
