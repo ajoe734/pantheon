@@ -346,6 +346,7 @@ def idempotent_receipt_call(
                 return func(self, *args, **kwargs)
             identity = arguments["identity"]
             scope = _workspace_scope(identity)
+            _MUTATION.set(_MutationState())
             ctx = self._build_idempotency_context(
                 key=str(key), method=method, path=path.format(**arguments), operation_id=operation_id,
                 resource=resource.format(**arguments), if_match=arguments.get("if_match"),
@@ -408,11 +409,47 @@ def _dec_widget_proposal(self: Any, body: Dict[str, Any], args: Dict[str, Any], 
     return copy.deepcopy(body)
 
 
+def _enc_reject_ref(*path_keys: str) -> Callable[..., Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Encode a reject result ({"proposal": ..., ...}); the replay ref is the nested proposal id."""
+    def enc(_self: Any, result: Dict[str, Any], _args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        proposal = result.get("proposal") or {}
+        ref = {k: proposal.get(k) for k in path_keys}
+        return copy.deepcopy(result), ref
+    return enc
+
+
+def _latest_rejection(self: Any, workspace_id: str, proposal_id: str, identity: Any) -> Dict[str, Any]:
+    scope = _workspace_scope(identity)
+    entries = self.store.list_workspace_revision_decisions(
+        workspace_id, tenant_id=scope["tenant_id"], user_id=scope["user_id"])
+    for entry in reversed(entries):
+        if entry.get("proposalId") == proposal_id and entry.get("status") == "rejected":
+            return entry
+    return {}
+
+
 def _dec_ws_proposal_reject(self: Any, body: Dict[str, Any], args: Dict[str, Any], identity: Any) -> Dict[str, Any]:
     if body.get("_truncated"):
-        pid = str((body.get("_ref") or {}).get("proposalId") or "")
+        pid = str((body.get("_ref") or {}).get("proposalId") or args.get("proposal_id") or "")
         record = self.store.get_workspace_proposal_record(pid) or {}
-        return copy.deepcopy(record.get("proposal") or {})
+        meta = record.get("generation_meta") or {}
+        ws_id = str(meta.get("workspaceId") or args.get("strategy_id") or "")
+        return {
+            "proposal": copy.deepcopy(record.get("proposal") or {}),
+            "changeLog": copy.deepcopy(_latest_rejection(self, ws_id, pid, identity)),
+        }
+    return copy.deepcopy(body)
+
+
+def _dec_widget_reject(self: Any, body: Dict[str, Any], args: Dict[str, Any], identity: Any) -> Dict[str, Any]:
+    if body.get("_truncated"):
+        pid = str((body.get("_ref") or {}).get("id") or args.get("proposal_id") or "")
+        record = self.store.get_widget_revision_proposal_record(pid) or {}
+        proposal = copy.deepcopy(record.get("proposal") or {})
+        ws_id = str(proposal.get("workspaceId") or "")
+        workspace, _scope = self.load_workspace_for_identity(workspace_id=ws_id, identity=identity)
+        return {"proposal": proposal, "workspace": workspace,
+                "changeLog": copy.deepcopy(_latest_rejection(self, ws_id, pid, identity))}
     return copy.deepcopy(body)
 
 
@@ -2533,7 +2570,7 @@ class TradingRoomService:
     @idempotent_receipt_call(
         method="POST", path="/bff/agora/strategies/{strategy_id}/trading-room/proposals/{proposal_id}/reject",
         operation_id="trading_room.workspace_proposal.reject", resource="{proposal_id}",
-        encode=_enc_ref_by("proposalId"), decode=_dec_ws_proposal_reject)
+        encode=_enc_reject_ref("proposalId"), decode=_dec_ws_proposal_reject)
     def reject_workspace_proposal(
         self,
         strategy_id: str,
@@ -3193,7 +3230,7 @@ class TradingRoomService:
     @idempotent_receipt_call(
         method="POST", path="/bff/agora/trading-room/widget-revision-proposals/{proposal_id}/reject",
         operation_id="trading_room.widget_revision_proposal.reject", resource="{proposal_id}",
-        encode=_enc_ref_by("id"), decode=_dec_widget_proposal)
+        encode=_enc_reject_ref("id"), decode=_dec_widget_reject)
     def reject_widget_revision_proposal(
         self,
         proposal_id: str,

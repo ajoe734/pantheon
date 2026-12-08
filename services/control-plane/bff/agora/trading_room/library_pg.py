@@ -204,7 +204,7 @@ class LibraryRelationalCodec:
         self.schema = schema
         self._loaded: Dict[str, Dict[Tuple, str]] = {}
         self._loaded_audit: set = set()
-        self._loaded_receipts: set = set()
+        self._loaded_receipts: Dict[str, str] = {}
 
     # ---- locking --------------------------------------------------------
 
@@ -222,7 +222,7 @@ class LibraryRelationalCodec:
              with_library: bool = True, with_receipts: bool = False) -> None:
         self._loaded = {}
         self._loaded_audit = set()
-        self._loaded_receipts = set()
+        self._loaded_receipts = {}
         if with_library:
             for spec in LIBRARY_TABLES:
                 rows = self._select(conn, spec, tenant_id)
@@ -257,8 +257,7 @@ class LibraryRelationalCodec:
             else:
                 sel.append(c)
         sel.append("extra")
-        extra_or = " OR scope_key = 'cleanup:daily'" if spec.attr == "_lib_quota" else ""
-        where, params = self._where(spec.tenant_col, tenant_id, extra_or)
+        where, params = self._where(spec.tenant_col, tenant_id)
         cur = conn.execute(f"SELECT {', '.join(sel)} FROM {_q(self.schema, spec.table)}{where}", params)
         names = [d.name for d in cur.description]
         out: List[Dict[str, Any]] = []
@@ -318,14 +317,23 @@ class LibraryRelationalCodec:
             }
         store._idempotency_receipts = receipts
         store._lib_receipts = copy.deepcopy(receipts)
-        self._loaded_receipts = set(receipts)
+        self._loaded_receipts = {k: _canon(v) for k, v in receipts.items()}
 
     def _save_receipts(self, conn: Any, store: Any) -> None:
         from psycopg.types.json import Jsonb  # type: ignore[import]
 
-        after: Dict[str, Dict[str, Any]] = {**store._lib_receipts, **store._idempotency_receipts}
-        new_keys = set(after) - self._loaded_receipts
-        gone = self._loaded_receipts - set(after)
+        after: Dict[str, Dict[str, Any]] = {}
+        for key in set(store._lib_receipts) | set(store._idempotency_receipts):
+            a = store._lib_receipts.get(key)
+            b = store._idempotency_receipts.get(key)
+            base = self._loaded_receipts.get(key)
+            # The two tables mirror each other; whichever differs from the loaded snapshot is the fresh write.
+            if a is not None and (b is None or _canon(a) != base):
+                after[key] = a
+            else:
+                after[key] = b
+        new_keys = {k for k in after if self._loaded_receipts.get(k) != _canon(after[k])}
+        gone = set(self._loaded_receipts) - set(after)
         tbl = _q(self.schema, "trading_room_idempotency")
         for key in gone:
             t, u, op, scope, idem = key.split("|", 4)
@@ -342,7 +350,11 @@ class LibraryRelationalCodec:
                 "request_sha256, state, response_status, response_etag, response_mode, response_body, "
                 "response_sha256, response_bytes, response_shape_id, serializer_version, receipt_bytes, "
                 "created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,'inline',%s,%s,%s,"
-                "'inline.v1','json.v1',%s,%s,%s) ON CONFLICT DO NOTHING",
+                "'inline.v1','json.v1',%s,%s,%s) ON CONFLICT (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key) DO UPDATE SET "
+                "request_sha256=EXCLUDED.request_sha256, response_status=EXCLUDED.response_status, "
+                "response_etag=EXCLUDED.response_etag, response_body=EXCLUDED.response_body, "
+                "response_sha256=EXCLUDED.response_sha256, response_bytes=EXCLUDED.response_bytes, "
+                "receipt_bytes=EXCLUDED.receipt_bytes, created_at=EXCLUDED.created_at, expires_at=EXCLUDED.expires_at",
                 (t, u, op, scope, idem, r["request_sha256"], r["response_status"], r.get("response_etag"),
                  Jsonb(body), hashlib.sha256(_canon(body).encode()).hexdigest(), max(body_bytes, 1),
                  max(1, min(4096, body_bytes + 256)), _parse_ts(r["created_at"]), _parse_ts(r["expires_at"])))

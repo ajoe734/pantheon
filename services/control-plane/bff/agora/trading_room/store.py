@@ -1027,6 +1027,11 @@ class PostgresTradingRoomStore(TradingRoomStore):
                 self._lib_audit.extend(a for a in legacy if a["audit_id"] not in known)
             else:
                 getattr(self, attr).update(copy.deepcopy(legacy))
+        for incoming in (lib_payload.get("_lib_receipts") or {}, legacy_ws_receipts):
+            for rkey, rval in incoming.items():
+                existing = self._lib_receipts.get(rkey) or self._idempotency_receipts.get(rkey)
+                if existing is not None and existing != rval:
+                    raise RuntimeError(f"legacy receipt backfill conflict for {rkey!r}; refusing to overwrite")
         self._lib_receipts.update(copy.deepcopy(lib_payload.get("_lib_receipts") or {}))
         self._idempotency_receipts.update(copy.deepcopy(legacy_ws_receipts))
         # libprev_* -> canonical Workspace proposals (same IDs, bases, bindings, expiry preserved)
@@ -1062,7 +1067,8 @@ class PostgresTradingRoomStore(TradingRoomStore):
         # write Workspace-owned records (workspace_scope, Workspace commits) lock trading-room-v1 first.
         library_only = method in LIBRARY_ONLY_METHODS and not workspace_scope
         tenant_id = kwargs.get("tenant_id")
-        if tenant_id is None and method in {"idempotency_replay", "idempotency_receipt_count"} and args:
+        if tenant_id is None and method in {
+                "idempotency_replay", "idempotency_receipt_count", "record_idempotency_receipt"} and args:
             tenant_id = args[0]
         if method == "library_cleanup":
             tenant_id = kwargs.get("tenant_id")
@@ -1077,6 +1083,8 @@ class PostgresTradingRoomStore(TradingRoomStore):
                     (self._STATE_ID,),
                 ).fetchone()
                 self._load_payload(row[0] if row else {})
+            else:
+                self._load_payload({})  # never leak a previous call's trading-room-v1 state into a library-only call
             if uses_receipts:
                 self._init_library_state()
                 if write:

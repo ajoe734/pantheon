@@ -450,10 +450,11 @@ class LibraryStoreMixin:
                 f"Library metadata exceeds {B.LIBRARY_MAX_METADATA_BYTES_PER_OP} bytes per operation",
             )
         day = now[:10]
-        marker = self._lib_quota.get("cleanup:daily")
+        marker_key = f"cleanup:daily:{tenant_id}"  # per-tenant: hydration is tenant-scoped
+        marker = self._lib_quota.get(marker_key)
         if marker is None or marker.get("utc_day") != day:
             self._prune(now)  # daily cleanup pass; no extra scheduler
-            self._lib_quota["cleanup:daily"] = {"utc_day": day, "tenant_id": "", "user_id": None}
+            self._lib_quota[marker_key] = {"utc_day": day, "tenant_id": tenant_id, "user_id": None}
         user_row = self._quota_row(f"user:{tenant_id}:{user_id}", tenant_id, user_id, day)
         self._quota_row(f"tenant:{tenant_id}", tenant_id, None, day)
         if user_row["daily_mutations_count"] >= B.LIBRARY_DAILY_MUTATIONS_PER_USER:
