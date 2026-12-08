@@ -15,7 +15,7 @@ from services.execution.lean_runtime import paper_signal_producer as psp
 from services.execution.lean_runtime.intraday_settlement import index_slot_id, parse_ts, settle
 from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
 from services.execution.lean_runtime.signal_consumer import SignalConsumer
-from services.execution.lean_runtime.test_paper_signal_producer import retirement_r2_case
+from services.execution.lean_runtime.test_paper_signal_producer import recorded_parked_decision, retirement_r2_case
 
 NOW = "2026-12-03T02:00:00Z"
 
@@ -429,3 +429,409 @@ def test_retired_waiting_open_then_real_weekday_close_pause_then_recovery():
     assert sum(producer.tick([old, destination], "2026-12-03T06:45:00Z").values()) == 1
     settled = stores[old["binding_id"]].get_decision_record(pending["decision_id"] + "#intraday-settlement")
     assert settled["status"] == "settled" and settled["fill"]["price"] == 220
+
+
+def _hosted_20261208_pause_chain():
+    """Replay the 2026-12-08 hosted Hengyue binding chain and real recorded envelopes."""
+    raw, template = recorded_parked_decision()
+    probe_now = parse_ts("2026-12-08T09:10:00Z")
+    active_id = "rb-d2ad01c55c6b4d249260c1f93f74def5"
+    middle_id = "rb-2b0df30559154a93902c209b0318d95c"
+    predecessor_id = "rb-3516fc86e6f84649a499fc89f3c562b3"
+    pause_window = {
+        "reason_code": "operator_requested_pause",
+        "paused_at": "2026-12-08T00:50:30.626794Z",
+        "paused_by": "pantheon-dev-admin-test",
+        "resumed_at": "2026-12-08T01:10:31.173542Z",
+        "resumed_by": "pantheon-dev-admin-test",
+    }
+    predecessor = {
+        **deepcopy(template),
+        "binding_id": predecessor_id,
+        "status": "retired",
+        "deployment_mode": "paper",
+        "retired_at": "2026-11-18T07:00:02Z",
+        "replacement_binding_id": middle_id,
+        "metadata": {},
+    }
+    middle = {
+        **deepcopy(template),
+        "binding_id": middle_id,
+        "status": "retired",
+        "deployment_mode": "paper",
+        "effective_at": "2026-11-18T07:00:02Z",
+        "retired_at": "2026-11-25T07:00:02Z",
+        "replacement_binding_id": active_id,
+        "metadata": {"replacement_kind": "forward", "replacement_parent_binding_id": predecessor_id},
+    }
+    active = {
+        **deepcopy(template),
+        "binding_id": active_id,
+        "status": "active",
+        "deployment_mode": "paper",
+        "effective_at": "2026-11-25T07:00:02Z",
+        "metadata": {
+            "replacement_kind": "forward",
+            "replacement_parent_binding_id": middle_id,
+            "session_admission": {"reason_code": None, "paused_at": None, "resumed_at": pause_window["resumed_at"]},
+            "operator_pause_window": deepcopy(pause_window),
+        },
+    }
+    active.pop("retired_at", None)
+    active.pop("replacement_binding_id", None)
+
+    def make_pending(binding, did, *, direction, decision_day, target_day, decision_ts, target_bar, expires_at):
+        pending = deepcopy(raw["#intraday-pending"])
+        pending.update(decision_id=did, binding_id=binding["binding_id"], direction=direction)
+        pending.pop("grading_marks", None)
+        pending["plan"].update(
+            decision_day=decision_day,
+            target_day=target_day,
+            decision_time=decision_ts,
+            execution_target_bar_start=target_bar,
+            expires_at=expires_at,
+        )
+        out = pending["decision_out"]
+        out.update(
+            decision_id=did,
+            signal_id="sig-" + did,
+            run_id="run-" + did,
+            timestamp=decision_ts,
+            binding_id=binding["binding_id"],
+            action=direction,
+        )
+        out["metadata"].update(decision_id=did)
+        return pending
+
+    stores = {
+        predecessor_id: InMemoryPendingSignalStore(),
+        middle_id: InMemoryPendingSignalStore(),
+        active_id: InMemoryPendingSignalStore(),
+    }
+
+    # (2) Hosted pause sample: HOLD decided 12-07T06:59:12Z targeting 12-08 09:00+08:00.
+    did_pause = f"dec-{active_id}-3cbc0494bd12db1471b9744c"
+    pending_pause = make_pending(
+        active,
+        did_pause,
+        direction="HOLD",
+        decision_day="2026-12-07",
+        target_day="2026-12-08",
+        decision_ts="2026-12-07T06:59:12Z",
+        target_bar="2026-12-08T09:00:00+08:00",
+        expires_at="2026-12-09T08:55:00+08:00",
+    )
+    stores[active_id].put_decision_record(index_slot_id(active_id, "2026-12-07", 0), {"decision_id": did_pause})
+    stores[active_id].put_decision_record(did_pause + "#intraday-pending", pending_pause)
+    stores[active_id].put_decision_record(did_pause + "#intraday-settlement", {
+        **pending_pause,
+        "status": "expired_no_price",
+        "reason": "operator_paused",
+        "fill": None,
+        "expired_at": "2026-12-08T01:11:00Z",
+        "target_day": "2026-12-08",
+        "operator_pause_window": deepcopy(pause_window),
+    })
+    stores[active_id].put_decision_record(did_pause + "#journey", {
+        "journey_id": "jrn-" + did_pause,
+        "metadata": {"target_day": "2026-12-08"},
+    })
+    stores[active_id].put_decision_record(did_pause + "#lifecycle-sent:expired_no_price", {
+        "event_id": "evt-" + did_pause,
+        "reason_code": "operator_paused",
+        "target_day": "2026-12-08",
+    })
+
+    # (3) Ordinary post-resume trading: decided 12-08T06:43:58Z targeting 12-09, unsettled.
+    did_after = f"dec-{active_id}-0000000000007a2264397444"
+    pending_after = make_pending(
+        active,
+        did_after,
+        direction="BUY",
+        decision_day="2026-12-08",
+        target_day="2026-12-09",
+        decision_ts="2026-12-08T06:43:58Z",
+        target_bar="2026-12-09T09:00:00+08:00",
+        expires_at="2026-12-10T08:55:00+08:00",
+    )
+    stores[active_id].put_decision_record(index_slot_id(active_id, "2026-12-08", 0), {"decision_id": did_after})
+    stores[active_id].put_decision_record(did_after + "#intraday-pending", pending_after)
+
+    # (4) Predecessor legacy record written before PR #8124 (no target_open_before_retirement key).
+    did_legacy = f"dec-{predecessor_id}-4fa7e6314d0fb12dbbe9f8e2"
+    pending_legacy = make_pending(
+        predecessor,
+        did_legacy,
+        direction="SELL",
+        decision_day="2026-11-17",
+        target_day="2026-11-18",
+        decision_ts="2026-11-17T23:47:14Z",
+        target_bar="2026-11-18T09:00:00+08:00",
+        expires_at="2026-11-19T08:55:00+08:00",
+    )
+    legacy_settlement = {
+        **pending_legacy,
+        "status": "expired_no_price",
+        "reason": "superseded_by_publication",
+        "expired_at": "2026-11-18T07:00:02Z",
+        "retired_at": "2026-11-18T07:00:02Z",
+        "retired_binding_id": predecessor_id,
+        "replacement_binding_id": middle_id,
+        "target_day": "2026-11-18",
+        "fill": None,
+        "settlement_mode": "delayed_simulated",
+    }
+
+    return {
+        "now": probe_now,
+        "bindings": [predecessor, middle, active],
+        "active": active,
+        "predecessor": predecessor,
+        "stores": stores,
+        "did_pause": did_pause,
+        "did_after": did_after,
+        "did_legacy": did_legacy,
+        "pending_legacy": pending_legacy,
+        "legacy_settlement": legacy_settlement,
+        "make_pending": make_pending,
+    }
+
+
+def test_probe_hosted_pause_sample_skips_post_resume_and_isolates_legacy_superseded():
+    probe = load_probe("paper-parked-operator-pause")
+    ctx = _hosted_20261208_pause_chain()
+    stores = ctx["stores"]
+    store_for = lambda bid: stores[bid]
+    active = ctx["active"]
+    predecessor = ctx["predecessor"]
+
+    # (a) Operator-paused HOLD sample plus unsettled decision parked after resumed_at (and at exact resumed_at) -> exit 0.
+    did_at_resume = f"dec-{active['binding_id']}-at-resumed-at"
+    pending_at_resume = ctx["make_pending"](
+        active,
+        did_at_resume,
+        direction="BUY",
+        decision_day="2026-12-08",
+        target_day="2026-12-09",
+        decision_ts=active["metadata"]["operator_pause_window"]["resumed_at"],
+        target_bar="2026-12-09T09:00:00+08:00",
+        expires_at="2026-12-10T08:55:00+08:00",
+    )
+    stores[active["binding_id"]].put_decision_record(
+        index_slot_id(active["binding_id"], "2026-12-08", 1), {"decision_id": did_at_resume}
+    )
+    stores[active["binding_id"]].put_decision_record(did_at_resume + "#intraday-pending", pending_at_resume)
+
+    before = {bid: deepcopy(s._decision_records) for bid, s in stores.items()}
+    report_a = probe.check(ctx["bindings"], store_for, now=ctx["now"])
+    assert report_a["exit_code"] == 0
+    assert report_a["failures"] == []
+    assert report_a["waiting"] == []
+    assert report_a["legacy"] == []
+    assert [row["decision_id"] for row in report_a["decisions"]] == [ctx["did_pause"]]
+    assert report_a["decisions"][0]["operator_window_covers_target"] is True
+    assert {bid: s._decision_records for bid, s in stores.items()} == before
+
+    # (b) Same chain plus retired predecessor superseded_by_publication record without target_open_before_retirement -> exit 0 with 1 legacy entry.
+    pred_store = stores[predecessor["binding_id"]]
+    pred_store.put_decision_record(
+        index_slot_id(predecessor["binding_id"], "2026-11-17", 0), {"decision_id": ctx["did_legacy"]}
+    )
+    pred_store.put_decision_record(ctx["did_legacy"] + "#intraday-pending", ctx["pending_legacy"])
+    pred_store.put_decision_record(ctx["did_legacy"] + "#intraday-settlement", deepcopy(ctx["legacy_settlement"]))
+    before_b = {bid: deepcopy(s._decision_records) for bid, s in stores.items()}
+    report_b = probe.check(ctx["bindings"], store_for, now=ctx["now"])
+    assert report_b["exit_code"] == 0
+    assert report_b["failures"] == []
+    assert report_b["waiting"] == []
+    assert report_b["legacy"] == ["pre_r2_superseded:" + ctx["did_legacy"]]
+    assert [row["decision_id"] for row in report_b["decisions"]] == [ctx["did_pause"]]
+    assert {bid: s._decision_records for bid, s in stores.items()} == before_b
+
+    # Legacy alone (without any in-scope pause sample) must wait with exit 77 rather than pass.
+    only_legacy_stores = {
+        predecessor["binding_id"]: pred_store,
+        ctx["bindings"][1]["binding_id"]: InMemoryPendingSignalStore(),
+        active["binding_id"]: InMemoryPendingSignalStore(),
+    }
+    report_legacy_only = probe.check(ctx["bindings"], lambda bid: only_legacy_stores[bid], now=ctx["now"])
+    assert report_legacy_only["exit_code"] == 77
+    assert report_legacy_only["decisions"] == []
+    assert report_legacy_only["failures"] == []
+    assert report_legacy_only["legacy"] == ["pre_r2_superseded:" + ctx["did_legacy"]]
+
+    # (c) That same predecessor record carrying target_open_before_retirement=True (or False) keeps eligible_open_expired failure.
+    for flag in (True, False):
+        pred_store._decision_records[ctx["did_legacy"] + "#intraday-settlement"] = {
+            **ctx["legacy_settlement"],
+            "target_open_before_retirement": flag,
+        }
+        report_c = probe.check(ctx["bindings"], store_for, now=ctx["now"])
+        assert report_c["exit_code"] == 1
+        assert report_c["failures"] == ["eligible_open_expired:" + ctx["did_legacy"]]
+        assert report_c["legacy"] == []
+
+    # Restore legacy record without the key before testing (d).
+    pred_store._decision_records[ctx["did_legacy"] + "#intraday-settlement"] = deepcopy(ctx["legacy_settlement"])
+
+    # (d) A decision parked before resumed_at and still unsettled still waits with exit 77.
+    did_before_resume = f"dec-{active['binding_id']}-before-resume-unsettled"
+    pending_before_resume = ctx["make_pending"](
+        active,
+        did_before_resume,
+        direction="BUY",
+        decision_day="2026-12-07",
+        target_day="2026-12-08",
+        decision_ts="2026-12-08T00:55:00Z",
+        target_bar="2026-12-08T09:00:00+08:00",
+        expires_at="2026-12-09T08:55:00+08:00",
+    )
+    stores[active["binding_id"]].put_decision_record(
+        index_slot_id(active["binding_id"], "2026-12-07", 1), {"decision_id": did_before_resume}
+    )
+    stores[active["binding_id"]].put_decision_record(did_before_resume + "#intraday-pending", pending_before_resume)
+    report_d = probe.check(ctx["bindings"], store_for, now=ctx["now"])
+    assert report_d["exit_code"] == 77
+    assert report_d["failures"] == []
+    assert report_d["waiting"] == ["settlement_pending:" + did_before_resume]
+    assert report_d["legacy"] == ["pre_r2_superseded:" + ctx["did_legacy"]]
+
+
+def test_probe_paused_successor_chain_unaffected_by_resumed_operator_window():
+    probe = load_probe("paper-parked-operator-pause")
+    _, stores, old, destination, pending = world(reason="market_input_stale")
+    # Even if destination carries a recent resumed operator window from an earlier pause,
+    # a paused successor chain still checks retired-predecessor decisions (not skipped).
+    destination["metadata"]["operator_pause_window"] = {
+        "reason_code": "operator_requested_pause",
+        "paused_at": "2026-11-30T00:30:00Z",
+        "paused_by": "pantheon-dev-admin-test",
+        "resumed_at": "2026-11-30T01:10:00Z",
+        "resumed_by": "pantheon-dev-admin-test",
+    }
+    report = probe.check([old, destination], lambda bid: stores[bid], now=parse_ts(NOW))
+    assert report["exit_code"] == 0
+    assert report["failures"] == []
+    assert [row["decision_id"] for row in report["decisions"]] == [pending["decision_id"]]
+    # A pre-retirement superseded settlement on a paused successor still fails.
+    did = pending["decision_id"]
+    stores[old["binding_id"]].put_decision_record(did + "#intraday-settlement", {
+        **pending,
+        "status": "expired_no_price",
+        "reason": "superseded_by_publication",
+        "fill": None,
+        "expired_at": old["retired_at"],
+        "retired_at": old["retired_at"],
+        "retired_binding_id": old["binding_id"],
+        "replacement_binding_id": destination["binding_id"],
+        "target_day": pending["plan"]["target_day"],
+    })
+    fail_report = probe.check([old, destination], lambda bid: stores[bid], now=parse_ts(NOW))
+    assert fail_report["exit_code"] == 1
+    assert "pre_retirement_superseded:" + did in fail_report["failures"]
+
+
+def test_probe_predecessor_non_legacy_rows_and_contract_headers():
+    probe_path = Path(__file__).resolve().parents[3] / "acceptance/probes/paper-parked-operator-pause"
+    source = probe_path.read_text(encoding="utf-8")
+    assert "# acceptance-owner: PAPER-PAUSED-PARKED-RETENTION-20261203" in source
+    assert "# acceptance-compose-service: paper-signal-producer" in source
+    probe = load_probe("paper-parked-operator-pause")
+    assert "resumed_at" in (probe.__doc__ or "")
+    assert "target_open_before_retirement" in (probe.__doc__ or "")
+    assert "legacy" in (probe.__doc__ or "")
+
+    ctx = _hosted_20261208_pause_chain()
+    stores = ctx["stores"]
+    pred = ctx["predecessor"]
+    pred_store = stores[pred["binding_id"]]
+
+    # Pre-R2 legacy row + post-retirement superseded row + unreconciled expiry row on predecessor chain.
+    pred_store.put_decision_record(
+        index_slot_id(pred["binding_id"], "2026-11-17", 0), {"decision_id": ctx["did_legacy"]}
+    )
+    pred_store.put_decision_record(ctx["did_legacy"] + "#intraday-pending", ctx["pending_legacy"])
+    pred_store.put_decision_record(ctx["did_legacy"] + "#intraday-settlement", deepcopy(ctx["legacy_settlement"]))
+
+    did_post = f"dec-{pred['binding_id']}-post-retire-superseded"
+    pending_post = ctx["make_pending"](
+        pred,
+        did_post,
+        direction="BUY",
+        decision_day="2026-11-18",
+        target_day="2026-11-19",
+        decision_ts="2026-11-18T06:50:00Z",
+        target_bar="2026-11-19T09:00:00+08:00",
+        expires_at="2026-11-20T08:55:00+08:00",
+    )
+    pred_store.put_decision_record(index_slot_id(pred["binding_id"], "2026-11-18", 0), {"decision_id": did_post})
+    pred_store.put_decision_record(did_post + "#intraday-pending", pending_post)
+    pred_store.put_decision_record(did_post + "#intraday-settlement", {
+        **pending_post,
+        "status": "expired_no_price",
+        "reason": "superseded_by_publication",
+        "fill": None,
+        "expired_at": pred["retired_at"],
+        "retired_at": pred["retired_at"],
+        "retired_binding_id": pred["binding_id"],
+        "replacement_binding_id": pred["replacement_binding_id"],
+        "target_day": "2026-11-19",
+    })
+
+    did_unreconciled = f"dec-{pred['binding_id']}-unreconciled-expiry"
+    pending_unreconciled = ctx["make_pending"](
+        pred,
+        did_unreconciled,
+        direction="HOLD",
+        decision_day="2026-11-14",
+        target_day="2026-11-17",
+        decision_ts="2026-11-14T06:50:00Z",
+        target_bar="2026-11-17T09:00:00+08:00",
+        expires_at="2026-11-18T08:55:00+08:00",
+    )
+    pred_store.put_decision_record(
+        index_slot_id(pred["binding_id"], "2026-11-14", 0), {"decision_id": did_unreconciled}
+    )
+    pred_store.put_decision_record(did_unreconciled + "#intraday-pending", pending_unreconciled)
+    pred_store.put_decision_record(did_unreconciled + "#intraday-settlement", {
+        **pending_unreconciled,
+        "status": "expired_no_price",
+        "reason": "target_session_not_reconciled_by_expiry",
+        "fill": None,
+        "expired_at": "2026-11-18T08:55:00+08:00",
+    })
+
+    report = probe.check(ctx["bindings"], lambda bid: stores[bid], now=ctx["now"])
+    assert report["exit_code"] == 0
+    assert report["failures"] == []
+    assert report["waiting"] == []
+    assert report["legacy"] == ["pre_r2_superseded:" + ctx["did_legacy"]]
+    assert {row["decision_id"] for row in report["decisions"]} == {ctx["did_pause"], did_post, did_unreconciled}
+
+    # An active (non-retired) binding with superseded_by_publication without the key must still fail, never legacy.
+    active = ctx["active"]
+    did_bad_active = f"dec-{active['binding_id']}-bad-superseded"
+    pending_bad = ctx["make_pending"](
+        active,
+        did_bad_active,
+        direction="BUY",
+        decision_day="2026-12-06",
+        target_day="2026-12-07",
+        decision_ts="2026-12-06T06:50:00Z",
+        target_bar="2026-12-07T09:00:00+08:00",
+        expires_at="2026-12-08T08:55:00+08:00",
+    )
+    stores[active["binding_id"]].put_decision_record(
+        index_slot_id(active["binding_id"], "2026-12-06", 0), {"decision_id": did_bad_active}
+    )
+    stores[active["binding_id"]].put_decision_record(did_bad_active + "#intraday-pending", pending_bad)
+    stores[active["binding_id"]].put_decision_record(did_bad_active + "#intraday-settlement", {
+        **pending_bad,
+        "status": "expired_no_price",
+        "reason": "superseded_by_publication",
+        "fill": None,
+    })
+    bad_report = probe.check(ctx["bindings"], lambda bid: stores[bid], now=ctx["now"])
+    assert bad_report["exit_code"] == 1
+    assert bad_report["failures"] == ["eligible_open_expired:" + did_bad_active]
+    assert bad_report["legacy"] == ["pre_r2_superseded:" + ctx["did_legacy"]]

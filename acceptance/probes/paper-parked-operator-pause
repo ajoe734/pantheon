@@ -10,6 +10,12 @@ Reads at most 45 day indexes and 2000 decisions per binding; excess fails.
 Exit 77 until an operator-window or paused-successor parked decision exists.
 Retains the R2 resume/replacement checks and checks standalone deadline closes
 using their frozen operator window, settlement, journey and accepted event receipt.
+Scope rules: (1) on an operator-window chain (when not a paused successor),
+decisions whose decision_out timestamp is at or after the window's resumed_at
+are ordinary post-resume trading and are skipped; (2) pre-R2 retired-binding
+superseded_by_publication settlements written without the
+target_open_before_retirement key are reported in the separate legacy list
+instead of failing or counting as an in-scope sample.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -42,9 +48,26 @@ def indexed(store, bid, now):
             yield str(entry["decision_id"])
 
 
+def _is_legacy_pre_r2_superseded(binding, settled, marker):
+    if (binding.get("status") != "retired"
+            or settled.get("status") != "expired_no_price"
+            or settled.get("reason") != "superseded_by_publication"
+            or settled.get("fill") is not None
+            or marker is not None
+            or "target_open_before_retirement" in settled
+            or settled.get("retired_binding_id") != binding["binding_id"]
+            or not settled.get("retired_at")
+            or not binding.get("retired_at")):
+        return False
+    try:
+        return parse_ts(settled["retired_at"]) == parse_ts(binding["retired_at"])
+    except ValueError:
+        return False
+
+
 def check(bindings, store_for, *, now):
     by_id = {b["binding_id"]: b for b in bindings}
-    rows, failures, waiting = [], [], []
+    rows, failures, waiting, legacy = [], [], [], []
     for binding in bindings:
         bid = binding["binding_id"]
         retired = binding.get("status") == "retired"
@@ -62,6 +85,10 @@ def check(bindings, store_for, *, now):
         for did in indexed(store, bid, now):
             pending = store.get_decision_record(did + "#intraday-pending")
             if pending is None:
+                continue
+            decided_at = (pending.get("decision_out") or {}).get("timestamp")
+            if (operator_window and window.get("resumed_at") and not paused_successor
+                    and decided_at and parse_ts(decided_at) >= parse_ts(window["resumed_at"])):
                 continue
             settled = store.get_decision_record(did + "#intraday-settlement")
             marker = store.get_decision_record(did + "#intraday-enqueued")
@@ -142,6 +169,9 @@ def check(bindings, store_for, *, now):
                     waiting.append("expiry_event_pending:" + did)
                 elif terminal_event.get("reason_code") != "operator_paused" or terminal_event.get("target_day") != pending["plan"]["target_day"]:
                     failures.append("operator_expiry_event:" + did)
+            elif settled.get("reason") == "superseded_by_publication" and _is_legacy_pre_r2_superseded(binding, settled, marker):
+                rows.pop()
+                legacy.append("pre_r2_superseded:" + did)
             elif settled.get("reason") in {"operator_paused", "superseded_by_publication"}:
                 failures.append("eligible_open_expired:" + did)
             elif settled.get("status") == "settled":
@@ -159,7 +189,7 @@ def check(bindings, store_for, *, now):
             elif settled.get("reason") != "target_session_not_reconciled_by_expiry":
                 failures.append("unknown_outcome:" + did)
     code = 1 if failures else 77 if not rows or waiting else 0
-    return {"exit_code": code, "decisions": rows, "failures": failures, "waiting": waiting}
+    return {"exit_code": code, "decisions": rows, "failures": failures, "waiting": waiting, "legacy": legacy}
 
 
 def main():
