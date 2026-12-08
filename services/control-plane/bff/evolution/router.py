@@ -33,6 +33,8 @@ from __future__ import annotations
 import json
 import logging
 import hashlib
+import time
+from contextlib import contextmanager
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from threading import Lock
@@ -40,7 +42,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from fastapi import APIRouter, Body, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Header, HTTPException, Query, Response
 
 from services.control_plane.bff.command_adapters.base import ActionUnavailableError
 from services.control_plane.bff.models import ErrorCode, ObjectType
@@ -280,6 +282,44 @@ def _is_approval_forbidden_error(exc: BaseException) -> bool:
         if isinstance(val, int) and not isinstance(val, bool) and val == 403:
             return True
     return False
+
+
+EVOLUTION_JOURNAL_MAX_WORKERS = 8
+
+
+def _parallel_map(executor: ThreadPoolExecutor, fn: Callable[[Any], Any], items: List[Any]) -> List[Any]:
+    """Run ``fn`` over ``items`` on the per-request executor, preserving order.
+
+    Every task gets its own copy of the request context (owner authorization,
+    tenant, deadlines, request-scoped once reader); the first error re-raises.
+    """
+    futures = [executor.submit(copy_context().run, fn, item) for item in items]
+    return [future.result() for future in futures]
+
+
+class _JournalPhases:
+    """Per-request phase timer rendered as a W3C ``Server-Timing`` header."""
+
+    ORDER = ("owner_lists", "incident_classes", "pool_versions", "surfaces", "page_projection", "compose")
+
+    def __init__(self) -> None:
+        self._started = time.perf_counter()
+        self._durations: Dict[str, float] = {}
+
+    @contextmanager
+    def phase(self, name: str):
+        begin = time.perf_counter()
+        try:
+            yield
+        finally:
+            self._durations[name] = self._durations.get(name, 0.0) + (time.perf_counter() - begin) * 1000.0
+
+    def header(self) -> str:
+        # compose = remaining request time not attributed to an owner-read phase.
+        total = (time.perf_counter() - self._started) * 1000.0
+        spent = sum(v for k, v in self._durations.items() if k != "compose")
+        durations = {**self._durations, "compose": max(0.0, total - spent)}
+        return ", ".join(f"{name};dur={durations.get(name, 0.0):.1f}" for name in self.ORDER)
 
 
 class _JournalApprovalIsolatedReadStore:
@@ -740,7 +780,12 @@ def _caller_tenant(identity: Any) -> Optional[str]:
 
 
 def _read_paper_owner_pools(
-    store: Any, tenant_id: Optional[str], snapshot_at: str, *, personas: Optional[List[Dict[str, Any]]] = None
+    store: Any,
+    tenant_id: Optional[str],
+    snapshot_at: str,
+    *,
+    personas: Optional[List[Dict[str, Any]]] = None,
+    parallel_map: Optional[Callable[[Callable[[Any], Any], List[Any]], List[Any]]] = None,
 ) -> Dict[str, Any]:
     """Bounded owner reads of the strategy pool versions of paper_owner personas in one tenant.
 
@@ -784,14 +829,19 @@ def _read_paper_owner_pools(
     capped = owners[:EVOLUTION_JOURNAL_MAX_POOL_PERSONAS]
     result["personas"] = capped
     failures: List[str] = []
-    for persona in capped:
+    def _read_version(persona: Dict[str, Any]) -> Tuple[str, Any, Optional[str]]:
         persona_id = str(persona.get("persona_id") or persona.get("id")).strip()
-        result["reads"]["pool_version_reads"] += 1
         try:
-            result["versions"][persona_id] = reader(persona_id, tenant_id)
+            return persona_id, reader(persona_id, tenant_id), None
         except Exception as exc:  # noqa: BLE001
-            result["versions"][persona_id] = None
-            failures.append(f"{persona_id}:{type(exc).__name__}")
+            return persona_id, None, f"{persona_id}:{type(exc).__name__}"
+
+    mapper = parallel_map or (lambda fn, items: [fn(i) for i in items])
+    for persona_id, version, failure in mapper(_read_version, list(capped)):
+        result["reads"]["pool_version_reads"] += 1
+        result["versions"][persona_id] = version
+        if failure:
+            failures.append(failure)
     notes: List[str] = []
     if failures:
         notes.append("owner_read_failed:" + ",".join(failures))
@@ -1283,8 +1333,52 @@ def create_evolution_router(
         page_token: Optional[str] = None,
         page_size: int = Query(default=20, ge=1, le=200),
         authorization: Optional[str] = Header(default=None),
+        response: Response = None,  # type: ignore[assignment]
     ) -> Dict[str, Any]:
-        """BFF: compose Management Evolution Journal aggregate rows."""
+        """BFF: compose Management Evolution Journal aggregate rows.
+
+        Independent owner reads overlap on one per-request executor (at most
+        ``EVOLUTION_JOURNAL_MAX_WORKERS`` threads, ended with the request); each
+        phase's duration is reported in the ``Server-Timing`` response header.
+        """
+        phases = _JournalPhases()
+        executor = ThreadPoolExecutor(
+            max_workers=EVOLUTION_JOURNAL_MAX_WORKERS, thread_name_prefix="journal"
+        )
+        try:
+            payload = _compose_evolution_journal(
+                executor, phases,
+                view=view, source_type=source_type, status=status, action_type=action_type,
+                risk_level=risk_level, persona=persona, mutation_review=mutation_review,
+                decision=decision, include_system=include_system, page_token=page_token,
+                page_size=page_size, authorization=authorization,
+            )
+        finally:
+            executor.shutdown(wait=True)
+        if response is not None:
+            response.headers["Server-Timing"] = phases.header()
+        return payload
+
+    def _compose_evolution_journal(
+        executor: ThreadPoolExecutor,
+        phases: "_JournalPhases",
+        *,
+        view: Optional[str] = None,
+        source_type: Optional[str] = None,
+        status: Optional[str] = None,
+        action_type: Optional[str] = None,
+        risk_level: Optional[str] = None,
+        persona: Optional[str] = None,
+        mutation_review: Optional[str] = None,
+        decision: Optional[str] = None,
+        include_system: bool = False,
+        page_token: Optional[str] = None,
+        page_size: int = 20,
+        authorization: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        def _pmap(fn: Callable[[Any], Any], items: List[Any]) -> List[Any]:
+            return _parallel_map(executor, fn, items)
+
         identity = _extract_ident(authorization)
         _require_read(identity)
 
@@ -1306,25 +1400,33 @@ def create_evolution_router(
         snapshot_at = _utc_now()
         read_store = _get_store()
 
-        decisions = list(getattr(read_store, "list_evolution_decisions", lambda: [])() or [])
-        postmortems, postmortem_draft_total, unfetched_draft_count = evolution_journal_read_postmortems(
-            read_store,
-            view=view_mode,
-            page_size=page_size,
-            page_token=page_token,
-            has_persona_filter=has_persona_filter,
-            has_decision_or_mr_filter=has_decision_or_mr_filter,
-        )
-        freeze_orders = list(getattr(read_store, "list_freeze_orders", lambda: [])() or [])
-        rollbacks = list(getattr(read_store, "list_all_rollbacks", lambda: [])() or [])
+        def _list_personas() -> List[Dict[str, Any]]:
+            try:
+                return list(getattr(read_store, "list_personas", lambda **kw: [])() or [])
+            except Exception:  # noqa: BLE001
+                return []
+
+        with phases.phase("owner_lists"):
+            list_tasks = [
+                lambda: list(getattr(read_store, "list_evolution_decisions", lambda: [])() or []),
+                lambda: evolution_journal_read_postmortems(
+                    read_store,
+                    view=view_mode,
+                    page_size=page_size,
+                    page_token=page_token,
+                    has_persona_filter=has_persona_filter,
+                    has_decision_or_mr_filter=has_decision_or_mr_filter,
+                ),
+                lambda: list(getattr(read_store, "list_freeze_orders", lambda: [])() or []),
+                lambda: list(getattr(read_store, "list_all_rollbacks", lambda: [])() or []),
+                _list_personas,
+            ]
+            decisions, pm_read, freeze_orders, rollbacks, all_personas = _pmap(lambda t: t(), list_tasks)
+        postmortems, postmortem_draft_total, unfetched_draft_count = pm_read
         journal_read_store = _JournalApprovalIsolatedReadStore(read_store)
 
         # One persona list serves subject classification
         # and the strategy pool reads (bounded; see _read_paper_owner_pools).
-        try:
-            all_personas = list(getattr(read_store, "list_personas", lambda **kw: [])() or [])
-        except Exception:  # noqa: BLE001
-            all_personas = []
         personas_by_id = {
             str(p.get("persona_id") or p.get("id") or ""): p for p in all_personas if isinstance(p, dict)
         }
@@ -1361,9 +1463,8 @@ def create_evolution_router(
 
         # Copy each request context separately: owner authorization, tenant,
         # deadlines and request read caches must survive the thread boundary.
-        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="journal-class") as executor:
-            pending = [executor.submit(copy_context().run, _read_incident_class, ref) for ref in cold_refs]
-            incident_results = [future.result() for future in pending]
+        with phases.phase("incident_classes"):
+            incident_results = _pmap(_read_incident_class, list(cold_refs))
         for ref, rec in incident_results:
             if isinstance(rec, dict) and rec:
                 incidents_by_id[ref] = rec
@@ -1392,9 +1493,11 @@ def create_evolution_router(
                 incident_classes=incident_classes,
             )
 
-        pools = _read_paper_owner_pools(
-            read_store, _caller_tenant(identity), snapshot_at, personas=all_personas
-        )
+        with phases.phase("pool_versions"):
+            pools = _read_paper_owner_pools(
+                read_store, _caller_tenant(identity), snapshot_at, personas=all_personas,
+                parallel_map=_pmap,
+            )
 
         def _journal_surface_status_fn(dataset: str, *, snapshot_at: str, **kwargs: Any) -> Dict[str, Any]:
             if dataset == "approval_decisions" and journal_read_store.approval_forbidden:
@@ -1407,10 +1510,12 @@ def create_evolution_router(
                     return _surface_status_fn(dataset, snapshot_at=snapshot_at, source="missing", **kwargs)
                 raise
 
-        surfaces = evolution_journal_surfaces(
-            snapshot_at=snapshot_at,
-            dataset_surface_status_fn=_journal_surface_status_fn,
-        )
+        with phases.phase("surfaces"):
+            surfaces = evolution_journal_surfaces(
+                snapshot_at=snapshot_at,
+                dataset_surface_status_fn=_journal_surface_status_fn,
+                parallel_map=_pmap,
+            )
         surfaces["strategy_pools"] = pools["surface"]
 
         items: List[Dict[str, Any]] = []
@@ -1753,37 +1858,47 @@ def create_evolution_router(
             end_idx = start_idx + page_size
             if end_idx < total:
                 next_page_token = str(end_idx)
-        for it in page_items:
-            if it.get("entry_type") == "evolution_decision" and isinstance(it.get("mutation_review"), dict):
-                dec_id = str(it.get("source_id") or "")
-                raw_dec = dec_by_id.get(dec_id) or {}
-                ev_class = it.get("evidence_class") or evolution_journal_decision_evidence_class(raw_dec)
-                full_proj = None
-                if mutation_review_projection is not None:
-                    full_proj = mutation_review_projection(
-                        dec_id,
-                        identity=identity,
-                        snapshot_at=snapshot_at,
-                        decision=raw_dec or None,
-                        read_surface=journal_read_store,
-                    )
-                if full_proj is None:
-                    app_dec = journal_read_store.get_approval_decision_by_id(raw_dec.get("approval_decision_id"))
-                    full_proj = dict(it.get("mutation_review") or {})
-                    full_proj["approval_decision"] = app_dec
-                for field in ("metadata", "provenance", "origin"):
-                    if field in raw_dec and field not in full_proj:
-                        full_proj[field] = raw_dec[field]
-                full_proj["evidence_class"] = ev_class
-                # The decision row keeps its own record/status/summary/target;
-                # only the nested mutation_review is hydrated.
-                it["mutation_review"] = full_proj
+        def _project_page_item(it: Dict[str, Any]) -> Dict[str, Any]:
+            dec_id = str(it.get("source_id") or "")
+            raw_dec = dec_by_id.get(dec_id) or {}
+            ev_class = it.get("evidence_class") or evolution_journal_decision_evidence_class(raw_dec)
+            full_proj = None
+            if mutation_review_projection is not None:
+                full_proj = mutation_review_projection(
+                    dec_id,
+                    identity=identity,
+                    snapshot_at=snapshot_at,
+                    decision=raw_dec or None,
+                    read_surface=journal_read_store,
+                )
+            if full_proj is None:
+                app_dec = journal_read_store.get_approval_decision_by_id(raw_dec.get("approval_decision_id"))
+                full_proj = dict(it.get("mutation_review") or {})
+                full_proj["approval_decision"] = app_dec
+            for field in ("metadata", "provenance", "origin"):
+                if field in raw_dec and field not in full_proj:
+                    full_proj[field] = raw_dec[field]
+            full_proj["evidence_class"] = ev_class
+            return full_proj
+
+        projected_items = [
+            it for it in page_items
+            if it.get("entry_type") == "evolution_decision" and isinstance(it.get("mutation_review"), dict)
+        ]
+        with phases.phase("page_projection"):
+            projections = _pmap(_project_page_item, projected_items)
+        for it, full_proj in zip(projected_items, projections):
+            # The decision row keeps its own record/status/summary/target;
+            # only the nested mutation_review is hydrated.
+            it["mutation_review"] = full_proj
 
         if journal_read_store.approval_forbidden and surfaces.get("approval_decisions", {}).get("status") != "unavailable":
-            surfaces = evolution_journal_surfaces(
-                snapshot_at=snapshot_at,
-                dataset_surface_status_fn=_journal_surface_status_fn,
-            )
+            with phases.phase("surfaces"):
+                surfaces = evolution_journal_surfaces(
+                    snapshot_at=snapshot_at,
+                    dataset_surface_status_fn=_journal_surface_status_fn,
+                    parallel_map=_pmap,
+                )
             surfaces["strategy_pools"] = pools["surface"]
 
         meta = _snap_meta(snapshot_at)

@@ -1395,18 +1395,27 @@ def evolution_journal_surfaces(
     *,
     snapshot_at: str,
     dataset_surface_status_fn: Callable[..., Dict[str, Any]],
+    parallel_map: Optional[Callable[[Callable[[Any], Any], List[Any]], List[Any]]] = None,
 ) -> Dict[str, Any]:
-    source_surfaces = {
-        "evolution_decisions": dataset_surface_status_fn("evolution_decisions", snapshot_at=snapshot_at),
-        "postmortems": dataset_surface_status_fn("postmortems", snapshot_at=snapshot_at),
-        "freeze_orders": dataset_surface_status_fn("freeze_orders", snapshot_at=snapshot_at),
-        "rollbacks": dataset_surface_status_fn("all_rollbacks", snapshot_at=snapshot_at),
-        "approval_decisions": dataset_surface_status_fn("approval_decisions", snapshot_at=snapshot_at),
-        "personas": dataset_surface_status_fn("personas", snapshot_at=snapshot_at),
-        "persona_bindings": dataset_surface_status_fn("persona_bindings", snapshot_at=snapshot_at),
-        "runtime_bindings": dataset_surface_status_fn("runtime_bindings", snapshot_at=snapshot_at),
-        "incidents": dataset_surface_status_fn("incidents", snapshot_at=snapshot_at),
-    }
+    datasets = (
+        ("evolution_decisions", "evolution_decisions"),
+        ("postmortems", "postmortems"),
+        ("freeze_orders", "freeze_orders"),
+        ("rollbacks", "all_rollbacks"),
+        ("approval_decisions", "approval_decisions"),
+        ("personas", "personas"),
+        ("persona_bindings", "persona_bindings"),
+        ("runtime_bindings", "runtime_bindings"),
+        ("incidents", "incidents"),
+    )
+
+    def _status(pair: Tuple[str, str]) -> Dict[str, Any]:
+        return dataset_surface_status_fn(pair[1], snapshot_at=snapshot_at)
+
+    # ``parallel_map`` preserves input order and re-raises the first error, so
+    # the result equals the sequential evaluation.
+    statuses = list((parallel_map or (lambda fn, items: [fn(i) for i in items]))(_status, list(datasets)))
+    source_surfaces = {key: status for (key, _), status in zip(datasets, statuses)}
     # Composed mutation_review surface
     mutation_statuses = [
         source_surfaces["evolution_decisions"].get("status", "ok"),
