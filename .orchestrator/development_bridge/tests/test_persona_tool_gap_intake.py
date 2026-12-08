@@ -1282,7 +1282,7 @@ def test_forbidden_engineering_scope_blocks_all_repo_control_auth_bff_execution_
         "services/openclaw-gateway-adapter/persona_tool_broker.py",
         "persona_tool_broker.py",
         "docker-compose.yml",
-        "docs/operations/problem-register.md",
+        "docs/operations/example-ops-doc.md",
     ):
         assert approval_targets.is_forbidden_engineering_scope_path(extra_blocked) is True, extra_blocked
         assert intake.is_forbidden_engineering_scope_path(extra_blocked) is True, extra_blocked
@@ -1490,22 +1490,25 @@ def test_r3_deva_allowed_scope_upper_bound_processing_revoke_race_real_overlap_a
     assert "from services." not in intake_source
     assert "import services." not in intake_source
     orch_dir = str(Path(intake.__file__).resolve().parents[1])
-    # Use site-packages from current interpreter without repo root on sys.path (matches live supervisor venv).
+    # Use interpreter's portable stdlib (-I -S skips editable .pth hooks that expose `services`)
+    # plus site-packages from current interpreter without repo root on sys.path (matches live supervisor venv).
     site_paths = [p for p in sys.path if "site-packages" in p or "dist-packages" in p]
+    isolated_script = (
+        "import sys\n"
+        f"sys.path = [{orch_dir!r}] + list(sys.path) + {site_paths!r}\n"
+        "from development_bridge import persona_tool_gap_intake as m\n"
+        "assert 'services' not in sys.modules\n"
+        "try:\n"
+        "    import services\n"
+        "except ModuleNotFoundError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('services must not be importable in isolated supervisor venv')\n"
+        "assert m.is_forbidden_engineering_scope_path('scripts/ai_status.py') is True\n"
+        "print('SUPERVISOR_ISOLATED_OK')\n"
+    )
     proc = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            (
-                "import sys; "
-                f"sys.path = [{orch_dir!r}] + {site_paths!r} + [p for p in sys.path if p.startswith('/usr/lib')]; "
-                "from development_bridge import persona_tool_gap_intake as m; "
-                "assert 'services' not in sys.modules; "
-                "assert m.is_forbidden_engineering_scope_path('scripts/ai_status.py') is True; "
-                "print('SUPERVISOR_ISOLATED_OK')"
-            ),
-        ],
+        [sys.executable, "-I", "-S", "-c", isolated_script],
         capture_output=True,
         text=True,
         check=False,

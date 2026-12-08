@@ -421,7 +421,7 @@ def test_r3_strict_brokered_tool_allowlist_capability_binding_and_engineering_sc
         "services/openclaw-gateway-adapter/persona_tool_broker.py",
         "persona_tool_broker.py",
         "docker-compose.yml",
-        "docs/operations/problem-register.md",
+        "docs/operations/example-ops-doc.md",
     ):
         assert approval_targets.is_forbidden_engineering_scope_path(blocked) is True, blocked
     for allowed in (
