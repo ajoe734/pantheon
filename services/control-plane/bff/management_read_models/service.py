@@ -2418,7 +2418,7 @@ def _pulse_latest_outcome(reader: Any, binding: Dict[str, Any], snap: str) -> Di
                 requested_quantity = None
         return {**result, "status": "available", "occurred_at": at, "journey_id": projection.journey_id,
                 "symbol": item.get("symbol"),
-                "action": item.get("side") or item.get("action") or event.get("side") or event.get("action") or detail.get("side") or detail.get("action"),
+                "action": item.get("side") or item.get("action") or event.get("side") or event.get("action") or detail.get("side") or detail.get("action") or detail.get("decision_action") or None,
                 "quantity": requested_quantity,
                 "decision_status": outcome.get("status") or item.get("status") or event.get("stage_status") or "available",
                 "reason": outcome.get("reason_code"),

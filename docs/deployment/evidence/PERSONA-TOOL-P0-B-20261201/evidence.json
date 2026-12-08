@@ -2,13 +2,15 @@
   "schema_version": "pantheon.persona-tool.p0-b-evidence.v1",
   "task_id": "PERSONA-TOOL-P0-B-20261201",
   "title": "Read the session-bound Persona capability snapshot",
-  "generation": 6,
-  "task_generation": 18,
-  "owner": "Antigravity2",
-  "reviewer": "Codex",
+  "generation": 7,
+  "task_generation": 20,
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "prior_source_owner": "Antigravity2",
+  "prior_source_reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "design_v2_pr": "https://github.com/ajoe734/pantheon/pull/8268",
-  "base_dev_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "base_dev_sha": "794ae82fae6193c3d91bea133e4478ad7be88eff",
   "shared_ci_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8459",
   "shared_ci_prereq_merge_commit": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
   "shared_ci_prereq_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47391172960",
@@ -22,6 +24,9 @@
   "gen4_merge_commit": "79a2af4c2834a4c7f51311fbcb49576df3a79106",
   "gen5_merged_pr": "https://github.com/ajoe734/pantheon/pull/8436",
   "gen5_merge_commit": "9a93a991e35404be1baeb18b7304736506ed10e5",
+  "gen6_merged_pr": "https://github.com/ajoe734/pantheon/pull/8451",
+  "gen6_head_sha": "fcd23978d06ca8f6332e3e7dfe7f81bfdfc33314",
+  "gen6_merge_commit": "2ed7aac9a2a14b56d55e5a278acc9956d3bf0727",
   "anchor_commits": [
     "b6e5a0cae394bc5ecd0ec4cc1b61314cc5d77467",
     "1418ea48b65dea90a6c3ded0d773dbb3a0dd5c57",
@@ -52,19 +57,154 @@
     "6ec934baf75f59599f10d2e55e5ae46dcba58d68",
     "f6a5536c96d447064281fd760046f243f009da8d",
     "ff73973d6d29da086624d83af1d834a4f26a30e2",
-    "938f29600204de12cba73f922e8d1b811434d75d"
+    "938f29600204de12cba73f922e8d1b811434d75d",
+    "fcd23978d06ca8f6332e3e7dfe7f81bfdfc33314"
   ],
   "delivery_states": {
-    "merged": false,
-    "deployed": false,
-    "accepted": false,
+    "merged": true,
+    "deployed": true,
+    "accepted": true,
+    "evidence_closeout_pr_merged": false,
     "gen2_source_merged": true,
     "gen3_source_merged": true,
     "gen4_source_merged": true,
     "gen5_source_merged": true,
+    "gen6_source_merged": true,
+    "accepted_hosted_release_sha": "29f8b9161e163bf97c978645ef150d42a787be9e",
+    "accepted_hosted_bff_build_at": "2026-12-07T09:14:23Z",
     "prior_deployed_root": "47297470715 (BFF b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8 + FE 244849e91cf381db8d9d930030eaebac60b2ea48; prior 47274656383 carried #8242/#8300/#8336/#8407)",
-    "hosted_two_tenant_accepted": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 6 (DEC04_P0B_EFFECTIVE_ACCESS_CURRENT_OWNER) aligns existing P0-B owner, adapter, broker, and plugin enforcement with 04_CAPABILITY_AND_TOOL_CONTRACTS §4 and 05_SECURITY_AND_GOVERNANCE §3 after the 2026-12-04T15:33Z two-tenant component readback (SHA-256 87ddac40252b0b9f57461a556f573c928d424715589e95e67217d0ecb4e7510a) showed explicit historical snapshot_id queries returning allowed/executable=true for a revoked pilot. Closes Codex independent review REJECT findings on head a5c439e49b1385116511a3fe1f3e9aa433f014a3 (broker tool_pins[tool].pin_conflict enforcement and plugin /authorize denial TTL persistence), head 1e1e63989f9360b195c7b36001391b5be710d2c4 (plugin execute /call session-wide denial propagation across matching host registrations), head ceff150b35ce2705e50b507fe7849b2e36d6c795 (known Persona direct native read live broker/owner authority enforcement through existing POST /internal/persona-tools/v1/authorize without trusting stale allowNativeRead=true), AND head 3c0ceafbca268bd799fdfd76ad2d03f796188bf0 (decoupling cold llm_input-observed Persona session classification from PLUGIN_RUNTIME_TTL_MS schema freshness and run_id lookup so missing host identity always fails closed and stale observations still enforce live native-read authority). Following Codex source approval on ff73973d6d29da086624d83af1d834a4f26a30e2 and merge of shared CI fix PR #8459 (CI-PYTHON-OPENTELEMETRY-COMPAT-20261204, origin/dev 316d5135913de32c0bdb2f4cc2b990ef34741f49, CI run 47391172960), task/PERSONA-TOOL-P0-B-20261201 forward-merged origin/dev cleanly as 938f29600204de12cba73f922e8d1b811434d75d with zero source code changes, re-ran all bounded verification suites on the merged base, and refreshed this frozen-head evidence manifest for required CI and exact-head independent review. Preserves #8436 first-page cursor and WS RPC latency fixes, bound historical ceiling, immutable historical snapshots, normal trading Persona settings, non-Persona agent behavior, and separate hosted acceptance milestones. This PR head is not yet merged, deployed, or accepted."
+    "hosted_two_tenant_accepted": true,
+    "completion_tracks": {
+      "functional": {
+        "status": "done",
+        "updated_at": "2026-12-04T19:42:10Z",
+        "updated_by": "Human/Ops"
+      },
+      "hosted": {
+        "status": "done",
+        "updated_at": "2026-12-07T14:44:37Z",
+        "updated_by": "Human/Ops"
+      }
+    },
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. All P0-B product source code is merged on dev (PR #8451 head fcd23978d06ca8f6332e3e7dfe7f81bfdfc33314 merged at 2ed7aac9a2a14b56d55e5a278acc9956d3bf0727; earlier PRs #8242/#8336/#8407/#8436; completion_tracks.functional=done), deployed on hosted dev release 29f8b9161e163bf97c978645ef150d42a787be9e (BFF build 2026-12-07T09:14:23Z; container SHA-256 verified against git show 29f8b9161), and accepted on hosted dev via DEC07_P0B_HOSTED_TWO_TENANT_ACCEPTED (completion_tracks.hosted=done; redacted bundle sha256:3755cda09c41fbea017fc1010a7b5942c2cd87fc87268d27affbfff57ad50361). This Generation 7 evidence-only closeout PR modifies ONLY docs/deployment/evidence/PERSONA-TOOL-P0-B-20261201/evidence.json and docs/deployment/evidence/PERSONA-TOOL-P0-B-20261201/README.md (zero product or test code changes) and is pending independent review by Claude and merge by canonical auto-integrator (evidence_closeout_pr_merged=false)."
+  },
+  "hosted_two_tenant_acceptance_20261207": {
+    "reason_code": "DEC07_P0B_HOSTED_TWO_TENANT_ACCEPTED",
+    "canonical_track": "completion_tracks.hosted",
+    "status": "done",
+    "recorded_at": "2026-12-07T14:44:37Z",
+    "recorded_by": "Human/Ops",
+    "source_functional_track": {
+      "reason_code": "DEC04_ORIGINAL_CAPABILITY_SOURCE_MERGED",
+      "status": "done",
+      "recorded_at": "2026-12-04T19:42:10Z",
+      "recorded_by": "Human/Ops",
+      "pr": "https://github.com/ajoe734/pantheon/pull/8451",
+      "head_sha": "fcd23978d06ca8f6332e3e7dfe7f81bfdfc33314",
+      "merge_commit_sha": "2ed7aac9a2a14b56d55e5a278acc9956d3bf0727",
+      "merged_at": "2026-12-04T19:39:52Z",
+      "merged_by": "canonical_auto_integrator",
+      "independent_reviewer": "Codex",
+      "ci_jobs": [
+        "https://github.com/ajoe734/pantheon/actions/runs/47401772770/job/145291289075",
+        "https://github.com/ajoe734/pantheon/actions/runs/47401772611/job/145281779916"
+      ],
+      "earlier_merged_source_prs": [
+        {"pr": "https://github.com/ajoe734/pantheon/pull/8242", "head_sha": "7fb039aafe753549e107fe63bb99d745bf9e2650", "merge_commit_sha": "fd75a83a2ba2789263b3c961af24bb10b8987762"},
+        {"pr": "https://github.com/ajoe734/pantheon/pull/8336", "head_sha": "79d5f2553feb4b3c6d9db2aed20924acd680e0ec", "merge_commit_sha": "9956b60321096afcb7d259e57a5e8cfe279b9bd4"},
+        {"pr": "https://github.com/ajoe734/pantheon/pull/8407", "head_sha": "6340c387637b57b65d7ebcebd49c5129b63c9f6d", "merge_commit_sha": "79a2af4c2834a4c7f51311fbcb49576df3a79106"},
+        {"pr": "https://github.com/ajoe734/pantheon/pull/8436", "head_sha": "1ef866d1ee3f838c3c2f579dae355e73b649b97a", "merge_commit_sha": "9a93a991e35404be1baeb18b7304736506ed10e5"}
+      ]
+    },
+    "operator_decisions": [
+      "2026-12-06T14:10Z: controlled second-tenant session approved; ordinary personas untouched",
+      "2026-12-07T14:45Z: owner/Gateway outage accepted via merged service-bound tests instead of inducing an outage on shared hosted dev"
+    ],
+    "served_release": {
+      "release_sha": "29f8b9161e163bf97c978645ef150d42a787be9e",
+      "bff_build_timestamp": "2026-12-07T09:14:23Z",
+      "git_ancestry_verified": "Both PR #8451 merge commit 2ed7aac9a2a14b56d55e5a278acc9956d3bf0727 and served release 29f8b9161e163bf97c978645ef150d42a787be9e are verified ancestors of origin/dev 794ae82fae6193c3d91bea133e4478ad7be88eff.",
+      "container_sha256_verification": {
+        "containers": [
+          "pantheon-persona-1",
+          "pantheon-openclaw-gateway-adapter-1"
+        ],
+        "verified_files_matching_git_show_29f8b9161": [
+          "services/persona/write_owner.py",
+          "services/control-plane/persona/persona_policy_resolver.py",
+          "services/openclaw-gateway-adapter/persona_tool_broker.py"
+        ]
+      }
+    },
+    "evidence_artifacts": {
+      "redacted_two_tenant_bundle": {
+        "uri": "ssh://chloe_ong_dev_cctech_support_com@35.194.154.62/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/PERSONA-TOOL-P0-B-20261201/two-tenant-20261207/two-tenant-acceptance-20261207.json",
+        "sha256": "3755cda09c41fbea017fc1010a7b5942c2cd87fc87268d27affbfff57ad50361"
+      },
+      "supplementary_refs": [
+        "ssh://chloe_ong_dev_cctech_support_com@35.194.154.62/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/PERSONA-TOOL-P0-B-20261201/two-tenant-20261207/p0b-2t-out.json",
+        "ssh://chloe_ong_dev_cctech_support_com@35.194.154.62/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/PERSONA-TOOL-P0-B-20261201/two-tenant-20261207/p0b-2t-forged.json",
+        "ssh://chloe_ong_dev_cctech_support_com@35.194.154.62/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/PERSONA-TOOL-P0-B-20261201/root65-owner-finalize-20261204/bundle.json",
+        "sha256:1252d7409c4f837313f83c7d39e3fcaa05376a4ab4474640a051f6a13b4c22a7"
+      ]
+    },
+    "tenant_1_ordinary_daily_cycle": {
+      "tenant_id": "tenant-dev",
+      "window_utc": "2026-12-07T10:02Z..2026-12-07T10:09Z",
+      "purpose": "daily_cycle",
+      "profile_revision": "persona-tool-profile-v2:cbf467fad325",
+      "gateway_sessions": [
+        "gateway-session:persona-2448c7053e33ea48da47/64fee7bd-565a-4d2a-bcd7-696ae5841b24",
+        "gateway-session:persona-6507750312870d03a241/94514354-ea63-4ac7-b97f-41408913cc68",
+        "gateway-session:persona-ee7112a829d38b9135ac/9c20659c-7962-4a91-98ba-771800fa7ac4"
+      ],
+      "schema_ref_lookup_sha256": "13b019275eb2916d20190969250cc640f843dc0af1c807072b85a1af8ee49be6",
+      "observed_behavior": "All three ordinary trading personas issued model-chosen persona_capability_snapshot calls (empty cursor first page accepted) and include_schema_ref lookups returning schema sha256:13b019275eb2916d20190969250cc640f843dc0af1c807072b85a1af8ee49be6; native read reported in unknown_or_degraded (runtime_identity_unverified, invocable=false, catalog partial). Ordinary persona capability state remained byte-identical before and after."
+    },
+    "tenant_2_research_readonly_pilot": {
+      "tenant_id": "pantheon-dev",
+      "persona_id": "persona-p0b-ro-pilot-dev",
+      "purpose": "research_readonly",
+      "executed_at": "2026-12-07T14:38Z",
+      "verified_scenarios": {
+        "revision_isolation": "Two real model sessions bound to revisions r1/r2 each returned only their own snapshot; first session record unchanged after r2; both historical snapshots readable with their own revision.",
+        "revocation": "After a revoked snapshot the owner current state is capability_access_revoked and new sessions bound to the older active r2 or unbound are refused at registration (403).",
+        "cross_tenant_isolation": "Cross-tenant action-capability and capability-snapshot reads return 404 with no fields in both directions.",
+        "forged_identity_probes_refused": [
+          "unregistered session",
+          "replayed session key",
+          "out-of-profile tool",
+          "missing broker credential",
+          "call without hook authorization",
+          "unknown agent"
+        ],
+        "outage_verification": "Owner/Gateway outage accepted via merged service-bound tests per operator decision 2026-12-07T14:45Z rather than inducing an outage on shared hosted dev.",
+        "driver_check_note": "One driver check (GET /api/personas/{id} with the persona-plane service token) was mis-specified: that route takes no X-Tenant-Id and admits service tokens globally by design; not a P0-B surface."
+      }
+    },
+    "runtime_budget_impact": {
+      "one_off_probe_footprint": "3 immutable snapshots, 2 broker runs (3600s TTL), 2 model turns",
+      "new_recurring_jobs": 0,
+      "new_persistent_writers": 0,
+      "ordinary_persona_capability_state_byte_identical": true
+    },
+    "closeout_scope": {
+      "product_or_test_files_modified": [],
+      "evidence_files_updated": [
+        "docs/deployment/evidence/PERSONA-TOOL-P0-B-20261201/evidence.json",
+        "docs/deployment/evidence/PERSONA-TOOL-P0-B-20261201/README.md"
+      ],
+      "residuals_satisfied": [
+        "RES-P0B-002"
+      ],
+      "residuals_retained": [
+        "RES-P0B-003",
+        "RES-P0B-004",
+        "RES-P0B-005",
+        "RES-P0B-007",
+        "RES-P0B-008"
+      ]
+    }
   },
   "shared_ci_fix_forward_merge_refresh": {
     "reason_code": "DEC04_SHARED_CI_FIX_MERGED",
@@ -833,9 +973,12 @@
     },
     {
       "id": "RES-P0B-002",
-      "severity": "post_merge_hosted_acceptance",
-      "summary": "Live hosted managed-dev verification (two enrolled tenants, real Gateway + Adapter + Persona owner deployment with P0-B image SHA/digest) cannot run until P0-B is merged and deployed (and live effective != [] additionally depends on RES-P0B-005).",
-      "required_action": "Track separately as deployed/accepted after merge; never equate merged with accepted."
+      "severity": "satisfied_by_hosted_two_tenant_acceptance",
+      "status": "satisfied",
+      "satisfied_at": "2026-12-07T14:44:37Z",
+      "satisfied_by": "DEC07_P0B_HOSTED_TWO_TENANT_ACCEPTED",
+      "summary": "Satisfied on hosted dev release 29f8b9161e163bf97c978645ef150d42a787be9e (BFF build 2026-12-07T09:14:23Z; redacted bundle sha256:3755cda09c41fbea017fc1010a7b5942c2cd87fc87268d27affbfff57ad50361): all three ordinary trading personas in tenant-dev completed 2026-12-07 10:02-10:09Z daily_cycle model-chosen persona_capability_snapshot + include_schema_ref lookups, and tenant pantheon-dev pilot persona-p0b-ro-pilot-dev completed r1/r2 revision isolation, revocation refusal (403), bidirectional cross-tenant 404, and six forged-identity refusals (owner/Gateway outage accepted via merged service-bound tests per operator decision 2026-12-07T14:45Z). Native read remains honestly reported in unknown_or_degraded (runtime_identity_unverified, catalog partial) under retained RES-P0B-005.",
+      "required_action": "None for P0-B closeout; RES-P0B-005 remains separately tracked for upstream Gateway native tool runtime schema/version exposure."
     },
     {
       "id": "RES-P0B-003",
