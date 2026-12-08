@@ -294,6 +294,10 @@ _SCHEMA_FILES = {
     "chart_v2": os.path.join(_SPECS_DIR, "v3_1", "chart_spec_v2.schema.json"),
     "widget_v2_1": os.path.join(_SPECS_DIR, "v3_1", "widget_spec_v2_1.schema.json"),
     "registry_v2": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v2.schema.json"),
+}
+# Successor schemas published by the v2.3 bundle (bundle_index.v1_16.json); the pinned-checksum
+# fixture for the original three members above is intentionally untouched.
+_SUCCESSOR_SCHEMA_FILES = {
     "registry_v3": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v3.schema.json"),
     "chart_v2_1": os.path.join(_SPECS_DIR, "v3_1", "chart_spec_v2_1.schema.json"),
     "widget_v2_2": os.path.join(_SPECS_DIR, "v3_1", "widget_spec_v2_2.schema.json"),
@@ -356,7 +360,7 @@ _schema_cache: Dict[str, Any] = {}
 
 def _schema(key: str) -> dict:
     if key not in _schema_cache:
-        with open(_SCHEMA_FILES[key]) as f:
+        with open(_SCHEMA_FILES.get(key) or _SUCCESSOR_SCHEMA_FILES[key]) as f:
             _schema_cache[key] = json.load(f)
     return _schema_cache[key]
 

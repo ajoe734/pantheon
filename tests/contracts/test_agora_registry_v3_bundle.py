@@ -181,12 +181,12 @@ def test_bundle_v1_16_complete_and_verified():
     assert idx["openapi"]["path"].endswith("agora_v1_14.openapi.yaml")
     members = set(idx["files"])
     for key in ("chart_v2_1", "widget_v2_2", "data_v2", "plugin_v1", "library_v1_1", "registry_v3"):
-        assert "specs/agora/" + str(Path(wr._SCHEMA_FILES[key]).relative_to(SPECS)) in members, key
+        assert "specs/agora/" + str(Path(wr._SUCCESSOR_SCHEMA_FILES.get(key) or wr._SCHEMA_FILES[key]).relative_to(SPECS)) in members, key
     for v in ("v1", "v2", "v3"):
         assert f"specs/agora/widget_registry.{v}.json" in members
     assert "specs/agora/widget_registry.release.json" in members
     assert idx["registry_releases"]["widget_registry.v2"] == V2_SHA
     assert bundle.verify_index(idx)
     # every released schema member of every schema key is in the bundle
-    for p in wr._SCHEMA_FILES.values():
+    for p in [*wr._SCHEMA_FILES.values(), *wr._SUCCESSOR_SCHEMA_FILES.values()]:
         assert "specs/agora/" + str(Path(p).relative_to(SPECS)) in members, p
