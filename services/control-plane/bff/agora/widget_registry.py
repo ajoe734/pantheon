@@ -644,7 +644,17 @@ def validate_widget_spec_any(widget: Any) -> dict:
     if ver == "2.1":
         return validate_widget_spec_v21(widget)
     if ver == "2.0" or ver is None:
-        return _validate_widget_spec(widget if isinstance(widget, dict) else {})
+        spec = widget if isinstance(widget, dict) else {}
+        pinned = spec.get("registry_version") or LEGACY_VALIDATION_REGISTRY_VERSION
+        if pinned not in REGISTRY_RELEASE_FILES:
+            return {
+                "valid": False,
+                "errors": [_err("REGISTRY_VERSION_UNKNOWN", "registry_version", f"unknown registry_version {pinned!r}")],
+                "warnings": [],
+                "registry_version": None,
+                "schema_hash": None,
+            }
+        return _validate_widget_spec(spec, pinned)
     return {
         "valid": False,
         "errors": [_err("SPEC_VERSION_UNSUPPORTED", "spec_version", f"unsupported spec_version {ver!r}")],

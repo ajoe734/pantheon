@@ -2149,8 +2149,8 @@ class TradingRoomService:
         if strategy_lens is not None and (not isinstance(strategy_lens, str) or not strategy_lens.strip()):
             self.validation_failed(["strategyLens must be a non-empty string"], status_code=400)
         installed_template = body.get("installedTemplate", body.get("installed_template"))
-        if installed_template is not None and not isinstance(installed_template, (dict, str)):
-            self.validation_failed(["installedTemplate must be an object or id string"], status_code=400)
+        if installed_template is not None and not isinstance(installed_template, dict):
+            self.validation_failed(["installedTemplate must be an object"], status_code=400)
         recipient_bindings = body.get("recipientBindings", body.get("recipient_bindings")) or {}
         if not isinstance(recipient_bindings, dict):
             self.validation_failed(["recipientBindings must be an object"], status_code=400)

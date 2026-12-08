@@ -381,6 +381,7 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
 
+        source_failed = False
         events = []
         data_as_of = None
         is_stale = False
@@ -406,8 +407,9 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
                 data_as_of = now_str
             except Exception:
                 events = []
+                source_failed = True
 
-        if not events and is_live_profile:
+        if source_failed or (not events and is_live_profile):
             return WidgetDataQueryResponse(
                 widget_type=self.widget_type,
                 status=WidgetDataStatus.UNAVAILABLE.value,
@@ -416,7 +418,7 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cutoff_str,
                 lineage=[],
                 data={},
-                unavailable_reason=WidgetUnavailableReason.DATA_MISSING.value,
+                unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
             )
 
         cutoff_dt = _parse_iso(cutoff_str)
@@ -474,6 +476,7 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
 
+        source_failed = False
         candidates = []
         data_as_of = None
         if self._data_provider is not None:
@@ -498,8 +501,9 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
                     data_as_of = pools[0].get("snapshot_at")
             except Exception:
                 candidates = []
+                source_failed = True
 
-        if not candidates and is_live_profile:
+        if source_failed or (not candidates and is_live_profile):
             return WidgetDataQueryResponse(
                 widget_type=self.widget_type,
                 status=WidgetDataStatus.UNAVAILABLE.value,
@@ -508,7 +512,7 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cutoff_str,
                 lineage=[],
                 data={},
-                unavailable_reason=WidgetUnavailableReason.DATA_MISSING.value,
+                unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
             )
 
         counts: Dict[str, int] = {}
@@ -561,6 +565,7 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
 
+        source_failed = False
         candidates = []
         data_as_of = None
         if self._data_provider is not None:
@@ -585,8 +590,9 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
                     data_as_of = pools[0].get("snapshot_at")
             except Exception:
                 candidates = []
+                source_failed = True
 
-        if not candidates and is_live_profile:
+        if source_failed or (not candidates and is_live_profile):
             return WidgetDataQueryResponse(
                 widget_type=self.widget_type,
                 status=WidgetDataStatus.UNAVAILABLE.value,
@@ -595,7 +601,7 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cutoff_str,
                 lineage=[],
                 data={},
-                unavailable_reason=WidgetUnavailableReason.DATA_MISSING.value,
+                unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
             )
 
         return WidgetDataQueryResponse(
@@ -643,6 +649,7 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
 
+        source_failed = False
         evidence = []
         data_as_of = None
         if self._data_provider is not None:
@@ -668,8 +675,9 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
                 data_as_of = now_str
             except Exception:
                 evidence = []
+                source_failed = True
 
-        if not evidence and is_live_profile:
+        if source_failed or (not evidence and is_live_profile):
             return WidgetDataQueryResponse(
                 widget_type=self.widget_type,
                 status=WidgetDataStatus.UNAVAILABLE.value,
@@ -678,7 +686,7 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cutoff_str,
                 lineage=[],
                 data={},
-                unavailable_reason=WidgetUnavailableReason.DATA_MISSING.value,
+                unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
             )
 
         return WidgetDataQueryResponse(

@@ -17,6 +17,8 @@
     "bff_route_diff.py --mode fail-hard exits 1 (597 backend_missing_frontend vs frontend manifest); not compared against pre-change HEAD",
     "full-repo run of the whole test suite",
     "production entitlement provider: default deployment denies all library data-source entitlements until a provider is supplied",
-    "execute-plans FE e2e Alias A stub not touched (other repo)"
+    "execute-plans FE e2e Alias A stub not touched (other repo)",
+    "StrategyPerformance/AccountPositions/RiskMetrics/FactorSeries data providers are not wired to a live source in create_trading_data_router; they return explicit unavailable until a provider is supplied",
+    "review round 2: added MemoryResearchPlanStore/PostgresResearchPlanStore.list_research_plans (tenant+user scoped); adapters return status=unavailable/SOURCE_UNAVAILABLE on unwired or failing stores on all profiles; installedTemplate string ids rejected 400; validate_widget_spec_any honors pinned registry_version (unknown -> REGISTRY_VERSION_UNKNOWN)"
   ]
 }
