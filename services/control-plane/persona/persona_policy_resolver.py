@@ -509,8 +509,12 @@ def _evaluate_single_snapshot_action_capability(
     from integrations.openclaw.persona_agent_sync import (
         PERSONA_AGENT_TOOL_PROFILE,
         PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+        PERSONA_PROPOSAL_TOOL,
         PERSONA_RESEARCH_READONLY_TOOL_PROFILE,
         active_harness_version,
+        persona_native_v3_enabled_for_persona,
+        persona_tool_profile_revision,
     )
 
     pid = persona.get("persona_id")
@@ -587,10 +591,19 @@ def _evaluate_single_snapshot_action_capability(
         # ceiling derives from the broker profile, the active harness and owner
         # policy below. Explicit restrictions/expiry above and below still apply.
         advisory_receipt = meta.get("scope") == "paper_advisory" and run_purpose == "daily_cycle"
-        base_ceiling = set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+        v3_active = (
+            run_purpose == "daily_cycle"
+            and persona_native_v3_enabled_for_persona(str(pid or ""), persona)
+        )
+        base_profile = PERSONA_NATIVE_AGENT_TOOL_PROFILE if v3_active else PERSONA_AGENT_TOOL_PROFILE
+        base_ceiling = set(base_profile["allow"])
         effective_ceiling = base_ceiling | set(profile_grants["effective_granted_tools"])
-        granted_tools = PERSONA_AGENT_TOOL_PROFILE["allow"] if advisory_receipt else snapshot.get("effective_tools")
+        granted_tools = base_profile["allow"] if advisory_receipt else snapshot.get("effective_tools")
         snap_tool_set = {str(t).strip() for t in (granted_tools or []) if str(t).strip()}
+        if v3_active and not advisory_receipt and PERSONA_PROPOSAL_TOOL in snap_tool_set:
+            # Enrolled v3 daily personas inherit v3 native tools & read_action_evidence_segment
+            # over legacy v2 daily snapshots unless explicitly revoked by owner profile state.
+            snap_tool_set = (snap_tool_set | base_ceiling) - set(profile_grants["revoked_or_expired_tools"])
         tools = snap_tool_set & effective_ceiling
 
         # Revocation, expiry, and kill-switch precedence over any historical snapshot:
@@ -706,11 +719,14 @@ def _evaluate_single_snapshot_action_capability(
     granted = advisory_receipt or "research_note" in snapshot.get("allowed_capabilities", [])
     if deliverable != "research_note" or not granted:
         return deny("downgraded_access", "deliverable_not_granted")
+    active_rev_out = profile_grants["active_revision"]
+    if not active_rev_out and v3_active:
+        active_rev_out = persona_tool_profile_revision(PERSONA_NATIVE_AGENT_TOOL_PROFILE)
     out.update(status="allowed", reason="owner_access_and_daily_workflow_verified",
                blocked_reason=None, effective_tools=sorted(tools), effective_workflows=sorted(workflows),
                accessible_data=sorted(accessible - revoked), allowed_deliverables=["research_note"],
                snapshot_id=snapshot.get("snapshot_id"), can_be_assigned=True, can_receive_persona_action=True,
-               active_profile_revision=profile_grants["active_revision"],
+               active_profile_revision=active_rev_out,
                pending_profile_revision=profile_grants["pending_revision"],
                profile_activation_state=profile_grants["activation_state"],
                revoked_decisions=sorted(profile_grants["revoked_decisions"]),

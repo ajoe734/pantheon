@@ -142,6 +142,20 @@ def bars_per_year(frequency: str) -> int:
     return TRADING_SESSIONS_PER_YEAR * bars_per_session(frequency)
 
 
+SHARPE_STD_EPSILON = 1e-12
+
+
+def _return_std(returns: Sequence[float], *, ddof: int = 1) -> float:
+    n = len(returns)
+    denom = n - ddof
+    if n == 0 or denom <= 0:
+        return 0.0
+    if not all(math.isfinite(r) for r in returns):
+        return float("nan")
+    mean = sum(returns) / n
+    return (sum((r - mean) ** 2 for r in returns) / denom) ** 0.5
+
+
 def _annualized_sharpe(returns: Sequence[float], periods_per_year: int, *, ddof: int = 0) -> float:
     n = len(returns)
     if n == 0:
@@ -151,7 +165,7 @@ def _annualized_sharpe(returns: Sequence[float], periods_per_year: int, *, ddof:
     if denom <= 0:
         return 0.0
     std = (sum((r - mean) ** 2 for r in returns) / denom) ** 0.5
-    return (mean / std) * (periods_per_year ** 0.5) if std > 1e-12 else 0.0
+    return (mean / std) * (periods_per_year ** 0.5) if std > SHARPE_STD_EPSILON else 0.0
 
 
 def _parse_aware(value: Any, label: str) -> datetime:
@@ -823,19 +837,17 @@ class StubVectorbtBackend:
 
         # Aggregate: mean of per-instrument metrics
         returns = [m["total_return"] for m in per_instrument.values()]
-        sharpes = [m["sharpe_ratio"] for m in per_instrument.values()]
         drawdowns = [m["max_drawdown"] for m in per_instrument.values()]
         mean_return = sum(returns) / len(returns) if returns else 0.0
-        mean_sharpe = sum(sharpes) / len(sharpes) if sharpes else 0.0
         mean_drawdown = sum(drawdowns) / len(drawdowns) if drawdowns else 0.0
         total_trades = sum(m["trade_count"] for m in per_instrument.values())
 
         aggregate: dict[str, Any] = {
             "num_instruments": dataset.num_instruments,
             "mean_total_return": round(mean_return, 6),
-            "mean_sharpe_ratio": round(mean_sharpe, 6),
             "mean_max_drawdown": round(mean_drawdown, 6),
             "total_trades": total_trades,
+            **_aggregate_sharpe_metrics(per_instrument),
         }
         if not _is_intraday(dataset):
             aggregate["fill_convention"] = config.fill_convention
@@ -868,14 +880,39 @@ def _intraday_aggregate(
 
 NO_TRADING_ACTIVITY = "no_trading_activity"
 ZERO_RETURN_VARIANCE = "zero_return_variance"
+EXPLAINED_SHARPE_UNDEFINED_REASONS = (NO_TRADING_ACTIVITY, ZERO_RETURN_VARIANCE)
 
 
-def _sharpe_undefined_reason(metrics: Mapping[str, Any]) -> str | None:
+def _portfolio_daily_sharpe(pf: Any) -> tuple[float, float | None]:
+    """Compute per-instrument daily Sharpe with the adapter's degenerate-variance epsilon.
+
+    vectorbt 1.1.1 returns ``inf`` for all-zero returns and huge finite numbers
+    (e.g. ~2.89e16 for 30 constant 0.1% returns) for near-constant return series.
+    When return std <= ``SHARPE_STD_EPSILON``, return ``nan`` so the instrument is
+    classified by ``_sharpe_undefined_reason`` instead of producing a huge number.
+    """
+    returns_raw = pf.returns()
+    if hasattr(returns_raw, "dropna"):
+        returns = [float(r) for r in returns_raw.dropna()]
+    else:
+        returns = [float(r) for r in returns_raw]
+    return_std = _return_std(returns, ddof=1)
+    if math.isfinite(return_std) and return_std <= SHARPE_STD_EPSILON:
+        return float("nan"), return_std
+    raw_sharpe = float(pf.sharpe_ratio())
+    return (round(raw_sharpe, 6) if math.isfinite(raw_sharpe) else raw_sharpe), return_std
+
+
+def _sharpe_undefined_reason(
+    metrics: Mapping[str, Any], *, return_std: float | None = None
+) -> str | None:
     """Name why a non-finite Sharpe is a legitimate zero-activity outcome.
 
-    Sharpe is 0/0 when nothing traded or returns never varied. A non-finite
-    Sharpe from an instrument that traded and had return variance stays
-    unexplained so downstream consumers keep rejecting it fail-closed.
+    Sharpe is 0/0 when nothing traded or returns never varied (including
+    constant non-zero return series whose std <= ``SHARPE_STD_EPSILON``). A
+    non-finite Sharpe from an instrument that traded and had non-degenerate
+    return variance stays unexplained so downstream consumers keep rejecting it
+    fail-closed.
     """
 
     if math.isfinite(metrics["sharpe_ratio"]):
@@ -884,29 +921,72 @@ def _sharpe_undefined_reason(metrics: Mapping[str, Any]) -> str | None:
         return NO_TRADING_ACTIVITY
     if metrics["total_return"] == 0 and metrics["max_drawdown"] == 0:
         return ZERO_RETURN_VARIANCE
+    if return_std is not None and math.isfinite(return_std) and return_std <= SHARPE_STD_EPSILON:
+        return ZERO_RETURN_VARIANCE
     return None
 
 
-def _annotate_sharpe_reason(metrics: dict[str, Any]) -> None:
-    reason = _sharpe_undefined_reason(metrics)
+def _annotate_sharpe_reason(
+    metrics: dict[str, Any], *, return_std: float | None = None
+) -> None:
+    reason = _sharpe_undefined_reason(metrics, return_std=return_std)
     if reason is not None:
         metrics["sharpe_undefined_reason"] = reason
 
 
-def _aggregate_sharpe_reason(per_instrument: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Aggregate reason only when every non-finite Sharpe is explained."""
+def _aggregate_sharpe_metrics(
+    per_instrument: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Build aggregate Sharpe fields from per-instrument metrics (single source of truth).
 
-    reasons: set[str] = set()
+    The mean is taken over instruments with a finite Sharpe. Instruments whose
+    Sharpe is undefined for an explained reason (``no_trading_activity``,
+    ``zero_return_variance``) are excluded and counted by reason. If no
+    instrument has a finite Sharpe, or any instrument's non-finite Sharpe is
+    unexplained, ``mean_sharpe_ratio`` stays non-finite. ``sharpe_undefined_reason``
+    keeps its aggregate meaning (present only when the aggregate itself is
+    undefined and every non-finite instrument is explained).
+    """
+
+    all_sharpes: list[float] = []
+    finite_sharpes: list[float] = []
+    excluded: dict[str, int] = {}
+    has_unexplained_nonfinite = False
+
     for metrics in per_instrument.values():
-        if math.isfinite(metrics["sharpe_ratio"]):
+        sharpe = float(metrics["sharpe_ratio"])
+        all_sharpes.append(sharpe)
+        if math.isfinite(sharpe):
+            finite_sharpes.append(sharpe)
             continue
         reason = metrics.get("sharpe_undefined_reason")
-        if reason is None:
-            return {}
-        reasons.add(reason)
-    if not reasons:
-        return {}
-    return {"sharpe_undefined_reason": NO_TRADING_ACTIVITY if NO_TRADING_ACTIVITY in reasons else ZERO_RETURN_VARIANCE}
+        if reason in EXPLAINED_SHARPE_UNDEFINED_REASONS:
+            excluded[reason] = excluded.get(reason, 0) + 1
+        else:
+            has_unexplained_nonfinite = True
+
+    excluded_sorted = {reason: excluded[reason] for reason in sorted(excluded)}
+    out: dict[str, Any] = {
+        "sharpe_instruments_defined": len(finite_sharpes),
+        "sharpe_instruments_excluded": excluded_sorted,
+    }
+    if not all_sharpes:
+        out["mean_sharpe_ratio"] = 0.0
+        return out
+    if has_unexplained_nonfinite:
+        out["mean_sharpe_ratio"] = sum(all_sharpes) / len(all_sharpes)
+        return out
+    if not finite_sharpes:
+        out["mean_sharpe_ratio"] = sum(all_sharpes) / len(all_sharpes)
+        if excluded_sorted:
+            out["sharpe_undefined_reason"] = (
+                NO_TRADING_ACTIVITY
+                if NO_TRADING_ACTIVITY in excluded_sorted
+                else ZERO_RETURN_VARIANCE
+            )
+        return out
+    out["mean_sharpe_ratio"] = round(sum(finite_sharpes) / len(finite_sharpes), 6)
+    return out
 
 
 def _instrument_tax_rate(instrument: str, config: BacktestConfig) -> float:
@@ -1099,9 +1179,21 @@ class VectorbtBackend:
                     commission_rate=comm_rate,
                     tax_rate=inst_tax_rate,
                 )
+                daily_return_std: float | None = None
+                if _is_intraday(dataset):
+                    sharpe_ratio = round(
+                        _annualized_sharpe(
+                            [float(r) for r in pf.returns().dropna()],
+                            bars_per_year(dataset.data_frequency),
+                            ddof=1,
+                        ),
+                        6,
+                    )
+                else:
+                    sharpe_ratio, daily_return_std = _portfolio_daily_sharpe(pf)
                 per_instrument[inst] = {
                     "total_return": round(float(pf.total_return()), 6),
-                    "sharpe_ratio": round(float(pf.sharpe_ratio()), 6),
+                    "sharpe_ratio": sharpe_ratio,
                     "max_drawdown": round(abs(float(pf.max_drawdown())), 6),
                     "final_portfolio_value": round(float(pf.final_value()), 4),
                     "trade_count": int(pf.orders.count()),
@@ -1112,12 +1204,6 @@ class VectorbtBackend:
                 if _is_intraday(dataset):
                     gross_pf = _simulate(0.0)
                     per_instrument[inst].update(
-                        sharpe_ratio=round(
-                            _annualized_sharpe(
-                                [float(r) for r in pf.returns().dropna()], bars_per_year(dataset.data_frequency), ddof=1
-                            ),
-                            6,
-                        ),
                         gross_total_return=round(float(gross_pf.total_return()), 6),
                         gross_final_portfolio_value=round(float(gross_pf.final_value()), 4),
                         bars_per_year=bars_per_year(dataset.data_frequency),
@@ -1129,7 +1215,7 @@ class VectorbtBackend:
                         fill_rule="next_open" if daily_next_open else "decision_close",
                         unfilled_decisions=list(fill_gaps.get(inst, [])),
                     )
-                _annotate_sharpe_reason(per_instrument[inst])
+                _annotate_sharpe_reason(per_instrument[inst], return_std=daily_return_std)
                 continue
             short_ma = closes.rolling(short_window).mean()
             long_ma = closes.rolling(long_window).mean()
@@ -1176,9 +1262,10 @@ class VectorbtBackend:
                 commission_rate=comm_rate,
                 tax_rate=inst_tax_rate,
             )
+            sharpe_ratio, daily_return_std = _portfolio_daily_sharpe(pf)
             per_instrument[inst] = {
                 "total_return": round(float(pf.total_return()), 6),
-                "sharpe_ratio": round(float(pf.sharpe_ratio()), 6),
+                "sharpe_ratio": sharpe_ratio,
                 "max_drawdown": round(abs(float(pf.max_drawdown())), 6),
                 "final_portfolio_value": round(float(pf.final_value()), 4),
                 "trade_count": int(pf.trades.count()),
@@ -1188,15 +1275,13 @@ class VectorbtBackend:
                 "unfilled_decisions": ma_gaps,
                 **cost_summary,
             }
-            _annotate_sharpe_reason(per_instrument[inst])
+            _annotate_sharpe_reason(per_instrument[inst], return_std=daily_return_std)
 
         returns = [m["total_return"] for m in per_instrument.values()]
-        sharpes = [m["sharpe_ratio"] for m in per_instrument.values()]
         drawdowns = [m["max_drawdown"] for m in per_instrument.values()]
         aggregate: dict[str, Any] = {
             "num_instruments": len(per_instrument),
             "mean_total_return": round(sum(returns) / len(returns), 6) if returns else 0.0,
-            "mean_sharpe_ratio": round(sum(sharpes) / len(sharpes), 6) if sharpes else 0.0,
             "mean_max_drawdown": round(sum(drawdowns) / len(drawdowns), 6) if drawdowns else 0.0,
             "total_trades": sum(m["trade_count"] for m in per_instrument.values()),
             "total_round_trips": sum(int(m.get("round_trips", 0)) for m in per_instrument.values()),
@@ -1211,7 +1296,7 @@ class VectorbtBackend:
             "total_fees_paid": round(
                 sum(float(m.get("total_fees_paid", 0.0)) for m in per_instrument.values()), 6
             ),
-            **_aggregate_sharpe_reason(per_instrument),
+            **_aggregate_sharpe_metrics(per_instrument),
         }
         if not _is_intraday(dataset):
             aggregate["fill_convention"] = config.fill_convention
@@ -2700,7 +2785,7 @@ def _summarize_window_result(
         else ()
     )
     sharpe = float(agg.get("mean_sharpe_ratio", 0.0))
-    return {
+    summary: dict[str, Any] = {
         "run_id": result.run_id,
         "start_date": dates[0] if dates else None,
         "end_date": dates[-1] if dates else None,
@@ -2718,6 +2803,15 @@ def _summarize_window_result(
         "total_fees_paid": round(float(agg.get("total_fees_paid", 0.0)), 6),
         "per_instrument_metrics": copy.deepcopy(result.per_instrument_metrics),
     }
+    if "sharpe_instruments_defined" in agg:
+        summary["sharpe_instruments_defined"] = int(agg["sharpe_instruments_defined"])
+    if isinstance(agg.get("sharpe_instruments_excluded"), Mapping):
+        summary["sharpe_instruments_excluded"] = {
+            str(k): int(v) for k, v in agg["sharpe_instruments_excluded"].items()
+        }
+    if agg.get("sharpe_undefined_reason") is not None:
+        summary["sharpe_undefined_reason"] = str(agg["sharpe_undefined_reason"])
+    return summary
 
 
 def run_replication_backtest_protocol(
