@@ -16,6 +16,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -656,8 +657,12 @@ class PersistentToolLifecycleOwner:
         cand_ref = str(body.candidate_ref or "").strip() or None
         if is_forbidden_persona_tool(cur_tool):
             raise ToolLifecycleError("forbidden_capability_surface", 422, f"Forbidden capability: {cur_tool}")
-        if cand_ref and is_forbidden_persona_tool(cand_ref):
-            raise ToolLifecycleError("forbidden_capability_surface", 422, f"Forbidden candidate: {cand_ref}")
+        if cand_ref:
+            cand_tool_id, _, cand_ver_suffix = cand_ref.partition("@")
+            if is_forbidden_persona_tool(cand_tool_id.strip()) or (
+                cand_ver_suffix and not re.fullmatch(r"[0-9A-Za-z._-]+", cand_ver_suffix.strip())
+            ):
+                raise ToolLifecycleError("forbidden_capability_surface", 422, f"Forbidden candidate: {cand_ref}")
         for alt in body.alternatives:
             if is_forbidden_persona_tool(alt):
                 raise ToolLifecycleError("forbidden_capability_surface", 422, f"Forbidden alternative: {alt}")

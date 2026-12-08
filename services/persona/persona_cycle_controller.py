@@ -1742,20 +1742,32 @@ class PersonaCycleController:
         idempotency_key = "tcr-" + hashlib.sha256(idem_seed).hexdigest()[:32]
         if not hasattr(self.owners, "submit_tool_capability_request"):
             return {"status": "unavailable", "reason": "capability_request_owner_unconfigured"}
-        try:
-            receipt = self.owners.submit_tool_capability_request(
-                persona,
-                body.model_dump(mode="json"),
-                idempotency_key=idempotency_key,
-            )
-        except ToolCapabilityRequestError as exc:
-            if exc.status_code == 409:
-                return {"status": "conflict", "reason": exc.reason, "idempotency_key": idempotency_key}
-            if exc.status_code in {403, 404, 422}:
-                return {"status": "rejected", "reason": exc.reason, "idempotency_key": idempotency_key}
-            return {"status": "unavailable", "reason": exc.reason, "idempotency_key": idempotency_key}
-        except Exception as exc:
-            reason = str(getattr(exc, "reason", None) or type(exc).__name__)[:120]
+        receipt = None
+        last_err: Exception | None = None
+        for _attempt in range(2):
+            try:
+                receipt = self.owners.submit_tool_capability_request(
+                    persona,
+                    body.model_dump(mode="json"),
+                    idempotency_key=idempotency_key,
+                )
+                last_err = None
+                break
+            except ToolCapabilityRequestError as exc:
+                last_err = exc
+                if exc.status_code == 409:
+                    return {"status": "conflict", "reason": exc.reason, "idempotency_key": idempotency_key}
+                if exc.status_code in {403, 404, 422}:
+                    return {"status": "rejected", "reason": exc.reason, "idempotency_key": idempotency_key}
+                if exc.status_code != 503 or _attempt > 0:
+                    return {"status": "unavailable", "reason": exc.reason, "idempotency_key": idempotency_key}
+            except Exception as exc:
+                last_err = exc
+                if _attempt > 0:
+                    reason = str(getattr(exc, "reason", None) or type(exc).__name__)[:120]
+                    return {"status": "unavailable", "reason": reason, "idempotency_key": idempotency_key}
+        if last_err is not None or receipt is None:
+            reason = str(getattr(last_err, "reason", None) or type(last_err).__name__ if last_err else "unavailable")[:120]
             return {"status": "unavailable", "reason": reason, "idempotency_key": idempotency_key}
 
         if (
@@ -1815,6 +1827,23 @@ class PersonaCycleController:
         except Exception:
             return
         if isinstance(items, list) and items:
+            # Advisory bounded retry for any stranded pending Governance deliveries before projecting observe state.
+            if any(
+                isinstance(item, Mapping)
+                and str(item.get("status") or "").strip().lower() == "submitted"
+                and str(item.get("governance_delivery_status") or "").strip().lower() == "pending"
+                for item in items
+            ):
+                retrier = getattr(self.owners, "retry_pending_tool_capability_requests", None)
+                if callable(retrier):
+                    try:
+                        retry_out = retrier(persona, limit=10)
+                        if isinstance(retry_out, Mapping) and int(retry_out.get("delivered") or 0) > 0:
+                            refreshed = reader(persona, snapshots=snapshots)
+                            if isinstance(refreshed, list) and refreshed:
+                                items = refreshed
+                    except Exception:
+                        pass
             observe["tool_capability_requests"] = items[:20]
 
     def _observe_tool_experiences(
@@ -2481,6 +2510,7 @@ class CycleOwners:
                 "status": effective_status,
                 "governance_decision_id": row.get("governance_decision_id"),
                 "governance_decision_state": row.get("governance_decision_state"),
+                "governance_delivery_status": row.get("governance_delivery_status"),
                 "content_digest": content_digest,
                 "work_ref": str(row.get("case_file_id") or ""),
                 "persona_summary": str(row.get("persona_summary") or "")[:300],
@@ -2538,6 +2568,9 @@ class CycleOwners:
         if not base or not token:
             raise ToolCapabilityRequestError("capability_request_owner_unconfigured", 503)
 
+        # Controller timeout (20s) is strictly greater than Persona owner's bounded 12s Governance
+        # delivery total timeout budget so slow Governance responses do not strand pending rows.
+        owner_http_timeout = 20.0
         url = f"{base}/api/personas/{quote(persona_id, safe='')}/tool-capability-requests"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -2547,7 +2580,7 @@ class CycleOwners:
         }
         req = Request(url, data=json.dumps(dict(payload)).encode("utf-8"), headers=headers, method="POST")
         try:
-            with urlopen(req, timeout=10) as resp:
+            with urlopen(req, timeout=owner_http_timeout) as resp:
                 return json.load(resp)
         except HTTPError as exc:
             reason = f"persona_owner_http_{exc.code}"
@@ -2561,6 +2594,57 @@ class CycleOwners:
             raise ToolCapabilityRequestError(reason, exc.code) from exc
         except Exception as exc:
             raise ToolCapabilityRequestError("capability_request_owner_unavailable", 503) from exc
+
+    def retry_pending_tool_capability_requests(
+        self,
+        persona: Mapping[str, Any],
+        *,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Trigger bounded idempotent retry of stranded pending Governance deliveries for one Persona."""
+        from services.service_token_file import configured_service_token
+
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return {"attempted": 0, "delivered": 0, "still_pending": 0}
+        if self.tool_capability_request_owner is not None:
+            return self.tool_capability_request_owner.retry_pending_governance_deliveries(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                actor_id="persona-cycle-controller",
+                limit=limit,
+            )
+        base = (
+            self.env.get("PANTHEON_PERSONA_API_URL")
+            or self.env.get("PANTHEON_PERSONA_SERVICE_URL")
+            or ""
+        ).strip().rstrip("/")
+        token = ""
+        for key in ("PANTHEON_PERSONA_SERVICE_TOKEN", "PERSONA_SERVICE_TOKEN"):
+            try:
+                candidate = configured_service_token(key, self.env)
+            except RuntimeError:
+                candidate = ""
+            if candidate:
+                token = candidate
+                break
+        if not base or not token:
+            return {"attempted": 0, "delivered": 0, "still_pending": 0}
+        bounded = max(1, min(int(limit), 50))
+        url = f"{base}/api/personas/{quote(persona_id, safe='')}/tool-capability-requests/retry-pending?limit={bounded}"
+        req = Request(
+            url,
+            data=b"{}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Tenant-Id": tenant_id,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req, timeout=20.0) as resp:
+            return json.load(resp)
 
     def personas(self):
         return self.persona_owner.list_json()

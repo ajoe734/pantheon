@@ -67,6 +67,10 @@ from integrations.openclaw.persona_agent_sync import (
     persona_tool_profile_revision,
 )
 from integrations.openclaw.persona_memory_bridge import normalize_retrieval_hits
+from services.governance.approval_targets import (
+    GRANTABLE_PERSONA_BROKERED_TOOLS,
+    is_allowed_grant_tool,
+)
 from services.service_token_file import configured_service_token
 from integrations.openclaw.persona_ooda_runtime import CycleProposal
 
@@ -667,7 +671,13 @@ _FORBIDDEN_CAPABILITY_MARKERS = (
     "shell", "exec", "bash", "secret", "token", "credential", "admin",
     "order", "trade", "trading", "broker", "capital", "runtime_binding",
     "runtimebinding", "lifecycle_promote", "deploy", "live_execute",
+    "gateway", "nodes", "message", "sessions_send", "canvas", "group:",
 )
+_EXPLICIT_ALLOWED_BROKER_TOOLS = frozenset({
+    "read",
+    *PERSONA_BROKERED_TOOLS,
+    *GRANTABLE_PERSONA_BROKERED_TOOLS,
+})
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # Pantheon-owned static governance descriptors only (effect class, data scope, human summary).
@@ -2358,6 +2368,8 @@ class PersonaToolBroker:
         persona_id: str,
         run: Mapping[str, Any],
         tool: str,
+        *,
+        require_owner_for_daily_cycle: bool = False,
     ) -> tuple[Optional[Mapping[str, Any]], Optional[set[str]]]:
         """Enforce live Persona owner authority (bound ceiling ∩ current authority) at tool entry."""
         purpose = str(run.get("purpose") or "")
@@ -2418,21 +2430,209 @@ class PersonaToolBroker:
                 )
                 return raw_owner, eff_tools & RESEARCH_CHILD_ALLOWED_TOOLS
             return None, None
-        if purpose == PURPOSE_DAILY_CYCLE and bound_tenant and self._capability_get is not None:
-            raw_owner = self._fetch_owner_capability(
-                persona_id,
-                tenant_id=bound_tenant,
-                run_purpose=PURPOSE_DAILY_CYCLE,
-                snapshot_id=bound_snapshot or None,
-            )
-            _, _, eff_tools = self._verify_daily_cycle_owner_payload(
-                persona_id,
-                raw_owner,
-                expected_snapshot_id=bound_snapshot,
-                required_tool=tool,
-            )
-            return raw_owner, eff_tools
+        if purpose == PURPOSE_DAILY_CYCLE:
+            if require_owner_for_daily_cycle:
+                if not bound_tenant:
+                    raise BrokerRefusal(
+                        403,
+                        "session_tenant_binding_missing",
+                        f"verified host tenant_id is required for granted tool {tool}",
+                    )
+                if self._capability_get is None:
+                    raise BrokerRefusal(
+                        503,
+                        "capability_owner_unconfigured",
+                        f"Persona owner capability verification is required for granted tool {tool}",
+                    )
+            if bound_tenant and self._capability_get is not None:
+                raw_owner = self._fetch_owner_capability(
+                    persona_id,
+                    tenant_id=bound_tenant,
+                    run_purpose=PURPOSE_DAILY_CYCLE,
+                    snapshot_id=bound_snapshot or None,
+                )
+                _, _, eff_tools = self._verify_daily_cycle_owner_payload(
+                    persona_id,
+                    raw_owner,
+                    expected_snapshot_id=bound_snapshot,
+                    required_tool=tool,
+                )
+                return raw_owner, eff_tools
         return None, None
+
+    def _verify_granted_tool_pins(
+        self,
+        tool: str,
+        *,
+        persona_id: str,
+        session_key: str,
+        agent: Mapping[str, Any],
+        run: Mapping[str, Any],
+        prefetched_owner_data: Optional[Mapping[str, Any]],
+        runtime_hint: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Verify strict allowlist and version/schema/server/decision/expiry pins at authorize for any granted tool."""
+        if not is_allowed_grant_tool(tool):
+            raise BrokerRefusal(
+                403,
+                "tool_outside_profile",
+                f"tool {tool} is not on the strict brokered-tool allowlist",
+            )
+        bound_tenant = str(run.get("tenant_id") or "").strip()
+        if not bound_tenant:
+            raise BrokerRefusal(
+                403,
+                "session_tenant_binding_missing",
+                f"verified host tenant_id is required for granted tool {tool}",
+            )
+        agent_tenant = str(agent.get("tenant_id") or "").strip()
+        if agent_tenant and agent_tenant != bound_tenant:
+            raise BrokerRefusal(403, "tenant_mismatch", "agent tenant does not match registered run tenant")
+
+        agent_grants = agent.get("pantheon_tool_grants")
+        agent_grant = (
+            dict(agent_grants.get(tool))
+            if isinstance(agent_grants, Mapping) and isinstance(agent_grants.get(tool), Mapping)
+            else None
+        )
+        if agent_grant is None:
+            raise BrokerRefusal(
+                403,
+                "owner_approval_required",
+                f"granted tool {tool} requires an approved Governance tool_use_grant",
+            )
+        if prefetched_owner_data is None:
+            raise BrokerRefusal(
+                403,
+                "owner_approval_required",
+                f"live Persona owner capability verification is required for granted tool {tool}",
+            )
+
+        raw_active_grants = prefetched_owner_data.get("active_grants")
+        raw_tool_pins = prefetched_owner_data.get("tool_pins")
+        owner_pin: Dict[str, Any] = {}
+        if isinstance(raw_tool_pins, Mapping) and isinstance(raw_tool_pins.get(tool), Mapping):
+            owner_pin.update(raw_tool_pins[tool])
+        if isinstance(raw_active_grants, Mapping) and isinstance(raw_active_grants.get(tool), Mapping):
+            owner_pin.update(raw_active_grants[tool])
+        if not owner_pin:
+            raise BrokerRefusal(
+                403,
+                "grant_pin_missing",
+                f"live Persona owner capability response is missing grant pins for {tool}",
+            )
+
+        revoked_decisions = {
+            str(d).strip()
+            for d in (prefetched_owner_data.get("revoked_decisions") or [])
+            if str(d).strip()
+        }
+        agent_dec = str(agent_grant.get("governance_decision_id") or "").strip()
+        owner_dec = str(owner_pin.get("governance_decision_id") or "").strip()
+        if not agent_dec and not owner_dec:
+            raise BrokerRefusal(403, "owner_approval_required", f"grant for {tool} missing governance_decision_id")
+        if owner_dec and agent_dec and agent_dec != owner_dec:
+            raise BrokerRefusal(403, "grant_decision_mismatch", f"agent grant decision for {tool} does not match owner")
+        decision_id = owner_dec or agent_dec
+        if decision_id in revoked_decisions:
+            raise BrokerRefusal(403, "capability_access_revoked", f"grant decision {decision_id} for {tool} is revoked")
+
+        now_ts = self._clock()
+        for src in (owner_pin, agent_grant):
+            exp_raw = str(src.get("expires_at") or "").strip()
+            if exp_raw:
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                    if exp_dt.tzinfo is None:
+                        raise ValueError("naive expires_at")
+                    if exp_dt.timestamp() <= now_ts:
+                        raise BrokerRefusal(403, "capability_expired", f"grant for {tool} has expired")
+                except BrokerRefusal:
+                    raise
+                except ValueError as exc:
+                    raise BrokerRefusal(403, "capability_expired", f"invalid expires_at for {tool}") from exc
+
+        owner_ver = str(owner_pin.get("tool_version") or owner_pin.get("version") or "").strip()
+        owner_schema = str(owner_pin.get("schema_digest") or "").strip()
+        owner_srv = str(owner_pin.get("server_id") or "").strip()
+        if not owner_ver or owner_ver.lower() == "unknown":
+            raise BrokerRefusal(403, "tool_version_mismatch", f"owner tool_version pin for {tool} is missing or unknown")
+        if not owner_schema or owner_schema.lower() == "unknown":
+            raise BrokerRefusal(403, "schema_digest_mismatch", f"owner schema_digest pin for {tool} is missing or unknown")
+        if not owner_srv or owner_srv.lower() == "unknown":
+            raise BrokerRefusal(403, "server_identity_mismatch", f"owner server_id pin for {tool} is missing or unknown")
+
+        agent_ver = str(agent_grant.get("tool_version") or agent_grant.get("version") or "").strip()
+        if agent_ver:
+            if agent_ver.lower() == "unknown" or agent_ver != owner_ver:
+                raise BrokerRefusal(403, "tool_version_mismatch", f"agent grant tool_version mismatch for {tool}")
+        agent_schema = str(agent_grant.get("schema_digest") or "").strip()
+        if agent_schema:
+            if agent_schema.lower() == "unknown" or agent_schema != owner_schema:
+                raise BrokerRefusal(403, "schema_digest_mismatch", f"agent grant schema_digest mismatch for {tool}")
+        agent_srv = str(agent_grant.get("server_id") or "").strip()
+        if agent_srv:
+            if agent_srv.lower() == "unknown" or agent_srv != owner_srv:
+                raise BrokerRefusal(403, "server_identity_mismatch", f"agent grant server_id mismatch for {tool}")
+
+        # Verify live Gateway runtime tool metadata against owner pins when gateway catalog is available.
+        if self._gateway_catalog_get is not None:
+            try:
+                raw_gw = self._gateway_catalog_get(persona_id, session_key=session_key)
+            except Exception as exc:  # noqa: BLE001
+                raise BrokerRefusal(
+                    503,
+                    "gateway_catalog_unavailable",
+                    f"unable to verify live gateway pins for {tool}: {type(exc).__name__}",
+                ) from exc
+            if isinstance(raw_gw, Mapping) and str(raw_gw.get("status") or "ok").lower() == "ok":
+                for item in raw_gw.get("tools") or []:
+                    if not isinstance(item, Mapping):
+                        continue
+                    tname = str(item.get("name") or item.get("id") or "").strip()
+                    if tname != tool:
+                        continue
+                    gw_ver = str(item.get("version") or item.get("tool_version") or "").strip()
+                    if gw_ver and gw_ver != owner_ver:
+                        raise BrokerRefusal(
+                            403,
+                            "tool_version_mismatch",
+                            f"live gateway version {gw_ver!r} != pinned {owner_ver!r} for {tool}",
+                        )
+                    gw_schema = str(item.get("schema_digest") or "").strip()
+                    if gw_schema and gw_schema != owner_schema:
+                        raise BrokerRefusal(
+                            403,
+                            "schema_digest_mismatch",
+                            f"live gateway schema_digest {gw_schema!r} != pinned {owner_schema!r} for {tool}",
+                        )
+                    gw_srv = str(item.get("server_id") or "").strip()
+                    if gw_srv and gw_srv != owner_srv:
+                        raise BrokerRefusal(
+                            403,
+                            "server_identity_mismatch",
+                            f"live gateway server_id {gw_srv!r} != pinned {owner_srv!r} for {tool}",
+                        )
+                    break
+
+        if isinstance(runtime_hint, Mapping):
+            for hint_key, pin_val, err_reason in (
+                ("tool_version", owner_ver, "tool_version_mismatch"),
+                ("version", owner_ver, "tool_version_mismatch"),
+                ("schema_digest", owner_schema, "schema_digest_mismatch"),
+                ("server_id", owner_srv, "server_identity_mismatch"),
+            ):
+                hv = str(runtime_hint.get(hint_key) or "").strip()
+                if hv and hv != pin_val:
+                    raise BrokerRefusal(403, err_reason, f"runtime {hint_key} mismatch for {tool}")
+
+        return {
+            "governance_decision_id": decision_id,
+            "tool_version": owner_ver,
+            "schema_digest": owner_schema,
+            "server_id": owner_srv,
+            "expires_at": str(owner_pin.get("expires_at") or agent_grant.get("expires_at") or "").strip(),
+        }
 
     @staticmethod
     def _profile_allows(profile: Mapping[str, Any], tool: str) -> bool:
@@ -3106,30 +3306,39 @@ class PersonaToolBroker:
             is_quant_diagnostics_tool = tool == PERSONA_QUANT_DIAGNOSTICS_TOOL
             is_research_backtest_tool = tool == PERSONA_RESEARCH_BACKTEST_TOOL
             is_pricing_analytics_tool = tool == PERSONA_PRICING_ANALYTICS_TOOL
+            agent_tool_grants = agent.get("pantheon_tool_grants") or {}
             is_granted_tool_auth = (
                 authorize_only
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
             )
             is_market_data_granted = (
                 is_market_data_tool
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
             )
             is_quant_diagnostics_granted = (
                 is_quant_diagnostics_tool
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
             )
             is_research_backtest_granted = (
                 is_research_backtest_tool
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
             )
             is_pricing_analytics_granted = (
                 is_pricing_analytics_tool
-                and tool in (agent.get("pantheon_tool_grants") or {})
-                and not _is_forbidden_capability(tool)
+                and tool in agent_tool_grants
+                and is_allowed_grant_tool(tool)
+            )
+            is_any_granted_tool = (
+                tool in agent_tool_grants
+                or is_granted_tool_auth
+                or is_market_data_granted
+                or is_quant_diagnostics_granted
+                or is_research_backtest_granted
+                or is_pricing_analytics_granted
             )
             if (
                 tool not in PERSONA_BROKERED_TOOLS
@@ -3140,6 +3349,8 @@ class PersonaToolBroker:
                 and not is_research_backtest_granted
                 and not is_pricing_analytics_granted
             ) or not self._profile_allows(agent["profile"], tool):
+                raise BrokerRefusal(403, "tool_outside_profile")
+            if tool in agent_tool_grants and not is_allowed_grant_tool(tool):
                 raise BrokerRefusal(403, "tool_outside_profile")
             run = self._store.find_for_session(persona_id, session_key, self._clock())
             if run is None:
@@ -3172,7 +3383,28 @@ class PersonaToolBroker:
                 or is_pricing_analytics_tool
             ) and run["purpose"] != PURPOSE_DAILY_CYCLE:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
-            prefetched_owner_data, owner_eff_tools = self._verify_live_run_tool_authority(persona_id, run, tool)
+            prefetched_owner_data, owner_eff_tools = self._verify_live_run_tool_authority(
+                persona_id,
+                run,
+                tool,
+                require_owner_for_daily_cycle=is_any_granted_tool,
+            )
+            if (
+                is_granted_tool_auth
+                and not is_market_data_tool
+                and not is_quant_diagnostics_tool
+                and not is_research_backtest_tool
+                and not is_pricing_analytics_tool
+            ):
+                self._verify_granted_tool_pins(
+                    tool,
+                    persona_id=persona_id,
+                    session_key=session_key,
+                    agent=agent,
+                    run=run,
+                    prefetched_owner_data=prefetched_owner_data,
+                    runtime_hint=body_plugin_runtime if isinstance(body_plugin_runtime, Mapping) else None,
+                )
             market_data_grant: Optional[Dict[str, Any]] = None
             if is_market_data_tool:
                 self._reject_forged_market_params(params)
@@ -3229,7 +3461,11 @@ class PersonaToolBroker:
                 )
                 if not target:
                     raise BrokerRefusal(403, "tool_call_target_required", "tool_call requires a target tool name")
-                if target in _TOOL_CALL_DISALLOWED_TARGETS or _is_forbidden_capability(target):
+                if (
+                    target in _TOOL_CALL_DISALLOWED_TARGETS
+                    or target not in _EXPLICIT_ALLOWED_BROKER_TOOLS
+                    or _is_forbidden_capability(target)
+                ):
                     raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {target} is forbidden")
                 if run["purpose"] == PURPOSE_RESEARCH_CHILD and target not in RESEARCH_CHILD_ALLOWED_TOOLS:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"research_child cannot invoke {target}")
@@ -3294,6 +3530,24 @@ class PersonaToolBroker:
                         agent=agent,
                         run=run,
                         prefetched_owner_data=prefetched_owner_data,
+                    )
+                if (
+                    target in agent_tool_grants
+                    and target not in {
+                        PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+                        PERSONA_QUANT_DIAGNOSTICS_TOOL,
+                        PERSONA_RESEARCH_BACKTEST_TOOL,
+                        PERSONA_PRICING_ANALYTICS_TOOL,
+                    }
+                ):
+                    self._verify_granted_tool_pins(
+                        target,
+                        persona_id=persona_id,
+                        session_key=session_key,
+                        agent=agent,
+                        run=run,
+                        prefetched_owner_data=prefetched_owner_data,
+                        runtime_hint=body_plugin_runtime if isinstance(body_plugin_runtime, Mapping) else None,
                     )
             if authorize_only and tool == "sessions_spawn":
                 target_agent_id = str(
@@ -3387,7 +3641,7 @@ class PersonaToolBroker:
                 granted_set = set((agent.get("pantheon_tool_grants") or {}).keys())
                 allowed_tools = [
                     t for t in agent["profile"]["allow"]
-                    if (t in PERSONA_BROKERED_TOOLS or (t in granted_set and not _is_forbidden_capability(t)))
+                    if (t in PERSONA_BROKERED_TOOLS or (t in granted_set and is_allowed_grant_tool(t)))
                     and self._profile_allows(agent["profile"], t)
                     and (run["purpose"] != PURPOSE_PANEL_INTERPRETATION or t in PANEL_ALLOWED_TOOLS)
                     and (run["purpose"] != PURPOSE_RESEARCH_READONLY or t in RESEARCH_READONLY_ALLOWED_TOOLS)
