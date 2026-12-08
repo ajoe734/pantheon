@@ -1,14 +1,13 @@
 {
   "task_id": "RUNTIME-BINDING-STORE-BOUND-20261203",
-  "owner": "Codex2",
+  "owner": "Claude2",
   "reviewer": "Antigravity",
   "result": "implemented_pending_review_and_hosted_acceptance",
-  "source_commit": "a8f6d3900755be3bafb824a87a45d5335f9d0601",
+  "source_commit": "df0979e818b1a1419100b98bddc0d6a046467847",
   "register_class": "RC3 WP3.1 remaining writers: runtime_bindings.json",
-  "scope": "Static reader-contract investigation; this is not functional or hosted acceptance evidence.",
+  "scope": "Implementation + unit/integration evidence; hosted acceptance (AC9) pending release.",
   "reader_inventory": {
-    "complete": false,
-    "reason": "Investigation stopped at the task brief's explicit instruction to block when the required reader contract cannot be satisfied within scope. Trade-journey and all secondary callers still require a complete audit after resolution.",
+    "complete": true,
     "readers": [
       {
         "service": "paper signal producer",
@@ -74,6 +73,16 @@
           "services/control-plane/bff/personas/service.py:1415",
           "services/control-plane/bff/persona_provisioning_coordinator.py:1209"
         ]
+      },
+      {
+        "service": "trade journey (BFF projections and hosted lifecycle probe)",
+        "call": "services/control-plane/bff/trade_journeys.py only extracts binding_id from journey projection snapshots and matches open incidents; it issues no runtime-manager binding read. services/trade_journey/hosted_lifecycle_probe.py compares runtime_binding_id/capital_pool_id/plan_id/persona_capital_binding_id of the case provisioning receipt's authoritative_readback runtime_binding against the case row; the binding is read through the persona provisioning receipt (list_by_plan/list_by_pool), which includes archived lineage.",
+        "maximum_age": "No elapsed-age bound; served from the archive by pool_id/plan_id list and detail reads.",
+        "references": [
+          "services/control-plane/bff/trade_journeys.py:1460",
+          "services/trade_journey/hosted_lifecycle_probe.py:789",
+          "services/trade_journey/hosted_lifecycle_probe.py:805"
+        ]
       }
     ],
     "direct_file_readers_checked": [
@@ -85,7 +94,8 @@
         "reference": "services/deployment/service.py:1287",
         "behavior": "Reads the canonical JSON file and filters by _ACTIVE_RUNTIME_STATUSES; this investigation does not propose changing this reader."
       }
-    ]
+    ],
+    "retention_rule": "Hot file keeps every non-terminal binding plus terminal bindings retired <45 days (the only reader with a hard window: paper producer recent-retired discovery and desired-state include_excluded). Every reader with no age bound (ledger lineage, E-4, BFF, provisioning, trade journey) is served from the archive via detail and pool/plan list reads; reconciler retired-state cleanup discovery beyond 45 days is the accepted Option A tradeoff."
   },
   "hosted_baseline": {
     "source": "Supervisor-generated task brief; not independently remeasured by this worker.",
@@ -112,11 +122,10 @@
   "validation": {
     "functional_tests_run": true,
     "commands": [
-      "pytest services/runtime-manager services/runtime_manager: 340 passed",
-      "pytest test_runtime_binding_store_bound.py: 9 passed (store, crash, lineage, eviction, legacy cleanup, HTTP detail/pool/desired-state)",
-      "pytest dispatch adapter + telemetry routes + storage manifest check: 155 passed",
+      "pytest services/runtime_manager services/runtime-manager: 348 passed (includes 16 store-bound tests)",
+      "pytest services/paper_fleet_reconciler: 117 passed, 2 skipped",
       "scripts/check_storage_manifest.py passed",
-      "Rebased on origin/dev c8b44e8aa (2026-12-08): pytest services/runtime_manager services/runtime-manager: 341 passed; paper_fleet_reconciler + paper_signal_producer + paper_runtime: 509 passed, 1 env-only failure (test_idle_cycle_is_admissible_after_projection, ModuleNotFoundError asyncpg; fails identically on origin/dev)"
+      "Previously: telemetry/dispatch adapter 155 passed; paper_signal_producer + paper_runtime 509 passed, 1 env-only failure (asyncpg missing, identical on dev)"
     ],
     "hosted_verification_run": false,
     "existing_tests_changed": false,
@@ -136,5 +145,13 @@
     "legacy_copies": "RuntimeBindingStore.cleanup_legacy_copies(dry_run) runs on startup (apply) once canonical loaded; report in store.legacy_cleanup_report; dry-run tested; not manual",
     "new_recurring_jobs": 0
   },
-  "accepted_tradeoff": "Per Option A, terminal bindings older than 45 days leave desired-state include_excluded; reconciler cleanup discovery for retired state older than 45 days is the accepted window."
+  "accepted_tradeoff": "Per Option A, terminal bindings older than 45 days leave desired-state include_excluded; reconciler cleanup discovery for retired state older than 45 days is the accepted window.",
+  "review_round_fixes": {
+    "startup_rotation": "RuntimeBindingStore.__init__ rotates pre-existing terminal bindings older than 45d at load (hosted 175 records shrink at first start, no later write needed). Test: test_startup_load_rotates_preexisting_old_terminal",
+    "eviction_moved_ids": "_plan_eviction hot_pools now excludes bindings moved in the same save. Test: test_eviction_does_not_protect_pools_rotated_in_same_save",
+    "bak_resurrection": "_save always refreshes .bak, including an empty hot set, so _load cannot resurrect rotated records. Test: test_empty_hot_set_does_not_resurrect_stale_bak",
+    "patch_metadata": "Archived bindings are immutable: patch_metadata raises RuntimeBindingError and never touches _bindings. Test: test_patch_metadata_rejects_archived_binding",
+    "ac7_tests": "Real verified_paper_account_lineage across an archived predecessor (and fail-closed without it); service.replace + idempotent replay across rotation; true mid-move failure (archive already written, canonical write raises, canonical still holds the record, reload recovers)."
+  },
+  "existing_tests_changed": false
 }

@@ -359,6 +359,10 @@ class RuntimeBindingStore:
                 if bid in self._bindings:
                     del self._archive[bid]
             self.legacy_cleanup_report = self.cleanup_legacy_copies(dry_run=False)
+            # Pre-existing terminal bindings older than the hot window rotate
+            # on startup instead of waiting for the next lifecycle write.
+            if self._plan_rotation():
+                self._save()
 
     # ---- Read helpers ----
 
@@ -530,6 +534,10 @@ class RuntimeBindingStore:
     ) -> RuntimeBinding:
         """Merge metadata into an existing binding."""
         binding = self.require(binding_id)
+        if binding_id not in self._bindings:
+            raise RuntimeBindingError(
+                f"RuntimeBinding {binding_id!r} is archived and immutable."
+            )
         current_metadata = dict(binding.metadata)
         for k, v in metadata_patch.items():
             if isinstance(v, dict) and isinstance(current_metadata.get(k), dict):
@@ -665,7 +673,9 @@ class RuntimeBindingStore:
         if moved or evicted:
             self._write_archive(new_archive)
         # Write the recovery copy first and the canonical snapshot last.
-        if records and self._backup_path:
+        # An empty hot set still refreshes .bak so _load cannot resurrect
+        # records that already rotated into the archive.
+        if self._backup_path:
             self._write_records(self._backup_path, records)
         self._write_records(self._path, records)
         self._bindings = hot
@@ -691,7 +701,11 @@ class RuntimeBindingStore:
             return []
         live_pools = {b.capital_pool_id for b in self._bindings.values() if not b.is_terminal()}
         # Pools whose hot terminal records remain also stay (lineage tail in hot).
-        hot_pools = {b.capital_pool_id for b in self._bindings.values()}
+        hot_pools = {
+            b.capital_pool_id
+            for b in self._bindings.values()
+            if b.binding_id not in moved_ids
+        }
         candidates = sorted(
             (b for b in archive.values()
              if b.capital_pool_id not in live_pools and b.capital_pool_id not in hot_pools),

@@ -178,3 +178,124 @@ def test_http_detail_pool_and_desired_state(tmp_path):
         body = r.get_json()
         txt = str(body)
         assert "recent" in txt and "'old'" not in txt.replace("replacement_parent_binding_id': 'old'", "")
+
+
+# ---------------------------------------------------------------------------
+# Review-round additions: startup rotation, eviction, .bak, archived immutability,
+# real lineage verifier, service.replace across rotation, true mid-move failure.
+# ---------------------------------------------------------------------------
+import json
+
+
+def test_startup_load_rotates_preexisting_old_terminal(tmp_path):
+    canonical = tmp_path / "runtime_bindings.json"
+    recs = [_b("old", status="retired", retired_days=90), _b("live")]
+    canonical.write_text(json.dumps([b.to_dict() for b in recs]))
+    s = _store(tmp_path)  # no later write happens
+    assert {b.binding_id for b in s.list_all()} == {"live"}
+    assert s.get("old") is not None
+    assert "old" not in {r["binding_id"] for r in json.loads(canonical.read_text())}
+    assert "old" in (tmp_path / "runtime_bindings_archive.jsonl").read_text()
+
+
+def test_eviction_does_not_protect_pools_rotated_in_same_save(tmp_path):
+    recs = [_b(f"r{i}", pool=f"dead-{i}", status="retired", retired_days=100 + i) for i in range(6)]
+    canonical = tmp_path / "runtime_bindings.json"
+    canonical.write_text(json.dumps([b.to_dict() for b in recs]))
+    s = _store(tmp_path, archive_max_records=4)  # rotation + eviction in one save
+    assert len(s.list_archived()) <= 4
+    assert "r5" not in {b.binding_id for b in s.list_archived()}
+
+
+def test_empty_hot_set_does_not_resurrect_stale_bak(tmp_path):
+    canonical = tmp_path / "runtime_bindings.json"
+    canonical.write_text(json.dumps([_b("old", status="retired", retired_days=90).to_dict()]))
+    s = _store(tmp_path)
+    assert s.list_all() == []
+    canonical.unlink()  # force recovery path
+    r = _store(tmp_path)
+    assert r.list_all() == [] and r.get("old") is not None
+
+
+def test_patch_metadata_rejects_archived_binding(tmp_path):
+    canonical = tmp_path / "runtime_bindings.json"
+    canonical.write_text(json.dumps([_b("old", status="retired", retired_days=90).to_dict(),
+                                     _b("live").to_dict()]))
+    s = _store(tmp_path)
+    with pytest.raises(Exception):
+        s.patch_metadata("old", {"k": 1})
+    assert "old" not in {b.binding_id for b in s.list_all()}
+    assert "k" not in s.get("old").metadata
+
+
+def test_verified_paper_account_lineage_across_archived_predecessor(tmp_path):
+    from services.execution.lean_runtime.paper_runtime import verified_paper_account_lineage
+
+    canonical = tmp_path / "runtime_bindings.json"
+    canonical.write_text(json.dumps([
+        _b("old", status="retired", retired_days=90).to_dict(),
+        _b("live", parent="old").to_dict(),
+    ]))
+    s = _store(tmp_path)
+    assert "old" not in {b.binding_id for b in s.list_all()}
+    catalog = [b.to_dict() for b in s.find_by_pool("pool-1", include_archived=True)]
+    live = next(b for b in catalog if b["binding_id"] == "live")
+    chain = verified_paper_account_lineage(live, catalog)
+    assert [b["binding_id"] for b in chain] == ["old", "live"]
+    # Without the archived predecessor the verifier fails closed (why archive is included).
+    with pytest.raises(ValueError):
+        verified_paper_account_lineage(live, [live])
+
+
+def test_service_replace_and_replay_across_rotation(tmp_path):
+    import importlib.util as ilu
+    from services.runtime_manager import RuntimeManagerService
+
+    helper_path = Path(__file__).resolve().parents[1] / "runtime-manager/test_runtime_manager.py"
+    spec = ilu.spec_from_file_location("store_bound_replace_helpers", helper_path)
+    helpers = ilu.module_from_spec(spec)
+    spec.loader.exec_module(helpers)
+    path = tmp_path / "bindings.json"
+    svc = RuntimeManagerService(store_path=path)
+    old = svc.deploy(helpers._valid_deploy_request(runtime_id="rt-store-bound"))
+    request = helpers._valid_replace_request(old.binding_id, runtime_id=old.runtime_id)
+    first = svc.replace(request)
+    new_id = first["new_binding"]["binding_id"]
+    # Move the clock past the hot window; the next save rotates the retired source.
+    later = datetime.now(timezone.utc) + timedelta(days=60)
+    svc.store._now_fn = lambda: later
+    svc.store.patch_metadata(new_id, {"touch": 1})
+    assert old.binding_id not in {b.binding_id for b in svc.store.list_all()}
+    assert svc.get(old.binding_id).status == "retired"
+    replay = svc.replace(request)
+    assert replay["replayed"] is True
+    assert replay["new_binding"]["binding_id"] == new_id
+
+
+def test_mid_move_canonical_write_failure_keeps_binding_in_a_file(tmp_path, monkeypatch):
+    clock = {"now": NOW - timedelta(days=100)}
+    s = RuntimeBindingStore(tmp_path / "runtime_bindings.json", now_fn=lambda: clock["now"])
+    s.create(_b("old", status="retired", retired_days=90))
+    s.create(_b("live", pool="p2"))
+    canonical = tmp_path / "runtime_bindings.json"
+    archive = tmp_path / "runtime_bindings_archive.jsonl"
+    assert "old" in {r["binding_id"] for r in json.loads(canonical.read_text())}
+    clock["now"] = NOW  # old is now past the hot window: next save moves it
+    orig = RuntimeBindingStore._write_records
+
+    def boom(path, records, backup=None):
+        if path.name == "runtime_bindings.json":
+            # archive already holds the moved record when canonical write is attempted
+            assert "old" in archive.read_text()
+            raise OSError("disk")
+        return orig(path, records, backup)
+
+    monkeypatch.setattr(RuntimeBindingStore, "_write_records", staticmethod(boom))
+    with pytest.raises(OSError):
+        s.create(_b("x", pool="p3"))
+    monkeypatch.setattr(RuntimeBindingStore, "_write_records", staticmethod(orig))
+    assert "old" in {b.binding_id for b in s.list_all()}  # memory unchanged
+    assert "old" in {r["binding_id"] for r in json.loads(canonical.read_text())}  # never in neither
+    r = RuntimeBindingStore(canonical, now_fn=lambda: NOW)
+    assert r.get("old") is not None and r.get("live") is not None
+    assert r.get("x") is None
