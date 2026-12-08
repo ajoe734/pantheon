@@ -3077,6 +3077,13 @@
       "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
     },
     {
+      "file": "tests/test_cockpit_last_good_newer_than_snapshot.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208: hosted-shape overview serves a remembered section newer than the response snapshot as a completed section without a cache marker (own late section, concurrent read, background continuation), keeps the round 8 label for older values, and passes the roster probe check(); no main imports."
+    },
+    {
       "file": "tests/test_cockpit_late_section_completion.py",
       "layer": "router",
       "imports_main": false,
