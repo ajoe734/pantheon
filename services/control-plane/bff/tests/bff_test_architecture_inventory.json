@@ -3077,6 +3077,13 @@
       "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
     },
     {
+      "file": "tests/test_cockpit_late_section_completion.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-COCKPIT-LATE-SECTION-COMPLETION-20261208: hosted-shape overview finishes cut pulse, today, attention and capital after the response within a grace deadline, one bounded continuation per caller, no remembering past grace, caller isolation; no main imports."
+    },
+    {
       "file": "tests/test_cockpit_section_last_good.py",
       "layer": "router",
       "imports_main": false,

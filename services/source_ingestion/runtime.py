@@ -72,7 +72,9 @@ from .chip_publication_schedule import (
     collector_publication_due_at,
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
+    finmind_fundamental_stamp_is_statutory,
     finmind_fundamental_publication_fresh,
+    TAIPEI_TZ,
 )
 from .configured import ConfiguredConnector, ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
 from .distillation_worker import DistillationJobQueue
@@ -1475,6 +1477,14 @@ class SourceIngestionRuntime:
                 source_timestamp_status = "invalid"
             elif source_timestamp_dt > now + timedelta(seconds=self.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS):
                 source_timestamp_status = "future"
+                if connector_id in FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS:
+                    # Early-published newest closed period: its statutory stamp is legitimately ahead.
+                    if finmind_fundamental_stamp_is_statutory(
+                        FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS[connector_id],
+                        source_timestamp_dt.astimezone(TAIPEI_TZ).date(),
+                        now,
+                    ):
+                        source_timestamp_status = "valid"
             elif source_timestamp_status in {"unknown", "missing", "invalid", "future"}:
                 source_timestamp_status = "valid"
         elif not publication_based and source_timestamp_status == "valid":

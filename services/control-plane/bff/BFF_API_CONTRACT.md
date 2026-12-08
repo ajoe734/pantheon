@@ -1549,6 +1549,26 @@ and retain full-read fallback for older served BFF versions.
   copies. No file, table, queue or recurring job is added. The default cockpit
   (no `view`) is unchanged.
 
+**Background completion after a cut overview read
+(BFF-COCKPIT-LATE-SECTION-COMPLETION-20261208).** The response deadline
+(`PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS`) is unchanged. When it passes
+while `trading_pulse`, `today`, `attention` or `capital_snapshot` is unfinished
+or not yet submitted, the response is returned at that deadline and those
+sections continue on the existing cockpit section executor until a grace
+deadline: `PANTHEON_BFF_COCKPIT_LATE_COMPLETION_GRACE_SECONDS`, default **20**,
+capped at **30**, `0` disables continuation. `today` is computed as soon as the
+trading pulse value exists and `attention` as soon as the trading pulse and
+`runtime_health` values exist, including after the response. Owner reads made
+by these sections after the response deadline use the grace deadline and are
+not skipped. Every value that completes before the grace deadline is stored
+through the same last-good store with its own `last_known_at`; a value finishing
+after the grace deadline and any failure is never stored. A re-read serves them
+with the labels above. At most one continuation runs per caller digest, tenant
+and view, and at most **4** run process-wide; a cut read that finds the key
+running or the cap reached starts none and keeps today's behaviour. No thread
+pool, recurring job or writer is added. `runtime_health` and `system_health`
+keep the response deadline and are never served from the store.
+
 These views add no writers, recurring jobs or persistent caches. They reuse
 existing bounded owner snapshots; no additional snapshot keys are retained.
 Hosted performance acceptance belongs to the coordinated round-7 release,

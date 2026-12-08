@@ -479,3 +479,57 @@ def test_hosted_suspension_pull_is_due_at_0730z_with_the_unchanged_86400_schedul
 def test_other_collector_connectors_keep_the_interval_due_rule() -> None:
     other = _freshness("collector-tw-trading-holidays", "2026-12-03T00:16:23Z", "2026-12-03T07:30:00Z")
     assert other["is_due"] is False and other["next_due_at"] == "2026-12-04T00:16:23Z"
+
+
+# TW-OFFICIAL-READBACK-PUBLISHED-SESSION-COVER-20261207
+def _utc(y, m, d, h=0, mi=0):
+    from datetime import datetime, timezone
+
+    return datetime(y, m, d, h, mi, tzinfo=timezone.utc)
+
+
+def test_latest_closed_trading_session_monday_morning_is_friday():
+    from datetime import date
+    from services.source_ingestion.chip_publication_schedule import latest_closed_trading_session
+
+    assert latest_closed_trading_session(_utc(2026, 12, 6, 23, 30), is_session_day=lambda d: True) == date(2026, 12, 4)
+
+
+def test_latest_closed_trading_session_after_holiday():
+    from datetime import date
+    from services.source_ingestion.chip_publication_schedule import latest_closed_trading_session
+
+    holiday = date(2026, 12, 8)
+    got = latest_closed_trading_session(_utc(2026, 12, 8, 23, 30), is_session_day=lambda d: d != holiday)
+    assert got == date(2026, 12, 7)
+    got = latest_closed_trading_session(_utc(2026, 12, 9, 1, 0), is_session_day=lambda d: d != holiday)
+    assert got == date(2026, 12, 7)
+
+
+def test_latest_closed_trading_session_tuesday_to_saturday_unchanged():
+    from datetime import date
+    from services.source_ingestion.chip_publication_schedule import latest_closed_trading_session
+
+    # Wed 2026-12-09 morning -> Tue; Wed after close -> Wed; Saturday -> Fri
+    assert latest_closed_trading_session(_utc(2026, 12, 9, 1, 0), is_session_day=lambda d: True) == date(2026, 12, 8)
+    assert latest_closed_trading_session(_utc(2026, 12, 9, 6, 0), is_session_day=lambda d: True) == date(2026, 12, 9)
+    assert latest_closed_trading_session(_utc(2026, 12, 12, 2, 0), is_session_day=lambda d: True) == date(2026, 12, 11)
+
+
+def test_finmind_early_published_period_is_fresh_and_missing_required_fails():
+    from services.source_ingestion.chip_publication_schedule import finmind_fundamental_publication_fresh
+
+    now = _utc(2026, 12, 7, 10, 50)
+    # Nov revenue early-published with statutory timestamp 2026-12-10 (future): newer than required -> fresh
+    assert finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 12, 10), now)
+    # Required Oct period (deadline 2026-11-10) missing: stored timestamp from Sep period -> stale
+    assert not finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 10, 10), now)
+
+
+def test_finmind_non_statutory_future_stamps_are_rejected():
+    from services.source_ingestion.chip_publication_schedule import finmind_fundamental_publication_fresh
+
+    assert not finmind_fundamental_publication_fresh("tw_monthly_revenue", _utc(2026, 12, 9, 10), _utc(2026, 12, 7, 10, 50))
+    assert not finmind_fundamental_publication_fresh("tw_quarterly_statements", _utc(2027, 2, 15, 10), _utc(2027, 1, 5, 10, 50))
+    # statutory deadline of the newest closed quarter (Q4 -> 2027-03-31) is not yet closed on 2027-01-05
+    assert finmind_fundamental_publication_fresh("tw_quarterly_statements", _utc(2026, 11, 14, 10), _utc(2027, 1, 5, 10, 50))
