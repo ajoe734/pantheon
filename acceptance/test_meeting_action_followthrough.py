@@ -852,6 +852,93 @@ def test_in_round_check_without_meeting_is_pending_and_unreadable_is_unavailable
     assert maf.check_in_round_evidence(fetch({}), "mtg-x", expected_scope=SCOPE)["verdict"] == "unavailable"
 
 
+def _named(meeting, **ticket):
+    ticket.setdefault("ticket_id", "rt-req")
+    return maf.check_in_round_evidence(fetch({"/bff/management/meetings/mtg-x": meeting}), "mtg-x",
+                                       expected_scope=SCOPE, expected_ticket=ticket)
+
+
+def _named_meeting(items, cited, **over):
+    positions = [{"persona_id": "p1", "citations": cited}]
+    return _round_meeting(new_evidence=items, evidence_cutoff={"item_ids": [i["item_id"] for i in items]},
+                          rounds=[{"round": 1}, {"round": 2}, {"round": 3, "positions": positions}], **over)
+
+
+REQ = {"item_id": "research:req", "ticket_id": "rt-req", "revision": 1, "checksum": "c1", "received_after_round": 1}
+OTHER = {"item_id": "research:other", "ticket_id": "rt-other", "revision": 1, "checksum": "c2", "received_after_round": 1}
+
+
+def test_named_ticket_return_used_only_when_that_ticket_reaches_round_three():
+    r = _named(_named_meeting([REQ], ["research:req"]), revision=1, checksum="c1")
+    assert r["passed"] and r["named_ticket"]["status"] == "used"
+    assert r["named_ticket"]["cited_item_ids"] == ["research:req"]
+
+
+def test_named_ticket_other_only_return_is_generic_pass_but_named_pending():
+    r = _named(_named_meeting([OTHER], ["research:other"]))
+    assert r["generic_verdict"] == "passed" and r["verdict"] == "pending" and not r["named_ticket"]["passed"]
+
+
+def test_named_ticket_both_arrived_but_chair_reviewed_other_is_violation():
+    r = _named(_named_meeting([REQ, OTHER], ["research:other"]))
+    assert r["generic_verdict"] == "passed" and r["verdict"] == "violation"
+    assert r["named_ticket"]["status"] == "not_used"
+
+
+def test_named_ticket_no_return_pending_and_version_or_checksum_mismatch_fails():
+    assert _named(_round_meeting(new_evidence=[]))["verdict"] == "pending"
+    for bad in ({"revision": 2}, {"checksum": "other"}):
+        r = _named(_named_meeting([REQ], ["research:req"]), **bad)
+        assert r["verdict"] == "violation" and "named_ticket_version_or_checksum_mismatch" in r["failed"]
+
+
+def test_named_ticket_replayed_item_counts_once_and_unspecified_ticket_unavailable():
+    r = _named(_named_meeting([REQ, dict(REQ)], ["research:req"]))
+    assert r["named_ticket"]["status"] == "used"
+    assert r["named_ticket"]["item_ids"] == ["research:req"]
+    assert r["named_ticket"]["cited_item_ids"] == ["research:req"]
+    assert r["in_round_item_ids"] == ["research:req"]
+    assert _named(_named_meeting([REQ], ["research:req"]), ticket_id="")["verdict"] == "unavailable"
+
+
+def test_named_ticket_missing_revision_or_checksum_fails_closed_and_probe_reports_bad_rev(monkeypatch, capsys):
+    missing_rev = {k: v for k, v in REQ.items() if k != "revision"}
+    missing_chk = {k: v for k, v in REQ.items() if k != "checksum"}
+    r_rev = _named(_named_meeting([missing_rev], ["research:req"]), revision=1)
+    assert r_rev["verdict"] == "violation" and "named_ticket_version_or_checksum_mismatch" in r_rev["failed"]
+    r_chk = _named(_named_meeting([missing_chk], ["research:req"]), checksum="c1")
+    assert r_chk["verdict"] == "violation" and "named_ticket_version_or_checksum_mismatch" in r_chk["failed"]
+    assert _named(_named_meeting([REQ], ["research:req"]), revision="not-an-int")["verdict"] == "unavailable"
+
+    import importlib.machinery
+    import importlib.util
+    from pathlib import Path
+    probe_path = Path(__file__).resolve().parent / "probes" / "meeting-action-followthrough"
+    loader = importlib.machinery.SourceFileLoader("maf_probe_mod", str(probe_path))
+    spec = importlib.util.spec_from_loader("maf_probe_mod", loader)
+    probe_mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(probe_mod)
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_M1", "mtg-1")
+    monkeypatch.setenv("ACCEPTANCE_BFF_URL", "http://127.0.0.1:8080")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", "v")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", "s")
+    monkeypatch.setenv("ACCEPTANCE_OPERATOR_CLIENT_ID", "o")
+    monkeypatch.setenv("ACCEPTANCE_OPERATOR_CLIENT_SECRET", "s")
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_TENANT", SCOPE[0])
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_TYPE", SCOPE[1])
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_SUBJECT", SCOPE[2])
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_INROUND", "mtg-in")
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_INROUND_TICKET", "rt-req")
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_INROUND_REVISION", "abc")
+    monkeypatch.setattr(probe_mod, "_request", lambda req: {"access_token": "tok"})
+    monkeypatch.setattr(probe_mod, "observe", lambda *a, **k: {"passed": True, "pending": False, "failed": [], "unavailable": []})
+    rc = probe_mod.main()
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert "Operator:invalid_expected_ticket_revision" in out["in_round_evidence"]["unavailable"]
+    assert not any("BFF:" in u for u in out["in_round_evidence"]["unavailable"])
+
+
 def return_source_chain():
     data = returned_chain()
     row = data[PP]['data']['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]

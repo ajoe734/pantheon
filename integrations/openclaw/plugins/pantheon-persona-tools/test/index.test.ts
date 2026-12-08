@@ -1391,3 +1391,843 @@ test("cold llm_input-observed Persona session enforces native read identity and 
   assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-c2" }, mainCtx), undefined);
   assert.equal(calls.length, callsBeforeMain);
 });
+
+test("P0-C cold and warm concurrent daily_cycle vs panel_interpretation isolate native Tool Search and sessions_spawn", async () => {
+  const { calls, hook, llmInputHook } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.0.2",
+    respond: (call) => {
+      const sk = String(call.body.session_key ?? "");
+      const tool = String(call.body.tool ?? "");
+      if (call.body.agent_id === "main") {
+        return { status: 403, body: { error: "refused", reason: "not_a_persona_agent" } };
+      }
+      if (sk.includes("panel-")) {
+        if (tool === TOOL_RECALL) {
+          return {
+            status: 200,
+            body: {
+              allowed: true,
+              persona_id: "persona-alpha",
+              purpose: "panel_interpretation",
+              allowed_tools: [TOOL_RECALL],
+              allowed_native_tools: [],
+              allow_native_read: true,
+            },
+          };
+        }
+        return { status: 403, body: { error: "refused", reason: "tool_not_allowed_for_purpose" } };
+      }
+      if (sk.includes("child-")) {
+        if (tool === TOOL_CAPABILITY_SNAPSHOT || tool === "tool_search" || tool === "tool_describe" || tool === "tool_call") {
+          return {
+            status: 200,
+            body: {
+              allowed: true,
+              persona_id: "persona-child-alpha",
+              purpose: "research_child",
+              allowed_tools: [TOOL_CAPABILITY_SNAPSHOT],
+              allowed_native_tools: ["tool_search", "tool_describe", "tool_call"],
+              allow_native_read: false,
+            },
+          };
+        }
+        return { status: 403, body: { error: "refused", reason: "tool_not_allowed_for_purpose" } };
+      }
+      // daily_cycle on persona-alpha
+      if (tool === "sessions_spawn" && (call.body.params as Record<string, unknown>)?.["agent_id"] !== "persona-child-alpha") {
+        return { status: 403, body: { error: "refused", reason: "spawn_target_not_approved_research_child" } };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          persona_id: "persona-alpha",
+          purpose: "daily_cycle",
+          allowed_tools: [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL],
+          allowed_native_tools: ["tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+
+  const recallSpec = { name: TOOL_RECALL, description: "Recall", parameters: TOOL_SPECS[0]!.parameters };
+
+  // 1. Warm daily_cycle session on persona-alpha allows native Tool Search + approved sessions_spawn.
+  const dailyCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:daily-1",
+    runId: "run-daily-1",
+  };
+  await llmInputHook({ runId: dailyCtx.runId, tools: [recallSpec] }, dailyCtx);
+  assert.equal(await hook({ toolName: "tool_search", params: { query: "baseline" }, toolCallId: "tc-d-ts" }, dailyCtx), undefined);
+  assert.equal(
+    await hook({ toolName: "sessions_spawn", params: { agent_id: "persona-child-alpha" }, toolCallId: "tc-d-sp" }, dailyCtx),
+    undefined,
+  );
+  // Unapproved spawn target is blocked without poisoning the rest of daily_cycle.
+  const badSpawn = await hook(
+    { toolName: "sessions_spawn", params: { agent_id: "persona-other" }, toolCallId: "tc-d-sp-bad" },
+    dailyCtx,
+  );
+  assert.equal(badSpawn?.block, true);
+  assert.match(badSpawn?.blockReason ?? "", /spawn_target_not_approved_research_child/);
+  assert.equal(await hook({ toolName: "tool_describe", params: { name: "persona_capability_snapshot" }, toolCallId: "tc-d-td" }, dailyCtx), undefined);
+
+  // 2. Concurrent COLD panel_interpretation session on the SAME agent (persona-alpha) blocks tool_search, sessions_spawn, proposal!
+  const coldPanelCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:panel-cold-1",
+    runId: "run-panel-cold-1",
+  };
+  await llmInputHook({ runId: coldPanelCtx.runId, tools: [recallSpec] }, coldPanelCtx);
+  for (const blockedTool of ["tool_search", "sessions_spawn", "sessions_yield", TOOL_PROPOSAL]) {
+    const res = await hook({ toolName: blockedTool, params: {}, toolCallId: `tc-pc-${blockedTool}` }, coldPanelCtx);
+    assert.equal(res?.block, true, `cold panel must block ${blockedTool}`);
+  }
+  // Recall still works on panel_interpretation!
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "committee" }, toolCallId: "tc-pc-rec" }, coldPanelCtx), undefined);
+  // Warm panel_interpretation STILL blocks tool_search & sessions_spawn!
+  for (const blockedTool of ["tool_search", "sessions_spawn", TOOL_PROPOSAL]) {
+    const res = await hook({ toolName: blockedTool, params: {}, toolCallId: `tc-pw-${blockedTool}` }, coldPanelCtx);
+    assert.equal(res?.block, true, `warm panel must block ${blockedTool}`);
+  }
+
+  // 3. Read-only research child allows tool_search/tool_call and blocks nested sessions_spawn and read.
+  const childCtx = {
+    agentId: "persona-child-alpha",
+    sessionKey: "agent:persona-child-alpha:openresponses-user:child-1",
+    runId: "run-child-1",
+  };
+  await llmInputHook(
+    { runId: childCtx.runId, tools: [{ name: TOOL_CAPABILITY_SNAPSHOT, description: "Snap", parameters: TOOL_SPECS[2]!.parameters }] },
+    childCtx,
+  );
+  assert.equal(await hook({ toolName: "tool_search", params: { query: "readonly" }, toolCallId: "tc-ch-ts" }, childCtx), undefined);
+  assert.equal((await hook({ toolName: "sessions_spawn", params: { agent_id: "persona-child-alpha" }, toolCallId: "tc-ch-sp" }, childCtx))?.block, true);
+  assert.equal((await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-ch-rd" }, childCtx))?.block, true);
+
+  // 4. Non-persona agent (main) remains completely untouched for native tools.
+  const mainCtx = { agentId: "main", sessionKey: "agent:main:user:p0c-1", runId: "run-main-p0c" };
+  const beforeMain = calls.length;
+  assert.equal(await hook({ toolName: "tool_search", params: { query: "any" }, toolCallId: "tc-m-ts" }, mainCtx), undefined);
+  assert.equal(await hook({ toolName: "sessions_spawn", params: { agent_id: "any" }, toolCallId: "tc-m-sp" }, mainCtx), undefined);
+  assert.equal(calls.length, beforeMain);
+});
+
+test("persona_proposal_submit schema advertises tool_capability_request kind (P1-A)", () => {
+  const proposalSpec = TOOL_SPECS.find((s) => s.name === TOOL_PROPOSAL);
+  assert.ok(proposalSpec);
+  const kindEnum = (proposalSpec!.parameters as any).properties.kind.enum as string[];
+  assert.ok(kindEnum.includes("tool_capability_request"));
+});
+
+test("P1-B: dynamically granted tool re-verifies live authority on warm cache and blocks immediately on revoke", async () => {
+  let revoked = false;
+  let versionMismatch = false;
+  const { hook, calls } = harness({
+    respond: (call) => {
+      const b = call.body;
+      if (b.tool === "corporate_events_read") {
+        if (versionMismatch) {
+          return { status: 403, body: { error: "refused", reason: "tool_version_mismatch" } };
+        }
+        if (revoked) {
+          return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+        }
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            purpose: "daily_cycle",
+            allowed_tools: [...PANTHEON_TOOLS, "corporate_events_read"],
+            allowed_native_tools: ["tool_search"],
+            allow_native_read: true,
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          purpose: "daily_cycle",
+          allowed_tools: [...PANTHEON_TOOLS, "corporate_events_read"],
+          allowed_native_tools: ["tool_search"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+
+  // Prime warm session cache with TOOL_RECALL.
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p1b-1" }, HOOK_CTX), undefined);
+  // First call to dynamically granted tool hits /authorize and succeeds.
+  const before = calls.length;
+  assert.equal(await hook({ toolName: "corporate_events_read", params: {}, toolCallId: "tc-p1b-2" }, HOOK_CTX), undefined);
+  assert.equal(calls.length, before + 1);
+
+  // tool_version_mismatch blocks only that single tool without poisoning the rest of the session.
+  versionMismatch = true;
+  const mismatch = await hook({ toolName: "corporate_events_read", params: {}, toolCallId: "tc-p1b-3" }, HOOK_CTX);
+  assert.equal(mismatch?.block, true);
+  assert.match(mismatch?.blockReason ?? "", /tool_version_mismatch/);
+  // Re-establish grant via recall, then revoke: warm cache must re-query /authorize and fail closed session-wide!
+  versionMismatch = false;
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q2" }, toolCallId: "tc-p1b-4" }, HOOK_CTX), undefined);
+  revoked = true;
+  const denied = await hook({ toolName: "corporate_events_read", params: {}, toolCallId: "tc-p1b-5" }, HOOK_CTX);
+  assert.equal(denied?.block, true);
+  assert.match(denied?.blockReason ?? "", /capability_access_revoked/);
+  // Subsequent native read on the same session is also blocked because capability_access_revoked is session-wide.
+  const followUp = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-p1b-6" }, HOOK_CTX);
+  assert.equal(followUp?.block, true);
+  assert.match(followUp?.blockReason ?? "", /capability_access_revoked/);
+});
+
+test("P1-B security: cold-cache and post-restart observed Persona sessions route non-Pantheon tools through /authorize", async () => {
+  const recallSpec = { name: TOOL_RECALL, description: "Recall", parameters: TOOL_SPECS[0]!.parameters };
+  const coldCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:cold-grant-1",
+    runId: "run-cold-1",
+  };
+
+  // 1. Cold session (llm_input observed, NO prior Pantheon tool call): active grant routes through /authorize and succeeds.
+  let revoked = false;
+  const firstRun = harness({
+    respond: (call) => {
+      if (revoked) {
+        return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+      }
+      if (call.body.tool === "corporate_events_read") {
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            purpose: "daily_cycle",
+            allowed_tools: [...PANTHEON_TOOLS, "corporate_events_read"],
+            allowed_native_tools: ["tool_search"],
+            allow_native_read: true,
+          },
+        };
+      }
+      return { status: 403, body: { error: "refused", reason: "tool_outside_profile" } };
+    },
+  });
+  await firstRun.llmInputHook({ runId: coldCtx.runId, tools: [recallSpec] }, coldCtx);
+
+  // Calling a disallowed non-native tool on a cold observed session fails closed via /authorize without poisoning valid granted tools.
+  const coldExec = await firstRun.hook({ toolName: "exec", params: {}, toolCallId: "tc-cold-exec" }, coldCtx);
+  assert.equal(coldExec?.block, true);
+  assert.match(coldExec?.blockReason ?? "", /tool_outside_profile/);
+  assert.equal(firstRun.calls.length, 1);
+
+  // Calling a dynamically granted non-native tool as the first authorized call routes through /authorize and succeeds.
+  assert.equal(
+    await firstRun.hook({ toolName: "corporate_events_read", params: {}, toolCallId: "tc-cold-grant" }, coldCtx),
+    undefined,
+  );
+  assert.equal(firstRun.calls.length, 2);
+
+  // Missing host identity on an llm_input-observed Persona session calling a non-native tool fails closed.
+  const missingIdentity = await firstRun.hook(
+    { toolName: "corporate_events_read", params: {}, toolCallId: "tc-cold-noid" },
+    { agentId: coldCtx.agentId },
+  );
+  assert.equal(missingIdentity?.block, true);
+  assert.match(missingIdentity?.blockReason ?? "", /missing_host_identity/);
+
+  // 2. Cold session revocation (first call is revoked non-native tool, NO prior Pantheon call): MUST block, never return undefined.
+  revoked = true;
+  const coldRevokedRun = harness({
+    respond: () => ({ status: 403, body: { error: "refused", reason: "capability_access_revoked" } }),
+  });
+  const coldRevokedCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:cold-revoked-1",
+    runId: "run-cold-revoked-1",
+  };
+  await coldRevokedRun.llmInputHook({ runId: coldRevokedCtx.runId, tools: [recallSpec] }, coldRevokedCtx);
+  const coldRevokedRes = await coldRevokedRun.hook(
+    { toolName: "corporate_events_read", params: {}, toolCallId: "tc-cold-rev" },
+    coldRevokedCtx,
+  );
+  assert.equal(coldRevokedRes?.block, true);
+  assert.match(coldRevokedRes?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(coldRevokedRun.calls.length, 1);
+
+  // 3. Post-restart (brand-new plugin instance simulating Gateway restart, cold cache, same session after revoke): MUST block!
+  const restartedRun = harness({
+    respond: () => ({ status: 403, body: { error: "refused", reason: "capability_access_revoked" } }),
+  });
+  await restartedRun.llmInputHook({ runId: "run-after-restart-1", tools: [recallSpec] }, coldCtx);
+  const postRestartRes = await restartedRun.hook(
+    { toolName: "corporate_events_read", params: {}, toolCallId: "tc-restart-rev" },
+    { ...coldCtx, runId: "run-after-restart-1" },
+  );
+  assert.equal(postRestartRes?.block, true);
+  assert.match(postRestartRes?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(restartedRun.calls.length, 1);
+
+  // 4. Non-persona agent (not observed in llm_input) calling non-Pantheon tools stays untouched.
+  const mainBefore = restartedRun.calls.length;
+  assert.equal(
+    await restartedRun.hook(
+      { toolName: "corporate_events_read", params: {}, toolCallId: "tc-main-1" },
+      { agentId: "main", sessionKey: "agent:main:user:1", runId: "run-main-1" },
+    ),
+    undefined,
+  );
+  assert.equal(restartedRun.calls.length, mainBefore);
+});
+
+test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed gating, forged identity rejection, and stdio", async () => {
+  const { PassThrough } = await import("node:stream");
+  const {
+    TOOL_MARKET_DATA_SNAPSHOT,
+    TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+    MARKET_DATA_MCP_SERVER_ID,
+    MARKET_DATA_TOOL_VERSION,
+    MARKET_DATA_SCHEMA_DIGEST,
+    createMarketDataMcpServer,
+    serveMarketDataMcpStdio,
+  } = await import("../src/index.js");
+
+  // 1. Disabled or unapproved MCP server fails closed: tools/list returns [] and tools/call refuses.
+  const unapproved = createMarketDataMcpServer(
+    { brokerUrl: "http://broker.local", brokerToken: "tok", enabled: true, ownerApproved: false },
+    { agentId: "persona-alpha", sessionKey: "s1", runId: "r1" },
+  );
+  const unapprovedList = await unapproved.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  assert.deepEqual((unapprovedList?.result as any).tools, []);
+  const unapprovedCall = await unapproved.handleMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: TOOL_MARKET_DATA_SNAPSHOT, arguments: { instruments: ["2330.TW"], purpose: "test" } },
+  });
+  assert.equal((unapprovedCall?.result as any).isError, true);
+  assert.equal((unapprovedCall?.result as any).structuredContent.reason, "owner_approval_required");
+
+  // 2. Enabled + ownerApproved MCP server handles initialize, tools/list, forged-key refusal, and broker /authorize -> /call.
+  const posted: { path: string; body: any }[] = [];
+  const server = createMarketDataMcpServer(
+    { brokerUrl: "http://broker.local/internal/persona-tools/v1", brokerToken: "tok-p2a", enabled: true, ownerApproved: true },
+    { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openresponses-user:u1", runId: "run-p2a-1" },
+    {
+      toolCallIdFactory: () => "tc-mcp-1",
+      fetchImpl: async (url, init) => {
+        const path = url.endsWith("/authorize") ? "authorize" : "call";
+        const body = JSON.parse(init.body);
+        posted.push({ path, body });
+        if (path === "authorize") {
+          return { status: 200, json: async () => ({ allowed: true, allowed_tools: [...PANTHEON_TOOLS, TOOL_MARKET_DATA_SNAPSHOT] }) };
+        }
+        return {
+          status: 200,
+          json: async () => ({
+            status: "ok",
+            result: {
+              snapshot_id: "gmd-2026-11-24-abc",
+              manifest_digest: "sha256:deadbeef",
+              rows: [{ instrument: "2330.TW", date: "2026-11-24", close: 640.0 }],
+              treat_as_data: true,
+            },
+          }),
+        };
+      },
+    },
+  );
+
+  const initResp = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize" });
+  assert.equal((initResp?.result as any).serverInfo.name, MARKET_DATA_MCP_SERVER_ID);
+  assert.equal((initResp?.result as any).serverInfo.version, MARKET_DATA_TOOL_VERSION);
+
+  const listResp = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+  const tools = (listResp?.result as any).tools;
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, TOOL_MARKET_DATA_SNAPSHOT);
+  assert.equal(tools[0]._meta.schema_digest, MARKET_DATA_SCHEMA_DIGEST);
+  assert.equal(tools[0]._meta.canonical_alias, TOOL_MARKET_DATA_SNAPSHOT_ALIAS);
+  assert.equal(tools[0].annotations.readOnlyHint, true);
+
+  // Forged tenant_id in model arguments is refused BEFORE hitting the broker.
+  const forged = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+      arguments: { instruments: ["2330.TW"], purpose: "test", tenant_id: "tenant-evil" },
+    },
+  });
+  assert.equal((forged?.result as any).isError, true);
+  assert.equal((forged?.result as any).structuredContent.reason, "forged_identity_parameter");
+  assert.equal(posted.length, 0);
+
+  // Valid call over stdio transport hits /authorize then /call with host-bound identity only.
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const lines: string[] = [];
+  stdout.on("data", (chunk) => lines.push(String(chunk)));
+  stdin.end(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, arguments: { instruments: ["2330.TW"], purpose: "hypothesis_a" } },
+    }) + "\n",
+  );
+  await serveMarketDataMcpStdio(stdin, stdout, server);
+  const stdioResp = JSON.parse(lines.join("").trim());
+  assert.equal(stdioResp.id, 4);
+  assert.equal(stdioResp.result.isError, false);
+  assert.equal(stdioResp.result.structuredContent.snapshot_id, "gmd-2026-11-24-abc");
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0]?.path, "authorize");
+  assert.equal(posted[0]?.body.tool, TOOL_MARKET_DATA_SNAPSHOT);
+  assert.equal(posted[0]?.body.agent_id, "persona-alpha");
+  assert.equal(posted[0]?.body.tool_call_id, "tc-mcp-1");
+  assert.equal(posted[1]?.path, "call");
+  assert.equal(posted[1]?.body.tool, TOOL_MARKET_DATA_SNAPSHOT);
+
+  // 3. Plugin before_tool_call normalizes canonical dot alias and preserves session on single-tool source gap.
+  let failKind: "none" | "source_gap" | "revoked" = "none";
+  const pluginRun = harness({
+    respond: (call) => {
+      if (call.body.tool === TOOL_MARKET_DATA_SNAPSHOT) {
+        if (failKind === "source_gap") {
+          return { status: 422, body: { error: "refused", reason: "source_gap_missing_fields", source_gap: true } };
+        }
+        if (failKind === "revoked") {
+          return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+        }
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          purpose: "daily_cycle",
+          allowed_tools: [...PANTHEON_TOOLS, TOOL_MARKET_DATA_SNAPSHOT],
+          allowed_native_tools: ["tool_search"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+  // Prime session cache
+  assert.equal(await pluginRun.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p2a-0" }, HOOK_CTX), undefined);
+  // Dot alias passes /authorize normalized to market_data_get_snapshot
+  assert.equal(
+    await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-1" }, HOOK_CTX),
+    undefined,
+  );
+  // Single-tool source_gap blocks only that call and keeps market_data_get_snapshot in session cache
+  failKind = "source_gap";
+  const gapRes = await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], fields: ["announcement_time"], purpose: "h1" }, toolCallId: "tc-p2a-2" }, HOOK_CTX);
+  assert.equal(gapRes?.block, true);
+  assert.match(gapRes?.blockReason ?? "", /source_gap_missing_fields/);
+  // Next valid call still succeeds without re-priming!
+  failKind = "none";
+  assert.equal(
+    await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-3" }, HOOK_CTX),
+    undefined,
+  );
+  // Revocation immediately poisons session cache! Non-Pantheon calls (e.g. read) are blocked immediately without hitting broker.
+  failKind = "revoked";
+  const revRes = await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-4" }, HOOK_CTX);
+  assert.equal(revRes?.block, true);
+  assert.match(revRes?.blockReason ?? "", /capability_access_revoked/);
+  const callsAtRevoke = pluginRun.calls.length;
+  const afterRev = await pluginRun.hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-p2a-5" }, HOOK_CTX);
+  assert.equal(afterRev?.block, true);
+  assert.match(afterRev?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(pluginRun.calls.length, callsAtRevoke);
+});
+
+test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, schema-digest parity, drift fail-closed, stdio, probe, and hook alias/denial alignment", async () => {
+  const { PassThrough } = await import("node:stream");
+  const {
+    TOOL_MARKET_DATA_SNAPSHOT,
+    TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+    MARKET_DATA_SCHEMA_DIGEST,
+    createMarketDataMcpServer,
+    RESEARCH_AUTHORITY_MCP_SERVER_ID,
+    RESEARCH_AUTHORITY_MCP_SERVER_VERSION,
+    RESEARCH_AUTHORITY_MCP_PROTOCOL_VERSION,
+    TOOL_RESEARCH_BACKTEST,
+    RESEARCH_BACKTEST_TOOL_VERSION,
+    RESEARCH_BACKTEST_SCHEMA_DIGEST,
+    TOOL_PRICING_ANALYTICS,
+    PRICING_ANALYTICS_TOOL_VERSION,
+    PRICING_ANALYTICS_SCHEMA_DIGEST,
+    createResearchAuthorityMcpServer,
+    serveResearchAuthorityMcpStdio,
+    probeResearchAuthorityMcp,
+  } = await import("../src/index.js");
+
+  // 0. Exact cross-language SHA-256 schema_digest parity with Python persona_tool_broker.py (P2-C frozen pins).
+  assert.equal(
+    RESEARCH_BACKTEST_SCHEMA_DIGEST,
+    "sha256:2dad54a67622289ae9e0e0578e11a962ea48030b9ae372ffa793309841bd8c0c",
+  );
+  assert.equal(
+    PRICING_ANALYTICS_SCHEMA_DIGEST,
+    "sha256:677c377ee175b5a4dd8373512002f0c13d78aee6a5ff1a82e082bf46322ef48c",
+  );
+
+  // 1. market_data_mcp tools/describe (TDB-01 uniform handshake/list/describe/call).
+  const mkt = createMarketDataMcpServer(
+    { brokerUrl: "http://broker.local/internal/persona-tools/v1", brokerToken: "tok", enabled: true, ownerApproved: true },
+    { agentId: "persona-alpha", sessionKey: "s1", runId: "r1" },
+  );
+  const mktDesc = await mkt.handleMessage({
+    jsonrpc: "2.0",
+    id: 101,
+    method: "tools/describe",
+    params: { name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS },
+  });
+  assert.equal((mktDesc?.result as any).invocable, true);
+  assert.equal((mktDesc?.result as any).tool.name, TOOL_MARKET_DATA_SNAPSHOT);
+  assert.equal((mktDesc?.result as any).tool._meta.schema_digest, MARKET_DATA_SCHEMA_DIGEST);
+  const mktUnknown = await mkt.handleMessage({
+    jsonrpc: "2.0",
+    id: 102,
+    method: "tools/describe",
+    params: { name: "nonexistent_tool" },
+  });
+  assert.equal((mktUnknown?.result as any).isError, true);
+  assert.equal((mktUnknown?.result as any).error, "tool_not_discovered");
+
+  // 2. Fail-closed defaults on pantheon-research-authority-mcp + read-only probe.
+  const closedProbe = await probeResearchAuthorityMcp(
+    { brokerUrl: "", brokerToken: "", backtestEnabled: false, pricingEnabled: false, ownerApproved: false },
+    { expectBacktestInvocable: false, expectPricingInvocable: false },
+  );
+  assert.equal(closedProbe["passed"], true);
+  assert.equal(closedProbe["read_only"], true);
+  assert.deepEqual(closedProbe["tools_listed"], []);
+  assert.equal((closedProbe["deferred_qlib_refusal"] as any).error, "activation_deferred");
+  assert.equal((closedProbe["stub_refusal"] as any).error, "stub_worker_forbidden");
+  assert.equal((closedProbe["forbidden_order_refusal"] as any).error, "forbidden_capability");
+
+  // 3. Individual tool enable gating: backtest enabled, pricing disabled -> only research_run_backtest listed.
+  const posted: { path: string; body: any }[] = [];
+  let receiptOverride: Record<string, unknown> | null = null;
+  let omitReceipt = false;
+  const server = createResearchAuthorityMcpServer(
+    {
+      brokerUrl: "http://broker.local/internal/persona-tools/v1",
+      brokerToken: "tok-tdb",
+      backtestEnabled: true,
+      pricingEnabled: false,
+      ownerApproved: true,
+      openclawRunnerPin: "openclaw-2026.7.1",
+    },
+    { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openai-user:u-tdb", runId: "run-tdb-1" },
+    {
+      toolCallIdFactory: () => `tc-ra-${posted.length + 1}`,
+      fetchImpl: async (url, init) => {
+        const path = url.endsWith("/authorize") ? "authorize" : "call";
+        const body = JSON.parse(init.body);
+        posted.push({ path, body });
+        if (path === "authorize") {
+          return { status: 200, json: async () => ({ allowed: true, allowed_tools: [...PANTHEON_TOOLS, TOOL_RESEARCH_BACKTEST] }) };
+        }
+        const baseReceipt = {
+          trace_id: "bt-trace-1",
+          backtest_run_id: "vbt-run-1",
+          result_digest: "sha256:abc123",
+          server_id: RESEARCH_AUTHORITY_MCP_SERVER_ID,
+          tool_version: RESEARCH_BACKTEST_TOOL_VERSION,
+          schema_digest: RESEARCH_BACKTEST_SCHEMA_DIGEST,
+          read_only: true,
+          ...(receiptOverride ?? {}),
+        };
+        const resultBody: Record<string, unknown> = {
+          research_path: "formal_experiment",
+          formal_experiment_created: true,
+          result_digest: "sha256:abc123",
+          ...(omitReceipt ? {} : { receipt: baseReceipt }),
+        };
+        return { status: 200, json: async () => ({ status: "ok", result: resultBody }) };
+      },
+    },
+  );
+
+  const initResp = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize" });
+  assert.equal((initResp?.result as any).protocolVersion, RESEARCH_AUTHORITY_MCP_PROTOCOL_VERSION);
+  assert.equal((initResp?.result as any).serverInfo.name, RESEARCH_AUTHORITY_MCP_SERVER_ID);
+  assert.equal((initResp?.result as any).serverInfo.version, RESEARCH_AUTHORITY_MCP_SERVER_VERSION);
+  assert.equal((initResp?.result as any)._meta.production_activation, "disabled");
+  assert.equal((initResp?.result as any)._meta.backtest_invocable, true);
+  assert.equal((initResp?.result as any)._meta.pricing_invocable, false);
+  assert.equal((initResp?.result as any)._meta.stub_workers_exposed, false);
+  assert.equal((initResp?.result as any)._meta.deferred_workers_exposed, false);
+
+  const listResp = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+  const tools = (listResp?.result as any).tools;
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, TOOL_RESEARCH_BACKTEST);
+  assert.equal(tools[0]._meta.schema_digest, RESEARCH_BACKTEST_SCHEMA_DIGEST);
+  assert.equal(tools[0]._meta.underlying_oss, "vectorbt==1.1.1");
+  assert.equal(tools[0]._meta.annotations_informational_only, true);
+
+  // Describe via canonical alias, deferred workers, stub workers, and forbidden capabilities.
+  const descBt = await server.handleMessage({ jsonrpc: "2.0", id: 3, method: "tools/describe", params: { name: "backtest.run" } });
+  assert.equal((descBt?.result as any).invocable, true);
+  assert.equal((descBt?.result as any).tool.name, TOOL_RESEARCH_BACKTEST);
+
+  const descPr = await server.handleMessage({ jsonrpc: "2.0", id: 4, method: "tools/describe", params: { name: "pricing.run_analytics" } });
+  assert.equal((descPr?.result as any).invocable, false);
+  assert.equal((descPr?.result as any).reason, "quantlib_pricing_connector_disabled");
+  assert.equal((descPr?.result as any).tool._meta.schema_digest, PRICING_ANALYTICS_SCHEMA_DIGEST);
+
+  for (const deferred of ["qlib", "finrl", "rllib", "ray_tune", "trl", "wandb", "openclaw"]) {
+    const r = await server.handleMessage({ jsonrpc: "2.0", id: 5, method: "tools/describe", params: { name: deferred } });
+    assert.equal((r?.result as any).isError, true);
+    assert.equal((r?.result as any).error, "activation_deferred");
+  }
+  for (const stubName of ["stub", "handoff_only", "manual", "stub_vectorbt", "fixture", "smoke"]) {
+    const r = await server.handleMessage({ jsonrpc: "2.0", id: 6, method: "tools/describe", params: { name: stubName } });
+    assert.equal((r?.result as any).isError, true);
+    assert.equal((r?.result as any).error, "stub_worker_forbidden");
+  }
+  for (const forbidden of ["place_order", "promote_to_live", "shell_exec", "runtime_binding_write"]) {
+    const r = await server.handleMessage({ jsonrpc: "2.0", id: 7, method: "tools/describe", params: { name: forbidden } });
+    assert.equal((r?.result as any).isError, true);
+    assert.equal((r?.result as any).error, "forbidden_capability");
+  }
+
+  // 4. Forged identity, mutation, deferred-worker, and stub-worker args are refused BEFORE hitting broker.
+  for (const [args, expectedReason] of [
+    [{ research_mode: "exploratory", purpose: "p", dataset: {}, tenant_id: "tenant-evil" }, "forged_identity_parameter"],
+    [{ research_mode: "exploratory", purpose: "p", dataset: {}, promote_to_live: true }, "forbidden_capability"],
+    [{ research_mode: "exploratory", purpose: "p", dataset: {}, worker: "qlib" }, "activation_deferred"],
+    [{ research_mode: "exploratory", purpose: "p", dataset: {}, worker: "stub_vectorbt" }, "stub_worker_forbidden"],
+  ] as const) {
+    const bad = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "backtest.run", arguments: args },
+    });
+    assert.equal((bad?.result as any).isError, true);
+    assert.equal((bad?.result as any).structuredContent.reason, expectedReason);
+  }
+  // Disabled pricing tool refuses before hitting broker.
+  const disabledPricing = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 9,
+    method: "tools/call",
+    params: { name: "pricing.run_analytics", arguments: { purpose: "p" } },
+  });
+  assert.equal((disabledPricing?.result as any).isError, true);
+  assert.equal((disabledPricing?.result as any).structuredContent.reason, "quantlib_pricing_connector_disabled");
+  assert.equal(posted.length, 0);
+
+  // 5. Stdio transport executes valid backtest.run alias -> forwards canonical research_run_backtest with host identity.
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const outChunks: string[] = [];
+  stdout.on("data", (c) => outChunks.push(String(c)));
+  stdin.end(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "backtest.run", arguments: { research_mode: "formal_experiment", purpose: "validate_vbt", dataset: {} } },
+    }) + "\n",
+  );
+  await serveResearchAuthorityMcpStdio(stdin, stdout, server);
+  const stdioResp = JSON.parse(outChunks.join("").trim());
+  assert.equal(stdioResp.id, 10);
+  assert.equal(stdioResp.result.isError, false);
+  assert.equal(stdioResp.result.structuredContent.receipt.schema_digest, RESEARCH_BACKTEST_SCHEMA_DIGEST);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0]?.path, "authorize");
+  assert.equal(posted[0]?.body.tool, TOOL_RESEARCH_BACKTEST);
+  assert.equal(posted[0]?.body.agent_id, "persona-alpha");
+  assert.equal(posted[1]?.path, "call");
+  assert.equal(posted[1]?.body.tool, TOOL_RESEARCH_BACKTEST);
+
+  // 6. Receipt schema/version/server drift and missing receipt fail closed on tools/call.
+  receiptOverride = { schema_digest: "sha256:drifted" };
+  const driftSchema = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 11,
+    method: "tools/call",
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+  });
+  assert.equal((driftSchema?.result as any).isError, true);
+  assert.equal((driftSchema?.result as any).structuredContent.reason, "schema_digest_mismatch");
+
+  receiptOverride = { tool_version: "2.0.0-drifted" };
+  const driftVer = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 12,
+    method: "tools/call",
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+  });
+  assert.equal((driftVer?.result as any).isError, true);
+  assert.equal((driftVer?.result as any).structuredContent.reason, "tool_version_mismatch");
+
+  receiptOverride = { server_id: "wrong-mcp-server" };
+  const driftSrv = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 13,
+    method: "tools/call",
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+  });
+  assert.equal((driftSrv?.result as any).isError, true);
+  assert.equal((driftSrv?.result as any).structuredContent.reason, "server_identity_mismatch");
+
+  receiptOverride = null;
+  omitReceipt = true;
+  const missingRec = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 14,
+    method: "tools/call",
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+  });
+  assert.equal((missingRec?.result as any).isError, true);
+  assert.equal((missingRec?.result as any).structuredContent.reason, "missing_owner_receipt");
+  omitReceipt = false;
+
+  // 7. Enabled read-only probe passes with both tools listed and exact pinned digests.
+  const openProbe = await probeResearchAuthorityMcp(
+    {
+      brokerUrl: "http://broker.local/internal/persona-tools/v1",
+      brokerToken: "tok-tdb",
+      backtestEnabled: true,
+      pricingEnabled: true,
+      ownerApproved: true,
+    },
+    { expectBacktestInvocable: true, expectPricingInvocable: true },
+  );
+  assert.equal(openProbe["passed"], true);
+  assert.deepEqual(openProbe["tools_listed"], [TOOL_RESEARCH_BACKTEST, TOOL_PRICING_ANALYTICS]);
+
+  // 8. Plugin before_tool_call normalizes P2-B & P2-C canonical aliases and keeps single-tool refusals scoped.
+  let mode: "ok" | "spec_unapproved" | "revoked" = "ok";
+  const pluginRun = harness({
+    respond: (call) => {
+      if (call.body.tool === TOOL_RESEARCH_BACKTEST && mode === "spec_unapproved") {
+        return { status: 403, body: { error: "refused", reason: "strategy_spec_not_approved" } };
+      }
+      if (call.body.tool === TOOL_RESEARCH_BACKTEST && mode === "revoked") {
+        return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          purpose: "daily_cycle",
+          allowed_tools: [
+            ...PANTHEON_TOOLS,
+            "quant_research_run_diagnostics",
+            TOOL_RESEARCH_BACKTEST,
+            TOOL_PRICING_ANALYTICS,
+          ],
+          allowed_native_tools: ["tool_search"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+  assert.equal(await pluginRun.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-tdb-0" }, HOOK_CTX), undefined);
+  for (const [alias, expectedCanonical] of [
+    ["backtest.run", TOOL_RESEARCH_BACKTEST],
+    ["research.run_backtest", TOOL_RESEARCH_BACKTEST],
+    ["pricing.run_analytics", TOOL_PRICING_ANALYTICS],
+    ["quant_research.run_diagnostics", "quant_research_run_diagnostics"],
+  ] as const) {
+    const res = await pluginRun.hook({ toolName: alias, params: {}, toolCallId: `tc-alias-${alias}` }, HOOK_CTX);
+    assert.equal(res, undefined);
+    const lastCall = pluginRun.calls[pluginRun.calls.length - 1];
+    assert.equal(lastCall?.body.tool, expectedCanonical);
+  }
+  // Single-tool refusal (strategy_spec_not_approved) does NOT poison the session.
+  mode = "spec_unapproved";
+  const specDenied = await pluginRun.hook({ toolName: "backtest.run", params: {}, toolCallId: "tc-tdb-spec" }, HOOK_CTX);
+  assert.equal(specDenied?.block, true);
+  assert.match(specDenied?.blockReason ?? "", /strategy_spec_not_approved/);
+  mode = "ok";
+  assert.equal(await pluginRun.hook({ toolName: "pricing.run_analytics", params: {}, toolCallId: "tc-tdb-pr" }, HOOK_CTX), undefined);
+  // Session-wide revocation poisons the session immediately.
+  mode = "revoked";
+  const revDenied = await pluginRun.hook({ toolName: "backtest.run", params: {}, toolCallId: "tc-tdb-rev" }, HOOK_CTX);
+  assert.equal(revDenied?.block, true);
+  assert.match(revDenied?.blockReason ?? "", /capability_access_revoked/);
+  const callsAtRevoke = pluginRun.calls.length;
+  const readBlocked = await pluginRun.hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-tdb-after" }, HOOK_CTX);
+  assert.equal(readBlocked?.block, true);
+  assert.match(readBlocked?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(pluginRun.calls.length, callsAtRevoke);
+});
+
+test("P3-C: pre-delivery revoke quarantine and kill-switch immediately poison warm session cache", async () => {
+  const { TOOL_RESEARCH_BACKTEST } = await import("../src/index.js");
+  let stage: "allow" | "revoked_before_delivery" | "kill_switch" = "allow";
+  const run = harness({
+    respond: (call) => {
+      if (stage === "revoked_before_delivery" && call.url.endsWith("/call")) {
+        return {
+          status: 403,
+          body: {
+            error: "refused",
+            reason: "capability_access_revoked_before_delivery",
+            delivery_quarantined: true,
+            historical_evidence_preserved: true,
+          },
+        };
+      }
+      if (stage === "kill_switch") {
+        return {
+          status: 403,
+          body: { error: "refused", reason: "capability_grant_kill_switch" },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          purpose: "daily_cycle",
+          allowed_tools: [...PANTHEON_TOOLS, TOOL_RESEARCH_BACKTEST],
+          allowed_native_tools: ["tool_search"],
+          allow_native_read: true,
+          result: { ok: true },
+        },
+      };
+    },
+  });
+  const recallTool = (run.factory(HOOK_CTX) as any[]).find((t: any) => t.name === TOOL_RECALL)!;
+  assert.equal(await run.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p3c-1" }, HOOK_CTX), undefined);
+  // Pre-delivery revoke during /call must throw (no payload delivered) and poison the warm session cache.
+  stage = "revoked_before_delivery";
+  await assert.rejects(
+    () => recallTool.execute("tc-p3c-1", { query: "q" }),
+    /capability_access_revoked_before_delivery/,
+  );
+  const callsAfterQuarantine = run.calls.length;
+  const warmBlocked = await run.hook(
+    { toolName: TOOL_RESEARCH_BACKTEST, params: {}, toolCallId: "tc-p3c-2" },
+    HOOK_CTX,
+  );
+  assert.equal(warmBlocked?.block, true);
+  assert.match(warmBlocked?.blockReason ?? "", /capability_access_revoked_before_delivery/);
+  assert.equal(run.calls.length, callsAfterQuarantine);
+
+  // Separate warm session hitting kill_switch_active blocks immediately.
+  const killCtx = { ...HOOK_CTX, sessionKey: "agent:persona-alpha:openresponses-user:p3c-kill" };
+  stage = "allow";
+  assert.equal(await run.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p3c-3" }, killCtx), undefined);
+  stage = "kill_switch";
+  const ksBlocked = await run.hook(
+    { toolName: TOOL_RESEARCH_BACKTEST, params: {}, toolCallId: "tc-p3c-4" },
+    killCtx,
+  );
+  assert.equal(ksBlocked?.block, true);
+  assert.match(ksBlocked?.blockReason ?? "", /capability_grant_kill_switch/);
+});

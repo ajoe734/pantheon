@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .market_data_storage import _iter_normalized_rows, _slug, daily_price_reader_mode, normalized_dataset_base
 from .survivorship_attestation import ALL_MARKET_BUNDLES, HOLIDAY_DATASET, SUSPENSION_DATASET, attest_survivorship
@@ -252,37 +253,84 @@ def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any
     return bars, sessions
 
 
-def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, include_symbols: bool = True,
-                                   symbols: frozenset[str] | None = None) -> dict[tuple[str, str], dict[str, Any]]:
+def _read_captures_from_daily_bars(
+    root: Path,
+    sessions: Sequence[str],
+    *,
+    include_symbols: bool = True,
+    symbols: frozenset[str] | None = None,
+    use_summaries: bool = True,
+    parsed_manifests: Mapping[str, Mapping[str, Any]] | None = None,
+    status_paths: Sequence[Path] | None = None,
+    status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
+) -> dict[tuple[str, str], dict[str, Any]]:
     """The all-market captures of the sessions from daily bars, in the shape ``_read_bars`` returns them.
 
-    The capture identity (venue, collector source id, upstream endpoint, bundle sha) is read from the lineage
-    entry of each run (once per run), and the listed securities that did not trade from the status only files
-    of the day (``trading_status = not_traded``). A capture whose rows carried a status is ``non_traded`` known;
-    one without is unknown (``non_traded`` absent), as the run file read reports an older capture.
+    When ``use_summaries`` is true (default), uses each day manifest's digest-bound ``survivorship_evidence``
+    summary without opening lineage JSON or status-only Parquet files, while verifying status-only file
+    existence and byte size. Any session with a missing or stale summary falls back to per-session lineage
+    and status-only Parquet computation (cost is per day, never per window; fail-closed).
     Evidence-only callers set ``include_symbols=False`` to keep known/unknown and refs without materializing code sets.
     ``symbols`` projects only the code sets; every session and venue is still checked."""
     from .daily_bars_reader import DailyBarsReader
-    from .daily_bars_store import DailyBarsError
+    from .daily_bars_store import (
+        STATUS_ONLY_KIND,
+        DailyBarsCorrupt,
+        DailyBarsError,
+        valid_day_survivorship_evidence,
+    )
     from .security_listing import bare_symbol
 
     reader = DailyBarsReader(root)
     captures: dict[tuple[str, str], dict[str, Any]] = {}
     try:
         for session in sessions:
-            runs = (reader.read_lineage(session).get("runs") or {})
-            try:  # only the committed manifest generation backs a capture: lineage is written before the manifest swap
-                manifest = reader._manifest(session)
-            except FileNotFoundError:
-                manifest = None
-            # source granularity: a manifest that carries ``lineage_captures`` is the one record of the captures its
-            # committed rows back (status included): lineage written by an interrupted write is never read. A manifest
-            # of an older generation has only the run list (the store upgrades it before its next write).
+            manifest: Mapping[str, Any] | None
+            if parsed_manifests is not None and session in parsed_manifests:
+                manifest = parsed_manifests[session]
+            else:
+                try:  # only the committed manifest generation backs a capture: lineage is written before the manifest swap
+                    manifest = reader._manifest(session)
+                except FileNotFoundError:
+                    manifest = None
+            lineage_path = root / "lineage" / f"date={session}.json"
+            ev = (
+                valid_day_survivorship_evidence(manifest, lineage_path=lineage_path)
+                if use_summaries
+                else None
+            )
+            if ev is not None:
+                # Verify status-only files still exist with expected size (stat only, zero Parquet reads).
+                for entry in (manifest or {}).get("files", ()):
+                    if entry.get("kind") != STATUS_ONLY_KIND:
+                        continue
+                    status_path = reader.bars_dir / entry["path"]
+                    if not status_path.is_file() or os.path.getsize(status_path) != int(entry["bytes"]):
+                        raise DailyBarsCorrupt(
+                            f"daily bars file {entry['path']} has a different size than its manifest"
+                        )
+                for venue, info in ev["captures"].items():
+                    cap_entry: dict[str, Any] = {"ref": str(info["ref"])}
+                    if info.get("status_known"):
+                        if include_symbols:
+                            cap_entry["non_traded"] = {
+                                sym for sym in info.get("non_traded") or ()
+                                if symbols is None or sym in symbols
+                            }
+                        else:
+                            cap_entry["non_traded"] = set()
+                    captures[(session, venue)] = cap_entry
+                reader._manifest_cache.clear()
+                continue
+
+            # Fallback for a single unsummarized/stale session (or explicit use_summaries=False).
             bound = (manifest or {}).get("lineage_captures")
             bound = bound if isinstance(bound, dict) else None
             refs = (manifest or {}).get("lineage_refs")
             if bound is not None:
                 runs = {rid: {"captures": caps} for rid, caps in bound.items()}
+            else:
+                runs = (reader.read_lineage(session).get("runs") or {})
             not_traded = reader.read_not_traded(session)
 
             def valid(cap: Mapping[str, Any]) -> bool:
@@ -328,8 +376,15 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
             reader._manifest_cache.clear()
     except DailyBarsError as exc:
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"daily bars read refused: {exc}") from exc
-    _apply_status_captures(captures, _partitions(root, STATUS_CAPTURE_DATASET),
-                           include_symbols=include_symbols, symbols=symbols)
+    if status_observations is not None:
+        _apply_status_observations(captures, status_observations, include_symbols=include_symbols, symbols=symbols)
+    else:
+        _apply_status_captures(
+            captures,
+            status_paths if status_paths is not None else _partitions(root, STATUS_CAPTURE_DATASET),
+            include_symbols=include_symbols,
+            symbols=symbols,
+        )
     return captures
 
 
@@ -358,11 +413,16 @@ def _status_captures(paths: Sequence[Path]):
                                "fetched_at": meta.get("available_time")}
 
 
-def _apply_status_captures(captures, paths, *, include_symbols: bool = True,
-                           symbols: frozenset[str] | None = None):
+def _apply_status_observations(
+    captures,
+    observations: Iterable[tuple[tuple[str, str], Mapping[str, Any]]],
+    *,
+    include_symbols: bool = True,
+    symbols: frozenset[str] | None = None,
+) -> None:
     # Status proves no prices. A missing price capture remains missing, owned
     # by the venue-capture repair, even after a successful recollection.
-    for key, summary in _status_captures(paths):
+    for key, summary in observations:
         if (key in captures and summary.get("status_known") is True and summary.get("no_data") is False
                 and summary.get("row_count", 0) > 0 and isinstance(summary.get("non_traded"), list)):
             # Evidence-only window reads need known/unknown, not a second
@@ -371,6 +431,16 @@ def _apply_status_captures(captures, paths, *, include_symbols: bool = True,
                                               if symbols is None or f"{s}.{key[1]}" in symbols}
                                              if include_symbols else set())
             captures[key]["ref"] += f" + {summary['ref']}"
+
+
+def _apply_status_captures(
+    captures,
+    paths,
+    *,
+    include_symbols: bool = True,
+    symbols: frozenset[str] | None = None,
+):
+    _apply_status_observations(captures, _status_captures(paths), include_symbols=include_symbols, symbols=symbols)
 
 
 def _official_rows(paths: Sequence[Path], dataset: str, endpoints: Mapping[str, str]):
@@ -385,7 +455,13 @@ def _official_rows(paths: Sequence[Path], dataset: str, endpoints: Mapping[str, 
                 yield venue, endpoint, nrow
 
 
-def _read_closed_days(paths: Sequence[Path], status_paths: Sequence[Path] = (), *, today: str | None = None) -> dict[str, dict[str, Any]]:
+def _read_closed_days(
+    paths: Sequence[Path],
+    status_paths: Sequence[Path] = (),
+    *,
+    today: str | None = None,
+    status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Both-venue schedule closures or both official dated no-data responses.
 
     A day closed for one venue only is not accounted for: the other venue may have held a session.
@@ -402,7 +478,8 @@ def _read_closed_days(paths: Sequence[Path], status_paths: Sequence[Path] = (), 
     today = today or datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     empty: dict[str, dict[str, str]] = {}
     nonempty: set[str] = set()
-    for (day, venue), summary in _status_captures(status_paths):
+    observations = status_observations if status_observations is not None else _status_captures(status_paths)
+    for (day, venue), summary in observations:
         d = date.fromisoformat(day)
         if summary.get("status_known") is True:
             nonempty.add(day)
@@ -423,8 +500,11 @@ def _read_closed_days(paths: Sequence[Path], status_paths: Sequence[Path] = (), 
             for day, refs in per_day.items() if set(refs) == {"TWSE", "TPEx"}}
 
 
-def _suspension_windows(paths: Sequence[Path], *, symbols: frozenset[str] | None = None
-                        ) -> tuple[dict[str, list[tuple[str, str, str]]], dict[str, set[tuple[str, str, str | None]]]]:
+def _suspension_windows(
+    paths: Sequence[Path],
+    *,
+    symbols: frozenset[str] | None = None,
+) -> tuple[dict[str, list[tuple[str, str, str]]], dict[str, set[tuple[str, str, str | None]]]]:
     """Per venue: the date ranges an official suspension list was fetched for, and its records.
 
     The range is the one the request named (TWSE ``startDate``..``endDate``; TPEx ``date=<year>``), so a
@@ -437,7 +517,8 @@ def _suspension_windows(paths: Sequence[Path], *, symbols: frozenset[str] | None
             start, end = re.search(r"startDate=(\d{8})", endpoint), re.search(r"endDate=(\d{8})", endpoint)
             if not (start and end):
                 continue
-            first, last = (f"{m.group(1)[:4]}-{m.group(1)[4:6]}-{m.group(1)[6:]}" for m in (start, end))
+            first = f"{start.group(1)[:4]}-{start.group(1)[4:6]}-{start.group(1)[6:]}"
+            last = f"{end.group(1)[:4]}-{end.group(1)[4:6]}-{end.group(1)[6:]}"
         else:
             year = re.search(r"date=(\d{4})(?:&|$)", endpoint)
             if not year:

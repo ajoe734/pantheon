@@ -61,6 +61,7 @@ DAILY_CYCLE_STATES = ELIGIBLE_STATES - {"consultable"}  # daily-cycle registrar 
 MEETING_ACTION_PAGE_SIZE = 4
 MEETING_ACTION_ENVELOPE_BYTES = 196608
 MEETING_ACTION_ANALYSIS_BYTES = 8000
+MEETING_ACTION_EVIDENCE_EXCERPT_BYTES = 4096
 MEETING_ACTION_CASE_BYTES = 65536
 # Daily proposal work (including multiple meeting actions) gets its own bound.
 # Other turn callers retain the runtime's existing 120-second default.
@@ -92,6 +93,16 @@ def _action_case_file(case, observe):
                 excerpt = f"[{review_status}; {assignee_kind}:{assignee}]"
                 if not row.get("accepted"):
                     excerpt += " [awaiting_chair_review; not_adopted]"
+                failed_review = row.get("last_failed_chair_review")
+                if isinstance(failed_review, Mapping):
+                    fr_cause = str(failed_review.get("detail") or failed_review.get("reason") or "failed").strip()
+                    fr_mtg = str(
+                        failed_review.get("reviewing_meeting_id")
+                        or failed_review.get("review_meeting_id")
+                        or failed_review.get("meeting_id")
+                        or ""
+                    ).strip()
+                    excerpt += f" [prior_chair_review_failed:{fr_cause}" + (f"@{fr_mtg}]" if fr_mtg else "]")
                 excerpt += f" {row['deliverable']}"
                 if ev_text:
                     excerpt += f" — {ev_text}"
@@ -103,7 +114,7 @@ def _action_case_file(case, observe):
                 k: row[k] for k in (
                     "ticket_id", "revision", "state", "review_status", "accepted",
                     "owner", "assignee", "assignee_kind", "accountable_persona_id",
-                    "reviewer_id", "review_decision",
+                    "reviewer_id", "review_decision", "last_failed_chair_review",
                     "acceptance_criterion", "prior_submission", "return_feedback_unavailable",
                     "reviewer_sources",
                     "meeting_id", "meeting_type", "subject_ref", "next_review",
@@ -112,6 +123,8 @@ def _action_case_file(case, observe):
                 ) if k in row}
             if key == "verified_results":
                 sf["awaiting_chair_review"] = bool(row.get("state") == "submitted" and not row.get("accepted"))
+            if any(isinstance(r, Mapping) and r.get("excerpt_truncated") for r in row.get("evidence_refs", [])):
+                sf["has_truncated_evidence"] = True
             items.append({"item_id": f"facts:{kind}:{row['ticket_id']}", "group": "facts",
                 "kind": kind, "source_owner": "research-svc", "source_id": row["ticket_id"],
                 "excerpt": excerpt[:400], "retrieval_score": None,
@@ -208,7 +221,7 @@ class CaseFileTurnOutput(BaseModel):
     memory_candidates: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
 
 
-_DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission", "reviewer_sources")
+_DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission", "reviewer_sources", "last_failed_chair_review")
 _BOOK_IDENTITY_KEYS = ("member_id", "artifact_id", "checksum", "envelope_checksum", "binding_id", "as_of", "version")
 _LIFECYCLE_SCOPE_KEYS = ("tenant_id", "runtime_id", "binding_id", "persona_capital_binding_id")
 
@@ -239,6 +252,36 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(raw) <= max_bytes:
         return text
     return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _slice_utf8_bytes(text: str, offset_bytes: int, max_bytes: int) -> tuple[str, int, int, int]:
+    """Slice UTF-8 text on valid character boundaries, returning (kept, offset, kept_bytes, total_bytes)."""
+    raw = text.encode("utf-8")
+    total = len(raw)
+    start = max(0, min(int(offset_bytes), total))
+    while start < total and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    if max_bytes <= 0 or start >= total:
+        return "", start, 0, total
+    end = min(total, start + max_bytes)
+    kept = raw[start:end].decode("utf-8", errors="ignore")
+    kept_bytes = len(kept.encode("utf-8"))
+    return kept, start, kept_bytes, total
+
+
+def _action_source_excerpt_max_bytes(observe: Mapping[str, Any]) -> int:
+    actions = observe.get("meeting_actions")
+    if not isinstance(actions, Mapping):
+        return 0
+    max_len = 0
+    for lane in ("runnable", "verified_results"):
+        for row in actions.get(lane) or ():
+            if not isinstance(row, Mapping):
+                continue
+            for ref in row.get("evidence_refs") or ():
+                if isinstance(ref, Mapping) and isinstance(ref.get("excerpt"), str) and ref["excerpt"]:
+                    max_len = max(max_len, len(ref["excerpt"].encode("utf-8")))
+    return max_len
 
 
 def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping[str, Any]) -> dict[str, Any]:
@@ -507,15 +550,42 @@ def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dic
     result = copy.deepcopy(observe)
     for lane in ("runnable", "verified_results"):
         for row in (result.get("meeting_actions") or {}).get(lane, []):
+            tid = row.get("ticket_id")
             for ref in row.get("evidence_refs", []):
                 text = ref.get("excerpt")
                 if isinstance(text, str) and len(text.encode("utf-8")) > limit:
+                    orig_bytes = (
+                        ref["excerpt_original_bytes"]
+                        if type(ref.get("excerpt_original_bytes")) is int
+                        else len(text.encode("utf-8"))
+                    )
+                    offset = ref["excerpt_offset_bytes"] if type(ref.get("excerpt_offset_bytes")) is int else 0
                     kept = _truncate_utf8(text, limit) if limit else ""
                     if kept:
-                        ref.update(excerpt=kept, excerpt_truncated=True)
+                        kept_bytes = len(kept.encode("utf-8"))
+                        ref.update(
+                            excerpt=kept,
+                            excerpt_truncated=True,
+                            excerpt_original_bytes=orig_bytes,
+                            excerpt_offset_bytes=offset,
+                            excerpt_kept_bytes=kept_bytes,
+                        )
+                        if ref.get("kind") in {"research_note", "research_artifact"} and ref.get("artifact_id"):
+                            next_off = offset + kept_bytes
+                            ref["continuation_hint"] = {
+                                "kind": ref["kind"],
+                                "ticket_id": tid,
+                                "artifact_id": ref["artifact_id"],
+                                "checksum": ref.get("checksum"),
+                                "next_offset_bytes": next_off,
+                                "remaining_bytes": max(0, orig_bytes - next_off),
+                            }
                     else:
-                        ref.pop("excerpt", None)
-                        ref.pop("excerpt_truncated", None)
+                        for key in (
+                            "excerpt", "excerpt_truncated", "excerpt_original_bytes",
+                            "excerpt_offset_bytes", "excerpt_kept_bytes", "continuation_hint",
+                        ):
+                            ref.pop(key, None)
                         row["source_excerpts_omitted"] = True
     return result
 
@@ -609,7 +679,7 @@ def _fit_prompt_within_budget(render: Callable[[Mapping[str, Any]], str], observ
         best = render(_bound_action_source_excerpts(base, 0))
         if len(best.encode("utf-8")) > budget:
             return prompt
-        lo, hi = 0, 800
+        lo, hi = 0, max(800, _action_source_excerpt_max_bytes(base))
         while lo <= hi:
             mid = (lo + hi) // 2
             candidate = render(_bound_action_source_excerpts(base, mid))
@@ -1207,6 +1277,8 @@ class PersonaCycleController:
                     cursor = last.get("persona_cycle", {}).get("observe_bundle", {}).get("meeting_actions", {}).get("cursors", {})
                     observe["meeting_actions"] = self.owners.observe_meeting_actions(persona, cursor)
                 self._observe_prior_lessons(persona, observe, snapshots)
+                self._observe_tool_capability_requests(persona, observe, snapshots)
+                self._observe_tool_experiences(persona, observe, snapshots)
                 self._observe_regime(persona, observe, cycle, packet, snapshots, run)
                 self._harness_loop().observation(persona, observe, snapshots, packet_id)
                 cycle["observe_bundle"] = observe
@@ -1305,7 +1377,27 @@ class PersonaCycleController:
                             result.update(status="deterministic_risk_only", result=cycle["risk_result"])
                         elif proposal.kind == "meeting_action":
                             result.update(self._execute_meeting_action(persona, observe, packet, proposal))
+                        elif proposal.kind == "tool_capability_request":
+                            result.update(
+                                self._execute_tool_capability_request(
+                                    persona,
+                                    observe,
+                                    packet,
+                                    proposal,
+                                    index,
+                                    proposal_cases.get(index) or cycle_case,
+                                    tool_use,
+                                )
+                            )
                         cycle["decisions"].append(result)
+                    # Record explicit Persona disposition (adopted/ignored/retested) on loaded tool experiences.
+                    if observe.get("tool_experiences"):
+                        from services.persona.tool_experience import evaluate_tool_experience_decisions
+                        cycle["tool_experience_decisions"] = evaluate_tool_experience_decisions(
+                            observe.get("tool_experiences") or [],
+                            output,
+                            tool_use,
+                        )
                     # Candidates the agent proposed become governed lesson candidates (never canonical memory);
                     # a proposal that cites endorsed lessons goes to the existing rule-proposal owner route.
                     cycle["lesson_staging"] = self._lesson_step(
@@ -1316,8 +1408,17 @@ class PersonaCycleController:
                     packet["decide"]["sponsor_persona_id"] = persona["persona_id"]
                     packet["status"] = "decided"
                     risk = cycle["risk_result"]
+                    cap_receipts = [
+                        f"tool_capability_request:{d['request_id']}"
+                        for d in cycle["decisions"]
+                        if d.get("kind") == "tool_capability_request"
+                        and d.get("status") == "capability_request_recorded"
+                        and d.get("request_id")
+                    ]
                     if risk.get("receipt_ref"):
-                        packet["act"]["command_receipt_refs"] = [risk["receipt_ref"]]
+                        packet["act"]["command_receipt_refs"] = [risk["receipt_ref"], *cap_receipts]
+                    elif cap_receipts:
+                        packet["act"]["command_receipt_refs"] = cap_receipts
                     else:
                         # This is a receipt for staging/no-op, not an execution
                         # receipt or fabricated downstream owner acknowledgement.
@@ -1359,6 +1460,10 @@ class PersonaCycleController:
                     observe["pending_lesson_candidates"] = pending_lesson_count(cycle.get("lesson_governance"))
                 cycle["meetings"] = self._meeting_step(persona, observe, packet, snapshots)
             cycle["harness_loop"] = self._harness_loop().run(persona, packet)
+            if run["status"] == "ok" and persona["lifecycle_state"] != "consultable":
+                wb = self._write_tool_experiences(persona, observe, packet)
+                if wb is not None:
+                    cycle["tool_experience_writeback"] = wb
             # Internal policy consumes the owner data above; packet and model share one projection.
             cycle["observe_bundle"] = bound_observe(observe)
             cycle.update(phase="terminal", failure_reason=failure)
@@ -1461,11 +1566,56 @@ class PersonaCycleController:
             raise ToolRecordError("tool_record_ambiguous")
         if tool_use is not None and isinstance(record, Mapping):
             tool_use.update(run_ref=run["run_ref"], run_id=record.get("run_id"))
+            for key in ("tenant_id", "snapshot_id", "profile_revision"):
+                val = str(record.get(key) or reg_kwargs.get(key) or "").strip()
+                if val:
+                    tool_use[key] = val
             calls = [c for c in (record.get("calls") or []) if isinstance(c, Mapping)]
             tool_use["memory_recall_ok"] = tool_use.get("memory_recall_ok", 0) + sum(
                 1 for c in calls if c.get("tool") == "persona_memory_recall" and c.get("outcome") == "ok")
             tool_use["proposals_recorded"] = tool_use.get("proposals_recorded", 0) + sum(
                 1 for c in calls if c.get("tool") == "persona_proposal_submit" and c.get("outcome") == "recorded")
+            tool_use["capability_snapshot_ids"] = list(dict.fromkeys(
+                cid.split(":", 1)[1]
+                for c in calls
+                if c.get("tool") == "persona_capability_snapshot" and c.get("outcome") == "ok"
+                for cid in (c.get("canonical_ids") or [])
+                if isinstance(cid, str) and cid.startswith("capability_snapshot:") and cid.split(":", 1)[1].strip()
+            ))
+            measured_calls = [
+                c["measurement"]
+                for c in calls
+                if isinstance(c.get("measurement"), Mapping)
+            ]
+            if measured_calls:
+                outcome_breakdown: dict[str, int] = {}
+                work_refs_seen: set[str] = set()
+                metered_cost: dict[str, float] = {}
+                unknown_cost = 0
+                for m in measured_calls:
+                    oc = str(m.get("outcome_category") or "unknown")
+                    outcome_breakdown[oc] = outcome_breakdown.get(oc, 0) + 1
+                    wref = str(m.get("work_ref") or "").strip()
+                    if wref:
+                        work_refs_seen.add(wref)
+                    mc = m.get("cost") if isinstance(m.get("cost"), Mapping) else {}
+                    amt = mc.get("amount")
+                    if (
+                        isinstance(amt, (int, float))
+                        and not isinstance(amt, bool)
+                        and mc.get("billing_kind") == "owner_metered"
+                    ):
+                        curr = str(mc.get("currency") or "unknown")
+                        metered_cost[curr] = round(metered_cost.get(curr, 0.0) + float(amt), 8)
+                    else:
+                        unknown_cost += 1
+                tool_use["tool_measurements_summary"] = {
+                    "receipt_count": len(measured_calls),
+                    "work_count": len(work_refs_seen),
+                    "outcome_counts": outcome_breakdown,
+                    "owner_metered_cost_by_currency": metered_cost,
+                    "unknown_cost_attempts": unknown_cost,
+                }
         try:
             output, returned = output_from_tool_record(record, persona_id, run["run_ref"])
         except ToolRecordError as exc:
@@ -1509,6 +1659,235 @@ class PersonaCycleController:
         plan["result"] = result
         append_ooda_packet(self.path, packet)
         return result
+
+    def _execute_tool_capability_request(
+        self,
+        persona: Mapping[str, Any],
+        observe: Mapping[str, Any],
+        packet: Mapping[str, Any],
+        proposal: Any,
+        proposal_index: int,
+        proposal_case: Mapping[str, Any] | None,
+        tool_use: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Route a daily-cycle ToolCapabilityRequest to the Persona owner and record its receipt."""
+        from services.persona.tool_capability_requests import (
+            CreateToolCapabilityRequestBody,
+            ToolCapabilityRequestError,
+            validate_tool_capability_proposal_parameters,
+        )
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return {"status": "rejected", "reason": "purpose_not_allowed"}
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return {"status": "rejected", "reason": "persona_tenant_binding_missing"}
+        try:
+            validated_req = validate_tool_capability_proposal_parameters(proposal.parameters)
+        except ValueError as exc:
+            return {"status": "rejected", "reason": str(exc)[:240]}
+
+        tu = tool_use if isinstance(tool_use, Mapping) else {}
+        bound_snapshot = str(tu.get("snapshot_id") or "").strip() or None
+        queried_snapshots = [str(s).strip() for s in (tu.get("capability_snapshot_ids") or []) if str(s).strip()]
+        if validated_req.snapshot_id:
+            if bound_snapshot and validated_req.snapshot_id != bound_snapshot:
+                return {"status": "rejected", "reason": "snapshot_binding_mismatch"}
+            if queried_snapshots and validated_req.snapshot_id not in queried_snapshots:
+                return {"status": "rejected", "reason": "snapshot_not_queried_in_run"}
+        effective_snapshot = bound_snapshot or validated_req.snapshot_id or (queried_snapshots[-1] if queried_snapshots else None)
+        persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+        profile_rev = (
+            str(tu.get("profile_revision") or persona_meta.get("profile_revision") or "").strip() or None
+        )
+        evidence_refs = list(dict.fromkeys(
+            ref.strip()
+            for ref in [*list(proposal.evidence_refs or []), *list(proposal.case_file_item_ids or [])]
+            if isinstance(ref, str) and ref.strip()
+        ))
+        if effective_snapshot and f"capability_snapshot:{effective_snapshot}" not in evidence_refs:
+            evidence_refs.append(f"capability_snapshot:{effective_snapshot}")
+        if not evidence_refs:
+            return {"status": "rejected", "reason": "authorized_evidence_refs_required"}
+
+        case_file_id = str((proposal_case or {}).get("case_file_id") or "").strip()
+        if not case_file_id:
+            return {"status": "rejected", "reason": "case_file_binding_missing"}
+        packet_id = str(packet.get("packet_id") or "").strip()
+        run_ref = str(tu.get("run_ref") or packet_id).strip()
+        try:
+            body = CreateToolCapabilityRequestBody(
+                run_purpose="daily_cycle",
+                session_ref=packet_id,
+                run_ref=run_ref,
+                packet_id=packet_id,
+                case_file_id=case_file_id,
+                proposal_index=int(proposal_index),
+                snapshot_id=effective_snapshot,
+                profile_revision=profile_rev,
+                evidence_refs=evidence_refs,
+                cited_case_file_item_ids=list(proposal.case_file_item_ids or []),
+                reason=proposal.reason,
+                request=validated_req,
+            )
+        except Exception as exc:
+            return {"status": "rejected", "reason": f"invalid_capability_request:{type(exc).__name__}"}
+
+        idem_seed = json.dumps(
+            [tenant_id, persona_id, packet_id, int(proposal_index), validated_req.model_dump(mode="json")],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        idempotency_key = "tcr-" + hashlib.sha256(idem_seed).hexdigest()[:32]
+        if not hasattr(self.owners, "submit_tool_capability_request"):
+            return {"status": "unavailable", "reason": "capability_request_owner_unconfigured"}
+        receipt = None
+        last_err: Exception | None = None
+        for _attempt in range(2):
+            try:
+                receipt = self.owners.submit_tool_capability_request(
+                    persona,
+                    body.model_dump(mode="json"),
+                    idempotency_key=idempotency_key,
+                )
+                last_err = None
+                break
+            except ToolCapabilityRequestError as exc:
+                last_err = exc
+                if exc.status_code == 409:
+                    return {"status": "conflict", "reason": exc.reason, "idempotency_key": idempotency_key}
+                if exc.status_code in {403, 404, 422}:
+                    return {"status": "rejected", "reason": exc.reason, "idempotency_key": idempotency_key}
+                if exc.status_code != 503 or _attempt > 0:
+                    return {"status": "unavailable", "reason": exc.reason, "idempotency_key": idempotency_key}
+            except Exception as exc:
+                last_err = exc
+                if _attempt > 0:
+                    reason = str(getattr(exc, "reason", None) or type(exc).__name__)[:120]
+                    return {"status": "unavailable", "reason": reason, "idempotency_key": idempotency_key}
+        if last_err is not None or receipt is None:
+            reason = str(getattr(last_err, "reason", None) or type(last_err).__name__ if last_err else "unavailable")[:120]
+            return {"status": "unavailable", "reason": reason, "idempotency_key": idempotency_key}
+
+        if (
+            not isinstance(receipt, Mapping)
+            or receipt.get("persona_id") != persona_id
+            or receipt.get("tenant_id") != tenant_id
+            or not receipt.get("request_id")
+            or not receipt.get("content_digest")
+            or not receipt.get("governance_decision_id")
+        ):
+            return {"status": "unavailable", "reason": "owner_receipt_binding_mismatch", "idempotency_key": idempotency_key}
+
+        from services.governance.approval_targets import classify_tool_capability_gap
+
+        classification = classify_tool_capability_gap(validated_req.capability_gap_type)
+        return {
+            "status": "capability_request_recorded",
+            "reason": "tool_capability_request_delivered_to_owner",
+            "request_id": receipt["request_id"],
+            "version": receipt.get("version", 1),
+            "content_digest": receipt["content_digest"],
+            "capability_gap_type": validated_req.capability_gap_type,
+            "engineering_eligible": bool(classification["engineering_eligible"]),
+            "target_owner": classification["target_owner"],
+            "route_action": classification["route_action"],
+            "expected_decision_kind": classification["expected_decision_kind"],
+            "engineering_ingress": (
+                "pending_governance_approval"
+                if classification["engineering_eligible"]
+                else "not_applicable"
+            ),
+            "owner_status": receipt.get("status"),
+            "governance_decision_id": receipt["governance_decision_id"],
+            "governance_decision_state": receipt.get("governance_decision_state"),
+            "governance_delivery_status": receipt.get("governance_delivery_status"),
+            "idempotency_key": idempotency_key,
+            "idempotent_replay": bool(receipt.get("idempotent_replay", False)),
+            "profile_revision_at_submit": receipt.get("profile_revision_at_submit"),
+            "profile_changed": False,
+            "owner_receipt_ref": f"/api/personas/{persona_id}/tool-capability-requests/{receipt['request_id']}",
+        }
+
+    def _observe_tool_capability_requests(
+        self,
+        persona: Mapping[str, Any],
+        observe: dict[str, Any],
+        snapshots: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        """Read back this ordinary persona's own scoped ToolCapabilityRequest receipts (advisory, never fails cycle)."""
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return
+        reader = getattr(self.owners, "observe_tool_capability_requests", None)
+        if not callable(reader):
+            return
+        try:
+            items = reader(persona, snapshots=snapshots)
+        except Exception:
+            return
+        if isinstance(items, list) and items:
+            # Advisory bounded retry for any stranded pending Governance deliveries before projecting observe state.
+            if any(
+                isinstance(item, Mapping)
+                and str(item.get("status") or "").strip().lower() == "submitted"
+                and str(item.get("governance_delivery_status") or "").strip().lower() == "pending"
+                for item in items
+            ):
+                retrier = getattr(self.owners, "retry_pending_tool_capability_requests", None)
+                if callable(retrier):
+                    try:
+                        retry_out = retrier(persona, limit=10)
+                        if isinstance(retry_out, Mapping) and int(retry_out.get("delivered") or 0) > 0:
+                            refreshed = reader(persona, snapshots=snapshots)
+                            if isinstance(refreshed, list) and refreshed:
+                                items = refreshed
+                    except Exception:
+                        pass
+            observe["tool_capability_requests"] = items[:20]
+
+    def _observe_tool_experiences(
+        self,
+        persona: Mapping[str, Any],
+        observe: dict[str, Any],
+        snapshots: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        """Read back bounded persona-private tool usage experiences from Memory (advisory, never fails cycle)."""
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return
+        from services.persona.tool_experience import tool_experience_projection_enabled
+        if not tool_experience_projection_enabled():
+            return
+        reader = getattr(self.owners, "observe_tool_experiences", None)
+        if not callable(reader):
+            return
+        try:
+            items = reader(persona, observe=observe, snapshots=snapshots)
+        except Exception:
+            return
+        if isinstance(items, list) and items:
+            observe["tool_experiences"] = items
+
+    def _write_tool_experiences(
+        self,
+        persona: Mapping[str, Any],
+        observe: Mapping[str, Any],
+        packet: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Optionally trigger Day N tool-experience synthesis/writeback through existing owners (never fails cycle)."""
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return None
+        from services.persona.tool_experience import tool_experience_projection_enabled
+        if not tool_experience_projection_enabled():
+            return None
+        writer = getattr(self.owners, "write_tool_experiences", None)
+        if not callable(writer):
+            return None
+        try:
+            res = writer(persona, observe=observe, packet=packet)
+            return dict(res) if isinstance(res, Mapping) else None
+        except Exception as exc:
+            return {"status": "degraded", "reason": type(exc).__name__}
 
     @staticmethod
     def _observe_prior_lessons(persona, observe, snapshots) -> None:
@@ -1841,12 +2220,431 @@ class AgentEnsureError(Exception):
 class CycleOwners:
     """Fixed product-owner ports. No caller/model-selected URLs or command routes."""
     def __init__(self, persona_owner: Any, pool_store: Any, env=None, *, telemetry_reader=None, feedback_owner=None,
-                 regime_transport=None):
+                 regime_transport=None, tool_capability_request_owner=None, tool_gap_receipt_reader=None,
+                 tool_experience_reader=None, tool_experience_writer=None):
         self.persona_owner, self.pool_store = persona_owner, pool_store
         self.env = os.environ if env is None else env
         self.telemetry_reader = telemetry_reader
         self.feedback_owner = feedback_owner
         self.regime_transport = regime_transport
+        self.tool_capability_request_owner = tool_capability_request_owner
+        self.tool_gap_receipt_reader = tool_gap_receipt_reader
+        self.tool_experience_reader = tool_experience_reader
+        self.tool_experience_writer = tool_experience_writer
+
+    def observe_tool_experiences(
+        self,
+        persona: Mapping[str, Any],
+        *,
+        observe: Mapping[str, Any] | None = None,
+        snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only, persona-private tool experience recall with P0 capability snapshot drift check."""
+        from services.persona.tool_experience import (
+            project_relevant_tool_experiences,
+            read_canonical_tool_experiences_http,
+            tool_experience_projection_enabled,
+        )
+        if (not tool_experience_projection_enabled()
+                or not is_daily_cycle_persona(persona)
+                or persona.get("lifecycle_state") == "consultable"):
+            return []
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return []
+
+        raw_entries: list[Mapping[str, Any]] = []
+        if callable(self.tool_experience_reader):
+            try:
+                raw_entries = list(self.tool_experience_reader(persona_id=persona_id, tenant_id=tenant_id) or [])
+            except Exception:
+                raw_entries = []
+        else:
+            mem_url = (
+                self.env.get("PANTHEON_MEMORY_API_URL")
+                or self.env.get("MEMORY_API_URL")
+                or ""
+            ).strip().rstrip("/")
+            token = ""
+            try:
+                from services.runtime_auth import resolve_runtime_manager_auth
+                auth_hdr = resolve_runtime_manager_auth(
+                    token_env_key="PANTHEON_MEMORY_AUTH_TOKEN",
+                    token_file_env_key="PANTHEON_MEMORY_AUTH_TOKEN_FILE",
+                    default_token="",
+                ).headers().get("Authorization", "")
+                if auth_hdr.lower().startswith("bearer "):
+                    token = auth_hdr[7:].strip()
+            except Exception:
+                token = str(self.env.get("PANTHEON_MEMORY_AUTH_TOKEN") or "").strip()
+            if mem_url and token:
+                try:
+                    raw_entries = read_canonical_tool_experiences_http(
+                        memory_api_url=mem_url,
+                        auth_token=token,
+                        tenant_id=tenant_id,
+                        persona_id=persona_id,
+                    )
+                except Exception:
+                    raw_entries = []
+
+        if not raw_entries:
+            return []
+
+        cap_snapshot: Mapping[str, Any] | None = None
+        try:
+            snap_owner = self._capability_snapshot_owner(allow_default_store=False)
+            if snap_owner is not None:
+                snap = snap_owner.get_for_persona(persona_id, "daily_cycle").model_dump(mode="json")
+                if isinstance(snap, Mapping) and str(snap.get("persona_id") or "") == persona_id:
+                    cap_snapshot = snap
+        except Exception:
+            cap_snapshot = None
+        if cap_snapshot is None:
+            binding = self.run_capability_binding(persona, run_purpose="daily_cycle")
+            if binding.get("profile_revision"):
+                cap_snapshot = {"profile_revision": binding["profile_revision"]}
+
+        obs = observe if isinstance(observe, Mapping) else {}
+        work_hyps: list[str] = []
+        work_data: list[str] = []
+        if persona.get("strategy_family"):
+            work_hyps.append(str(persona["strategy_family"]))
+        for ticket in (obs.get("meeting_actions") or {}).get("runnable") or []:
+            if isinstance(ticket, Mapping):
+                if ticket.get("deliverable"):
+                    work_hyps.append(str(ticket["deliverable"]))
+                if ticket.get("subject_ref"):
+                    work_data.append(str(ticket["subject_ref"]))
+        for ds in persona.get("required_data_sources") or []:
+            if isinstance(ds, Mapping) and ds.get("market"):
+                work_data.append(str(ds["market"]))
+            elif isinstance(ds, str) and ds.strip():
+                work_data.append(ds.strip())
+
+        return project_relevant_tool_experiences(
+            raw_entries,
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            capability_snapshot=cap_snapshot,
+            work_hypothesis_classes=work_hyps,
+            work_markets_or_datasets=work_data,
+        )
+
+    def write_tool_experiences(
+        self,
+        persona: Mapping[str, Any],
+        *,
+        observe: Mapping[str, Any] | None = None,
+        packet: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if not callable(self.tool_experience_writer):
+            return None
+        return self.tool_experience_writer(persona, observe=observe, packet=packet)
+
+    def observe_tool_capability_requests(
+        self,
+        persona: Mapping[str, Any],
+        *,
+        snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Read-only, tenant+persona-scoped readback of this persona's own capability requests & receipts.
+
+        Product-data read only: never signs engineering packets, never triggers supervisor dispatch,
+        never leaks cross-tenant or cross-persona records, and preserves revoked/expired lifecycle state.
+        """
+        if not is_daily_cycle_persona(persona) or persona.get("lifecycle_state") == "consultable":
+            return []
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return []
+        bounded_limit = max(1, min(int(limit), 50))
+        from services.governance.approval_targets import classify_tool_capability_gap
+        from services.service_token_file import configured_service_token
+
+        raw_records: list[Mapping[str, Any]] = []
+        if self.tool_capability_request_owner is not None:
+            try:
+                raw_records = list(
+                    self.tool_capability_request_owner.list_for_persona(
+                        persona_id=persona_id,
+                        tenant_id=tenant_id,
+                        limit=bounded_limit,
+                    )
+                )
+            except Exception:
+                raw_records = []
+        else:
+            base = (
+                self.env.get("PANTHEON_PERSONA_API_URL")
+                or self.env.get("PANTHEON_PERSONA_SERVICE_URL")
+                or ""
+            ).strip().rstrip("/")
+            token = ""
+            for key in ("PANTHEON_PERSONA_SERVICE_TOKEN", "PERSONA_SERVICE_TOKEN"):
+                try:
+                    candidate = configured_service_token(key, self.env)
+                except RuntimeError:
+                    candidate = ""
+                if candidate:
+                    token = candidate
+                    break
+            if base and token:
+                url = f"{base}/api/personas/{quote(persona_id, safe='')}/tool-capability-requests?limit={bounded_limit}"
+                try:
+                    payload = self._get(url, token, tenant_id)
+                    if isinstance(payload, Mapping) and isinstance(payload.get("requests"), list):
+                        raw_records = [r for r in payload["requests"] if isinstance(r, Mapping)]
+                except Exception:
+                    raw_records = []
+
+        # Fallback: reconstruct requester's own prior recorded decisions from durable cycle snapshots.
+        if not raw_records and isinstance(snapshots, Mapping):
+            seen_ids: set[str] = set()
+            for pkt in sorted(
+                snapshots.values(),
+                key=lambda p: str(p.get("updated_at") or p.get("created_at") or ""),
+                reverse=True,
+            ):
+                if (
+                    pkt.get("tenant_id") != tenant_id
+                    or pkt.get("persona_ids") != [persona_id]
+                ):
+                    continue
+                for dec in (pkt.get("persona_cycle") or {}).get("decisions") or []:
+                    if (
+                        not isinstance(dec, Mapping)
+                        or dec.get("kind") != "tool_capability_request"
+                        or dec.get("status") != "capability_request_recorded"
+                    ):
+                        continue
+                    rid = str(dec.get("request_id") or "").strip()
+                    if not rid or rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                    raw_records.append({
+                        "request_id": rid,
+                        "version": int(dec.get("version") or 1),
+                        "tenant_id": tenant_id,
+                        "persona_id": persona_id,
+                        "content_digest": str(dec.get("content_digest") or ""),
+                        "status": str(dec.get("owner_status") or "under_review"),
+                        "case_file_id": str(dec.get("case_file_id") or ""),
+                        "governance_decision_id": dec.get("governance_decision_id"),
+                        "governance_decision_state": dec.get("governance_decision_state"),
+                        "profile_changed": False,
+                        "request": {
+                            "capability_gap_type": str(dec.get("capability_gap_type") or ""),
+                        },
+                    })
+
+        projected: list[dict[str, Any]] = []
+        for row in raw_records[:bounded_limit]:
+            # Defense-in-depth strict tenant and persona isolation.
+            if (
+                str(row.get("tenant_id") or "") != tenant_id
+                or str(row.get("persona_id") or "") != persona_id
+            ):
+                continue
+            request_id = str(row.get("request_id") or "").strip()
+            version = int(row.get("version") or 1)
+            content_digest = str(row.get("content_digest") or "").strip()
+            req_obj = row.get("request") if isinstance(row.get("request"), Mapping) else {}
+            gap_type = str(req_obj.get("capability_gap_type") or "").strip()
+            if not request_id or not gap_type:
+                continue
+            try:
+                classification = classify_tool_capability_gap(gap_type)
+            except ValueError:
+                continue
+
+            effective_status = str(row.get("status") or "submitted").strip().lower()
+            eng_projection: dict[str, Any] | None = None
+            if callable(self.tool_gap_receipt_reader):
+                try:
+                    raw_receipt = self.tool_gap_receipt_reader(
+                        tenant_id=tenant_id,
+                        persona_id=persona_id,
+                        request_id=request_id,
+                        version=version,
+                    )
+                except Exception:
+                    raw_receipt = None
+                if (
+                    isinstance(raw_receipt, Mapping)
+                    and str(raw_receipt.get("tenant_id") or "") == tenant_id
+                    and str(raw_receipt.get("persona_id") or "") == persona_id
+                    and str(raw_receipt.get("request_id") or "") == request_id
+                    and int(raw_receipt.get("version") or 0) == version
+                    and (not content_digest or str(raw_receipt.get("content_digest") or "") == content_digest)
+                    and raw_receipt.get("profile_changed") is False
+                ):
+                    receipt_outcome = str(raw_receipt.get("routing_outcome") or "").strip().lower()
+                    # Preserve terminal revocation/expiry status lifecycle precedence.
+                    if effective_status in {"revoked", "expired"} and receipt_outcome not in {"revoked", "expired"}:
+                        receipt_outcome = effective_status
+                    elif receipt_outcome in {"revoked", "expired"}:
+                        effective_status = receipt_outcome
+                    eng_projection = {
+                        "routing_outcome": receipt_outcome,
+                        "target_owner": str(raw_receipt.get("target_owner") or classification["target_owner"]),
+                        "engineering_task_id": raw_receipt.get("engineering_task_id"),
+                        "engineering_task_status": raw_receipt.get("engineering_task_status"),
+                        "reused_existing_task": bool(raw_receipt.get("reused_existing_task", False)),
+                        "replayed_existing_signed_bytes": bool(
+                            raw_receipt.get("replayed_existing_signed_bytes", False)
+                        ),
+                        "recorded_at": raw_receipt.get("recorded_at"),
+                    }
+
+            entry: dict[str, Any] = {
+                "request_id": request_id,
+                "version": version,
+                "capability_gap_type": gap_type,
+                "engineering_eligible": bool(classification["engineering_eligible"]),
+                "target_owner": classification["target_owner"],
+                "route_action": classification["route_action"],
+                "status": effective_status,
+                "governance_decision_id": row.get("governance_decision_id"),
+                "governance_decision_state": row.get("governance_decision_state"),
+                "governance_delivery_status": row.get("governance_delivery_status"),
+                "content_digest": content_digest,
+                "work_ref": str(row.get("case_file_id") or ""),
+                "persona_summary": str(row.get("persona_summary") or "")[:300],
+                "profile_changed": bool(row.get("profile_changed", False)),
+            }
+            if eng_projection is not None:
+                entry["engineering_receipt"] = eng_projection
+            projected.append(entry)
+        return projected
+
+    def submit_tool_capability_request(
+        self,
+        persona: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        *,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Submit a validated ToolCapabilityRequest to the Persona owner HTTP API (or wired owner port)."""
+        from urllib.error import HTTPError
+        from services.persona.tool_capability_requests import (
+            CreateToolCapabilityRequestBody,
+            ToolCapabilityRequestError,
+        )
+        from services.service_token_file import configured_service_token
+
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            raise ToolCapabilityRequestError("persona_tenant_binding_missing", 403)
+        if self.tool_capability_request_owner is not None:
+            body = CreateToolCapabilityRequestBody.model_validate(dict(payload))
+            record, _ = self.tool_capability_request_owner.submit(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                body=body,
+                idempotency_key=idempotency_key,
+                actor_id="persona-cycle-controller",
+            )
+            return record
+
+        base = (
+            self.env.get("PANTHEON_PERSONA_API_URL")
+            or self.env.get("PANTHEON_PERSONA_SERVICE_URL")
+            or ""
+        ).strip().rstrip("/")
+        token = ""
+        for key in ("PANTHEON_PERSONA_SERVICE_TOKEN", "PERSONA_SERVICE_TOKEN"):
+            try:
+                candidate = configured_service_token(key, self.env)
+            except RuntimeError:
+                candidate = ""
+            if candidate:
+                token = candidate
+                break
+        if not base or not token:
+            raise ToolCapabilityRequestError("capability_request_owner_unconfigured", 503)
+
+        # Controller timeout (20s) is strictly greater than Persona owner's bounded 12s Governance
+        # delivery total timeout budget so slow Governance responses do not strand pending rows.
+        owner_http_timeout = 20.0
+        url = f"{base}/api/personas/{quote(persona_id, safe='')}/tool-capability-requests"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Tenant-Id": tenant_id,
+            "Idempotency-Key": idempotency_key,
+            "Content-Type": "application/json",
+        }
+        req = Request(url, data=json.dumps(dict(payload)).encode("utf-8"), headers=headers, method="POST")
+        try:
+            with urlopen(req, timeout=owner_http_timeout) as resp:
+                return json.load(resp)
+        except HTTPError as exc:
+            reason = f"persona_owner_http_{exc.code}"
+            try:
+                err_body = json.loads(exc.read().decode("utf-8") or "{}")
+                detail = err_body.get("detail")
+                if isinstance(detail, Mapping) and detail.get("reason"):
+                    reason = str(detail["reason"])
+            except Exception:
+                pass
+            raise ToolCapabilityRequestError(reason, exc.code) from exc
+        except Exception as exc:
+            raise ToolCapabilityRequestError("capability_request_owner_unavailable", 503) from exc
+
+    def retry_pending_tool_capability_requests(
+        self,
+        persona: Mapping[str, Any],
+        *,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Trigger bounded idempotent retry of stranded pending Governance deliveries for one Persona."""
+        from services.service_token_file import configured_service_token
+
+        persona_id = str(persona.get("persona_id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        if not persona_id or not tenant_id:
+            return {"attempted": 0, "delivered": 0, "still_pending": 0}
+        if self.tool_capability_request_owner is not None:
+            return self.tool_capability_request_owner.retry_pending_governance_deliveries(
+                persona_id=persona_id,
+                tenant_id=tenant_id,
+                actor_id="persona-cycle-controller",
+                limit=limit,
+            )
+        base = (
+            self.env.get("PANTHEON_PERSONA_API_URL")
+            or self.env.get("PANTHEON_PERSONA_SERVICE_URL")
+            or ""
+        ).strip().rstrip("/")
+        token = ""
+        for key in ("PANTHEON_PERSONA_SERVICE_TOKEN", "PERSONA_SERVICE_TOKEN"):
+            try:
+                candidate = configured_service_token(key, self.env)
+            except RuntimeError:
+                candidate = ""
+            if candidate:
+                token = candidate
+                break
+        if not base or not token:
+            return {"attempted": 0, "delivered": 0, "still_pending": 0}
+        bounded = max(1, min(int(limit), 50))
+        url = f"{base}/api/personas/{quote(persona_id, safe='')}/tool-capability-requests/retry-pending?limit={bounded}"
+        req = Request(
+            url,
+            data=b"{}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Tenant-Id": tenant_id,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req, timeout=20.0) as resp:
+            return json.load(resp)
 
     def personas(self):
         return self.persona_owner.list_json()
@@ -1993,7 +2791,9 @@ class CycleOwners:
             raise cache[meeting_id]
         return cache[meeting_id]
 
-    def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *, allow_chair_string=True):
+    def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *,
+                         allow_chair_string=True, offset_bytes: int = 0,
+                         max_bytes: int = MEETING_ACTION_EVIDENCE_EXCERPT_BYTES):
         if isinstance(ref, str):
             if not allow_chair_string:
                 raise ValueError("unsupported_evidence_reference")
@@ -2036,8 +2836,212 @@ class CycleOwners:
         excerpt = str(saved.get("body") or saved.get("summary") or "").strip()
         if not excerpt or excerpt in {aid, str(saved.get("title") or "").strip()}:
             raise ValueError("evidence_content_missing")
-        return {"kind": kind, "artifact_id": aid, "checksum": digest,
-                "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
+        kept, actual_offset, kept_bytes, orig_bytes = _slice_utf8_bytes(excerpt, offset_bytes, max_bytes)
+        out_ref: dict[str, Any] = {"kind": kind, "artifact_id": aid, "checksum": digest, "excerpt": kept}
+        if actual_offset > 0 or kept_bytes < orig_bytes:
+            next_off = actual_offset + kept_bytes
+            out_ref.update(
+                excerpt_truncated=next_off < orig_bytes or actual_offset > 0,
+                excerpt_original_bytes=orig_bytes,
+                excerpt_offset_bytes=actual_offset,
+                excerpt_kept_bytes=kept_bytes,
+                continuation_hint={
+                    "kind": kind,
+                    "ticket_id": tid,
+                    "artifact_id": aid,
+                    "checksum": digest,
+                    "next_offset_bytes": next_off,
+                    "remaining_bytes": max(0, orig_bytes - next_off),
+                },
+            )
+        return out_ref
+
+    def read_action_evidence_segment(
+        self,
+        persona,
+        ticket_id: str,
+        ref: Mapping[str, Any],
+        *,
+        expected_revision: int | None = None,
+        offset_bytes: int = 0,
+        max_bytes: int = MEETING_ACTION_EVIDENCE_EXCERPT_BYTES,
+    ) -> dict[str, Any]:
+        """Named authorized read of a continuation slice from the original Research ticket/note."""
+        if not isinstance(ticket_id, str) or not ticket_id.strip():
+            raise ValueError("ticket_identity_mismatch")
+        if not isinstance(ref, Mapping):
+            raise ValueError("unresolved_source_reference")
+        req_kind = ref.get("kind")
+        req_aid = ref.get("artifact_id")
+        if req_kind not in {"research_note", "research_artifact"} or not isinstance(req_aid, str) or not req_aid.strip():
+            raise ValueError("unsupported_evidence_reference")
+        req_aid = req_aid.strip()
+        tid = ticket_id.strip()
+        ticket = self._action_payload(self._action_http(persona, "/api/research/tickets/" + quote(tid, safe="")))
+        if not isinstance(ticket, Mapping) or ticket.get("tenant_id") != persona["tenant_id"] or ticket.get("ticket_id") != tid:
+            raise ValueError("ticket_scope_mismatch")
+        action = ticket.get("meeting_action") or {}
+        if not self._genuine_decision_series(
+            persona["persona_id"], action, ticket.get("owner"), action.get("assignee_kind")
+        ) and ticket.get("owner") != persona["persona_id"]:
+            raise ValueError("ticket_scope_mismatch")
+        if expected_revision is not None and ticket.get("revision") != expected_revision:
+            raise ValueError("ticket_revision_mismatch")
+        attached_refs: list[Mapping[str, Any]] = []
+        raw_human = ticket.get("human_input")
+        for raw_list in (
+            ticket.get("evidence_refs"),
+            raw_human.get("evidence_refs") if isinstance(raw_human, Mapping) else None,
+        ):
+            if isinstance(raw_list, list):
+                attached_refs.extend(r for r in raw_list if isinstance(r, Mapping))
+        matched_ref = next(
+            (
+                r for r in attached_refs
+                if r.get("kind") == req_kind and str(r.get("artifact_id") or "").strip() == req_aid
+            ),
+            None,
+        )
+        if matched_ref is None:
+            raise ValueError("evidence_not_attached_to_ticket")
+        if ref.get("checksum") and matched_ref.get("checksum") and ref["checksum"] != matched_ref["checksum"]:
+            raise ValueError("evidence_checksum_mismatch")
+        verified_ref = dict(matched_ref)
+        if ref.get("checksum"):
+            verified_ref["checksum"] = ref["checksum"]
+        bounded_max = max(1, min(int(max_bytes), MEETING_ACTION_EVIDENCE_EXCERPT_BYTES))
+        segment = self._action_evidence(
+            persona,
+            verified_ref,
+            tid,
+            action.get("meeting_id"),
+            allow_chair_string=False,
+            offset_bytes=max(0, int(offset_bytes)),
+            max_bytes=bounded_max,
+        )
+        segment["ticket_id"] = tid
+        segment["revision"] = ticket.get("revision")
+        return segment
+
+    def _lookup_failed_chair_reviews(self, persona, verified_results):
+        """One bounded batch Consultation readback for submitted, still-unreviewed results."""
+        pid = persona["persona_id"]
+        tenant = persona["tenant_id"]
+        queries = []
+        seen_query_keys: set[tuple[str, str, str, str, int]] = set()
+        by_key: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+        for row in verified_results:
+            if not isinstance(row, dict):
+                continue
+            if row.get("state") != "submitted" or row.get("accepted"):
+                continue
+            rev = row.get("revision")
+            if type(rev) is not int or rev < 0:
+                continue
+            rd = row.get("review_decision")
+            if isinstance(rd, Mapping) and rd.get("submission_revision") == rev:
+                continue
+            action_id = str(row.get("ticket_id") or "").strip()
+            origin_mid = str(row.get("meeting_id") or "").strip()
+            mtype = str(row.get("meeting_type") or "").strip()
+            sref = str(row.get("subject_ref") or "").strip()
+            if not (action_id and origin_mid and mtype and sref):
+                continue
+            if sref not in {f"pool:{pid}", f"persona:{pid}"}:
+                continue
+            qkey = (action_id, origin_mid, mtype, sref, rev)
+            if qkey not in seen_query_keys:
+                if len(queries) >= MEETING_ACTION_PAGE_SIZE:
+                    break
+                seen_query_keys.add(qkey)
+                queries.append({
+                    "action_id": action_id,
+                    "origin_meeting_id": origin_mid,
+                    "meeting_type": mtype,
+                    "subject_ref": sref,
+                    "submitted_revision": rev,
+                })
+            by_key.setdefault((action_id, origin_mid, rev), []).append(row)
+        if not queries:
+            return None
+        try:
+            from services.consultation.client import ConsultationServiceClient
+            from services.service_token_file import configured_service_token
+            base = self.env.get("PANTHEON_CONSULTATION_API_URL", "").strip()
+            token = configured_service_token("CONSULTATION_SERVICE_TOKEN", self.env)
+            if not base or not token:
+                return {"status": "unavailable", "source": "consultation", "reason": "consultation_owner_unconfigured"}
+            client = ConsultationServiceClient(
+                base_url=base,
+                token=token,
+                timeout_seconds=10,
+                tenant_id=tenant,
+                service_actor=f"persona:{pid}",
+            )
+            resp = client.lookup_failed_chair_reviews(queries, max_response_bytes=262144)
+        except Exception as exc:
+            return {
+                "status": "unavailable",
+                "source": "consultation",
+                "reason": self._evidence_failure_reason(exc),
+            }
+        items = resp.get("items") if isinstance(resp, Mapping) else None
+        if not isinstance(items, list) or len(items) > len(queries):
+            return {"status": "unavailable", "source": "consultation", "reason": "invalid_failed_chair_reviews_response"}
+        matched = 0
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            rev = item.get("submitted_revision")
+            if type(rev) is not int or rev < 0:
+                continue
+            key = (
+                str(item.get("action_id") or "").strip(),
+                str(item.get("origin_meeting_id") or "").strip(),
+                rev,
+            )
+            targets = by_key.get(key)
+            if not targets:
+                continue
+            item_mtype = str(item.get("meeting_type") or "").strip()
+            item_sref = str(item.get("subject_ref") or "").strip()
+            matched_targets = [
+                row for row in targets
+                if (not item_mtype or str(row.get("meeting_type") or "").strip() == item_mtype)
+                and (not item_sref or str(row.get("subject_ref") or "").strip() == item_sref)
+            ]
+            if not matched_targets:
+                continue
+            review_ref = {
+                k: item[k]
+                for k in (
+                    "action_id",
+                    "origin_meeting_id",
+                    "reviewing_meeting_id",
+                    "reviewing_meeting_href",
+                    "review_meeting_id",
+                    "meeting_id",
+                    "meeting_type",
+                    "subject_ref",
+                    "submitted_revision",
+                    "reason",
+                    "detail",
+                    "reviewed_at",
+                    "recorded_at",
+                )
+                if k in item and item[k] not in (None, "")
+            }
+            if not review_ref:
+                continue
+            for target_row in matched_targets:
+                target_row["last_failed_chair_review"] = dict(review_ref)
+                matched += 1
+        return {
+            "status": "ok",
+            "source": "consultation",
+            "checked_count": len(queries),
+            "matched_count": matched,
+        }
 
     @staticmethod
     def _evidence_failure_reason(exc):
@@ -2068,13 +3072,37 @@ class CycleOwners:
             ("verified_results", "verified_results_persona", "submitted,accepted",
              {"subject_ref": "persona:" + pid}),
         )
-        for lane, cursor_key, states, scope_filter in specs:
+        specs = [(*spec, True) for spec in specs]
+        lane_cursors = {
+            "runnable": ("runnable",),
+            "verified_results": ("verified_results", "verified_results_persona"),
+        }
+        cursor_pending: dict[str, bool] = {}
+        topped_up = False
+        index = 0
+        while True:
+            if index == len(specs) and not topped_up and cursor_pending.get("verified_results") \
+                    and out["cursors"].get("verified_results"):
+                # Personal scope left capacity: hand it back to the pool scope's next page.
+                topped_up = True
+                specs.append(("verified_results", "verified_results", specs[1][2], specs[1][3], False))
+            if index >= len(specs):
+                break
+            lane, cursor_key, states, scope_filter, reserve = specs[index]
+            index += 1
             remaining = MEETING_ACTION_PAGE_SIZE - len(out[lane])
             if remaining <= 0:
                 if cursor_key != lane and out["cursors"].get(cursor_key):
-                    out["pending_pages"][lane] = True
+                    cursor_pending[cursor_key] = True
+                    out["pending_pages"][lane] = any(
+                        cursor_pending.get(k, False) for k in lane_cursors[lane]
+                    )
                 continue
             allowed_states = set(states.split(","))
+            if cursor_key == "verified_results" and reserve:
+                # Pool and personal result scopes share one cap: reserve half for the personal scope
+                # so a full pool page cannot hide a submitted personal ticket on every cycle.
+                remaining = remaining - remaining // 2
             query = {"meeting_linked": "true", **scope_filter, "action_state": states, "page_size": remaining}
             if out["cursors"].get(cursor_key):
                 query["page_token"] = out["cursors"][cursor_key]
@@ -2248,8 +3276,10 @@ class CycleOwners:
                     out["cursors"][cursor_key] = next_token
                 else:
                     out["cursors"].pop(cursor_key, None)
-                out["pending_pages"][lane] = bool(
-                    out["pending_pages"].get(lane) or page.get("has_more") or next_token)
+                cursor_pending[cursor_key] = bool(page.get("has_more") or next_token)
+                out["pending_pages"][lane] = any(
+                    cursor_pending.get(k, False) for k in lane_cursors[lane]
+                )
             except Exception as exc:
                 out["status"] = "partial"
                 # Keep the page cursor; never silently skip an unresolved obligation.
@@ -2257,6 +3287,10 @@ class CycleOwners:
                 out["unavailable"].append({"lane": lane, "reason": reason})
                 if isinstance(exc, HTTPError) and exc.code in {400, 409}:
                     out["cursors"][cursor_key] = None  # expired/invalid keyset: restart, never discard owner work
+        if out["verified_results"]:
+            readback = self._lookup_failed_chair_reviews(persona, out["verified_results"])
+            if readback is not None:
+                out["chair_review_readback"] = readback
         return out
 
     def _returned_action_context(self, persona, raw, action, source_cases):

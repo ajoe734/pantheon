@@ -1987,6 +1987,57 @@ def evaluate_factor_expression(
     return float(series[-1])
 
 
+def factor_rule_digest(
+    expression: Mapping[str, Any], parameters: Mapping[str, Any] | None = None
+) -> str:
+    """sha256 over the canonical JSON of the AST plus its parameter values."""
+    import hashlib
+    import json
+
+    canonical = json.dumps(
+        {"expression": expression, "parameters": dict(parameters or {})},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def evaluate_factor_series(
+    node: Mapping[str, Any],
+    env: Mapping[str, Sequence[float]],
+    parameters: Mapping[str, Any],
+    timestamps: Sequence[str],
+) -> tuple[list[tuple[str, float | None]], int]:
+    """Read-only per-bar series of a factor expression via the canonical evaluator.
+
+    Returns ``(points, warmup_count)``. Non-finite evaluator values become ``None``
+    (never zero-filled); warm-up is the leading run of ``None``. When binary ops
+    shorten the series, output is aligned to the tail of ``timestamps``.
+    """
+    parsed = parse_factor_expression(
+        node, allow_cross_sectional=False, allow_literal_constants=False
+    )
+    tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
+                 for k, seq in env.items()}
+    series, is_scalar = _eval_node_series(parsed, tuple_env, parameters)
+    if is_scalar and len(series) == 1:
+        series = series * len(timestamps)
+    if len(series) > len(timestamps):
+        raise FactorRuleValidationError("series longer than its timestamp axis")
+    head = len(timestamps) - len(series)
+    values: list[float | None] = [None] * head + [
+        float(v) if math.isfinite(v) else None for v in series
+    ]
+    points = list(zip(timestamps, values))
+    warmup = 0
+    for _, v in points:
+        if v is not None:
+            break
+        warmup += 1
+    return points, warmup
+
+
 def evaluate_factor_rule_view(
     strategy_artifact: Mapping[str, Any],
     closes: Sequence[float] | None,

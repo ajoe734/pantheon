@@ -30,6 +30,34 @@ def _parse_iso(iso_str: str) -> Optional[datetime]:
         return None
 
 
+def _read_scoped_plans(store: Any, user_id: str, tenant_id: str, strategy_id: Optional[str]) -> List[Dict[str, Any]]:
+    """Tenant+user scoped research-plan read over the live research store.
+
+    Uses a store-provided ``list_research_plans`` when available; otherwise reads the
+    plan aggregate of the Memory (``_plans``) / Postgres (``_list('plan')``) stores.
+    Raises AttributeError when the store exposes no plan read path (caller reports
+    SOURCE_UNAVAILABLE rather than an empty ok payload).
+    """
+    reader = getattr(store, "list_research_plans", None)
+    if callable(reader):
+        return list(reader(user_id=user_id, tenant_id=tenant_id, strategy_id=strategy_id))
+    if hasattr(store, "_plans") and hasattr(store, "_lock"):
+        with store._lock:
+            raw = [dict(p) for p in store._plans.values()]
+    else:
+        raw = list(store._list("plan"))
+    out = []
+    for p in raw:
+        if p.get("user_id") != user_id or p.get("tenant_id") != tenant_id:
+            continue
+        if strategy_id:
+            meta = p.get("metadata") or {}
+            if strategy_id not in (p.get("strategy_id"), meta.get("strategy_id")):
+                continue
+        out.append(p)
+    return out
+
+
 class BaseWidgetDataAdapter(abc.ABC):
     """Abstract base class for all authoritative Agora widget query adapters."""
 
@@ -360,8 +388,9 @@ class RiskMetricsWidgetAdapter(BaseWidgetDataAdapter):
 class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
     """Adapter for signal_decision_queue widget type querying trading decision events."""
 
-    def __init__(self, data_provider: Optional[Any] = None) -> None:
+    def __init__(self, data_provider: Optional[Any] = None, trading_room_store: Optional[Any] = None) -> None:
         self._data_provider = data_provider
+        self._trading_room_store = trading_room_store
 
     @property
     def widget_type(self) -> str:
@@ -380,6 +409,7 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
 
+        source_failed = False
         events = []
         data_as_of = None
         is_stale = False
@@ -392,16 +422,22 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
             )
         else:
             try:
-                from ..trading_room.router import _get_store as _get_tr_store
-                tr_store = _get_tr_store()
+                tr_store = self._trading_room_store
+                if tr_store is None:
+                    raise RuntimeError("trading_room_store not wired")
                 strategy_id = request.params.get("strategy_id")
-                raw_events = tr_store.list_decision_events(strategy_id=strategy_id)
+                raw_events = tr_store.list_decision_events(
+                    scope={"tenant_id": request.tenant_id, "user_id": request.user_id},
+                    strategy_id=strategy_id,
+                    page_size=10_000,
+                )
                 events = raw_events.get("items", raw_events) if isinstance(raw_events, dict) else raw_events
                 data_as_of = now_str
             except Exception:
                 events = []
+                source_failed = True
 
-        if not events and is_live_profile:
+        if source_failed or (not events and is_live_profile):
             return WidgetDataQueryResponse(
                 widget_type=self.widget_type,
                 status=WidgetDataStatus.UNAVAILABLE.value,
@@ -410,7 +446,7 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cutoff_str,
                 lineage=[],
                 data={},
-                unavailable_reason=WidgetUnavailableReason.DATA_MISSING.value,
+                unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
             )
 
         cutoff_dt = _parse_iso(cutoff_str)
@@ -447,8 +483,9 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
 class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
     """Adapter for candidate_funnel widget type querying research candidate pools."""
 
-    def __init__(self, data_provider: Optional[Any] = None) -> None:
+    def __init__(self, data_provider: Optional[Any] = None, research_store: Optional[Any] = None) -> None:
         self._data_provider = data_provider
+        self._research_store = research_store
 
     @property
     def widget_type(self) -> str:
@@ -467,6 +504,7 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
 
+        source_failed = False
         candidates = []
         data_as_of = None
         if self._data_provider is not None:
@@ -477,8 +515,9 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
             )
         else:
             try:
-                from ..research.router import _get_store as _get_res_store
-                res_store = _get_res_store()
+                res_store = self._research_store
+                if res_store is None:
+                    raise RuntimeError("research_store not wired")
                 strategy_id = request.params.get("strategy_id")
                 pools = res_store.list_candidate_pools(
                     user_id=request.user_id,
@@ -490,8 +529,9 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
                     data_as_of = pools[0].get("snapshot_at")
             except Exception:
                 candidates = []
+                source_failed = True
 
-        if not candidates and is_live_profile:
+        if source_failed or (not candidates and is_live_profile):
             return WidgetDataQueryResponse(
                 widget_type=self.widget_type,
                 status=WidgetDataStatus.UNAVAILABLE.value,
@@ -500,7 +540,7 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cutoff_str,
                 lineage=[],
                 data={},
-                unavailable_reason=WidgetUnavailableReason.DATA_MISSING.value,
+                unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
             )
 
         counts: Dict[str, int] = {}
@@ -532,8 +572,9 @@ class CandidateFunnelWidgetAdapter(BaseWidgetDataAdapter):
 class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
     """Adapter for candidate_ranking_table widget type."""
 
-    def __init__(self, data_provider: Optional[Any] = None) -> None:
+    def __init__(self, data_provider: Optional[Any] = None, research_store: Optional[Any] = None) -> None:
         self._data_provider = data_provider
+        self._research_store = research_store
 
     @property
     def widget_type(self) -> str:
@@ -552,6 +593,7 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
 
+        source_failed = False
         candidates = []
         data_as_of = None
         if self._data_provider is not None:
@@ -562,8 +604,9 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
             )
         else:
             try:
-                from ..research.router import _get_store as _get_res_store
-                res_store = _get_res_store()
+                res_store = self._research_store
+                if res_store is None:
+                    raise RuntimeError("research_store not wired")
                 strategy_id = request.params.get("strategy_id")
                 pools = res_store.list_candidate_pools(
                     user_id=request.user_id,
@@ -575,8 +618,9 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
                     data_as_of = pools[0].get("snapshot_at")
             except Exception:
                 candidates = []
+                source_failed = True
 
-        if not candidates and is_live_profile:
+        if source_failed or (not candidates and is_live_profile):
             return WidgetDataQueryResponse(
                 widget_type=self.widget_type,
                 status=WidgetDataStatus.UNAVAILABLE.value,
@@ -585,7 +629,7 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cutoff_str,
                 lineage=[],
                 data={},
-                unavailable_reason=WidgetUnavailableReason.DATA_MISSING.value,
+                unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
             )
 
         return WidgetDataQueryResponse(
@@ -612,8 +656,9 @@ class CandidateRankingWidgetAdapter(BaseWidgetDataAdapter):
 class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
     """Adapter for evidence_trace widget type."""
 
-    def __init__(self, data_provider: Optional[Any] = None) -> None:
+    def __init__(self, data_provider: Optional[Any] = None, research_store: Optional[Any] = None) -> None:
         self._data_provider = data_provider
+        self._research_store = research_store
 
     @property
     def widget_type(self) -> str:
@@ -632,6 +677,7 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
         now_str = utc_now or datetime.now(timezone.utc).isoformat()
         cutoff_str = request.cutoff or now_str
 
+        source_failed = False
         evidence = []
         data_as_of = None
         if self._data_provider is not None:
@@ -642,13 +688,12 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
             )
         else:
             try:
-                from ..research.router import _get_store as _get_res_store
-                res_store = _get_res_store()
+                res_store = self._research_store
+                if res_store is None:
+                    raise RuntimeError("research_store not wired")
                 strategy_id = request.params.get("strategy_id")
-                plans = res_store.list_research_plans(
-                    user_id=request.user_id,
-                    tenant_id=request.tenant_id,
-                    strategy_id=strategy_id,
+                plans = _read_scoped_plans(
+                    res_store, request.user_id, request.tenant_id, strategy_id
                 )
                 for p in plans:
                     for ref in p.get("evidence_refs", []):
@@ -656,8 +701,9 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
                 data_as_of = now_str
             except Exception:
                 evidence = []
+                source_failed = True
 
-        if not evidence and is_live_profile:
+        if source_failed or (not evidence and is_live_profile):
             return WidgetDataQueryResponse(
                 widget_type=self.widget_type,
                 status=WidgetDataStatus.UNAVAILABLE.value,
@@ -666,7 +712,7 @@ class EvidenceTraceWidgetAdapter(BaseWidgetDataAdapter):
                 cutoff=cutoff_str,
                 lineage=[],
                 data={},
-                unavailable_reason=WidgetUnavailableReason.DATA_MISSING.value,
+                unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
             )
 
         return WidgetDataQueryResponse(

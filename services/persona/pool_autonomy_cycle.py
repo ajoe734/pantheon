@@ -51,6 +51,24 @@ WIDEN_AFTER_TRIED_FAMILIES = 3
 TRIAL_REVIEW_DAYS = 20
 
 
+def dataset_ids(items: Any, reasons: list[str] | None = None) -> set[str]:
+    """Normalise string or mapping dataset items to dataset ids; skip (and name) items without one."""
+    if isinstance(items, (str, Mapping)):
+        items = [items]
+    out: set[str] = set()
+    try:
+        seq = list(items or [])
+    except TypeError:
+        seq = []
+    for i, item in enumerate(seq):
+        ident = item.get("dataset") if isinstance(item, Mapping) else item
+        if isinstance(ident, str) and ident.strip():
+            out.add(ident.strip())
+        elif reasons is not None:
+            reasons.append(f"dataset_id_missing:item_{i}")
+    return out
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -103,6 +121,7 @@ def decide(*, pool, health, open_demands, candidates, tried, now_day) -> dict[st
 class PoolAutonomyCycle:
     def __init__(self, ports: Any, *, now: Callable[[], str] = _now) -> None:
         self.ports, self.now = ports, now
+        self._step = "observe"
 
     def run(self, persona: Mapping[str, Any], observe: Mapping[str, Any], packet_id: str) -> dict[str, Any]:
         """Run one cycle. Never raises: a failure is recorded so other personas continue."""
@@ -111,10 +130,13 @@ class PoolAutonomyCycle:
         pool = observe.get("pool")
         if not pool or "strategy_pool" in observe.get("unavailable", []):
             return {**base, "status": "skipped", "reason": "no_strategy_pool"}
+        self._step = "observe"
         try:
             return {**base, **self._run(persona, observe, pool, packet_id)}
         except Exception as exc:  # noqa: BLE001 - isolation between personas
-            return {**base, "status": "failed", "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            step = self._step
+            return {**base, "status": "failed", "step": step,
+                    "reason": f"{step}: {type(exc).__name__}: {str(exc)[:200]}"}
 
     def _run(self, persona, observe, pool, packet_id) -> dict[str, Any]:
         ports, pid = self.ports, persona["persona_id"]
@@ -141,16 +163,21 @@ class PoolAutonomyCycle:
                   "short_measures": short_measures(pool, health), "open_demands": [d["demand_id"] for d in demands if d["status"] == "open"],
                   "candidate_count": len(candidates), "tried_families": tried}
         # Decide
+        self._step = "decide"
         decision = decide(pool=pool, health=health, open_demands=demands,
                           candidates=[c for c in candidates if not c.get("family") or str(c["family"]).lower() not in failed_families],
                           tried=tried, now_day=self.now())
         # Act
+        self._step = "act"
         receipts, learned = self._act(persona, pool, observe, health, decision, tried, packet_id)
         # Discovery: each open demand drives the existing persona strategy discovery (design 6.6)
+        self._step = "discover"
         discovery = self._discover(persona, pool)
         # Publish: every applied pool version that changes what runs goes through the owner chain (R6).
+        self._step = "publish"
         publication = self._publish(persona, packet_id)
         # Learn
+        self._step = "learn"
         self._learn(persona, learned, packet_id, memory_errors)
         learned = pre_learned + learned
         return {"status": "completed", "observe": {"pool_version": pool["pool_version"], "members": len(pool["members"]),
@@ -158,7 +185,7 @@ class PoolAutonomyCycle:
                 "decide": {k: v for k, v in decision.items() if k not in ("candidate", "member")}
                          | ({"candidate_ref": decision["candidate"]["artifact_ref"]} if "candidate" in decision else {}),
                 "act": {"receipts": receipts, "paper_only": True, "discovery": discovery, "publication": publication}, "learn": {"memory_entries": [e["outcome"] for e in learned], "memory_write_errors": memory_errors,
-                "tried_families": sorted({e["family"] for e in learned if e.get("family") and e["outcome"] in TRIED_OUTCOMES})}}
+                "tried_families": sorted({str(e["family"]) for e in learned if e.get("family") and e["outcome"] in TRIED_OUTCOMES})}}
 
     def _discover(self, persona, pool) -> list[dict[str, Any]]:
         """Run discovery for every open demand; one demand's failure never stops the others.
@@ -398,11 +425,12 @@ class PoolAutonomyCycle:
         learned: list[dict[str, Any]] = []
         if kind == "open_demand":
             body = {"persona_id": persona["persona_id"], "mandate": persona.get("mandate") or persona.get("name") or persona["persona_id"],
-                    "missing_datasets": ports.missing_datasets(persona, pool), "tried_families": tried,
+                    "missing_datasets": sorted({str(d) for d in ports.missing_datasets(persona, pool)}), "tried_families": tried,
                     "short_measure": decision["short_measure"], "pool_version": pool["pool_version"],
                     "evidence_ref": f"ooda://{packet_id}"}
             result = ports.open_demand(persona, body)
-            receipts.append({"route": "research:persona-demands", "demand_id": result["demand_id"], "created": result.get("created", True)})
+            receipts.append({"route": "research:persona-demands", "demand_id": result["demand_id"], "created": result.get("created", True),
+                             **({"reasons": list(skipped)} if (skipped := getattr(ports, "last_missing_reasons", None)) else {})})
         elif kind == "admit_trial":
             cand = decision["candidate"]
             gate = self._consult_gate(persona, pool, cand, packet_id)
@@ -900,11 +928,19 @@ class HttpPoolCyclePorts(PoolPublishPort):
             return None
 
     def missing_datasets(self, persona, pool):
-        have = set()
+        """Required dataset ids not provided by a live member. Never raises on item shape.
+
+        Items may be strings or mappings carrying ``dataset``; an item without an id is skipped
+        and named in ``self.last_missing_reasons``.
+        """
+        reasons: list[str] = []
+        have: set[str] = set()
         for m in pool["members"]:
             if m["stage"] != "removed":
-                have |= set(((self._entry(persona, m["artifact_ref"]).get("metadata") or {}).get("data_sources")) or [])
-        return sorted(set(persona.get("required_data_sources") or []) - have)
+                have |= dataset_ids((self._entry(persona, m["artifact_ref"]).get("metadata") or {}).get("data_sources"), reasons)
+        required = dataset_ids(persona.get("required_data_sources"), reasons)
+        self.last_missing_reasons = sorted(set(reasons))
+        return sorted(required - have)
 
     def admission_dataset(self, persona, candidate):
         if self.dataset_loader is None:

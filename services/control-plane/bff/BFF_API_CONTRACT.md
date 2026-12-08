@@ -1489,3 +1489,67 @@ By operator decision 2026-12-02, `ResumePaperRuntime` on a paper runtime whose c
 
 - **Cockpit embedded `human_inbox` (`GET /bff/management/cockpit` -> `data.human_inbox`)**: embeds `data.summary` (counts by type/severity) and compact per-item objects containing **only** `{id, kind, title, severity, status, created_at, href, evidence_count}`. It never embeds `details`, `evidence_refs`, `reconciliation_ids`, `telemetry_event_ids`, or `reconciliation_summary`. Full item details remain unchanged field by field on `GET /bff/management/human-inbox` and `GET /bff/management/human-inbox/{item_id}` (and `_mgmt_nl_collect_context` continues to call `get_human_inbox` directly rather than `get_management_cockpit`).
 - **Control Room data-sources summary (`GET /bff/management/data-sources/summary` and `GET /bff/management/data-sources?view=summary`)**: returns per source **only** `{id, name, status, observed_at, freshness, reason}` plus `data.summary` (`total_items`, `returned_items`, `degraded_items`, `excluded_test_items`, `observed_at`, `status`, `source`) and `meta.surfaces.data_sources`. Leaves out every connector whose stored connector metadata marks `is_real: false` or carries a non-empty `fixture` value (reads `desired.connector_config.public.connector_metadata` from the existing per-source read on v2 or connector `metadata` on legacy registry with zero extra per-source network reads; never matches on provider name or connector ID), excluding them from `items`, `total_items`, `returned_items`, `degraded_items`, and `page_info` while reporting the count in `data.summary.excluded_test_items` (`BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202`). Backed by a bounded in-process single-flight cache (`_DATA_SOURCES_SUMMARY_CACHE`: 16 entries / 2 MiB cap, 30 s TTL, partitioned by caller/tenant/source-ingest URL, invalidated on write commands, unavailable results never cached). Full `GET /bff/management/data-sources`, `/catalog`, `/{source_instance_id}`, `/{source_instance_id}/runs`, and `/{source_instance_id}/receipts` remain unchanged field by field and continue to list all connectors including marked test connectors.
+
+### Control room opt-in read views (BFF-CONTROL-ROOM-SLIM-VIEWS-20261204)
+
+The default `GET /bff/management/quarterly-ranking`, `/quarterly-ranking/formula`,
+`/cockpit`, and `/portfolio-book` contracts are unchanged. Unknown `view` values
+on quarterly-ranking or cockpit return 422. Existing authentication and tenant
+scope apply to both views. Frontends must check `meta.view` before using a view
+and retain full-read fallback for older served BFF versions.
+
+- `GET /bff/management/quarterly-ranking?view=countdown`: `meta.view` and
+  `data.view` are `countdown`. `data` contains `quarter`, `formula_version`,
+  `eligible_count`, `disqualified_count`, `total_count`, and the entire trading
+  cohort in `items` (only `persona_id`, `quarter`, `eligible`). Counts cover the
+  cohort rather than the default page size. The view derives membership from
+  the canonical persona directory and runtime bindings, uses production quarter
+  eligibility, and reads neither the provisioning ledger nor evidence items.
+  Paging and display filters apply only to the default ranking view.
+- `GET /bff/management/cockpit?view=overview`: `meta.view` and `data.view` are
+  `overview`. It retains `system_health`, `runtime_health`, `today`,
+  `trading_pulse.rankings`, `attention.items`, and their source surfaces.
+  `trading_pulse.runtime_rows` and `.cards`, plus `attention.active_items` and
+  `.stale_items`, are omitted. `human_inbox`, `alerts`, `anomalies` and
+  `operator_home` are never computed and are omitted from `data`;
+  `meta.not_requested_sections` lists them. Their surfaces (including the
+  `management_anomalies` alias) have `status: not_requested`,
+  `source: view_selection`; they are excluded from aggregate health and
+  `incomplete_sections`. This status does not mean unavailable or degraded.
+- `data.portfolio_book_summary` in overview carries `totalNav`, `totalCash`,
+  `grossExposure`, `pnlToday`, `total_pnl`, `currency`, `as_of`,
+  `unavailable_reasons`, and `persona_breakdown` (`persona_id`, `persona_name`,
+  `nav`, `cash`, `gross_exposure`, `pnl`, `pnl_today`). It shares the exact scope,
+  telemetry matching and ledger valuation function with portfolio-book.
+  `meta.surfaces.capital_snapshot` names its state. Failure or deadline expiry
+  yields `unavailable`, null scalars, an empty breakdown, and a reason in
+  `unavailable_reasons.capital_snapshot`; no synthetic zero balances are used.
+
+- `GET /bff/management/cockpit?view=overview` section last-good
+  (BFF-COCKPIT-SECTION-LAST-GOOD-20261207): when `trading_pulse`, `today`,
+  `attention` or `capital_snapshot` is missing because the read budget ran out
+  or its read timed out, and a last complete value of that section exists for
+  the same caller (credential digest), tenant and view no older than the maximum
+  age, the response carries that value. Its surface in `meta.surfaces` has
+  `status: degraded` and `staleness: {served_from: "cache", last_known_at}`
+  where `last_known_at` is when that value was computed; the section is absent
+  from `incomplete_sections` and listed in `meta.last_good_sections` (always
+  present in overview, empty when nothing was served from cache). Without such
+  a value the section stays unavailable with `reason: read_timeout`.
+  `runtime_health`, `system_health` and `health_status` are never served from
+  the store. Only completed values whose own surface is not `unavailable` and
+  whose reason is not `read_timeout`, `section_error` or `capital_read_error`
+  are remembered (a real data state such as `no_current_session_valuation` is
+  remembered unchanged); a computation finishing after the request deadline is
+  remembered when it finishes. Maximum age:
+  `PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS`, default **300**,
+  capped at **600**; `0` disables serving. The store is in-process
+  (`ReadSnapshots`, 256 entries, 16 MiB, oldest-write eviction), keyed by a
+  digest of the credential, tenant, view and section; served values are private
+  copies. No file, table, queue or recurring job is added. The default cockpit
+  (no `view`) is unchanged.
+
+These views add no writers, recurring jobs or persistent caches. They reuse
+existing bounded owner snapshots; no additional snapshot keys are retained.
+Hosted performance acceptance belongs to the coordinated round-7 release,
+including its frontend consumer and the other two BFF optimizations.

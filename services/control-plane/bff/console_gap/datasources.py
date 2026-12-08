@@ -532,6 +532,17 @@ def _default_bff_error(
     return HTTPException(status_code=status_code, detail=detail)
 
 
+def _listed_source_state(response: Mapping[str, Any], instance_id: str) -> Optional[Mapping[str, Any]]:
+    states = response.get("states")
+    state = states.get(instance_id) if isinstance(states, Mapping) else None
+    if isinstance(state, Mapping) and all(
+        key in state and (state[key] is None or isinstance(state[key], Mapping))
+        for key in ("desired", "observed")
+    ):
+        return state
+    return None
+
+
 def create_datasources_router(
     *,
     read_surface: Optional[Any] = None,
@@ -637,7 +648,7 @@ def create_datasources_router(
             if not client.configured:
                 return None
             try:
-                sources_resp = client.list_sources(source_kind=source_kind, lifecycle_state=lifecycle_state)
+                sources_resp = client.list_sources(source_kind=source_kind, lifecycle_state=lifecycle_state, include_state=True)
                 v2_sources = list(sources_resp.get("sources") or [])
             except Exception:
                 return None
@@ -652,7 +663,16 @@ def create_datasources_router(
                 embedded_desired = inst.get("desired")
                 has_embedded_obs = _has_authoritative_observed(embedded_obs)
                 observation_unavailable = False
-                if has_embedded_obs and (
+                listed_state = _listed_source_state(sources_resp, inst_id)
+                if listed_state is not None:
+                    desired = listed_state["desired"] or {}
+                    if _has_authoritative_observed(listed_state["observed"]):
+                        observed = listed_state["observed"]
+                    else:
+                        observed = _unavailable_observed_state()
+                        observation_unavailable = True
+                    source_detail = inst
+                elif has_embedded_obs and (
                     isinstance(embedded_desired, Mapping)
                     or _has_embedded_connector_metadata(inst)
                 ):
@@ -970,7 +990,7 @@ def create_datasources_router(
 
         if client.configured:
             try:
-                sources_resp = client.list_sources(source_kind=source_kind, lifecycle_state=lifecycle_state)
+                sources_resp = client.list_sources(source_kind=source_kind, lifecycle_state=lifecycle_state, include_state=True)
                 v2_sources = list(sources_resp.get("sources") or [])
                 if len(v2_sources) > 0:
                     def_resp = client.list_connector_definitions()
@@ -1002,7 +1022,8 @@ def create_datasources_router(
                 has_embedded_obs = _has_authoritative_observed(embedded_obs)
                 observation_unavailable = False
                 try:
-                    detail_resp = client.get_source(inst_id)
+                    listed_state = _listed_source_state(sources_resp, inst_id)
+                    detail_resp = listed_state if listed_state is not None else client.get_source(inst_id)
                     desired = (
                         detail_resp.get("desired")
                         if isinstance(detail_resp.get("desired"), Mapping)

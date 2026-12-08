@@ -3196,3 +3196,491 @@ def build_governed_tw_replication_dataset(
     if source_strategy_spec_id:
         payload["source_strategy_spec_id"] = source_strategy_spec_id
     return payload
+
+
+# --- Governed Persona Backtest & Reproducibility Protocol (PERSONA-TOOL-P2-C-20261201) ---
+
+GOVERNED_BACKTEST_ABS_TOL = 1e-9
+GOVERNED_BACKTEST_REL_TOL = 1e-7
+ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES = frozenset({"equity", "etf", "tw_equity", "tw_etf"})
+ALLOWED_GOVERNED_BACKTEST_MARKETS = frozenset({"TW", "TWSE", "TPEX", "TAIWAN"})
+_FORBIDDEN_SAMPLE_DATASET_TOKENS = (
+    "sample",
+    "fixture",
+    "stub",
+    "smoke",
+    "demo",
+    "strategy_dataset_sample",
+    "pricing_dataset_sample",
+)
+
+
+class GovernedBacktestRefusal(VectorbtWorkflowError):
+    """Fail-closed refusal for governed persona backtests with a machine-readable reason."""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        self.reason = str(reason or "governed_backtest_refused").strip()
+        super().__init__(message or self.reason)
+
+
+def _has_forbidden_sample_token(value: str) -> bool:
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", str(value or "").lower()) if tok]
+    if not tokens:
+        return False
+    token_set = set(tokens)
+    joined = "_".join(tokens)
+    return any(
+        marker in token_set or marker in joined
+        for marker in _FORBIDDEN_SAMPLE_DATASET_TOKENS
+    )
+
+
+def _canonicalize_for_digest(value: Any) -> Any:
+    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return round(value, 12)
+    if isinstance(value, Mapping):
+        return {str(k): _canonicalize_for_digest(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_canonicalize_for_digest(v) for v in value]
+    return str(value)
+
+
+def _sha256_canonical_prefixed(value: Any) -> str:
+    encoded = json.dumps(
+        _canonicalize_for_digest(value),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _vectorbt_code_digest() -> str:
+    from pathlib import Path
+
+    adapter_bytes = Path(__file__).read_bytes()
+    return "sha256:" + hashlib.sha256(adapter_bytes).hexdigest()
+
+
+def _vectorbt_runtime_versions() -> dict[str, str]:
+    import platform
+
+    versions: dict[str, str] = {"python": platform.python_version()}
+    for mod_name in ("numpy", "pandas", "vectorbt"):
+        try:
+            mod = __import__(mod_name)
+            versions[mod_name] = str(getattr(mod, "__version__", "unknown"))
+        except Exception:  # noqa: BLE001
+            versions[mod_name] = "unavailable"
+    return versions
+
+
+def _sanitize_json_numbers(value: Any) -> Any:
+    """Convert non-finite floats (NaN/Inf) to None so outputs are strict RFC-8259 JSON across HTTP readback."""
+    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {k: _sanitize_json_numbers(v) for k, v in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_sanitize_json_numbers(v) for v in value]
+    return value
+
+
+def _deterministic_window_metrics(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip ephemeral run_id from a window summary for deterministic digesting."""
+    cleaned = copy.deepcopy(dict(summary))
+    cleaned.pop("run_id", None)
+    return _sanitize_json_numbers(cleaned)
+
+
+def run_governed_persona_backtest(
+    dataset: Mapping[str, Any],
+    *,
+    research_mode: str = "exploratory",
+    strategy_params: Mapping[str, Any] | None = None,
+    strategy_artifact: Mapping[str, Any] | None = None,
+    snapshot_id: str | None = None,
+    dataset_manifest_digest: str | None = None,
+    as_of: str | None = None,
+    asset_class: str = "equity",
+    market: str = "TW",
+    in_sample_fraction: float = 0.70,
+    init_cash: float = 100_000.0,
+    commission_rate: float = TAIWAN_BROKER_COMMISSION_RATE,
+    transaction_tax_rate: float = TAIWAN_EQUITY_TRANSACTION_TAX_RATE,
+    etf_transaction_tax_rate: float = TAIWAN_ETF_TRANSACTION_TAX_RATE,
+    fill_convention: str = FILL_CONVENTION,
+    seed: int = 0,
+    requested_by: str = "persona-research",
+    backend: VectorbtBackendProtocol | None = None,
+    strict_governed: bool = True,
+) -> dict[str, Any]:
+    """Run a reproducible real vectorbt backtest with prespecified OOS, cost, fill, and replay rules.
+
+    Fail-closed invariants:
+    - Refuses StubVectorbtBackend and requires PANTHEON_VECTORBT_BACKEND=real.
+    - Refuses sample/fixture/demo dataset IDs and source_dataset_refs in strict governed mode.
+    - Enforces Taiwan equity/ETF asset and market scope.
+    - Enforces next-open fill convention and statutory Taiwan transaction costs.
+    - Emits deterministic input_digest, result_digest, code_digest, env_digest independent of run_id/clock.
+    - Keeps artifact_state='draft', deployment_stage='none', direct_live_influence=False.
+    """
+    clean_mode = str(research_mode or "").strip().lower()
+    if clean_mode not in {"exploratory", "formal_experiment"}:
+        raise GovernedBacktestRefusal(
+            "invalid_research_mode",
+            f"research_mode must be 'exploratory' or 'formal_experiment', got {research_mode!r}",
+        )
+
+    if isinstance(backend, StubVectorbtBackend):
+        raise GovernedBacktestRefusal(
+            "stub_worker_forbidden",
+            "StubVectorbtBackend is forbidden for governed persona backtests",
+        )
+    if os.environ.get("PANTHEON_VECTORBT_BACKEND", "stub").strip().lower() != "real":
+        raise GovernedBacktestRefusal(
+            "activation_deferred",
+            "real vectorbt backend is not enabled (PANTHEON_VECTORBT_BACKEND!=real)",
+        )
+
+    clean_asset = str(asset_class or "").strip().lower()
+    if clean_asset not in ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES:
+        raise GovernedBacktestRefusal(
+            "asset_scope_denied",
+            f"asset_class {asset_class!r} is outside governed backtest scope {sorted(ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES)}",
+        )
+    clean_market = str(market or "").strip().upper()
+    if clean_market not in ALLOWED_GOVERNED_BACKTEST_MARKETS:
+        raise GovernedBacktestRefusal(
+            "market_scope_denied",
+            f"market {market!r} is outside governed backtest scope {sorted(ALLOWED_GOVERNED_BACKTEST_MARKETS)}",
+        )
+
+    if fill_convention != FILL_CONVENTION:
+        raise GovernedBacktestRefusal(
+            "unsupported_fill_convention",
+            f"governed backtest requires fill_convention={FILL_CONVENTION!r}, got {fill_convention!r}",
+        )
+    if not (0.50 <= float(in_sample_fraction) <= 0.85):
+        raise GovernedBacktestRefusal(
+            "invalid_oos_split",
+            f"in_sample_fraction must be within [0.50, 0.85], got {in_sample_fraction!r}",
+        )
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise GovernedBacktestRefusal("invalid_seed", "seed must be a non-negative integer")
+
+    if not isinstance(dataset, Mapping):
+        raise GovernedBacktestRefusal("invalid_dataset", "dataset must be a JSON object")
+
+    prepared = GovernedVectorbtInputAdapter().prepare(dataset)
+    if strict_governed:
+        if _has_forbidden_sample_token(prepared.dataset_id):
+            raise GovernedBacktestRefusal(
+                "sample_dataset_forbidden",
+                f"sample/fixture dataset_id {prepared.dataset_id!r} is forbidden in governed backtests",
+            )
+        for ref in prepared.source_dataset_refs:
+            if _has_forbidden_sample_token(ref):
+                raise GovernedBacktestRefusal(
+                    "sample_dataset_forbidden",
+                    f"sample/fixture source_dataset_ref {ref!r} is forbidden in governed backtests",
+                )
+        clean_snapshot = str(snapshot_id or dataset.get("snapshot_id") or "").strip()
+        clean_manifest_digest = str(
+            dataset_manifest_digest or dataset.get("dataset_manifest_digest") or ""
+        ).strip()
+        if not clean_snapshot and not clean_manifest_digest:
+            raise GovernedBacktestRefusal(
+                "governed_snapshot_required",
+                "governed backtest requires snapshot_id or dataset_manifest_digest from the Source/Research owner",
+            )
+        if clean_snapshot and _has_forbidden_sample_token(clean_snapshot):
+            raise GovernedBacktestRefusal(
+                "sample_dataset_forbidden",
+                f"sample/fixture snapshot_id {clean_snapshot!r} is forbidden in governed backtests",
+            )
+    else:
+        clean_snapshot = str(snapshot_id or dataset.get("snapshot_id") or "").strip()
+        clean_manifest_digest = str(
+            dataset_manifest_digest or dataset.get("dataset_manifest_digest") or ""
+        ).strip()
+
+    min_len = min(prepared.bars_per_instrument.values())
+    split_idx = int(min_len * float(in_sample_fraction))
+    oos_bars = min_len - split_idx
+    if split_idx < 10 or oos_bars < 5:
+        raise GovernedBacktestRefusal(
+            "insufficient_oos_bars",
+            f"governed OOS protocol requires >=10 IS bars and >=5 OOS bars; got IS={split_idx}, OOS={oos_bars}",
+        )
+
+    eff_params = dict(strategy_params or {"short_window": 5, "long_window": 20})
+    if strategy_artifact is None:
+        short_w = int(eff_params.get("short_window", 5))
+        long_w = int(eff_params.get("long_window", 20))
+        if short_w < 2 or long_w <= short_w or long_w >= split_idx:
+            raise GovernedBacktestRefusal(
+                "invalid_strategy_params",
+                f"short_window ({short_w}) < long_window ({long_w}) < IS bars ({split_idx}) required",
+            )
+        eff_params = {"short_window": short_w, "long_window": long_w}
+
+    bt_config = BacktestConfig(
+        version="1.0.0",
+        requested_by=str(requested_by or "persona-research"),
+        strategy_params=eff_params,
+        strategy_artifact=dict(strategy_artifact) if isinstance(strategy_artifact, Mapping) else None,
+        init_cash=float(init_cash),
+        fees=float(commission_rate),
+        commission_rate=float(commission_rate),
+        transaction_tax_rate=float(transaction_tax_rate),
+        etf_transaction_tax_rate=float(etf_transaction_tax_rate),
+        apply_taiwan_fill_costs=True,
+        fill_convention=FILL_CONVENTION,
+    )
+
+    is_dataset = _slice_prepared_dataset(prepared, 0, split_idx, "in_sample")
+    oos_dataset = _slice_prepared_dataset(prepared, split_idx, min_len, "out_of_sample")
+
+    runner = backend or VectorbtBackend()
+    full_workflow = run_vectorbt_workflow(dataset, backend=runner, config=bt_config)
+    if full_workflow.backtest_result.backend != PRIMARY_BACKEND:
+        raise GovernedBacktestRefusal(
+            "stub_worker_forbidden",
+            f"governed backtest requires real backend {PRIMARY_BACKEND!r}, got {full_workflow.backtest_result.backend!r}",
+        )
+    is_result = runner.run(is_dataset, bt_config)
+    oos_result = runner.run(oos_dataset, bt_config)
+    if is_result.backend != PRIMARY_BACKEND or oos_result.backend != PRIMARY_BACKEND:
+        raise GovernedBacktestRefusal(
+            "stub_worker_forbidden",
+            "IS/OOS slices must execute on the real vectorbt backend",
+        )
+
+    is_summary = _sanitize_json_numbers(
+        _summarize_window_result(is_dataset, is_result, window_fraction=float(in_sample_fraction))
+    )
+    oos_summary = _sanitize_json_numbers(
+        _summarize_window_result(
+            oos_dataset, oos_result, window_fraction=round(1.0 - float(in_sample_fraction), 4)
+        )
+    )
+
+    canonical_input = {
+        "dataset_id": prepared.dataset_id,
+        "strategy_id": prepared.strategy_id,
+        "source_dataset_refs": list(prepared.source_dataset_refs),
+        "snapshot_id": clean_snapshot or None,
+        "dataset_manifest_digest": clean_manifest_digest or None,
+        "as_of": str(as_of or dataset.get("as_of") or "").strip() or None,
+        "asset_class": clean_asset,
+        "market": clean_market,
+        "data_frequency": prepared.data_frequency,
+        "instruments": list(prepared.instruments),
+        "dates_by_instrument": {k: list(v) for k, v in sorted(prepared.dates_by_instrument.items())},
+        "ohlcv_by_instrument": {
+            k: [list(bar) for bar in v] for k, v in sorted(prepared.ohlcv_by_instrument.items())
+        },
+        "strategy_params": eff_params,
+        "strategy_artifact_id": (
+            str(strategy_artifact.get("artifact_id") or "") if isinstance(strategy_artifact, Mapping) else None
+        ),
+        "protocol": {
+            "in_sample_fraction": round(float(in_sample_fraction), 4),
+            "out_of_sample_fraction": round(1.0 - float(in_sample_fraction), 4),
+            "fill_convention": FILL_CONVENTION,
+            "init_cash": float(init_cash),
+            "commission_rate": round(float(commission_rate), 6),
+            "transaction_tax_rate": round(float(transaction_tax_rate), 6),
+            "etf_transaction_tax_rate": round(float(etf_transaction_tax_rate), 6),
+            "apply_taiwan_fill_costs": True,
+            "seed": seed,
+        },
+    }
+    input_digest = _sha256_canonical_prefixed(canonical_input)
+    deterministic_results = {
+        "backend": PRIMARY_BACKEND,
+        "framework": "vectorbt",
+        "framework_version": VECTORBT_VERSION_PIN,
+        "full": _sanitize_json_numbers(
+            {
+                "aggregate_metrics": copy.deepcopy(full_workflow.backtest_result.aggregate_metrics),
+                "per_instrument_metrics": copy.deepcopy(full_workflow.backtest_result.per_instrument_metrics),
+            }
+        ),
+        "in_sample": _deterministic_window_metrics(is_summary),
+        "out_of_sample": _deterministic_window_metrics(oos_summary),
+    }
+    result_digest = _sha256_canonical_prefixed(deterministic_results)
+    versions = _vectorbt_runtime_versions()
+    code_digest = _vectorbt_code_digest()
+    env_digest = _sha256_canonical_prefixed(versions)
+    backtest_run_id = full_workflow.backtest_result.run_id
+
+    return {
+        "status": "completed",
+        "backtest_run_id": backtest_run_id,
+        "registry_id": full_workflow.registry_entry["registry_id"],
+        "artifact_ref": f"vectorbt://backtest-runs/{backtest_run_id}",
+        "research_mode": clean_mode,
+        "formal_experiment_allowed": clean_mode == "formal_experiment",
+        "worker": "vectorbt",
+        "backend": PRIMARY_BACKEND,
+        "real_backend": True,
+        "stub": False,
+        "framework": "vectorbt",
+        "framework_version": VECTORBT_VERSION_PIN,
+        "asset_class": clean_asset,
+        "market": clean_market,
+        "dataset_id": prepared.dataset_id,
+        "strategy_id": prepared.strategy_id,
+        "source_dataset_refs": list(prepared.source_dataset_refs),
+        "snapshot_id": clean_snapshot or None,
+        "dataset_manifest_digest": clean_manifest_digest or None,
+        "as_of": str(as_of or dataset.get("as_of") or "").strip() or None,
+        "seed": seed,
+        "protocol": {
+            "in_sample_fraction": round(float(in_sample_fraction), 4),
+            "out_of_sample_fraction": round(1.0 - float(in_sample_fraction), 4),
+            "fill_convention": FILL_CONVENTION,
+            "fill_rule": "next_open",
+            "cost_model": "taiwan_statutory_fill_costs",
+            "commission_rate": round(float(commission_rate), 6),
+            "equity_transaction_tax_rate": round(float(transaction_tax_rate), 6),
+            "etf_transaction_tax_rate": round(float(etf_transaction_tax_rate), 6),
+            "rate_citations": copy.deepcopy(TAIWAN_COST_RATE_CITATIONS),
+            "replay_tolerance": {
+                "abs_tol": GOVERNED_BACKTEST_ABS_TOL,
+                "rel_tol": GOVERNED_BACKTEST_REL_TOL,
+            },
+        },
+        "full": deterministic_results["full"],
+        "in_sample": is_summary,
+        "out_of_sample": oos_summary,
+        "input_digest": input_digest,
+        "result_digest": result_digest,
+        "code_digest": code_digest,
+        "env_digest": env_digest,
+        "versions": versions,
+        "artifact_family": "vectorbt_backtest",
+        "artifact_state": "draft",
+        "deployment_stage": "none",
+        "governance": {
+            "direct_live_influence": False,
+            "lean_consumption": "scoring_only_not_direct_action",
+            "write_boundary": "research_plane_only",
+            "mutates_strategy_approval": False,
+            "mutates_paper_pool": False,
+            "mutates_runtime_binding": False,
+            "mutates_orders": False,
+        },
+        "artifact_bundle": full_workflow.artifact_bundle,
+        "registry_entry": full_workflow.registry_entry,
+    }
+
+
+def _collect_numeric_leaves(value: Any, prefix: str = "") -> dict[str, float]:
+    leaves: dict[str, float] = {}
+    if isinstance(value, bool) or value is None:
+        return leaves
+    if isinstance(value, (int, float)):
+        leaves[prefix] = float(value)
+        return leaves
+    if isinstance(value, Mapping):
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+            if str(k) in {"run_id", "backtest_run_id", "registry_id"}:
+                continue
+            child = f"{prefix}.{k}" if prefix else str(k)
+            leaves.update(_collect_numeric_leaves(v, child))
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for idx, item in enumerate(value):
+            leaves.update(_collect_numeric_leaves(item, f"{prefix}[{idx}]"))
+    return leaves
+
+
+def verify_backtest_reproducibility(
+    primary: Mapping[str, Any],
+    replay: Mapping[str, Any],
+    *,
+    abs_tol: float = GOVERNED_BACKTEST_ABS_TOL,
+    rel_tol: float = GOVERNED_BACKTEST_REL_TOL,
+) -> dict[str, Any]:
+    """Verify two real governed vectorbt backtest runs reproduce within prespecified tolerances."""
+    for label, run in (("primary", primary), ("replay", replay)):
+        if not isinstance(run, Mapping):
+            raise GovernedBacktestRefusal("invalid_replay_payload", f"{label} must be an object")
+        if run.get("real_backend") is not True or run.get("stub") is not False:
+            raise GovernedBacktestRefusal(
+                "stub_worker_forbidden",
+                f"{label} run is not a verified real non-stub vectorbt execution",
+            )
+    if str(primary.get("input_digest") or "") != str(replay.get("input_digest") or ""):
+        raise GovernedBacktestRefusal(
+            "replay_input_mismatch",
+            "replay input_digest differs from primary governed backtest",
+        )
+    exact_digest = bool(
+        str(primary.get("result_digest") or "").startswith("sha256:")
+        and primary.get("result_digest") == replay.get("result_digest")
+    )
+    primary_nums = _collect_numeric_leaves(
+        {
+            "full": primary.get("full"),
+            "in_sample": primary.get("in_sample"),
+            "out_of_sample": primary.get("out_of_sample"),
+        }
+    )
+    replay_nums = _collect_numeric_leaves(
+        {
+            "full": replay.get("full"),
+            "in_sample": replay.get("in_sample"),
+            "out_of_sample": replay.get("out_of_sample"),
+        }
+    )
+    if set(primary_nums.keys()) != set(replay_nums.keys()):
+        raise GovernedBacktestRefusal(
+            "reproducibility_mismatch",
+            "numeric metric key sets differ between primary and replay backtests",
+        )
+    max_abs_diff = 0.0
+    mismatches: list[str] = []
+    for key in sorted(primary_nums.keys()):
+        a, b = primary_nums[key], replay_nums[key]
+        if math.isnan(a) and math.isnan(b):
+            continue
+        if not (math.isfinite(a) and math.isfinite(b)):
+            if a != b:
+                mismatches.append(f"{key}: {a!r} != {b!r}")
+            continue
+        diff = abs(a - b)
+        max_abs_diff = max(max_abs_diff, diff)
+        if not math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol):
+            mismatches.append(f"{key}: |{a} - {b}| = {diff}")
+    within_tol = not mismatches
+    if not (exact_digest and within_tol):
+        raise GovernedBacktestRefusal(
+            "reproducibility_mismatch",
+            f"backtest replay failed reproducibility check: exact_digest={exact_digest}, mismatches={mismatches[:5]}",
+        )
+    return {
+        "verified": True,
+        "exact_digest_match": exact_digest,
+        "within_tolerance": within_tol,
+        "abs_tol": abs_tol,
+        "rel_tol": rel_tol,
+        "max_abs_diff": max_abs_diff,
+        "compared_metrics": len(primary_nums),
+        "input_digest": primary.get("input_digest"),
+        "result_digest": primary.get("result_digest"),
+        "code_digest": primary.get("code_digest"),
+        "primary_run_id": primary.get("backtest_run_id"),
+        "replay_run_id": replay.get("backtest_run_id"),
+    }

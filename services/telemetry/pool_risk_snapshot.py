@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from services.capital.risk_policy import drawdown_ladder_step
+
+_LOG = logging.getLogger(__name__)
 SCHEMA_VERSION = "pool_risk_snapshot.v1"
 RETENTION_TRADING_DAYS = 400
 WINDOW_DAYS = 20
@@ -35,7 +39,7 @@ _DEFAULT_MARKET = "TW"
 _BASE_FIELDS = (
     "as_of", "pool_id", "persona_capital_binding_id", "policy_ref", "equity", "initial_cash",
     "gross_notional", "net_notional", "cash", "top_name_notional", "gross_limit",
-    "drawdown_limit", "equity_basis", "calendar_basis", "nulls_base",
+    "drawdown_limit", "drawdown_warn_limit", "equity_basis", "calendar_basis", "nulls_base",
 )
 
 
@@ -159,6 +163,8 @@ def _base_row(day: date, valuation: Mapping[str, Any], metadata: Mapping[str, An
     dd_limit = dd_limit if dd_limit and dd_limit > 0 else None
     if dd_limit is None:
         nulls["drawdown_limit"] = "policy_drawdown_risk_off_missing"
+    dd_warn = _finite(policy.get("drawdown_warn"))
+    dd_warn = dd_warn if dd_warn and dd_warn > 0 else None
     cash = _finite((valuation or {}).get("cash"))
     if cash is None:
         cash = _finite((metadata or {}).get("ledger_cash"))
@@ -170,6 +176,7 @@ def _base_row(day: date, valuation: Mapping[str, Any], metadata: Mapping[str, An
         "equity": equity, "initial_cash": _finite((valuation or {}).get("initial_cash")),
         "gross_notional": gross, "net_notional": net, "cash": cash, "top_name_notional": top,
         "gross_limit": gross_limit, "drawdown_limit": dd_limit,
+        "drawdown_warn_limit": dd_warn,
         "equity_basis": equity_basis, "calendar_basis": calendar_basis, "nulls_base": nulls,
         "valuation_as_of": (valuation or {}).get("as_of"),
     }
@@ -225,13 +232,23 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
     holidays = holidays or set()
     rows.sort(key=lambda r: r["as_of"])
     returns = _returns(rows, holidays)
+    ladder: Optional[dict[str, Any]] = None
     peak = None
     for index, row in enumerate(rows):
         nulls = dict(row.get("nulls_base") or {})
         equity = row.get("equity")
+        ladder_known = False
         if equity is not None:
-            seed = [row.get("initial_cash")] if row.get("initial_cash") else []
-            peak = max([p for p in (peak, equity, *seed) if p is not None])
+            ref = row.get("policy_ref") if isinstance(row.get("policy_ref"), Mapping) else {}
+            policy_key = (f"{ref.get('risk_policy_id')}@{ref.get('risk_policy_version')}"
+                          if ref.get("risk_policy_id") else "")
+            warn, risk_off = row.get("drawdown_warn_limit"), row.get("drawdown_limit")
+            thresholds = (warn, risk_off) if (warn and risk_off and 0.0 < warn < risk_off < 1.0) else None
+            seed = row.get("initial_cash") if row.get("initial_cash") else None
+            ladder, _ = drawdown_ladder_step(ladder, equity=equity, thresholds=thresholds, policy_key=policy_key,
+                                             as_of=row["as_of"], seed_peak=seed)
+            ladder_known = thresholds is not None
+            peak = ladder["peak"]
         row["peak_equity"] = peak if equity is not None else None
         if equity is None or peak is None:
             row["drawdown_pct"] = None
@@ -278,8 +295,11 @@ def finalize(rows: list[dict[str, Any]], *, holidays: Optional[set[date]] = None
         nulls["effective_bets"] = "owned_by_pool_health_member_books"
         row["turnover_20d"] = None
         nulls["turnover_20d"] = "no_fill_notional_on_event"
-        row["ladder_state"] = None
-        nulls["ladder_state"] = "ladder_is_phase_2"
+        if ladder_known and ladder is not None:
+            row["ladder_state"] = ladder["state"]
+        else:
+            row["ladder_state"] = None
+            nulls["ladder_state"] = (nulls.get("equity") or "policy_drawdown_ladder_missing")
         row["breaches"] = None
         nulls["breaches"] = "no_rejections_retained"
         row["nulls"] = nulls
@@ -632,10 +652,47 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     pool_rows = [r for r in rows if r["pool_id"] == str(pool_id)]
     others = [r for r in rows if r["pool_id"] != str(pool_id)]
     finalize(pool_rows, holidays=holidays, budget_full=_budget_full())
+    _emit_ladder_transitions(current, pool_rows, pool_id=str(pool_id))
     current[ROWS_KEY] = others + pool_rows
     current[HOLIDAYS_KEY] = sorted(d.isoformat() for d in holidays)[-60:]
     current[LAST_WRITE_KEY] = [{"day": d, "outcome": o} for d, o in outcomes[-5:]]
     current.pop("pool_risk_snapshot_error", None)
+
+
+LADDER_TRANSITION_KEY = "_pool_drawdown_ladder_last_transition"
+LADDER_EVENT_NAME = "pool_drawdown_ladder_transition"
+
+
+def ladder_transitions(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """State changes between consecutive known ladder rows (at most one per pool per trading day)."""
+    out: list[dict[str, Any]] = []
+    prev: Optional[Mapping[str, Any]] = None
+    for row in rows:
+        if row.get("ladder_state") is None:
+            continue
+        if prev is not None and row["ladder_state"] != prev["ladder_state"]:
+            out.append({
+                "pool_id": row["pool_id"], "from": prev["ladder_state"], "to": row["ladder_state"],
+                "drawdown_pct": row.get("drawdown_pct"),
+                "thresholds": {"warn": row.get("drawdown_warn_limit"), "risk_off": row.get("drawdown_limit")},
+                "peak_equity": row.get("peak_equity"), "as_of": row["as_of"],
+            })
+        prev = row
+    return out
+
+
+def _emit_ladder_transitions(current: dict[str, Any], pool_rows: Sequence[Mapping[str, Any]], *, pool_id: str) -> None:
+    """One telemetry event per ladder state change, once: a replay, duplicate or late correction of a day
+    that already emitted does not emit again (emission is keyed on the as_of of the last emitted change)."""
+    last = current.get(LADDER_TRANSITION_KEY)
+    last_as_of = last.get("as_of") if isinstance(last, Mapping) else None
+    for transition in ladder_transitions(pool_rows):
+        if last_as_of is not None and transition["as_of"] <= last_as_of:
+            continue
+        _LOG.info("%s %s", LADDER_EVENT_NAME, json.dumps({"event": LADDER_EVENT_NAME, **transition},
+                                                          sort_keys=True, default=str))
+        current[LADDER_TRANSITION_KEY] = transition
+        last_as_of = transition["as_of"]
 
 
 def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:

@@ -476,6 +476,27 @@ def _run_trade_date(run_id: str) -> str | None:
     return match.group(1) if match else None
 
 
+_LEGACY_NONMARKET_RECOVERY_SOURCES = frozenset({
+    "collector-gdelt", "collector-paper-arxiv", "collector-paper-openalex", "collector-papers"})
+
+
+def _is_nonmarket_producer_failure(manifest: Mapping[str, Any], *, any_reason: bool = False) -> bool:
+    """True when the producer recorded a failed or empty poll (not a timer/operator hold).
+
+    ``any_reason`` keeps the legacy rule (any reason/paused_reason) for the four
+    originally listed sources; other sources need a recognised failure shape.
+    """
+    reason = str(manifest.get("reason") or "").strip()
+    paused = str(manifest.get("paused_reason") or "").strip()
+    if any_reason:
+        return bool(reason or paused)
+    if _is_market_fetch_or_parse_failure(reason) or reason == "no_matching_records":
+        return True
+    return bool(paused) and (
+        paused.startswith(("http_", "auto_paused_after_", "missing_export_", "fetch_failed", "parse_failed"))
+        or "_http_" in paused)
+
+
 def _is_market_fetch_or_parse_failure(reason: Any) -> bool:
     """True when a partial market manifest records a fetch or parse failure."""
     text = str(reason or "").strip()
@@ -1981,7 +2002,7 @@ class CollectorBundleAdapter:
         if paused:
             observed = {**observed, "health_state": "degraded",
                         "reasons": (*observed["reasons"], *(f"collector_bundle_paused:{r}" for r in paused))}
-        if (self.source_type == "market" and records and not complete and not paused
+        if (self.source_type != "social" and records and not complete and not paused
                 and all(b.status == "complete"
                         or (b.status == "partial" and bool(b.resolution) and not b.items)
                         for b in verified)):
@@ -2045,22 +2066,30 @@ class CollectorBundleAdapter:
                     return f"recovered_empty_attempt:{later.run_id}", None
             return None
         if self.source_type != "market":
-            # Recovery of other pollers keeps its own narrower contract. Unknown
-            # timer/operator holds, including YouTube, are not auto-resolved here.
-            if self.source_id not in {"collector-gdelt", "collector-paper-arxiv",
-                                      "collector-paper-openalex", "collector-papers"}:
+            # Nonmarket poller contract (superset of the legacy four-source rule).
+            # Only an EMPTY partial/paused bundle whose producer recorded a failed
+            # or empty poll (reason / paused_reason) may be traversed, and only
+            # after a later same-source bundle whose manifest and item coverage
+            # are fully verified (never a deadline-cut read). Holds with no
+            # producer failure (YouTube timers, paused with no reason), nonempty
+            # partials and the current incomplete boundary remain barriers.
+            # Other social sources keep their own branch above (no inference).
+            if (self.source_type == "social" or bundle.status not in {"partial", "paused"} or bundle.items):
                 return None
-            # Empty producer failures carry no records. Traverse them only after
-            # verifying a later complete run of this source; never acknowledge
-            # the current incomplete boundary or discard a partial payload.
-            if bundle.items or not (bundle.manifest.get("paused_reason") or bundle.manifest.get("reason")):
+            legacy = self.source_id in _LEGACY_NONMARKET_RECOVERY_SOURCES
+            if not _is_nonmarket_producer_failure(bundle.manifest, any_reason=legacy):
                 return None
-            for key, entry in sorted(source_entries, reverse=True, key=lambda pair: pair[0]):
-                if key <= bundle.cursor:
+            for key, entry in sorted(source_entries, key=lambda pair: pair[0]):
+                if key <= bundle.cursor or entry.get("status", "complete") != "complete":
                     continue
-                later = self._verify_ordered_bundle(
-                    transport, expected_source_id=self.source_id, entry=entry, item_window=None, deadline=deadline)
-                if later.status == "complete":
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
+                if later.verified_through is not None or later.status != "complete":
+                    continue
+                # Previously listed sources: any later verified complete run.
+                # Newly covered sources additionally require nonempty data.
+                if legacy or later.items:
                     return f"superseded:{later.run_id}", None
             return None
         if bundle.status != "partial":

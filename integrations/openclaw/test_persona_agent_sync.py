@@ -898,3 +898,165 @@ def test_research_readonly_tool_profile_validator_revision_and_soul():
     assert "MEMORY.md" not in spec.soul
     assert "NO native filesystem `read`" in spec.soul
     assert "NO proposal submission" in spec.soul
+
+
+def test_p0c_native_tool_search_and_research_child_profiles_and_soul():
+    import pytest
+    # 1. Versioned v3 ordinary native profile includes P0-A verified embedded search & subagent tools.
+    native_policy = sync.persona_agent_runtime_policy(enable_native_search_and_subagent=True)
+    native_tools = native_policy["tools"]
+    assert set(sync.NATIVE_TOOL_SEARCH_TOOLS) <= set(native_tools["allow"])
+    assert set(sync.NATIVE_SUBAGENT_TOOLS) <= set(native_tools["allow"])
+    assert native_tools["toolSearch"] == {"mode": "tools"}
+    assert native_tools["exec"]["security"] == "deny"
+    assert sync.persona_tool_profile_revision(native_tools).startswith(
+        f"{sync.PERSONA_NATIVE_TOOL_PROFILE_REVISION}:"
+    )
+    sync.assert_persona_agent_tool_profile(native_tools, allow_native=True)
+    with pytest.raises(ValueError, match="persona_agent_tool_profile_forbidden_tool"):
+        sync.assert_persona_agent_tool_profile(native_tools, allow_native=False)
+    with pytest.raises(ValueError, match="persona_agent_tool_profile_invalid_tool_search_mode"):
+        sync.assert_persona_agent_tool_profile({**native_tools, "toolSearch": {"mode": "code"}})
+
+    # 2. Approved read-only research child profile: snapshot + read-only search only, depth-1 lock.
+    child_policy = sync.persona_research_child_runtime_policy()
+    child_tools = child_policy["tools"]
+    assert set(child_tools["allow"]) == {
+        sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        *sync.NATIVE_TOOL_SEARCH_TOOLS,
+    }
+    assert {
+        "read",
+        "exec",
+        "write",
+        sync.PERSONA_PROPOSAL_TOOL,
+        sync.PERSONA_MEMORY_RECALL_TOOL,
+        sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        *sync.NATIVE_SUBAGENT_TOOLS,
+    } <= set(child_tools["deny"])
+    assert sync.persona_tool_profile_revision(child_tools).startswith(
+        f"{sync.PERSONA_RESEARCH_CHILD_PROFILE_REVISION}:"
+    )
+    sync.assert_persona_research_child_tool_profile(child_tools)
+    for bad_child in (
+        {**child_tools, "allow": [*child_tools["allow"], "sessions_spawn"]},
+        {**child_tools, "allow": [*child_tools["allow"], "read"]},
+        {**child_tools, "allow": [*child_tools["allow"], sync.PERSONA_PROPOSAL_TOOL]},
+        {**child_tools, "deny": [d for d in child_tools["deny"] if d != "sessions_spawn"]},
+        {**child_tools, "exec": {"security": "allow"}},
+    ):
+        with pytest.raises(ValueError):
+            sync.assert_persona_research_child_tool_profile(bad_child)
+
+    # 3. Dedicated read-only child workspace & SOUL vs ordinary SOUL guidance.
+    child_spec = sync.desired_agent_spec(
+        {
+            "persona_id": "persona-research-child-alpha",
+            "name": "Alpha Research Child",
+            "mandate": "Bounded diagnostic read-only research",
+            "tenant_id": "tenant-alpha",
+        },
+        profile_scope="research_child",
+    )
+    assert child_spec.workspace == f"{sync.PERSONA_WORKSPACE_ROOT}/research-child/persona-research-child-alpha"
+    assert "profile_scope=research_child" in child_spec.soul
+    assert "NO nested `sessions_spawn`/`sessions_yield`" in child_spec.soul
+    assert "NO proposal submission" in child_spec.soul
+
+    ordinary_soul = sync.build_persona_soul({"persona_id": "persona-alpha", "name": "Alpha", "mandate": "M"})
+    assert "tool_search" in ordinary_soul and "sessions_spawn" in ordinary_soul and "announce" in ordinary_soul
+
+
+def test_p1b_governed_tool_profile_sync_and_verified_readback(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+
+    # Forbidden tools are always rejected before sync.
+    for bad in ("exec", "shell_cmd", "place_order", "runtime_binding_write", "admin_secret"):
+        with pytest.raises(ValueError, match="persona_agent_tool_profile_forbidden_tool"):
+            sync.build_governed_persona_tool_profile(extra_granted_tools=[bad])
+
+    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search", "tool_describe"])
+    assert "tool_search" in profile["allow"]
+    assert "tool_describe" in profile["allow"]
+    assert profile["toolSearch"] == {"mode": "tools"}
+    assert profile["exec"]["security"] == "deny"
+
+    state: Dict[str, Any] = {
+        "agents": [{"id": "main"}, {"id": "persona-crypto", "model": "gw-a/one"}],
+        "tamper_readback": False,
+        "fail_set": False,
+    }
+    gateway_model = {"primary": "gw-a/one", "fallbacks": ["gw-b/two"]}
+    gateway_models = {
+        "gw-a/one": {"agentRuntime": {"id": "openclaw"}},
+        "gw-b/two": {"agentRuntime": {"id": "openclaw"}},
+    }
+
+    def runner(args: List[str]):
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return _cp(json.dumps(gateway_model))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.models"]:
+            return _cp(json.dumps(gateway_models))
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            agents = json.loads(json.dumps(state["agents"]))
+            if state["tamper_readback"]:
+                for entry in agents:
+                    if entry.get("id") == "persona-crypto":
+                        entry["profile_revision"] = "stale-rev"
+            return _cp(json.dumps(agents))
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            if state["fail_set"]:
+                return subprocess.CompletedProcess(args, 1, "", "gateway timeout")
+            state["agents"] = json.loads(args[4])
+            return _cp("{}")
+        return _cp("{}")
+
+    rev_id = "ptp-persona-crypto-r2:abcdef123456"
+    grants = {"tool_search": {"governance_decision_id": "toolcap-1", "tool_version": "2026.7.1"}}
+    receipt = sync.sync_and_verify_persona_tool_profile(
+        PERSONA_CRYPTO,
+        tool_profile=profile,
+        expected_revision=rev_id,
+        tenant_id="tenant-alpha",
+        tool_grants=grants,
+        runner=runner,
+        soul_writer=lambda *_: None,
+    )
+    assert receipt["verified"] is True
+    assert receipt["profile_revision"] == rev_id
+    assert receipt["tenant_id"] == "tenant-alpha"
+    assert receipt["config_digest"] == sync.persona_tool_profile_config_digest(profile)
+    assert "tool_search" in receipt["allowed_tools"]
+    assert receipt["pantheon_tool_grants"] == grants
+
+    # Readback mismatch fails closed.
+    state["tamper_readback"] = True
+    with pytest.raises(RuntimeError, match="gateway_readback_revision_mismatch"):
+        sync.sync_and_verify_persona_tool_profile(
+            PERSONA_CRYPTO,
+            tool_profile=profile,
+            expected_revision=rev_id,
+            tenant_id="tenant-alpha",
+            tool_grants=grants,
+            runner=runner,
+            soul_writer=lambda *_: None,
+        )
+
+    # Gateway write failure fails closed.
+    state["tamper_readback"] = False
+    state["fail_set"] = True
+    profile_v3 = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search", "tool_describe", "tool_call"])
+    with pytest.raises(RuntimeError, match="gateway_sync_failed"):
+        sync.sync_and_verify_persona_tool_profile(
+            PERSONA_CRYPTO,
+            tool_profile=profile_v3,
+            expected_revision="ptp-persona-crypto-r3:fedcba654321",
+            tenant_id="tenant-alpha",
+            tool_grants=grants,
+            runner=runner,
+            soul_writer=lambda *_: None,
+        )

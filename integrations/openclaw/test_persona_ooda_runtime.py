@@ -260,9 +260,13 @@ def test_brokered_and_case_file_prompts_guide_capability_snapshot_and_schema_ref
         # Legacy and unavailable sessions stay operable and explicit.
         assert "legacy session" in caps_line and "stay operable" in caps_line
         assert "state the missing or unverified capability explicitly" in caps_line
-        # Avoid P0-C child orchestration / native search and research-specific fixed tool names.
+        # P0-C adds native Tool Search, read-only research child delegation, and long-note continuation
+        # while still excluding P2 research-engine-specific tool names.
         lower = caps_line.lower()
-        for forbidden in ("subagent", "sessions_spawn", "tool_search", "backtest", "qlib", "finrl"):
+        for required_p0c in ("tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield",
+                             "announce", "excerpt_truncated", "continuation_hint"):
+            assert required_p0c in lower
+        for forbidden in ("backtest", "qlib", "finrl"):
             assert forbidden not in lower
         assert open_ticket_id in prompt
         assert len(prompt.encode("utf-8")) < rt.TURN_INPUT_BYTES_BUDGET
@@ -637,3 +641,229 @@ def test_meeting_action_prompt_teaches_exact_review_snapshot_citations():
     assert 'reviewer_sources' in prompt and 'checksum' in prompt
     assert 'meeting_id and case_file_id' in prompt
     assert 'prior_submission is rejected work to correct, never source support' in prompt
+
+
+def test_tool_capability_request_cycle_proposal_and_v2_prompt_guidance():
+    proposal = rt.CycleProposal.model_validate({
+        "kind": "tool_capability_request",
+        "reason": "Need corporate event announcement timestamps.",
+        "evidence_refs": ["capability_snapshot:snap-1"],
+        "parameters": {"capability_gap_type": "source_or_entitlement_gap"},
+    })
+    assert proposal.kind == "tool_capability_request"
+    prompt = rt.build_brokered_cycle_prompt({"persona_id": "persona-1", "mandate": "equity"}, {})
+    for gap_type in (
+        "existing_tool_permission",
+        "worker_activation",
+        "missing_mcp_facade",
+        "adapter_gap",
+        "source_or_entitlement_gap",
+        "underlying_oss_gap",
+        "one_off_research_compute",
+    ):
+        assert gap_type in prompt
+    for field_name in (
+        "research_question",
+        "requested_operation",
+        "capability_tags",
+        "why_existing_insufficient",
+        "expected_input",
+        "expected_output",
+        "data_classes",
+        "min_data_scope",
+        "read_write_behavior",
+        "read_only",
+        "staged_artifact_write",
+        "max_calls_per_run",
+        "max_latency_seconds",
+        "cost_cap_note",
+        "acceptance_cases",
+        "candidate_capability_ref",
+        "underlying_oss_candidate",
+        "existing_adapter_ref",
+        "alternatives",
+        "expiry",
+    ):
+        assert field_name in prompt, field_name
+    for rule in (
+        "kind=tool_capability_request",
+        "shell/install commands",
+        "raw credentials",
+        "arbitrary endpoints/URLs",
+        "profile patches",
+        "RuntimeBinding",
+        "never use harness_patch to request tool permissions",
+        "never assume Governance approval",
+    ):
+        assert rule in prompt, rule
+
+
+def test_brokered_prompt_budget_headroom_regression_four_returns_keep_nonempty_truncated_excerpts():
+    """Guard against static prompt prose growth exhausting TURN_INPUT_BYTES_BUDGET on a full 4-return page."""
+    from services.persona import persona_cycle_controller as cc
+
+    persona = {"persona_id": "persona-6507750312870d03a241", "mandate": "Taiwan equity trend following"}
+    empty_prompt_bytes = len(rt.build_brokered_cycle_prompt({"persona_id": "p", "mandate": "m"}, {}).encode("utf-8"))
+    # Keep static brokered prompt prose compact so 4-return cycles retain comfortable excerpt headroom.
+    assert empty_prompt_bytes <= 6000, f"static brokered prompt grew to {empty_prompt_bytes} bytes"
+
+    full_reason = "修" * 2000
+    full_excerpt = "前次待修正分析" * 40  # 840 UTF-8 bytes per prior excerpt
+    runnable = []
+    fact_items = []
+    for n in range(1, 5):
+        tid = f"rt-action-{n:032x}"
+        review_decision = {
+            "decision": "return_for_revision",
+            "reason": full_reason,
+            "reviewed_at": "2026-12-06T09:00:00Z",
+            "reviewer_id": "persona-chair",
+            "meeting_id": f"mtg-{n:016x}",
+        }
+        prior_refs = [
+            {
+                "kind": "research_note",
+                "artifact_id": f"prior-note-{n}-{i}",
+                "checksum": f"{n:02x}{i:02x}" * 16,
+                "excerpt": full_excerpt,
+            }
+            for i in range(8)
+        ]
+        prior_submission = {
+            "revision": 1,
+            "submitted_at": "2026-12-05T10:00:00Z",
+            "evidence_refs": prior_refs,
+        }
+        row = {
+            "ticket_id": tid,
+            "action_id": tid,
+            "meeting_id": f"mtg-{n:016x}",
+            "revision": 2,
+            "state": "returned",
+            "deliverable": f"Revise research synthesis for returned ticket {n}",
+            "acceptance_criterion": "Address reviewer feedback with verified citations",
+            "reviewer_id": "persona-chair",
+            "review_decision": review_decision,
+            "prior_submission": prior_submission,
+            "evidence_refs": [
+                {
+                    "kind": "meeting_case_item",
+                    "artifact_id": f"facts:strategy_pool:{persona['persona_id']}@7",
+                    "checksum": "a" * 64,
+                    "meeting_id": f"mtg-{n:016x}",
+                    "case_file_id": f"cf-{n:08x}",
+                }
+            ],
+        }
+        runnable.append(row)
+        fact_items.append({
+            "item_id": f"facts:meeting_action_ticket:{tid}",
+            "kind": "meeting_action_ticket",
+            "subject_fields": {
+                "ticket_id": tid,
+                "revision": 2,
+                "acceptance_criterion": row["acceptance_criterion"],
+                "review_decision": review_decision,
+                "prior_submission": prior_submission,
+            },
+        })
+
+    observe = {
+        "persona_id": persona["persona_id"],
+        "tenant_id": "tenant-a",
+        "pool": {"digest": "d-1", "members": ["m-1", "m-2", "m-3"]},
+        "pool_health": {"status": "healthy", "utilisation": 0.62},
+        "books": {"m-1": {"member_id": "m-1", "pnl": 12500.0, "positions": 3}},
+        "telemetry": [_daily_runtime(10)],
+        "retrieved_memory": [
+            {"canonical_ref": f"mem-{i:04d}", "summary": "Retained institutional lesson " + ("x" * 120)}
+            for i in range(6)
+        ],
+        "meeting_actions": {
+            "status": "observed",
+            "runnable": runnable,
+            "verified_results": [],
+            "cursors": {"runnable": None, "verified_results": None},
+            "page_size": 4,
+            "pending_pages": {"runnable": False, "verified_results": False},
+            "unavailable": [],
+        },
+    }
+    case_file = {
+        "case_file_id": "cf-four-return-headroom",
+        "groups": {
+            "facts": {"status": "ok", "items": fact_items},
+            "lessons": {
+                "status": "ok",
+                "items": [
+                    {
+                        "item_id": f"lessons:memory_institutional:mem-{i:04d}",
+                        "kind": "memory_institutional",
+                        "summary": "Institutional lesson context " + ("y" * 160),
+                    }
+                    for i in range(6)
+                ],
+            },
+        },
+    }
+
+    bounded = rt.bound_observe(observe)
+    proj_case = cc._project_case_file_for_prompt(case_file, bounded)
+    proj_obs = cc._project_observe_for_prompt(bounded)
+    zero_prior_prompt = cc._render_case_file_prompt(
+        persona, cc._bound_prior_submission_excerpts(proj_obs, 0), proj_case
+    )
+    zero_prior_bytes = len(zero_prior_prompt.encode("utf-8"))
+    # Require >= 4 KiB headroom above the zero-excerpt floor so all 32 prior refs keep non-empty previews.
+    assert zero_prior_bytes <= rt.TURN_INPUT_BYTES_BUDGET - 4096, (
+        f"zero-excerpt 4-return prompt {zero_prior_bytes} B leaves insufficient headroom under {rt.TURN_INPUT_BYTES_BUDGET} B"
+    )
+
+    fitted = cc.build_case_file_prompt(persona, observe, case_file)
+    assert len(fitted.encode("utf-8")) <= rt.TURN_INPUT_BYTES_BUDGET
+    prompt_observe = json.loads(fitted.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_runnable = prompt_observe["meeting_actions"]["runnable"]
+    assert len(prompt_runnable) == 4
+    kept_refs = 0
+    for row in prompt_runnable:
+        prior = row["prior_submission"]
+        assert "excerpts_omitted" not in prior
+        for ref in prior["evidence_refs"]:
+            assert ref["excerpt_truncated"] is True
+            assert ref["excerpt_original_bytes"] == len(full_excerpt.encode("utf-8"))
+            assert ref["excerpt_kept_bytes"] == len(ref["excerpt"].encode("utf-8")) > 0
+            assert full_excerpt.startswith(ref["excerpt"])
+            kept_refs += 1
+    assert kept_refs == 32
+
+
+def test_brokered_prompt_includes_tool_experience_guidance_only_when_present_and_preserves_budget():
+    persona = {"persona_id": "persona-crypto", "mandate": "trend following"}
+    without_exp = rt.build_brokered_cycle_prompt(persona, {"pool": {"digest": "d-1"}})
+    assert "Tool experience:" not in without_exp
+    assert len(without_exp.encode("utf-8")) <= 6000
+
+    with_exp = rt.build_brokered_cycle_prompt(
+        persona,
+        {
+            "pool": {"digest": "d-1"},
+            "tool_experiences": [
+                {
+                    "canonical_ref": "persona_memory:pmem-123",
+                    "tool_id": "research.statsmodels.ols",
+                    "tool_version": "1.0.0",
+                    "profile_revision": "rev-1",
+                    "outcome": "hurt",
+                    "reread_capability_snapshot_required": True,
+                    "drift_reasons": ["tool_version_changed"],
+                    "source_refs": ["work:w-1"],
+                    "summary": "OLS timed out on TW daily dataset.",
+                }
+            ],
+        },
+    )
+    assert "Tool experience:" in with_exp
+    assert "reread_capability_snapshot_required=true" in with_exp
+    assert "tool_experience_disposition" in with_exp
+    assert "persona_memory:pmem-123" in with_exp
+    assert len(with_exp.encode("utf-8")) < rt.TURN_INPUT_BYTES_BUDGET
