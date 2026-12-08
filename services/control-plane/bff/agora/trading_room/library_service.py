@@ -38,6 +38,7 @@ from .library_models import (
     sha256_hex,
     validation,
 )
+from ..identity.scope import AGORA_SECURITY_REVOKE_PERMISSION, agora_permissions_for_identity
 from .library_store import LibraryOpResult, _iso, _norm, _parse
 from .routes.common import (
     _DEFAULT_PROPOSAL_REGISTRY_VERSION,
@@ -56,7 +57,6 @@ PACKAGE_SCHEMA = "agora.library.package.v1"
 WIDGET_SCHEMA_ID = "https://pantheon/agora/widget_spec/v2"
 TEMPLATE_SCHEMA_ID = "https://pantheon/agora/dashboard_recipe/v2"
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-ADMIN_ROLES = frozenset({"admin", "owner", "security", "d1_security", "security_admin"})
 PERM_RANK = {"view": 1, "install": 2, "export": 3}
 ASSET_KINDS = ("widget", "workspace_template")
 VISIBILITIES = ("shared", "tenant_published")
@@ -202,11 +202,13 @@ class LibraryService:
             "user_id": scope["user_id"],
             "roles": set(self.trs._identity_roles(identity)),
             "groups": {str(g) for g in (groups or [])},
+            "permissions": set(agora_permissions_for_identity(identity)),
         }
 
     @staticmethod
     def _is_admin(caller: Dict[str, Any]) -> bool:
-        return bool(caller["roles"] & ADMIN_ROLES)
+        # tenant administrator / security operator == holder of the centrally mapped revoke permission
+        return AGORA_SECURITY_REVOKE_PERMISSION in caller["permissions"]
 
     def _idem(
         self, key: Optional[str], *, op: str, resource: str, method: str, path: str,
@@ -230,13 +232,14 @@ class LibraryService:
     def _commit(
         self, caller: Dict[str, Any], *, op: str, op_type: str, idem: Optional[IdempotencyContext],
         fn: Callable[[Any], LibraryOpResult], payload_write: bool = False, metadata_bytes: int = 0,
-        correlation_id: Optional[str] = None,
+        correlation_id: Optional[str] = None, workspace_scope: bool = False,
     ) -> AtomicCommitResult:
         try:
             return self.store.library_commit(
                 tenant_id=caller["tenant_id"], user_id=caller["user_id"], operation_id=op,
                 operation_type=op_type, now=self._now(), correlation_id=correlation_id or _short("corr"),
                 idempotency=idem, fn=fn, payload_write=payload_write, metadata_bytes=metadata_bytes,
+                workspace_scope=workspace_scope,
             )
         except IdempotencyPayloadMismatchError as exc:
             raise LibraryError(
@@ -574,7 +577,7 @@ class LibraryService:
             rows.sort(key=lambda r: (r["updated_at"], r["search_row_id"]), reverse=True)
             return copy.deepcopy(rows)
 
-        rows = self.store.library_read(run)
+        rows = self.store.library_read(run, tenant_id=caller["tenant_id"])
         page = rows[offset: offset + page_size]
         nxt = offset + page_size
         return {
@@ -723,7 +726,7 @@ class LibraryService:
             asset = self._load_asset(tx, asset_id, caller)
             return self._asset_view(asset, tx, caller, owner_view=self._asset_owner(asset, caller))
 
-        view = self.store.library_read(run)
+        view = self.store.library_read(run, tenant_id=caller["tenant_id"])
         return view, view["etag"]
 
     def update_asset(self, asset_id: str, body: Dict[str, Any], identity: Any, if_match: Optional[str],
@@ -890,7 +893,7 @@ class LibraryService:
                 "expiresAt": p["expires"],
             }
 
-        return self.store.library_read(run)
+        return self.store.library_read(run, tenant_id=caller["tenant_id"])
 
     def publish_release(self, asset_id: str, body: Dict[str, Any], identity: Any, if_match: Optional[str],
                         idempotency_key: Optional[str] = None) -> AtomicCommitResult:
@@ -988,7 +991,7 @@ class LibraryService:
             view["callerPermission"] = {1: "view", 2: "install", 3: "export"}.get(self._release_permission(tx, rel, caller))
             return view
 
-        return self.store.library_read(run)
+        return self.store.library_read(run, tenant_id=caller["tenant_id"])
 
     @staticmethod
     def _release_summary(rel: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1075,9 +1078,9 @@ class LibraryService:
                 raise not_found("library release")
             is_publisher = rel["publisher_user_id"] == caller["user_id"]
             if action == "revoke":
-                if not self._is_admin(caller):
+                if AGORA_SECURITY_REVOKE_PERMISSION not in caller["permissions"]:
                     raise LibraryError(403, "FORBIDDEN", "library_admin_required",
-                                       "Revocation requires an administrator / security role")
+                                       f"Revocation requires the {AGORA_SECURITY_REVOKE_PERMISSION} permission")
             elif not (is_publisher or self._is_admin(caller)):
                 if not self._release_readable(tx, rel, caller):
                     raise not_found("library release")
@@ -1225,7 +1228,7 @@ class LibraryService:
             rows.sort(key=lambda c: c["updated_at"], reverse=True)
             return [self._collection_view(tx, c, caller) for c in rows]
 
-        return self.store.library_read(run)
+        return self.store.library_read(run, tenant_id=caller["tenant_id"])
 
     def _col_fields(self, body: Dict[str, Any], current: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         cur = current or {}
@@ -1499,7 +1502,7 @@ class LibraryService:
             def run(tx: Any) -> Dict[str, Any]:
                 return self._build_package(tx, caller, asset_id=ref["exportOf"].get("assetId"),
                                            release_id=ref["exportOf"].get("releaseId"))
-            return self.store.library_read(run)
+            return self.store.library_read(run, tenant_id=caller["tenant_id"])
         if ref.get("assetId") and not ref.get("releaseId"):
             return {"asset": self.get_asset(ref["assetId"], identity)[0]}
         if ref.get("releaseId"):
@@ -1509,7 +1512,7 @@ class LibraryService:
         if ref.get("entryId"):
             def run2(tx: Any) -> Dict[str, Any]:
                 return {"entry": self._collection_view(tx, self._own_collection(tx, ref["entryId"], caller), caller)}
-            return self.store.library_read(run2)
+            return self.store.library_read(run2, tenant_id=caller["tenant_id"])
         return body
 
     # ------------------------------------------------------------------
@@ -1708,7 +1711,8 @@ class LibraryService:
                                           "workspace_id": workspace["id"], "summary": {"canActivate": can_activate}})
 
         return self._commit(caller, op="library.install.preview", op_type="install_preview", idem=idem, fn=fn,
-                            payload_write=bool(body.get("saveUnavailableDraft")), metadata_bytes=json_bytes(body))
+                            payload_write=bool(body.get("saveUnavailableDraft")), metadata_bytes=json_bytes(body),
+                            workspace_scope=True)
 
     def _save_unavailable_draft(self, tx: Any, caller: Dict[str, Any], rel: Dict[str, Any], rev: Dict[str, Any],
                                 missing: List[Dict[str, Any]], now: str) -> str:
@@ -1895,7 +1899,7 @@ class LibraryService:
             if prev is None or prev["tenant_id"] != caller["tenant_id"] or prev["user_id"] != caller["user_id"]:
                 return None
             return prev["workspace_id"]
-        found = self.store.library_read(run)
+        found = self.store.library_read(run, tenant_id=caller["tenant_id"], workspace_scope=True)
         if not found:
             raise not_found("install preview")
         return found
@@ -1936,18 +1940,18 @@ class LibraryService:
             rows.sort(key=lambda i: i["updated_at"], reverse=True)
             return [self._installation_with_update(tx, i, caller) for i in rows]
 
-        return self.store.library_read(run)
+        return self.store.library_read(run, tenant_id=caller["tenant_id"])
 
     def get_installation(self, installation_id: str, identity: Any) -> Dict[str, Any]:
         caller = self._caller(identity)
         return self.store.library_read(
-            lambda tx: self._installation_with_update(tx, self._own_installation(tx, installation_id, caller), caller))
+            lambda tx: self._installation_with_update(tx, self._own_installation(tx, installation_id, caller), caller), tenant_id=caller["tenant_id"])
 
     # ----- upgrade / rollback / uninstall ----------------------------
 
     def _lifecycle_preview(self, installation_id: str, body: Dict[str, Any], identity: Any, key: Optional[str], *, kind: str) -> AtomicCommitResult:
         caller = self._caller(identity)
-        pre = self.store.library_read(lambda tx: dict(self._own_installation(tx, installation_id, caller)))
+        pre = self.store.library_read(lambda tx: dict(self._own_installation(tx, installation_id, caller)), tenant_id=caller["tenant_id"])
         ws = self._load_workspace(pre["workspace_id"], identity)  # load outside the library-only commit (Postgres)
         idem = self._idem(key, op=f"library.install.{kind}_preview", resource=installation_id, method="POST",
                           path=f"/bff/agora/library/installations/{installation_id}/{kind}-preview", if_match=None, body=body)
@@ -2004,7 +2008,8 @@ class LibraryService:
                                    audit={"asset_id": ins["asset_id"], "installation_id": installation_id,
                                           "workspace_id": ws["id"], "summary": {"kind": kind}})
 
-        return self._commit(caller, op=f"library.install.{kind}_preview", op_type=f"{kind}_preview", idem=idem, fn=fn)
+        return self._commit(caller, op=f"library.install.{kind}_preview", op_type=f"{kind}_preview", idem=idem, fn=fn,
+                            workspace_scope=True)
 
     def preview_upgrade(self, installation_id, body, identity, key=None):
         return self._lifecycle_preview(installation_id, body or {}, identity, key, kind="upgrade")

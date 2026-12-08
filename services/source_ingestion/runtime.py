@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import fcntl
+import gzip
 import hmac
 import json
 import logging
@@ -71,7 +72,9 @@ from .chip_publication_schedule import (
     collector_publication_due_at,
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
+    finmind_fundamental_stamp_is_statutory,
     finmind_fundamental_publication_fresh,
+    TAIPEI_TZ,
 )
 from .configured import ConfiguredConnector, ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
 from .distillation_worker import DistillationJobQueue
@@ -1474,6 +1477,14 @@ class SourceIngestionRuntime:
                 source_timestamp_status = "invalid"
             elif source_timestamp_dt > now + timedelta(seconds=self.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS):
                 source_timestamp_status = "future"
+                if connector_id in FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS:
+                    # Early-published newest closed period: its statutory stamp is legitimately ahead.
+                    if finmind_fundamental_stamp_is_statutory(
+                        FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS[connector_id],
+                        source_timestamp_dt.astimezone(TAIPEI_TZ).date(),
+                        now,
+                    ):
+                        source_timestamp_status = "valid"
             elif source_timestamp_status in {"unknown", "missing", "invalid", "future"}:
                 source_timestamp_status = "valid"
         elif not publication_based and source_timestamp_status == "valid":
@@ -2618,23 +2629,46 @@ class SourceIngestionRuntime:
                 if day_match and ref.get("date") != day_match.group():
                     continue
                 uri = str(ref["uri"])
-                if uri in seen or str(Path(uri).parent.resolve()) not in owned_partitions:
+                path = Path(uri)
+                parent_dir = path.parent.resolve()
+                if uri in seen or str(parent_dir) not in owned_partitions:
                     continue
                 seen.add(uri)
-                with Path(uri).open() as handle:
-                    for line in handle:
-                        row = json.loads(line)
-                        metadata = row.get("metadata") or {}
-                        if (row.get("source_id") != source_id or metadata.get("tenant_id") != tenant_id
-                                or (metadata.get("collector") or {}).get("source_id") != native_source):
-                            continue
-                        return SourceRecord.from_dict({
-                            **row, "source_type": "market", "status": "normalized",
-                            "title": source_id.removeprefix(f"collector:{native_source}:").rsplit(":", 1)[0],
-                            "trace_id": metadata.get("trace_id"), "created_at": metadata.get("ingest_time"),
-                            "metadata": {**metadata, "source_ingest_run_id": receipt.ingest_run_id,
-                                         "source_record_projection": "normalized_partition"},
-                        })
+                if ref.get("storage_mode") == "keyed":
+                    from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+                    dataset = str(ref.get("dataset") or parent_dir.parent.name)
+                    day = str(ref.get("date") or parent_dir.name.removeprefix("date="))
+                    decl = KEYED_DATASETS.get(dataset)
+                    if decl is None:
+                        raise FileNotFoundError(f"Unknown keyed dataset for partition ref: {dataset}")
+                    # parent_dir is <root>/keyed/<dataset>/date=<day>
+                    store = KeyedDatasetStore(parent_dir.parents[2], decl)
+                    manifest = store.read_manifest(day)
+                    if manifest is None:
+                        raise FileNotFoundError(f"Keyed partition manifest missing for {dataset} {day}")
+                    part_paths = store.committed_part_paths(manifest)
+                    if not part_paths:
+                        raise FileNotFoundError(f"Keyed partition manifest has no files for {dataset} {day}")
+                else:
+                    part_paths = [path]
+                for part_path in part_paths:
+                    opener = gzip.open if part_path.suffix == ".gz" else Path.open
+                    with opener(part_path, "rt", encoding="utf-8") as handle:
+                        for line in handle:
+                            row = json.loads(line)
+                            metadata = row.get("metadata") or {}
+                            if (row.get("source_id") != source_id or metadata.get("tenant_id") != tenant_id
+                                    or (metadata.get("collector") or {}).get("source_id") != native_source):
+                                continue
+                            return SourceRecord.from_dict({
+                                **row, "source_type": "market", "status": "normalized",
+                                "content_ref": row.get("content_ref") or str(metadata.get("raw_uri") or uri),
+                                "title": source_id.removeprefix(f"collector:{native_source}:").rsplit(":", 1)[0],
+                                "trace_id": metadata.get("trace_id"), "created_at": metadata.get("ingest_time"),
+                                "metadata": {**metadata, "source_ingest_run_id": receipt.ingest_run_id,
+                                             "source_record_projection": "normalized_partition"},
+                            })
         return None
 
     @staticmethod
