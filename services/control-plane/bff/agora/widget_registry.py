@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 # ── Widget registry ──────────────────────────────────────────────────────────
@@ -267,12 +268,23 @@ _SPECS_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."
 REGISTRY_RELEASE_FILES: Dict[str, str] = {
     "widget_registry.v1": os.path.join(_SPECS_DIR, "widget_registry.v1.json"),
     "widget_registry.v2": os.path.join(_SPECS_DIR, "widget_registry.v2.json"),
+    "widget_registry.v3": os.path.join(_SPECS_DIR, "widget_registry.v3.json"),
 }
+# Registry releases are immutable: each has its own schema; released bytes are never edited.
+REGISTRY_SCHEMA_KEY_BY_VERSION: Dict[str, str] = {
+    "widget_registry.v2": "registry_v2",
+    "widget_registry.v3": "registry_v3",
+}
+_REGISTRY_VERSION_RE = re.compile(r"^widget_registry\.v[1-9][0-9]*$")
+_REGISTRY_CHECKSUM_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS = "widget_registry.v2"
 _RELEASE_MANIFEST_PATH = os.path.join(_SPECS_DIR, "widget_registry.release.json")
 
 SUPPORTED_WIDGET_SPEC_VERSIONS = frozenset({"2.0", "2.1"})
 SUPPORTED_CHART_SPEC_VERSIONS = frozenset({"1.0", "2.0"})
+# Schema-published successors (validated via schema_errors; full semantic validators are consumer-owned).
+PUBLISHED_WIDGET_SPEC_VERSIONS = frozenset({"2.0", "2.1", "2.2"})
+PUBLISHED_CHART_SPEC_VERSIONS = frozenset({"1.0", "2.0", "2.1"})
 
 MAX_CHART_DEPTH = 4
 MAX_CHART_LEAVES = 8
@@ -282,6 +294,12 @@ _SCHEMA_FILES = {
     "chart_v2": os.path.join(_SPECS_DIR, "v3_1", "chart_spec_v2.schema.json"),
     "widget_v2_1": os.path.join(_SPECS_DIR, "v3_1", "widget_spec_v2_1.schema.json"),
     "registry_v2": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v2.schema.json"),
+    "registry_v3": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v3.schema.json"),
+    "chart_v2_1": os.path.join(_SPECS_DIR, "v3_1", "chart_spec_v2_1.schema.json"),
+    "widget_v2_2": os.path.join(_SPECS_DIR, "v3_1", "widget_spec_v2_2.schema.json"),
+    "data_v2": os.path.join(_SPECS_DIR, "v3_1", "data_v2.schema.json"),
+    "plugin_v1": os.path.join(_SPECS_DIR, "v3_1", "plugin_v1.schema.json"),
+    "library_v1_1": os.path.join(_SPECS_DIR, "v3_1", "agora_library_v1_1.schema.json"),
 }
 
 
@@ -309,6 +327,30 @@ def load_registry(version: str) -> Tuple[Dict[str, Any], str]:
     return entries, "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+class RegistryPinError(Exception):
+    """A (registry_version, registry_checksum) pin did not resolve to exact released bytes."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def resolve_registry_pin(version: Any, checksum: Any) -> Tuple[Dict[str, Any], str]:
+    """Resolve a prefixed exact-byte pin against the supported release manifest.
+
+    Re-validates canonical ``sha256:`` + SHA-256(exact released file bytes) for any
+    retained release (v1/v2/v3). Unknown versions never fall back to latest.
+    """
+    if not isinstance(version, str) or not _REGISTRY_VERSION_RE.match(version) or version not in REGISTRY_RELEASE_FILES:
+        raise RegistryPinError("REGISTRY_VERSION_UNSUPPORTED", f"unsupported registry_version {version!r}")
+    if not isinstance(checksum, str) or not _REGISTRY_CHECKSUM_RE.match(checksum):
+        raise RegistryPinError("REGISTRY_CHECKSUM_MALFORMED", "registry_checksum must match ^sha256:[a-f0-9]{64}$")
+    entries, actual = load_registry(version)
+    if actual != checksum:
+        raise RegistryPinError("REGISTRY_CHECKSUM_MISMATCH", f"{version} pin {checksum} != released bytes {actual}")
+    return entries, actual
+
+
 _schema_cache: Dict[str, Any] = {}
 
 
@@ -327,26 +369,41 @@ def _rewrite_refs(node: Any, mapping) -> Any:
     return node
 
 
+_BUNDLE_REFS = {
+    "widget_v2_1": {"chart_spec_v2.schema.json": "chart_v2"},
+    "widget_v2_2": {"chart_spec_v2_1.schema.json": "chart_v2_1", "data_v2.schema.json": "data_v2"},
+}
+
+
 def _bundled_schema(key: str) -> dict:
     """Return a self-contained schema (cross-file refs inlined) so validation
     does not depend on any jsonschema ref-resolver implementation."""
     root = _schema(key)
-    if key != "widget_v2_1":
+    refs = _BUNDLE_REFS.get(key)
+    if not refs:
         return root
-    chart = _schema("chart_v2")
-    chart_defs = {f"chart_{k}": _rewrite_refs(v, lambda r: "#/definitions/chart_" + r.split("/")[-1]) for k, v in chart["definitions"].items()}
-    chart_root = {k: v for k, v in chart.items() if k not in ("definitions", "$id", "$schema")}
-    chart_defs["chart_root"] = _rewrite_refs(chart_root, lambda r: "#/definitions/chart_" + r.split("/")[-1])
+    extra_defs: Dict[str, Any] = {}
+    mapping_prefix: Dict[str, str] = {}
+    for fname, skey in refs.items():
+        sub = _schema(skey)
+        pre = skey + "__"
+        mapping_prefix[fname] = pre
+        local = lambda r, pre=pre: "#/definitions/" + pre + r.split("/")[-1]
+        for k, v in sub.get("definitions", {}).items():
+            extra_defs[pre + k] = _rewrite_refs(v, local)
+        sub_root = {k: v for k, v in sub.items() if k not in ("definitions", "$id", "$schema")}
+        extra_defs[pre + "root"] = _rewrite_refs(sub_root, local)
 
     def widget_map(r: str) -> str:
-        if r == "chart_spec_v2.schema.json":
-            return "#/definitions/chart_root"
-        if r.startswith("chart_spec_v2.schema.json#/definitions/"):
-            return "#/definitions/chart_" + r.split("/")[-1]
+        for fname, pre in mapping_prefix.items():
+            if r == fname:
+                return "#/definitions/" + pre + "root"
+            if r.startswith(fname + "#/definitions/"):
+                return "#/definitions/" + pre + r.split("/")[-1]
         return r
 
     out = _rewrite_refs(root, widget_map)
-    out["definitions"] = {**out["definitions"], **chart_defs}
+    out["definitions"] = {**out.get("definitions", {}), **extra_defs}
     return out
 
 
@@ -692,26 +749,29 @@ def check_registry_drift() -> List[str]:
     if manifest != build_release_manifest():
         problems.append("widget_registry.release.json differs from regenerated manifest (checksum drift)")
     v1, _ = load_registry("widget_registry.v1")
-    v2, _ = load_registry("widget_registry.v2")
-    for wt in v1:
-        if wt not in v2:
-            problems.append(f"v2 drops v1 widget_type '{wt}'")
-    with open(REGISTRY_RELEASE_FILES["widget_registry.v2"]) as f:
-        raw = json.load(f)
-    if len(v2) != len(raw["entries"]):
-        problems.append("duplicate widget_type in v2")
-    for wt, e in v2.items():
-        if e.get("status") != (e.get("release") or {}).get("state"):
-            problems.append(f"{wt}: status != release.state")
-    for e in raw["entries"]:
-        wt = e.get("widget_type")
-        has_plugin = "plugin" in e
-        if (e.get("renderer") == "plugin") != has_plugin:
-            problems.append(f"{wt}: plugin descriptor required iff renderer == 'plugin'")
-        if has_plugin and e["plugin"].get("accepts_chart_spec") is False and e.get("allowed_chart_kinds"):
-            problems.append(f"{wt}: allowed_chart_kinds must be empty for plugin without accepts_chart_spec")
-        if e.get("phase") not in _V1_PHASES:
-            problems.append(f"{wt}: phase '{e.get('phase')}' not in v1 enum")
-    errs = _schema_errors("registry_v2", raw)
-    problems.extend(f"registry schema: {e['path']}: {e['message']}" for e in errs)
+    prev: Dict[str, Any] = v1
+    for ver, schema_key in REGISTRY_SCHEMA_KEY_BY_VERSION.items():
+        cur, _ = load_registry(ver)
+        with open(REGISTRY_RELEASE_FILES[ver]) as f:
+            raw = json.load(f)
+        for wt in prev:
+            if wt not in cur:
+                problems.append(f"{ver} drops predecessor widget_type '{wt}'")
+        if len(cur) != len(raw["entries"]):
+            problems.append(f"duplicate widget_type in {ver}")
+        for wt, e in cur.items():
+            if e.get("status") != (e.get("release") or {}).get("state"):
+                problems.append(f"{ver} {wt}: status != release.state")
+        for e in raw["entries"]:
+            wt = e.get("widget_type")
+            has_plugin = "plugin" in e
+            if (e.get("renderer") == "plugin") != has_plugin:
+                problems.append(f"{ver} {wt}: plugin descriptor required iff renderer == 'plugin'")
+            if has_plugin and e["plugin"].get("accepts_chart_spec") is False and e.get("allowed_chart_kinds"):
+                problems.append(f"{ver} {wt}: allowed_chart_kinds must be empty for plugin without accepts_chart_spec")
+            if e.get("phase") not in _V1_PHASES:
+                problems.append(f"{ver} {wt}: phase '{e.get('phase')}' not in v1 enum")
+        errs = _schema_errors(schema_key, raw)
+        problems.extend(f"{ver} registry schema: {e['path']}: {e['message']}" for e in errs)
+        prev = cur
     return problems
