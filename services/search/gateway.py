@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
@@ -11,6 +13,7 @@ from typing import Any, Mapping, Sequence
 from services.knowledge.evidence.repository import InMemoryEvidenceRepository
 
 from .filters import (
+    CitationResolutionRequest,
     SearchAccessContext,
     SearchCapabilityUnavailableError,
     SearchFilters,
@@ -72,6 +75,8 @@ class GovernedSearchResponse:
     rejected_by_reason: Mapping[str, int] = field(default_factory=dict)
     capabilities: Mapping[str, Any] = field(default_factory=dict)
     fingerprints: Mapping[str, Any] = field(default_factory=dict)
+    results_incomplete: bool = False
+    incomplete_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,12 +89,63 @@ class GovernedSearchResponse:
             "filters_applied": dict(self.filters_applied),
             "capabilities": dict(self.capabilities),
             "fingerprints": dict(self.fingerprints),
+            "results_incomplete": bool(self.results_incomplete),
+            "incomplete_reason": self.incomplete_reason,
             "created_at": self.created_at,
         }
 
 
+@dataclass(frozen=True)
+class CitationResolutionResult:
+    request_id: str
+    trace_id: str
+    knowledge_object_id: str
+    evidence_bundle_id: str
+    eligible: bool
+    reason: str | None
+    source_type: str | None
+    shared_visibility: bool
+    checked_at: str
+    schema_version: str = "governed_search_citation_resolution.v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "request_id": self.request_id,
+            "trace_id": self.trace_id,
+            "knowledge_object_id": self.knowledge_object_id,
+            "evidence_bundle_id": self.evidence_bundle_id,
+            "eligible": bool(self.eligible),
+            "reason": self.reason,
+            "source_type": self.source_type,
+            "shared_visibility": bool(self.shared_visibility),
+            "checked_at": self.checked_at,
+        }
+
+
+_SHARED_CITATION_DISCLOSED_REASONS = frozenset({"test_origin", "source_type", "missing_citation"})
+
+
+def _backend_supports_exclude_ids(backend: Any) -> bool:
+    target = getattr(backend, "_inner", backend)
+    search_fn = getattr(target, "search", None)
+    if search_fn is None:
+        return False
+    try:
+        params = inspect.signature(search_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "exclude_ids" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class SearchGateway:
     """Applies pre-retrieval ACL/license/time filters before ranking evidence-backed objects."""
+
+    _MAX_BACKEND_REFILL_ROUNDS = 8
+    _MAX_BACKEND_EXCLUDED_IDS = 512
+    _BACKEND_REFILL_TIME_BUDGET_SECONDS = 5.0
 
     def __init__(
         self,
@@ -144,6 +200,85 @@ class SearchGateway:
             },
         }
 
+    def resolve_citation(
+        self,
+        request: CitationResolutionRequest,
+        context: SearchAccessContext,
+    ) -> CitationResolutionResult:
+        """Exact per-tenant point-read verification of one stored citation.
+
+        Uses at most three indexed point reads (KnowledgeObject, EvidenceItem,
+        EvidenceBundle), never scans/ranks corpora, never emits snapshots or
+        query logs, and collapses unauthorized/private/foreign/missing states
+        into ``citation_not_accessible`` to avoid leaking private existence.
+        """
+        now = datetime.now(timezone.utc)
+        checked_at = _now_iso()
+        filters: SearchFilters = (
+            request.filters
+            if isinstance(request.filters, SearchFilters)
+            else SearchFilters.from_dict(request.filters)
+        )
+
+        def _ineligible(reason: str) -> CitationResolutionResult:
+            return CitationResolutionResult(
+                request_id=request.request_id,
+                trace_id=request.trace_id,
+                knowledge_object_id=request.knowledge_object_id,
+                evidence_bundle_id=request.evidence_bundle_id,
+                eligible=False,
+                reason=reason,
+                source_type=None,
+                shared_visibility=bool(request.shared_visibility_only),
+                checked_at=checked_at,
+            )
+
+        ko = self.repository.get_knowledge_object(request.knowledge_object_id, tenant_id=context.tenant_id)
+        if ko is None or ko.knowledge_object_id != request.knowledge_object_id or ko.tenant_id != context.tenant_id:
+            return _ineligible("citation_not_accessible")
+
+        evidence_item = self.repository.get_evidence_item(ko.evidence_item_id, tenant_id=context.tenant_id)
+        bundle = self.repository.get_bundle(ko.evidence_bundle_id, tenant_id=context.tenant_id)
+        if (
+            evidence_item is None
+            or bundle is None
+            or evidence_item.evidence_item_id != ko.evidence_item_id
+            or bundle.evidence_bundle_id != ko.evidence_bundle_id
+            or evidence_item.tenant_id != context.tenant_id
+            or bundle.tenant_id != context.tenant_id
+        ):
+            return _ineligible("citation_not_accessible")
+
+        allowed, reason = context.permits(
+            ko,
+            evidence_item=evidence_item,
+            bundle=bundle,
+            filters=filters,
+            now=now,
+            require_citations=request.require_citations,
+            require_shared_visibility=request.shared_visibility_only,
+            purpose=request.purpose,
+        )
+        if not allowed:
+            if reason in _SHARED_CITATION_DISCLOSED_REASONS:
+                return _ineligible(reason)
+            return _ineligible("citation_not_accessible")
+
+        if ko.evidence_bundle_id != request.evidence_bundle_id or bundle.evidence_bundle_id != request.evidence_bundle_id:
+            return _ineligible("bundle_mismatch")
+
+        return CitationResolutionResult(
+            request_id=request.request_id,
+            trace_id=request.trace_id,
+            knowledge_object_id=ko.knowledge_object_id,
+            evidence_bundle_id=bundle.evidence_bundle_id,
+            eligible=True,
+            reason=None,
+            source_type=ko.source_type,
+            shared_visibility=bool(request.shared_visibility_only),
+            checked_at=checked_at,
+        )
+
     def search(self, request: SearchRequest, context: SearchAccessContext) -> GovernedSearchResponse:
         now = datetime.now(timezone.utc)
         created_at = _now_iso()
@@ -162,14 +297,6 @@ class SearchGateway:
 
         mode = request.retrieval_mode
         if self.retrieval_backend is not None and mode in ("keyword", "full_text", "semantic", "hybrid"):
-            hits = self.retrieval_backend.search(
-                query=request.query,
-                context=context,
-                filters=filters,
-                top_k=request.top_k,
-                mode=mode,
-                record_kind="knowledge_object",
-            )
             filters_applied = {
                 **dict(request.filters_applied),
                 "source_types": list(filters.source_types),
@@ -195,39 +322,138 @@ class SearchGateway:
                 filters_applied["strategy_id"] = filters.strategy_id
 
             query_fp = hashlib.sha256(f"{request.query}:{mode}:{sorted(filters_applied.items())}".encode("utf-8")).hexdigest()[:16]
-            ranker_ver = hits[0].ranker_version if hits else f"postgres-{mode}-v1"
 
-            results: list[RetrievalResult] = []
-            backend_rejected = 0
+            supports_exclude_ids = _backend_supports_exclude_ids(self.retrieval_backend)
+            rejected_ids: set[str] = set()
             backend_rejected_by_reason: dict[str, int] = {}
-            for hit in hits:
-                ko = self.repository.get_knowledge_object(hit.id, tenant_id=context.tenant_id)
+            validated_cache: dict[str, tuple[bool, str | None, tuple[Any, Any, Any] | None]] = {}
+            refill_deadline = time.monotonic() + self._BACKEND_REFILL_TIME_BUDGET_SECONDS
+
+            def _validate_hit(hit_id: str) -> tuple[bool, str | None, tuple[Any, Any, Any] | None]:
+                cached = validated_cache.get(hit_id)
+                if cached is not None:
+                    return cached
+                ko = self.repository.get_knowledge_object(hit_id, tenant_id=context.tenant_id)
                 if ko is None:
-                    backend_rejected += 1
-                    backend_rejected_by_reason["missing_owner"] = backend_rejected_by_reason.get("missing_owner", 0) + 1
-                    continue
+                    outcome: tuple[bool, str | None, tuple[Any, Any, Any] | None] = (False, "missing_owner", None)
+                else:
+                    evidence_item = self.repository.get_evidence_item(ko.evidence_item_id, tenant_id=ko.tenant_id)
+                    bundle = self.repository.get_bundle(ko.evidence_bundle_id, tenant_id=ko.tenant_id)
+                    if evidence_item is None or bundle is None:
+                        outcome = (False, "missing_evidence", None)
+                    else:
+                        allowed, reason = context.permits(
+                            ko,
+                            evidence_item=evidence_item,
+                            bundle=bundle,
+                            filters=filters,
+                            now=now,
+                            require_citations=request.require_citations,
+                            purpose=request.purpose,
+                        )
+                        outcome = (
+                            (True, None, (ko, evidence_item, bundle))
+                            if allowed
+                            else (False, reason or "access_scope", None)
+                        )
+                validated_cache[hit_id] = outcome
+                return outcome
 
-                evidence_item = self.repository.get_evidence_item(ko.evidence_item_id, tenant_id=ko.tenant_id)
-                bundle = self.repository.get_bundle(ko.evidence_bundle_id, tenant_id=ko.tenant_id)
-                if evidence_item is None or bundle is None:
-                    backend_rejected += 1
-                    backend_rejected_by_reason["missing_evidence"] = backend_rejected_by_reason.get("missing_evidence", 0) + 1
-                    continue
+            accepted_pairs: list[tuple[Any, Any, Any, Any]] = []
+            ranker_ver = f"postgres-{mode}-v1"
+            fetch_k = request.top_k
+            discovery_step = 0
+            results_incomplete = False
+            incomplete_reason: str | None = None
 
-                allowed, reason = context.permits(
-                    ko,
-                    evidence_item=evidence_item,
-                    bundle=bundle,
-                    filters=filters,
-                    now=now,
-                    require_citations=request.require_citations,
-                )
-                if not allowed:
-                    backend_rejected += 1
-                    r_key = reason or "access_scope"
-                    backend_rejected_by_reason[r_key] = backend_rejected_by_reason.get(r_key, 0) + 1
-                    continue
+            for round_idx in range(self._MAX_BACKEND_REFILL_ROUNDS + 1):
+                search_kwargs: dict[str, Any] = {
+                    "query": request.query,
+                    "context": context,
+                    "filters": filters,
+                    "top_k": fetch_k,
+                    "mode": mode,
+                    "record_kind": "knowledge_object",
+                }
+                if supports_exclude_ids and rejected_ids:
+                    search_kwargs["exclude_ids"] = sorted(rejected_ids)
 
+                hits = self.retrieval_backend.search(**search_kwargs)
+                if hits:
+                    ranker_ver = hits[0].ranker_version
+
+                round_accepted: list[tuple[Any, Any, Any, Any]] = []
+                round_new_rejections = 0
+                round_hit_deadline = False
+                for hit_idx, hit in enumerate(hits):
+                    if hit_idx > 0 and time.monotonic() >= refill_deadline:
+                        round_hit_deadline = True
+                        break
+                    allowed, reason, records = _validate_hit(hit.id)
+                    if not allowed:
+                        if hit.id not in rejected_ids:
+                            rejected_ids.add(hit.id)
+                            r_key = reason or "access_scope"
+                            backend_rejected_by_reason[r_key] = backend_rejected_by_reason.get(r_key, 0) + 1
+                            round_new_rejections += 1
+                        continue
+                    assert records is not None
+                    ko, evidence_item, bundle = records
+                    round_accepted.append((hit, ko, evidence_item, bundle))
+                    if len(round_accepted) >= request.top_k:
+                        break
+
+                if not round_hit_deadline or len(round_accepted) >= len(accepted_pairs):
+                    accepted_pairs = round_accepted
+                exhausted = (not round_hit_deadline) and (len(hits) < fetch_k)
+
+                if round_hit_deadline:
+                    if len(accepted_pairs) < request.top_k:
+                        results_incomplete = True
+                        incomplete_reason = "refill_time_budget_exceeded"
+                    break
+                if not supports_exclude_ids:
+                    break
+                if round_new_rejections == 0:
+                    if (
+                        mode == "hybrid"
+                        and fetch_k != request.top_k
+                        and max(60, fetch_k * 5) != max(60, request.top_k * 5)
+                        and accepted_pairs
+                        and round_idx < self._MAX_BACKEND_REFILL_ROUNDS
+                        and len(rejected_ids) < self._MAX_BACKEND_EXCLUDED_IDS
+                        and time.monotonic() < refill_deadline
+                    ):
+                        fetch_k = request.top_k
+                        continue
+                    break
+                if not accepted_pairs and exhausted:
+                    break
+                if time.monotonic() >= refill_deadline:
+                    if not exhausted and len(accepted_pairs) < request.top_k:
+                        results_incomplete = True
+                        incomplete_reason = "refill_time_budget_exceeded"
+                    break
+                if len(rejected_ids) >= self._MAX_BACKEND_EXCLUDED_IDS:
+                    if not exhausted and len(accepted_pairs) < request.top_k:
+                        results_incomplete = True
+                        incomplete_reason = "refill_excluded_id_cap_reached"
+                    break
+                if round_idx >= self._MAX_BACKEND_REFILL_ROUNDS:
+                    if not exhausted and len(accepted_pairs) < request.top_k:
+                        results_incomplete = True
+                        incomplete_reason = "refill_round_limit_reached"
+                    break
+
+                if len(accepted_pairs) >= request.top_k or exhausted:
+                    fetch_k = request.top_k
+                else:
+                    discovery_step += 1
+                    fetch_k = min(100, max(request.top_k, 12 * (2 ** (discovery_step - 1))))
+
+            backend_rejected = len(rejected_ids)
+            results: list[RetrievalResult] = []
+            for hit, ko, evidence_item, bundle in accepted_pairs[: request.top_k]:
                 results.append(
                     RetrievalResult(
                         result_id=ko.knowledge_object_id,
@@ -267,6 +493,8 @@ class SearchGateway:
                     "query_fingerprint": query_fp,
                     "ranker_fingerprint": ranker_ver,
                 },
+                results_incomplete=results_incomplete,
+                incomplete_reason=incomplete_reason,
                 created_at=created_at,
             )
             if self.index_store is not None:
@@ -309,6 +537,7 @@ class SearchGateway:
                 filters=filters,
                 now=now,
                 require_citations=request.require_citations,
+                purpose=request.purpose,
             )
             if not allowed:
                 rejected += 1

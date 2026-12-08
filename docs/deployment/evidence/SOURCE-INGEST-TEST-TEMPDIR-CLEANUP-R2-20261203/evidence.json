@@ -1,0 +1,197 @@
+{
+  "task_id": "SOURCE-INGEST-TEST-TEMPDIR-CLEANUP-R2-20261203",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "scope": "Test-fixture cleanup ordering, regression coverage, RC1 WP1.4 register update, and evidence manifest only. No production source files changed.",
+  "related_work": {
+    "original_task_id": "SOURCE-INGEST-TEST-TEMPDIR-CLEANUP-20261115",
+    "original_pr": "https://github.com/ajoe734/pantheon/pull/7421",
+    "original_merge_commit": "129a7fd59c1b39adee7d95bd104a6d24779e2d6f",
+    "register_class": "RC1 WP1.4 required checks"
+  },
+  "ci_incident": {
+    "workflow_run_url": "https://github.com/ajoe734/pantheon/actions/runs/47162102314",
+    "job_url": "https://github.com/ajoe734/pantheon/actions/runs/47162102314/job/144491048342",
+    "job_name": "Smoke acceptance",
+    "head_sha": "8f3739ce9187626b6a3bd468adbfc8a716e226a7",
+    "observed_at_utc": "2026-12-03T19:15:21Z",
+    "ci_job_log_sha256": "39f5f6854436c8f5997c5c87934ec41aeaf20d190c5a5963acd6949ac6b6189c",
+    "shard_summary": "shard 1 (exit 1, 623s): 1 failed, 855 passed, 15 warnings in 622.59s",
+    "failed_test": "services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py::test_client_fixture_removes_its_tempdir[test_passes]",
+    "failure_message": "AssertionError: fixture left temp directories behind: ['source_ingest_scheduled_l7898w1d']"
+  },
+  "root_cause": {
+    "summary": "After #7421 merged (2026-11-16), commit 7510d802e (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201) added a deferred background SQLite integrity check thread (distillation-queue-quick-check) started at the end of SourceIngestionRuntime.__init__ (services/source_ingestion/runtime.py:1097-1099). The client fixture in services/source_ingestion/tests/test_scheduled_connector.py did not quiesce runtime background threads before shutil.rmtree(tempdir, ignore_errors=True), also executed a redundant importlib.reload(module) that created an orphaned second runtime and thread pair, and started its try/finally block only after mkdtemp, os.environ mutation, and module import.",
+    "exact_failure_mechanism": [
+      "1. SourceIngestionRuntime.__init__ spawns two daemon threads targeting tempdir: snapshot-universe-sweep (runtime.py:1022) and distillation-queue-quick-check (runtime.py:1099, calling DistillationJobQueue._connect -> sqlite3.connect(tempdir/distillation_job_queue.sqlite3)).",
+      "2. client() called sys.modules.pop('services.source_ingestion.main', None), importlib.import_module(...), and then immediately importlib.reload(module), constructing two SourceIngestionRuntime instances (four daemon threads) and discarding the reference to the first runtime.",
+      "3. In test_passes (which only runs assert tempdir.is_dir()), teardown enters shutil.rmtree(tempdir, ignore_errors=True) immediately after create_app() returns. Under 4-shard CI load, distillation-queue-quick-check can still be running sqlite3.connect(tempdir/distillation_job_queue.sqlite3) during shutil.rmtree(), recreating distillation_job_queue.sqlite3 inside tempdir after rmtree unlinks it.",
+      "4. os.rmdir(tempdir) then raises OSError(ENOTEMPTY), which ignore_errors=True silently swallows. The inner pytest run still exits 0 while leaving source_ingest_scheduled_<rand> on disk, tripping the outer leftover-directory assertion.",
+      "5. Separately, because try: started after mkdtemp/os.environ/import_module, any setup exception or interruption leaked both tempdir and mutated os.environ keys."
+    ]
+  },
+  "before_fix_reproduction": {
+    "method": "Executed isolated subprocess probes against the exact HEAD client() fixture (base commit c0eb62fa6492de0881aa25644099d87600f94ece) without modifying repository files.",
+    "thread_audit_on_head": {
+      "threads_started_during_client_setup": [
+        "snapshot-universe-sweep (runtime #1)",
+        "distillation-queue-quick-check (runtime #1)",
+        "snapshot-universe-sweep (runtime #2 from redundant reload)",
+        "distillation-queue-quick-check (runtime #2 from redundant reload)"
+      ],
+      "threads_still_alive_after_setup": [
+        "snapshot-universe-sweep (runtime #1)",
+        "snapshot-universe-sweep (runtime #2)"
+      ]
+    },
+    "deterministic_probes": [
+      {
+        "case": "delayed_distillation_integrity_check_racing_rmtree",
+        "exit_code": 0,
+        "leftover_dirs": {
+          "source_ingest_scheduled_1hq99vrz": [
+            "distillation_job_queue.sqlite3"
+          ]
+        },
+        "matches_ci_symptom": true
+      },
+      {
+        "case": "setup_interruption_after_create_runtime",
+        "exit_code": 1,
+        "leftover_dirs_count": 1,
+        "env_restored": false
+      },
+      {
+        "case": "rmtree_failure_swallowed_by_ignore_errors",
+        "exit_code": 0,
+        "leftover_dirs_count": 1
+      }
+    ]
+  },
+  "fix": {
+    "files_changed": [
+      "services/source_ingestion/tests/test_scheduled_connector.py",
+      "services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py",
+      "docs/operations/problem-register.md",
+      "docs/deployment/evidence/SOURCE-INGEST-TEST-TEMPDIR-CLEANUP-R2-20261203/evidence.json"
+    ],
+    "summary": [
+      "Removed redundant importlib.reload(module) from client() setup after sys.modules.pop + importlib.import_module.",
+      "Moved os.environ mutations, module import, and TestClient construction inside try/finally immediately after mkdtemp and env_backup so setup failures and interruptions always run cleanup and restore os.environ.",
+      "In client() teardown: close TestClient, stop snapshot_universe background sweeps and unregister their atexit callback, join distillation_job_queue._integrity_thread, drain latest_market_snapshot_store._export_lock, close evidence_repository if supported, clear tempdir-scoped global references, and quiesce any remaining tempdir-owned daemon threads (covering partial-init interruptions and in-test reloads).",
+      "Removed ignore_errors=True from shutil.rmtree(tempdir_path) and surfaced any unstopped-thread or rmtree teardown failures as explicit teardown errors while guaranteeing env_backup restoration in an inner finally block.",
+      "Retained the original parametrized test_client_fixture_removes_its_tempdir[test_passes, test_fails] leftover-directory assertions and added deterministic regressions for delayed integrity-check quiescence (with in-test reload), setup interruption after runtime init, and observable rmtree teardown failure.",
+      "Follow-up for P2 review reopen at b55921987: replaced the pre-setup wall-clock release timer in test_client_fixture_quiesces_delayed_integrity_check_before_rmtree with per-thread entry/release synchronization. Both the initial and reloaded distillation-queue-quick-check threads are proven blocked in DistillationJobQueue._connect with release unset at teardown entry, each is released only after teardown blocks in Thread.join for that thread, and event ordering proves both complete before shutil.rmtree.",
+      "Follow-up for P2 delivery admission reopen at c5d429c8f: merged current origin/dev (7b9afe15eb442e26aef1bca2a3f8a05a1cade581, including PR #8390 10269d20b) and consolidated the conflicting RC1 WP1.4 incident row in docs/operations/problem-register.md into one row retaining dev Root 47182018543 / release 8090f7594 impact evidence (f4c32790), class owner cb4f6795 diagnosis, deterministic reproduction, residual owners, and this evidence link; services/source_ingestion/ is byte-identical to c5d429c8f5dca97c176057e41dc0719d52d4fe89."
+    ]
+  },
+  "regression_mutation_verification": {
+    "target_test": "services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py::test_client_fixture_quiesces_delayed_integrity_check_before_rmtree",
+    "probes": [
+      {
+        "case": "baseline_unmodified",
+        "outer_passed": true,
+        "inner_rc": 0,
+        "summary": "2 passed, 1 warning in 2.28s"
+      },
+      {
+        "case": "disable_join_all_distillation_quick_check",
+        "outer_passed": false,
+        "inner_rc": 1,
+        "summary": "failed when Thread.join was a no-op for all distillation-queue-quick-check threads"
+      },
+      {
+        "case": "disable_join_initial_worker_only",
+        "outer_passed": false,
+        "inner_rc": 1,
+        "summary": "1 failed, 1 passed, 1 warning, 1 error in 2.22s"
+      },
+      {
+        "case": "disable_join_reloaded_worker_only",
+        "outer_passed": false,
+        "inner_rc": 1,
+        "summary": "1 failed, 1 passed, 1 warning, 1 error in 2.28s"
+      },
+      {
+        "case": "skip_teardown_integrity_join_calls_without_fixture_error",
+        "outer_passed": false,
+        "inner_rc": 1,
+        "summary": "FAILED ::test_verify_teardown_ordering (1 failed, 1 passed, 1 warning in 2.24s)"
+      }
+    ]
+  },
+  "validation": {
+    "python": "/tmp/pantheon-worker-worktrees/pantheon/source-ingest-test-tempdir-cleanup-r2-20261203/.venv-pantheon/bin/python3",
+    "batches": [
+      {
+        "name": "focused_tempdir_cleanup_guard",
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py",
+        "exit_code": 0,
+        "summary": "5 passed in 15.56s"
+      },
+      {
+        "name": "cleanup_guard_3x_consecutive_isolated_tmpdir",
+        "command": "3 consecutive runs of TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -v services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py",
+        "exit_code": 0,
+        "summary": "Run 1: 5 passed (13.76s); Run 2: 5 passed (13.97s); Run 3: 5 passed (14.21s)",
+        "leftover_source_ingest_scheduled_dirs": 0
+      },
+      {
+        "name": "batch1_cleanup_scheduled_and_docs_guard_isolated_tmpdir",
+        "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py services/source_ingestion/tests/test_scheduled_connector.py scripts/test_ci_docs_only_change.py",
+        "exit_code": 0,
+        "summary": "130 passed, 1 skipped, 1 warning in 167.82s",
+        "leftover_source_ingest_scheduled_dirs": 0
+      },
+      {
+        "name": "batch2_importing_modules_early_fetch_provenance_held_steady_isolated_tmpdir",
+        "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_market_early_fetch_pit.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_held_symbols_live.py services/source_ingestion/tests/test_steady_tick_overhead.py",
+        "exit_code": 0,
+        "summary": "33 passed, 3 skipped, 1 warning in 76.70s",
+        "leftover_source_ingest_scheduled_dirs": 0
+      },
+      {
+        "name": "batch3_importing_modules_progress_throughput_controller_isolated_tmpdir",
+        "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_newest_session_progress.py services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py services/source_ingestion/tests/test_controller_worker.py",
+        "exit_code": 0,
+        "summary": "251 passed, 1 warning in 127.99s",
+        "leftover_source_ingest_scheduled_dirs": 0
+      },
+      {
+        "name": "post_dev_merge_cleanup_and_docs_guard_isolated_tmpdir",
+        "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -v services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py scripts/test_ci_docs_only_change.py",
+        "exit_code": 0,
+        "summary": "46 passed in 18.30s (services/source_ingestion/ byte-identical to c5d429c8f)",
+        "leftover_source_ingest_scheduled_dirs": 0
+      }
+    ],
+    "hygiene_checks": {
+      "git_diff_check": "exit 0",
+      "production_files_changed": 0
+    }
+  },
+  "runtime_budget": {
+    "hosted_cadence": "none; test-only fixture scratch",
+    "hosted_size_bytes": 0,
+    "hosted_count": 0,
+    "hosted_growth_per_day_bytes": 0,
+    "hosted_cap_bytes": 0,
+    "hosted_cleanup": "not applicable; no hosted writer, table, queue, or recurring job added",
+    "test_scratch": "Fixture-owned mkdtemp directory source_ingest_scheduled_* under TMPDIR; quiesced and removed unconditionally via shutil.rmtree in client() finally on pass, failure, and setup interruption (0 leftovers verified across all batches)."
+  },
+  "residual_findings": [
+    {
+      "owner": "market-data coordinator (cb4f6795)",
+      "class": "RC1 WP1.4 required checks / source-ingest lifecycle",
+      "finding": "SourceIngestionRuntime starts two daemon threads (snapshot-universe-sweep and distillation-queue-quick-check) during __init__ but exposes no runtime.close() or FastAPI lifespan shutdown hook (only atexit for snapshot_universe, none for distillation_job_queue._integrity_thread). Sibling test fixtures in services/source_ingestion/test_service.py, services/source_ingestion/test_src001_source_record_contract.py, and services/source_ingestion/tests/test_market_data_foundation.py also use mkdtemp with double import_module/reload without quiescing background threads.",
+      "disposition": "Recorded in docs/operations/problem-register.md under the RC1 WP1.4 required-check row for market-data owner follow-through; outside this test-only fixture repair scope."
+    },
+    {
+      "owner": "collector / deploy build-input inventory owner",
+      "class": "RC1 WP1.4 required checks",
+      "finding": "Pre-existing dev baseline failure observed in scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory for deploy/collector/collector_stack/backfill.py:85 (identical to CI run 47162102314 Smoke acceptance); unrelated to this task.",
+      "disposition": "Not introduced by this PR; reported in handoff for existing build-input inventory tracking."
+    }
+  ],
+  "delivery_state": "pr_pending_review_and_ci"
+}

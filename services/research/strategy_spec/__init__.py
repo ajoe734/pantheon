@@ -39,6 +39,8 @@ from .workshop_projection import (
     select_version,
 )
 from .models import (
+    ApprovedStrategySpecProof,
+    ApprovedStrategySpecVerificationError,
     CodeRef,
     DataDependency,
     EvidenceRef,
@@ -56,9 +58,11 @@ from .models import (
     StrategySpec,
     StrategySpecValidationError,
     load_strategy_spec_schema,
+    strategy_spec_checksum,
     strategy_spec_schema_path,
     validate_strategy_spec,
     validate_strategy_spec_payload,
+    verify_approved_immutable_strategy_spec,
 )
 from .lineage import (
     StrategySpecLineageError,
@@ -109,6 +113,8 @@ __all__ = [
     "latest_version",
     "select_version",
     # models / lineage / normalizer
+    "ApprovedStrategySpecProof",
+    "ApprovedStrategySpecVerificationError",
     "CodeRef",
     "DataDependency",
     "EvidenceRef",
@@ -133,7 +139,9 @@ __all__ = [
     "attach_lineage_refs_to_strategy_spec_payload",
     "build_strategy_spec_lineage_refs",
     "load_strategy_spec_schema",
+    "strategy_spec_checksum",
     "strategy_spec_schema_path",
     "validate_strategy_spec",
     "validate_strategy_spec_payload",
+    "verify_approved_immutable_strategy_spec",
 ]

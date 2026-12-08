@@ -1,0 +1,394 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "DISTILLATION-ELIGIBLE-SOURCES-NO-FULL-RESCAN-20261201",
+  "recorded_at": "2026-12-02T12:48:00+00:00",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "delivery": {
+    "source": "ready_for_independent_review",
+    "deployed": false,
+    "accepted": false,
+    "note": "This is local source evidence. No hosted release or 24h acceptance is claimed."
+  },
+  "root_cause": "RC2 discovery runtime-budget instance; finishes merged bounded evidence and exact outbox lookup work. No problem-register edit.",
+  "dev_sync_and_reader_guard": {
+    "original_owner": "Codex2 (reassigned to Antigravity after terminal_quota:codex2-1; production code, tests, benchmarks, runtime budget, residual findings and hosted probe unchanged)",
+    "synced_dev_sha": "4c18bfa081c63eff3dcdd2fe195409f6b98d9016",
+    "inventory_edit_needed": false,
+    "reason": "Synced current origin/dev (includes #8192 MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201 and #8233 CI-READER-AUDIT-SITE-FINGERPRINT-20261202). Under #8233 per-site fingerprinting, distillation_controller.py line 183 (path_reference docs/deployment/evidence) hashes to 9921030c79dd85dc9630e04495d8e3ca8112388936cbdafa68ed4cb7e3ee8e1e, matching the existing audited_non_reader row in build-input-inventory.json; pg_store.py has 0 sites. Shared inventory left untouched.",
+    "guard_validation": "timeout 180 .venv-pantheon/bin/python3 -m pytest -v scripts/test_auto_deploy_dev_pair.py -k \"test_repository_readers_are_covered_by_build_input_inventory or test_reader_guard_runs_unconditionally_on_every_pull_request or test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201\" --tb=short -> 3 passed, 244 deselected in 40.20s, exit 0.",
+    "focused_rerun": "Owned suite (test_postgres_store.py + tests/test_distillation_controller.py): 72 passed, 6 skipped, 2 warnings in 30.87s, exit 0 (no DSN supplied: 4 DB tests + 2 opt-in benchmarks skipped; original DB/capacity/scaling/EXPLAIN/probe runs preserved). Expanded pg_store suite (+test_pg_store_bootstrap_ddl.py +test_cold_start_construction_stages.py): 81 passed, 77 skipped, 3 warnings in 37.53s, exit 0.",
+    "checks": "storage_manifest exit 0 (passed=true, failures=[]); diff_budget exit 0; git diff --check origin/dev..HEAD exit 0; JSON and embedded probe compile check exit 0."
+  },
+  "design": {
+    "projection": "Every tick traverses physical append ids in 10,000-row read-only autocommit pages. CASE retains the existing tenant/status/collector eligibility predicate and hashes only eligible JSONB payloads. Only append_id and md5(payload::text), including null for ineligible rows, cross the client boundary.",
+    "planner_reason": "Filtering JSON eligibility before LIMIT underestimated cardinality and repeatedly sorted/spilled history. The physical append-id page instead uses the existing primary key. Materialized rows contain only ids/fingerprints, not full payloads.",
+    "payload_fetch": "Compare projection to per-config receipt memo; fetch unknown/changed append ids in groups <= SOURCE_BATCH_LIMIT (100), rechecking tenant/eligibility. Decode, digest and query receipts after the connection has closed.",
+    "cache_correctness": "Only positive durable version receipts are remembered immediately. Selected fingerprints remain pending until catch_up returns after admitting the whole <=100-source batch. Failure does not confirm pending entries, so retry cannot lose admission. Fetch fingerprints correspond to the payload actually decoded, including a concurrent revision after projection.",
+    "revision_and_order": "Comparison covers all append ids each tick, not just a high-water mark. A revision committed before its projection page is read is eligible that tick, including old append ids. Changes after that read appear next tick. Unknown sources are selected in append order; already admitted versions consume no admission budget.",
+    "eligibility_and_count": "Normalized, same tenant, excluding truthy market collector bundles, including existing missing-status and JSON truthiness semantics. eligible_source_count is the number of eligible fingerprints in the same paged projection; the separate COUNT(*) is removed. Count/selection are a per-page read-committed view, not one long repeatable-read snapshot.",
+    "transactions": "Each SELECT is an independent read-only autocommit statement with statement_timeout=4500ms and application_name=distillation-worker. No named cursor or transaction spans Python SourceRecord decoding, hashing, queue lookup or the next batch. Timeout fails the tick; it is not counted as success.",
+    "jsonl": "The existing tenant-scoped JSONL path and results are retained; the memo is not used there.",
+    "schema_changed": false
+  },
+  "runtime_budget": {
+    "cadence": "Unchanged SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS (default 60s sleep after a tick); task reports pre-change start-to-start about 150s including the ~73s scan. No new job or timer.",
+    "source_batch_limit": 100,
+    "projection_page_rows": 10000,
+    "growth_source_rows_per_day": 2700,
+    "persistent_state_added": [],
+    "cache": {
+      "kind": "process-local append_id -> 32-character fingerprint, plus <=100 pending entries",
+      "scope": "One controller configuration/queue; reset on database/table/tenant change or restart",
+      "max_entries": 1000000,
+      "at_53597_rows_bytes": 8034825,
+      "at_535970_rows_bytes": 75104570,
+      "growth_bytes_per_day_approx_excluding_dict_resize": 294300,
+      "cap_bytes_approx": 150000000,
+      "cap_behavior": "Further entries are not memoized; durable receipt checks continue, never drop sources. At the current inflow the cap is roughly 350 days away. Beyond it CPU benefits diminish; this is an explicit capacity limit.",
+      "cleanup": "Remove no-longer-eligible/deleted ids on every full projection; release the memo when the controller configuration/process exits.",
+      "measurement_method": "CPython sys.getsizeof(dict) plus sys.getsizeof for each integer key and fingerprint string; transient page/set/list allocations are additional, O(source history) with no retained payload history."
+    },
+    "steady_state_measurements": [
+      {
+        "cache_bytes": 8034825,
+        "cpu_seconds": 0.0714601319999999,
+        "failure": null,
+        "outcome": "success",
+        "rows": 53597,
+        "scale": 1,
+        "summary": {
+          "eligible_source_count": 53597,
+          "source_cached_count": 53597,
+          "source_changed_count": 0,
+          "source_longest_read_upper_seconds": 0.392766946926713,
+          "source_payloads_decoded": 0,
+          "source_read_limit": 100,
+          "source_read_seconds": 2.09031601191964,
+          "source_read_statements": 6,
+          "source_summary_origin": "source-ingest.postgres.eligible_fingerprints"
+        },
+        "wall_seconds": 2.0904230810701847
+      },
+      {
+        "cache_bytes": 16069554,
+        "cpu_seconds": 0.12764459000000006,
+        "failure": null,
+        "outcome": "success",
+        "rows": 107194,
+        "scale": 2,
+        "summary": {
+          "eligible_source_count": 107194,
+          "source_cached_count": 107194,
+          "source_changed_count": 0,
+          "source_longest_read_upper_seconds": 0.40570235694758594,
+          "source_payloads_decoded": 0,
+          "source_read_limit": 100,
+          "source_read_seconds": 4.157318555051461,
+          "source_read_statements": 11,
+          "source_summary_origin": "source-ingest.postgres.eligible_fingerprints"
+        },
+        "wall_seconds": 4.157449715072289
+      },
+      {
+        "cache_bytes": 75104570,
+        "cpu_seconds": 0.6823808959999997,
+        "failure": null,
+        "outcome": "success",
+        "rows": 535970,
+        "scale": 10,
+        "summary": {
+          "eligible_source_count": 535970,
+          "source_cached_count": 535970,
+          "source_changed_count": 0,
+          "source_longest_read_upper_seconds": 0.4456735249841586,
+          "source_payloads_decoded": 0,
+          "source_read_limit": 100,
+          "source_read_seconds": 21.096764246933162,
+          "source_read_statements": 54,
+          "source_summary_origin": "source-ingest.postgres.eligible_fingerprints"
+        },
+        "wall_seconds": 21.09688270604238
+      }
+    ],
+    "cold_start": "A new process has no memo. It scans eligible payloads in <=100-row detached reads and checks durable receipts until it finds an admission batch. The cold first tick and restart tick are recorded separately in the equivalence results. No persistent cursor is written.",
+    "complexity_limit": "Server fingerprint projection remains linear in total physical evidence rows/eligible JSON bytes. Steady-state Python payload decoding, source_version_digest and receipt calls depend on new/revised rows (zero for unchanged rows); Python id/fingerprint comparison remains linear. 10x test covers source rows; a separate growth in other evidence record types increases the cheap physical-page traversal.",
+    "existing_writers": "No new file/table/queue/cache image/job or persistent state. Existing bounded controller state/log output gains scalar read-duration/count and tick_wall_seconds fields; they replace the same current state each tick and use existing log retention. In-process memo only. Existing extraction, queue pruning/retention, seed storage and intervals stay unchanged."
+  },
+  "verification": {
+    "focused": {
+      "command": "timeout 180 env SOURCE_INGEST_TEST_POSTGRES_DSN=<isolated-test-dsn> .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/test_postgres_store.py services/source_ingestion/tests/test_distillation_controller.py --tb=short",
+      "exit_code": 0,
+      "result": "76 passed, 2 opt-in benchmarks skipped, 2 existing jsonschema deprecation warnings; 79.69s"
+    },
+    "capacity": {
+      "command_at_run": "timeout 600 env SOURCE_INGEST_TEST_POSTGRES_DSN=<isolated-test-dsn> .venv-pantheon/bin/python3 -m pytest -q -s services/source_ingestion/test_postgres_store.py -k hosted_shape --tb=short",
+      "reproduction": "Set SOURCE_INGEST_ADMISSION_CAPACITY_BENCHMARK=1 in addition to the test DSN. The opt-in guard was added after starting this run to keep the historical 73s scans out of the CI per-test 300s limit; measured algorithm is unchanged.",
+      "exit_code": 0,
+      "result": {
+        "residual": {
+          "cpu_seconds": 0.010051654999983839,
+          "read": "queue.metrics GROUP BY status over all outbox rows",
+          "rows": 53599,
+          "wall_seconds": 0.09973127406556159
+        },
+        "ticks": [
+          {
+            "cpu_seconds": 70.038834331,
+            "decoded": 53492,
+            "longest_transaction_upper_seconds": 73.39532318792772,
+            "lookups": 53492,
+            "reader": "legacy",
+            "rows": 53597,
+            "selected": 100,
+            "tick": 0,
+            "wall_seconds": 73.3955444979947
+          },
+          {
+            "cpu_seconds": 48.805394048999986,
+            "decoded": 53492,
+            "longest_transaction_upper_seconds": 0.3608887499431148,
+            "lookups": 53492,
+            "reader": "projection",
+            "rows": 53597,
+            "selected": 100,
+            "tick": 0,
+            "wall_seconds": 59.483539656037465
+          },
+          {
+            "cpu_seconds": 50.73641722299999,
+            "decoded": 53592,
+            "longest_transaction_upper_seconds": 52.44831334298942,
+            "lookups": 53592,
+            "reader": "legacy",
+            "rows": 53597,
+            "selected": 100,
+            "tick": 1,
+            "wall_seconds": 52.44870747299865
+          },
+          {
+            "cpu_seconds": 51.88815928300002,
+            "decoded": 53592,
+            "longest_transaction_upper_seconds": 0.4990766920382157,
+            "lookups": 53592,
+            "reader": "projection",
+            "rows": 53597,
+            "selected": 100,
+            "tick": 1,
+            "wall_seconds": 63.728770354995504
+          },
+          {
+            "cpu_seconds": 45.48538675199998,
+            "decoded": 53597,
+            "longest_transaction_upper_seconds": 46.81184510292951,
+            "lookups": 53597,
+            "reader": "legacy",
+            "rows": 53597,
+            "selected": 5,
+            "tick": 2,
+            "wall_seconds": 46.812091171974316
+          },
+          {
+            "cpu_seconds": 0.07745967899995776,
+            "decoded": 5,
+            "longest_transaction_upper_seconds": 0.3836881979368627,
+            "lookups": 5,
+            "reader": "projection",
+            "rows": 53597,
+            "selected": 5,
+            "tick": 2,
+            "wall_seconds": 2.0713459530379623
+          },
+          {
+            "cpu_seconds": 45.12661478499996,
+            "decoded": 53597,
+            "longest_transaction_upper_seconds": 46.44513782300055,
+            "lookups": 53597,
+            "reader": "legacy",
+            "rows": 53597,
+            "selected": 0,
+            "tick": 3,
+            "wall_seconds": 46.44521903304849
+          },
+          {
+            "cpu_seconds": 0.06740258700000368,
+            "decoded": 0,
+            "longest_transaction_upper_seconds": 0.3640956999734044,
+            "lookups": 0,
+            "reader": "projection",
+            "rows": 53597,
+            "selected": 0,
+            "tick": 3,
+            "wall_seconds": 2.00001592701301
+          },
+          {
+            "cpu_seconds": 44.95006811400003,
+            "decoded": 53599,
+            "longest_transaction_upper_seconds": 46.50316807907075,
+            "lookups": 53598,
+            "reader": "legacy",
+            "rows": 53597,
+            "selected": 2,
+            "tick": 4,
+            "wall_seconds": 46.503226038999856
+          },
+          {
+            "cpu_seconds": 0.07578033699996922,
+            "decoded": 3,
+            "longest_transaction_upper_seconds": 0.3773683189647272,
+            "lookups": 2,
+            "reader": "projection",
+            "rows": 53597,
+            "selected": 2,
+            "tick": 4,
+            "wall_seconds": 2.0350606250576675
+          },
+          {
+            "cpu_seconds": 46.87634275199997,
+            "decoded": 53598,
+            "longest_transaction_upper_seconds": 51.59032896102872,
+            "lookups": 53598,
+            "reader": "legacy",
+            "rows": 53597,
+            "selected": 0,
+            "tick": 5,
+            "wall_seconds": 51.59038363106083
+          },
+          {
+            "cpu_seconds": 0.060632263999991665,
+            "decoded": 0,
+            "longest_transaction_upper_seconds": 0.36083168000914156,
+            "lookups": 0,
+            "reader": "projection",
+            "rows": 53597,
+            "selected": 0,
+            "tick": 5,
+            "wall_seconds": 1.9897048369748518
+          }
+        ]
+      },
+      "fixture": "53,597 normalized source rows, 2KB content bodies, production SQLite schema/indexes and actual queue.get receipts (53,392 already admitted/pruned), plus rejected/collector-market/other-tenant traps. Six ticks select 100,100,5,0,2,0; reset memo at tick 1; revise append_id 1 and append a new paper at tick 4. Full old/new selected payload lists must be identical.",
+      "result_summary": "1 passed, 22 deselected in 466.15s; terminal exit 0 collected"
+    },
+    "scaling": {
+      "command": "timeout 240 env SOURCE_INGEST_TEST_POSTGRES_DSN=<isolated-test-dsn> SOURCE_INGEST_ADMISSION_SCALING_BENCHMARK=1 .venv-pantheon/bin/python3 -m pytest -q -s services/source_ingestion/test_postgres_store.py -k projection_scaling_budget --tb=short",
+      "exit_code": 0,
+      "result": "1 passed; 1x/2x/10x all successful, no wall-clock CI assertion"
+    },
+    "local_measurement_scope": "Local isolated postgres:16-alpine container on the shared development host, not hosted dev. Timings include shared-host contention and network/client overhead. Benchmark decoded counts include any SourceRecord.from_dict inside legacy queue digest fallback. Transaction upper bounds measure the entire short connection, conservatively including client work outside the server transaction.",
+    "plan": {
+      "command": "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) of the production CASE/physical-page projection on the local 53,600-row fixture",
+      "execution_ms": 743.672,
+      "note": "Existing primary-key append-id scan, 10,000 rows, fingerprint-only materialization, no temp blocks on this measured page. This is evidence, not an index-name test gate.",
+      "summary": {
+        "nodes": "Sort -> materialized 10,000-row Limit -> primary-key Index Scan; CTE Scan reads detached fingerprints",
+        "index_name": "source_evidence_pkey",
+        "index_condition": "(append_id > '-1'::integer)",
+        "actual_rows": 10000,
+        "sort_method": "quicksort",
+        "sort_space_kb": 1088,
+        "shared_hit_blocks": 509,
+        "shared_read_blocks": 26,
+        "temp_read_blocks": 0,
+        "temp_written_blocks": 0
+      },
+      "raw_reference": {
+        "commit": "1419ff2055cc74f49db4940e63a4dc1d43cabee0",
+        "path": "docs/deployment/evidence/DISTILLATION-ELIGIBLE-SOURCES-NO-FULL-RESCAN-20261201/evidence.json",
+        "manifest_sha256": "653519d6a5ff154268f6f2fab0f552dda6947b90f893fc10f1c9efc65b247f3a",
+        "json_pointer": "/verification/plan/root",
+        "root_sha256": "202ad7d22c85fd7ab4de68d9590b73fa078fae3d7fa10bcfd5294f74aaee278f",
+        "digest_encoding": "manifest: exact committed bytes; root: UTF-8 JSON, sort_keys=True, separators=(comma, colon)"
+      }
+    },
+    "storage_manifest": {
+      "command": "timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/distillation-rescan-storage-manifest.json",
+      "exit_code": 0,
+      "passed": true,
+      "failures": []
+    },
+    "aborted_batches": [
+      {
+        "reason": "Initial test receipt prefill accidentally autocommitted each row; interrupted with SIGINT, exit 2. Corrected fixture to one explicit transaction. No pass claimed."
+      },
+      {
+        "reason": "First six-tick legacy comparison exceeded timeout 300, exit 124. No pass claimed; rerun in a bounded 600-second batch."
+      },
+      {
+        "reason": "Single unpaged projection hit QueryCanceled at 10x (4.52s). Replaced with short physical append-id pages; final scaling run succeeded."
+      },
+      {
+        "reason": "Embedded sampler startup NULL state initially caused a false visibility failure (exit 1). Treat NULL startup state as harmless only when PostgreSQL confirms stats visibility; hidden other-role rows still fail closed."
+      }
+    ],
+    "git_diff_check": {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    "review_repair": {
+      "request": "Claude2: shrink the 470-line evidence file below the 400-line cap; preserve bulky output by digest.",
+      "change": "Replace only the verbose EXPLAIN root with measured plan fields and immutable original-commit references. Production code, tests, benchmark results, runtime budget and hosted probe remain unchanged.",
+      "validation": "Original manifest byte SHA-256 and canonical plan root SHA-256 verified against git show; all other evidence equal; summary values checked; embedded probe compiles; git diff --check passes.",
+      "exit_code": 0,
+      "focused_rerun_command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/test_postgres_store.py services/source_ingestion/tests/test_distillation_controller.py --tb=short",
+      "focused_rerun_result": "72 passed, 6 skipped, 2 existing deprecation warnings in 25.86s; terminal exit 0. No test DSN supplied: four database tests plus two opt-in benchmarks skipped. Original recorded database and capacity runs above remain unchanged.",
+      "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD: exit 0 at 382 evidence lines before adding these three verification fields; final evidence has 385 lines."
+    }
+  },
+  "residual_findings": [
+    {
+      "cpu_seconds": 0.010051654999983839,
+      "read": "queue.metrics GROUP BY status over all outbox rows",
+      "rows": 53599,
+      "wall_seconds": 0.09973127406556159
+    },
+    {
+      "finding": "Full server-side fingerprint traversal and linear id memo comparison remain, as permitted by the task design. 10x warm projection is ~21s on the contended local host, while each short read is <0.45s. This is not a change-tracking schema and cannot make all server work independent of history.",
+      "disposition": "Report to the RC2 discovery owner; no schema change or new recurring writer is included."
+    },
+    {
+      "finding": "JSONL still replays its configured file; only PostgreSQL receives the memo optimization.",
+      "disposition": "Compatibility retained as requested; JSONL is a local/test backend."
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending_deploy_and_24h_observation",
+    "release": null,
+    "samples": [],
+    "canonical_track": "hosted pending; source review/merge is not acceptance",
+    "prerequisites": "Use the current dev identity/runbook and hosted manifest; capture exact distillation-worker image/commit and Root workflow, plus all expected service versions/health. Use a read-only role able to see the worker pg_stat_activity details, SOURCE_INGEST_EVIDENCE_DSN pointing at pantheon, the worker host PID and its DB client address from the current container. Do not use retired dev hosts.",
+    "run_command": "\"$PANTHEON_PY\" -c 'import json; from pathlib import Path; exec(compile(json.loads(Path(\"docs/deployment/evidence/DISTILLATION-ELIGIBLE-SOURCES-NO-FULL-RESCAN-20261201/evidence.json\").read_text())[\"hosted_acceptance\"][\"probe_python\"], \"hosted_distillation_probe\", \"exec\"))' --seconds 86400 --worker-client-address \"$DISTILLATION_WORKER_DB_CLIENT_ADDRESS\" --worker-pid \"$DISTILLATION_WORKER_PID\" --deployment-sha \"$DISTILLATION_DEPLOYED_SHA\" --release-root \"$ROOT_WORKFLOW\"",
+    "probe_python": "import argparse\nimport json\nimport os\nimport time\nfrom pathlib import Path\nimport psycopg\n\nparser = argparse.ArgumentParser(description='Read-only, finite distillation activity/CPU sampler; stdout only')\nparser.add_argument('--seconds', type=int, default=300)\nparser.add_argument('--worker-client-address')\nparser.add_argument('--worker-pid', type=int)\nparser.add_argument('--deployment-sha', required=True)\nparser.add_argument('--release-root', required=True)\nparser.add_argument('--expected-database', default='pantheon')\nargs = parser.parse_args()\nif not 1 <= args.seconds <= 86400:\n    parser.error('--seconds must be between 1 and 86400')\ndsn = os.environ['SOURCE_INGEST_EVIDENCE_DSN']\nstarted = time.monotonic()\nlast_poll = started\nmax_gap = max_transaction = max_statement = 0.0\nseen = cpu_samples = polls = 0\nvisibility_unknown = False\ncpu_previous = None\ncpu_previous_at = started\ncpu_next_at = started + 12\nclock_ticks = os.sysconf('SC_CLK_TCK')\n\ndef cpu_seconds():\n    # comm can contain spaces; fields after ') ' start with field 3 (state).\n    fields = Path(f'/proc/{args.worker_pid}/stat').read_text().rsplit(') ', 1)[1].split()\n    return (int(fields[11]) + int(fields[12])) / clock_ticks\n\nif args.worker_pid:\n    cpu_previous = cpu_seconds()\nprint(json.dumps({'event': 'start', 'deployment_sha': args.deployment_sha,\n                  'release_root': args.release_root, 'seconds': args.seconds,\n                  'scope': 'all_worker_connections_by_address_and_tag' if args.worker_client_address\n                           else 'tagged_source_admission_connections_only'}), flush=True)\nwith psycopg.connect(dsn, autocommit=True, application_name='distillation-acceptance-probe',\n                     options='-c default_transaction_read_only=on -c statement_timeout=1000') as conn:\n    database = conn.execute('SELECT current_database()').fetchone()[0]\n    if database != args.expected_database:\n        raise RuntimeError('Sampler connected to a different database than --expected-database')\n    while time.monotonic() - started < args.seconds:\n        now = time.monotonic()\n        max_gap = max(max_gap, now - last_poll)\n        last_poll = now\n        rows = conn.execute('''SELECT pid, state,\n            EXTRACT(epoch FROM clock_timestamp() - xact_start),\n            CASE WHEN state = 'active' THEN EXTRACT(epoch FROM clock_timestamp() - query_start) ELSE 0 END,\n            (usename = current_user OR current_setting('is_superuser') = 'on'\n             OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')) AS stats_visible\n            FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()\n            AND (application_name = 'distillation-worker' OR client_addr = %s::inet)\n            AND state IS DISTINCT FROM 'idle' ''', (args.worker_client_address,)).fetchall()\n        polls += 1\n        for pid, state, transaction, statement, stats_visible in rows:\n            if state is None:\n                # A visible backend can briefly have NULL state at startup.\n                # Hidden other-role stats remain a hard evidence failure.\n                visibility_unknown |= not stats_visible\n                continue\n            seen += 1\n            tx, stmt = float(transaction or 0), float(statement or 0)\n            max_transaction, max_statement = max(max_transaction, tx), max(max_statement, stmt)\n            if seen <= 10000:\n                print(json.dumps({'event': 'activity', 'elapsed_seconds': now - started, 'pid': pid,\n                              'state': state, 'transaction_seconds': tx, 'statement_seconds': stmt}), flush=True)\n        if args.worker_pid and cpu_samples < 10 and now >= cpu_next_at:\n            current = cpu_seconds()\n            print(json.dumps({'event': 'cpu', 'elapsed_seconds': now - started,\n                              'cpu_seconds': current - cpu_previous,\n                              'window_seconds': now - cpu_previous_at,\n                              'cpu_cores': (current - cpu_previous) / (now - cpu_previous_at)}), flush=True)\n            cpu_previous, cpu_previous_at = current, now\n            cpu_next_at += 12\n            cpu_samples += 1\n        time.sleep(min(1.0, max(0, args.seconds - (time.monotonic() - started))))\nsummary = {'event': 'summary', 'database': database, 'elapsed_seconds': time.monotonic() - started,\n           'polls': polls, 'activity_samples': seen, 'cpu_samples': cpu_samples,\n           'activity_records_emitted': min(seen, 10000), 'activity_records_truncated': seen > 10000,\n           'max_poll_gap_seconds': max_gap, 'max_transaction_seconds': max_transaction,\n           'max_statement_seconds': max_statement, 'visibility_unknown': visibility_unknown,\n           'full_24h_window': args.seconds == 86400,\n           'scope_complete': bool(args.worker_client_address),\n           'below_5s_observed': max_transaction < 5 and max_statement < 5}\nprint(json.dumps(summary), flush=True)\n# Empty/invisible activity is unproven, never a passing hosted measurement.\nraise SystemExit(1 if not seen or visibility_unknown or max_gap >= 5\n                 or max_transaction >= 5 or max_statement >= 5 else 0)\n",
+    "probe_budget": "Finite --seconds 1..86400, one read-only pg_stat_activity query per second, max 10 CPU windows at 12s intervals across 2 minutes. No job, table or state file is installed. Stdout only; at most 10,000 activity records plus 10 CPU records/start/summary (about 3MB). Caller retains the task evidence then removes temporary collections after publication. Summary continues measuring maxima after the output cap. No activity, hidden stats, >=5s poll gaps or >=5s statement/transaction fail the sampler.",
+    "probe_scope": "Sampler covers pg activity and CPU only. Empty output is unproven. A short local dry run does not satisfy 24h or full-worker coverage. Supply worker client address to cover untagged writer connections as well as tagged source reads; require ten CPU records and a complete 24h window before accepting those parts.",
+    "local_probe_validation": {
+      "exit_code": 0,
+      "summary": {
+        "event": "summary",
+        "database": "postgres",
+        "elapsed_seconds": 3.0002877089427784,
+        "polls": 3,
+        "activity_samples": 3,
+        "cpu_samples": 0,
+        "activity_records_emitted": 3,
+        "activity_records_truncated": false,
+        "max_poll_gap_seconds": 1.0063888729782775,
+        "max_transaction_seconds": 2.009991,
+        "max_statement_seconds": 2.009995,
+        "visibility_unknown": false,
+        "full_24h_window": false,
+        "scope_complete": false,
+        "below_5s_observed": true
+      },
+      "scope": "Local isolated PostgreSQL only; not hosted, not 24h and no CPU claim. Corrected transient-NULL startup handling observed without hiding missing stats permissions."
+    },
+    "remaining_required_proofs": [
+      "First post-restart tick separately: capture desired.source_read_seconds/source_payloads_decoded/source_longest_read_upper_seconds and tick_wall_seconds from controller logs, with exact release identity.",
+      "24h continuous pg_stat_activity sample coverage on pantheon, max transaction and active statement <5s; no hidden stats or >=5s sampling gaps. Retain summary and any violations; sampler exit code must be collected.",
+      "Ten worker CPU samples over two minutes, plus controller per-tick wall times. Record the cold tick separately from steady ticks.",
+      "Read source owner append_id/created_at in bounded pages and compare each newly eligible tenant source version to SQLite outbox receipts opened in mode=ro. After one full tick, no new eligible version older than a tick may lack a receipt. Do not instantiate the queue class in the acceptance reader, as its bootstrap can write.",
+      "Compare controller reconcile.enqueued per tick and durable tenant outbox enqueued_at counts per day against unique new/revised eligible versions, allowing already-admitted same-content versions; record no one-tick backlog.",
+      "Attach any hosted defect to the owning register class via the coordinator and keep this hosted track pending until actual proof exists."
+    ]
+  }
+}

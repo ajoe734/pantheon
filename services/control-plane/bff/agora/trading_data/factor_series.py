@@ -1,0 +1,202 @@
+"""Bounded read-only ``factor_series`` widget adapter (AGORA-VIZ WP-4).
+
+Delegates all calculation to ``services.registry.factor_rule`` (no second DSL or
+evaluator). Never creates Research Runs / StrategyArtifacts and never zero-fills nulls.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Protocol
+
+from pydantic import BaseModel, Field, ValidationError
+
+from services.registry import factor_rule as fr
+
+from .adapters import BaseWidgetDataAdapter, _compute_query_hash, _parse_iso
+from .models import (
+    WidgetDataQueryRequest,
+    WidgetDataQueryResponse,
+    WidgetDataStatus,
+    WidgetLineageRef,
+    WidgetUnavailableReason,
+)
+
+ALLOWED_FREQUENCIES = ("1d", "1m", "5m", "15m", "30m", "60m")
+MAX_POINTS = 5000
+
+
+class FactorSeriesParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    rule_ref: str = Field(min_length=1)
+    rule_digest: str = Field(min_length=1)
+    dataset_ref: str = Field(min_length=1)
+    instrument: str = Field(min_length=1)
+    frequency: str
+    window: Dict[str, str]
+
+
+class FactorRuleProvider(Protocol):
+    def get_rule(self, *, tenant_id: str, user_id: str, rule_ref: str) -> Optional[Dict[str, Any]]:
+        """Return ``{rule_version, expression, parameters}`` or None."""
+
+
+class FactorDatasetProvider(Protocol):
+    def get_inputs(
+        self, *, tenant_id: str, user_id: str, dataset_ref: str, instrument: str,
+        frequency: str, start: str, end: str, cutoff: str, warmup_bars: int, limit: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Return PIT-filtered ``{dataset_version, unit, adjustment, as_of, timestamps, inputs}``
+        (warm-up bars first), None if unavailable; raise PermissionError if not entitled."""
+
+
+class FactorSeriesWidgetAdapter(BaseWidgetDataAdapter):
+    def __init__(
+        self,
+        rule_provider: Optional[FactorRuleProvider] = None,
+        dataset_provider: Optional[FactorDatasetProvider] = None,
+        max_points: int = MAX_POINTS,
+    ) -> None:
+        self._rules = rule_provider
+        self._datasets = dataset_provider
+        self._max_points = max_points
+
+    @property
+    def widget_type(self) -> str:
+        return "factor_series"
+
+    @property
+    def source_name(self) -> str:
+        return "agora.factor.series"
+
+    def _unavailable(self, now: str, cutoff: str, reason: WidgetUnavailableReason) -> WidgetDataQueryResponse:
+        return WidgetDataQueryResponse(
+            widget_type=self.widget_type,
+            status=WidgetDataStatus.UNAVAILABLE.value,
+            source=self.source_name,
+            as_of=now,
+            cutoff=cutoff,
+            lineage=[],
+            data={},
+            unavailable_reason=reason.value,
+        )
+
+    def query(
+        self,
+        request: WidgetDataQueryRequest,
+        is_live_profile: bool = False,
+        utc_now: Optional[str] = None,
+    ) -> WidgetDataQueryResponse:
+        R = WidgetUnavailableReason
+        now = utc_now or datetime.now(timezone.utc).isoformat()
+        cutoff = request.cutoff or now
+        if self._rules is None or self._datasets is None:
+            return self._unavailable(
+                now, cutoff,
+                R.LIVE_PROFILE_NO_FIXTURES if is_live_profile else R.SOURCE_UNAVAILABLE,
+            )
+        try:
+            p = FactorSeriesParams(**request.params)
+        except ValidationError:
+            return self._unavailable(now, cutoff, R.INVALID_REQUEST)
+        start = _parse_iso(p.window.get("start", ""))
+        end = _parse_iso(p.window.get("end", ""))
+        cut = _parse_iso(cutoff)
+        if (
+            p.frequency not in ALLOWED_FREQUENCIES or start is None or end is None
+            or cut is None or set(p.window) != {"start", "end"} or start >= end or end > cut
+        ):
+            return self._unavailable(now, cutoff, R.INVALID_REQUEST)
+
+        rule = self._rules.get_rule(
+            tenant_id=request.tenant_id, user_id=request.user_id, rule_ref=p.rule_ref
+        )
+        if not rule:
+            return self._unavailable(now, cutoff, R.RULE_NOT_FOUND)
+        expression = rule["expression"]
+        params = rule.get("parameters", {})
+        digest = fr.factor_rule_digest(expression, params)
+        if digest != p.rule_digest:
+            return self._unavailable(now, cutoff, R.RULE_DIGEST_MISMATCH)
+        try:
+            bars = fr.trailing_bars_required(expression, params)
+            if bars is None:
+                raise fr.FactorRuleValidationError("unbounded history")
+            warmup_bars = max(bars - 1, 0)
+            if warmup_bars > fr.MAX_FACTOR_WINDOW_BARS:
+                return self._unavailable(now, cutoff, R.WINDOW_TOO_LARGE)
+        except fr.FactorRuleValidationError:
+            return self._unavailable(now, cutoff, R.INVALID_RULE)
+
+        try:
+            ds = self._datasets.get_inputs(
+                tenant_id=request.tenant_id, user_id=request.user_id,
+                dataset_ref=p.dataset_ref, instrument=p.instrument, frequency=p.frequency,
+                start=start.isoformat(), end=end.isoformat(), cutoff=cut.isoformat(),
+                warmup_bars=warmup_bars, limit=self._max_points + warmup_bars + 1,
+            )
+        except PermissionError:
+            return self._unavailable(now, cutoff, R.DATASET_NOT_ENTITLED)
+        if not ds or not ds.get("timestamps"):
+            return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
+
+        stamps: List[str] = list(ds["timestamps"])
+        parsed = [_parse_iso(t) for t in stamps]
+        if any(t is None or t > cut for t in parsed) or any(
+            a >= b for a, b in zip(parsed, parsed[1:])
+        ):
+            return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
+        in_window = sum(1 for t in parsed if start <= t < end)
+        if in_window > self._max_points or len(stamps) > self._max_points + warmup_bars:
+            return self._unavailable(now, cutoff, R.WINDOW_TOO_LARGE)
+
+        try:
+            points, _ = fr.evaluate_factor_series(expression, ds.get("inputs") or {}, params, stamps)
+        except fr.FactorRuleValidationError:
+            return self._unavailable(now, cutoff, R.INVALID_RULE)
+
+        # Warm-up bars before the window are history only; drop them from the output.
+        shown = [(t, v) for (t, v), pt in zip(points, parsed) if start <= pt < end]
+        if not shown or all(v is None for _, v in shown):
+            return self._unavailable(now, cutoff, R.INSUFFICIENT_HISTORY)
+        warmup_count = 0
+        for _, v in shown:
+            if v is not None:
+                break
+            warmup_count += 1
+        as_of = ds.get("as_of") or now
+        return WidgetDataQueryResponse(
+            widget_type=self.widget_type,
+            status=WidgetDataStatus.OK.value,
+            source=self.source_name,
+            as_of=as_of,
+            cutoff=cutoff,
+            lineage=[
+                WidgetLineageRef(
+                    source_name=self.source_name,
+                    record_count=len(shown),
+                    point_in_time=cutoff,
+                    query_hash=_compute_query_hash(
+                        f"{self.source_name}:{digest}:{ds.get('dataset_version')}:{p.instrument}:"
+                        f"{p.frequency}:{start.isoformat()}:{end.isoformat()}",
+                        request.tenant_id, request.user_id, cutoff,
+                    ),
+                )
+            ],
+            data={
+                "rule_ref": p.rule_ref,
+                "rule_version": rule.get("rule_version"),
+                "rule_digest": digest,
+                "dataset_ref": p.dataset_ref,
+                "dataset_version": ds.get("dataset_version"),
+                "instrument": p.instrument,
+                "frequency": p.frequency,
+                "unit": ds.get("unit"),
+                "adjustment": ds.get("adjustment"),
+                "points": [{"timestamp": t, "value": v} for t, v in shown],
+                "window": {"start": start.isoformat(), "end": end.isoformat()},
+                "warmup_count": warmup_count,
+                "missing_value_policy": "null",
+                "truncated": False,
+            },
+        )

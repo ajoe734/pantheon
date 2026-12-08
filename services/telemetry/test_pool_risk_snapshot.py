@@ -31,7 +31,7 @@ def _weekdays(count, start=date(2026, 10, 27)):
 
 
 def valuation(day, equity, *, notional=1000.0, limit=2.0, runtime="rt-paper-001", binding="rtb-paper-001",
-              created=None, fills=1, risk_off=0.10, digest="d" * 64):
+              created=None, fills=1, risk_off=0.10, digest="d" * 64, warn=None, version="3"):
     """A pnl_snapshot in the recorded Paper shape (mark as_of is the bar date, calendar evidence on the mark)."""
     at = f"{day.isoformat()}T00:00:00Z"
     event = _event("pnl_snapshot", created_at=created or f"{day.isoformat()}T06:00:00Z")
@@ -48,9 +48,10 @@ def valuation(day, equity, *, notional=1000.0, limit=2.0, runtime="rt-paper-001"
                        "calendar_evidence": copy.deepcopy(CALENDAR)}],
         "position_facts": [{"symbol": "2330.TW", "quantity": notional / 1000.0, "multiplier": 1.0,
                             "mark_price": 1000.0, "notional": notional}],
-        "risk_policy_facts": {"risk_policy_id": "pol-1", "risk_policy_version": "3",
+        "risk_policy_facts": {"risk_policy_id": "pol-1", "risk_policy_version": version,
                               "risk_policy_digest": digest, "gross_limit": limit,
-                              "drawdown_risk_off": risk_off},
+                              "drawdown_risk_off": risk_off,
+                              **({"drawdown_warn": warn} if warn is not None else {})},
     })
     return event
 
@@ -517,3 +518,74 @@ def test_owner_valuation_wins_over_idle_row_and_filled_pool_writes_no_row_before
     open_row = open_store.get("rt-open")["pool_risk_snapshots"][0]
     assert open_row["equity"] is None and open_row["gross_exposure"] is None
     assert open_row["nulls"]["equity"] == "no_known_owner_valuation"
+
+
+def _ladder_series(store, equities, *, warn=0.05, risk_off=0.10, versions=None):
+    days = _weekdays(len(equities))
+    for i, (day, equity) in enumerate(zip(days, equities)):
+        store.project_event(valuation(day, equity, warn=warn, risk_off=risk_off,
+                                      version=(versions or {}).get(i, "3")))
+    return days
+
+
+def test_ladder_state_drawdown_limit_and_utilisation_are_recorded_for_a_policy_with_a_ladder(tmp_path):
+    store = make(tmp_path)
+    _ladder_series(store, [100000.0, 96000.0, 94000.0, 97000.0, 98000.0, 89000.0, 101000.0])
+    rows = rows_of(store)
+    assert [r["ladder_state"] for r in rows] == [
+        "normal", "normal", "halved", "halved", "normal", "reduce_only", "reduce_only"]
+    for row in rows:
+        assert row["drawdown_limit"] == 0.10 and row["drawdown_warn_limit"] == 0.05
+        assert row["drawdown_utilisation"] == pytest.approx(row["drawdown_pct"] / 0.10)
+        assert "ladder_state" not in row["nulls"] and "drawdown_utilisation" not in row["nulls"]
+    assert rows[2]["drawdown_pct"] == pytest.approx(0.06)
+    # the observation rows pool health reads carry the limit
+    observed = store.get("rt-paper-001")["pool_observations"]
+    assert all(o["drawdown_limit"] == 0.10 for o in observed)
+
+
+def test_ladder_reduce_only_clears_and_the_peak_resets_only_when_a_new_policy_version_is_bound(tmp_path):
+    store = make(tmp_path)
+    _ladder_series(store, [100000.0, 89000.0, 95000.0, 99000.0, 99000.0],
+                   versions={3: "4", 4: "4"})
+    rows = rows_of(store)
+    assert [r["ladder_state"] for r in rows] == ["normal", "reduce_only", "reduce_only", "normal", "normal"]
+    assert rows[3]["peak_equity"] == 99000.0 and rows[3]["drawdown_pct"] == 0.0  # peak reset at the new version
+
+
+def test_ladder_replay_and_out_of_order_converge_and_one_event_per_state_change(tmp_path, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger=prs.__name__)
+    store = make(tmp_path)
+    equities = [100000.0, 94000.0, 98000.0, 89000.0]
+    days = _weekdays(len(equities))
+    events = [valuation(d, e, warn=0.05) for d, e in zip(days, equities)]
+    for event in (events[0], events[1], events[2], events[3], events[3], events[1], events[2]):
+        store.project_event(event)
+    restarted = RuntimeSummaryProjectionStore(path=str(tmp_path / "s.json"))
+    restarted.project_event(events[3])
+    assert [r["ladder_state"] for r in rows_of(restarted)] == ["normal", "halved", "normal", "reduce_only"]
+    emitted = [json.loads(r.getMessage().split(" ", 1)[1]) for r in caplog.records
+               if r.getMessage().startswith(prs.LADDER_EVENT_NAME)]
+    assert [(e["from"], e["to"]) for e in emitted] == [("normal", "halved"), ("halved", "normal"),
+                                                       ("normal", "reduce_only")]
+    last = emitted[-1]
+    assert last["pool_id"] == POOL and last["as_of"] == days[3].isoformat()
+    assert last["drawdown_pct"] == pytest.approx(0.11) and last["peak_equity"] == 100000.0
+    assert last["thresholds"] == {"warn": 0.05, "risk_off": 0.10}
+
+
+def test_pool_health_drawdown_utilisation_is_known_once_twenty_rows_exist(tmp_path):
+    pool_policy = _pool_health_module()
+    store = make(tmp_path)
+    _ladder_series(store, [100000.0 - i * 100 for i in range(20)])
+    health = pool_policy.pool_health([], {}, store.get("rt-paper-001")["pool_observations"], pool_policy.load_policy())
+    assert health["drawdown_utilisation"]["status"] == "known"
+
+
+def test_policy_without_a_ladder_keeps_ladder_state_null_with_a_reason(tmp_path):
+    store = make(tmp_path)
+    for i, d in enumerate(_weekdays(3)):
+        store.project_event(valuation(d, 100000.0 - i * 100))
+    row = rows_of(store)[-1]
+    assert row["ladder_state"] is None and row["nulls"]["ladder_state"] == "policy_drawdown_ladder_missing"

@@ -8,6 +8,7 @@ behavior or execution authority.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from enum import Enum
@@ -666,3 +667,174 @@ def validate_strategy_spec(spec: StrategySpec) -> list[str]:
         errors.append("provenance.source_refs is required for non-manual StrategySpec provenance")
 
     return errors
+
+
+class ApprovedStrategySpecVerificationError(StrategySpecValidationError):
+    """Raised when a StrategySpec fails immutable formal-experiment approval verification."""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        self.reason = str(reason or "strategy_spec_approval_invalid").strip()
+        super().__init__(message or self.reason)
+
+
+@dataclass(frozen=True)
+class ApprovedStrategySpecProof:
+    """Verified read-only proof binding an immutable approved StrategySpec to formal experiment entry."""
+
+    strategy_spec: StrategySpec
+    strategy_spec_id: str
+    checksum: str
+    approval_decision_id: str
+    approver: str
+    approved_at: str
+    tenant_id: str | None = None
+    asset_classes: tuple[str, ...] = ()
+    venues: tuple[str, ...] = ()
+    symbols: tuple[str, ...] = ()
+
+
+def strategy_spec_checksum(spec: StrategySpec | Mapping[str, Any]) -> str:
+    """Return the canonical ``sha256:<hex>`` digest of an immutable StrategySpec."""
+    model = spec if isinstance(spec, StrategySpec) else StrategySpec.from_dict(spec)
+    canonical = json.dumps(
+        model.to_dict(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def _normalize_symbol_token(symbol: str) -> str:
+    clean = str(symbol or "").strip().upper()
+    if "." in clean:
+        base, suffix = clean.split(".", 1)
+        if suffix in {"TW", "TWSE", "TWO", "TPEX", "OTC"}:
+            return base
+    return clean
+
+
+def verify_approved_immutable_strategy_spec(
+    strategy_spec: StrategySpec | Mapping[str, Any],
+    *,
+    expected_checksum: str,
+    approval_decision_id: str,
+    approver: str,
+    approved_at: str,
+    strategy_spec_id: str | None = None,
+    expected_tenant_id: str | None = None,
+    allowed_asset_classes: Sequence[str] | None = None,
+    allowed_venues: Sequence[str] | None = None,
+    allowed_symbols: Sequence[str] | None = None,
+) -> ApprovedStrategySpecProof:
+    """Verify an immutable approved StrategySpec before formal Experiment entry (read-only, fail-closed)."""
+    if not isinstance(strategy_spec, (StrategySpec, Mapping)):
+        raise ApprovedStrategySpecVerificationError(
+            "strategy_spec_invalid",
+            "strategy_spec must be a StrategySpec or JSON object",
+        )
+    try:
+        model = (
+            strategy_spec
+            if isinstance(strategy_spec, StrategySpec)
+            else StrategySpec.from_dict(strategy_spec)
+        )
+    except StrategySpecValidationError as exc:
+        raise ApprovedStrategySpecVerificationError(
+            "strategy_spec_invalid",
+            str(exc),
+        ) from exc
+
+    if model.lifecycle_state != StrategyLifecycleState.APPROVED.value:
+        raise ApprovedStrategySpecVerificationError(
+            "strategy_spec_not_approved",
+            f"StrategySpec '{model.strategy_id}' lifecycle_state is {model.lifecycle_state!r}; "
+            "only 'approved' immutable StrategySpecs may enter formal Experiment",
+        )
+    if not model.governance.approval_required:
+        raise ApprovedStrategySpecVerificationError(
+            "strategy_spec_approval_policy_invalid",
+            "approved StrategySpec for formal Experiment must have governance.approval_required=true",
+        )
+
+    clean_decision = str(approval_decision_id or "").strip()
+    clean_approver = str(approver or "").strip()
+    clean_approved_at = str(approved_at or "").strip()
+    if not clean_decision or not clean_approver or not clean_approved_at:
+        raise ApprovedStrategySpecVerificationError(
+            "approval_decision_required",
+            "approval_decision_id, approver, and approved_at are required for formal Experiment entry",
+        )
+
+    clean_expected_checksum = str(expected_checksum or "").strip()
+    if not clean_expected_checksum.startswith("sha256:") or len(clean_expected_checksum) < 16:
+        raise ApprovedStrategySpecVerificationError(
+            "strategy_spec_checksum_invalid",
+            "expected_checksum must be a sha256:<hex> digest",
+        )
+    actual_checksum = strategy_spec_checksum(model)
+    if actual_checksum != clean_expected_checksum:
+        raise ApprovedStrategySpecVerificationError(
+            "strategy_spec_checksum_mismatch",
+            f"StrategySpec checksum mismatch: expected {clean_expected_checksum}, computed {actual_checksum}",
+        )
+
+    spec_meta = dict(model.metadata or {})
+    meta_decision = str(spec_meta.get("approval_decision_id") or "").strip()
+    if meta_decision and meta_decision != clean_decision:
+        raise ApprovedStrategySpecVerificationError(
+            "approval_decision_mismatch",
+            f"approval_decision_id '{clean_decision}' does not match StrategySpec metadata '{meta_decision}'",
+        )
+    meta_tenant = str(spec_meta.get("tenant_id") or "").strip()
+    clean_expected_tenant = str(expected_tenant_id or "").strip() or None
+    if clean_expected_tenant and meta_tenant and meta_tenant != clean_expected_tenant:
+        raise ApprovedStrategySpecVerificationError(
+            "strategy_spec_tenant_mismatch",
+            f"StrategySpec tenant '{meta_tenant}' does not match expected tenant '{clean_expected_tenant}'",
+        )
+
+    if allowed_asset_classes is not None:
+        allowed_ac = {str(a).strip().lower() for a in allowed_asset_classes if str(a).strip()}
+        spec_ac = {str(a).strip().lower() for a in model.market_scope.asset_classes if str(a).strip()}
+        if not spec_ac or not spec_ac.issubset(allowed_ac):
+            raise ApprovedStrategySpecVerificationError(
+                "asset_scope_denied",
+                f"StrategySpec asset_classes {sorted(spec_ac)} are outside allowed asset scope {sorted(allowed_ac)}",
+            )
+
+    if allowed_venues is not None:
+        allowed_v = {str(v).strip().upper() for v in allowed_venues if str(v).strip()}
+        spec_v = {str(v).strip().upper() for v in model.market_scope.venues if str(v).strip()}
+        if not spec_v or not spec_v.issubset(allowed_v):
+            raise ApprovedStrategySpecVerificationError(
+                "market_scope_denied",
+                f"StrategySpec venues {sorted(spec_v)} are outside allowed venues {sorted(allowed_v)}",
+            )
+
+    if allowed_symbols is not None:
+        allowed_sym = {_normalize_symbol_token(s) for s in allowed_symbols if str(s).strip()}
+        spec_sym = {_normalize_symbol_token(s) for s in model.market_scope.symbols if str(s).strip()}
+        if not spec_sym or not spec_sym.issubset(allowed_sym):
+            raise ApprovedStrategySpecVerificationError(
+                "symbol_scope_denied",
+                f"StrategySpec symbols {sorted(spec_sym)} are outside allowed symbols {sorted(allowed_sym)}",
+            )
+
+    resolved_spec_id = (
+        str(strategy_spec_id or "").strip()
+        or str(spec_meta.get("strategy_spec_id") or "").strip()
+        or f"reg-strategy-spec-{model.strategy_id}"
+    )
+    return ApprovedStrategySpecProof(
+        strategy_spec=model,
+        strategy_spec_id=resolved_spec_id,
+        checksum=actual_checksum,
+        approval_decision_id=clean_decision,
+        approver=clean_approver,
+        approved_at=clean_approved_at,
+        tenant_id=clean_expected_tenant or (meta_tenant or None),
+        asset_classes=tuple(model.market_scope.asset_classes),
+        venues=tuple(model.market_scope.venues),
+        symbols=tuple(model.market_scope.symbols),
+    )

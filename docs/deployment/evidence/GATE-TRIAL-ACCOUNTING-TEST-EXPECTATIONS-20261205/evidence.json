@@ -1,0 +1,9 @@
+{
+  "task": "GATE-TRIAL-ACCOUNTING-TEST-EXPECTATIONS-20261205",
+  "base_head_sha": "a3bd5de9ac94bb861fffea5f9b1166fb4a48e985",
+  "change": "test expectations only: default-screened candidate = 1 family trial (#8483) in test_candidate_registration.py (constant renamed DEFAULT_SCREENED_EVALUATION_TRIALS=1, both assertions kept) and test_persona_cycle_demand_integration.py (family_trial_count == 1)",
+  "validation_command": "python -m pytest -q -n 4 --dist=loadfile services/research (venv built per branch-ci.yml research-suite job)",
+  "result": {"passed": 1461, "failed": 0, "skipped": 117, "duration": "505s"},
+  "environment_failures": "none; persona test passed locally",
+  "runtime_budget": "no writer, job, cadence, file or cache; tests only; no production change"
+}
