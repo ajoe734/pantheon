@@ -1181,3 +1181,376 @@ def test_real_routes_exclude_incomplete_and_unlinked_bindings_even_with_paper_me
     assert l_retired.status_code == 200, l_retired.text
     assert q_retired.json()["data"]["items"] == []
     assert l_retired.json()["data"]["items"][0]["items"] == []
+
+
+def _make_decision_journey_projection(
+    trader: Dict[str, Any],
+    *,
+    journey_id: str,
+    side: Optional[str],
+    quantity: Optional[int],
+    stage_status: str = "pending_settlement",
+    snapshot_status: str = "open",
+    decision_status: Optional[str] = "pending_settlement",
+    occurred_at: str = "2026-12-07T06:59:00Z",
+    extra_reason_detail: Optional[Dict[str, Any]] = None,
+    stage: str = "trade_decision",
+    submitted_to_broker: Optional[bool] = None,
+) -> JourneyProjection:
+    symbol = f"{trader['symbol']}.TWSE"
+    reason_detail: Dict[str, Any] = {
+        "decision_day": "2026-12-07",
+        "target_day": "2026-12-08",
+        "expires_at": "2026-12-09T08:55:00+08:00",
+    }
+    if extra_reason_detail:
+        reason_detail.update(extra_reason_detail)
+    event: Dict[str, Any] = {
+        "event_id": f"ev-{journey_id}",
+        "source_event_id": f"src-{journey_id}",
+        "occurred_at": occurred_at,
+        "stage": stage,
+        "stage_status": stage_status,
+        "event_type": stage,
+        "symbol": symbol,
+        "reason_detail": reason_detail,
+    }
+    if decision_status is not None:
+        event["decision_status"] = decision_status
+    if side is not None:
+        event["side"] = side
+    if quantity is not None:
+        event["quantity"] = quantity
+        if stage == "fill":
+            event["requested_quantity"] = quantity
+    if submitted_to_broker is not None:
+        event["submitted_to_broker"] = submitted_to_broker
+    snapshot: Dict[str, Any] = {
+        "status": snapshot_status,
+        "current_stage": stage,
+        "symbol": symbol,
+        "stages": {
+            stage: {
+                "status": stage_status,
+                "updated_at": occurred_at,
+            }
+        },
+        "identifiers": {
+            "runtime_id": [trader["runtime_id"]],
+            "binding_id": [trader["binding_id"]],
+            "persona_id": [trader["persona_id"]],
+        },
+        "created_at": "2026-12-07T06:59:00Z",
+        "updated_at": occurred_at,
+    }
+    if side is not None and stage == "fill":
+        snapshot["side"] = side
+    if quantity is not None and stage == "fill":
+        snapshot["quantity"] = quantity
+    return JourneyProjection(journey_id, TENANT_ID, "paper", [event], snapshot)
+
+
+def test_pulse_latest_outcome_reports_hold_from_decision_action_and_preserves_other_actions() -> None:
+    """BFF-COCKPIT-TODAY-HOLD-DECISION-20261207: _pulse_latest_outcome reads
+    outcome.reason_detail.decision_action after existing side/action fields."""
+    from services.control_plane.bff.management_read_models.service import _pulse_latest_outcome
+    from services.control_plane.bff.trade_journeys import _list_row, _parse_iso
+
+    snap = "2026-12-07T19:57:00Z"
+    binding_for = lambda trader: {
+        "id": trader["binding_id"],
+        "binding_id": trader["binding_id"],
+        "runtime_binding_id": trader["binding_id"],
+        "runtime_id": trader["runtime_id"],
+        "persona_id": trader["persona_id"],
+        "tenant_id": TENANT_ID,
+        "deployment_stage": "paper",
+        "deployment_mode": "paper",
+    }
+
+    class _SingleProjectionReader:
+        def __init__(self, projection: JourneyProjection) -> None:
+            self._projection = projection
+
+        def page_journeys(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(items=[self._projection])
+
+    # 1. Hosted 2026-12-07 pending_settlement hold journey shape (tj_fd6cc9ff-63e1-5da7-bacd-735ee50764dd)
+    hold_pending = _make_decision_journey_projection(
+        HENGYUE,
+        journey_id="tj_fd6cc9ff-63e1-5da7-bacd-735ee50764dd",
+        side="hold",
+        quantity=1,
+        stage_status="pending_settlement",
+        snapshot_status="open",
+        decision_status="pending_settlement",
+    )
+    list_row = _list_row(hold_pending, now=_parse_iso(snap))
+    assert list_row["side"] is None
+    assert list_row["outcome"]["kind"] == "open"
+    assert list_row["outcome"]["reason_code"] == "pending_settlement"
+    assert list_row["outcome"]["reason_detail"]["decision_action"] == "hold"
+    assert list_row["outcome"]["reason_detail"]["target_day"] == "2026-12-08"
+    assert list_row["outcome"]["reason_detail"]["expires_at"] == "2026-12-09T08:55:00+08:00"
+    assert "source_event_id" not in list_row["outcome"]
+
+    pending_out = _pulse_latest_outcome(_SingleProjectionReader(hold_pending), binding_for(HENGYUE), snap)
+    assert pending_out == {
+        "status": "available",
+        "occurred_at": "2026-12-07T06:59:00Z",
+        "journey_id": "tj_fd6cc9ff-63e1-5da7-bacd-735ee50764dd",
+        "symbol": "0050.TWSE",
+        "action": "hold",
+        "quantity": 1,
+        "decision_status": "open",
+        "reason": "pending_settlement",
+        "reason_code": "pending_settlement",
+        "source_event_id": None,
+        "submitted_to_broker": None,
+        "requested_quantity": 1,
+        "required": None,
+        "available": None,
+        "currency": None,
+        "focus_stage": "trade_decision",
+    }
+
+    # 2. Expired hold journey with reason target_session_not_reconciled_by_expiry
+    expired_snap = "2026-12-09T02:00:00Z"
+    hold_expired = _make_decision_journey_projection(
+        CHENGCHUAN,
+        journey_id="tj_ca533f3f-b2a8-57e9-bd4f-f2c4b0aa732f",
+        side="hold",
+        quantity=1,
+        stage_status="expired",
+        snapshot_status="expired",
+        decision_status="expired_no_price",
+        occurred_at="2026-12-09T00:55:21Z",
+        extra_reason_detail={"expired_at": "2026-12-09T08:55:21+08:00"},
+    )
+    expired_row = _list_row(hold_expired, now=_parse_iso(expired_snap))
+    assert expired_row["side"] is None
+    assert expired_row["outcome"]["kind"] == "expired"
+    assert expired_row["outcome"]["reason_code"] == "target_session_not_reconciled_by_expiry"
+    assert expired_row["outcome"]["reason_detail"]["decision_action"] == "hold"
+    assert "source_event_id" not in expired_row["outcome"]
+
+    expired_out = _pulse_latest_outcome(_SingleProjectionReader(hold_expired), binding_for(CHENGCHUAN), expired_snap)
+    assert expired_out == {
+        "status": "available",
+        "occurred_at": "2026-12-09T00:55:21Z",
+        "journey_id": "tj_ca533f3f-b2a8-57e9-bd4f-f2c4b0aa732f",
+        "symbol": "2317.TWSE",
+        "action": "hold",
+        "quantity": 1,
+        "decision_status": "expired",
+        "reason": "target_session_not_reconciled_by_expiry",
+        "reason_code": "target_session_not_reconciled_by_expiry",
+        "source_event_id": None,
+        "submitted_to_broker": None,
+        "requested_quantity": 1,
+        "required": None,
+        "available": None,
+        "currency": None,
+        "focus_stage": "trade_decision",
+    }
+
+    # 3. Buy and sell journeys keep exactly the action they report today (pending_settlement and filled)
+    buy_pending = _make_decision_journey_projection(
+        HENGYUE,
+        journey_id="tj-buy-pending",
+        side="buy",
+        quantity=46,
+        stage_status="pending_settlement",
+        snapshot_status="open",
+        decision_status="pending_settlement",
+    )
+    buy_out = _pulse_latest_outcome(_SingleProjectionReader(buy_pending), binding_for(HENGYUE), snap)
+    assert buy_out["action"] == "buy"
+    assert buy_out["quantity"] == 46
+    assert buy_out["reason_code"] == "pending_settlement"
+
+    buy_filled = _make_decision_journey_projection(
+        HENGYUE,
+        journey_id="tj-buy-filled",
+        side="buy",
+        quantity=50,
+        stage="fill",
+        stage_status="filled",
+        snapshot_status="filled",
+        decision_status=None,
+        submitted_to_broker=True,
+    )
+    assert _pulse_latest_outcome(_SingleProjectionReader(buy_filled), binding_for(HENGYUE), snap)["action"] == "buy"
+
+    sell_pending = _make_decision_journey_projection(
+        QINGHE,
+        journey_id="tj-sell-pending",
+        side="sell",
+        quantity=6,
+        stage_status="pending_settlement",
+        snapshot_status="open",
+        decision_status="pending_settlement",
+    )
+    sell_out = _pulse_latest_outcome(_SingleProjectionReader(sell_pending), binding_for(QINGHE), snap)
+    assert sell_out["action"] == "sell"
+    assert sell_out["quantity"] == 6
+    assert sell_out["reason_code"] == "pending_settlement"
+
+    sell_filled = _make_decision_journey_projection(
+        QINGHE,
+        journey_id="tj-sell-filled",
+        side="sell",
+        quantity=6,
+        stage="fill",
+        stage_status="filled",
+        snapshot_status="filled",
+        decision_status=None,
+        submitted_to_broker=True,
+    )
+    assert _pulse_latest_outcome(_SingleProjectionReader(sell_filled), binding_for(QINGHE), snap)["action"] == "sell"
+
+    # 4. Precedence: existing side/action fields take precedence over reason_detail.decision_action
+    buy_with_detail_action = _make_decision_journey_projection(
+        HENGYUE,
+        journey_id="tj-buy-precedence",
+        side="buy",
+        quantity=10,
+        stage_status="pending_settlement",
+        snapshot_status="open",
+        decision_status="pending_settlement",
+        extra_reason_detail={"decision_action": "sell"},
+    )
+    assert _pulse_latest_outcome(_SingleProjectionReader(buy_with_detail_action), binding_for(HENGYUE), snap)["action"] == "buy"
+
+    # 5. Journey with neither side nor action nor decision_action keeps action null
+    no_action_proj = _make_decision_journey_projection(
+        QINGHE,
+        journey_id="tj-no-action",
+        side=None,
+        quantity=1,
+        stage_status="pending_settlement",
+        snapshot_status="open",
+        decision_status="pending_settlement",
+    )
+    no_action_row = _list_row(no_action_proj, now=_parse_iso(snap))
+    assert no_action_row["side"] is None
+    assert no_action_row["outcome"]["reason_detail"]["decision_action"] is None
+    no_action_out = _pulse_latest_outcome(_SingleProjectionReader(no_action_proj), binding_for(QINGHE), snap)
+    assert no_action_out["action"] is None
+    assert set(no_action_out.keys()) == set(pending_out.keys())
+
+
+def test_cockpit_today_and_trading_pulse_propagate_hold_action_unchanged_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC3: cockpit today latest_decision and trading pulse latest_outcome carry
+    action=hold through existing mappings with zero extra fields or reads."""
+    snap = "2026-12-07T19:57:00Z"
+    store = _build_hosted_dev_store(snapshot_at=snap)
+    hold_pending = _make_decision_journey_projection(
+        HENGYUE,
+        journey_id="tj_fd6cc9ff-63e1-5da7-bacd-735ee50764dd",
+        side="hold",
+        quantity=1,
+        stage_status="pending_settlement",
+        snapshot_status="open",
+        decision_status="pending_settlement",
+    )
+    hold_expired = _make_decision_journey_projection(
+        CHENGCHUAN,
+        journey_id="tj_ca533f3f-b2a8-57e9-bd4f-f2c4b0aa732f",
+        side="hold",
+        quantity=1,
+        stage_status="expired",
+        snapshot_status="expired",
+        decision_status="expired_no_price",
+        occurred_at="2026-12-07T07:05:00Z",
+        extra_reason_detail={"expired_at": "2026-12-07T15:05:00+08:00"},
+    )
+    sell_pending = _make_decision_journey_projection(
+        QINGHE,
+        journey_id="tj-qinghe-sell-pending",
+        side="sell",
+        quantity=6,
+        stage_status="pending_settlement",
+        snapshot_status="open",
+        decision_status="pending_settlement",
+    )
+    projections = {
+        HENGYUE["binding_id"]: hold_pending,
+        CHENGCHUAN["binding_id"]: hold_expired,
+        QINGHE["binding_id"]: sell_pending,
+    }
+    page_calls: List[str] = []
+
+    class _CountingJourneyReader:
+        def page_journeys(
+            self,
+            *,
+            tenant_id: str,
+            environment: str,
+            filters: Dict[str, Any],
+            page_size: int = 1,
+            sort: str = "updated_at_desc",
+        ) -> Any:
+            bid = str(filters.get("binding_id") or "")
+            page_calls.append(bid)
+            proj = projections.get(bid)
+            return SimpleNamespace(items=[proj] if proj is not None else [])
+
+    store.trade_journey_projection_reader = lambda: _CountingJourneyReader()
+    client = _build_client(monkeypatch, store, snapshot_at=snap)
+
+    cockpit_resp = client.get("/bff/management/cockpit", headers=OPERATOR_HEADERS)
+    assert cockpit_resp.status_code == 200, cockpit_resp.text
+    cockpit_data = cockpit_resp.json()["data"]
+    assert len(page_calls) == 3
+
+    today_by_pid = {item["persona_id"]: item for item in cockpit_data["today"]["items"]}
+    assert today_by_pid[HENGYUE["persona_id"]]["latest_decision"] == {
+        "action": "hold",
+        "quantity": 1,
+        "status": "open",
+        "reason": "pending_settlement",
+        "occurred_at": "2026-12-07T06:59:00Z",
+        "symbol": "0050.TWSE",
+        "journey_id": "tj_fd6cc9ff-63e1-5da7-bacd-735ee50764dd",
+        "submitted_to_broker": None,
+    }
+    assert today_by_pid[CHENGCHUAN["persona_id"]]["latest_decision"] == {
+        "action": "hold",
+        "quantity": 1,
+        "status": "expired",
+        "reason": "target_session_not_reconciled_by_expiry",
+        "occurred_at": "2026-12-07T07:05:00Z",
+        "symbol": "2317.TWSE",
+        "journey_id": "tj_ca533f3f-b2a8-57e9-bd4f-f2c4b0aa732f",
+        "submitted_to_broker": None,
+    }
+    assert today_by_pid[QINGHE["persona_id"]]["latest_decision"] == {
+        "action": "sell",
+        "quantity": 6,
+        "status": "open",
+        "reason": "pending_settlement",
+        "occurred_at": "2026-12-07T06:59:00Z",
+        "symbol": "2330.TWSE",
+        "journey_id": "tj-qinghe-sell-pending",
+        "submitted_to_broker": None,
+    }
+
+    cockpit_pulse_by_pid = {row["persona_id"]: row for row in cockpit_data["trading_pulse"]["runtime_rows"]}
+    assert cockpit_pulse_by_pid[HENGYUE["persona_id"]]["latest_outcome"]["action"] == "hold"
+    assert cockpit_pulse_by_pid[CHENGCHUAN["persona_id"]]["latest_outcome"]["action"] == "hold"
+    assert cockpit_pulse_by_pid[QINGHE["persona_id"]]["latest_outcome"]["action"] == "sell"
+
+    page_calls.clear()
+    cockpit_snapshots.clear()
+    pulse_resp = client.get("/bff/management/trading-pulse", headers=OPERATOR_HEADERS)
+    assert pulse_resp.status_code == 200, pulse_resp.text
+    assert len(page_calls) == 3
+    pulse_by_pid = {row["persona_id"]: row for row in pulse_resp.json()["data"]["runtime_rows"]}
+    assert pulse_by_pid[HENGYUE["persona_id"]]["latest_outcome"]["action"] == "hold"
+    assert pulse_by_pid[HENGYUE["persona_id"]]["latest_outcome"]["reason_code"] == "pending_settlement"
+    assert pulse_by_pid[CHENGCHUAN["persona_id"]]["latest_outcome"]["action"] == "hold"
+    assert pulse_by_pid[CHENGCHUAN["persona_id"]]["latest_outcome"]["reason_code"] == "target_session_not_reconciled_by_expiry"
+    assert pulse_by_pid[QINGHE["persona_id"]]["latest_outcome"]["action"] == "sell"
