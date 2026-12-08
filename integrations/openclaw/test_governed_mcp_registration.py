@@ -113,3 +113,45 @@ def test_no_persona_profile_gains_mcp_tools_from_registration():
     assert not any("mcp" in str(t).lower() or t in sync.GRANTABLE_PERSONA_BROKERED_TOOLS - {
         "tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield",
         "read_action_evidence_segment"} for t in profile["allow"])
+
+
+def test_governed_mcp_reconcile_has_a_production_startup_caller(monkeypatch):
+    """ensure_governed_mcp_servers must run from adapter startup, not only from a manual POST."""
+    import threading
+    import importlib
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / "services" / "openclaw-gateway-adapter"))
+    try:
+        adapter_main = importlib.import_module("main")
+    finally:
+        sys.path.pop(0)
+
+    calls = []
+    ran = threading.Event()
+
+    def fake_ensure(runner, env=None):
+        calls.append(runner)
+        ran.set()
+        return {"status": "ok"}
+
+    monkeypatch.setattr(adapter_main, "ensure_governed_mcp_servers", fake_ensure)
+    monkeypatch.setenv(adapter_main.GOVERNED_MCP_RECONCILE_INTERVAL_ENV, "900")
+    adapter_main._governed_mcp_reconcile_state.update(thread=None, stop=None, last=None)
+    try:
+        adapter_main.start_governed_mcp_reconcile()
+        assert ran.wait(5), "startup hook never reconciled"
+        assert adapter_main._governed_mcp_reconcile_state["thread"].daemon is True
+    finally:
+        adapter_main.stop_governed_mcp_reconcile()
+    assert calls
+
+    failing = adapter_main.reconcile_governed_mcp_servers_once(
+        runner=lambda a: None, env={})
+    assert failing["status"] in {"ok", "failed"}
+    monkeypatch.setattr(adapter_main, "ensure_governed_mcp_servers",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("gateway down")))
+    assert adapter_main.reconcile_governed_mcp_servers_once()["status"] == "failed"
