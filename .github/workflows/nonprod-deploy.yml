@@ -3400,6 +3400,9 @@ jobs:
           PANTHEON_DEV_ARTIFACT_CANDIDATE_ACTIONS_ARTIFACT_SHA256: ${{ needs.deploy-dev.outputs.artifact_candidate_digest }}
           PANTHEON_DEV_ARTIFACT_OPERATION: verify
           PANTHEON_DEV_ARTIFACT_TARGET: final
+          # Opt-in roundtrip only: this explicit flag (not scope, which prepare rewrites) makes the driver seal the steady expectation.
+          PANTHEON_DEV_ARTIFACT_SCOPE: auto
+          PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY: ${{ inputs.run_exact_artifact_roundtrip && 'true' || 'false' }}
           GITHUB_TOKEN: ${{ github.token }}
           REMOTE_USER: ${{ vars.NONPROD_REMOTE_USER }}
           DEV_VM: ${{ vars.DEV_VM || 'pantheon-dev-deploy' }}
