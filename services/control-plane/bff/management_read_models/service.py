@@ -32,6 +32,7 @@ import threading
 import time
 import uuid
 from contextvars import ContextVar, copy_context
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -74,6 +75,7 @@ from services.control_plane.bff.models import (
 )
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as _FuturesTimeoutError, wait as _futures_wait
 from services.control_plane.bff.core.owner_reads import (
+    ReadSnapshots,
     authorization,
     cached_owner_call,
     capture_narrow_port_unavailable,
@@ -189,6 +191,93 @@ _COCKPIT_SECTION_EXECUTOR = ThreadPoolExecutor(
 _MANAGEMENT_STORE_OVERRIDE: ContextVar[Optional[Any]] = ContextVar(
     "bff_management_store_override", default=None
 )
+
+
+# Per-section last complete value for the overview cockpit. Failure-only reuse
+# (same ReadSnapshots pattern as meetings/client.py _INBOX_MEETING_SNAPSHOTS):
+# consulted only when a section missed the read budget or timed out. In-process,
+# keyed by a digest of the caller credential, never the credential itself.
+_COCKPIT_LAST_GOOD_SECTIONS = {
+    "trading_pulse": "management_trading_pulse",
+    "today": "today",
+    "attention": "attention",
+    "capital_snapshot": "capital_snapshot",
+}
+_COCKPIT_LAST_GOOD_MAX_AGE_ENV = "PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS"
+_COCKPIT_LAST_GOOD_DEFAULT_MAX_AGE_SECONDS = 300.0
+_COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS = 600.0
+_COCKPIT_SECTION_LAST_GOOD = ReadSnapshots(
+    entries=256, bytes_limit=16 * 1024 * 1024,
+    ttl=_COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS, ttl_limit=_COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS,
+)
+_COCKPIT_LAST_GOOD_BAD_REASONS = frozenset({"read_timeout", "section_error", "capital_read_error"})
+
+
+def _cockpit_last_good_max_age() -> float:
+    raw = os.getenv(_COCKPIT_LAST_GOOD_MAX_AGE_ENV)
+    try:
+        value = float(raw) if raw is not None and raw.strip() else _COCKPIT_LAST_GOOD_DEFAULT_MAX_AGE_SECONDS
+    except (TypeError, ValueError):
+        value = _COCKPIT_LAST_GOOD_DEFAULT_MAX_AGE_SECONDS
+    return max(0.0, min(value, _COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS))
+
+
+def _cockpit_last_good_key(view: Optional[str], name: str) -> Optional[tuple]:
+    auth = authorization.get()
+    if view != "overview" or not auth or name not in _COCKPIT_LAST_GOOD_SECTIONS:
+        return None
+    return (hashlib.sha256(auth.encode()).digest(), selected_tenant.get(), view, name)
+
+
+def _cockpit_section_surface(name: str, value: Any) -> Optional[Dict[str, Any]]:
+    surfaces = ((value.get("meta") or {}).get("surfaces") or {}) if isinstance(value, dict) else {}
+    surf = surfaces.get(_COCKPIT_LAST_GOOD_SECTIONS[name])
+    if surf is None and name == "trading_pulse":
+        surf = surfaces.get("trading_pulse")
+    return surf if isinstance(surf, dict) else None
+
+
+def _cockpit_remember_section(view: Optional[str], name: str, value: Any) -> None:
+    """Remember a completed, non-failed section value; failures never replace it."""
+    key = _cockpit_last_good_key(view, name)
+    if key is None or not isinstance(value, dict):
+        return
+    surf = _cockpit_section_surface(name, value)
+    if isinstance(surf, dict) and (
+        surf.get("status") == "unavailable" or surf.get("reason") in _COCKPIT_LAST_GOOD_BAD_REASONS
+        or surf.get("source") in {"incomplete_read", "management_read_timeout", "error"}
+    ):
+        return
+    try:
+        stored = {
+            "value": deepcopy(value),
+            "last_known_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "stored_at": _COCKPIT_SECTION_LAST_GOOD.clock(),
+        }
+    except Exception:
+        return
+    _COCKPIT_SECTION_LAST_GOOD.remember(key, stored)
+
+
+def _cockpit_last_good_section(view: Optional[str], name: str) -> Optional[Dict[str, Any]]:
+    """A private copy of the last complete section value, labelled, or None."""
+    key = _cockpit_last_good_key(view, name)
+    max_age = _cockpit_last_good_max_age()
+    if key is None or max_age <= 0.0:
+        return None
+    cached = _COCKPIT_SECTION_LAST_GOOD.lookup(key)
+    if cached is None or _COCKPIT_SECTION_LAST_GOOD.clock() - cached["stored_at"] > max_age:
+        return None
+    value = deepcopy(cached["value"])
+    surfaces = value.setdefault("meta", {}).setdefault("surfaces", {})
+    surface_key = _COCKPIT_LAST_GOOD_SECTIONS[name]
+    if surface_key not in surfaces and name == "trading_pulse" and "trading_pulse" in surfaces:
+        surface_key = "trading_pulse"
+    surfaces[surface_key] = dict(surfaces.get(surface_key) or {"source": "last_good"}, status="degraded", staleness={
+        "served_from": "cache", "last_known_at": cached["last_known_at"],
+    })
+    return value
+
 
 
 def _cockpit_shared_runtime_bindings(store: Any) -> List[Dict[str, Any]]:
@@ -6256,6 +6345,9 @@ class ManagementService:
                     "reason": ("read_timeout" if isinstance(exc, TimeoutError) else "capital_read_error")
                     if name == "capital_snapshot" else "section_error",
                 }}}}
+            # A computation that finishes after the deadline is still remembered
+            # for the next read; failures are filtered out inside.
+            _cockpit_remember_section(view, name, value)
             after_remaining = remaining_management_read_budget()
             if after_remaining is None or after_remaining > 0.0 or name in ("runtime_health", "operator_home"):
                 sections[name] = value
@@ -6359,12 +6451,26 @@ class ManagementService:
         """Format completed reads; missing sections remain explicitly unavailable."""
         snap = snapshot_at
         incomplete_sections: List[str] = []
+        last_good_sections: List[str] = []
 
         omitted = {"operator_home", "human_inbox", "alerts", "anomalies"} if view == "overview" else set()
 
         def section(name: str, surface_key: str) -> Dict[str, Any]:
             if name in omitted:
                 return {"meta": {"surfaces": {surface_key: {"status": "not_requested", "source": "view_selection"}}}}
+            if view == "overview" and name in _COCKPIT_LAST_GOOD_SECTIONS:
+                present = sections.get(name)
+                psurf = _cockpit_section_surface(name, present) if present is not None else None
+                missing = present is None or (
+                    isinstance(psurf, dict) and psurf.get("status") == "unavailable"
+                    and (psurf.get("reason") == "read_timeout"
+                         or psurf.get("source") in {"incomplete_read", "management_read_timeout"})
+                )
+                if missing:
+                    good = _cockpit_last_good_section(view, name)
+                    if good is not None:
+                        last_good_sections.append(name)
+                        return good
             if name in sections:
                 val = sections[name]
                 surf = ((val.get("meta") or {}).get("surfaces") or {}).get(surface_key)
@@ -6555,6 +6661,7 @@ class ManagementService:
             capital = section("capital_snapshot", "capital_snapshot")
             surface = capital["meta"]["surfaces"]["capital_snapshot"]
             payload["meta"]["surfaces"]["capital_snapshot"] = surface
+            payload["meta"]["last_good_sections"] = list(last_good_sections)
             payload["data"]["portfolio_book_summary"] = capital.get("data") or {
                 **{key: None for key in ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl", "currency", "as_of")},
                 "persona_breakdown": [], "unavailable_reasons": {"capital_snapshot": surface.get("reason", "capital_unavailable")},

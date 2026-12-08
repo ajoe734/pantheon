@@ -3077,6 +3077,13 @@
       "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
     },
     {
+      "file": "tests/test_cockpit_section_last_good.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-COCKPIT-SECTION-LAST-GOOD-20261207: hosted-shape overview serves a timed-out section's last complete value with staleness labels, max age, caller isolation, late-completion storage, failure exclusion and mutation safety; no main imports."
+    },
+    {
       "file": "tests/test_control_room_slim_views.py",
       "layer": "router",
       "imports_main": false,

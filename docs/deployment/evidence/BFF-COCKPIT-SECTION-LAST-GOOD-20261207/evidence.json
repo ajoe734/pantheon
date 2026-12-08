@@ -1,0 +1,75 @@
+{
+  "task": "BFF-COCKPIT-SECTION-LAST-GOOD-20261207",
+  "kind": "functional_only_no_hosted_measurement",
+  "behaviour": {
+    "sections_covered": [
+      "trading_pulse",
+      "today",
+      "attention",
+      "capital_snapshot"
+    ],
+    "never_served_from_store": [
+      "runtime_health",
+      "system_health",
+      "health_status"
+    ],
+    "served_marker": {
+      "status": "degraded",
+      "staleness": {
+        "served_from": "cache",
+        "last_known_at": "<time value was computed>"
+      },
+      "meta.last_good_sections": "list of served sections; absent from incomplete_sections"
+    },
+    "remembered_only_when": "completed, surface not unavailable, reason not read_timeout/section_error/capital_read_error; late finish after deadline is remembered; failures never stored or replacing",
+    "default_cockpit": "unchanged; no last_good_sections key, store untouched (test_default_cockpit_unchanged)"
+  },
+  "runtime_budget": {
+    "store": "ReadSnapshots in-process (same class as meetings/client.py _INBOX_MEETING_SNAPSHOTS), no new cache class",
+    "key": "sha256(credential) + tenant + view + section; credential never retained",
+    "max_age_seconds": {
+      "env": "PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS",
+      "default": 300,
+      "cap": 600,
+      "zero": "disables serving"
+    },
+    "caps": {
+      "entries": 256,
+      "bytes": 16777216,
+      "ttl_hard_bound_seconds": 600,
+      "eviction": "oldest-write first, plus ttl expiry"
+    },
+    "key_cardinality": "callers x tenants x 4 sections (view fixed to overview); 4 entries per caller-tenant",
+    "bytes_per_entry_measured_on_hosted_shape_overview": {
+      "capital_snapshot": 5055,
+      "trading_pulse": 141120,
+      "attention": 19382,
+      "today": 7521,
+      "per_caller_tenant_total": 173078,
+      "full_overview_response_json_bytes": 30703,
+      "note": "charge is the in-memory object-graph size used by ReadSnapshots, not JSON size"
+    },
+    "capacity": "byte cap holds about 96 caller-tenant pairs fully populated; entry cap holds 64; beyond that oldest entries are evicted and that caller sees today's read_timeout behaviour",
+    "writers": "no file, table, queue writer or recurring job added"
+  },
+  "tests": {
+    "new": "services/control-plane/bff/tests/test_cockpit_section_last_good.py (11 pass)",
+    "covers": [
+      "timed-out pulse + dependent today/attention served from cache",
+      "no last good -> read_timeout as before",
+      "late computation stored and served next",
+      "older than max age not served",
+      "other caller never served",
+      "key digest/tenant/view partition",
+      "failures never remembered nor replace; real data state kept unchanged",
+      "mutation of served copy leaves remembered value intact",
+      "default cockpit unchanged"
+    ],
+    "ran_with": "/tmp/pv venv: cockpit_hosted_scale_routes + section_start_order + control_room_slim_views + section_last_good all pass (25+11)",
+    "preexisting_failures": "test_bff_management_cockpit.py has 8 failures identical with and without this change (verified on stashed service.py): rollback-owner and provenance-field cases"
+  },
+  "changed_existing_test_files": {
+    "test_control_room_slim_views.py": "added autouse fixture clearing the section last-good store; no assertion changed. Needed because test_capital_failure_has_named_state_and_nulls[TimeoutError] now correctly finds a last complete capital value left by an earlier test in the same process"
+  },
+  "hosted_acceptance": "item 9 is measured by the chain owner after release; nothing hosted was run here"
+}
