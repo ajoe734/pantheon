@@ -35,7 +35,8 @@ One executable, **read-only** probe per feature chain, placed directly in
 | Item | Contract |
 |---|---|
 | Owner | One of the first 20 lines must be `# acceptance-owner: <TASK-ID or chain-id>` (`//` also accepted). A probe without it is recorded as failed. |
-| Input (env) | `ACCEPTANCE_BACKEND_SHA`, `ACCEPTANCE_FRONTEND_SHA`, `ACCEPTANCE_FE_URL`, `ACCEPTANCE_BFF_URL` |
+| Compose service (optional) | One of the first 20 lines may declare `# acceptance-compose-service: <compose-service>` (`//` also accepted) when the probe needs hosted-internal inputs that already live in a running dev container. The stage runs it read-only on the dev VM through `scripts/dev_vm_ssh.sh` inside the running container of that service in compose project `pantheon` with that container's own environment: no runner secret or credential is passed into the container, nothing is written to the container filesystem or image, and the probe plus any helper it imports from `acceptance/` are streamed on stdin while `services/*` modules come from the deployed image. A missing running container (`probe_container_unavailable`) or transport error (`probe_transport_failed`) is recorded `failed`, never `skipped`. Probes without this header run on the runner as before. |
+| Input (env) | `ACCEPTANCE_BACKEND_SHA`, `ACCEPTANCE_FRONTEND_SHA`, `ACCEPTANCE_FE_URL`, `ACCEPTANCE_BFF_URL` (runner probes only; compose-service probes receive only their own container environment) |
 | Exit `0` | passed |
 | Exit `77` | skipped (not applicable to this pair; not a failure) |
 | Any other exit, timeout (300 s), non-executable | failed |
@@ -354,11 +355,11 @@ stdout only, no files, no new writer.
 
 ## daily-bars-volume probe (`acceptance/probes/daily-bars-volume`)
 
-Owner DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125. Read-only: `GET $ACCEPTANCE_SOURCE_INGEST_URL/api/source-ingest/health`, field
+Owner DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125. Declares `# acceptance-compose-service: source-ingest-scheduler`, whose compose environment holds `SOURCE_INGEST_API_URL=http://source-ingest:8097`. Read-only: `GET <base>/api/source-ingest/health` where `<base>` is `ACCEPTANCE_SOURCE_INGEST_URL` if set, else `SOURCE_INGEST_API_URL`, field
 `daily_bars.volume` (optional `ACCEPTANCE_SOURCE_INGEST_TOKEN`, `ACCEPTANCE_DAILY_BARS_FIX_DATE`, default 2026-11-26). It reports the
 number of stored days whose traded value is null on more than 5 % of their traded rows (days the completion has examined; the
 payload also counts `unexamined_days` and `unretained_days`) and fails when any such day is newer than the fix date. Older days
-are reported while the completion fills them. Exit 77 when the URL is unset.
+are reported while the completion fills them. Exit 77 when neither URL variable is set.
 
 ## discovery-pipeline probe (`acceptance/probes/discovery-pipeline`)
 

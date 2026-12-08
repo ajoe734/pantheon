@@ -1,6 +1,7 @@
 """Request owner reads and bounded, read-only cockpit snapshot reuse."""
 from collections import OrderedDict
 import asyncio
+import contextlib
 from contextvars import ContextVar, copy_context
 from functools import wraps
 from http.cookies import SimpleCookie
@@ -23,12 +24,85 @@ management_read_deadline: ContextVar[Optional[float]] = ContextVar("management_r
 cockpit_read_reuse: ContextVar[bool] = ContextVar("cockpit_read_reuse", default=False)
 fresh_telemetry_reads: ContextVar[bool] = ContextVar("fresh_telemetry_reads", default=False)
 _retaining_port_source: ContextVar[bool] = ContextVar("retaining_port_source", default=False)
+_narrow_port_unavailable_sink: ContextVar[Optional[list[tuple[str, Optional[Exception]]]]] = ContextVar(
+    "owner_read_narrow_port_unavailable_sink", default=None
+)
+
+
+def note_narrow_port_unavailable(key: str, error: Optional[Exception] = None) -> None:
+    """Record that a narrow port read in the current call tree was unavailable.
+
+    Enclosing shared request-cache callers use this signal so an unavailable
+    narrow port fallback (such as an empty list) is never cached as a valid
+    empty result for other sections in the same request.
+    """
+    sink = _narrow_port_unavailable_sink.get()
+    if sink is not None:
+        sink.append((key, error))
+
+
+@contextlib.contextmanager
+def capture_narrow_port_unavailable():
+    """Collect narrow-port unavailability signals inside the current call tree."""
+    sink: list[tuple[str, Optional[Exception]]] = []
+    outer = _narrow_port_unavailable_sink.get()
+    token = _narrow_port_unavailable_sink.set(sink)
+    try:
+        yield sink
+    finally:
+        _narrow_port_unavailable_sink.reset(token)
+        if outer is not None and sink:
+            outer.extend(sink)
+
+
+def _is_shorter_deadline(entry_deadline: Optional[float], caller_deadline: Optional[float]) -> bool:
+    """True when ``entry_deadline`` is strictly tighter than ``caller_deadline``."""
+    if entry_deadline is None:
+        return False
+    if caller_deadline is None:
+        return True
+    return entry_deadline < caller_deadline
+
+
+def _is_unavailable_result(value: Any) -> bool:
+    return value == "unavailable" or (isinstance(value, tuple) and bool(value) and value[0] == "unavailable")
+
+
+def _is_unavailable_or_empty(ok: bool, value: Any) -> bool:
+    if not ok or _is_unavailable_result(value):
+        return True
+    if value is None or value == [] or value == () or value == {}:
+        return True
+    return False
+
+
+def _is_unretainable_snapshot(value: Any) -> bool:
+    if _is_unavailable_result(value):
+        return True
+    if isinstance(value, dict):
+        scope = value.get("operator_scope")
+        if isinstance(scope, dict) and scope.get("status") in {"unavailable", "partial"}:
+            return True
+        meta = value.get("meta")
+        if isinstance(meta, dict) and (meta.get("partial") or meta.get("last_good_sections")):
+            return True
+        data = value.get("data")
+        if isinstance(data, dict):
+            if data.get("incomplete_sections"):
+                return True
+            tp = data.get("trading_pulse")
+            if isinstance(tp, dict):
+                tp_inner = tp.get("data") if isinstance(tp.get("data"), dict) else tp
+                tp_scope = (tp_inner.get("summary") or {}).get("operator_scope") if isinstance(tp_inner, dict) else None
+                if isinstance(tp_scope, dict) and tp_scope.get("status") in {"unavailable", "partial"}:
+                    return True
+    return False
 
 _COCKPIT_READ_PATHS = frozenset(
     "/bff/management/" + suffix for suffix in (
         "cockpit", "portfolio-book", "persona-league", "persona-league/rankings",
         "quarterly-ranking", "quarterly-ranking/formula", "persona-fleet",
-        "trading-pulse", "trading-pulse/rankings",
+        "trading-pulse", "trading-pulse/rankings", "shell-summary",
     )
 )
 
@@ -80,11 +154,13 @@ class ReadSnapshots:
     retained. In-flight slots are bounded as well as retained entries/bytes.
     Oversized or saturated reads compute normally without retention.
     """
-    def __init__(self, *, entries=128, bytes_limit=64 * 1024 * 1024, ttl=10.0, clock=None):
-        self.limit, self.bytes_limit, self.ttl = entries, bytes_limit, min(ttl, 30.0)
+    def __init__(self, *, entries=128, bytes_limit=64 * 1024 * 1024, ttl=10.0, clock=None,
+                 ttl_limit=30.0):
+        self.limit, self.bytes_limit, self.ttl = entries, bytes_limit, min(ttl, ttl_limit)
         self.clock = clock or (lambda: time.monotonic())
         self.lock = threading.Lock()
         self.entries = OrderedDict()
+        self._entry_deadlines: dict[Any, Optional[float]] = {}
         self.inflight = {}
         self.bytes = 0
         with _snapshot_pools_lock:
@@ -93,59 +169,139 @@ class ReadSnapshots:
     def clear(self):
         with self.lock:
             self.entries.clear()
+            self._entry_deadlines.clear()
             self.bytes = 0
 
-    def read(self, key, compute):
-        now = self.clock()
+    def _prune(self, now):
+        # Caller holds the pool lock. Expiration never depends on access order.
+        for key, (expires, _, size) in list(self.entries.items()):
+            if now >= expires:
+                del self.entries[key]
+                self._entry_deadlines.pop(key, None)
+                self.bytes -= size
+
+    def lookup(self, key):
+        """Last-good lookup without joining in-flight reads or extending TTL/FIFO."""
         with self.lock:
-            for old_key, (expires, _, size) in list(self.entries.items()):
-                if now >= expires:
-                    del self.entries[old_key]
-                    self.bytes -= size
+            self._prune(self.clock())
             entry = self.entries.get(key)
-            if entry is not None:
-                self.entries.move_to_end(key)
-                return entry[1]
-            flight = self.inflight.get(key)
-            leader = flight is None
-            if leader and len(self.inflight) < self.limit:
-                flight = {"event": threading.Event()}
-                self.inflight[key] = flight
-        if flight is None:
-            return compute()
-        if not leader:
-            remaining = remaining_management_read_budget(30.0)
-            if not flight["event"].wait(max(0.0, remaining)):
-                raise TimeoutError("snapshot read timed out waiting for in-flight read")
-            if "value" in flight:
-                return flight["value"]
-            # A failed read is shared only with its current waiters, never
-            # retained for the next request or turned into healthy empty data.
-            raise flight["error"]
+            return entry[1] if entry is not None else None
+
+    def discard(self, key):
+        with self.lock:
+            old = self.entries.pop(key, None)
+            self._entry_deadlines.pop(key, None)
+            if old is not None:
+                self.bytes -= old[2]
+
+    def remember(self, key, value, *, started_at=None):
+        """Retain an explicitly successful read without suppressing fresh reads.
+
+        This opt-in path uses oldest-write eviction. Existing single-flight
+        consumers keep their current TTL ceiling and LRU behavior in read().
+        started_at can include projection/copy time in the retention window.
+        """
+        now = self.clock() if started_at is None else started_at
         try:
-            value = compute()
-            flight["value"] = value
+            size = _snapshot_size((key, value))
+        except TypeError:
+            size = self.bytes_limit + 1
+        with self.lock:
+            self._prune(self.clock())
+            old = self.entries.pop(key, None)
+            self._entry_deadlines.pop(key, None)
+            if old is not None:
+                self.bytes -= old[2]
+            if size > self.bytes_limit or self.clock() >= now + self.ttl:
+                return
+            while self.entries and (len(self.entries) >= self.limit or self.bytes + size > self.bytes_limit):
+                old_key, (_, _, old_size) = self.entries.popitem(last=False)
+                self._entry_deadlines.pop(old_key, None)
+                self.bytes -= old_size
+            self.entries[key] = (now + self.ttl, value, size)
+            self._entry_deadlines[key] = None
+            self.bytes += size
+
+    def read(self, key, compute):
+        while True:
+            now = self.clock()
+            caller_deadline = management_read_deadline.get()
+            with self.lock:
+                self._prune(now)
+                entry = self.entries.get(key)
+                if entry is not None:
+                    entry_deadline = self._entry_deadlines.get(key)
+                    if not (
+                        _is_unavailable_or_empty(True, entry[1])
+                        and _is_shorter_deadline(entry_deadline, caller_deadline)
+                    ):
+                        self.entries.move_to_end(key)
+                        return entry[1]
+                flight = self.inflight.get(key)
+                leader = flight is None
+                if leader and len(self.inflight) < self.limit:
+                    flight = {"event": threading.Event(), "deadline": caller_deadline}
+                    self.inflight[key] = flight
+            if flight is None:
+                return compute()
+            if not leader:
+                remaining = remaining_management_read_budget(30.0)
+                if not flight["event"].wait(max(0.0, remaining)):
+                    raise TimeoutError("snapshot read timed out waiting for in-flight read")
+                if "value" in flight:
+                    value = flight["value"]
+                    unusable = bool(flight.get("narrow_unavailable")) or _is_unavailable_or_empty(True, value)
+                    if unusable and _is_shorter_deadline(flight.get("deadline"), caller_deadline):
+                        rem_after = remaining_management_read_budget()
+                        if rem_after is None or rem_after > 0.0:
+                            continue
+                    if flight.get("narrow_unavailable"):
+                        outer_sink = _narrow_port_unavailable_sink.get()
+                        if outer_sink is not None:
+                            outer_sink.extend(flight["narrow_unavailable"])
+                    return value
+                if _is_shorter_deadline(flight.get("deadline"), caller_deadline):
+                    rem_after = remaining_management_read_budget()
+                    if rem_after is None or rem_after > 0.0:
+                        continue
+                # A failed read is shared only with its current waiters, never
+                # retained for the next request or turned into healthy empty data.
+                raise flight["error"]
             try:
-                size = _snapshot_size((key, value))
-                if value == "unavailable" or (isinstance(value, tuple) and value and value[0] == "unavailable"):
+                with capture_narrow_port_unavailable() as sink:
+                    value = compute()
+                flight["value"] = value
+                if sink:
+                    flight["narrow_unavailable"] = list(sink)
+                try:
+                    size = _snapshot_size((key, value))
+                    if sink or _is_unretainable_snapshot(value):
+                        size = self.bytes_limit + 1
+                except TypeError:
                     size = self.bytes_limit + 1
-            except TypeError:
-                size = self.bytes_limit + 1
-            with self.lock:
-                if size <= self.bytes_limit and self.clock() < now + self.ttl:
-                    while self.entries and (len(self.entries) >= self.limit or self.bytes + size > self.bytes_limit):
-                        _, (_, _, old_size) = self.entries.popitem(last=False)
-                        self.bytes -= old_size
-                    self.entries[key] = (now + self.ttl, value, size)
-                    self.bytes += size
-            return value
-        except BaseException as exc:
-            flight["error"] = exc
-            raise
-        finally:
-            with self.lock:
-                self.inflight.pop(key, None)
-            flight["event"].set()
+                with self.lock:
+                    now_after = self.clock()
+                    self._prune(now_after)
+                    old = self.entries.pop(key, None)
+                    self._entry_deadlines.pop(key, None)
+                    if old is not None:
+                        self.bytes -= old[2]
+                    if size <= self.bytes_limit and now_after < now + self.ttl:
+                        while self.entries and (len(self.entries) >= self.limit or self.bytes + size > self.bytes_limit):
+                            old_key, (_, _, old_size) = self.entries.popitem(last=False)
+                            self._entry_deadlines.pop(old_key, None)
+                            self.bytes -= old_size
+                        self.entries[key] = (now + self.ttl, value, size)
+                        self._entry_deadlines[key] = caller_deadline
+                        self.bytes += size
+                return value
+            except BaseException as exc:
+                flight["error"] = exc
+                raise
+            finally:
+                with self.lock:
+                    self.inflight.pop(key, None)
+                flight["event"].set()
 
 
 cockpit_snapshots = ReadSnapshots()
@@ -162,13 +318,25 @@ def _seed_request_sources(caller: bytes) -> None:
     if cache is None:
         return
     tenant = selected_tenant.get()
+    caller_deadline = management_read_deadline.get()
     now = cockpit_snapshots.clock()
+    to_seed: list[tuple[Any, Any, Optional[float]]] = []
     with cockpit_snapshots.lock:
         for key, (expires, value, _) in cockpit_snapshots.entries.items():
             if (expires > now and key[:2] == (caller, tenant)
                     and isinstance(key[2], tuple) and key[2]
                     and key[2][0] in {"pcr_personas", "pcr_bindings", "pcr_runtime_bindings", "pcr_pools", "pcr_plans"}):
-                cache.setdefault(key[2], (True, value))
+                entry_deadline = cockpit_snapshots._entry_deadlines.get(key)
+                if _is_unavailable_or_empty(True, value) and _is_shorter_deadline(entry_deadline, caller_deadline):
+                    continue
+                to_seed.append((key[2], value, entry_deadline))
+    if to_seed:
+        with _CACHE_LOCK:
+            deadlines = _key_deadlines_map(cache)
+            for req_key, value, entry_deadline in to_seed:
+                if req_key not in cache:
+                    cache[req_key] = (True, value)
+                    deadlines[req_key] = entry_deadline
 
 
 def reusable_read_snapshot(key: Any, compute: Any) -> Any:
@@ -263,12 +431,50 @@ def remaining_management_read_budget(
 
 _CACHE_LOCK = threading.Lock()
 _KEY_LOCKS_SENTINEL = object()
+_KEY_DEADLINES_SENTINEL = object()
 
 
 class _RequestReadCache(dict):
     def __init__(self) -> None:
         super().__init__()
         self._key_locks: dict[Any, threading.RLock] = {}
+        self._key_deadlines: dict[Any, Optional[float]] = {}
+
+
+def _key_deadlines_map(cache: dict[Any, Any]) -> dict[Any, Optional[float]]:
+    """Return the per-key deadline map for ``cache``. Caller holds ``_CACHE_LOCK``."""
+    deadlines = getattr(cache, "_key_deadlines", None)
+    if not isinstance(deadlines, dict):
+        deadlines = cache.get(_KEY_DEADLINES_SENTINEL)
+        if not isinstance(deadlines, dict):
+            deadlines = {}
+            try:
+                setattr(cache, "_key_deadlines", deadlines)
+            except AttributeError:
+                cache[_KEY_DEADLINES_SENTINEL] = deadlines
+    return deadlines
+
+
+def _get_reusable_cached_entry(
+    cache: dict[Any, Any], key: Any, caller_deadline: Optional[float]
+) -> Optional[tuple[bool, Any]]:
+    with _CACHE_LOCK:
+        if key not in cache:
+            return None
+        entry = cache[key]
+        entry_deadline = _key_deadlines_map(cache).get(key)
+    ok, val = entry
+    if _is_unavailable_or_empty(ok, val) and _is_shorter_deadline(entry_deadline, caller_deadline):
+        return None
+    return entry
+
+
+def _store_cached_entry(
+    cache: dict[Any, Any], key: Any, ok: bool, val: Any, caller_deadline: Optional[float]
+) -> None:
+    with _CACHE_LOCK:
+        cache[key] = (ok, val)
+        _key_deadlines_map(cache)[key] = caller_deadline
 
 
 def _key_lock(cache: dict[Any, Any], key: Any) -> threading.RLock:
@@ -316,53 +522,69 @@ def cached_owner_call(key: Any, fn: Any) -> Any:
     cache = request_read_cache.get()
     if cache is None:
         return fn()
-    if key not in cache:
-        lock = _key_lock(cache, key)
-        remaining = remaining_management_read_budget()
-        if remaining is not None:
-            if remaining <= 0.0:
-                raise TimeoutError("owner read budget exhausted")
-            if not lock.acquire(timeout=remaining):
-                raise TimeoutError("owner read timed out waiting for in-flight read")
-        else:
-            lock.acquire()
+    caller_deadline = management_read_deadline.get()
+    cached = _get_reusable_cached_entry(cache, key, caller_deadline)
+    if cached is not None:
+        ok, val = cached
+        if not ok:
+            raise val
+        return val
+    lock = _key_lock(cache, key)
+    remaining = remaining_management_read_budget()
+    if remaining is not None:
+        if remaining <= 0.0:
+            raise TimeoutError("owner read budget exhausted")
+        if not lock.acquire(timeout=remaining):
+            raise TimeoutError("owner read timed out waiting for in-flight read")
+    else:
+        lock.acquire()
+    try:
+        cached = _get_reusable_cached_entry(cache, key, caller_deadline)
+        if cached is not None:
+            ok, val = cached
+            if not ok:
+                raise val
+            return val
+        rem_inner = remaining_management_read_budget()
+        if rem_inner is not None and rem_inner <= 0.0:
+            raise TimeoutError("owner read budget exhausted")
         try:
-            if key not in cache:
-                rem_inner = remaining_management_read_budget()
-                if rem_inner is not None and rem_inner <= 0.0:
-                    raise TimeoutError("owner read budget exhausted")
-                try:
-                    # These are source collections whose ports copy or only
-                    # inspect borrowed rows. Do not extend reuse to arbitrary
-                    # request keys (which may hold mutable command state).
-                    reusable = isinstance(key, tuple) and key and key[0] in {
-                        "http_records", "pcr_personas", "pcr_bindings", "pcr_runtime_bindings",
-                        "pcr_pools", "pcr_plans",
-                        "rsp_sessions", "rsp_cap_snaps", "rsp_paper_monitoring",
-                        "rsp_strategy_persona_binding_counts", "persona_records_merged",
-                    }
-                    # The directory wrapper borrows the pcr_personas source
-                    # already retained above. Keep its request-local single
-                    # flight, without retaining and sizing a second copy of
-                    # the complete directory for the same reuse window.
-                    if reusable and key[0] == "http_records" and _retaining_port_source.get():
-                        reusable = False
-                    # Pulse DTOs are rebuilt from the current owner summaries.
-                    # Other cockpit routes retain their existing source reuse.
-                    if (reusable and fresh_telemetry_reads.get() and key[0] == "http_records"
-                            and key[1].split("?", 1)[0] in {
-                                "/api/telemetry/runtime-summaries", "/api/telemetry/summaries",
-                            }):
-                        reusable = False
-                    cache[key] = (True, reusable_read_snapshot(key, fn) if reusable else fn())
-                except Exception as exc:
-                    cache[key] = (False, exc)
-        finally:
-            lock.release()
-    ok, val = cache[key]
-    if not ok:
-        raise val
-    return val
+            # These are source collections whose ports copy or only
+            # inspect borrowed rows. Do not extend reuse to arbitrary
+            # request keys (which may hold mutable command state).
+            reusable = isinstance(key, tuple) and key and key[0] in {
+                "http_records", "pcr_personas", "pcr_bindings", "pcr_runtime_bindings",
+                "pcr_pools", "pcr_plans", "approval_records", "evo_records", "incidents_list",
+                "rsp_sessions", "rsp_cap_snaps", "rsp_paper_monitoring",
+                "rsp_strategy_persona_binding_counts", "persona_records_merged",
+            }
+            # The directory wrapper borrows the pcr_personas source
+            # already retained above. Keep its request-local single
+            # flight, without retaining and sizing a second copy of
+            # the complete directory for the same reuse window.
+            if reusable and key[0] == "http_records" and _retaining_port_source.get():
+                reusable = False
+            # Pulse DTOs are rebuilt from the current owner summaries.
+            # Other cockpit routes retain their existing source reuse.
+            if (reusable and fresh_telemetry_reads.get() and key[0] == "http_records"
+                    and key[1].split("?", 1)[0] in {
+                        "/api/telemetry/runtime-summaries", "/api/telemetry/summaries",
+                    }):
+                reusable = False
+            with capture_narrow_port_unavailable() as sink:
+                val = reusable_read_snapshot(key, fn) if reusable else fn()
+        except Exception as exc:
+            _store_cached_entry(cache, key, False, exc, caller_deadline)
+            raise
+        if sink and not _is_unavailable_result(val):
+            # A narrow port read inside fn() was unavailable and returned a
+            # fallback value (such as []). Never cache that fallback for other
+            # sections in the same request.
+            return val
+        _store_cached_entry(cache, key, True, val, caller_deadline)
+        return val
+    finally:
+        lock.release()
 
 
 def shared_persona_directory_list(owner: Any, read_persona_list: Any) -> Any:
@@ -415,8 +637,10 @@ def evict_request_read_keys(*prefixes: str) -> None:
     if cache is None:
         return
     with _CACHE_LOCK:
+        deadlines = _key_deadlines_map(cache)
         for k in [k for k in tuple(cache) if isinstance(k, tuple) and k and any(str(k[0]).startswith(p) or p in str(k[:2]) for p in prefixes)]:
             cache.pop(k, None)
+            deadlines.pop(k, None)
 
 from ..command_adapters.base import (
     ActionUnavailableError,
@@ -589,6 +813,9 @@ def _evolution_http_get(url: str, caller_token: str, tenant_id: str) -> Any:
 
 
 def read_evolution_records(url_builder, path, key=None):
+    if cockpit_read_reuse.get() and path == DECIDABLE_EVOLUTION_QUERY_PATH:
+        return [r for r in read_evolution_records(url_builder, "/api/evolution/proposals", key)
+                if str(r.get("decision_state") or "").lower() in DECIDABLE_EVOLUTION_STATES]
     auth = authorization.get()
     if not auth:
         raise RuntimeError("Owner reads require the caller's authorization")
@@ -670,6 +897,12 @@ DECIDABLE_EVOLUTION_QUERY_PATH = "/api/evolution/proposals?decision_state=review
 
 
 def pending_approval_records():
+    if cockpit_read_reuse.get() and approval_records is _DEFAULT_APPROVAL_RECORDS:
+        # Match the owner's decision_state query, then its pending_only filter.
+        # Reviewed/in_review/pending aliases are not owner states in that query.
+        return [r for r in approval_records()
+                if str(r.get("decision_state") or r.get("state") or "").lower()
+                in approval_owner.OWNER_PENDING_DECISION_STATES]
     if approval_records is not _DEFAULT_APPROVAL_RECORDS:
         return [
             r
@@ -700,7 +933,7 @@ def approval_records_by_ids(decision_ids):
     )
     if not clean_ids:
         return []
-    if approval_records is not _DEFAULT_APPROVAL_RECORDS:
+    if cockpit_read_reuse.get() or approval_records is not _DEFAULT_APPROVAL_RECORDS:
         want = set(clean_ids)
         return [
             r

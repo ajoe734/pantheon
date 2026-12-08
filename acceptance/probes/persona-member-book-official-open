@@ -1,0 +1,997 @@
+#!/usr/bin/env python3
+# acceptance-owner: MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201
+"""Read-only post-switch probe: member virtual books fill at the official session open.
+
+Reads GET {ACCEPTANCE_FE_URL}/deployment.json (deployedAt, the hosted switch/activation instant),
+GET /bff/version (build_time of the deployed BFF), every page of GET /bff/personas (page_size=200),
+and the authoritative official Taiwan market source receipt for tw-twse-tpex-official-market via
+GET /bff/management/data-sources/src-tw-twse-tpex-official-market (falling back on 404 to paginated
+GET /bff/management/data-sources?page_size=200, to /runs?limit=50 when a command snapshot or
+non-qualifying post-switch observation sits above an earlier run-derived observation, and to
+GET /bff/jobs/job-ingest-{ingest_run_id} when a later run overwrote last_run and independent
+run-bound IngestRun/IngestReceipt delivery proof is needed; /bff/management/data-sources/{id}/receipts
+is never read because those are command receipts, distinct from ingest receipts).
+
+Every persona that is not retired or archived is read with GET /bff/personas/{id}; a persona is
+trading when its owner lifecycle (ownerLifecycleState, else lifecycle_state/state) is paper_running
+or paper_owner. Every current (not removed) member of a trading persona must have an ok
+data.strategyPool.memberVirtualBooks row whose book carries the official_open summary (with its
+unresolved and observations coverage lists); an unavailable strategy_pool or member_virtual_books
+surface, a missing or unavailable member book, a book without official_open or its coverage lists,
+or an unavailable/missing official source receipt surface is a failure, never a silent skip (even
+before post-switch official data arrives).
+
+The deploy cutoff is max(build_time, deployedAt) when deployment.json is provided (else build_time).
+Post-switch official data arrival is proven by a completed tw-twse-tpex-official-market receipt
+whose finished_at (freshness.last_success_at) is strictly after the deploy cutoff, is not
+pending_next_completed_run, carries tw-official: lineage (required on v2 run-derived snapshots via
+usage.freshness_input.source_id), has positive run-bound delivery (row_count/normalized_count > 0
+directly on the matching completed last_run, or independently proven by an earlier matching
+observation in /runs?limit=50 or the exact IngestRun+IngestReceipt at
+GET /bff/jobs/job-ingest-{ingest_run_id} with status=completed, typed_failure=null, matching
+connector_id/ingest_run_id, finished_at > deploy_cutoff, and normalized_count > 0), and carries a
+valid freshness.source_timestamp naming the delivered Asia/Taipei official session (receipt_session).
+If no matching positive run-bound delivery can be recovered through existing evidence, the receipt
+stays non-qualifying (pending, exit 77) and never bypasses row_count. This avoids both session-date
+false skips when a prior-session or same-session official bar is genuinely ingested after deploy and
+retained-winner false passes when an empty post-deploy ingest is followed by a later failed run.
+
+When no structural or source failure exists and no qualifying post-switch official receipt has
+arrived yet, the probe exits 77 (legitimate pre-arrival wait). Once a qualifying post-switch
+official receipt has arrived, target_official_bar is max(newest book watermark, receipt_session);
+any trading persona whose member_virtual_books.observed_at (when present) is at or before the
+deploy cutoff, or any book whose latest_official_bar != target_official_bar, stays pending (exit 77
+unless something failed), and every ready book is judged:
+
+* every fill whose session (fill_time, Asia/Taipei) is older than the book's latest_official_bar is
+  filled, or is unfilled with a named no_official_open_reason (not traded or suspended).
+* every observation of every underlying (the first one included, which no fill covers) older than the
+  book's latest_official_bar has a non-null open or a named no-official-open reason: the snapshot's
+  official_open.unresolved lists each one still null without a reason, and official_open.observations
+  states each underlying's coverage; a book without both is a failure (official_open_coverage_missing).
+* every filled fill on a session the paper settlement of the same persona filled for the same symbol has
+  the settlement price. Settlement prices come from the authoritative journey detail DTO: each journey of
+  GET /bff/management/trade-journeys (persona_id, environment=paper, include_probe=true, from=<a week
+  before the oldest judged fill>) with filled_quantity > 0 is read with GET
+  /bff/management/trade-journeys/{id}; a read whose journey read_state is formal (and whose envelope is
+  not unavailable) and whose stage_events.fill_management is a succeeded
+  paper_fill_simulated with price and fill_quantity > 0 gives that price for the session of
+  stage_events.trade_decision.execution_target_bar_start. A truncated listing, a journey that cannot be
+  read formally or attributed to a session, or two journeys with different prices for one session never
+  prove equality: the member fills they could cover fail as settlement_unverified.
+
+Pool changes the latest cycle has not observed are pending, never failed and never counted: a
+member_virtual_books surface with reason cycle_pool_snapshot_mismatch whose observed_pool_version is an
+int lower than the current pool_version, present in strategyPool.versions, and whose non-removed members
+differ on artifact_ref/checksum/stage/risk_weight makes the whole persona pending
+(pool_changed_after_observation:observed_v<n>:current_v<m>); a memberVirtualBooks row with reason
+member_not_in_latest_observation for a member absent from the observed version is pending
+(<ref>:not_in_latest_observation:observed_v<n>:current_v<m>) while the persona's ok rows are judged, and
+the member_books_incomplete surface is then not a failure. Equal members (member_virtual_books_false_mismatch),
+a missing/unknown/not-lower observed version, and a not-observed row whose member is in the observed
+version still fail. A trading persona with no non-removed member and ok surfaces is no_active_members
+(neither failed, pending nor counted). With a qualifying receipt, nothing failed or pending and no book
+checked, the probe exits 77 with reason no_member_books_to_check. No clock threshold is used.
+
+open_mismatch entries (a recorded open that differs from the official one) are reported, not failed.
+The probe never rolls back a release and is not part of the pre-switch path.
+
+Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory
+and is never printed. GET only apart from that exchange.
+Exit 0 passed, 1 failed (including any structural or source failure regardless of whether post-switch
+official data has arrived), 77 skipped (a required variable is missing, or with zero failures no
+post-switch official data has arrived yet or books are still pending it).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+
+REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_FE_URL",
+            "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
+NO_BOOK = "no_official_bar_delivered_after_deploy"
+PENDING = "member_books_pending_the_latest_official_bar"
+NO_MEMBER_BOOKS = "no_member_books_to_check"
+TAIPEI = timezone(timedelta(hours=8))
+TRADING = frozenset({"paper_running", "paper_owner"})
+OFFICIAL_CONNECTOR_ID = "tw-twse-tpex-official-market"
+OFFICIAL_SOURCE_INSTANCE_ID = "src-tw-twse-tpex-official-market"
+OFFICIAL_LINEAGE_PREFIX = "tw-official:"
+RUN_DERIVED_REASON = "source:run_derived"
+PENDING_NEXT_RUN_REASON = "pending_next_completed_run"
+OFFICIAL_SOURCE_DETAIL = f"/bff/management/data-sources/{OFFICIAL_SOURCE_INSTANCE_ID}"
+OFFICIAL_SOURCE_RUNS = "/bff/management/data-sources/{}/runs?limit=50"
+INGEST_JOB_DETAIL = "/bff/jobs/job-ingest-{}"
+DATA_SOURCES_LIST = "/bff/management/data-sources?page_size=200"
+MAX_SOURCE_PAGES = 10
+MAX_JOB_PROOF_READS = 5
+MAX_JOURNEY_PAGES = 10
+MAX_DETAIL_READS = 500
+SETTLEMENT_LOOKBACK_DAYS = 7
+JOURNEYS = ("/bff/management/trade-journeys?tenant_id=tenant-dev&environment=paper"
+            "&include_probe=true&page_size=200")
+DETAIL = "/bff/management/trade-journeys/{}?tenant_id=tenant-dev&environment=paper"
+
+
+def _instant(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _session(value):
+    """Asia/Taipei session date of an ISO timestamp, or None."""
+    at = _instant(value)
+    return at.astimezone(TAIPEI).date().isoformat() if at else None
+
+
+def _code(symbol):
+    return str(symbol or "").strip().split(".")[0]
+
+
+def _number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _latest(book):
+    latest = (book.get("official_open") or {}).get("latest_official_bar") if isinstance(book, dict) else None
+    return latest if isinstance(latest, str) and latest else None
+
+
+def judged_fills(book, include_latest=False):
+    """[(code, session, fill)] of the fills older than the book's latest official bar.
+
+    ``include_latest`` also keeps fills on the latest official session itself: the null-open coverage rule
+    only judges older observations, but a filled fill is compared with the paper settlement on every day."""
+    latest = _latest(book)
+    out = []
+    for fill in book.get("fills") or []:
+        if isinstance(fill, dict):
+            day = _session(fill.get("fill_time"))
+            if day is not None and latest is not None and (day < latest or (include_latest and day == latest)):
+                out.append((_code(fill.get("symbol")), day, fill))
+    return out
+
+
+def check_book(ref, book, settlements):
+    """(failures, mismatches) of one member book that has read an official bar after the build.
+
+    ``settlements`` is {"prices": {(code, session): price}, "unverified": {code: reason} | {"*": reason}}."""
+    failures, reported = [], set()
+    prices = settlements.get("prices") or {}
+    unverified = settlements.get("unverified") or {}
+    latest_bar = _latest(book)
+    for code, day, fill in judged_fills(book, include_latest=True):
+        if fill.get("filled") is not True:
+            if day < latest_bar:
+                if not fill.get("no_official_open_reason"):
+                    reported.add((str(fill.get("symbol")), day))
+                    failures.append(f"open_not_completed:{ref}:{fill.get('symbol')}:{day}:reason={fill.get('reason')}")
+            continue
+        price = _number(fill.get("price"))
+        blocker = unverified.get("*") or unverified.get(code)
+        if blocker:
+            failures.append(f"settlement_unverified:{ref}:{fill.get('symbol')}:{day}:{blocker}")
+            continue
+        settled = prices.get((code, day))
+        if settled is not None and (price is None or abs(price - settled) > 1e-6):
+            failures.append(f"fill_price_not_settlement:{ref}:{fill.get('symbol')}:{day}:"
+                            f"member={price}:settlement={settled}")
+    # Fills omit each underlying's first observation, so every observation is judged from the snapshot's
+    # per-observation coverage: a null open older than the latest official bar without a named reason fails.
+    summary = book.get("official_open") or {}
+    unresolved, coverage = summary.get("unresolved"), summary.get("observations")
+    if not isinstance(unresolved, list) or not isinstance(coverage, list):
+        failures.append(f"official_open_coverage_missing:{ref}")
+    else:
+        latest = _latest(book)
+        for row in unresolved:
+            symbol = str((row or {}).get("symbol")) if isinstance(row, dict) else "None"
+            day = (row.get("session") or _session(row.get("event_time"))) if isinstance(row, dict) else None
+            if day is None:
+                failures.append(f"open_not_completed:{ref}:{symbol}:unknown_session:reason=unresolved_null_open")
+            elif day < latest and (symbol, day) not in reported:
+                reported.add((symbol, day))
+                failures.append(f"open_not_completed:{ref}:{symbol}:{day}:reason=unresolved_null_open")
+    mismatches = [f"{ref}:{m.get('symbol')}:{m.get('event_time')}:recorded={m.get('recorded_open')}:"
+                  f"official={m.get('official_open')}" for m in book.get("open_mismatch") or [] if isinstance(m, dict)]
+    return failures, mismatches
+
+
+def settlement_fill(detail):
+    """(code, session, price) of one journey detail body, or (code, None, reason) when it proves nothing."""
+    data = detail.get("data") if isinstance(detail, dict) else None
+    if not isinstance(data, dict):
+        return None, None, "detail_missing"
+    code = _code(data.get("symbol"))
+    meta = detail.get("meta") if isinstance(detail.get("meta"), dict) else {}
+    if meta.get("read_state") == "unavailable" or data.get("read_state") != "formal":
+        return code, None, f"read_state_{data.get('read_state') or meta.get('read_state') or 'unknown'}"
+    events = data.get("stage_events") if isinstance(data.get("stage_events"), dict) else {}
+    fill = events.get("fill_management") if isinstance(events.get("fill_management"), dict) else {}
+    decision = events.get("trade_decision") if isinstance(events.get("trade_decision"), dict) else {}
+    price, quantity = _number(fill.get("price")), _number(fill.get("fill_quantity"))
+    if (fill.get("event_type") != "paper_fill_simulated" or fill.get("stage_status") != "succeeded"
+            or price is None or price <= 0 or not quantity or quantity <= 0):
+        return code, None, "paper_fill_missing"
+    if _code(fill.get("symbol")) != code:
+        return code, None, "fill_symbol_mismatch"
+    day = _session(decision.get("execution_target_bar_start"))
+    if day is None:
+        return code, None, "target_session_missing"
+    return code, day, price
+
+
+def persona_settlements(fetch, pid, since):
+    """{"prices", "unverified", "journeys_read"} of a persona's paper settlements updated since ``since``."""
+    prices, unverified, token, read = {}, {}, None, 0
+    base = (JOURNEYS + "&persona_id=" + urllib.parse.quote(pid, safe="")
+            + "&from=" + urllib.parse.quote(since, safe=""))
+    for _ in range(MAX_JOURNEY_PAGES):
+        listing = fetch(base + ("&page_token=" + urllib.parse.quote(token, safe="") if token else ""))
+        if not isinstance(listing, dict) or not isinstance((listing.get("data") or {}).get("items"), list) \
+                or (listing.get("meta") or {}).get("read_state") == "unavailable":
+            return {"prices": prices, "unverified": {"*": "journey_list_unavailable"}, "journeys_read": read}
+        for row in _items(listing):
+            filled = _number(row.get("filled_quantity"))
+            if not filled or filled <= 0:
+                continue
+            journey = row.get("journey_id")
+            if not journey:
+                unverified.setdefault(_code(row.get("symbol")) or "*", "journey_id_missing")
+                continue
+            if read >= MAX_DETAIL_READS:
+                return {"prices": prices, "unverified": {"*": "journey_detail_reads_exceeded"}, "journeys_read": read}
+            read += 1
+            code, day, value = settlement_fill(fetch(DETAIL.format(urllib.parse.quote(str(journey), safe=""))))
+            code = code or _code(row.get("symbol")) or "*"
+            if day is None:
+                unverified.setdefault(code, f"{value}:{journey}")
+            elif (code, day) in prices and abs(prices[(code, day)] - value) > 1e-6:
+                unverified.setdefault(code, f"settlement_price_conflict:{day}")
+            else:
+                prices[(code, day)] = value
+        token = _next_token(listing)
+        if not token:
+            return {"prices": prices, "unverified": unverified, "journeys_read": read}
+    return {"prices": prices, "unverified": {"*": "journey_list_truncated"}, "journeys_read": read}
+
+
+def _items(body):
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, dict):
+        data = data.get("items")
+    return [i for i in data or [] if isinstance(i, dict)]
+
+
+def _personas(listing):
+    data = listing.get("data") if isinstance(listing, dict) else listing
+    if isinstance(data, dict):
+        data = data.get("items") or data.get("personas") or []
+    return [p for p in data or [] if isinstance(p, dict)]
+
+
+def _is_retired(persona) -> bool:
+    return any(str(persona.get(k) or "").lower() in ("retired", "archived")
+               for k in ("lifecycle_state", "lifecycleState", "state", "status"))
+
+
+def _is_trading(listed, data) -> bool:
+    for holder in (data, listed):
+        for key in ("ownerLifecycleState", "owner_lifecycle_state", "lifecycle_state", "lifecycleState", "state"):
+            value = holder.get(key) if isinstance(holder, dict) else None
+            if value:
+                return str(value).strip().lower() in TRADING
+    return False
+
+
+def _next_token(listing):
+    if not isinstance(listing, dict):
+        return None
+    for holder in (listing, listing.get("meta") or {}, (listing.get("meta") or {}).get("page") or {},
+                   listing.get("page") or {}, listing.get("page_info") or {}, listing.get("pagination") or {}):
+        if isinstance(holder, dict) and holder.get("next_page_token"):
+            return str(holder["next_page_token"])
+    return None
+
+
+def _all_personas(fetch, max_pages=100):
+    personas, token = [], None
+    for _ in range(max_pages):
+        path = "/bff/personas?page_size=200"
+        if token:
+            path += "&page_token=" + urllib.parse.quote(token, safe="")
+        listing = fetch(path)
+        personas.extend(_personas(listing))
+        token = _next_token(listing)
+        if not token:
+            return personas
+    raise RuntimeError("persona_list_pagination_exceeded")
+
+
+NOT_OBSERVED_REASON = "member_not_in_latest_observation"
+SNAPSHOT_MISMATCH = "cycle_pool_snapshot_mismatch"
+BOOKS_INCOMPLETE = "member_books_incomplete"
+
+
+def _is_version(value):
+    return type(value) is int and value >= 1
+
+
+def _live_members(pool):
+    return [m for m in (pool.get("members") or []) if isinstance(m, dict) and m.get("stage") != "removed"]
+
+
+def _membership(pool):
+    """The BFF _membership key: artifact_ref, checksum, stage and risk_weight of non-removed members."""
+    return sorted((str(m.get("artifact_ref")), str(m.get("checksum")), str(m.get("stage")),
+                   repr(m.get("risk_weight"))) for m in _live_members(pool))
+
+
+def _observed_pool(detail, surface):
+    """(observed_version, observed_pool, current_version) when a strictly older observed version is
+    present in strategyPool.versions, else None."""
+    pool = (detail.get("data") or {}).get("strategyPool") or {}
+    current = pool.get("current") if isinstance(pool.get("current"), dict) else {}
+    observed = surface.get("observed_pool_version") if isinstance(surface, dict) else None
+    now = current.get("pool_version")
+    if not _is_version(observed) or not _is_version(now) or observed >= now:
+        return None
+    for version in pool.get("versions") or []:
+        if isinstance(version, dict) and version.get("pool_version") == observed:
+            return observed, version, now
+    return None
+
+
+def member_state(detail):
+    """(books, failures, pending, empty) for a trading persona's current members.
+
+    pending: whole-persona or single-member pool changes the latest cycle has not observed yet (never a
+    failure, never counted). empty: no non-removed current member and surfaces ok (no_active_members).
+    """
+    surfaces = (detail.get("meta") or {}).get("surfaces") or {}
+    pool = (detail.get("data") or {}).get("strategyPool") or {}
+    mvb = surfaces.get("member_virtual_books") or {}
+    current = pool.get("current") if isinstance(pool.get("current"), dict) else None
+    if (current is not None and (surfaces.get("strategy_pool") or {}).get("status") == "ok"
+            and mvb.get("status") != "ok" and mvb.get("reason") == SNAPSHOT_MISMATCH):
+        found = _observed_pool(detail, mvb)
+        if found is None:
+            return [], [f"member_virtual_books_unavailable:{SNAPSHOT_MISMATCH}:observed_pool_version_invalid"], [], False
+        observed, observed_pool, now = found
+        if _membership(observed_pool) == _membership(current):
+            return [], [f"member_virtual_books_false_mismatch:observed_v{observed}"], [], False
+        return [], [], [f"pool_changed_after_observation:observed_v{observed}:current_v{now}"], False
+    books, failures, pending, row_failures = [], [], [], []
+    surface_failure = None
+    for name in ("strategy_pool", "member_virtual_books"):
+        surface = surfaces.get(name) or {}
+        if surface.get("status") != "ok":
+            failure = f"{name}_unavailable:{surface.get('reason') or surface.get('status') or 'absent'}"
+            if name == "member_virtual_books":
+                surface_failure = failure
+            else:
+                failures.append(failure)
+    if current is None:
+        return [], failures + ([surface_failure] if surface_failure else []) or ["strategy_pool_current_missing"], [], False
+    found = _observed_pool(detail, mvb)
+    rows = {row.get("artifact_ref"): row for row in pool.get("memberVirtualBooks") or [] if isinstance(row, dict)}
+    unexplained = False
+    live = _live_members(current)
+    for member in live:
+        ref = member.get("artifact_ref")
+        row = rows.get(ref)
+        if row is None:
+            row_failures.append(f"member_book_missing:{ref}")
+            unexplained = True
+        elif row.get("status") != "ok" or not isinstance(row.get("book"), dict):
+            if row.get("reason") == NOT_OBSERVED_REASON and found is not None and not any(
+                    m.get("artifact_ref") == ref and m.get("checksum") == member.get("checksum")
+                    for m in _live_members(found[1])):
+                pending.append(f"{ref}:not_in_latest_observation:observed_v{found[0]}:current_v{found[2]}")
+            else:
+                row_failures.append(f"member_book_unavailable:{ref}:{row.get('reason') or row.get('status')}")
+                unexplained = True
+        elif not isinstance(row["book"].get("official_open"), dict):
+            row_failures.append(f"official_open_summary_missing:{ref}")
+        elif (not isinstance(row["book"]["official_open"].get("unresolved"), list)
+              or not isinstance(row["book"]["official_open"].get("observations"), list)):
+            row_failures.append(f"official_open_coverage_missing:{ref}")
+        else:
+            books.append((ref, row["book"]))
+    if surface_failure:
+        # member_books_incomplete is explained when every non-ok row is a pending member
+        if not (mvb.get("reason") == BOOKS_INCOMPLETE and pending and not unexplained
+                and all(isinstance(r, dict) and (r.get("status") == "ok" or r.get("reason") == NOT_OBSERVED_REASON)
+                        for r in rows.values())):
+            failures.append(surface_failure)
+    failures.extend(row_failures)
+    empty = not live and not failures
+    return books, failures, pending, empty
+
+
+def member_books(detail):
+    """([(artifact_ref, book)], [failure]) for every current member of a trading persona."""
+    books, failures, _, _ = member_state(detail)
+    return books, failures
+
+
+def _member_books_observed_at(detail):
+    surface = ((detail.get("meta") or {}).get("surfaces") or {}).get("member_virtual_books")
+    if not isinstance(surface, dict):
+        return None, None
+    raw = surface.get("observed_at")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, None
+    parsed = _instant(raw)
+    if parsed is None:
+        return None, "member_virtual_books_observed_at_invalid"
+    return parsed, None
+
+
+def _obs_reasons(obs):
+    raw = obs.get("reasons") if isinstance(obs, dict) else None
+    return [str(r) for r in raw if isinstance(r, str)] if isinstance(raw, list) else []
+
+
+def _is_run_derived(obs):
+    return isinstance(obs, dict) and RUN_DERIVED_REASON in _obs_reasons(obs)
+
+
+def _observation_unavailable(obs):
+    if not isinstance(obs, dict):
+        return False
+    if str(obs.get("health_state") or "").strip().lower() == "unavailable":
+        return True
+    return "source_observation_unavailable" in _obs_reasons(obs)
+
+
+def _envelope_unavailable(body, surface_name):
+    if not isinstance(body, dict):
+        return "invalid_envelope"
+    data = body.get("data")
+    if not isinstance(data, dict):
+        return "data_missing"
+    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+    if meta.get("status") == "unavailable":
+        return str((meta.get("degradation") or {}).get("reason") or "meta_unavailable")
+    if data.get("status") == "unavailable":
+        return "data_unavailable"
+    surface = ((meta.get("surfaces") or {}).get(surface_name)) if isinstance(meta.get("surfaces"), dict) else None
+    if isinstance(surface, dict) and surface.get("status") == "unavailable":
+        return str(surface.get("reason") or "surface_unavailable")
+    return None
+
+
+def _matches_official_source(item):
+    if not isinstance(item, dict):
+        return False
+    instance = item.get("instance") if isinstance(item.get("instance"), dict) else {}
+    definition = item.get("definition") if isinstance(item.get("definition"), dict) else {}
+    return any(v == OFFICIAL_CONNECTOR_ID for v in (
+        item.get("connector_id"), item.get("source_id"), item.get("id"),
+        instance.get("connector_id"), definition.get("definition_id"),
+    )) or any(v == OFFICIAL_SOURCE_INSTANCE_ID for v in (
+        item.get("source_instance_id"), instance.get("data_source_id"),
+    ))
+
+
+def _detail_identity_ok(data):
+    instance = data.get("instance") if isinstance(data.get("instance"), dict) else {}
+    definition = data.get("definition") if isinstance(data.get("definition"), dict) else {}
+    conn = str(instance.get("connector_id") or "").strip()
+    defn = str(definition.get("definition_id") or "").strip()
+    inst_id = str(data.get("source_instance_id") or "").strip()
+    if conn and conn != OFFICIAL_CONNECTOR_ID:
+        return False
+    if defn and defn != OFFICIAL_CONNECTOR_ID:
+        return False
+    if not conn and not defn and inst_id and inst_id != OFFICIAL_SOURCE_INSTANCE_ID:
+        return False
+    return True
+
+
+def _find_official_source_in_list(fetch):
+    token, seen_tokens = None, set()
+    for _ in range(MAX_SOURCE_PAGES):
+        path = DATA_SOURCES_LIST + ("&page_token=" + urllib.parse.quote(token, safe="") if token else "")
+        try:
+            listing = fetch(path)
+        except RuntimeError as exc:
+            return None, f"official_source_list_unavailable:{exc}"
+        unavail = _envelope_unavailable(listing, "data_sources")
+        if unavail:
+            return None, f"official_source_list_unavailable:{unavail}"
+        items = (listing.get("data") or {}).get("items")
+        if not isinstance(items, list):
+            return None, "official_source_list_invalid"
+        for item in items:
+            if _matches_official_source(item):
+                return item, None
+        token = _next_token(listing)
+        if not token:
+            return None, "official_source_missing"
+        if token in seen_tokens:
+            return None, "official_source_list_truncated"
+        seen_tokens.add(token)
+    return None, "official_source_list_truncated"
+
+
+def _int_count(value):
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _evaluate_receipt_snapshot(obs, deploy_cutoff, *, require_lineage):
+    freshness = obs.get("freshness") if isinstance(obs.get("freshness"), dict) else {}
+    last_run = obs.get("last_run") if isinstance(obs.get("last_run"), dict) else {}
+    usage = obs.get("usage") if isinstance(obs.get("usage"), dict) else {}
+    reasons = _obs_reasons(obs)
+    finished_at = _instant(freshness.get("last_success_at"))
+    source_ts = freshness.get("source_timestamp")
+    receipt_session = _session(source_ts)
+    fi = usage.get("freshness_input") if isinstance(usage.get("freshness_input"), dict) else None
+    source_id = str(fi.get("source_id") or "").strip() if fi is not None else ""
+    fi_run_id = str(fi.get("run_id") or "").strip() if fi is not None else ""
+    run_id = str(last_run.get("ingest_run_id") or "").strip()
+    run_status = str(last_run.get("status") or "").strip().lower()
+    run_completed = _instant(last_run.get("completed_at") or last_run.get("finished_at"))
+    raw_count = last_run.get("row_count") if last_run.get("row_count") is not None else last_run.get("normalized_count")
+    row_count = _int_count(raw_count)
+    summary = {
+        "finished_at": finished_at.isoformat() if finished_at else None,
+        "source_timestamp": source_ts if isinstance(source_ts, str) and source_ts.strip() else None,
+        "receipt_session": receipt_session,
+        "ingest_run_id": fi_run_id or run_id or None,
+        "row_count": row_count,
+        "source_id": source_id or None,
+    }
+    if finished_at is None or finished_at <= deploy_cutoff:
+        return {**summary, "qualifies": False, "arrived_after_deploy": False,
+                "reason": "before_deploy_cutoff", "failure": None}
+    if PENDING_NEXT_RUN_REASON in reasons:
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": PENDING_NEXT_RUN_REASON, "failure": None}
+    if fi is not None:
+        if not source_id.startswith(OFFICIAL_LINEAGE_PREFIX):
+            return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                    "reason": "non_official_lineage", "failure": None}
+    elif require_lineage:
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "official_lineage_missing", "failure": None}
+
+    # Positive run-bound delivery is required for any qualifying completed run: never bypass
+    # row_count when last_run belongs to a different (e.g. later failed) run.
+    if fi_run_id:
+        if run_id == fi_run_id:
+            if run_status in ("failed", "rejected"):
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": f"receipt_run_{run_status}", "failure": None}
+            if run_status != "completed":
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": f"receipt_run_{run_status or 'unknown'}", "failure": None}
+            if run_completed is not None and run_completed != finished_at:
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": "receipt_run_time_mismatch", "failure": None}
+            if row_count is None or row_count <= 0:
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": "empty_official_delivery", "failure": None}
+            if receipt_session is None:
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": "official_source_timestamp_missing",
+                        "failure": "official_source_timestamp_missing"}
+            return {**summary, "qualifies": True, "arrived_after_deploy": True,
+                    "reason": None, "failure": None, "delivery_proof": "observed_last_run"}
+        if run_id and run_status == "completed" and (run_completed is None or run_completed == finished_at):
+            return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                    "reason": "freshness_input_run_mismatch", "failure": None}
+        # last_run is another run (for example a later failure); require independent run-bound proof.
+        return {**summary, "row_count": None, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "run_delivery_unverified", "failure": None,
+                "_needs_run_proof": True, "_proof_run_id": fi_run_id}
+
+    # No freshness_input.run_id (for example legacy projection): last_run itself must bind to finished_at.
+    if run_status in ("failed", "rejected") and (run_completed is None or run_completed == finished_at):
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": f"receipt_run_{run_status}", "failure": None}
+    if run_status != "completed" or (run_completed is not None and run_completed != finished_at):
+        return {**summary, "row_count": None, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "run_delivery_unverified", "failure": None}
+    if require_lineage and not run_id:
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "run_delivery_unverified", "failure": None}
+    if row_count is None or row_count <= 0:
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "empty_official_delivery", "failure": None}
+    if receipt_session is None:
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "official_source_timestamp_missing",
+                "failure": "official_source_timestamp_missing"}
+    return {**summary, "qualifies": True, "arrived_after_deploy": True,
+            "reason": None, "failure": None, "delivery_proof": "observed_last_run"}
+
+
+def _verify_run_delivery_via_job(fetch, ev, deploy_cutoff):
+    """Independently verify positive run-bound delivery via GET /bff/jobs/job-ingest-{run_id}.
+
+    Requires matching IngestRun + IngestReceipt for tw-twse-tpex-official-market with status=completed,
+    no typed_failure, finished_at > deploy_cutoff matching last_success_at, and normalized_count > 0.
+    HTTP 404 keeps the proof pending (run_delivery_unverified); unavailable/5xx errors fail closed.
+    """
+    run_id = ev.get("_proof_run_id") or ""
+    if not run_id:
+        return ev
+    path = INGEST_JOB_DETAIL.format(urllib.parse.quote(run_id, safe=""))
+    try:
+        body = fetch(path)
+    except RuntimeError as exc:
+        if str(exc) == "http_404":
+            return {**ev, "qualifies": False, "reason": "run_delivery_unverified", "failure": None}
+        err = f"official_source_job_unavailable:{exc}"
+        return {**ev, "qualifies": False, "reason": err, "failure": err}
+    unavail = _envelope_unavailable(body, "job_detail")
+    if unavail:
+        err = f"official_source_job_unavailable:{unavail}"
+        return {**ev, "qualifies": False, "reason": err, "failure": err}
+    data = body["data"]
+    detail = data.get("detail") if isinstance(data.get("detail"), dict) else None
+    run_obj = detail.get("run") if isinstance(detail, dict) and isinstance(detail.get("run"), dict) else None
+    receipt = detail.get("receipt") if isinstance(detail, dict) and isinstance(detail.get("receipt"), dict) else None
+    if run_obj is None or receipt is None:
+        return {**ev, "qualifies": False, "reason": "run_delivery_unverified", "failure": None}
+
+    native_id = str(data.get("native_id") or "").strip()
+    if (str(run_obj.get("ingest_run_id") or "").strip() != run_id
+            or str(receipt.get("ingest_run_id") or "").strip() != run_id
+            or (native_id and native_id != run_id)):
+        return {**ev, "qualifies": False, "reason": "job_run_id_mismatch", "failure": None}
+    top_conn = str(data.get("connector_id") or "").strip()
+    if (str(run_obj.get("connector_id") or "").strip() != OFFICIAL_CONNECTOR_ID
+            or str(receipt.get("connector_id") or "").strip() != OFFICIAL_CONNECTOR_ID
+            or (top_conn and top_conn != OFFICIAL_CONNECTOR_ID)):
+        return {**ev, "qualifies": False, "reason": "job_connector_mismatch", "failure": None}
+
+    top_status = str(data.get("status") or "").strip().lower()
+    run_status = str(run_obj.get("status") or "").strip().lower()
+    receipt_status = str(receipt.get("status") or "").strip().lower()
+    if receipt_status in ("failed", "rejected") or receipt.get("typed_failure") is not None:
+        return {**ev, "qualifies": False, "reason": f"receipt_run_{receipt_status or 'failed'}", "failure": None}
+    if run_status in ("failed", "rejected"):
+        return {**ev, "qualifies": False, "reason": f"receipt_run_{run_status}", "failure": None}
+    if top_status != "completed" or run_status != "completed" or receipt_status != "completed":
+        return {**ev, "qualifies": False, "reason": "run_delivery_unverified", "failure": None}
+
+    job_finished = _instant(receipt.get("finished_at") or run_obj.get("finished_at") or data.get("completed_at"))
+    ev_finished = _instant(ev.get("finished_at"))
+    if job_finished is None or job_finished <= deploy_cutoff:
+        return {**ev, "qualifies": False, "reason": "before_deploy_cutoff", "failure": None}
+    if ev_finished is not None and job_finished != ev_finished:
+        return {**ev, "qualifies": False, "reason": "receipt_run_time_mismatch", "failure": None}
+
+    receipt_count = _int_count(receipt.get("normalized_count"))
+    run_count = _int_count(run_obj.get("normalized_count"))
+    if receipt_count is None or receipt_count <= 0 or (run_count is not None and run_count <= 0):
+        return {**ev, "row_count": 0 if (receipt_count == 0 or run_count == 0) else None,
+                "qualifies": False, "reason": "empty_official_delivery", "failure": None}
+
+    ev_refs = receipt.get("evidence_refs") if isinstance(receipt.get("evidence_refs"), dict) else {}
+    source_ids = ev_refs.get("source_ids")
+    if isinstance(source_ids, list) and not any(
+        isinstance(sid, str) and sid.startswith(OFFICIAL_LINEAGE_PREFIX) for sid in source_ids
+    ):
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": "non_official_lineage" if source_ids else "empty_official_delivery",
+                "failure": None}
+
+    ts_status = str(receipt.get("source_timestamp_status") or "").strip().lower()
+    if ts_status in ("invalid", "future"):
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": f"official_source_timestamp_{ts_status}", "failure": None}
+    if ts_status == "missing":
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": "official_source_timestamp_missing",
+                "failure": "official_source_timestamp_missing" if ev.get("receipt_session") is None else None}
+    receipt_ts = receipt.get("source_timestamp")
+    job_session = _session(receipt_ts) if isinstance(receipt_ts, str) and receipt_ts.strip() else None
+    if isinstance(receipt_ts, str) and receipt_ts.strip() and job_session is None:
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": "official_source_timestamp_invalid", "failure": None}
+    effective_session = (
+        max(ev["receipt_session"], job_session)
+        if ev.get("receipt_session") and job_session
+        else (ev.get("receipt_session") or job_session)
+    )
+    if effective_session is None:
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": "official_source_timestamp_missing",
+                "failure": "official_source_timestamp_missing"}
+    return {
+        **ev,
+        "row_count": receipt_count,
+        "receipt_session": effective_session,
+        "source_timestamp": ev.get("source_timestamp") or (receipt_ts.strip() if isinstance(receipt_ts, str) and receipt_ts.strip() else None),
+        "qualifies": True,
+        "reason": None,
+        "failure": None,
+        "delivery_proof": "bff_ingest_job",
+    }
+
+
+def official_source_receipt(fetch, deploy_cutoff):
+    """Read the authoritative tw-twse-tpex-official-market receipt; returns (receipt_summary, [failure])."""
+    source_instance_id, observed, is_v2 = OFFICIAL_SOURCE_INSTANCE_ID, None, True
+    try:
+        detail = fetch(OFFICIAL_SOURCE_DETAIL)
+    except RuntimeError as exc:
+        if str(exc) != "http_404":
+            return {"connector_id": OFFICIAL_CONNECTOR_ID, "qualifies": False, "arrived_after_deploy": False}, [
+                f"official_source_unavailable:{exc}"]
+        item, err = _find_official_source_in_list(fetch)
+        if err:
+            return {"connector_id": OFFICIAL_CONNECTOR_ID, "qualifies": False, "arrived_after_deploy": False}, [err]
+        if isinstance(item.get("observed"), dict) or item.get("source_instance_id"):
+            source_instance_id = str(item.get("source_instance_id") or OFFICIAL_SOURCE_INSTANCE_ID)
+            observed = item.get("observed") if isinstance(item.get("observed"), dict) else {}
+            is_v2 = True
+        else:
+            source_instance_id = None
+            legacy_fresh = item.get("freshness") if isinstance(item.get("freshness"), dict) else {}
+            observed = {"freshness": legacy_fresh, "last_run": legacy_fresh.get("latest_run") or {},
+                        "reasons": ["source:legacy_projection"]}
+            is_v2 = False
+    else:
+        unavail = _envelope_unavailable(detail, "data_source_detail")
+        if unavail:
+            return {"connector_id": OFFICIAL_CONNECTOR_ID, "qualifies": False, "arrived_after_deploy": False}, [
+                f"official_source_unavailable:{unavail}"]
+        data = detail["data"]
+        if not _detail_identity_ok(data):
+            return {"connector_id": OFFICIAL_CONNECTOR_ID, "qualifies": False, "arrived_after_deploy": False}, [
+                "official_source_identity_mismatch"]
+        source_instance_id = str(data.get("source_instance_id") or OFFICIAL_SOURCE_INSTANCE_ID)
+        observed = data.get("observed") if isinstance(data.get("observed"), dict) else None
+        if observed is None:
+            return {"connector_id": OFFICIAL_CONNECTOR_ID, "source_instance_id": source_instance_id,
+                    "qualifies": False, "arrived_after_deploy": False}, ["official_source_observed_missing"]
+
+    def _finish(ev):
+        ev = {k: v for k, v in ev.items() if not k.startswith("_")}
+        ev = {**ev, "connector_id": OFFICIAL_CONNECTOR_ID, "source_instance_id": source_instance_id}
+        failure = ev.pop("failure", None)
+        return ev, ([failure] if failure else [])
+
+    if not is_v2:
+        return _finish(_evaluate_receipt_snapshot(observed, deploy_cutoff, require_lineage=False))
+
+    if _observation_unavailable(observed):
+        return {"connector_id": OFFICIAL_CONNECTOR_ID, "source_instance_id": source_instance_id,
+                "qualifies": False, "arrived_after_deploy": False}, ["official_source_observation_unavailable"]
+
+    if _is_run_derived(observed):
+        ev = _evaluate_receipt_snapshot(observed, deploy_cutoff, require_lineage=True)
+        if ev["qualifies"] or not ev["arrived_after_deploy"] or ev.get("failure"):
+            return _finish(ev)
+
+    try:
+        runs_body = fetch(OFFICIAL_SOURCE_RUNS.format(urllib.parse.quote(source_instance_id, safe="")))
+    except RuntimeError as exc:
+        return {"connector_id": OFFICIAL_CONNECTOR_ID, "source_instance_id": source_instance_id,
+                "qualifies": False, "arrived_after_deploy": False}, [f"official_source_runs_unavailable:{exc}"]
+    unavail = _envelope_unavailable(runs_body, "data_source_runs")
+    if unavail:
+        return {"connector_id": OFFICIAL_CONNECTOR_ID, "source_instance_id": source_instance_id,
+                "qualifies": False, "arrived_after_deploy": False}, [f"official_source_runs_unavailable:{unavail}"]
+    observations = runs_body["data"].get("observations")
+    if not isinstance(observations, list):
+        return {"connector_id": OFFICIAL_CONNECTOR_ID, "source_instance_id": source_instance_id,
+                "qualifies": False, "arrived_after_deploy": False}, ["official_source_runs_invalid"]
+
+    seen_revs, candidates = set(), []
+    for snap in [observed, *observations]:
+        if not isinstance(snap, dict):
+            continue
+        rev = snap.get("observed_revision")
+        if isinstance(rev, int) and not isinstance(rev, bool):
+            if rev in seen_revs:
+                continue
+            seen_revs.add(rev)
+        candidates.append(snap)
+
+    run_derived = [snap for snap in candidates if _is_run_derived(snap)]
+    if run_derived:
+        evaluations = [_evaluate_receipt_snapshot(snap, deploy_cutoff, require_lineage=True) for snap in run_derived]
+        for ev in evaluations:
+            if ev["qualifies"]:
+                return _finish(ev)
+        seen_proof_ids, resolved, first_failure = set(), [], None
+        for ev in evaluations:
+            if ev.get("_needs_run_proof") and ev.get("_proof_run_id"):
+                rid = ev["_proof_run_id"]
+                if rid in seen_proof_ids or len(seen_proof_ids) >= MAX_JOB_PROOF_READS:
+                    continue
+                seen_proof_ids.add(rid)
+                verified = _verify_run_delivery_via_job(fetch, ev, deploy_cutoff)
+                resolved.append(verified)
+                if verified["qualifies"]:
+                    return _finish(verified)
+                if verified.get("failure") and first_failure is None:
+                    first_failure = verified
+        if first_failure is not None:
+            return _finish(first_failure)
+        for ev in evaluations:
+            if ev.get("failure"):
+                return _finish(ev)
+        return _finish(resolved[0] if resolved else evaluations[0])
+
+    fallback = next((snap for snap in candidates
+                     if isinstance(snap.get("freshness"), dict) and snap["freshness"].get("last_success_at")),
+                    observed)
+    ev = _evaluate_receipt_snapshot(fallback, deploy_cutoff, require_lineage=True)
+    if ev.get("_needs_run_proof") and ev.get("_proof_run_id"):
+        ev = _verify_run_delivery_via_job(fetch, ev, deploy_cutoff)
+    return _finish(ev)
+
+
+def run(fetch, *, manifest=None) -> dict:
+    version = fetch("/bff/version")
+    version = version.get("data", version) if isinstance(version, dict) else {}
+    built = _instant((version or {}).get("build_time"))
+    if built is None:
+        return {"passed": False, "skipped": False, "reason": "bff_build_time_unknown"}
+    build_day = built.astimezone(TAIPEI).date().isoformat()
+    deployed_at = None
+    if manifest is not None:
+        if not isinstance(manifest, dict):
+            return {"passed": False, "skipped": False, "reason": "deployment_manifest_invalid"}
+        deployed_at = _instant(manifest.get("deployedAt"))
+        if deployed_at is None:
+            return {"passed": False, "skipped": False, "reason": "deployed_at_unknown"}
+    deploy_cutoff = max(built, deployed_at) if deployed_at is not None else built
+
+    receipt, source_failures = official_source_receipt(fetch, deploy_cutoff)
+
+    personas = _all_personas(fetch)
+    trading, observed_at_by_persona, failed, read = {}, {}, {}, 0
+    pool_pending, empty_pools = {}, []
+    if source_failures:
+        failed["official_source"] = source_failures
+    for persona in personas:
+        pid = persona.get("id") or persona.get("persona_id")
+        if not pid or _is_retired(persona):
+            continue
+        detail = fetch(f"/bff/personas/{urllib.parse.quote(str(pid), safe='')}")
+        read += 1
+        if not _is_trading(persona, (detail or {}).get("data") if isinstance(detail, dict) else None):
+            continue
+        detail_dict = detail if isinstance(detail, dict) else {}
+        books, failures, pool_pend, empty = member_state(detail_dict)
+        if pool_pend:
+            pool_pending[pid] = pool_pend
+        if empty:
+            empty_pools.append(pid)
+        obs_at, obs_err = _member_books_observed_at(detail_dict)
+        if obs_err:
+            failures.append(obs_err)
+        elif obs_at is not None:
+            observed_at_by_persona[pid] = obs_at
+        trading[pid] = books
+        if failures:
+            failed[pid] = failures
+    bars = [_latest(book) for books in trading.values() for _, book in books if _latest(book)]
+    newest = max(bars) if bars else None
+    post_switch_arrived = receipt.get("qualifies") is True
+    receipt_session = receipt.get("receipt_session") if post_switch_arrived else None
+    target_bar = (max(newest, receipt_session) if newest and receipt_session
+                  else (receipt_session or newest)) if post_switch_arrived else None
+    results, pending, mismatches, checked, expected = {}, {k: list(v) for k, v in pool_pending.items()}, [], 0, 0
+    if post_switch_arrived and target_bar is not None:
+        for pid, books in trading.items():
+            expected += len(books)
+            obs_at = observed_at_by_persona.get(pid)
+            if obs_at is not None and obs_at <= deploy_cutoff:
+                if books:
+                    pending.setdefault(pid, []).extend(
+                        f"{ref}:observed_at={obs_at.isoformat()}:deploy_cutoff={deploy_cutoff.isoformat()}"
+                        for ref, _ in books)
+                continue
+            # Only a book that has read the target official bar is judged: a book whose watermark is older
+            # could hide a null open older than the available bar, so it stays pending and never counts
+            # toward a pass.
+            ready = [(ref, book) for ref, book in books if _latest(book) == target_bar]
+            late = [f"{ref}:latest_official_bar={_latest(book)}:newest={target_bar}" for ref, book in books
+                    if _latest(book) != target_bar]
+            if late:
+                pending.setdefault(pid, []).extend(late)
+            failures = []
+            sessions = [day for _, book in ready for _, day, fill in judged_fills(book, include_latest=True)
+                        if fill.get("filled") is True]
+            settlements = {"prices": {}, "unverified": {}}
+            if sessions:
+                since = (date.fromisoformat(min(sessions)) - timedelta(days=SETTLEMENT_LOOKBACK_DAYS)).isoformat()
+                settlements = persona_settlements(fetch, pid, since + "T00:00:00+08:00")
+            for ref, book in ready:
+                book_failures, book_mismatches = check_book(ref, book, settlements)
+                checked += 1
+                failures += book_failures
+                mismatches += book_mismatches
+            if failures:
+                failed.setdefault(pid, []).extend(failures)
+    for pid in trading:
+        results[pid] = ("failed" if pid in failed else "pending" if pid in pending
+                        else "no_active_members" if pid in empty_pools else "ok")
+    report = {"build_time": built.isoformat(), "build_session": build_day,
+              "deployed_at": deployed_at.isoformat() if deployed_at else None,
+              "deploy_cutoff": deploy_cutoff.isoformat(),
+              "latest_official_bar": newest, "target_official_bar": target_bar,
+              "official_receipt": receipt,
+              "personas_listed": len(personas), "personas_read": read, "trading_personas": len(trading),
+              "books_expected": expected, "books_checked": checked, "results": dict(sorted(results.items())),
+              "failed": failed, "pending": pending, "no_active_members": sorted(empty_pools),
+              "open_mismatch": mismatches}
+    if failed:
+        report.update(skipped=False, passed=False)
+        return report
+    if not post_switch_arrived:
+        report.update(skipped=True, passed=False, reason=NO_BOOK)
+        return report
+    report["skipped"] = bool(pending)
+    if report["skipped"]:
+        report["reason"] = PENDING
+    if not pending and checked == 0:
+        report.update(skipped=True, passed=False, reason=NO_MEMBER_BOOKS)
+        return report
+    report["passed"] = checked > 0 and not pending
+    return report
+
+
+def _request(request):
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - operator-supplied BFF URL
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"http_{exc.code}") from None
+    except Exception as exc:  # never echo URLs or bodies
+        raise RuntimeError(f"request_failed:{type(exc).__name__}") from None
+
+
+def main() -> int:
+    missing = [name for name in REQUIRED if not os.environ.get(name, "").strip()]
+    if missing:
+        print("skipped: missing " + ", ".join(missing))
+        return 77
+    base = os.environ["ACCEPTANCE_BFF_URL"].rstrip("/")
+    fe_base = os.environ["ACCEPTANCE_FE_URL"].rstrip("/")
+    try:
+        body = json.dumps({"grant_type": "client_credentials",
+                           "client_id": os.environ["ACCEPTANCE_VIEWER_CLIENT_ID"],
+                           "client_secret": os.environ["ACCEPTANCE_VIEWER_CLIENT_SECRET"]}).encode()
+        token = str(_request(urllib.request.Request(
+            base + "/bff/auth/dev-login", data=body, method="POST",
+            headers={"Content-Type": "application/json"})).get("access_token") or "")
+        if not token:
+            raise RuntimeError("no_access_token")
+        manifest = _request(urllib.request.Request(fe_base + "/deployment.json", method="GET"))
+        report = run(lambda path: _request(urllib.request.Request(
+            base + path, method="GET", headers={"Authorization": "Bearer " + token})), manifest=manifest)
+    except RuntimeError as exc:
+        print(f"failed: {exc}")
+        return 1
+    print(json.dumps(report, sort_keys=True))
+    if report.get("skipped"):
+        return 77
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

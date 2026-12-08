@@ -290,6 +290,10 @@ services:
       PANTHEON_TELEMETRY_SERVICE_TOKEN_FILE: ${CONSULTATION_TELEMETRY_READ_TOKEN_FILE:-/run/pantheon-principals/CONSULTATION_TELEMETRY_READ_TOKEN}
       PANTHEON_SEARCH_API_URL: http://search-svc:8098
       PANTHEON_SEARCH_SERVICE_TOKEN: ${PANTHEON_SEARCH_SERVICE_TOKEN:-}
+      # Meeting case-file Search reader: the persona_cycle_controller principal (with the dev collector research
+      # grant claims) from the rotating file; wins over the env value above, which is no longer the live path.
+      PERSONA_SEARCH_SERVICE_TOKEN_FILE: ${PERSONA_SEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/PERSONA_SEARCH_SERVICE_TOKEN}
+      PANTHEON_SEARCH_SERVICE_TOKEN_FILE: ${PERSONA_SEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/PERSONA_SEARCH_SERVICE_TOKEN}
       # Issued consultation-svc memory READ principal (consultation_session: retrieve only). Reads present this
       # credential and send the matching actor id/roles; the write principal above stays write-only.
       PANTHEON_MEMORY_ACTOR_ID: ${PANTHEON_MEMORY_ACTOR_ID:-}
@@ -997,7 +1001,7 @@ services:
 
   research-orchestrator-svc:
     profiles: ["research", "root"]
-    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-1024m}
+    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-1536m}
     build:
       context: .
       dockerfile: services/research/Dockerfile

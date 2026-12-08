@@ -256,6 +256,12 @@ TELEMETRY_PRODUCERS = {
 }
 SEARCH_ACCESS_SCOPES = ["operator", "research", "public"]
 SEARCH_SCOPED_VARIABLES = frozenset({"PERSONA_SEARCH_SERVICE_TOKEN"})
+# Operator-approved dev-only grant (2026-12-07): the persona-internal case-file Search reader may read
+# collector_public_web research rows for decision_case_file. Only SEARCH_SCOPED_VARIABLES carry these.
+SEARCH_LICENSE_SCOPES = ["internal", "open", "collector_public_web"]
+SEARCH_ENTITLEMENTS = [
+    "news-research", "social-research", "macro-research", "paper-research", "collector-research",
+]
 CONSUMER_FILES = {
     "deployment": (
         "DEPLOYMENT_REGISTRY_SERVICE_TOKEN",
@@ -335,7 +341,10 @@ CONSUMER_FILES = {
                          "CONSULTATION_MEMORY_READ_TOKEN", "CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN",
                          "CONSULTATION_TELEMETRY_READ_TOKEN",
                          "CONSULTATION_RESEARCH_SERVICE_TOKEN",
-                         "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN"),
+                         "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN",
+                         # Same principal as the persona daily-cycle reader: meeting case files read Search
+                         # through PANTHEON_SEARCH_SERVICE_TOKEN_FILE so reissued claims rotate in place.
+                         "PERSONA_SEARCH_SERVICE_TOKEN"),
     "training-session-svc": ("TRAINING_SESSION_SOURCE_READ_TOKEN", "TRAINING_SESSION_PERSONA_AUTHORITY_TOKEN"),
     "source-ingest-agora-projector": ("AGORA_PROJECTOR_SERVICE_JWT",),
     "openclaw-gateway-adapter": ("OPENCLAW_ADAPTER_MEMORY_TOKEN",),
@@ -379,6 +388,8 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
         scope: str,
         producers: list[str] | None = None,
         access_scopes: list[str] | None = None,
+        license_scopes: list[str] | None = None,
+        entitlements: list[str] | None = None,
         azp: str | None = None,
     ) -> str:
         claims = {
@@ -391,6 +402,10 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
             claims["allowed_producers"] = list(producers)
         if access_scopes:
             claims["access_scopes"] = list(access_scopes)
+        if license_scopes:
+            claims["license_scopes"] = list(license_scopes)
+        if entitlements:
+            claims["entitlements"] = list(entitlements)
         if azp:
             claims["azp"] = azp
         encode = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=")
@@ -418,6 +433,8 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
             role,
             "pantheon:dev-owner-read",
             access_scopes=SEARCH_ACCESS_SCOPES if variable in SEARCH_SCOPED_VARIABLES else None,
+            license_scopes=SEARCH_LICENSE_SCOPES if variable in SEARCH_SCOPED_VARIABLES else None,
+            entitlements=SEARCH_ENTITLEMENTS if variable in SEARCH_SCOPED_VARIABLES else None,
         )
         for variable, (subject, role) in READERS.items()
     }
@@ -578,6 +595,8 @@ def healthy_files(root: Path, env: Mapping[str, str], *, now: int | None = None)
                 expected["allowed_producers"] = producers
             if variable in SEARCH_SCOPED_VARIABLES:
                 expected["access_scopes"] = SEARCH_ACCESS_SCOPES
+                expected["license_scopes"] = SEARCH_LICENSE_SCOPES
+                expected["entitlements"] = SEARCH_ENTITLEMENTS
             if variable == "PERSONA_ALLOCATION_TOKEN":
                 expected["azp"] = "control-plane-bff"
             if any(claims.get(key) != value for key, value in expected.items()):

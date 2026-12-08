@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 _PG_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -104,6 +106,7 @@ class ResearchWorkerGatewayStore:
         self.events_path = self.data_dir / "worker_events.jsonl"
         self.outputs_path = self.data_dir / "worker_outputs.json"
         self.event_store = event_store
+        self._lock = threading.RLock()
 
     def _read_map(self, path: Path) -> Dict[str, Dict[str, Any]]:
         if not path.exists():
@@ -118,24 +121,71 @@ class ResearchWorkerGatewayStore:
 
     def _write_map(self, path: Path, payload: Dict[str, Dict[str, Any]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=True), encoding="utf-8")
+        serialized = json.dumps(payload, indent=2, ensure_ascii=True)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(path.parent),
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def list_jobs(self) -> List[Dict[str, Any]]:
-        return list(self._read_map(self.jobs_path).values())
+        with self._lock:
+            return list(self._read_map(self.jobs_path).values())
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
-        return self._read_map(self.jobs_path).get(job_id)
+        with self._lock:
+            return self._read_map(self.jobs_path).get(job_id)
 
     def put_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
         job_id = str(job.get("job_id") or job.get("id") or "").strip()
         if not job_id:
             raise ValueError("job_id is required")
-        job["id"] = job_id
-        job["job_id"] = job_id
-        jobs = self._read_map(self.jobs_path)
-        jobs[job_id] = json.loads(json.dumps(job))
-        self._write_map(self.jobs_path, jobs)
-        return jobs[job_id]
+        with self._lock:
+            job["id"] = job_id
+            job["job_id"] = job_id
+            jobs = self._read_map(self.jobs_path)
+            jobs[job_id] = json.loads(json.dumps(job))
+            self._write_map(self.jobs_path, jobs)
+            return json.loads(json.dumps(jobs[job_id]))
+
+    def update_job(
+        self,
+        job_id: str,
+        mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically read-modify-write one job under the store lock."""
+        with self._lock:
+            jobs = self._read_map(self.jobs_path)
+            existing = jobs.get(job_id)
+            if existing is None:
+                return None
+            working = json.loads(json.dumps(existing))
+            result = mutator(working)
+            updated = working if result is None else result
+            updated["id"] = job_id
+            updated["job_id"] = job_id
+            serialized_updated = json.loads(json.dumps(updated))
+            if serialized_updated != existing:
+                jobs[job_id] = serialized_updated
+                self._write_map(self.jobs_path, jobs)
+            return json.loads(json.dumps(serialized_updated))
 
     def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         if self.event_store is not None:
@@ -143,19 +193,23 @@ class ResearchWorkerGatewayStore:
         record = json.loads(json.dumps(event))
         if not str(record.get("event_id") or "").strip():
             raise ValueError("event_id is required")
-        self.events_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.events_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=True, sort_keys=True))
-            handle.write("\n")
+        with self._lock:
+            self.events_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.events_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=True, sort_keys=True))
+                handle.write("\n")
+                handle.flush()
         return record
 
     def list_events(self, job_id: str | None = None) -> List[Dict[str, Any]]:
         if self.event_store is not None:
             return self.event_store.list_events(job_id)
-        if not self.events_path.exists():
-            return []
+        with self._lock:
+            if not self.events_path.exists():
+                return []
+            lines = self.events_path.read_text(encoding="utf-8").splitlines()
         records: List[Dict[str, Any]] = []
-        for line in self.events_path.read_text(encoding="utf-8").splitlines():
+        for line in lines:
             line = line.strip()
             if not line:
                 continue
@@ -170,15 +224,17 @@ class ResearchWorkerGatewayStore:
         output_id = str(output.get("output_id") or output.get("id") or "").strip()
         if not output_id:
             raise ValueError("output_id is required")
-        output["id"] = output_id
-        output["output_id"] = output_id
-        outputs = self._read_map(self.outputs_path)
-        outputs[output_id] = json.loads(json.dumps(output))
-        self._write_map(self.outputs_path, outputs)
-        return outputs[output_id]
+        with self._lock:
+            output["id"] = output_id
+            output["output_id"] = output_id
+            outputs = self._read_map(self.outputs_path)
+            outputs[output_id] = json.loads(json.dumps(output))
+            self._write_map(self.outputs_path, outputs)
+            return json.loads(json.dumps(outputs[output_id]))
 
     def list_outputs(self, job_id: str | None = None) -> List[Dict[str, Any]]:
-        outputs = list(self._read_map(self.outputs_path).values())
+        with self._lock:
+            outputs = list(self._read_map(self.outputs_path).values())
         if job_id is not None:
             outputs = [output for output in outputs if output.get("job_id") == job_id]
         return outputs

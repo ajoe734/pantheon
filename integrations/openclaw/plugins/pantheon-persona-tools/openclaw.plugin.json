@@ -1,7 +1,7 @@
 {
   "id": "pantheon-persona-tools",
   "name": "Pantheon Persona Tools",
-  "description": "Brokered persona agent tools: memory recall, standing-question read and proposal submission. Every call is forwarded to the Pantheon adapter broker; the plugin holds no memory or persona-service credential.",
+  "description": "Brokered persona agent tools: memory recall, standing-question read, session-bound capability snapshot read, and proposal submission. Every call is forwarded to the Pantheon adapter broker; the plugin holds no memory or persona-service credential.",
   "version": "1.0.0",
   "activation": {
     "onStartup": true
@@ -10,6 +10,7 @@
     "tools": [
       "persona_memory_recall",
       "persona_mental_model_read",
+      "persona_capability_snapshot",
       "persona_proposal_submit"
     ]
   },
@@ -18,6 +19,9 @@
       "optional": true
     },
     "persona_mental_model_read": {
+      "optional": true
+    },
+    "persona_capability_snapshot": {
       "optional": true
     },
     "persona_proposal_submit": {

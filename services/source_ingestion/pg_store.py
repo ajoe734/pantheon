@@ -13,7 +13,10 @@ import os
 import queue
 import re
 import time
+from collections import deque
+from itertools import islice
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict
 
@@ -56,6 +59,69 @@ _DEDUPE_KEY_EXPR = (
     "END)"
 )
 _TENANT_SCOPE_EXPR = "COALESCE(payload->'metadata'->>'tenant_id', '')"
+# Python ``str.strip()`` whitespace, so a stored key matches the way the inherited in-memory dedupe normalizes it
+# (``_metadata_text``): replay mode indexed the stripped key, so a padded stored key must dedupe an unpadded new one.
+_PY_STRIP_CHARS_SQL = "E'" + "".join(
+    f"\\u{code:04x}"
+    for code in (
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x85, 0xA0, 0x1680,
+        *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+    )
+) + "'"
+
+
+def _py_str_strip_sql(value: str, *, absent: str) -> str:
+    """SQL for Python ``str(json.loads(stored)).strip()`` of the stored jsonb ``value``, where it is exact.
+
+    The replay compared ``str(value).strip()`` of the stored metadata value as the models load it back.  Strings
+    strip; booleans are ``True``/``False`` (not jsonb's ``true``/``false``); integers print as stored.  ``absent``
+    is the result for a missing or JSON-null value.  A float (Python ``repr`` differs from any PostgreSQL text form)
+    or an object/array (``str(dict)`` quoting) yields NULL: those rows are found through the non-text fallback index
+    and compared in Python (``_NONTEXT_DEDUPE_PREDICATE``).
+    """
+    return (
+        f"(CASE WHEN {value} IS NULL OR jsonb_typeof({value}) = 'null' THEN {absent} "
+        f"WHEN jsonb_typeof({value}) = 'string' THEN BTRIM({value} #>> '{{}}', {_PY_STRIP_CHARS_SQL}) "
+        f"WHEN jsonb_typeof({value}) = 'boolean' THEN (CASE WHEN {value} = 'true'::jsonb THEN 'True' ELSE 'False' END) "
+        f"WHEN jsonb_typeof({value}) = 'number' AND ({value} #>> '{{}}') ~ '^-?[0-9]+$' THEN {value} #>> '{{}}' "
+        "END)"
+    )
+
+
+_DEDUPE_VALUE_EXPR = (
+    "(CASE record_type "
+    "WHEN 'source_record' THEN payload->'metadata'->'source_dedupe_key' "
+    "WHEN 'evidence_item' THEN payload->'metadata'->'evidence_dedupe_key' "
+    "END)"
+)
+_TENANT_VALUE_EXPR = "(payload->'metadata'->'tenant_id')"
+_NORMALIZED_DEDUPE_KEY_EXPR = _py_str_strip_sql(_DEDUPE_VALUE_EXPR, absent="NULL")
+# The models' ``tenant_id`` is ``str(value).strip()`` of the stored metadata value (blank is untenanted), and the
+# inherited replay keyed its dedupe index by that tenant: a padded or boolean stored tenant scopes like its str form.
+_NORMALIZED_TENANT_SCOPE_EXPR = _py_str_strip_sql(_TENANT_VALUE_EXPR, absent="''")
+# Stored dedupe rows whose key or tenant is a float or an object/array: the exact SQL form above is NULL for them,
+# so the write dedupe reads them from their own partial index and compares ``str(value).strip()`` in Python.
+_NONTEXT_DEDUPE_PREDICATE = (
+    "record_type IN ('source_record', 'evidence_item') AND ("
+    f"({_NORMALIZED_DEDUPE_KEY_EXPR} IS NULL AND jsonb_typeof({_DEDUPE_VALUE_EXPR}) IN ('number', 'object', 'array')) "
+    f"OR {_NORMALIZED_TENANT_SCOPE_EXPR} IS NULL)"
+)
+_PY_INT_TEXT_RE = re.compile(r"-?[0-9]+")
+
+
+def _may_be_nontext_str(text: str) -> bool:
+    """Whether ``text`` could be ``str()`` of a stored float or object/array (so the non-text rows must be read)."""
+    if not text or text[0] in "{[":
+        return bool(text)
+    if _PY_INT_TEXT_RE.fullmatch(text):
+        return False
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
 _OBJECT_ID_EXPR = (
     "(CASE record_type "
     "WHEN 'source_record' THEN payload->>'source_id' "
@@ -71,8 +137,23 @@ _DEDUPE_FIELDS_BY_RECORD_TYPE: Dict[str, str] = {
 }
 _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
     (
+        "source_evidence_change_xid_idx",
+        "(evidence_tenant_id, change_xid) WHERE record_type = 'source_record'",
+    ),
+    (
         "source_evidence_dedupe_lookup_idx",
         f"(record_type, {_DEDUPE_KEY_EXPR}, append_id DESC, {_TENANT_SCOPE_EXPR})",
+    ),
+    (
+        # Lazy write dedupe (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201): ``str(value).strip()`` of the
+        # stored key per stored tenant, so existing padded/boolean keys and tenants dedupe without a start replay.
+        "source_evidence_dedupe_pystr_tenant_lookup_idx",
+        f"(record_type, {_NORMALIZED_DEDUPE_KEY_EXPR}, {_NORMALIZED_TENANT_SCOPE_EXPR}, append_id DESC)",
+    ),
+    (
+        # The rows the exact form cannot express (float or object/array key or tenant); expected empty.
+        "source_evidence_dedupe_nontext_lookup_idx",
+        f"(record_type, append_id DESC) WHERE {_NONTEXT_DEDUPE_PREDICATE}",
     ),
     (
         "source_evidence_object_id_lookup_idx",
@@ -89,6 +170,92 @@ _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
 )
 # Hard owner cap for one connector-scoped source-record page.
 SOURCE_RECORD_PAGE_MAX = 1000
+
+# SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201: construction no longer replays every stored row into
+# process memory.  Every read already goes to PostgreSQL; the replay only fed the inherited in-memory dedupe on
+# writes, so writes now dedupe against the indexed owner rows instead.  "1" restores the full replay at start
+# (the behaviour before this task) as an operator fallback.
+EVIDENCE_STARTUP_REPLAY_ENV = "SOURCE_INGEST_EVIDENCE_STARTUP_REPLAY"
+
+
+# SOURCE-INGEST-EVIDENCE-STARTUP-DDL-NO-EXCLUSIVE-LOCK-20261201: start reads the catalog first and issues DDL on
+# source_evidence only for what is missing.  When DDL is needed each attempt waits at most
+# ``DDL_LOCK_TIMEOUT_ENV`` seconds for its lock (default 5 s); LockNotAvailable is retried with doubling backoff
+# (0.5 s, 1 s, ... capped at 8 s).  ``DDL_LOCK_BUDGET_ENV`` (default 60 s) is a monotonic deadline from the first
+# DDL attempt: each attempt's lock_timeout and each backoff are clamped to the time left, and once it is spent the
+# start fails with ``EvidenceBootstrapLockTimeout`` instead of leaning on the container restart policy.
+DDL_LOCK_TIMEOUT_ENV = "SOURCE_INGEST_EVIDENCE_DDL_LOCK_TIMEOUT_S"
+DDL_LOCK_BUDGET_ENV = "SOURCE_INGEST_EVIDENCE_DDL_LOCK_BUDGET_S"
+_DDL_LOCK_TIMEOUT_DEFAULT_S = 5.0
+_DDL_LOCK_BUDGET_DEFAULT_S = 60.0
+_DDL_BACKOFF_FIRST_S = 0.5
+_DDL_BACKOFF_CAP_S = 8.0
+_LOCK_NOT_AVAILABLE_SQLSTATE = "55P03"
+_VERIFIED_MARKER = "verification-record-v2"
+_REWRITTEN_PROJECTIONS = ("evidence_verified", "evidence_credibility_tier")
+_NON_CONCURRENT_INDEXES = ("source_evidence_page_idx", "source_evidence_summary_idx", "source_evidence_linked_types_idx")
+
+
+class EvidenceBootstrapLockTimeout(RuntimeError):
+    """source_evidence DDL could not take its lock within the bootstrap budget (typed start failure)."""
+
+    def __init__(self, statement: str, attempts: int, waited_s: float, budget_s: float, timeout_s: float = 0.0) -> None:
+        self.statement = statement
+        self.attempts = attempts
+        self.waited_s = waited_s
+        self.budget_s = budget_s
+        # Copied onto the evidence_repository startup stage line by runtime.StartupClock when construction fails.
+        self.startup_facts: Dict[str, Any] = {
+            "ddl_skipped": False,
+            "ddl_failed_statement": statement,
+            "ddl_attempts": attempts,
+            "ddl_lock_wait_s": round(waited_s, 3),
+            "ddl_lock_timeout_s": timeout_s,
+            "ddl_lock_budget_s": budget_s,
+        }
+        super().__init__(
+            f"source_evidence DDL {statement!r} could not get its lock: {attempts} attempt(s) over "
+            f"{waited_s:.1f}s exceeded the {budget_s:.1f}s bootstrap budget"
+        )
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+_DEPARSE_CAST_RE = re.compile(r"::[a-z_]+(\[\])?")
+_LINK_TYPES_SCHEMA_RE = re.compile(r"[a-z0-9_]+\.(?=source_evidence_link_types)")
+
+
+def _normalized_generation_expr(expr: Any) -> str:
+    """Comparable form of a generation expression: pg_get_expr output and the source text normalize alike."""
+    text = str(expr or "").lower().replace('"', "")
+    text = _DEPARSE_CAST_RE.sub("", text)
+    text = _LINK_TYPES_SCHEMA_RE.sub("", text)
+    return re.sub(r"[\s()]+", "", text)
+
+
+def _is_lock_not_available(exc: BaseException) -> bool:
+    return getattr(exc, "sqlstate", None) == _LOCK_NOT_AVAILABLE_SQLSTATE or type(exc).__name__ == "LockNotAvailable"
+
+
+def _metadata_dedupe_text(metadata: Any, field: str) -> str:
+    value = metadata.get(field) if isinstance(metadata, dict) else None
+    return str(value).strip() if value not in (None, "") else ""
+
+
+def _normalized_tenant(value: Any) -> str | None:
+    """The tenant the models report for a stored ``metadata.tenant_id`` (stripped; blank is untenanted)."""
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
+def _startup_replay_enabled() -> bool:
+    return os.getenv(EVIDENCE_STARTUP_REPLAY_ENV, "0").strip().lower() in ("1", "true", "yes")
 
 
 def _quote_pg(identifier: str) -> str:
@@ -123,6 +290,47 @@ def _safe_close(conn: Any) -> None:
         pass
 
 
+class _DdlLockBudget:
+    """Attempts and wall time spent waiting for bootstrap DDL locks, against one total budget."""
+
+    # Below this much time left an attempt cannot usefully wait for a lock; the budget counts as spent.
+    MIN_ATTEMPT_S = 0.01
+
+    def __init__(self, *, timeout_s: float, budget_s: float) -> None:
+        self.timeout_s = timeout_s
+        self.budget_s = budget_s
+        self.attempts = 0
+        self.waited_s = 0.0
+        self._backoff = _DDL_BACKOFF_FIRST_S
+        self._deadline: float | None = None
+
+    def remaining(self) -> float:
+        """Seconds left before the total deadline (the clock starts at the first DDL attempt)."""
+        if self._deadline is None:
+            self._deadline = time.monotonic() + self.budget_s
+        return self._deadline - time.monotonic()
+
+    def attempt_timeout(self) -> float | None:
+        """lock_timeout for the next attempt, clamped to the time left; None when the budget is spent."""
+        left = self.remaining()
+        if left < self.MIN_ATTEMPT_S:
+            return None
+        return min(self.timeout_s, left)
+
+    def next_backoff(self) -> float | None:
+        """Backoff before the next attempt, at most half the time left so the attempt after it still gets the other
+        half; None when that half would be too short to wait for a lock."""
+        delay = self._backoff
+        self._backoff = min(self._backoff * 2, _DDL_BACKOFF_CAP_S)
+        half = self.remaining() / 2
+        if half < self.MIN_ATTEMPT_S:
+            return None
+        return min(delay, half)
+
+    def timeout_error(self, label: str) -> "EvidenceBootstrapLockTimeout":
+        return EvidenceBootstrapLockTimeout(label, self.attempts, self.waited_s, self.budget_s, self.timeout_s)
+
+
 class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
     """Postgres-backed source evidence store for source-ingest.
 
@@ -136,6 +344,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         table: str = "source_ingest.source_evidence",
         bootstrap: bool = True,
         max_connections: int = 5,
+        startup_replay: bool = True,
     ) -> None:
         if not dsn:
             raise ValueError("Postgres DSN is required for PostgresSourceEvidenceRepository")
@@ -145,6 +354,37 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self.path = f"postgres:{table}"
         self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=max_connections)
         self._replaying = False
+        # startup_replay=False (lazy; what ``build_source_evidence_repository`` selects unless the operator fallback env
+        # is set): nothing is held in process memory, reads and write dedupe query the owner table.  The constructor
+        # default stays the full replay so direct callers and their tests keep the behaviour they were written for.
+        self.startup_replay = bool(startup_replay)
+        self.startup_facts: Dict[str, Any] = {}
+        # What the schema bootstrap did (ddl_skipped, ddl_attempts, ...); merged into the construction stage facts.
+        self._bootstrap_facts: Dict[str, Any] = {}
+        # Lazy mode only, never filled at construction.  ``_lazy_inprocess_scope`` (keyed by record type, tenant and
+        # id, as the replay keyed records) holds this process's writes whose key or tenant is not round-trip exact
+        # through JSON/jsonb (float, object/array, ...): the replay indexed those by ``str()`` of the in-process value,
+        # not of the stored one, so the lazy write dedupe does too (expected none).  ``_lazy_inprocess_owner`` keeps
+        # the replay's owner entries the stored rows no longer show: those in-process forms, and a key an owner row
+        # was rewritten away from in this process (the replay never removed an owner entry).  Both grow only with
+        # such writes in this process.
+        self._lazy_inprocess_scope: Dict[tuple[str, str, str], tuple[str, Any, tuple[str, str, str]]] = {}
+        # (record type, tenant as the stored row reports it, id) of those writes' stored rows.
+        self._lazy_masked_rows: set[tuple[str, str]] = set()
+        self._lazy_inprocess_owner: Dict[tuple[str, str, str], str] = {}
+        # The replay answered a dedupe hit with the object its per-tenant map held for (tenant, owner id): the last add
+        # for that pair, loaded rows first (append order), then this process's writes.  Stored readback reproduces that
+        # from the newest physical row loading back to the pair, except for this process's writes that readback cannot
+        # see as newest: non-round-trip writes (keyed by their in-process tenant) and writes whose physical row is older
+        # than another row aliasing the same loaded-back pair.  Only those are held here (expected none).
+        self._lazy_inprocess_latest: Dict[tuple[str, str, str], Any] = {}
+        # (record type, stored record_id) of round-trip rows this process wrote: its write dedupe admitted them, so
+        # the replay's map held them; older rows are admitted only if replay order would have (expected few).
+        self._lazy_written_rows: set[tuple[str, str]] = set()
+        # (record type, stored record_id) -> (append_id, record) of the stored form a physical row held before this
+        # process first overwrote it (None: the row did not exist).  The replay decided admission of startup rows from
+        # those forms, so historical owner lookups read them instead of the rewritten payload (one per written row).
+        self._lazy_startup_rows: Dict[tuple[str, str], tuple[int, Any] | None] = {}
         super().__init__()
         if bootstrap:
             self._bootstrap()
@@ -270,21 +510,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                     "AND LENGTH(BTRIM(COALESCE(payload->'metadata'->'verification'->>'verified_at', "
                     "payload->'metadata'->'verification'->>'time', ''))) > 0 THEN TRUE ELSE FALSE END"
                 )
-                marker = "verification-record-v2"
-                existing_rows = conn.execute(
-                    "SELECT col_description(a.attrelid, a.attnum) FROM pg_attribute a "
-                    "WHERE a.attrelid = %s::regclass AND a.attname = 'evidence_verified' AND NOT a.attisdropped",
-                    (self.table,),
-                ).fetchall()
-                existing = existing_rows[0] if existing_rows else None
-                rewrite_columns = existing is not None and (
-                    existing[0] if isinstance(existing, tuple) else list(existing.values())[0]
-                ) != marker
-                # Bound the wait for ACCESS EXCLUSIVE so a busy old container cannot hang
-                # service start; the one-time rewrite below is a single atomic ALTER
-                # (drop + re-add in one statement), so an old container reading during
-                # the switch sees either the old or the new column, never none.
-                conn.execute("SET lock_timeout = '15s'")
+                marker = _VERIFIED_MARKER
                 entity_values = " || ".join([
                     "jsonb_path_query_array(document, '$.metadata.linked_entity_type')",
                     "jsonb_path_query_array(document, '$.metadata.linked_object_summary.entity_type')",
@@ -313,30 +539,85 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                     "evidence_credibility_tier": ("TEXT", f"COALESCE(NULLIF(BTRIM(payload->'metadata'->>'credibility_tier'), ''), CASE WHEN ({verified_expr}) THEN 'verified' ELSE 'unverified' END)"),
                     "evidence_verified": ("BOOLEAN", verified_expr),
                 }
-                rewritten = ("evidence_verified", "evidence_credibility_tier")
-                alterations = ", ".join(
-                    ("DROP COLUMN " + name + ", ADD COLUMN " if rewrite_columns and name in rewritten else "ADD COLUMN IF NOT EXISTS ")
-                    + f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED"
-                    for name, (kind, expr) in projections.items()
+                # Catalog-only check (pg_attribute/pg_attrdef/pg_index): a schema that is already current takes no
+                # ACCESS EXCLUSIVE (ALTER TABLE) and no SHARE (CREATE INDEX) lock, so a busy table cannot fail the start.
+                state = self._read_projection_state(conn, {**projections, "change_xid": None})
+                missing = [name for name in projections if name not in state]
+                marker_current = state.get("evidence_verified", {}).get("comment") == marker
+                # Bound the wait for ACCESS EXCLUSIVE so a busy old container cannot hang
+                # service start; the one-time rewrite below is a single atomic ALTER
+                # (drop + re-add in one statement), so an old container reading during
+                # the switch sees either the old or the new column, never none.
+                # A marker rewrite applies only to a column that exists (a new column is created current).
+                rewrite_columns = "evidence_verified" in state and not marker_current
+                budget = _DdlLockBudget(
+                    timeout_s=_env_seconds(DDL_LOCK_TIMEOUT_ENV, _DDL_LOCK_TIMEOUT_DEFAULT_S),
+                    budget_s=_env_seconds(DDL_LOCK_BUDGET_ENV, _DDL_LOCK_BUDGET_DEFAULT_S),
                 )
-                conn.execute(f"ALTER TABLE {self.table} {alterations}")
-                conn.execute("RESET lock_timeout")
-                conn.execute(f"COMMENT ON COLUMN {self.table}.evidence_verified IS '{marker}'")
-                # Paging selects ids from this index only (no payload read for rows
-                # skipped by the offset); size/build time recorded in evidence.
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_page_idx ON {self.table} "
-                    "(evidence_tenant_id, append_id DESC) WHERE record_type = 'evidence_item'"
-                )
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_summary_idx ON {self.table} "
-                    "(evidence_tenant_id, evidence_source_type, evidence_link_type, "
-                    "evidence_credibility_tier, evidence_verified) WHERE record_type = 'evidence_item'"
-                )
-                conn.execute(
-                    f"CREATE INDEX IF NOT EXISTS source_evidence_linked_types_idx ON {self.table} "
-                    "USING GIN (evidence_linked_types) WHERE record_type = 'evidence_item'"
-                )
+                executed: list[str] = []
+                try:
+                    if missing or rewrite_columns or "change_xid" not in state:
+                        alterations = [
+                            ("DROP COLUMN " + name + ", ADD COLUMN " if rewrite_columns and name in _REWRITTEN_PROJECTIONS and name in state else "ADD COLUMN IF NOT EXISTS ")
+                            + f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED"
+                            for name, (kind, expr) in projections.items()
+                            if name in missing or (rewrite_columns and name in _REWRITTEN_PROJECTIONS)
+                        ]
+                        if "change_xid" not in state:
+                            # Nullable, no default: a catalog addition, no rewrite
+                            # or payload backfill on an already current table.
+                            alterations.append("ADD COLUMN IF NOT EXISTS change_xid xid8")
+                        alterations = ", ".join(alterations)
+                        self._execute_ddl_with_lock_retry(conn, f"ALTER TABLE {self.table} {alterations}", "alter_table", budget)
+                        executed.append("alter_table")
+                        state = self._read_projection_state(conn, {**projections, "change_xid": None})
+                    if state.get("evidence_verified", {}).get("comment") != marker:
+                        self._execute_ddl_with_lock_retry(
+                            conn, f"COMMENT ON COLUMN {self.table}.evidence_verified IS '{marker}'", "comment_marker", budget
+                        )
+                        executed.append("comment_marker")
+                    # Paging selects ids from this index only (no payload read for rows
+                    # skipped by the offset); size/build time recorded in evidence.
+                    index_statements = {
+                        "source_evidence_page_idx": (
+                            f"CREATE INDEX IF NOT EXISTS source_evidence_page_idx ON {self.table} "
+                            "(evidence_tenant_id, append_id DESC) WHERE record_type = 'evidence_item'"
+                        ),
+                        "source_evidence_summary_idx": (
+                            f"CREATE INDEX IF NOT EXISTS source_evidence_summary_idx ON {self.table} "
+                            "(evidence_tenant_id, evidence_source_type, evidence_link_type, "
+                            "evidence_credibility_tier, evidence_verified) WHERE record_type = 'evidence_item'"
+                        ),
+                        "source_evidence_linked_types_idx": (
+                            f"CREATE INDEX IF NOT EXISTS source_evidence_linked_types_idx ON {self.table} "
+                            "USING GIN (evidence_linked_types) WHERE record_type = 'evidence_item'"
+                        ),
+                    }
+                    usable = self._usable_index_names(conn)
+                    for index_name in _NON_CONCURRENT_INDEXES:
+                        if index_name in usable:
+                            continue
+                        self._execute_ddl_with_lock_retry(conn, index_statements[index_name], f"create_{index_name}", budget)
+                        executed.append(f"create_{index_name}")
+                except EvidenceBootstrapLockTimeout as exc:
+                    exc.startup_facts["ddl_statements"] = list(executed)
+                    raise
+                self._bootstrap_facts = {
+                    "ddl_skipped": not executed,
+                    "ddl_statements": executed,
+                    "ddl_attempts": budget.attempts,
+                    "ddl_lock_wait_s": round(budget.waited_s, 3),
+                    "ddl_lock_timeout_s": budget.timeout_s,
+                    "ddl_lock_budget_s": budget.budget_s,
+                }
+                expression_drift = self._projection_expression_drift(projections, state)
+                if expression_drift:
+                    self._bootstrap_facts["ddl_expression_drift"] = expression_drift
+                    logger.warning(
+                        "source_evidence generated projection expressions differ from the expected form: %s "
+                        "(not rewritten at start)",
+                        expression_drift,
+                    )
                 self._ensure_concurrent_lookup_indexes(conn)
             finally:
                 if lock_acquired:
@@ -347,6 +628,95 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                         )
                     except Exception:
                         pass
+
+    def _read_projection_state(self, conn: Any, projections: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """Catalog read of the generated projection columns that exist: expression, generated flag, comment."""
+        rows = conn.execute(
+            "SELECT a.attname, a.attgenerated, pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum) "
+            "FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+            "WHERE a.attrelid = %s::regclass AND a.attname = ANY(%s) AND a.attnum > 0 AND NOT a.attisdropped",
+            (self.table, list(projections)),
+        ).fetchall()
+        state: Dict[str, Dict[str, Any]] = {}
+        for row in rows or ():
+            values = list(row.values()) if isinstance(row, dict) else list(row)
+            if len(values) != 4 or not isinstance(values[0], str):
+                continue
+            generated = values[1]
+            if isinstance(generated, bytes):
+                generated = generated.decode()
+            # A same-named column that is not a stored generated one is not the projection: treat it as missing so the
+            # ALTER (ADD COLUMN IF NOT EXISTS) behaves as before; it never rewrites a plain column.
+            if generated != "s" and values[0] != "change_xid":
+                continue
+            state[values[0]] = {"expression": values[2], "comment": values[3]}
+        return state
+
+    def _projection_expression_drift(self, projections: Dict[str, Any], state: Dict[str, Dict[str, Any]]) -> list[str]:
+        """Names whose stored generation expression (catalog read) differs from the expected one.
+
+        No DDL: both sides go through ``_normalized_generation_expr``, which removes what the server's deparse adds
+        (casts, parentheses, layout, quoting, the link-types function schema).  Reports only; a drifted column is
+        never rewritten at start (that would be a full table rewrite).
+        """
+        return sorted(
+            name
+            for name, info in state.items()
+            if name in projections
+            and _normalized_generation_expr(info.get("expression")) != _normalized_generation_expr(projections[name][1])
+        )
+
+    def _usable_index_names(self, conn: Any) -> set[str]:
+        """Non-concurrent bootstrap indexes that exist and are valid and ready (catalog read only)."""
+        rows = conn.execute(
+            "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = COALESCE(NULLIF(%s, ''), current_schema()) AND c.relname = ANY(%s) "
+            "AND i.indisvalid AND i.indisready",
+            (self.schema, list(_NON_CONCURRENT_INDEXES)),
+        ).fetchall()
+        names: set[str] = set()
+        for row in rows or ():
+            name = row.get("relname") if isinstance(row, dict) else (row[0] if isinstance(row, (tuple, list)) and row else None)
+            if isinstance(name, str):
+                names.add(name)
+        return names
+
+    def _execute_ddl_with_lock_retry(self, conn: Any, sql: str, label: str, budget: "_DdlLockBudget") -> None:
+        """Run one DDL statement; LockNotAvailable is retried with bounded backoff inside the total deadline.
+
+        Each attempt's lock_timeout and each backoff are clamped to the time left before the deadline, so the total
+        wait never exceeds the stated budget by more than statement overhead (one lock_timeout no longer overruns it).
+        """
+        last_exc: BaseException | None = None
+        while True:
+            timeout_s = budget.attempt_timeout()
+            if timeout_s is None:
+                raise budget.timeout_error(label) from last_exc
+            budget.attempts += 1
+            started = time.monotonic()
+            try:
+                conn.execute(f"SET lock_timeout = '{max(1, int(timeout_s * 1000))}ms'")
+                try:
+                    conn.execute(sql)
+                finally:
+                    conn.execute("RESET lock_timeout")
+                budget.waited_s += time.monotonic() - started
+                return
+            except Exception as exc:
+                budget.waited_s += time.monotonic() - started
+                if not _is_lock_not_available(exc):
+                    raise
+                last_exc = exc
+                delay = budget.next_backoff()
+                if delay is None:
+                    raise budget.timeout_error(label) from exc
+                logger.warning(
+                    "source_evidence DDL %s: lock not available (attempt %d, %.1fs of %.1fs budget); retrying in %.2fs",
+                    label, budget.attempts, budget.waited_s, budget.budget_s, delay,
+                )
+                time.sleep(delay)
+                budget.waited_s += delay
 
     def _ensure_concurrent_lookup_indexes(self, conn: Any) -> None:
         """Create or repair non-blocking concurrent expression lookup indexes.
@@ -431,8 +801,41 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} ON {self.table} {index_expr}"
             )
 
+    def _stored_size_facts(self) -> Dict[str, Any]:
+        """Planner row estimate and on-disk bytes: catalogue reads whose cost does not grow with the table."""
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT GREATEST(c.reltuples, 0)::bigint, pg_table_size(c.oid) "
+                    "FROM pg_class c WHERE c.oid = %s::regclass",
+                    (self.table,),
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001 - facts only; never fails construction
+            return {"stored_size_error": type(exc).__name__}
+        row = row[0] if row else None
+        if not isinstance(row, (tuple, list, dict)) or len(row) < 2:
+            return {}
+        values = list(row.values()) if isinstance(row, dict) else list(row)
+        try:
+            return {"stored_rows_estimate": int(values[0] or 0), "table_bytes": int(values[1] or 0)}
+        except (TypeError, ValueError):
+            return {}
+
     def reload(self) -> None:
         self.clear()
+        self._lazy_inprocess_scope.clear()
+        self._lazy_masked_rows.clear()
+        self._lazy_inprocess_owner.clear()
+        self._lazy_inprocess_latest.clear()
+        self._lazy_written_rows.clear()
+        self._lazy_startup_rows.clear()
+        facts: Dict[str, Any] = {"mode": "replay" if self.startup_replay else "lazy"}
+        facts.update(self._bootstrap_facts)
+        facts.update(self._stored_size_facts())
+        if not self.startup_replay:
+            facts.update({"rows_read": 0, "bytes_read": 0, "source_records": 0, "evidence_items": 0})
+            self.startup_facts = facts
+            return
         self._replaying = True
         try:
             with self._get_connection() as conn:
@@ -440,6 +843,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                     f"SELECT record_type, payload FROM {self.table} ORDER BY append_id ASC"
                 )
                 rows = cursor.fetchall()
+            facts["rows_read"] = len(rows)
+            # The SELECT reads every row of the table (heap and TOAST); jsonb arrives parsed, so the table size is the
+            # byte count that was read.
+            facts["bytes_read"] = facts.get("table_bytes", 0)
             records_by_type: Dict[str, list[Any]] = {
                 record_type: [] for record_type in _EVIDENCE_REPLAY_ORDER
             }
@@ -465,18 +872,21 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                         InMemoryEvidenceRepository.add_bundle(self, obj)
                     elif isinstance(obj, KnowledgeObject):
                         InMemoryEvidenceRepository.add_knowledge_object(self, obj)
+            facts["source_records"] = len(self._source_records)
+            facts["evidence_items"] = len(self._evidence_items)
         finally:
             self._replaying = False
+            self.startup_facts = facts
 
     def _upsert(self, record_type: str, record_id: str, payload: Dict[str, Any], tenant_id: str | None = None) -> None:
         scoped_id = _scoped_record_id(tenant_id, record_id)
         with self._get_connection() as conn:
             conn.execute(
                 f"""
-                INSERT INTO {self.table} (record_id, record_type, payload)
-                VALUES (%s, %s, %s::jsonb)
+                INSERT INTO {self.table} (record_id, record_type, payload, change_xid)
+                VALUES (%s, %s, %s::jsonb, pg_current_xact_id())
                 ON CONFLICT (record_type, record_id)
-                DO UPDATE SET payload = EXCLUDED.payload
+                DO UPDATE SET payload = EXCLUDED.payload, change_xid = pg_current_xact_id()
                 """,
                 (
                     scoped_id,
@@ -509,7 +919,283 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         self._knowledge_objects.pop(knowledge_object.knowledge_object_id, None)
         self._knowledge_objects_by_tenant.pop((knowledge_object.tenant_id, knowledge_object.knowledge_object_id), None)
 
+    def _lazy_owner(self, record_type: str, key: str, tenant: str) -> Any | None:
+        """The record the replay's dedupe map named as owner of ``key`` for ``tenant`` (normalized, "" untenanted):
+        this process's owner entries first (keyed as the replay keyed them), then the oldest indexed stored owner."""
+        owner_id = self._lazy_inprocess_owner.get((record_type, tenant, key))
+        if owner_id is not None:
+            owner = self._lazy_returned(record_type, tenant, owner_id) or self._read_one(record_type, owner_id, tenant or None)
+            if owner is not None:
+                return owner
+        owner = self._stored_owner(record_type, key, tenant)
+        if owner is None:
+            return None
+        # It answered with the object its map held for (tenant, owner id), which a later row aliasing that pair (a
+        # non-round-trip tenant loading back to this one) replaced.
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        return self._lazy_returned(record_type, tenant, getattr(owner, id_attr)) or owner
+
+    def _stored_owner(self, record_type: str, key: str, tenant: str, upto_append_id: int | None = None) -> Any | None:
+        """The oldest unmasked stored row whose loaded-back (tenant, key) is (``tenant``, ``key``), optionally only
+        among rows appended at or before ``upto_append_id``: the owner the replay's dedupe map named at that point."""
+        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
+        # Stored rows this process wrote with a non-round-trip key/tenant are matched by their in-process form above,
+        # not by their stored form (the replay never indexed their stored form in this process).
+        # Masks name physical stored rows (the record_id column), never a loaded-back (tenant, id): a non-round-trip
+        # tenant can load back printing like another tenant, and that alias must not hide the other tenant's row.
+        masked = sorted(row_id for r_type, row_id in self._lazy_masked_rows if r_type == record_type)
+
+        def _matches(r: Any) -> bool:
+            return _metadata_dedupe_text(r.metadata, field) == key and (r.tenant_id or "") == tenant
+
+        def _first(records: list[Any]) -> Any | None:
+            return next((r for r in records if _matches(r)), None)
+
+        if upto_append_id is not None:
+            # Historical lookup (the owner the replay's map named at a startup row's position): rows this process
+            # rewrote or masked are judged by their startup form, never by the payload a later write left in SQL.
+            touched = {row_id for r_type, row_id in self._lazy_startup_rows if r_type == record_type}
+            masked = sorted(set(masked) | touched)
+
+        unmasked = "AND NOT (record_id = ANY(%s)) " if masked else ""
+        bound = "AND append_id <= %s " if upto_append_id is not None else ""
+        extra: tuple[Any, ...] = (*((masked,) if masked else ()), *((upto_append_id,) if upto_append_id is not None else ()))
+        scalar_sql = (
+            f"SELECT append_id, payload FROM {self.table} "
+            f"WHERE record_type = %s AND {_NORMALIZED_DEDUPE_KEY_EXPR} = %s AND {_NORMALIZED_TENANT_SCOPE_EXPR} = %s "
+            f"{unmasked}{bound}ORDER BY append_id ASC LIMIT 1"
+        )
+        params: tuple[Any, ...] = (record_type, key, tenant, *extra)
+        if _may_be_nontext_str(key) or _may_be_nontext_str(tenant):
+            # A stored float or object/array key or tenant may print as this key/tenant.  Merge both candidate sets
+            # by append_id so the earliest eligible owner wins whichever set it came from (the two sets are
+            # disjoint: a scalar match has a non-null normalized key and tenant, a non-text row lacks one).
+            nontext_sql = (
+                f"SELECT append_id, payload FROM {self.table} "
+                f"WHERE record_type = %s AND {_NONTEXT_DEDUPE_PREDICATE} {unmasked}{bound}"
+            )
+            sql = f"SELECT payload FROM (({scalar_sql}) UNION ALL ({nontext_sql})) AS owners ORDER BY append_id ASC"
+            params = (*params, record_type, *extra)
+        else:
+            sql = f"SELECT payload FROM ({scalar_sql}) AS owners ORDER BY append_id ASC"
+        # Oldest owner first: the replay indexed stored rows in append order and a later row with the same key
+        # deduped to the earlier one, so the earliest stored owner is the one the replay named.
+        if upto_append_id is None:
+            return _first(self._fetch_records(sql, params, record_type, tenant_id=tenant or None))
+        sql = sql.replace("SELECT payload FROM (", "SELECT append_id, payload FROM (", 1)
+        candidates: list[tuple[int, Any]] = [
+            (append_id, startup)
+            for (r_type, _row_id), snap in self._lazy_startup_rows.items()
+            if r_type == record_type and snap is not None
+            for append_id, startup in (snap,)
+            if append_id <= upto_append_id and _matches(startup)
+        ]
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
+        loader = _EVIDENCE_LOADERS[record_type]
+        for row in rows:
+            append_id = row[0] if isinstance(row, tuple) else row.get("append_id")
+            payload = row[1] if isinstance(row, tuple) else row.get("payload")
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if isinstance(payload, dict):
+                record = loader(payload)
+                if _matches(record):
+                    candidates.append((int(append_id), record))
+                    break
+        return min(candidates, key=lambda c: c[0])[1] if candidates else None
+
+    def _lazy_alias_rows(self, record_type: str, tenant: str, record_id: str) -> list[tuple[str, int, Any]]:
+        """(stored record_id, append_id, record) of the unmasked physical rows that load back to (``tenant``, ``record_id``),
+        newest append first.  Indexed by object id; one row per stored tenant spelling of this id."""
+        masked = sorted(row_id for r_type, row_id in self._lazy_masked_rows if r_type == record_type)
+        unmasked = "AND NOT (record_id = ANY(%s)) " if masked else ""
+        sql = (
+            f"SELECT record_id, payload, append_id FROM {self.table} WHERE record_type = %s AND {_OBJECT_ID_EXPR} = %s "
+            f"{unmasked}ORDER BY append_id DESC"
+        )
+        params: tuple[Any, ...] = (record_type, record_id, *((masked,) if masked else ()))
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
+        loader = _EVIDENCE_LOADERS[record_type]
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        found: list[tuple[str, int, Any]] = []
+        for row in rows:
+            stored_id = row[0] if isinstance(row, tuple) else row.get("record_id")
+            payload = row[1] if isinstance(row, tuple) else row.get("payload")
+            append_id = row[2] if isinstance(row, tuple) else row.get("append_id")
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if not isinstance(payload, dict):
+                continue
+            record = loader(payload)
+            if getattr(record, id_attr) == record_id and (record.tenant_id or "") == tenant:
+                found.append((str(stored_id), int(append_id), record))
+        return found
+
+    def _lazy_returned(self, record_type: str, tenant: str, owner_id: str) -> Any | None:
+        """The object the replay's per-tenant map held for (``tenant``, ``owner_id``): this process's last write the
+        stored readback cannot show as newest, else the newest unmasked physical row loading back to that pair that the
+        replay admitted.  The replay rejected (never added) a row whose key an earlier row of another id owned for this
+        tenant, so such an alias row never replaced the map's object."""
+        held = self._lazy_inprocess_latest.get((record_type, tenant, owner_id))
+        if held is not None:
+            return held
+        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        for stored_id, append_id, record in self._lazy_alias_rows(record_type, tenant, owner_id):
+            key = _metadata_dedupe_text(record.metadata, field)
+            if not key or (record_type, stored_id) in self._lazy_written_rows:
+                return record
+            # The first row with this (tenant, key) in append order is always admitted (nothing earlier owned it), so
+            # the owner at this row's position is the oldest such row at or before it.
+            owner = self._stored_owner(record_type, key, tenant, upto_append_id=append_id)
+            if owner is None or getattr(owner, id_attr) == owner_id:
+                return record
+        return None
+
+    def _lazy_dedupe_hit(self, record_type: str, metadata: Any, tenant_id: str | None, own_id: str) -> Any | None:
+        """The record that already owns this write's dedupe key for its tenant, unless that is this record."""
+        key = _metadata_dedupe_text(metadata, _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type])
+        if not key:
+            return None
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        owner = self._lazy_owner(record_type, key, _normalized_tenant(tenant_id) or "")
+        return owner if owner is not None and getattr(owner, id_attr) != own_id else None
+
+    def _keep_loaded_alias_scope(self, record_type: str, record_id: str, record: Any) -> None:
+        """Before a stored write: when the physical row it upserts still holds its stored form (no write in this process
+        touched it) and that form loads back under another tenant than this write's in-process tenant, keep what the
+        replay's maps held for the loaded tenant.  The replay indexed the row under its loaded-back tenant at startup and
+        a write under a different tenant spelling never replaced that tenant's owner entry or returned object, while the
+        upsert overwrites (or masks) the only stored copy lazy lookups would find."""
+        scoped_id = _scoped_record_id(record.tenant_id, record_id)
+        if (record_type, scoped_id) in self._lazy_masked_rows or (record_type, scoped_id) in self._lazy_written_rows:
+            return
+        sql = f"SELECT payload FROM {self.table} WHERE record_type = %s AND record_id = %s"
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        stored = next(
+            (r for r in self._fetch_records(sql, (record_type, scoped_id), record_type)
+             if getattr(r, id_attr) == record_id),
+            None,
+        )
+        if stored is None:
+            return
+        loaded_tenant = stored.tenant_id or ""
+        if loaded_tenant == (record.tenant_id or ""):
+            return
+        key = _metadata_dedupe_text(stored.metadata, _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type])
+        if key and (record_type, loaded_tenant, key) not in self._lazy_inprocess_owner:
+            owner = self._lazy_owner(record_type, key, loaded_tenant)
+            if owner is not None and getattr(owner, id_attr) == record_id:
+                self._lazy_inprocess_owner[(record_type, loaded_tenant, key)] = record_id
+        latest_key = (record_type, loaded_tenant, record_id)
+        if latest_key not in self._lazy_inprocess_latest:
+            returned = self._lazy_returned(record_type, loaded_tenant, record_id)
+            if returned is not None:
+                self._lazy_inprocess_latest[latest_key] = returned
+
+    def _snapshot_startup_row(self, record_type: str, record_id: str, record: Any) -> None:
+        """Before a stored write: keep the stored form of the physical row it upserts if this process has not touched
+        that row yet (that form is the one the replay loaded at startup)."""
+        scoped_id = _scoped_record_id(record.tenant_id, record_id)
+        row_key = (record_type, scoped_id)
+        if row_key in self._lazy_startup_rows:
+            return
+        sql = f"SELECT append_id, payload FROM {self.table} WHERE record_type = %s AND record_id = %s"
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(sql, (record_type, scoped_id)).fetchall()
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
+        snapshot: tuple[int, Any] | None = None
+        for row in rows:
+            append_id = row[0] if isinstance(row, tuple) else row.get("append_id")
+            payload = row[1] if isinstance(row, tuple) else row.get("payload")
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if isinstance(payload, dict):
+                snapshot = (int(append_id), _EVIDENCE_LOADERS[record_type](payload))
+        self._lazy_startup_rows[row_key] = snapshot
+
+    def _note_lazy_rewrite(self, record_type: str, record_id: str, record: Any) -> None:
+        """Before a stored write: when it moves this record off a key the record owns, keep that owner entry.  The
+        replay's dedupe map kept it, so a later record with the old key still deduped to this one in this process."""
+        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
+        tenant = record.tenant_id or ""
+        self._snapshot_startup_row(record_type, record_id, record)
+        self._keep_loaded_alias_scope(record_type, record_id, record)
+        scope = self._lazy_inprocess_scope.get((record_type, tenant, record_id))
+        prior = scope[1] if scope is not None else self._read_one(record_type, record_id, tenant or None)
+        if prior is None:
+            return
+        prior_key = _metadata_dedupe_text(prior.metadata, field)
+        if (
+            not prior_key
+            or prior_key == _metadata_dedupe_text(record.metadata, field)
+            or (record_type, tenant, prior_key) in self._lazy_inprocess_owner
+        ):
+            return
+        id_attr = "source_id" if record_type == "source_record" else "evidence_item_id"
+        owner = self._lazy_owner(record_type, prior_key, tenant)
+        if owner is not None and getattr(owner, id_attr) == record_id:
+            self._lazy_inprocess_owner[(record_type, tenant, prior_key)] = record_id
+
+    def _note_lazy_write(self, record_type: str, record_id: str, record: Any) -> None:
+        """Remember the in-process dedupe scope of a write whose key or tenant does not survive the JSON/jsonb round
+        trip unchanged (``json.dumps(sort_keys=True)`` and jsonb reorder object keys, jsonb expands ``1e+20`` to an
+        integer, a tuple loads back as a list): the replay deduped later writes in this process against ``str()`` of
+        the value as written, before serialization."""
+        field = _DEDUPE_FIELDS_BY_RECORD_TYPE[record_type]
+        metadata = record.metadata if isinstance(record.metadata, dict) else {}
+        tenant = record.tenant_id or ""
+        values = (metadata.get(field), metadata.get("tenant_id"))
+        prior = self._lazy_inprocess_scope.pop((record_type, tenant, record_id), None)
+        if prior is not None:
+            self._lazy_masked_rows.discard(prior[2])
+        latest_key = (record_type, tenant, record_id)
+        if all(v is None or isinstance(v, (str, int)) for v in values):
+            # bool is an int; str/int/bool/None print the same after the round trip.  The replay's map now holds this
+            # write for (tenant, id); readback shows it only if its physical row is the newest one aliasing that pair
+            # (an upsert keeps the row's first append_id).  An untenanted pair has no alias (no non-text str is blank).
+            self._lazy_inprocess_latest.pop(latest_key, None)
+            if tenant:
+                rows = self._lazy_alias_rows(record_type, tenant, record_id)
+                if rows and rows[0][0] != _scoped_record_id(record.tenant_id, record_id):
+                    self._lazy_inprocess_latest[latest_key] = record
+            self._lazy_written_rows.add((record_type, _scoped_record_id(record.tenant_id, record_id)))
+            return
+        self._lazy_inprocess_latest[latest_key] = record
+        key = _metadata_dedupe_text(metadata, field)
+        # Mask the physical row this write upserted (its record_id column): the loaded-back tenant/id of that row may
+        # alias a distinct scoped row, which must stay visible to stored-owner lookups.
+        mask_key = (record_type, _scoped_record_id(record.tenant_id, record_id))
+        self._lazy_masked_rows.add(mask_key)
+        self._lazy_inprocess_scope[(record_type, tenant, record_id)] = (key, record, mask_key)
+        if key:
+            # Like the replay's dedupe map, an owner entry is never removed by a later rewrite of the same id.
+            self._lazy_inprocess_owner[(record_type, tenant, key)] = record_id
+
     def add_source_record(self, source: SourceRecord) -> SourceRecord:
+        if not self.startup_replay:
+            existing = self._lazy_dedupe_hit("source_record", source.metadata, source.tenant_id, source.source_id)
+            if existing is not None:
+                return existing
+            self._note_lazy_rewrite("source_record", source.source_id, source)
+            self._upsert("source_record", source.source_id, source.to_dict(), tenant_id=source.tenant_id)
+            self._note_lazy_write("source_record", source.source_id, source)
+            # Mirror the write into the source-record map the runtime's latest-record readback keeps
+            # (``_sync_and_list_source_records``): an upsert keeps its append_id, so the readback's
+            # append_id cursor would not see an in-place update.  No dedupe index is kept here.
+            self._source_records[source.source_id] = source
+            self._source_records_by_tenant[(source.tenant_id, source.source_id)] = source
+            return source
         stored = super().add_source_record(source)
         if stored.source_id == source.source_id:
             try:
@@ -520,6 +1206,16 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         return stored
 
     def add_evidence_item(self, item: EvidenceItem) -> EvidenceItem:
+        if not self.startup_replay:
+            if self.get_source_record(item.source_id, tenant_id=item.tenant_id) is None:
+                raise EvidenceValidationError(f"EvidenceItem references unknown source_id: {item.source_id}")
+            existing = self._lazy_dedupe_hit("evidence_item", item.metadata, item.tenant_id, item.evidence_item_id)
+            if existing is not None:
+                return existing
+            self._note_lazy_rewrite("evidence_item", item.evidence_item_id, item)
+            self._upsert("evidence_item", item.evidence_item_id, item.to_dict(), tenant_id=item.tenant_id)
+            self._note_lazy_write("evidence_item", item.evidence_item_id, item)
+            return item
         stored = super().add_evidence_item(item)
         if stored.evidence_item_id == item.evidence_item_id:
             try:
@@ -530,6 +1226,12 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         return stored
 
     def add_bundle(self, bundle: EvidenceBundle) -> EvidenceBundle:
+        if not self.startup_replay:
+            # The inherited checks read every reference through this class (PostgreSQL); nothing is retained.
+            stored = super().add_bundle(bundle)
+            self._rollback_bundle(stored)
+            self._upsert("evidence_bundle", stored.evidence_bundle_id, stored.to_dict(), tenant_id=stored.tenant_id)
+            return stored
         stored = super().add_bundle(bundle)
         try:
             self._upsert("evidence_bundle", stored.evidence_bundle_id, stored.to_dict(), tenant_id=stored.tenant_id)
@@ -539,6 +1241,11 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         return stored
 
     def add_knowledge_object(self, knowledge_object: KnowledgeObject) -> KnowledgeObject:
+        if not self.startup_replay:
+            stored = super().add_knowledge_object(knowledge_object)
+            self._rollback_knowledge_object(stored)
+            self._upsert("knowledge_object", stored.knowledge_object_id, stored.to_dict(), tenant_id=stored.tenant_id)
+            return stored
         stored = super().add_knowledge_object(knowledge_object)
         try:
             self._upsert("knowledge_object", stored.knowledge_object_id, stored.to_dict(), tenant_id=stored.tenant_id)
@@ -569,8 +1276,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
             if not isinstance(payload, dict):
                 continue
             if tenant_id is not _UNSCOPED:
-                t = payload.get("metadata", {}).get("tenant_id")
-                if (tenant_id is None and t) or (tenant_id is not None and t != tenant_id):
+                # Compare the tenant the model reports (stripped), as the replay's per-tenant maps did.
+                metadata = payload.get("metadata")
+                t = _normalized_tenant(metadata.get("tenant_id") if isinstance(metadata, dict) else None)
+                if t != _normalized_tenant(tenant_id):
                     continue
             results.append(loader(payload))
         return results
@@ -967,6 +1676,59 @@ def read_source_records_page(
     return matching[start:end], (end if end < len(matching) else None)
 
 
+class SourceAdmissionCapacityError(RuntimeError):
+    """Discovery cannot advance safely beyond its configured row cap."""
+
+
+@dataclass
+class SourceAdmissionCache:
+    """Disposable, bounded discovery and admission memo for one controller.
+
+    Only ``checked`` is a confirmed durable admission. Scan cursors and dirty
+    ids survive a canceled statement; payloads never live here. The commit
+    watermark is a snapshot xmin (xid8), not an append/sequence watermark.
+    The cap includes ineligible rows. Exhaustion fails explicitly before a
+    cursor can skip an untracked row; restart always rebuilds from receipts.
+    """
+
+    max_entries: int = 1_000_000
+    checked: dict[int, str] = field(default_factory=dict)
+    pending: dict[int, str] = field(default_factory=dict)
+    scope: tuple[str, str, str] | None = None
+    revisions: dict[int, str | None] = field(default_factory=dict)
+    eligible: set[int] = field(default_factory=set)
+    dirty: set[int] = field(default_factory=set)
+    ready: dict[int, str] = field(default_factory=dict)
+    prune_ids: deque[int] = field(default_factory=deque)
+    baseline_after: int = -1
+    low_bound: str | None = None
+    high_bound: str | None = None
+    change_after: tuple[str, int] | None = None
+    baseline_complete: bool = False
+
+    def reset(self, scope: tuple[str, str, str]) -> None:
+        fresh = SourceAdmissionCache(max_entries=self.max_entries, scope=scope)
+        self.__dict__.update(fresh.__dict__)
+
+    def forget(self, append_id: int) -> None:
+        for mapping in (self.revisions, self.checked, self.ready, self.pending):
+            mapping.pop(append_id, None)
+        self.eligible.discard(append_id)
+        self.dirty.discard(append_id)
+
+    def remember(self, append_id: int, fingerprint: str) -> None:
+        if append_id in self.checked or len(self.checked) < self.max_entries:
+            self.checked[append_id] = fingerprint
+
+    def confirm_admitted(self) -> None:
+        """Only after catch_up durably admitted the whole returned batch."""
+        for append_id, fingerprint in self.pending.items():
+            self.remember(append_id, fingerprint)
+            if self.ready.get(append_id) == fingerprint:
+                self.ready.pop(append_id)
+        self.pending.clear()
+
+
 def read_source_records_for_tenant(
     *,
     jsonl_path: Path,
@@ -974,16 +1736,21 @@ def read_source_records_for_tenant(
     limit: int | None = None,
     already_admitted: Callable[[SourceRecord], bool] | None = None,
     summary: dict[str, Any] | None = None,
+    admission_cache: SourceAdmissionCache | None = None,
+    deadline: float | None = None,
+    monotonic: Callable[[], float] | None = None,
 ) -> list[SourceRecord]:
     """Read normalized records for one tenant without taking source write ownership.
 
-    Postgres reads query the owner table directly in an explicitly read-only
-    transaction and constrain rows by their persisted tenant claim. JSONL is
+    Postgres reads query the owner table directly with read-only autocommit
+    statements and constrain rows by their persisted tenant claim. JSONL is
     retained for local/test configurations, but the caller still supplies an
     explicit tenant and the repository's tenant index enforces that scope.
-    With ``limit``, SQL filters eligibility and each payload query is limited to
-    that batch size. ``already_admitted`` uses the existing durable version
-    receipts; ``summary`` receives a scalar eligible count from the same snapshot.
+    With ``limit``, stored change_xid ranges detect old-id revisions. Only
+    new/rewritten rows need payloads, eligibility checks or receipt reads.
+    A restart baselines all tenant source ids once, including legacy NULL
+    markers. Every statement releases its snapshot before Python processing.
+    The memo supplies the eligibility count; no per-tick COUNT or JSON filter.
     Without ``limit`` the original read API remains available to other callers.
     """
     tenant = str(tenant_id or "").strip()
@@ -1026,98 +1793,274 @@ def read_source_records_for_tenant(
     except ImportError as exc:
         raise RuntimeError("psycopg is required when SOURCE_INGEST_EVIDENCE_BACKEND=postgres") from exc
 
-    # No schema or writes belong to this consumer. A bounded catch-up read
-    # pages eligible rows by append order. Known versions do not consume the
-    # admission budget; a revised payload at an old append_id is seen next tick.
     records: list[SourceRecord] = []
     where = "record_type = %s AND payload->'metadata'->>'tenant_id' = %s"
     params: tuple[Any, ...] = ("source_record", tenant)
-    if limit is not None:
-        # Match SourceRecord's missing-status default and Python truthiness for
-        # the collector marker, including legacy boolean/container values.
-        where += (
-            " AND COALESCE(payload->>'status', 'normalized') = 'normalized'"
-            " AND NOT (payload->>'source_type' = 'market' AND "
-            "COALESCE(payload->'metadata'->'collector_market_bundle', 'null'::jsonb) "
-            "NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, "
-            "'\"\"'::jsonb, '[]'::jsonb, '{}'::jsonb))"
-        )
+
+    def clock() -> float:
+        return monotonic() if monotonic is not None else time.monotonic()
+
+    def read_rows(sql: str, values: tuple[Any, ...]) -> list[Any]:
+        # execute() consumes the result before returning; autocommit releases
+        # its snapshot immediately. No transaction spans Python processing,
+        # receipt lookups, or a subsequent payload batch. No schema changes.
+        started = clock()
+        try:
+            with psycopg.connect(dsn, autocommit=True, application_name="distillation-worker") as conn:
+                conn.execute("SET default_transaction_read_only = on")
+                conn.execute("SET statement_timeout = '4500ms'")
+                return conn.execute(sql, values).fetchall()
+        finally:
+            if summary is not None:
+                summary["source_read_statements"] = summary.get("source_read_statements", 0) + 1
+                summary["source_longest_read_upper_seconds"] = max(
+                    summary.get("source_longest_read_upper_seconds", 0.0), clock() - started,
+                )
+
+    def decode(row: Any) -> SourceRecord:
+        payload = row[0] if isinstance(row, tuple) else row.get("payload")
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            raise EvidenceValidationError("Source evidence owner returned a malformed source record")
+        source = SourceRecord.from_dict(payload)
+        if source.tenant_id != tenant:
+            raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
+        return source
+
+    read_started = clock()
+    if summary is not None:
+        summary.update(source_read_statements=0, source_longest_read_upper_seconds=0.0, source_payloads_decoded=0)
     try:
-        with psycopg.connect(dsn) as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            if limit is not None and summary is not None:
-                count_row = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", params).fetchone()
-                total = count_row[0] if isinstance(count_row, tuple) else next(iter(count_row.values()))
-                summary.update(eligible_source_count=int(total), source_read_limit=limit,
-                               source_summary_origin="source-ingest.postgres.tenant_eligible_count")
-            if limit is not None and hasattr(conn, "cursor"):
-                # One read-only server-side cursor in the same snapshot replaces
-                # a Limit/Sort/Seq Scan per keyset page; still bounded to 100.
-                with conn.cursor(name="distillation_eligible_sources") as cur:
-                    cur.execute(
-                        f"SELECT payload, append_id FROM {table} WHERE {where} ORDER BY append_id ASC",
-                        params,
-                    )
-                    while True:
-                        rows = cur.fetchmany(limit)
-                        if not rows:
-                            break
-                        for row in rows:
-                            payload = row[0] if isinstance(row, tuple) else row.get("payload")
-                            if isinstance(payload, str):
-                                payload = json.loads(payload)
-                            if not isinstance(payload, dict):
-                                raise EvidenceValidationError("Source evidence owner returned a malformed source record")
-                            source = SourceRecord.from_dict(payload)
-                            if source.tenant_id != tenant:
-                                raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
-                            if eligible(source) and (
-                                already_admitted is None or not already_admitted(source)
-                            ):
-                                records.append(source)
-                                if len(records) == limit:
-                                    return records
-                        del rows
-                return records
-            after = -1
-            while True:
-                if limit is None:
-                    rows = conn.execute(
-                        f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params,
-                    ).fetchall()
+        if limit is None:
+            rows = read_rows(f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params)
+            return [decode(row) for row in rows]
+
+        cache = admission_cache if admission_cache is not None else SourceAdmissionCache()
+        scope = (dsn, table, tenant)
+        if cache.scope != scope:
+            cache.reset(scope)
+        cache.pending.clear()
+        stored_scope = "record_type = 'source_record' AND evidence_tenant_id = %s"
+        partial = False
+        deadline_reached = False
+
+        def over_deadline() -> bool:
+            nonlocal partial, deadline_reached
+            if deadline is not None and clock() >= deadline:
+                partial = True
+                deadline_reached = True
+                return True
+            return False
+
+        def values(row: Any, *names: str) -> tuple[Any, ...]:
+            return tuple(row[name] for name in names) if isinstance(row, dict) else tuple(row)
+
+        def resumable_read(sql: str, params: tuple[Any, ...]) -> list[Any] | None:
+            nonlocal partial
+            try:
+                return read_rows(sql, params)
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) != "57014" and type(exc).__name__ != "QueryCanceled":
+                    raise
+                partial = True
+                logger.warning("Source discovery statement canceled; retaining cursor and pending ids")
+                return None
+
+        # Fixed-cost, payload-free deletion reconciliation on the existing tick,
+        # independent of change discovery: at most 1000 known ids. There is no
+        # delete writer today. A future retention owner must accept this bounded
+        # delay or provide deletion revisions before enabling retention.
+        probe = list(islice(cache.prune_ids, 1000))
+        if probe and not over_deadline():
+            rows = resumable_read(
+                f"SELECT append_id FROM {table} WHERE {stored_scope} AND append_id = ANY(%s)",
+                (tenant, probe),
+            )
+            if rows is not None:
+                live = {int(values(row, "append_id")[0]) for row in rows}
+                for append_id in probe:
+                    cache.prune_ids.popleft()
+                    if append_id in live:
+                        cache.prune_ids.append(append_id)
+                    else:
+                        cache.forget(append_id)
+
+        if cache.high_bound is None and not over_deadline():
+            rows = resumable_read("SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS high_bound", ())
+            if rows is not None:
+                cache.high_bound = str(values(rows[0], "high_bound")[0])
+                if cache.low_bound is None:
+                    # Capture BEFORE the baseline. A transaction that allocated
+                    # an old append_id but commits after that page remains >= low.
+                    cache.low_bound = cache.high_bound
+        page_size = 10_000
+        while cache.high_bound is not None:
+            if over_deadline():
+                break
+            if not cache.baseline_complete:
+                projection = resumable_read(
+                    # Bound physical work even across a long run of other
+                    # record types/tenants. Filtering before LIMIT could scan
+                    # the entire remaining heap just to prove end-of-baseline.
+                    f"WITH batch AS MATERIALIZED (SELECT append_id, record_type, evidence_tenant_id, change_xid "
+                    f"FROM {table} WHERE append_id > %s ORDER BY append_id LIMIT %s) "
+                    "SELECT append_id, change_xid::text AS change_xid, "
+                    "(record_type = 'source_record' AND evidence_tenant_id = %s) AS in_scope "
+                    "FROM batch ORDER BY append_id",
+                    (cache.baseline_after, page_size, tenant),
+                )
+            else:
+                # The fixed high came from an earlier snapshot xmin. Recheck it
+                # in this statement's snapshot too: no transaction spans pages.
+                # No transaction with xid < high can still commit later. A lower
+                # xid still in progress pins xmin, so it cannot be skipped by a
+                # higher xid that happens to commit first.
+                cursor = "" if cache.change_after is None else " AND (change_xid, append_id) > (%s::xid8, %s)"
+                projection = resumable_read(
+                    f"SELECT append_id, change_xid::text AS change_xid FROM {table} "
+                    f"WHERE {stored_scope} AND change_xid >= %s::xid8 AND change_xid < %s::xid8 "
+                    "AND change_xid < pg_snapshot_xmin(pg_current_snapshot())" + cursor +
+                    " ORDER BY change_xid, append_id LIMIT %s",
+                    (tenant, cache.low_bound, cache.high_bound,
+                     *((cache.change_after or ()) if cursor else ()), page_size),
+                )
+            if projection is None:
+                break
+            for row in projection:
+                if not cache.baseline_complete:
+                    append_id, revision, in_scope = values(row, "append_id", "change_xid", "in_scope")
+                    if not in_scope:
+                        cache.baseline_after = int(append_id)
+                        continue
                 else:
-                    rows = conn.execute(
-                        f"SELECT payload, append_id FROM {table} WHERE {where} "
-                        "AND append_id > %s ORDER BY append_id ASC LIMIT %s",
-                        (*params, after, limit),
-                    ).fetchall()
-                if not rows:
-                    break
-                for row in rows:
-                    payload = row[0] if isinstance(row, tuple) else row.get("payload")
-                    if isinstance(payload, str):
-                        payload = json.loads(payload)
-                    if not isinstance(payload, dict):
-                        raise EvidenceValidationError("Source evidence owner returned a malformed source record")
-                    source = SourceRecord.from_dict(payload)
-                    if source.tenant_id != tenant:
-                        raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
-                    if limit is None or (eligible(source) and (
-                        already_admitted is None or not already_admitted(source)
-                    )):
-                        records.append(source)
-                        if limit is not None and len(records) == limit:
-                            return records
-                if limit is None:
-                    break
-                last = rows[-1]
-                after = int(last[1] if isinstance(last, tuple) else last["append_id"])
-                # Release this payload batch before fetching another.
-                del rows, row, last, payload, source
-    except EvidenceValidationError:
+                    append_id, revision = values(row, "append_id", "change_xid")
+                append_id = int(append_id)
+                if append_id not in cache.revisions:
+                    if len(cache.revisions) >= cache.max_entries or len(cache.prune_ids) >= cache.max_entries:
+                        raise SourceAdmissionCapacityError("source admission memo capacity exceeded; increase cap before retry")
+                    cache.prune_ids.append(append_id)
+                    cache.dirty.add(append_id)
+                elif cache.revisions[append_id] != revision:
+                    cache.dirty.add(append_id)
+                cache.revisions[append_id] = revision
+                if not cache.baseline_complete:
+                    cache.baseline_after = append_id
+                else:
+                    cache.change_after = (str(revision), append_id)
+            if len(projection) < page_size:
+                if not cache.baseline_complete:
+                    cache.baseline_complete = True
+                    # Reconcile writes committed during the baseline next tick.
+                else:
+                    cache.low_bound = cache.high_bound
+                cache.high_bound = None
+                cache.change_after = None
+                break
+
+        available: dict[int, SourceRecord] = {}
+
+        def fetch(ids: list[int]) -> bool:
+            rows = resumable_read(
+                f"SELECT payload, append_id, md5(payload::text) AS payload_fingerprint, "
+                f"change_xid::text AS change_xid FROM {table} "
+                f"WHERE {stored_scope} AND append_id = ANY(%s) ORDER BY append_id",
+                (tenant, ids),
+            )
+            if rows is None:
+                return False
+            found = set()
+            for row in rows:
+                source = decode(row)
+                _, append_id, fingerprint, revision = values(row, "payload", "append_id", "payload_fingerprint", "change_xid")
+                append_id = int(append_id)
+                found.add(append_id)
+                cache.revisions[append_id] = revision
+                cache.dirty.discard(append_id)
+                if summary is not None:
+                    summary["source_payloads_decoded"] = summary.get("source_payloads_decoded", 0) + 1
+                if not eligible(source):
+                    cache.eligible.discard(append_id)
+                    cache.checked.pop(append_id, None)
+                    cache.ready.pop(append_id, None)
+                    continue
+                cache.eligible.add(append_id)
+                if cache.checked.get(append_id) == fingerprint:
+                    cache.ready.pop(append_id, None)
+                elif already_admitted is not None and already_admitted(source):
+                    cache.remember(append_id, fingerprint)
+                    cache.ready.pop(append_id, None)
+                else:
+                    cache.ready[append_id] = fingerprint
+                    # Keep at most the first admission batch of decoded bodies.
+                    if len(available) < limit or append_id < max(available):
+                        available[append_id] = source
+                        if len(available) > limit:
+                            del available[max(available)]
+            for append_id in set(ids) - found:
+                cache.forget(append_id)
+            return True
+
+        # Seed/update eligibility even when admission is limited to one batch.
+        # Dirty ids retain canceled or deadline-paused payload work independently
+        # of the scan cursor. Only pre-fetch carried-over ready ids strictly
+        # below the next unresolved dirty id (``batch[0]``), and never admit any
+        # ready id at or above ``min(cache.dirty)``, preserving strict append
+        # order across deadline/cancel interruptions and resumes.
+        dirty = sorted(cache.dirty)
+        carried_ready = [i for i in sorted(cache.ready)[:limit] if i not in cache.dirty]
+        carried_idx = 0
+        for start in range(0, len(dirty), limit):
+            batch = dirty[start:start + limit]
+            if carried_idx < len(carried_ready) and carried_ready[carried_idx] < batch[0]:
+                carried_before: list[int] = []
+                while carried_idx < len(carried_ready) and carried_ready[carried_idx] < batch[0]:
+                    append_id = carried_ready[carried_idx]
+                    carried_idx += 1
+                    if append_id in cache.ready and append_id not in available:
+                        carried_before.append(append_id)
+                if carried_before:
+                    if over_deadline() or not fetch(carried_before):
+                        break
+            if over_deadline():
+                break
+            if not fetch(batch):
+                break
+        lowest_dirty = min(cache.dirty) if cache.dirty else None
+        selected = [
+            i for i in sorted(cache.ready)[:limit]
+            if lowest_dirty is None or i < lowest_dirty
+        ]
+        missing = [i for i in selected if i not in available]
+        if missing and not over_deadline():
+            fetch(missing)
+        for append_id in selected:
+            if append_id not in cache.ready:
+                continue
+            if append_id not in available:
+                # Preserve append order if an earlier ready id could not be
+                # fetched before cancellation or the shared tick deadline.
+                break
+            records.append(available[append_id])
+            cache.pending[append_id] = cache.ready[append_id]
+        if summary is not None:
+            summary.update(eligible_source_count=len(cache.eligible), source_read_limit=limit,
+                           source_summary_origin="source-ingest.postgres.change_xid_memo",
+                           source_scan_complete=cache.baseline_complete and cache.high_bound is None,
+                           source_read_partial=partial,
+                           source_read_deadline_reached=deadline_reached,
+                           source_eligibility_complete=cache.baseline_complete and not cache.dirty,
+                           source_changed_count=len(dirty), source_cached_count=len(cache.checked),
+                           source_payloads_decoded=summary.get("source_payloads_decoded", 0),
+                           source_pending_reads=len(cache.dirty), source_memo_rows=len(cache.revisions))
+
+    except (EvidenceValidationError, SourceAdmissionCapacityError):
         raise
     except Exception as exc:
         raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
+    finally:
+        if summary is not None:
+            summary["source_read_seconds"] = clock() - read_started
     return records
 
 
@@ -1140,4 +2083,6 @@ def build_source_evidence_repository(
         os.getenv("SOURCE_INGEST_EVIDENCE_BOOTSTRAP", "1").strip().lower()
         not in ("0", "false", "no")
     )
-    return PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=bootstrap)
+    return PostgresSourceEvidenceRepository(
+        dsn=dsn, table=table, bootstrap=bootstrap, startup_replay=_startup_replay_enabled()
+    )

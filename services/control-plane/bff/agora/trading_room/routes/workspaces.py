@@ -14,6 +14,11 @@ from .common import (
 )
 
 
+def _mark_replay(ctx: Any, response: Response) -> None:
+    if ctx.service.idempotency_replayed():
+        response.headers["Idempotency-Replayed"] = "true"
+
+
 def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
     """Trading-room workspaces, proposals, views, widgets, and layout subrouter."""
     router = APIRouter()
@@ -139,6 +144,7 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
         body: Optional[Dict[str, Any]] = None,
         authorization: Optional[str] = Header(default=None),
         pantheon_session: Optional[str] = Cookie(default=None),
+        if_match: Optional[str] = Header(default=None, alias="If-Match"),
         idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     ) -> Dict[str, Any]:
         identity = ctx.extract_identity(authorization, session_cookie=pantheon_session)
@@ -150,9 +156,11 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             proposal_id=proposal_id,
             body=body,
             identity=identity,
+            if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(workspace)
+        etag = ctx.service.response_etag(workspace)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": {
@@ -297,7 +305,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
@@ -329,7 +338,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
@@ -363,7 +373,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
@@ -395,7 +406,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
@@ -429,7 +441,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": updated,
@@ -501,7 +514,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": {
@@ -658,7 +672,8 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
             if_match=if_match,
             idempotency_key=idempotency_key,
         )
-        etag = _workspace_etag(updated)
+        etag = ctx.service.response_etag(updated)
+        _mark_replay(ctx, response)
         response.headers["ETag"] = etag
         return {
             "data": {

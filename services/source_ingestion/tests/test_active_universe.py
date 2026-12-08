@@ -459,3 +459,131 @@ def test_universe_transition_records_required_tier_change_fields() -> None:
         "effective_at": "2026-06-09T09:00:00Z",
         "metadata": {},
     }
+
+
+def test_intraday_kbar_fanout_enforces_200_symbol_cap_and_single_session_metadata() -> None:
+    from services.source_ingestion.active_universe import (
+        INTRADAY_MINUTE_CONNECTOR_ID,
+        INTRADAY_MINUTE_JOB_CLASS,
+        INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION,
+        INTRADAY_MINUTE_RECONCILER,
+        INTRADAY_MINUTE_RUNNER,
+        is_intraday_minute_store_job,
+    )
+
+    members = [
+        {"symbol": f"{1000 + i}", "tier": "core_universe" if i < 100 else "candidate_universe"}
+        for i in range(205)
+    ]
+    members.append({"symbol": "9999", "tier": "archive_universe"})
+
+    fanout = build_active_universe_job_fanout(members, run_date="2026-11-10")
+    kbar_jobs = [job for job in fanout["jobs"] if job["connector_id"] == INTRADAY_MINUTE_CONNECTOR_ID]
+
+    assert len(kbar_jobs) == 1
+    job = kbar_jobs[0]
+    assert job["dataset"] == "tw_price_1m"
+    assert job["symbol_count"] == INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION == 200
+    assert len(job["symbols"]) == 200
+    assert "9999" not in job["symbols"]
+    assert job["metadata"]["job_class"] == INTRADAY_MINUTE_JOB_CLASS
+    assert job["metadata"]["runner"] == INTRADAY_MINUTE_RUNNER
+    assert job["metadata"]["reconciler"] == INTRADAY_MINUTE_RECONCILER
+    assert job["metadata"]["session_scope"] == "single_session_post_close"
+    assert job["metadata"]["hourly_request_limit"] == 4500
+    assert job["metadata"]["daily_snapshot_projection"] == "excluded"
+    assert is_intraday_minute_store_job(INTRADAY_MINUTE_CONNECTOR_ID, job) is True
+    assert is_intraday_minute_store_job(INTRADAY_MINUTE_CONNECTOR_ID, {"payload": {"data": []}}) is False
+    assert is_intraday_minute_store_job("tw-twse-tpex-official-market", {"dataset": "tw_price_daily"}) is False
+
+    cap_skips = [
+        item for item in fanout["skipped"]
+        if item.get("connector_id") == INTRADAY_MINUTE_CONNECTOR_ID and item.get("reason") == "universe-cap-exceeded"
+    ]
+    assert [item["symbol"] for item in cap_skips] == [f"{1200 + i}" for i in range(5)]
+
+
+def test_active_universe_schedule_preserves_missing_disabled_and_auth_boundaries_for_kbar(tmp_path, monkeypatch) -> None:
+    import json
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+
+    from services.source_ingestion.connectors.base import ConnectorStatus
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+    from services.source_ingestion.main import create_app
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    # Default live desired state remains unchanged (tw-finmind-kbar-1m is not activated by default).
+    desired = json.loads(
+        (Path(__file__).resolve().parents[1] / "default_desired_state.json").read_text(encoding="utf-8")
+    )
+    desired_connectors = {
+        cid
+        for persona in desired.get("personas", [])
+        for req in persona.get("required_data_sources", [])
+        for cid in req.get("connector_candidates", [])
+    }
+    assert "tw-finmind-kbar-1m" not in desired_connectors
+
+    monkeypatch.setenv("SOURCE_INGEST_STARTUP_STAGE_LOG", "0")
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "market"))
+    rt = SourceIngestionRuntime(data_dir=tmp_path / "data")
+    client = TestClient(create_app(rt))
+
+    # 1. Missing connector config -> skipped connector-config-missing
+    r_missing = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": "2026-11-10", "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    assert r_missing.status_code == 200, r_missing.text
+    body_missing = r_missing.json()
+    assert any(
+        s.get("connector_id") == "tw-finmind-kbar-1m" and s.get("reason") == "connector-config-missing"
+        for s in body_missing["skipped"]
+    )
+    assert body_missing["enqueued"] == []
+
+    # 2. Disabled connector -> skipped connector-disabled
+    adapter = FinMindTaiwanKBarAdapter()
+    raw_fetch = dict(adapter.fetch_config())
+    fetch_cfg = {k: raw_fetch[k] for k in ("mode", "adapter", "max_records", "adapter_config", "request") if k in raw_fetch}
+    disabled_conn = adapter.connector()
+    from dataclasses import replace
+    rt.connector_store.upsert_config(replace(disabled_conn, status=ConnectorStatus.DISABLED), fetch_cfg)
+    r_disabled = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": "2026-11-10", "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    assert r_disabled.status_code == 200
+    assert any(
+        s.get("connector_id") == "tw-finmind-kbar-1m" and s.get("reason") == "connector-disabled"
+        for s in r_disabled.json()["skipped"]
+    )
+
+    # 3. Controller-owned connector without authorization -> rejected 401
+    managed_conn = replace(
+        adapter.connector(),
+        metadata={
+            **dict(adapter.connector().metadata),
+            "persona_source_reconciliation": {"managed_by": "persona_source_provisioning_reconciler"},
+        },
+    )
+    rt.connector_store.upsert_config(managed_conn, fetch_cfg)
+    r_unauth = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": "2026-11-10", "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    assert r_unauth.status_code == 401
+
+    # 4. Authorized controller-owned schedule -> enqueues one single-attempt frontier item
+    r_auth = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": "2026-11-10", "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+        headers={"Authorization": f"Bearer {rt.controller_token}"},
+    )
+    assert r_auth.status_code == 200, r_auth.text
+    enq = [item for item in r_auth.json()["enqueued"] if item["connector_id"] == "tw-finmind-kbar-1m"]
+    assert len(enq) == 1
+    assert enq[0]["max_attempts"] == 1
+    assert enq[0]["trigger_type"] == "active_universe_scheduled"

@@ -15,6 +15,7 @@ from .adapters import (
     StrategyPerformanceWidgetAdapter,
     WidgetAdapterRegistry,
 )
+from .factor_series import FactorSeriesWidgetAdapter
 from .models import (
     WidgetDataQueryRequest,
     WidgetDataQueryResponse,
@@ -41,6 +42,7 @@ class TradingDataService:
             registry.register(CandidateFunnelWidgetAdapter())
             registry.register(CandidateRankingWidgetAdapter())
             registry.register(EvidenceTraceWidgetAdapter())
+            registry.register(FactorSeriesWidgetAdapter())
         self.registry = registry
 
         if is_live_profile is None:
