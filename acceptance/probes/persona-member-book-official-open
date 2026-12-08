@@ -2,9 +2,7 @@
 # acceptance-owner: MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201
 """Read-only post-switch probe: member virtual books fill at the official session open.
 
-Reads GET {ACCEPTANCE_FE_URL}/deployment.json (deployedAt, the hosted switch/activation instant),
-GET /bff/version (build_time of the deployed BFF), every page of GET /bff/personas (page_size=200),
-and the authoritative official Taiwan market source receipt for tw-twse-tpex-official-market via
+Reads every page of GET /bff/personas (page_size=200) and the authoritative official Taiwan market source receipt for tw-twse-tpex-official-market via
 GET /bff/management/data-sources/src-tw-twse-tpex-official-market (falling back on 404 to paginated
 GET /bff/management/data-sources?page_size=200, to /runs?limit=50 when a command snapshot or
 non-qualifying post-switch observation sits above an earlier run-derived observation, and to
@@ -21,15 +19,25 @@ surface, a missing or unavailable member book, a book without official_open or i
 or an unavailable/missing official source receipt surface is a failure, never a silent skip (even
 before post-switch official data arrives).
 
-The deploy cutoff is max(build_time, deployedAt) when deployment.json is provided (else build_time).
+The cutoff is the single fixed instant FIXED_INSTANT = 2026-12-03T01:52:06Z (below), not
+/bff/version build_time and not deployment.json deployedAt: both move with every Dev release, and a
+Root acceptance stage runs about 20 minutes after its own switch, so a probe anchored on them could never
+see a receipt (about 00:28Z daily) and a cycle observation (10:00Z on weekdays) that both postdate it.
+Source: GitHub deployment 8243075421 (environment dev, sha 900169d0ff9f6c33869abd0ccd1029d583c1af88), the
+first deployment record with state success (2026-12-03T01:52:06Z) of a Dev release whose backend contains
+4c18bfa08 (#8192) and ec057cff3 (#8277); it is the Deploy job of Root run 47007488353 ("Dev release
+6dcef8dc9540de541c5dc7e2351e8cb7fced7b28 + 0f6f453467acd2c12ac29d0be6f816638e52da89", backend 6dcef8dc9
+with the paper writers deployed by that job; its Admit and switch job finished 02:45Z and the Root
+verdict 02:54Z). Earlier deployments of ec057cff3-containing shas (8241517194, 8242523016) ended in
+failure. See the task evidence.json.
 Post-switch official data arrival is proven by a completed tw-twse-tpex-official-market receipt
-whose finished_at (freshness.last_success_at) is strictly after the deploy cutoff, is not
+whose finished_at (freshness.last_success_at) is strictly after FIXED_INSTANT, is not
 pending_next_completed_run, carries tw-official: lineage (required on v2 run-derived snapshots via
 usage.freshness_input.source_id), has positive run-bound delivery (row_count/normalized_count > 0
 directly on the matching completed last_run, or independently proven by an earlier matching
 observation in /runs?limit=50 or the exact IngestRun+IngestReceipt at
 GET /bff/jobs/job-ingest-{ingest_run_id} with status=completed, typed_failure=null, matching
-connector_id/ingest_run_id, finished_at > deploy_cutoff, and normalized_count > 0), and carries a
+connector_id/ingest_run_id, finished_at > FIXED_INSTANT, and normalized_count > 0), and carries a
 valid freshness.source_timestamp naming the delivered Asia/Taipei official session (receipt_session).
 If no matching positive run-bound delivery can be recovered through existing evidence, the receipt
 stays non-qualifying (pending, exit 77) and never bypasses row_count. This avoids both session-date
@@ -40,7 +48,7 @@ When no structural or source failure exists and no qualifying post-switch offici
 arrived yet, the probe exits 77 (legitimate pre-arrival wait). Once a qualifying post-switch
 official receipt has arrived, target_official_bar is max(newest book watermark, receipt_session);
 any trading persona whose member_virtual_books.observed_at (when present) is at or before the
-deploy cutoff, or any book whose latest_official_bar != target_official_bar, stays pending (exit 77
+qualifying receipt's finished_at (entry observation_before_latest_official_receipt:observed_at=<t>:receipt_finished_at=<t>), or any book whose latest_official_bar != target_official_bar, stays pending (exit 77
 unless something failed), and every ready book is judged:
 
 * every fill whose session (fill_time, Asia/Taipei) is older than the book's latest_official_bar is
@@ -99,6 +107,7 @@ NO_BOOK = "no_official_bar_delivered_after_deploy"
 PENDING = "member_books_pending_the_latest_official_bar"
 NO_MEMBER_BOOKS = "no_member_books_to_check"
 TAIPEI = timezone(timedelta(hours=8))
+FIXED_INSTANT = datetime(2026, 12, 3, 1, 52, 6, tzinfo=timezone.utc)
 TRADING = frozenset({"paper_running", "paper_owner"})
 OFFICIAL_CONNECTOR_ID = "tw-twse-tpex-official-market"
 OFFICIAL_SOURCE_INSTANCE_ID = "src-tw-twse-tpex-official-market"
@@ -843,22 +852,8 @@ def official_source_receipt(fetch, deploy_cutoff):
     return _finish(ev)
 
 
-def run(fetch, *, manifest=None) -> dict:
-    version = fetch("/bff/version")
-    version = version.get("data", version) if isinstance(version, dict) else {}
-    built = _instant((version or {}).get("build_time"))
-    if built is None:
-        return {"passed": False, "skipped": False, "reason": "bff_build_time_unknown"}
-    build_day = built.astimezone(TAIPEI).date().isoformat()
-    deployed_at = None
-    if manifest is not None:
-        if not isinstance(manifest, dict):
-            return {"passed": False, "skipped": False, "reason": "deployment_manifest_invalid"}
-        deployed_at = _instant(manifest.get("deployedAt"))
-        if deployed_at is None:
-            return {"passed": False, "skipped": False, "reason": "deployed_at_unknown"}
-    deploy_cutoff = max(built, deployed_at) if deployed_at is not None else built
-
+def run(fetch, *, fixed=None) -> dict:
+    deploy_cutoff = fixed or FIXED_INSTANT
     receipt, source_failures = official_source_receipt(fetch, deploy_cutoff)
 
     personas = _all_personas(fetch)
@@ -892,6 +887,7 @@ def run(fetch, *, manifest=None) -> dict:
     newest = max(bars) if bars else None
     post_switch_arrived = receipt.get("qualifies") is True
     receipt_session = receipt.get("receipt_session") if post_switch_arrived else None
+    receipt_finished = _instant(receipt.get("finished_at")) if post_switch_arrived else None
     target_bar = (max(newest, receipt_session) if newest and receipt_session
                   else (receipt_session or newest)) if post_switch_arrived else None
     results, pending, mismatches, checked, expected = {}, {k: list(v) for k, v in pool_pending.items()}, [], 0, 0
@@ -899,10 +895,11 @@ def run(fetch, *, manifest=None) -> dict:
         for pid, books in trading.items():
             expected += len(books)
             obs_at = observed_at_by_persona.get(pid)
-            if obs_at is not None and obs_at <= deploy_cutoff:
+            if obs_at is not None and obs_at <= receipt_finished:
                 if books:
                     pending.setdefault(pid, []).extend(
-                        f"{ref}:observed_at={obs_at.isoformat()}:deploy_cutoff={deploy_cutoff.isoformat()}"
+                        f"{ref}:observation_before_latest_official_receipt:observed_at={obs_at.isoformat()}"
+                        f":receipt_finished_at={receipt_finished.isoformat()}"
                         for ref, _ in books)
                 continue
             # Only a book that has read the target official bar is judged: a book whose watermark is older
@@ -930,9 +927,7 @@ def run(fetch, *, manifest=None) -> dict:
     for pid in trading:
         results[pid] = ("failed" if pid in failed else "pending" if pid in pending
                         else "no_active_members" if pid in empty_pools else "ok")
-    report = {"build_time": built.isoformat(), "build_session": build_day,
-              "deployed_at": deployed_at.isoformat() if deployed_at else None,
-              "deploy_cutoff": deploy_cutoff.isoformat(),
+    report = {"fixed_instant": deploy_cutoff.isoformat(),
               "latest_official_bar": newest, "target_official_bar": target_bar,
               "official_receipt": receipt,
               "personas_listed": len(personas), "personas_read": read, "trading_personas": len(trading),
@@ -971,7 +966,6 @@ def main() -> int:
         print("skipped: missing " + ", ".join(missing))
         return 77
     base = os.environ["ACCEPTANCE_BFF_URL"].rstrip("/")
-    fe_base = os.environ["ACCEPTANCE_FE_URL"].rstrip("/")
     try:
         body = json.dumps({"grant_type": "client_credentials",
                            "client_id": os.environ["ACCEPTANCE_VIEWER_CLIENT_ID"],
@@ -981,9 +975,8 @@ def main() -> int:
             headers={"Content-Type": "application/json"})).get("access_token") or "")
         if not token:
             raise RuntimeError("no_access_token")
-        manifest = _request(urllib.request.Request(fe_base + "/deployment.json", method="GET"))
         report = run(lambda path: _request(urllib.request.Request(
-            base + path, method="GET", headers={"Authorization": "Bearer " + token})), manifest=manifest)
+            base + path, method="GET", headers={"Authorization": "Bearer " + token})))
     except RuntimeError as exc:
         print(f"failed: {exc}")
         return 1

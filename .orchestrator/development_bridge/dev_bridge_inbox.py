@@ -1351,63 +1351,90 @@ def drain_task_packet_inbox(
         try:
             packet, identity = _packet_identity(path)
             receipt["packetId"] = packet.packet_id
-            result = dispatch_task_packet(
-                BridgeDispatchRequest(
-                    packet=packet,
-                    repoRoot=str(root),
-                    dryRun=dry_run,
-                ),
-                runtime_env=dispatch_env,
-            )
-            receipt["result"] = result.model_dump(mode="json", by_alias=True)
-            if result.retryable and not dry_run:
-                receipt["status"] = "retryable"
-                receipt["retryable"] = True
-            elif (
-                result.replay_rejected
-                and not dry_run
-                and not result.errors
-                and result.admission_record is not None
-                and result.admission_status == "admitted_replay"
-            ):
-                receipt["status"] = "processed"
-                receipt["recoveredFromReplay"] = True
-                if existing_receipt:
-                    # A receipt is never trusted on its own.  This flag means
-                    # the exact signed packet, durable admission, and canonical
-                    # active/archive readback were all revalidated first.
-                    receipt["recoveredFromReceipt"] = True
-            elif result.replay_rejected:
-                receipt["status"] = "failed" if not dry_run else "replay_rejected"
-                receipt["nonAdmittedReplay"] = True
-                if existing_receipt:
-                    receipt["invalidExistingReceipt"] = True
-            elif result.errors:
+            pre_stopped_receipt: Dict[str, Any] | None = None
+            if not dry_run:
+                # Lock-free atomic read (receipts are written via os.replace); preserves
+                # strict lock ordering (.queue.lock -> processing_fence) with zero deadlock.
+                try:
+                    cur_r = _read_optional_json(receipt_path)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    cur_r = None
+                if isinstance(cur_r, Mapping) and (
+                    cur_r.get("stoppedBeforeAdmission") is True
+                    or cur_r.get("revokedBeforeAdmission") is True
+                ):
+                    pre_stopped_receipt = dict(cur_r)
+            if pre_stopped_receipt is not None:
                 receipt["status"] = "failed"
+                for keep_key in (
+                    "stoppedBeforeAdmission",
+                    "revokedBeforeAdmission",
+                    "stoppedOutcome",
+                    "stoppedAt",
+                    "revokedAt",
+                    "reason",
+                    "personaToolGapReceipt",
+                ):
+                    if keep_key in pre_stopped_receipt:
+                        receipt[keep_key] = pre_stopped_receipt[keep_key]
             else:
-                receipt["status"] = "dry_run" if dry_run else "processed"
-            if (
-                getattr(packet, "tool_capability_intake", None) is not None
-                or (
-                    isinstance(packet.model_extra, Mapping)
-                    and (
-                        "tool_capability_intake" in packet.model_extra
-                        or "toolCapabilityIntake" in packet.model_extra
+                result = dispatch_task_packet(
+                    BridgeDispatchRequest(
+                        packet=packet,
+                        repoRoot=str(root),
+                        dryRun=dry_run,
+                    ),
+                    runtime_env=dispatch_env,
+                )
+                receipt["result"] = result.model_dump(mode="json", by_alias=True)
+                if result.retryable and not dry_run:
+                    receipt["status"] = "retryable"
+                    receipt["retryable"] = True
+                elif (
+                    result.replay_rejected
+                    and not dry_run
+                    and not result.errors
+                    and result.admission_record is not None
+                    and result.admission_status == "admitted_replay"
+                ):
+                    receipt["status"] = "processed"
+                    receipt["recoveredFromReplay"] = True
+                    if existing_receipt:
+                        # A receipt is never trusted on its own.  This flag means
+                        # the exact signed packet, durable admission, and canonical
+                        # active/archive readback were all revalidated first.
+                        receipt["recoveredFromReceipt"] = True
+                elif result.replay_rejected:
+                    receipt["status"] = "failed" if not dry_run else "replay_rejected"
+                    receipt["nonAdmittedReplay"] = True
+                    if existing_receipt:
+                        receipt["invalidExistingReceipt"] = True
+                elif result.errors:
+                    receipt["status"] = "failed"
+                else:
+                    receipt["status"] = "dry_run" if dry_run else "processed"
+                if (
+                    getattr(packet, "tool_capability_intake", None) is not None
+                    or (
+                        isinstance(packet.model_extra, Mapping)
+                        and (
+                            "tool_capability_intake" in packet.model_extra
+                            or "toolCapabilityIntake" in packet.model_extra
+                        )
                     )
-                )
-            ):
-                from .persona_tool_gap_intake import project_receipt_from_drained_packet
+                ):
+                    from .persona_tool_gap_intake import project_receipt_from_drained_packet
 
-                projected_gap_receipt = project_receipt_from_drained_packet(
-                    packet,
-                    drain_status=str(receipt.get("status") or "failed"),
-                    task_ids=[rec.task_id for rec in result.task_records],
-                    replayed=bool(receipt.get("recoveredFromReplay")),
-                    reason="; ".join(result.errors)[:240] if result.errors else None,
-                    recorded_at=receipt["drainedAt"],
-                )
-                if projected_gap_receipt is not None:
-                    receipt["personaToolGapReceipt"] = projected_gap_receipt
+                    projected_gap_receipt = project_receipt_from_drained_packet(
+                        packet,
+                        drain_status=str(receipt.get("status") or "failed"),
+                        task_ids=[rec.task_id for rec in result.task_records],
+                        replayed=bool(receipt.get("recoveredFromReplay")),
+                        reason="; ".join(result.errors)[:240] if result.errors else None,
+                        recorded_at=receipt["drainedAt"],
+                    )
+                    if projected_gap_receipt is not None:
+                        receipt["personaToolGapReceipt"] = projected_gap_receipt
         except Exception as exc:
             receipt["status"] = "error"
             receipt["error"] = str(exc)
@@ -1442,6 +1469,70 @@ def drain_task_packet_inbox(
             try:
                 # Receipt durability is the commit point, but recovery still
                 # revalidates admission and canonical readback before trusting it.
+                # Re-check atomically (lock-free to preserve .queue.lock -> processing_fence
+                # ordering) so a concurrent revocation written during processing/ is preserved.
+                try:
+                    concurrent_r = _read_optional_json(receipt_path)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    concurrent_r = None
+                if isinstance(concurrent_r, Mapping) and (
+                    concurrent_r.get("stoppedBeforeAdmission") is True
+                    or concurrent_r.get("revokedBeforeAdmission") is True
+                    or concurrent_r.get("personaToolGapRevocation")
+                    or concurrent_r.get("personaToolGapLifecycle")
+                ):
+                    if receipt.get("status") == "processed":
+                        conc_outcome = (
+                            "revoked"
+                            if concurrent_r.get("revokedBeforeAdmission") is True
+                            or concurrent_r.get("personaToolGapRevocation")
+                            else str(concurrent_r.get("stoppedOutcome") or "revoked")
+                        )
+                        conc_reason = str(concurrent_r.get("reason") or f"concurrent_{conc_outcome}_during_processing")
+                        conc_at = str(concurrent_r.get("revokedAt") or concurrent_r.get("stoppedAt") or receipt["drainedAt"])
+                        admitted_task_id = None
+                        cur_gap = receipt.get("personaToolGapReceipt")
+                        if isinstance(cur_gap, Mapping):
+                            admitted_task_id = cur_gap.get("engineering_task_id")
+                        if conc_outcome == "revoked":
+                            receipt["personaToolGapRevocation"] = {
+                                "revokedAt": conc_at,
+                                "reason": conc_reason,
+                                "engineeringAction": "notify_owner_stop_procedure",
+                                "sharedArtifactsPreserved": True,
+                                "taskId": admitted_task_id,
+                            }
+                        else:
+                            receipt["personaToolGapLifecycle"] = {
+                                "outcome": conc_outcome,
+                                "recordedAt": conc_at,
+                                "reason": conc_reason,
+                                "sharedArtifactsPreserved": True,
+                                "taskId": admitted_task_id,
+                            }
+                        if isinstance(cur_gap, Mapping):
+                            merged_gap = dict(cur_gap)
+                            merged_gap["routing_outcome"] = conc_outcome
+                            merged_gap["engineering_task_status"] = (
+                                "stop_requested_after_admission" if conc_outcome == "revoked" else conc_outcome
+                            )
+                            merged_gap["reason"] = conc_reason
+                            merged_gap["shared_artifacts_preserved"] = True
+                            receipt["personaToolGapReceipt"] = merged_gap
+                        elif isinstance(concurrent_r.get("personaToolGapReceipt"), Mapping):
+                            receipt["personaToolGapReceipt"] = dict(concurrent_r["personaToolGapReceipt"])
+                    else:
+                        for keep_key in (
+                            "stoppedBeforeAdmission",
+                            "revokedBeforeAdmission",
+                            "stoppedOutcome",
+                            "stoppedAt",
+                            "revokedAt",
+                            "reason",
+                            "personaToolGapReceipt",
+                        ):
+                            if keep_key in concurrent_r and keep_key not in receipt:
+                                receipt[keep_key] = concurrent_r[keep_key]
                 _write_json_atomic(receipt_path, receipt)
             except Exception as exc:
                 receipt["persistenceError"] = str(exc)

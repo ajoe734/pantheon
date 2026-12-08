@@ -28,6 +28,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+from services.governance.approval_targets import GRANTABLE_PERSONA_BROKERED_TOOLS
 from services.persona.runtime_profile import build_persona_runtime_profile, chain_from_gateway_model
 
 # Workspaces for synced persona agents live under the gateway state dir.
@@ -272,22 +273,9 @@ PERSONA_RESEARCH_CHILD_TOOL_PROFILE: Dict[str, Any] = {
     "exec": {"security": "deny", "ask": "always"},
     "toolSearch": {"mode": "tools"},
 }
-_FORBIDDEN_TOOL_MARKERS = (
-    "order", "broker", "capital", "lifecycle", "runtime", "bind", "promote",
-    "trade", "exec", "write", "edit", "patch", "process", "cron", "deploy",
-)
-_FORBIDDEN_TOOL_TOKEN_RE = re.compile(
-    r"(?:^|[^a-z0-9])("
-    r"shell|exec|bash|sh|process|write|edit|apply_patch|patch|browser|web_fetch|web_search|cron|"
-    r"secret|secrets|token|credential|credentials|admin|administrator|"
-    r"order|orders|place_order|submit_order|trade|trading|broker|capital|capital_pool|"
-    r"capital_binding|runtime_binding|runtimebinding|lifecycle|lifecycle_promote|promote|deploy|"
-    r"live_execute|kill_switch|sandbox_escape|profile_patch"
-    r")(?:$|[^a-z0-9])",
-    re.I,
-)
 _PERSONA_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS))
 _PERSONA_NATIVE_ALLOWED_TOOLS = frozenset(("read", *PERSONA_BROKERED_TOOLS, *NATIVE_PERSONA_GOVERNED_TOOLS))
+_PERSONA_EXPLICIT_ALLOWLIST = frozenset(_PERSONA_ALLOWED_TOOLS | GRANTABLE_PERSONA_BROKERED_TOOLS)
 _PERSONA_REQUIRED_DENY = frozenset(PERSONA_AGENT_TOOL_PROFILE["deny"])
 _PERSONA_RESEARCH_READONLY_ALLOWED_TOOLS = frozenset(PERSONA_RESEARCH_READONLY_BROKERED_TOOLS)
 _PERSONA_RESEARCH_READONLY_REQUIRED_DENY = frozenset(PERSONA_RESEARCH_READONLY_TOOL_PROFILE["deny"])
@@ -296,13 +284,13 @@ _PERSONA_RESEARCH_CHILD_REQUIRED_DENY = frozenset(PERSONA_RESEARCH_CHILD_TOOL_PR
 
 
 def is_forbidden_persona_tool(name: str) -> bool:
-    """True when a tool name touches shell/secrets/admin/trading/capital/runtime-binding or required deny."""
+    """Strict allowlist inverse: true for any tool outside baseline + GRANTABLE_PERSONA_BROKERED_TOOLS."""
     clean = str(name or "").strip()
     if not clean:
         return True
     if clean in _PERSONA_REQUIRED_DENY:
         return True
-    return bool(_FORBIDDEN_TOOL_TOKEN_RE.search(clean))
+    return clean not in _PERSONA_EXPLICIT_ALLOWLIST
 
 
 def persona_tool_profile_config_digest(profile: Mapping[str, Any]) -> str:
@@ -392,7 +380,7 @@ def assert_persona_agent_tool_profile(
     permitted = set(_PERSONA_NATIVE_ALLOWED_TOOLS if allow_native else _PERSONA_ALLOWED_TOOLS)
     for extra in extra_allowed_tools or ():
         clean = str(extra or "").strip()
-        if not clean or is_forbidden_persona_tool(clean):
+        if not clean or clean not in GRANTABLE_PERSONA_BROKERED_TOOLS:
             raise ValueError(f"persona_agent_tool_profile_forbidden_tool:{clean or 'empty'}")
         permitted.add(clean)
     for tool in allow:
