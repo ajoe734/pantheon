@@ -162,3 +162,13 @@
 | Q6 | 「風險與資金上限都要你核准」和 P-4 的解讀 | 「上限」指外框，由操作者訂；外框內的政策內容由風控長草擬，paper 由自動閘門處理。CYC SD 補一句說明 |
 
 參考值（Q2，日後定外框用）：Lean 產業上限 20%，業界常見下單量 ≤ 平均成交量的 10%。
+
+## 7. 第 2 階段實作紀錄（PAPER-POOL-DRAWDOWN-LADDER-20261205）
+
+- 回撤門檻是政策欄位 `drawdown_actions`：`warn`＝halved 門檻、`risk_off`＝reduce_only 門檻，單位是高點淨值的比例（0.05＝5%）。外框（`DEFAULT_PROFILE_OUTER_BOUNDS`，與 `paper_approval_scope.py` 鏡像）新增 `drawdown_warn ≤ 0.05`、`drawdown_risk_off ≤ 0.10`；既有四個外框數字不變。`validate_drafted_pool_risk_policy` 對缺任一門檻、`warn ≥ risk_off`、非正數、不是比例（例如 5）、超出外框都拒絕並寫明原因，不填任何工程預設值；風控長草擬提示明寫單位，單位錯的草擬走既有的「拒絕後重試一次」。
+- `compare_risk_policies`：新增或調低回撤門檻＝收緊（reduce）；移除或調高＝放寬（increase）。
+- 分級狀態由 `drawdown_ladder_step`（`services/capital/risk_policy.py`）決定，純函式、不靠 LLM：`normal`；回撤 ≥ warn → `halved`；≥ risk_off → `reduce_only`；`halved` 在淨值 ≥ 觸發當時高點 × 0.975 且回撤已低於 warn 時回 `normal`（Q1；加上「低於 warn」是為了 warn 訂得比 2.5% 更嚴時不會來回跳）；`reduce_only` 只在綁定了不同的政策版本（risk_policy_id@version 改變）時解除，並把高點重設為當時淨值。
+- 執行端：狀態存在既有的紙上績效帳本檔（`drawdown_ladder` 鍵），所以工作程序重啟、同一池的綁定替換都不會丟；每次下單前檢查與每次估值都會推進一步。`halved`：開倉或加倉單用 0.5 × `gross_limit`、0.5 × `max_leverage` 的政策副本計算，縮量後放行，一手都放不下則拒絕，原因 `drawdown_halved_budget_exhausted`（縮量的原因記為 `drawdown_halved_budget`）；`reduce_only`：開倉或加倉一律拒絕，原因 `drawdown_risk_off`；純減倉或平倉在任何狀態都放行。已持有的部位不強制平倉。
+- 快照：`drawdown_limit`＝綁定政策的 `risk_off`；`ladder_state` 由保留的日列依序重播得出（同一份重播規則），不再是 `ladder_is_phase_2`；狀態改變時記一筆 `pool_drawdown_ladder_transition` 事件（池、from、to、回撤、門檻、高點、日期），每池每交易日最多一筆。
+- 既有三個池的 v2.0 政策沒有 `drawdown_actions`，因此現在驗證不過；既有的核准更新排程（`reconcile_paper_risk_policy_renewal`）會回報 `redraft_requested` 並走風控長重擬 → 驗證 → paper 自動閘門 → 資金端寫入的原路徑。需要立刻觸發時用既有指令：`POST /bff/personas/{persona_id}/provisioning/paper-capital/risk-policy`（operator 身分）。
+- 不在本階段：改動後的自動重擬與每週重擬（第 3 階段 PAPER-RISK-OFFICER-PERIODIC-REDRAFT）、波動目標化（Q3）、canary 與 live（Risk Owner）。

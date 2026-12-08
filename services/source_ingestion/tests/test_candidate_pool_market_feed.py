@@ -428,3 +428,61 @@ def test_daily_bars_pool_market_applies_split_adjustment_refreshes_cache_and_fai
     assert refreshed["price_adjustment"]["applied_actions"]
     assert any(ref.startswith("tw_corporate_action@sha256:") for ref in refreshed["source_refs"])
     _market(refreshed)
+
+
+# --- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204: existing layout preserved ---
+
+def test_auxiliary_writers_keep_existing_file_layout_without_new_file_family(tmp_path):
+    """AC2/AC7: MarketDataStorageWriter keeps the existing normalized run-file layout for unkeyed
+    auxiliary survivorship datasets (no new persistent summary/lock file family under normalized/)."""
+    from services.source_ingestion.connectors import SourceConnector, SourceRecord
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    writer = MarketDataStorageWriter(tmp_path)
+    s_conn = SourceConnector(connector_id="collector-tw-trading-suspension", source_type="market",
+                             provider="collector", license_scope="internal", metadata={})
+    h_conn = SourceConnector(connector_id="collector-tw-trading-holidays", source_type="market",
+                             provider="collector", license_scope="internal", metadata={})
+    ep1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261110&response=json"
+    ep2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261112&response=json"
+    r1 = SourceRecord(
+        source_id="s-1", connector_id="c", source_type="market", title="t", content_ref="r",
+        metadata={"dataset": "tw_trading_suspension", "date": "2026-11-10", "normalized_row": {
+            "dataset": "tw_trading_suspension", "venue": "TWSE", "api_endpoint": ep1,
+            "symbol": "2314", "suspended_date": "2026-11-10", "resumed_date": "2026-11-12", "date": "2026-11-10",
+        }},
+    )
+    r2 = SourceRecord(
+        source_id="s-2", connector_id="c", source_type="market", title="t", content_ref="r",
+        metadata={"dataset": "tw_trading_suspension", "date": "2026-11-10", "normalized_row": {
+            "dataset": "tw_trading_suspension", "venue": "TWSE", "api_endpoint": ep2,
+            "symbol": "2454", "suspended_date": "2026-11-10", "resumed_date": None, "date": "2026-11-10",
+        }},
+    )
+    writer.write_run(result=SimpleNamespace(records=[r1], run=SimpleNamespace(ingest_run_id="run-001")), connector=s_conn)
+    writer.write_run(result=SimpleNamespace(records=[r2], run=SimpleNamespace(ingest_run_id="run-002")), connector=s_conn)
+    h_recs = [
+        SourceRecord(source_id="h1", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"dataset": "tw_trading_holidays", "date": "2026-11-11", "normalized_row": {
+                         "dataset": "tw_trading_holidays", "venue": "TWSE", "date": "2026-11-11", "closed": True,
+                         "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101"}}),
+        SourceRecord(source_id="h2", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"dataset": "tw_trading_holidays", "date": "2026-11-11", "normalized_row": {
+                         "dataset": "tw_trading_holidays", "venue": "TPEx", "date": "2026-11-11", "closed": True,
+                         "api_endpoint": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2026"}}),
+    ]
+    writer.write_run(result=SimpleNamespace(records=h_recs, run=SimpleNamespace(ingest_run_id="run-h1")), connector=h_conn)
+
+    # Existing file layout preserved: ONLY normalized run JSONL files exist (zero sidecar/lock files).
+    norm_files = sorted(p.relative_to(tmp_path / "normalized").as_posix()
+                        for p in (tmp_path / "normalized").rglob("*") if p.is_file())
+    assert norm_files == [
+        "tw_trading_holidays/date=2026-11-11/run-h1.jsonl",
+        "tw_trading_suspension/date=2026-11-10/run-001.jsonl",
+        "tw_trading_suspension/date=2026-11-10/run-002.jsonl",
+    ]
+    windows, events = feed._suspension_windows(feed._partitions(tmp_path, "tw_trading_suspension"))
+    assert len(windows["TWSE"]) == 2
+    assert {("2314.TWSE", "2026-11-10", "2026-11-12"), ("2454.TWSE", "2026-11-10", None)} == events["TWSE"]
+    closed = feed._read_closed_days(feed._partitions(tmp_path, "tw_trading_holidays"))
+    assert "2026-11-11" in closed

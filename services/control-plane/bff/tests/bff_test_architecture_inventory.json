@@ -3077,11 +3077,25 @@
       "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
     },
     {
+      "file": "tests/test_cockpit_section_last_good.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-COCKPIT-SECTION-LAST-GOOD-20261207: hosted-shape overview serves a timed-out section's last complete value with staleness labels, max age, caller isolation, late-completion storage, failure exclusion and mutation safety; no main imports."
+    },
+    {
+      "file": "tests/test_control_room_slim_views.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Calibrated hosted-shape countdown/overview parity, excluded section work, capital failure and opt-in paired six-to-four read measurement; no main imports."
+    },
+    {
       "file": "tests/test_control_room_cpu_inventory.py",
       "layer": "router",
       "imports_main": false,
       "disposition": "DECOUPLED",
-      "rationale": "BFF-CONTROL-ROOM-CPU-INVENTORY-20261204: measurement-only calibrated six-read control-room CPU/owner-read/payload inventory extending test_cockpit_hosted_scale_routes.py with opt-in profiler and zero main imports."
+      "rationale": "BFF-CONTROL-ROOM-CPU-INVENTORY-20261204: measurement-only calibrated six-read control-room CPU/owner-read/payload inventory extending test_cockpit_hosted_scale_routes.py with opt-in profiler and zero main imports. BFF-DATA-SOURCES-ONE-OWNER-READ-20261204 adds five-round real-client embedded/legacy owner parity with CPU output opt-in only; no production candidate monkeypatches."
     },
     {
       "file": "tests/test_control_room_borrowed_reads.py",

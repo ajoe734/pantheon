@@ -507,10 +507,37 @@ def test_changed_members_keep_snapshot_mismatch(world, change):
     else:
         member["checksum"] = "sha256:" + "c" * 64
     result = world.client().get(PATHS[0]).json()
-    for name in ("pool_health", "member_virtual_books"):
-        assert result["meta"]["surfaces"][name]["status"] == "unavailable"
-        assert result["meta"]["surfaces"][name]["reason"] == "cycle_pool_snapshot_mismatch"
-        assert result["meta"]["surfaces"][name]["observed_pool_version"] == 2
+    surfaces = result["meta"]["surfaces"]
+    assert surfaces["pool_health"]["status"] == "unavailable"
+    assert surfaces["pool_health"]["reason"] == "cycle_pool_snapshot_mismatch"
+    books = surfaces["member_virtual_books"]
+    assert books["observed_pool_version"] == surfaces["pool_health"]["observed_pool_version"] == 2
+    assert books["packet_id"] == surfaces["pool_health"]["packet_id"]
+    rows = result["data"]["strategyPool"]["memberVirtualBooks"]
+    if change in ("risk_weight", "removed", "stage"):
+        assert books["status"] == "ok" and all(r["status"] == "ok" for r in rows)
+    elif change == "added":
+        assert books["status"] == "unavailable" and books["reason"] == "member_books_incomplete"
+        new = next(r for r in rows if r["artifact_ref"] == "artifact-new")
+        assert new["status"] == "unavailable" and new["reason"] == "member_not_in_latest_observation"
+        assert new["book"] is None
+        assert any(r["status"] == "ok" for r in rows)
+    else:
+        assert books["status"] == "unavailable"
+        assert rows[0]["status"] == "unavailable" and rows[0]["book"] is None
+        assert rows[0]["reason"] == "member_book_missing_incomplete_or_mismatched"
+
+
+def test_removed_member_book_stays_ok_after_membership_change(world):
+    bundle, current = _recorded_refused_reweight(world)
+    removed = {**current["members"][0], "artifact_ref": "artifact-out", "stage": "removed"}
+    bundle["pool"]["members"].append({**removed, "stage": "trial"})
+    current["members"].append(removed)
+    bundle["books"]["artifact-out"] = {**deepcopy(bundle["books"][REF]), "member_id": "artifact-out"}
+    result = world.client().get(PATHS[0]).json()
+    rows = {r["artifact_ref"]: r for r in result["data"]["strategyPool"]["memberVirtualBooks"]}
+    assert rows["artifact-out"]["status"] == rows[REF]["status"] == "ok"
+    assert result["meta"]["surfaces"]["pool_health"]["reason"] == "cycle_pool_snapshot_mismatch"
 
 
 def test_removed_members_are_ignored_in_membership_comparison(world):

@@ -1159,7 +1159,8 @@ class MeetingTriggers:
             entry = self._convene(ctx, mtype, "persona_consult_request", topic, key,
                                   subject_ref=subject_ref,
                                   participants=params.get("participants"),
-                                  **({"evidence_refs": refs} if refs else {}))
+                                  **({"evidence_refs": refs} if refs else {}),
+                                  **_named_continuation_body(detail))
             if entry:
                 seen_in_cycle.add(dedupe_sig)
                 if mtype == "MT-2":
@@ -1202,6 +1203,18 @@ _ISO_WEEK_RE = re.compile(r"\d{4}-W\d{2}")
 _ConsultRequestDedupeSig = tuple[str, str | None, str, tuple[str, ...], tuple[str, ...]]
 
 
+def _named_continuation_body(detail: Any) -> dict[str, Any]:
+    """Wire fields for an explicit named continuation: the cited original ticket and, when the
+    owner-visible CaseFile carried it, the submitted revision. Background citations and series
+    continuations send neither, keeping the existing request body."""
+    if not isinstance(detail, Mapping) or not isinstance(detail.get("ticket_id"), str):
+        return {}
+    body: dict[str, Any] = {"continue_ticket_id": detail["ticket_id"]}
+    if type(detail.get("submission_revision")) is int:
+        body["submission_revision"] = detail["submission_revision"]
+    return body
+
+
 def _consult_request_dedupe_sig(
     mtype: str,
     norm_subject: str | None,
@@ -1220,11 +1233,20 @@ def _consult_request_dedupe_sig(
         tid = detail.get("ticket_id")
         tids = detail.get("ticket_ids")
         if isinstance(tid, str) and tid:
-            target_tickets = (tid,)
+            rev = detail.get("submission_revision")
+            target_tickets = (f"{tid}#{rev}" if type(rev) is int else tid,)
         elif isinstance(tids, Sequence) and not isinstance(tids, (str, bytes)):
             target_tickets = tuple(sorted({t for t in tids if isinstance(t, str) and t}))
     norm_refs = tuple(sorted(dict.fromkeys(r for r in refs if isinstance(r, str) and r)))
     return (mtype, norm_subject, topic, target_tickets, norm_refs)
+
+
+def _positive_int(*values: Any) -> int | None:
+    """First value that is a real int >= 1 (bool excluded); the owner-visible submitted revision."""
+    for value in values:
+        if type(value) is int and value >= 1:
+            return value
+    return None
 
 
 def _is_stable_subject_ref(value: Any) -> bool:
@@ -1359,6 +1381,7 @@ def _cited_research_work(
                     "meeting_type": mtype,
                     "subject_ref": sref,
                     "state": sf.get("state") or obs_row.get("state"),
+                    "revision": _positive_int(sf.get("revision"), obs_row.get("revision")),
                 }
     return work
 
@@ -1412,7 +1435,10 @@ def _resolve_request_target(
             return ("refuse", mtype, None, "continuation_target_conflict")
         if req_subject is not None and req_subject != orig_subject:
             return ("refuse", orig_type, None, "continuation_target_conflict")
-        return ("open", orig_type, orig_subject, {"ticket_id": tid, "item_id": work["item_id"]})
+        detail: dict[str, Any] = {"ticket_id": tid, "item_id": work["item_id"]}
+        if work.get("revision") is not None:
+            detail["submission_revision"] = work["revision"]
+        return ("open", orig_type, orig_subject, detail)
 
     # continue_series is True without naming a single continue_ticket_id
     if not cited_work:

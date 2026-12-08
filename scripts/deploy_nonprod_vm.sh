@@ -1096,6 +1096,7 @@ ssh_bash() {
     PANTHEON_DEV_ARTIFACT_FE_TARGET PANTHEON_DEV_ENVIRONMENT_LEASE_GUARD_LEASE_ID \
     PANTHEON_DEV_ARTIFACT_SEALED_FROM_JSON PANTHEON_DEV_ARTIFACT_SEALED_TO_JSON \
     PANTHEON_DEV_ARTIFACT_SCOPE \
+    PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY \
     PANTHEON_DEV_FE_DEPLOY_SCRIPT PANTHEON_EXECUTE_PLANS_ROOT PANTHEON_DEV_FE_CONTROLLER_SHA \
     PANTHEON_DEV_FE_NODE_BIN_DIR \
     PANTHEON_DEV_FE_ROOT PANTHEON_DEV_FE_RELEASES_DIR \
@@ -8735,9 +8736,12 @@ ARTIFACT_PY
   # three-image scope. The driver, not this shell, enforces what is allowed.
   local artifact_scope="${PANTHEON_DEV_ARTIFACT_SCOPE:-auto}"
   [[ "${artifact_scope}" =~ ^(auto|images|stack)$ ]] || error "artifact scope must be auto, images or stack"
+  # Explicit opt-in only (exact-artifact roundtrip); ordinary releases never pass the flag.
+  local -a roundtrip_args=()
+  [[ "${PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY:-}" == "true" ]] && roundtrip_args=(--roundtrip-steady)
   with_dev_bff_runtime_env "${runtime_sha}" false \
     python3 "${PANTHEON_DEV_ARTIFACT_DRIVER_PATH}" "${operation}" \
-      --scope "${artifact_scope}" \
+      --scope "${artifact_scope}" "${roundtrip_args[@]}" \
       --environment dev --project-id "${PANTHEON_DEPLOY_PROJECT_ID}" --vm pantheon-dev-deploy \
       --candidate-id "${PANTHEON_DEV_ARTIFACT_CANDIDATE_ID}" \
       --run-id "${PANTHEON_DEV_ARTIFACT_RUN_ID}" --attempt "${PANTHEON_DEV_ARTIFACT_ATTEMPT}" \
@@ -9148,8 +9152,65 @@ ADVISORY_PY
   return 0
 }
 
+# Fixed map from a post-up stage to the service(s) that stage acts on. Every
+# stage name passed to rollback_dev_bff_on_failure/run_dev_advisory_check must
+# appear here (enforced by the diagnostics contract test); "none" is explicit.
+post_up_stage_services() {
+  case "$1" in
+    shared_model_pool) echo "openclaw-gateway" ;;
+    projector_recreate) echo "loop-run-projector-scheduler" ;;
+    projection_bootstrap) echo "postgres" ;;
+    paper_principal_issuer) echo "dev-paper-principal-issuer" ;;
+    bff_recreate|bff_lifecycle_readiness|bff_source_sha|bff_auth_gate|ppl_alloc_009_proof_gate) echo "operator-bff" ;;
+    source_refresh_readback) echo "source-ingest" ;;
+    steady_service_baseline|candidate_image_seal|source_refresh_active_symbols|docker_compose_up|retire_dormant_profiles|caddy_ingress|exact_component_deployment|bff_exact_component_deployment|evolution_daily_sweep|paper_fleet|trade_journey_residual) echo "" ;;
+    *) echo "" ;;
+  esac
+}
+
+# Append (deduplicated, after names the stack check already set) the stage's
+# service(s) plus every pantheon service container that since this deploy began
+# is unhealthy, restarting, OOM-killed, exited non-zero or restarted. Reads only
+# the state fields the named dump already reads; never env or config.
+add_post_up_failed_components() {
+  local stage="$1" svc id line name seen existing
+  declare -ga DEV_FAILED_COMPONENTS
+  local -a candidates=()
+  for svc in $(post_up_stage_services "$stage"); do candidates+=("$svc"); done
+  local began="${DEV_DEPLOY_BEGAN_AT:-}"
+  if [[ -n "$began" ]]; then
+    while read -r id name; do
+      [[ -n "$id" && -n "$name" ]] || continue
+      line="$(docker inspect --format \
+        'status={{.State.Status}} restart_count={{.RestartCount}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}not_configured{{end}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} started_at={{.State.StartedAt}} finished_at={{.State.FinishedAt}}' \
+        "$id" 2>/dev/null || true)"
+      [[ -n "$line" ]] || continue
+      python3 -c '
+import re, sys
+line, began = sys.argv[1], sys.argv[2]
+f = dict(p.split("=", 1) for p in line.split() if "=" in p)
+touched = max(f.get("started_at", "")[:19], f.get("finished_at", "")[:19])
+bad = (f.get("status") == "restarting" or f.get("health") == "unhealthy"
+       or f.get("oom_killed") == "true" or int(f.get("restart_count") or 0) > 0
+       or (f.get("status") == "exited" and f.get("exit_code") not in ("0", "", None)))
+sys.exit(0 if bad and touched >= began[:19] else 1)
+' "$line" "$began" 2>/dev/null && candidates+=("$name")
+    done < <(docker ps -a --filter label=com.docker.compose.project=pantheon \
+      --format '{{.ID}} {{.Label "com.docker.compose.service"}}' 2>/dev/null || true)
+  fi
+  for svc in "${candidates[@]}"; do
+    seen=false
+    for existing in "${DEV_FAILED_COMPONENTS[@]}"; do
+      [[ "$existing" == "$svc" ]] && seen=true
+    done
+    [[ "$seen" == true ]] || DEV_FAILED_COMPONENTS+=("$svc")
+  done
+  return 0
+}
+
 rollback_dev_bff_on_failure() {
   local failed_stage="$1"
+  add_post_up_failed_components "$failed_stage" || true
   dump_dev_root_failure_diagnostics
   info "post-up failure at ${failed_stage}; attempting sealed exact-artifact BFF restore"
   # A rebuild may change image bytes without changing source SHA. Always let
@@ -9457,6 +9518,8 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
     # Capture before any pre-rollout recreation (including bootstrap postgres
     # and the issuer). Compensation must use the images running before deploy,
     # never the candidate image installed by issuer startup below.
+    # Marks "since this deploy began" for post-up failure component naming.
+    DEV_DEPLOY_BEGAN_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     DEV_STEADY_SERVICE_BASELINE_FILE="$(mktemp)"
     capture_steady_service_baseline "${DEV_STEADY_SERVICE_BASELINE_FILE}" \
       || rollback_dev_bff_on_failure "steady_service_baseline"

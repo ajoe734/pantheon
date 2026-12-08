@@ -988,3 +988,81 @@ def test_volume_health_marks_day_unexamined_after_normal_write_changes_manifest(
     assert vh5["null_available_time_rows"] == 0
     assert vh5["null_available_time_days"] == []
     assert vh5["available_time_unexamined_days"] == 0
+
+
+# -- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204 --------------------------------------------------------
+
+def test_survivorship_evidence_stays_consistent_across_all_write_paths_and_detects_stale_digests(tmp_path):
+    """Acceptance 1: write_day, complete_day_values, repair_venue_captures, remove_rows, and
+    summarize_day_survivorship all keep manifest survivorship_evidence consistent and bound to content_digest."""
+    from datetime import datetime, timezone
+
+    store = DailyBarsStore(tmp_path)
+    # 1. Collector intake (write_records -> write_day): TWSE traded + not_traded
+    twse_traded = _real_record("2330", "TWSE", status="traded")
+    twse_traded.metadata["volume"] = None
+    twse_traded.metadata["value"] = None
+    twse_idle = _real_record("2314", "TWSE", status="not_traded")
+    twse_idle.metadata["close"] = None
+    store.write_records([twse_traded, twse_idle], ingest_run_id="r-twse", default_market="TW")
+    m1 = store.read_manifest(DAY)
+    ev1 = dbs.valid_day_survivorship_evidence(m1, lineage_path=tmp_path / "lineage" / f"date={DAY}.json")
+    assert ev1 is not None and ev1["content_digest"] == m1["content_digest"]
+    assert ev1["captures"]["TWSE"]["status_known"] is True
+    assert ev1["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+    assert "TPEx" not in ev1["captures"]
+    assert store.has_fresh_survivorship_evidence(DAY) is True
+
+    # 2. Completion (complete_day_values): updates digest and keeps survivorship_evidence bound to the new digest
+    out_comp = store.complete_day_values(DAY, [{
+        "market": "TW", "symbol": "2330", "trade_date": DAY,
+        "open": None, "high": None, "low": None, "close": 10.0,
+        "volume": 100.0, "traded_value": 1000.0,
+        "available_time": datetime(2026, 11, 13, 6, 40, tzinfo=timezone.utc),
+    }])
+    assert out_comp["written"] is True
+    m2 = store.read_manifest(DAY)
+    assert m2["content_digest"] != m1["content_digest"]
+    ev2 = dbs.valid_day_survivorship_evidence(m2)
+    assert ev2 is not None and ev2["content_digest"] == m2["content_digest"]
+    assert ev2["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+
+    # 3. Venue capture repair (repair_venue_captures): adds TPEx traded + not_traded and updates summary
+    tpex_traded = _real_record("6488", "TPEx", status="traded")
+    tpex_idle = _real_record("1788", "TPEx", status="not_traded")
+    tpex_idle.metadata["close"] = None
+    tpex_rows, _, _ = store.extract_rows([tpex_traded, tpex_idle], ingest_run_id="r-tpex", default_market="TW")
+    out_rep = store.repair_venue_captures(DAY, tpex_rows, ingest_run_id="r-tpex")
+    assert out_rep["written"] is True
+    m3 = store.read_manifest(DAY)
+    ev3 = dbs.valid_day_survivorship_evidence(m3)
+    assert ev3 is not None and ev3["content_digest"] == m3["content_digest"]
+    assert ev3["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+    assert ev3["captures"]["TPEx"]["non_traded"] == ["1788.TPEx"]
+
+    # 4. Retention row removal (remove_rows): removing 2314 updates non_traded cleanly
+    out_rm = store.remove_rows(DAY, lambda r: r["symbol"] == "2314")
+    assert out_rm["removed"] == 1
+    m4 = store.read_manifest(DAY)
+    ev4 = dbs.valid_day_survivorship_evidence(m4)
+    assert ev4 is not None and ev4["content_digest"] == m4["content_digest"]
+    assert ev4["captures"]["TWSE"]["non_traded"] == []
+    assert ev4["captures"]["TPEx"]["non_traded"] == ["1788.TPEx"]
+
+    # 5. Stale bound digest is refused (fail closed)
+    stale = dict(m4)
+    stale["content_digest"] = "stale-different-digest"
+    assert dbs.valid_day_survivorship_evidence(stale) is None
+
+    # 6. summarize_day_survivorship backfills a manifest lacking survivorship_evidence without changing generation/digest
+    mp = tmp_path / "daily_bars" / "_manifest" / f"date={DAY}.json"
+    stripped = dict(m4)
+    stripped.pop("survivorship_evidence")
+    mp.write_text(json.dumps(stripped), encoding="utf-8")
+    assert store.has_fresh_survivorship_evidence(DAY) is False
+    res_sum = store.summarize_day_survivorship(DAY)
+    assert res_sum["written"] is True and res_sum["summary_bytes"] > 0
+    m5 = store.read_manifest(DAY)
+    assert m5["generation"] == m4["generation"] and m5["content_digest"] == m4["content_digest"]
+    assert dbs.valid_day_survivorship_evidence(m5)["captures"] == ev4["captures"]
+    assert store.summarize_day_survivorship(DAY)["written"] is False  # idempotent second call

@@ -3400,6 +3400,9 @@ jobs:
           PANTHEON_DEV_ARTIFACT_CANDIDATE_ACTIONS_ARTIFACT_SHA256: ${{ needs.deploy-dev.outputs.artifact_candidate_digest }}
           PANTHEON_DEV_ARTIFACT_OPERATION: verify
           PANTHEON_DEV_ARTIFACT_TARGET: final
+          # Opt-in roundtrip only: this explicit flag (not scope, which prepare rewrites) makes the driver seal the steady expectation.
+          PANTHEON_DEV_ARTIFACT_SCOPE: auto
+          PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY: ${{ inputs.run_exact_artifact_roundtrip && 'true' || 'false' }}
           GITHUB_TOKEN: ${{ github.token }}
           REMOTE_USER: ${{ vars.NONPROD_REMOTE_USER }}
           DEV_VM: ${{ vars.DEV_VM || 'pantheon-dev-deploy' }}
@@ -4838,9 +4841,80 @@ jobs:
           }
           with open(sys.argv[1], "w", encoding="utf-8") as handle:
               json.dump(record, handle, indent=2, sort_keys=True)
+          # The exact served manifest feeds the formal verdict step; it is never refetched.
+          with open(os.path.join(os.path.dirname(sys.argv[1]), "served-manifest.json"), "w", encoding="utf-8") as handle:
+              json.dump(manifest, handle, sort_keys=True)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"backend_sha={backend}\n")
               out.write(f"frontend_sha={frontend}\n")
+          PY
+
+      # Deployment identity (completed release workflow + FE admission) is not
+      # acceptance. Before any lease, stimulus or phase action the exact served
+      # pair must carry its passed formal verdict from the manifest's controller
+      # run and attempt, read only through the read-only Actions API. E_close
+      # (safe cleanup) never claims the pair, so it proceeds without the binding.
+      - name: Require formal acceptance verdict for the served pair
+        id: formal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          python3 - "${{ steps.validate.outputs.evidence_dir }}" <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          sys.dont_write_bytecode = True
+          authority_rel = pathlib.Path("tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py")
+          repo_root = pathlib.Path(os.environ.get("GITHUB_WORKSPACE") or ".").resolve()
+          if not (repo_root / authority_rel).is_file():
+              raise SystemExit(f"shared hosted all-12 qualification authority not found at {repo_root / authority_rel}")
+          sys.path.insert(0, str(repo_root))
+          from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority
+
+          evidence = pathlib.Path(sys.argv[1])
+          identity_path = evidence / "accepted-identity.json"
+          repository = os.environ["GITHUB_REPOSITORY"]
+
+          def gh(path, binary=False):
+              done = subprocess.run(["gh", "api", path], check=False, capture_output=True, timeout=120)
+              if done.returncode != 0:
+                  raise authority.StimulusProofError(
+                      f"formal acceptance verdict: read-only Actions read of {path} failed: {done.stderr.decode('utf-8', 'replace')[:200]}"
+                  )
+              return done.stdout if binary else json.loads(done.stdout.decode("utf-8"))
+
+          try:
+              manifest = json.loads((evidence / "served-manifest.json").read_text(encoding="utf-8"))
+              identity = json.loads(identity_path.read_text(encoding="utf-8"))
+              pair = authority.parse_accepted_pair(identity, label="current accepted-identity.json")
+              run_id = authority.formal_controller_run_id(manifest)
+              run = gh(f"repos/{repository}/actions/runs/{run_id}")
+              artifacts = gh(f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100")
+              name = f"{authority.FORMAL_VERDICT_ARTIFACT_PREFIX}{run_id}-{run.get('run_attempt')}"
+              hits = [a for a in artifacts.get("artifacts", []) if isinstance(a, dict) and a.get("name") == name]
+              verdict = None
+              if len(hits) == 1 and isinstance(hits[0].get("id"), int) and hits[0].get("expired") is False:
+                  verdict = authority.read_formal_verdict_from_artifact_zip(
+                      gh(f"repos/{repository}/actions/artifacts/{hits[0]['id']}/zip", binary=True)
+                  )
+              formal = authority.verify_formal_acceptance_verdict(
+                  manifest=manifest, run=run, artifacts=artifacts, verdict=verdict,
+                  repository=repository,
+                  accepted_backend_sha=pair["accepted_backend_sha"],
+                  accepted_frontend_sha=pair["accepted_frontend_sha"],
+              )
+          except (authority.StimulusProofError, OSError, ValueError, subprocess.SubprocessError) as exc:
+              if os.environ.get("CHAIN_PHASE") == "E_close":
+                  print(f"::warning::formal acceptance not verified; E_close proceeds as cleanup only: {exc}")
+                  raise SystemExit(0)
+              raise SystemExit(f"::error::{exc}")
+          identity["formal_acceptance"] = formal
+          identity_path.write_text(json.dumps(identity, indent=2, sort_keys=True), encoding="utf-8")
+          print(f"formal acceptance verified: run {formal['run_id']} attempt {formal['run_attempt']}")
           PY
 
       # The prior receipt is a lookup hint only; owners remain the truth.
@@ -4931,6 +5005,15 @@ jobs:
                   raise SystemExit(
                       f"prior receipt FE/BFF pair ({prior_be}, {prior_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
                   )
+              try:
+                  cur_formal = authority.parse_formal_acceptance(
+                      json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")), label="current accepted-identity.json"
+                  )
+                  prior_formal = authority.parse_formal_acceptance(prior_id_data, label="prior accepted-identity.json")
+              except authority.StimulusProofError as exc:
+                  raise SystemExit(f"prior segment formal admission cannot be verified: {exc}") from exc
+              if authority._formal_identity_key(cur_formal) != authority._formal_identity_key(prior_formal):
+                  raise SystemExit("prior segment formal admission differs from the current formal admission")
               raw_phases = hosted.get("phases")
               if raw_phases is not None and not isinstance(raw_phases, dict):
                   raise SystemExit("prior receipt hosted.phases must be a JSON object")

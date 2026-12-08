@@ -108,11 +108,11 @@ def action_system(system, tmp_path, monkeypatch):
                         and ("owner" not in query or r["owner"] == query["owner"][0])
                         and ("subject_ref" not in query or r.get("_unfiltered")
                              or r["meeting_action"].get("subject_ref") == query["subject_ref"][0])]
-                anchor = query.get("page_token", [""])[0]
+                anchor = bytes.fromhex(query.get("page_token", [""])[0]).decode()  # opaque owner cursor
                 rows = [r for r in rows if r["ticket_id"] > anchor]
                 size = int(query["page_size"][0])
                 self.reply(200, {"data": rows[:size], "page_info": {
-                    "next_page_token": rows[size-1]["ticket_id"] if len(rows) > size else None}})
+                    "next_page_token": rows[size-1]["ticket_id"].encode().hex() if len(rows) > size else None}})
             elif url.path.startswith("/api/research/notes/"):
                 if state["notes_outage"]:
                     self.reply(503, {})
@@ -1143,6 +1143,63 @@ def test_real_three_persona_gated_data_shape_executes_note_and_restricts_unavail
     third = controller.consume_run(persona, "job-1", run(3))
     assert third["persona_cycle"]["decisions"][0]["status"] == "unavailable"
     assert third["persona_cycle"]["decisions"][0]["reason"] == "deliverable_data_not_accessible"
+
+
+def test_personal_result_scope_is_not_starved_by_full_pool_page(action_system, monkeypatch):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    rows = []
+    for n in range(1, 7):
+        t = ticket(n, owner=pid, assignee_kind="persona", subject_ref=f"pool:{pid}", action_state="accepted")
+        rows.append((t, f"note-pool-{n}"))
+    personal = ticket(9, owner=pid, assignee_kind="persona", subject_ref=f"persona:{pid}",
+                      meeting_type="MT-2", action_state="accepted")
+    rows.append((personal, "note-personal-9"))
+    research["tickets"], research["notes"] = {}, {}
+    for t, nid in rows:
+        digest_value = "digest-" + nid
+        t["review_decision"] = {"decision": "accept", "reason": "ok", "review_source": "mtg-x"}
+        t["evidence_refs"] = [{"kind": "research_note", "artifact_id": nid, "checksum": digest_value}]
+        research["tickets"][t["ticket_id"]] = t
+        research["notes"][nid] = {"note_id": nid, "title": nid, "body": nid,
+                                  "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": t["ticket_id"],
+                                                       "actor_id": "persona-pool-cycle"},
+                                  "_meeting_digest": digest_value}
+    monkeypatch.setattr(controller.owners, "_action_evidence",
+                        lambda p_, ref, *a, **k: {"kind": ref["kind"], "artifact_id": ref["artifact_id"],
+                                                  "checksum": ref["checksum"], "excerpt": "x"})
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    ids = [r["ticket_id"] for r in observed["verified_results"]]
+    assert not observed["unavailable"], observed["unavailable"]
+    assert len(ids) == 4 and personal["ticket_id"] in ids
+    assert observed["pending_pages"]["verified_results"] is True
+    assert observed["cursors"].get("verified_results")
+
+
+def test_pool_topup_exhaustion_clears_pending_pages_when_personal_empty(action_system, monkeypatch):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    research["tickets"], research["notes"] = {}, {}
+    for n in range(1, 5):
+        t = ticket(n, owner=pid, assignee_kind="persona", subject_ref=f"pool:{pid}", action_state="accepted")
+        nid = f"note-pool-{n}"
+        digest_value = "digest-" + nid
+        t["review_decision"] = {"decision": "accept", "reason": "ok", "review_source": "mtg-x"}
+        t["evidence_refs"] = [{"kind": "research_note", "artifact_id": nid, "checksum": digest_value}]
+        research["tickets"][t["ticket_id"]] = t
+        research["notes"][nid] = {"note_id": nid, "title": nid, "body": nid,
+                                  "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": t["ticket_id"],
+                                                       "actor_id": "persona-pool-cycle"},
+                                  "_meeting_digest": digest_value}
+    monkeypatch.setattr(controller.owners, "_action_evidence",
+                        lambda p_, ref, *a, **k: {"kind": ref["kind"], "artifact_id": ref["artifact_id"],
+                                                  "checksum": ref["checksum"], "excerpt": "x"})
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert len(observed["verified_results"]) == 4
+    assert observed["pending_pages"]["verified_results"] is False
+    assert observed["cursors"].get("verified_results") is None
 
 
 def test_mt1_pool_series_human_and_persona_results_reach_decide_with_zero_semantic_hits(action_system, monkeypatch):
@@ -2397,3 +2454,212 @@ def test_live_telemetry_returned_and_verified_shapes_end_to_end_cycle_and_oversi
     assert refused["persona_cycle"]["failure_reason"] == "turn_input_budget_exceeded"
     assert refused["persona_cycle"]["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
     assert gateway["turns"] == turns_before
+
+
+def test_long_research_note_preserves_2161_bytes_and_marks_truncation_with_continuation(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    # 1) 2,161-byte diagnostic note (like Chengchuan 11/24 note) fits in full without silent 800-byte cut.
+    tail_marker = "TAIL: 5 observations vs 20 trading days; matching evaluation not found."
+    body_2161 = ("A" * (2161 - len(tail_marker.encode("utf-8")))) + tail_marker
+    assert len(body_2161.encode("utf-8")) == 2161
+    t_mid = ticket(51, owner=pid, assignee_kind="persona", subject_ref=f"persona:{pid}",
+                   meeting_type="MT-2", action_state="submitted")
+    t_mid["revision"] = 1
+    t_mid["evidence_refs"] = [{"kind": "research_note", "artifact_id": "note-2161", "checksum": "chk-2161"}]
+    research["tickets"][t_mid["ticket_id"]] = t_mid
+    research["notes"]["note-2161"] = {
+        "note_id": "note-2161", "title": "Diagnostic", "body": body_2161,
+        "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": t_mid["ticket_id"], "actor_id": "persona-pool-cycle"},
+        "_meeting_digest": "chk-2161",
+    }
+    ev_2161 = controller.owners._action_evidence(persona, t_mid["evidence_refs"][0], t_mid["ticket_id"],
+                                                 allow_chair_string=False)
+    assert ev_2161["excerpt"] == body_2161
+    assert tail_marker in ev_2161["excerpt"]
+    assert "excerpt_truncated" not in ev_2161
+
+    # 2) > 4,096-byte note marks excerpt_truncated + byte offsets + continuation_hint and supports segment readback.
+    end_marker = "END_MARKER_VERIFIED_CONTINUATION"
+    body_long = ("診" * 1600) + end_marker  # 4800 + 32 = 4832 UTF-8 bytes
+    t_long = ticket(52, owner=pid, assignee_kind="persona", subject_ref=f"persona:{pid}",
+                    meeting_type="MT-2", action_state="submitted")
+    t_long["revision"] = 2
+    t_long["evidence_refs"] = [{"kind": "research_note", "artifact_id": "note-long", "checksum": "chk-long"}]
+    research["tickets"][t_long["ticket_id"]] = t_long
+    research["notes"]["note-long"] = {
+        "note_id": "note-long", "title": "Long diagnostic", "body": body_long,
+        "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": t_long["ticket_id"], "actor_id": "persona-pool-cycle"},
+        "_meeting_digest": "chk-long",
+    }
+    first_slice = controller.owners._action_evidence(persona, t_long["evidence_refs"][0], t_long["ticket_id"],
+                                                     allow_chair_string=False)
+    assert first_slice["excerpt_truncated"] is True
+    assert first_slice["excerpt_original_bytes"] == len(body_long.encode("utf-8"))
+    assert first_slice["excerpt_offset_bytes"] == 0
+    assert first_slice["excerpt_kept_bytes"] == len(first_slice["excerpt"].encode("utf-8"))
+    hint = first_slice["continuation_hint"]
+    assert hint["ticket_id"] == t_long["ticket_id"] and hint["checksum"] == "chk-long"
+    assert hint["next_offset_bytes"] == first_slice["excerpt_kept_bytes"]
+    assert hint["remaining_bytes"] == len(body_long.encode("utf-8")) - hint["next_offset_bytes"]
+
+    # Named continuation segment readback retrieves the exact remainder and verifies revision + checksum.
+    tail_slice = controller.owners.read_action_evidence_segment(
+        persona, t_long["ticket_id"], t_long["evidence_refs"][0],
+        expected_revision=2, offset_bytes=hint["next_offset_bytes"],
+    )
+    assert end_marker in tail_slice["excerpt"]
+    assert first_slice["excerpt"] + tail_slice["excerpt"] == body_long
+    assert tail_slice["continuation_hint"]["remaining_bytes"] == 0
+    with pytest.raises(ValueError, match="ticket_revision_mismatch"):
+        controller.owners.read_action_evidence_segment(
+            persona, t_long["ticket_id"], t_long["evidence_refs"][0],
+            expected_revision=1, offset_bytes=hint["next_offset_bytes"],
+        )
+
+    # Unbound same-tenant research_artifact or unattached research_note MUST be rejected fail-closed.
+    research["artifacts"]["art-unbound-same-tenant"] = {
+        "artifact_id": "art-unbound-same-tenant",
+        "tenant_id": "tenant-a",
+        "title": "Unbound Artifact",
+        "summary": "Sensitive same-tenant artifact not attached to t_long.",
+        "checksum": "chk-unbound",
+    }
+    with pytest.raises(ValueError, match="evidence_not_attached_to_ticket"):
+        controller.owners.read_action_evidence_segment(
+            persona,
+            t_long["ticket_id"],
+            {"kind": "research_artifact", "artifact_id": "art-unbound-same-tenant", "checksum": "chk-unbound"},
+            expected_revision=2,
+            offset_bytes=0,
+        )
+    with pytest.raises(ValueError, match="evidence_not_attached_to_ticket"):
+        controller.owners.read_action_evidence_segment(
+            persona,
+            t_long["ticket_id"],
+            {"kind": "research_note", "artifact_id": "note-2161", "checksum": "chk-2161"},
+            expected_revision=2,
+            offset_bytes=0,
+        )
+
+
+def test_observe_meeting_actions_batch_reads_failed_chair_reviews_into_observe_and_case_file(action_system, monkeypatch, tmp_path):
+    from services.consultation.client import ConsultationServiceClient
+    from services.consultation.store import ConsultationStore
+    from services.persona.persona_cycle_controller import _action_case_file, _project_case_file_for_prompt
+
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    t_failed = ticket(61, owner=pid, assignee_kind="persona", subject_ref=f"pool:{pid}",
+                      meeting_type="MT-1", action_state="submitted")
+    t_failed["revision"] = 1
+    t_first = ticket(62, owner=pid, assignee_kind="persona", subject_ref=f"pool:{pid}",
+                     meeting_type="MT-1", action_state="submitted")
+    t_first["revision"] = 1
+    t_acc = ticket(63, owner=pid, assignee_kind="persona", subject_ref=f"pool:{pid}",
+                   meeting_type="MT-1", action_state="accepted")
+    t_acc["revision"] = 1
+    t_acc["review_decision"] = {"decision": "accept", "reason": "ok", "review_source": "mtg-acc"}
+    research["tickets"], research["notes"] = {}, {}
+    for t in (t_failed, t_first, t_acc):
+        nid = "note-" + t["ticket_id"]
+        t["evidence_refs"] = [{"kind": "research_note", "artifact_id": nid, "checksum": "chk-" + nid}]
+        research["tickets"][t["ticket_id"]] = t
+        research["notes"][nid] = {
+            "note_id": nid, "title": nid, "body": "Concrete diagnostic evidence for " + nid,
+            "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": t["ticket_id"], "actor_id": "persona-pool-cycle"},
+            "_meeting_digest": "chk-" + nid,
+        }
+
+    # Back lookup with a REAL ConsultationStore so the exact production schema
+    # (reviewing_meeting_id, reviewing_meeting_href, reviewed_at, and NO meeting_type/subject_ref)
+    # is exercised end-to-end.
+    real_consult_store = ConsultationStore(tmp_path / "consult_store")
+    real_consult_store.put_meeting({
+        "meeting_id": "mtg-59471efd53feb455",
+        "tenant_id": persona["tenant_id"],
+        "status": "closed",
+        "closed_at": "2026-12-02T10:15:00Z",
+        "created_at": "2026-12-02T10:10:00Z",
+        "meeting_series": {"meeting_type": "MT-1", "subject_ref": f"pool:{pid}"},
+        "prior_actions": [{
+            "action_id": t_failed["ticket_id"],
+            "ticket_id": t_failed["ticket_id"],
+            "meeting_id": t_failed["meeting_action"]["meeting_id"],
+            "tenant_id": persona["tenant_id"],
+            "meeting_type": "MT-1",
+            "subject_ref": f"pool:{pid}",
+            "state": "submitted",
+            "revision": 1,
+        }],
+        "synthesis": {
+            "action_reviews": [],
+            "rejected_actions": [{
+                "action_id": t_failed["ticket_id"],
+                "reason": "invalid_review_criterion_or_evidence",
+                "detail": "criterion_changed",
+            }],
+        },
+    })
+
+    calls = []
+
+    def real_store_lookup(self, items, **kw):
+        calls.append(list(items))
+        matches = real_consult_store.lookup_failed_chair_reviews(
+            tenant_id=persona["tenant_id"],
+            queries=items,
+        )
+        # Verify real ConsultationStore output omits meeting_type and subject_ref.
+        assert matches and "meeting_type" not in matches[0] and "subject_ref" not in matches[0]
+        return {
+            "status": "ok",
+            "checked_count": len(items),
+            "items": matches,
+        }
+
+    controller.owners.env["PANTHEON_CONSULTATION_API_URL"] = "http://consult.test"
+    controller.owners.env["CONSULTATION_SERVICE_TOKEN"] = "consult-tok"
+    monkeypatch.setattr(ConsultationServiceClient, "lookup_failed_chair_reviews", real_store_lookup)
+
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert len(calls) == 1
+    assert {q["action_id"] for q in calls[0]} == {t_failed["ticket_id"], t_first["ticket_id"]}
+    assert t_acc["ticket_id"] not in {q["action_id"] for q in calls[0]}
+    assert observed["chair_review_readback"]["status"] == "ok"
+    assert observed["chair_review_readback"]["matched_count"] == 1
+    by_id = {r["ticket_id"]: r for r in observed["verified_results"]}
+    failed_ref = by_id[t_failed["ticket_id"]]["last_failed_chair_review"]
+    assert failed_ref["detail"] == "criterion_changed"
+    assert failed_ref["reviewing_meeting_id"] == "mtg-59471efd53feb455"
+    assert failed_ref["reviewing_meeting_href"] == f"/management/meetings/mtg-59471efd53feb455?action={t_failed['ticket_id']}"
+    assert failed_ref["reviewed_at"] == "2026-12-02T10:15:00Z"
+    assert "last_failed_chair_review" not in by_id[t_first["ticket_id"]]
+    assert "last_failed_chair_review" not in by_id[t_acc["ticket_id"]]
+
+    # CaseFile includes all real ConsultationStore fields and prompt projection compacts via observe_ref.
+    base_case = {"groups": {"facts": {"status": "empty", "items": [], "truncated": False, "unavailable": []}}, "budgets": {}}
+    observe_bundle = {"meeting_actions": observed}
+    case = _action_case_file(base_case, observe_bundle)
+    cf_item = next(i for i in case["groups"]["facts"]["items"] if i["source_id"] == t_failed["ticket_id"])
+    cf_failed = cf_item["subject_fields"]["last_failed_chair_review"]
+    assert cf_failed["detail"] == "criterion_changed"
+    assert cf_failed["reviewing_meeting_id"] == "mtg-59471efd53feb455"
+    assert cf_failed["reviewing_meeting_href"] == f"/management/meetings/mtg-59471efd53feb455?action={t_failed['ticket_id']}"
+    assert cf_failed["reviewed_at"] == "2026-12-02T10:15:00Z"
+    assert "prior_chair_review_failed:criterion_changed@mtg-59471efd53feb455" in cf_item["excerpt"]
+    projected = _project_case_file_for_prompt(case, observe_bundle)
+    proj_item = next(i for i in projected["groups"]["facts"]["items"] if i["source_id"] == t_failed["ticket_id"])
+    assert proj_item["subject_fields"]["observe_ref"] == (
+        f"Observe.meeting_actions.verified_results[ticket_id={t_failed['ticket_id']}]"
+    )
+
+    # Consultation outage stays fail-soft: Research results and notes remain intact.
+    monkeypatch.setattr(ConsultationServiceClient, "lookup_failed_chair_reviews",
+                        lambda self, items, **kw: (_ for _ in ()).throw(RuntimeError("consult_down")))
+    degraded = controller.owners.observe_meeting_actions(persona, {})
+    assert not degraded["unavailable"]
+    assert degraded["chair_review_readback"]["status"] == "unavailable"
+    assert len(degraded["verified_results"]) == 3

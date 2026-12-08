@@ -221,6 +221,7 @@ _CMD_TO_ACTION_ID = {
     "RejectEvolutionProgram": "reject_program",
     "StopEvolutionProgram": "stop",
     "FreezeEvolutionGeneration": "freeze_generation",
+    "UnfreezeEvolutionGeneration": "unfreeze_generation",
     "PromoteEvolutionCandidatePaper": "promote_candidate_paper",
     "PromoteEvolutionCandidateLive": "promote_candidate_live",
 }
@@ -248,6 +249,7 @@ class EvolutionCommandAdapter(DomainCommandAdapter):
         "RejectEvolutionProgram",
         "StopEvolutionProgram",
         "FreezeEvolutionGeneration",
+        "UnfreezeEvolutionGeneration",
         "PromoteEvolutionCandidatePaper",
         "PromoteEvolutionCandidateLive",
         "ApproveEvolutionDecision",
