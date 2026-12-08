@@ -15,7 +15,7 @@
  * authority.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 
@@ -194,7 +194,30 @@ export interface MarketDataHostContext {
 
 export interface MarketDataMcpDeps {
   fetchImpl?: MarketFetchLike;
-  toolCallIdFactory?: () => string;
+}
+
+/** Per-request host binding key inside JSON-RPC ``params._meta`` (set by the host hook, never by the model). */
+export const MARKET_DATA_HOST_META_KEY = "pantheon.dev/host";
+
+export interface MarketDataHostContextWithCall extends MarketDataHostContext {
+  /** The tool_call_id the host's before_tool_call hook already authorized at the broker. */
+  toolCallId: string;
+}
+
+function marketHostContextFromRequestMeta(params: Json): MarketDataHostContextWithCall {
+  const meta = params["_meta"];
+  const host =
+    meta && typeof meta === "object" && !Array.isArray(meta)
+      ? ((meta as Json)[MARKET_DATA_HOST_META_KEY] as unknown)
+      : undefined;
+  const h = host && typeof host === "object" && !Array.isArray(host) ? (host as Json) : {};
+  const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  return {
+    agentId: text(h["agentId"]),
+    sessionKey: text(h["sessionKey"]),
+    runId: text(h["runId"]),
+    toolCallId: text(h["toolCallId"]),
+  };
 }
 
 export interface JsonRpcRequest {
@@ -239,18 +262,13 @@ export function findForbiddenMarketParamKey(args: Json): string | null {
 
 export function createMarketDataMcpServer(
   config: MarketDataMcpConfig,
-  hostContext: MarketDataHostContext,
   deps: MarketDataMcpDeps = {},
 ) {
   const doFetch: MarketFetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<MarketFetchLike>);
-  const nextCallId = deps.toolCallIdFactory ?? (() => `mcp-mkt-${randomUUID()}`);
   const brokerUrl = (config.brokerUrl ?? "").trim().replace(/\/+$/, "");
   const brokerToken = (config.brokerToken ?? "").trim();
   const authorizeTimeoutMs = config.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS;
   const callTimeoutMs = config.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
-  const agentId = (hostContext.agentId ?? "").trim();
-  const sessionKey = (hostContext.sessionKey ?? "").trim();
-  const runId = (hostContext.runId ?? "").trim();
 
   async function postBroker(path: "authorize" | "call", body: Json, timeoutMs: number): Promise<{ status: number; body: Json }> {
     const response = await doFetch(`${brokerUrl}/${path}`, {
@@ -427,17 +445,6 @@ export function createMarketDataMcpServer(
           }),
         };
       }
-      if (!brokerUrl || !brokerToken || !agentId || !sessionKey || !runId) {
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: makeToolErrorResult({
-            error: "refused",
-            reason: "missing_host_identity",
-            message: "host-authenticated broker config and session identity (agentId, sessionKey, runId) are required",
-          }),
-        };
-      }
       const rawArgs = params["arguments"] === undefined ? {} : params["arguments"];
       if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
         return {
@@ -464,32 +471,22 @@ export function createMarketDataMcpServer(
         };
       }
 
-      const toolCallId = nextCallId();
+      // Identity is per turn (host hook binds it into this request's _meta), never fixed at server start.
+      const { agentId, sessionKey, runId, toolCallId } = marketHostContextFromRequestMeta(params);
+      if (!brokerUrl || !brokerToken || !agentId || !sessionKey || !runId || !toolCallId) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: makeToolErrorResult({
+            error: "refused",
+            reason: "missing_host_identity",
+            message:
+              "host-authenticated broker config and per-turn identity (agentId, sessionKey, runId, authorized toolCallId) are required in params._meta",
+          }),
+        };
+      }
       try {
-        const authRes = await postBroker(
-          "authorize",
-          {
-            tool: TOOL_MARKET_DATA_SNAPSHOT,
-            params: args,
-            agent_id: agentId,
-            session_key: sessionKey,
-            run_id: runId,
-            tool_call_id: toolCallId,
-          },
-          authorizeTimeoutMs,
-        );
-        if (authRes.status !== 200 || authRes.body["allowed"] !== true) {
-          return {
-            jsonrpc: "2.0",
-            id,
-            result: makeToolErrorResult({
-              error: String(authRes.body["error"] ?? "refused"),
-              reason: String(authRes.body["reason"] ?? `http_${authRes.status}`),
-              message: String(authRes.body["message"] ?? ""),
-            }),
-          };
-        }
-
+        // No self-authorization: /call consumes the authorization recorded by the host's hook for toolCallId.
         const callRes = await postBroker(
           "call",
           {

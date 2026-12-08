@@ -6495,6 +6495,69 @@ def test_p1b_broker_child_session_revocation_kill_switch_and_version_pin(tmp_pat
     assert child_after_restart.status_code == 403 and child_after_restart.body["reason"] == "capability_access_revoked"
 
 
+
+def _node_host_bind(broker, bearer, agent_id, session_key, run_id, requests_list):
+    """Act as the OpenClaw host hook for a Node MCP stdio run (R2: facades never self-authorize).
+
+    For every tools/call: authorize the tool_call_id at the broker (what before_tool_call does), then bind the
+    per-turn identity into params._meta. Returns (requests, failures) where failures maps request id -> the
+    broker's authorization refusal (used to replace the facade's call_not_authorized_by_hook for that id).
+    """
+    bound, failures = [], {}
+    for req in requests_list:
+        if req.get("method") != "tools/call":
+            bound.append(req)
+            continue
+        params = dict(req.get("params") or {})
+        tool_call_id = f"host-{agent_id}-{run_id}-{req.get('id')}"
+        auth = broker.handle(
+            authorization=bearer,
+            authorize_only=True,
+            body={
+                "tool": params.get("name"),
+                "agent_id": agent_id,
+                "session_key": session_key,
+                "run_id": run_id,
+                "tool_call_id": tool_call_id,
+                "params": params.get("arguments") or {},
+            },
+        )
+        if auth.status_code != 200:
+            failures[req.get("id")] = auth
+        params["_meta"] = {
+            "pantheon.dev/host": {
+                "agentId": agent_id,
+                "sessionKey": session_key,
+                "runId": run_id,
+                "toolCallId": tool_call_id,
+            }
+        }
+        bound.append({**req, "params": params})
+    return bound, failures
+
+
+def _node_apply_auth_failures(responses, failures):
+    out = []
+    for resp in responses:
+        failure = failures.get(resp.get("id"))
+        result = resp.get("result") or {}
+        sc = result.get("structuredContent") or {}
+        if failure is not None and sc.get("reason") == "call_not_authorized_by_hook":
+            body = dict(failure.body)
+            err = {
+                "error": body.get("error", "refused"),
+                "status_code": failure.status_code,
+                "reason": body.get("reason", f"http_{failure.status_code}"),
+                "message": body.get("message", ""),
+            }
+            resp = {
+                **resp,
+                "result": {"content": [{"type": "text", "text": json.dumps(err)}], "structuredContent": err, "isError": True},
+            }
+        out.append(resp)
+    return out
+
+
 def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials(tmp_path, monkeypatch):
     """P2A-01..05 full service-bound E2E: real DailyBarsStore Parquet + real governed_market_dataset +
     real SQLite PersonaToolBroker over real HTTP + real compiled Node.js MCP JSON-RPC 2.0 stdio server."""
@@ -6768,11 +6831,11 @@ def test_p2a_market_data_mcp_real_http_node_e2e_replay_cross_persona_and_denials
         script = f"""
 import {{ createMarketDataMcpServer, serveMarketDataMcpStdio }} from {json.dumps(str(mcp_js))};
 const server = createMarketDataMcpServer(
-  {{ brokerUrl: {json.dumps(broker_url)}, brokerToken: "p2a-secret-tok", enabled: {json.dumps(enabled)}, ownerApproved: {json.dumps(owner_approved)} }},
-  {{ agentId: {json.dumps(agent_id)}, sessionKey: {json.dumps(session_key)}, runId: {json.dumps(run_id)} }}
+  {{ brokerUrl: {json.dumps(broker_url)}, brokerToken: "p2a-secret-tok", enabled: {json.dumps(enabled)}, ownerApproved: {json.dumps(owner_approved)} }}
 );
 await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
 """
+        requests_list, failures = _node_host_bind(broker, "Bearer p2a-secret-tok", agent_id, session_key, run_id, requests_list)
         stdin_payload = "\n".join(json.dumps(r) for r in requests_list) + "\n"
         proc = subprocess.run(
             [node_bin, "--input-type=module", "-e", script],
@@ -6782,7 +6845,7 @@ await serveMarketDataMcpStdio(process.stdin, process.stdout, server);
             timeout=20,
             check=True,
         )
-        return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        return _node_apply_auth_failures([json.loads(line) for line in proc.stdout.splitlines() if line.strip()], failures)
 
     try:
         # Register runs for Alpha, Beta, Unapproved, EvilTenant, and Alpha's Consultation/panel run.
@@ -10295,11 +10358,11 @@ const server = createResearchAuthorityMcpServer(
     pricingEnabled: {json.dumps(pricing_enabled)},
     ownerApproved: {json.dumps(owner_approved)},
     openclawRunnerPin: "openclaw-2026.7.1",
-  }},
-  {{ agentId: {json.dumps(agent_id)}, sessionKey: {json.dumps(session_key)}, runId: {json.dumps(run_id)} }}
+  }}
 );
 await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
 """
+        requests_list, failures = _node_host_bind(broker, "Bearer tdb-e2e-secret", agent_id, session_key, run_id, requests_list)
         stdin_payload = "\n".join(json.dumps(r) for r in requests_list) + "\n"
         proc = subprocess.run(
             [node_bin, "--input-type=module", "-e", script],
@@ -10309,7 +10372,7 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
             timeout=60,
             check=True,
         )
-        return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        return _node_apply_auth_failures([json.loads(line) for line in proc.stdout.splitlines() if line.strip()], failures)
 
     def _approved_spec(strategy_id: str, tenant_id: str, persona_id: str, symbols: list[str], dataset_ref: str, dec_id: str) -> tuple[dict, str]:
         spec = {
@@ -10845,7 +10908,8 @@ await serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
         )
         assert panel_resps[0]["result"]["isError"] is True
         assert panel_resps[0]["result"]["structuredContent"]["reason"] == "tool_not_allowed_for_purpose"
-        assert broker.run_record(beta_reg["run_ref"])["calls"][0]["outcome"] == "ok"
+        # (the host-hook stand-in authorizes every request of a batch up front, so refusals can precede the ok call)
+        assert any(c["outcome"] == "ok" for c in broker.run_record(beta_reg["run_ref"])["calls"])
     finally:
         httpd.shutdown()
         httpd.server_close()

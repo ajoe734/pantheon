@@ -1000,8 +1000,10 @@ export function createPlugin(deps: PluginDeps = {}) {
                   reason === "market_data_connector_disabled" ||
                   reason === "research_worker_connector_disabled" ||
                   reason === "research_backtest_connector_disabled" ||
-                  reason === "quantlib_pricing_connector_disabled" ||
-                  reason === "activation_deferred";
+                  reason === "quantlib_pricing_connector_disabled";
+                // NOT evicting on activation_deferred / stub_worker_forbidden / forbidden_capability /
+                // invalid_parameters: those refuse one call's parameters (e.g. worker=qlib), not the grant, and
+                // evicting would block every later valid call locally.
                 if (SINGLE_TOOL_DENIAL_REASONS.has(reason) && (known || tool === "read") && (evictsToolFromCache || tool === "read")) {
                   const nextTools = known ? [...known.tools].filter((t) => t !== tool && t !== canonicalTool) : [];
                   const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];

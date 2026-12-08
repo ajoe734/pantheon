@@ -1682,6 +1682,11 @@ test("P1-B security: cold-cache and post-restart observed Persona sessions route
   assert.equal(restartedRun.calls.length, mainBefore);
 });
 
+// R2: identity is bound per turn by the host hook into JSON-RPC params._meta (never fixed at server start).
+const hostMeta = (agentId: string, sessionKey: string, runId: string, toolCallId: string) => ({
+  "pantheon.dev/host": { agentId, sessionKey, runId, toolCallId },
+});
+
 test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed gating, forged identity rejection, and stdio", async () => {
   const { PassThrough } = await import("node:stream");
   const {
@@ -1697,7 +1702,6 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
   // 1. Disabled or unapproved MCP server fails closed: tools/list returns [] and tools/call refuses.
   const unapproved = createMarketDataMcpServer(
     { brokerUrl: "http://broker.local", brokerToken: "tok", enabled: true, ownerApproved: false },
-    { agentId: "persona-alpha", sessionKey: "s1", runId: "r1" },
   );
   const unapprovedList = await unapproved.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
   assert.deepEqual((unapprovedList?.result as any).tools, []);
@@ -1714,16 +1718,11 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
   const posted: { path: string; body: any }[] = [];
   const server = createMarketDataMcpServer(
     { brokerUrl: "http://broker.local/internal/persona-tools/v1", brokerToken: "tok-p2a", enabled: true, ownerApproved: true },
-    { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openresponses-user:u1", runId: "run-p2a-1" },
     {
-      toolCallIdFactory: () => "tc-mcp-1",
-      fetchImpl: async (url, init) => {
+      fetchImpl: async (url: string, init: any) => {
         const path = url.endsWith("/authorize") ? "authorize" : "call";
         const body = JSON.parse(init.body);
         posted.push({ path, body });
-        if (path === "authorize") {
-          return { status: 200, json: async () => ({ allowed: true, allowed_tools: [...PANTHEON_TOOLS, TOOL_MARKET_DATA_SNAPSHOT] }) };
-        }
         return {
           status: 200,
           json: async () => ({
@@ -1766,7 +1765,17 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
   assert.equal((forged?.result as any).structuredContent.reason, "forged_identity_parameter");
   assert.equal(posted.length, 0);
 
-  // Valid call over stdio transport hits /authorize then /call with host-bound identity only.
+  // No per-turn host binding (no _meta) => refused locally; the server never invents or reuses an identity.
+  const noMeta = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 31,
+    method: "tools/call",
+    params: { name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, arguments: { instruments: ["2330.TW"], purpose: "test" } },
+  });
+  assert.equal((noMeta?.result as any).structuredContent.reason, "missing_host_identity");
+  assert.equal(posted.length, 0);
+
+  // Valid call over stdio transport hits ONLY /call (the hook already authorized this toolCallId).
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const lines: string[] = [];
@@ -1776,7 +1785,11 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
-      params: { name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, arguments: { instruments: ["2330.TW"], purpose: "hypothesis_a" } },
+      params: {
+        name: TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+        arguments: { instruments: ["2330.TW"], purpose: "hypothesis_a" },
+        _meta: hostMeta("persona-alpha", "agent:persona-alpha:openresponses-user:u1", "run-p2a-1", "tc-mcp-1"),
+      },
     }) + "\n",
   );
   await serveMarketDataMcpStdio(stdin, stdout, server);
@@ -1784,13 +1797,11 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
   assert.equal(stdioResp.id, 4);
   assert.equal(stdioResp.result.isError, false);
   assert.equal(stdioResp.result.structuredContent.snapshot_id, "gmd-2026-11-24-abc");
-  assert.equal(posted.length, 2);
-  assert.equal(posted[0]?.path, "authorize");
+  assert.equal(posted.length, 1);
+  assert.ok(posted.every((c) => c.path === "call"), "facade must never self-authorize");
   assert.equal(posted[0]?.body.tool, TOOL_MARKET_DATA_SNAPSHOT);
   assert.equal(posted[0]?.body.agent_id, "persona-alpha");
   assert.equal(posted[0]?.body.tool_call_id, "tc-mcp-1");
-  assert.equal(posted[1]?.path, "call");
-  assert.equal(posted[1]?.body.tool, TOOL_MARKET_DATA_SNAPSHOT);
 
   // 3. Plugin before_tool_call normalizes canonical dot alias and preserves session on single-tool source gap.
   let failKind: "none" | "source_gap" | "revoked" = "none";
@@ -1880,7 +1891,6 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
   // 1. market_data_mcp tools/describe (TDB-01 uniform handshake/list/describe/call).
   const mkt = createMarketDataMcpServer(
     { brokerUrl: "http://broker.local/internal/persona-tools/v1", brokerToken: "tok", enabled: true, ownerApproved: true },
-    { agentId: "persona-alpha", sessionKey: "s1", runId: "r1" },
   );
   const mktDesc = await mkt.handleMessage({
     jsonrpc: "2.0",
@@ -1925,16 +1935,11 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
       ownerApproved: true,
       openclawRunnerPin: "openclaw-2026.7.1",
     },
-    { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openai-user:u-tdb", runId: "run-tdb-1" },
     {
-      toolCallIdFactory: () => `tc-ra-${posted.length + 1}`,
-      fetchImpl: async (url, init) => {
+      fetchImpl: async (url: string, init: any) => {
         const path = url.endsWith("/authorize") ? "authorize" : "call";
         const body = JSON.parse(init.body);
         posted.push({ path, body });
-        if (path === "authorize") {
-          return { status: 200, json: async () => ({ allowed: true, allowed_tools: [...PANTHEON_TOOLS, TOOL_RESEARCH_BACKTEST] }) };
-        }
         const baseReceipt = {
           trace_id: "bt-trace-1",
           backtest_run_id: "vbt-run-1",
@@ -1973,6 +1978,10 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
   assert.equal(tools[0]._meta.schema_digest, RESEARCH_BACKTEST_SCHEMA_DIGEST);
   assert.equal(tools[0]._meta.underlying_oss, "vectorbt==1.1.1");
   assert.equal(tools[0]._meta.annotations_informational_only, true);
+  // R2: the backtest tool writes durable draft records, so it must not advertise read-only/idempotent.
+  assert.equal(tools[0].annotations.readOnlyHint, false);
+  assert.equal(tools[0].annotations.idempotentHint, false);
+  assert.equal(tools[0]._meta.side_effects, "draft_write");
 
   // Describe via canonical alias, deferred workers, stub workers, and forbidden capabilities.
   const descBt = await server.handleMessage({ jsonrpc: "2.0", id: 3, method: "tools/describe", params: { name: "backtest.run" } });
@@ -2037,7 +2046,11 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
       jsonrpc: "2.0",
       id: 10,
       method: "tools/call",
-      params: { name: "backtest.run", arguments: { research_mode: "formal_experiment", purpose: "validate_vbt", dataset: {} } },
+      params: {
+        name: "backtest.run",
+        arguments: { research_mode: "formal_experiment", purpose: "validate_vbt", dataset: {} },
+        _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-1"),
+      },
     }) + "\n",
   );
   await serveResearchAuthorityMcpStdio(stdin, stdout, server);
@@ -2045,12 +2058,20 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
   assert.equal(stdioResp.id, 10);
   assert.equal(stdioResp.result.isError, false);
   assert.equal(stdioResp.result.structuredContent.receipt.schema_digest, RESEARCH_BACKTEST_SCHEMA_DIGEST);
-  assert.equal(posted.length, 2);
-  assert.equal(posted[0]?.path, "authorize");
+  assert.equal(posted.length, 1);
+  assert.ok(posted.every((c) => c.path === "call"), "facade must never self-authorize");
   assert.equal(posted[0]?.body.tool, TOOL_RESEARCH_BACKTEST);
   assert.equal(posted[0]?.body.agent_id, "persona-alpha");
-  assert.equal(posted[1]?.path, "call");
-  assert.equal(posted[1]?.body.tool, TOOL_RESEARCH_BACKTEST);
+  assert.equal(posted[0]?.body.tool_call_id, "tc-ra-1");
+  // Without per-turn host binding the facade refuses locally instead of reusing a server-start identity.
+  const unbound = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 40,
+    method: "tools/call",
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+  });
+  assert.equal((unbound?.result as any).structuredContent.reason, "missing_host_identity");
+  assert.equal(posted.length, 1);
 
   // 6. Receipt schema/version/server drift and missing receipt fail closed on tools/call.
   receiptOverride = { schema_digest: "sha256:drifted" };
@@ -2058,7 +2079,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     jsonrpc: "2.0",
     id: 11,
     method: "tools/call",
-    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} }, _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-9") },
   });
   assert.equal((driftSchema?.result as any).isError, true);
   assert.equal((driftSchema?.result as any).structuredContent.reason, "schema_digest_mismatch");
@@ -2068,7 +2089,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     jsonrpc: "2.0",
     id: 12,
     method: "tools/call",
-    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} }, _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-9") },
   });
   assert.equal((driftVer?.result as any).isError, true);
   assert.equal((driftVer?.result as any).structuredContent.reason, "tool_version_mismatch");
@@ -2078,7 +2099,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     jsonrpc: "2.0",
     id: 13,
     method: "tools/call",
-    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} }, _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-9") },
   });
   assert.equal((driftSrv?.result as any).isError, true);
   assert.equal((driftSrv?.result as any).structuredContent.reason, "server_identity_mismatch");
@@ -2089,7 +2110,7 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     jsonrpc: "2.0",
     id: 14,
     method: "tools/call",
-    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} } },
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: { research_mode: "exploratory", purpose: "p", dataset: {} }, _meta: hostMeta("persona-alpha", "agent:persona-alpha:openai-user:u-tdb", "run-tdb-1", "tc-ra-9") },
   });
   assert.equal((missingRec?.result as any).isError, true);
   assert.equal((missingRec?.result as any).structuredContent.reason, "missing_owner_receipt");
@@ -2165,6 +2186,43 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
   assert.equal(readBlocked?.block, true);
   assert.match(readBlocked?.blockReason ?? "", /capability_access_revoked/);
   assert.equal(pluginRun.calls.length, callsAtRevoke);
+});
+
+test("R2: a parameter refusal (activation_deferred) never evicts a granted tool from the warm session", async () => {
+  const { TOOL_RESEARCH_BACKTEST, TOOL_RECALL } = await import("../src/index.js");
+  let refuseDeferred = false;
+  const run = harness({
+    respond: (call) => {
+      if (call.url.endsWith("/authorize") && refuseDeferred && call.body.tool === TOOL_RESEARCH_BACKTEST) {
+        return { status: 403, body: { error: "refused", reason: "activation_deferred" } };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          purpose: "daily_cycle",
+          allowed_tools: [...PANTHEON_TOOLS, TOOL_RESEARCH_BACKTEST],
+          allowed_native_tools: ["tool_search"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+  assert.equal(await run.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-r2-0" }, HOOK_CTX), undefined);
+  assert.equal(
+    await run.hook({ toolName: TOOL_RESEARCH_BACKTEST, params: { worker: "vectorbt" }, toolCallId: "tc-r2-1" }, HOOK_CTX),
+    undefined,
+  );
+  refuseDeferred = true;
+  const refused = await run.hook({ toolName: TOOL_RESEARCH_BACKTEST, params: { worker: "qlib" }, toolCallId: "tc-r2-2" }, HOOK_CTX);
+  assert.equal(refused?.block, true);
+  assert.match(refused?.blockReason ?? "", /activation_deferred/);
+  // The refusal was about that call's parameters: a later valid call is still allowed (tool not evicted).
+  refuseDeferred = false;
+  assert.equal(
+    await run.hook({ toolName: TOOL_RESEARCH_BACKTEST, params: { worker: "vectorbt" }, toolCallId: "tc-r2-3" }, HOOK_CTX),
+    undefined,
+  );
 });
 
 test("P3-C: pre-delivery revoke quarantine and kill-switch immediately poison warm session cache", async () => {
