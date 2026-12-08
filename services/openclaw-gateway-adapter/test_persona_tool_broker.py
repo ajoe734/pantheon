@@ -9084,9 +9084,14 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
             research_worker_gateway_token=rwg_token,
             research_backtest_connector_enabled=True,
             research_orchestrator_url=orch_url,
+            research_compute_service_url=orch_url,
+            research_compute_service_token="e2e-compute-token",
             strategy_seed_store_path=str(seed_store_path),
             quantlib_pricing_connector_enabled=True,
         )
+        # vectorbt/QuantLib run behind the research image's authenticated compute endpoint, not in the adapter.
+        monkeypatch.setenv("PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN", "e2e-compute-token")
+        monkeypatch.setenv("STRATEGY_SEED_STORE_PATH", str(seed_store_path))
         broker = PersonaToolBroker(
             cfg,
             agent_lookup=lookup,
@@ -10306,9 +10311,13 @@ def test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e(tmp_p
         state_path=str(tmp_path / "tdb-e2e-broker.db"),
         research_backtest_connector_enabled=True,
         research_orchestrator_url=orch_url,
+        research_compute_service_url=orch_url,
+        research_compute_service_token="e2e-compute-token",
         strategy_seed_store_path=str(seed_store_path),
         quantlib_pricing_connector_enabled=True,
     )
+    monkeypatch.setenv("PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN", "e2e-compute-token")
+    monkeypatch.setenv("STRATEGY_SEED_STORE_PATH", str(seed_store_path))
     broker = PersonaToolBroker(
         broker_cfg,
         agent_lookup=agent_lookup,

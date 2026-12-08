@@ -1217,3 +1217,18 @@ if (isDirectCli && process.argv.includes("--probe")) {
     process.exitCode = report["passed"] === true ? 0 : 1;
   });
 }
+
+// Gateway-registered stdio entrypoint: `node dist/src/research_authority_mcp.js --stdio`
+// (PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208). Broker URL/token and activation flags come from the
+// process env; each tool stays unlisted unless its owner flag is on.
+if (isDirectCli && process.argv.includes("--stdio")) {
+  const flag = (name: string): boolean => (process.env[name] ?? "").trim().toLowerCase() === "true";
+  const server = createResearchAuthorityMcpServer({
+    brokerUrl: (process.env["PERSONA_TOOL_BROKER_URL"] ?? "").trim(),
+    brokerToken: (process.env["PERSONA_TOOL_BROKER_TOKEN"] ?? "").trim(),
+    backtestEnabled: flag(ENV_RESEARCH_BACKTEST_ENABLED),
+    pricingEnabled: flag(ENV_PRICING_ANALYTICS_ENABLED),
+    ownerApproved: flag("PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED"),
+  });
+  void serveResearchAuthorityMcpStdio(process.stdin, process.stdout, server);
+}
