@@ -5,7 +5,7 @@
   "reviewer": "Claude",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_dev_sha": "4e53fb60d64d180595d18e50881412e7a1441a26",
+  "base_dev_sha": "8ea0cab2315fcd84891ea96149578d006aba6745",
   "depends_on": [
     "PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208"
   ],
@@ -191,6 +191,18 @@
       "exit_code": 0,
       "result": "23 passed, 0 failed",
       "proves": "Governance allowlist targets and tool lifecycle governance remain green."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/",
+      "exit_code": 0,
+      "result": "225 passed, 0 failed (post-merge against origin/dev 8ea0cab23)",
+      "proves": "Persona policy resolver v3 default cohort ceiling, single-flag rollback, and all control-plane persona contracts pass with zero regressions."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_ttl_recovery",
+      "exit_code": 0,
+      "result": "1 passed, 0 failed after removing unused PyJWT import (uses services.runtime_auth_inbound.encode_jwt_hs256)",
+      "proves": "Minimal CI runner compatibility (Service suites runtime without PyJWT) verified alongside full 68 passed / 4 skipped broker suite."
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q -s ~/claude-evidence/persona-tool-rereview-20261207/test_review_8526_repro.py -k test_daily_cycle_ensure_reverts_granted_gateway_profile",

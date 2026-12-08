@@ -11234,7 +11234,6 @@ def test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_
     2. sessions_spawn accepts both camelCase agentId and snake_case agent_id, enforces real cap-2 concurrency
        (3rd concurrent spawn returns 429 child_concurrency_limit_exceeded), derives depth server-side,
        checks parent_persona_id, and recovers delegations + late announces AFTER 1h run TTL elapses."""
-    import jwt
     from fastapi.testclient import TestClient
     from integrations.openclaw.persona_agent_sync import (
         PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL,
