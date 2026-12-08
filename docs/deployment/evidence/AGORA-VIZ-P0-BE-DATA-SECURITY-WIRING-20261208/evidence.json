@@ -10,7 +10,7 @@
     "snapshots": "backend_routes_manifest.json (729 routes) and route-diff-baseline.json regenerated incl. /bff/agora/library/*"
   },
   "verification": {
-    "pytest": "services/control-plane/bff/agora + test_agora_widget_contracts_v2_1.py + scripts/test_bff_route_diff.py: 552 passed, 20 skipped; then 1 new test failed on missing `import logging` in router.py, fixed; trading_data + test_library_persistence re-run 57 passed",
+    "pytest": "Exact-head rerun after Round 3 fix (services/control-plane/bff/agora + tests/test_agora_widget_contracts_v2_1.py + scripts/test_bff_route_diff.py): 559 passed, 20 skipped, 0 failed. test_widget_data_query_active_widgets_and_unwired_unavailable now injects explicit TradingRoomStore/MemoryResearchPlanStore; TradingDataService remains fail-closed on None stores. Residual out of scope: pre-existing test_agora_workshop_dev_deploy_config failure (nonprod-deploy.yml workflow count).",
     "route_manifest_check": "bff_route_manifest_backend.py --check: routes match snapshot"
   },
   "not_claimed": [
