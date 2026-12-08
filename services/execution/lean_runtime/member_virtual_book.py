@@ -542,18 +542,36 @@ def _default_trading_day(day):
     return is_trading_day(day)
 
 
-# Official open completion (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201).  The runtime records a mark
-# when it decides, from the collector same-day close; source ingest drops that bar's open (only an official
-# open counts), so the mark is recorded with ``open: null`` and the decision of the previous mark never fills.
-# Once the official daily bar of the mark's session is in the governed daily bars store, the null open is
-# completed -- once -- with that bar's official session open.  Only rows of the tw-official lineage are read;
-# a relay or collector open is never used.  Close, exposure, direction, source_ref and event_time are never
-# changed: the only row write is ``open: null -> official open``.  A recorded open that differs from the
-# official one is left as recorded and reported (``open_mismatch``); a session the store does not have yet
-# stays null and is retried on a later pass; a session with no official open (not traded / suspended) stays
-# ``no_open_price`` with its named reason.  The book-level ``official_open`` record names the source of every
-# completion and the reason of every session without an official open.
+# Official open completion (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201; pre-feed boundary
+# MEMBER-BOOK-PRE-OFFICIAL-FEED-OPEN-R1-20261208).  The runtime records a mark when it decides, from the
+# collector same-day close; source ingest drops that bar's open (only an official open counts), so the mark
+# is recorded with ``open: null`` and the decision of the previous mark never fills.  Once the official
+# daily bar of the mark's session is in the governed daily bars store, the null open is completed -- once --
+# with that bar's official session open.  From ``OFFICIAL_FEED_START`` onward only rows of the tw-official
+# lineage are read; a relay or collector open is never used.  For sessions strictly before
+# ``OFFICIAL_FEED_START`` (which the latest-day OpenAPI feed can never retroactively supply), a stored
+# tw-official row is used when present; otherwise the governed exchange-published daily bar that the
+# admission fill already reads (``PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES``) completes a null open when
+# traded with a usable open (or gives the existing named ``no_official_open`` reason when ``not_traded``).
+# Close, exposure, direction, source_ref and event_time are never changed: the only row write is
+# ``open: null -> completed open``.  A recorded open that differs from the governed bar is left as recorded
+# and reported (``open_mismatch``); a session the store does not have yet stays null and is retried on a
+# later pass; a session with no usable open (not traded / suspended) stays ``no_open_price`` with its named
+# reason.  The book-level ``official_open`` record names the source of every completion and the reason of
+# every session without an official open.
 OFFICIAL_OPEN_LINEAGE_PREFIX = "tw-official:"
+# Fixed official-feed start session: first trading day delivered by the scheduled connector
+# tw-twse-tpex-official-market, from read-only hosted daily_bars scan 2026-12-08T11:34Z (5724fc3b,
+# official-first-1134.txt). 2026-11-20 (gen 79) holds 96 tw-official rows from first scheduled run
+# ingest-141a211ba11c (openapi STOCK_DAY_ALL serves only the latest day, so earlier sessions can never
+# arrive through it). 2026-10-27..2026-11-13 and 2026-11-17..2026-11-19 hold 0 tw-official rows;
+# 2026-11-16 (gen 13) holds 88 tw-official rows written by the one-off capture repair run
+# repair-available-time-2026-11-16 (not the scheduled feed), so those repair rows do not move this start.
+OFFICIAL_FEED_START = "2026-11-20"
+PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES = (
+    "collector:collector-tw-twse-price-history:",
+    "collector:collector-tw-tpex-price-history:",
+)
 _OFFICIAL_WATERMARK_LOOKBACK = 8
 NO_OFFICIAL_OPEN = "no_official_open"
 _TAIPEI_OFFSET_HOURS = 8
@@ -575,9 +593,14 @@ def governed_official_open_source(*, root=None, env=None):
     This is the store the member book admission fill already reads on hosted (MEMBER-BOOK-FILL-HOSTED-
     READER-20261127).  ``source(symbol, sessions)`` returns ``{"latest_official_bar": <newest stored trade
     date with a tw-official row, or None>, "sessions": {session: result}}`` where ``result`` is ``{"open": float, "source_ref":
-    "daily_bars:<date>:<source_id>"}`` or ``{"no_official_open": reason, "source_ref": ...}``.  A session that
-    is not stored yet, or that has only rows of another lineage, is left out (retried later).  One bounded
-    read per requested session; any store fault raises and the caller leaves the rows unchanged.
+    "daily_bars:<date>:<source_id>"}`` or ``{"no_official_open": reason, "source_ref": ...}``.
+    Sessions on or after ``OFFICIAL_FEED_START`` read only ``tw-official:`` rows; a session not stored yet
+    or holding only another lineage is left out (retried later).  Sessions before ``OFFICIAL_FEED_START``
+    prefer a stored ``tw-official:`` row when present, otherwise use the governed exchange-published daily
+    bar (``PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES``) when traded with a usable open (or record
+    ``not_traded`` as ``no_official_open``).  ``latest_official_bar`` always reflects only ``tw-official:``
+    rows.  One bounded read per requested session; any store fault raises and the caller leaves the rows
+    unchanged.
     """
     def source(symbol, sessions):
         from services.research.governed_market_dataset import _reader, store_root
@@ -588,29 +611,52 @@ def governed_official_open_source(*, root=None, env=None):
             out = {}
             checked = {}
 
-            def official_rows(day):
+            def day_rows(day):
                 if day not in checked:
                     rows = reader.read_range(
                         symbol, day, day, any_form=True,
                         columns=["symbol", "trade_date", "open", "source_id", "trading_status"])
-                    checked[day] = [r for r in rows if str(r.get("trade_date"))[:10] == day
-                                    and str(r.get("source_id") or "").startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)]
+                    checked[day] = [r for r in rows if str(r.get("trade_date"))[:10] == day]
                 return checked[day]
+
+            def official_rows(day):
+                return [r for r in day_rows(day)
+                        if str(r.get("source_id") or "").startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)]
 
             for day in sorted(set(sessions)):
                 if day not in stored:
                     continue
                 official = official_rows(day)
-                if not official:
+                if official:
+                    row = official[0]
+                    ref = f"daily_bars:{day}:{row['source_id']}"
+                    if row.get("trading_status") == "not_traded":
+                        out[day] = {"no_official_open": "not_traded", "source_ref": ref}
+                    elif usable_open(row.get("open")) is None:
+                        out[day] = {"no_official_open": "official_open_missing", "source_ref": ref}
+                    else:
+                        out[day] = {"open": float(row["open"]), "source_ref": ref}
                     continue
-                row = official[0]
-                ref = f"daily_bars:{day}:{row['source_id']}"
-                if row.get("trading_status") == "not_traded":
-                    out[day] = {"no_official_open": "not_traded", "source_ref": ref}
-                elif usable_open(row.get("open")) is None:
-                    out[day] = {"no_official_open": "official_open_missing", "source_ref": ref}
-                else:
-                    out[day] = {"open": float(row["open"]), "source_ref": ref}
+                if day >= OFFICIAL_FEED_START:
+                    continue
+                exchange = [
+                    r for r in day_rows(day)
+                    if str(r.get("source_id") or "").startswith(PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES)
+                ]
+                if not exchange:
+                    continue
+                traded = [
+                    r for r in exchange
+                    if r.get("trading_status") in (None, "traded") and usable_open(r.get("open")) is not None
+                ]
+                if traded:
+                    row = traded[0]
+                    out[day] = {"open": float(row["open"]), "source_ref": f"daily_bars:{day}:{row['source_id']}"}
+                    continue
+                not_traded = [r for r in exchange if r.get("trading_status") == "not_traded"]
+                if not_traded:
+                    row = not_traded[0]
+                    out[day] = {"no_official_open": "not_traded", "source_ref": f"daily_bars:{day}:{row['source_id']}"}
             # the watermark is the newest stored date with a verified tw-official row, never a raw manifest
             # date (collector-only days do not count); the walk back is bounded
             latest = None
@@ -692,6 +738,22 @@ def _official_ref(source_ref, session):
     parts = str(source_ref or "").split(":", 2)
     return len(parts) == 3 and parts[0] == "daily_bars" and parts[1] == session \
         and parts[2].startswith(OFFICIAL_OPEN_LINEAGE_PREFIX)
+
+
+def _completion_ref(source_ref, session):
+    """True for a governed daily bars row eligible to complete ``session``'s open.
+
+    Sessions on or after ``OFFICIAL_FEED_START`` accept only ``tw-official:`` rows; sessions strictly
+    before ``OFFICIAL_FEED_START`` also accept the governed exchange-published daily bar lineages
+    (``PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES``).
+    """
+    if _official_ref(source_ref, session):
+        return True
+    if not isinstance(session, str) or len(session) != 10 or session >= OFFICIAL_FEED_START:
+        return False
+    parts = str(source_ref or "").split(":", 2)
+    return len(parts) == 3 and parts[0] == "daily_bars" and parts[1] == session \
+        and parts[2].startswith(PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES)
 
 
 def _book_identity(book):
@@ -992,8 +1054,8 @@ class MemberVirtualBooks:
                 continue
             day = mark_session(event_time)
             got = cached["sessions"].get(day)
-            if not isinstance(got, dict) or not _official_ref(got.get("source_ref"), day):
-                continue  # not stored yet, or not tw-official lineage: never used, retried on a later pass
+            if not isinstance(got, dict) or not _completion_ref(got.get("source_ref"), day):
+                continue  # not stored yet, or not an eligible governed lineage for this session: retried later
             official = usable_open(got.get("open"))
             if row.get("open") is None:
                 if official is not None:
