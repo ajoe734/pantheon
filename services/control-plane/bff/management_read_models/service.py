@@ -33,6 +33,7 @@ import time
 import uuid
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
+from functools import partial
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -75,11 +76,13 @@ from services.control_plane.bff.models import (
 )
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as _FuturesTimeoutError, wait as _futures_wait
 from services.control_plane.bff.core.owner_reads import (
+    ReadGrace,
     ReadSnapshots,
     authorization,
     cached_owner_call,
     capture_narrow_port_unavailable,
     management_read_deadline,
+    management_read_grace,
     remaining_management_read_budget,
     request_read_scope,
     selected_tenant,
@@ -211,6 +214,89 @@ _COCKPIT_SECTION_LAST_GOOD = ReadSnapshots(
     ttl=_COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS, ttl_limit=_COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS,
 )
 _COCKPIT_LAST_GOOD_BAD_REASONS = frozenset({"read_timeout", "section_error", "capital_read_error"})
+
+
+# Late completion (BFF-COCKPIT-LATE-SECTION-COMPLETION-20261208): when the
+# response deadline passes with last-good sections unfinished or unsubmitted,
+# they continue on the existing section executor until the grace deadline and
+# remember each completed value through the one last-good store above.
+_COCKPIT_GRACE_ENV = "PANTHEON_BFF_COCKPIT_LATE_COMPLETION_GRACE_SECONDS"
+_COCKPIT_GRACE_DEFAULT_SECONDS = 20.0
+_COCKPIT_GRACE_CAP_SECONDS = 30.0
+_COCKPIT_CONTINUATION_CAP = 4
+_COCKPIT_CONTINUATIONS: Dict[tuple, "_CockpitContinuation"] = {}
+_COCKPIT_CONTINUATIONS_LOCK = threading.Lock()
+
+
+def _cockpit_grace_seconds() -> float:
+    raw = os.getenv(_COCKPIT_GRACE_ENV)
+    try:
+        value = float(raw) if raw is not None and raw.strip() else _COCKPIT_GRACE_DEFAULT_SECONDS
+    except (TypeError, ValueError):
+        value = _COCKPIT_GRACE_DEFAULT_SECONDS
+    return max(0.0, min(value, _COCKPIT_GRACE_CAP_SECONDS))
+
+
+def _cockpit_continuation_key(view: Optional[str]) -> Optional[tuple]:
+    auth = authorization.get()
+    if view != "overview" or not auth:
+        return None
+    return (hashlib.sha256(auth.encode()).digest(), selected_tenant.get(), view)
+
+
+class _CockpitContinuation:
+    """Bookkeeping of one caller's background completion; holds no data and no thread."""
+
+    def __init__(self, key: tuple) -> None:
+        self.key = key
+        self.outstanding = 0
+        self.closed = False
+        self.lock = threading.Lock()
+
+    def track(self, future: Any, on_done: Optional[Callable[[Any], None]] = None) -> None:
+        with self.lock:
+            self.outstanding += 1
+
+        def _finished(fut: Any) -> None:
+            try:
+                if on_done is not None and not fut.cancelled():
+                    on_done(fut)
+            except Exception as exc:
+                log.warning("bff.cockpit continuation step failed: %s", type(exc).__name__)
+            finally:
+                with self.lock:
+                    self.outstanding -= 1
+                    release = self.outstanding <= 0 and self.closed
+                if release:
+                    self.release()
+
+        future.add_done_callback(_finished)
+
+    def close(self) -> None:
+        """No more futures will be added by the coordinator; release when idle."""
+        with self.lock:
+            self.closed = True
+            release = self.outstanding <= 0
+        if release:
+            self.release()
+
+    def release(self) -> None:
+        with _COCKPIT_CONTINUATIONS_LOCK:
+            if _COCKPIT_CONTINUATIONS.get(self.key) is self:
+                del _COCKPIT_CONTINUATIONS[self.key]
+
+
+def _cockpit_begin_continuation(view: Optional[str]) -> Optional[_CockpitContinuation]:
+    """One continuation per caller digest, tenant and view; a process-wide cap."""
+    key = _cockpit_continuation_key(view)
+    if key is None:
+        return None
+    with _COCKPIT_CONTINUATIONS_LOCK:
+        if key in _COCKPIT_CONTINUATIONS or len(_COCKPIT_CONTINUATIONS) >= _COCKPIT_CONTINUATION_CAP:
+            return None
+        cont = _CockpitContinuation(key)
+        _COCKPIT_CONTINUATIONS[key] = cont
+        return cont
 
 
 def _cockpit_last_good_max_age() -> float:
@@ -6360,9 +6446,16 @@ class ManagementService:
                         else "section_error"),
                 }}}}
             # A computation that finishes after the deadline is still remembered
-            # for the next read; failures are filtered out inside.
-            _cockpit_remember_section(view, name, value)
-            after_remaining = remaining_management_read_budget()
+            # for the next read; failures are filtered out inside. A section
+            # holding a grace window is not remembered past its grace deadline.
+            grace = management_read_grace.get()
+            if grace is None or grace.denied or time.monotonic() <= grace.grace_deadline:
+                _cockpit_remember_section(view, name, value)
+            if grace is not None and management_read_deadline.get() is not None:
+                # Response-side publication stays bound to the response deadline.
+                after_remaining = management_read_deadline.get() - time.monotonic()
+            else:
+                after_remaining = remaining_management_read_budget()
             if after_remaining is None or after_remaining > 0.0 or name in ("runtime_health", "operator_home"):
                 sections[name] = value
             return value
@@ -6386,10 +6479,88 @@ class ManagementService:
             pending: Dict[Any, str] = {}
             results: Dict[str, Dict[str, Any]] = {}
 
+            response_deadline = management_read_deadline.get()
+            grace: Optional[ReadGrace] = None
+            if view == "overview" and response_deadline is not None and _cockpit_continuation_key(view) is not None:
+                grace_seconds = _cockpit_grace_seconds()
+                if grace_seconds > 0.0:
+                    grace = ReadGrace(response_deadline, response_deadline + grace_seconds)
+            continuation: List[Optional[_CockpitContinuation]] = [None]
+
+            # Dependents spawned from a completion callback run on a worker
+            # thread whose own context lacks the caller's credential, request
+            # cache and deadline, so every spawn copies the coordinator's.
+            coordinator_context = copy_context()
+
+            def spawn(name: str, surface: str, fn: Any) -> Any:
+                ctx = coordinator_context.copy()
+                if grace is not None and name in _COCKPIT_LAST_GOOD_SECTIONS:
+                    ctx.run(management_read_grace.set, grace)
+                return _COCKPIT_SECTION_EXECUTOR.submit(ctx.run, _section, name, surface, fn)
+
             def submit(name: str, surface: str, fn: Any) -> None:
-                pending[_COCKPIT_SECTION_EXECUTOR.submit(
-                    copy_context().run, _section, name, surface, fn,
-                )] = name
+                pending[spawn(name, surface, fn)] = name
+
+            def build_today() -> Dict[str, Any]:
+                return self._build_cockpit_today_section(trading_pulse=results["trading_pulse"], snapshot_at=snap)
+
+            def build_attention() -> Dict[str, Any]:
+                return self._build_cockpit_attention_section(
+                    runtime_health=results["runtime_health"], trading_pulse=results["trading_pulse"], snapshot_at=snap,
+                )
+
+            background_lock = threading.RLock()
+            background_submitted: Set[str] = set()
+
+            def background_step(cont: _CockpitContinuation, name: str, future: Any) -> None:
+                """Runs on the thread that finished ``future``; only submits."""
+                with background_lock:
+                    results[name] = future.result()
+                    ready = []
+                    if name == "trading_pulse" and "today" not in background_submitted:
+                        background_submitted.add("today")
+                        ready.append(("today", build_today))
+                    if (
+                        {"runtime_health", "trading_pulse"} <= results.keys()
+                        and "attention" not in background_submitted
+                    ):
+                        background_submitted.add("attention")
+                        ready.append(("attention", build_attention))
+                    for dep, builder in ready:
+                        dep_future = spawn(dep, dep, builder)
+                        cont.track(dep_future, partial(background_step, cont, dep))
+
+            def hand_off_to_background() -> bool:
+                """Keep unfinished last-good sections running past the response."""
+                if grace is None:
+                    return False
+                cont = _cockpit_begin_continuation(view)
+                if cont is None:
+                    grace.denied = True
+                    return False
+                continuation[0] = cont
+                with background_lock:
+                    # Sections already submitted by the coordinator loop.
+                    background_submitted.update(
+                        n for n in ("today", "attention") if n in pending.values() or n in results
+                    )
+                    for fut, fname in list(pending.items()):
+                        cont.track(fut, partial(background_step, cont, fname))
+                    pending.clear()
+                    late_ready = []
+                    if "trading_pulse" in results and "today" not in background_submitted:
+                        background_submitted.add("today")
+                        late_ready.append(("today", build_today))
+                    if (
+                        {"runtime_health", "trading_pulse"} <= results.keys()
+                        and "attention" not in background_submitted
+                    ):
+                        background_submitted.add("attention")
+                        late_ready.append(("attention", build_attention))
+                    for dep, builder in late_ready:
+                        cont.track(spawn(dep, dep, builder), partial(background_step, cont, dep))
+                cont.close()
+                return True
 
             def read_inbox() -> Dict[str, Any]:
                 fn = self.get_human_inbox
@@ -6423,6 +6594,7 @@ class ManagementService:
                         return_when=FIRST_COMPLETED,
                     )
                     if not done:
+                        hand_off_to_background()
                         raise TimeoutError("cockpit section read budget exhausted")
                     for future in done:
                         name = pending.pop(future)
