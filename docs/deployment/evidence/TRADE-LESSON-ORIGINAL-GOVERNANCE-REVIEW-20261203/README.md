@@ -3,9 +3,17 @@
 Task: `TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203`. Owner: Antigravity.
 Independent reviewer: Codex. Existing RC2 WP2.3 original human-only lesson
 incident (Qinghe 4 and Chengchuan 5 paper candidates); consumes merged PR #8382
-(`BFF-TRADE-LESSON-DECISION-ACTIONS-20261203`, merge `d012459b8`). Source
-review/merge is pending. This packet does not claim deployment or hosted
-acceptance.
+(`BFF-TRADE-LESSON-DECISION-ACTIONS-20261203`, merge `d012459b8`). Functional
+source delivery merged to `dev` via PR #8389 (exact Codex-approved head
+`6d3f6380b5176bf1717fa36e3959f4ef9dfb935d`, merge
+`68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949`, `2026-12-03T21:32:18Z`), and
+read-only hosted acceptance passed on `2026-12-08T13:19:03Z` on exact Dev pair
+`FE 1f228445b71639d45729e6420c54a040d8726f6b` +
+`BFF 468294c346e43efaa19beb8d00b2954da4873487` (Dev Root `48039381445`,
+0 hosted writes). This evidence-only closeout PR records the hosted proof under
+`docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/`
+with zero product or test code changes and is pending independent Codex review
+before final `done` closeout.
 
 ## Summary of changes
 
@@ -276,21 +284,65 @@ per-row Governance queries.
 
 ## Hosted acceptance & residual findings
 
-Run the read-only hosted check after deployment on an exact paired FE/BFF
-release with an existing legitimate operator session:
+### Hosted read-only acceptance receipt (`2026-12-08T13:19:03Z`)
+
+- **Canonical tracks**:
+  - `functional`: `done` (`2026-12-03T21:36:14Z`, PR #8389 exact Codex-approved
+    head `6d3f6380b5176bf1717fa36e3959f4ef9dfb935d`, merge
+    `68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949`).
+  - `hosted`: `done` (`2026-12-08T13:21:15Z`, recorded by `Human/Ops`).
+- **Served Dev release pair (bookend identical before and after probe)**:
+  - Dev Root run: [`48039381445`](https://github.com/ajoe734/pantheon/actions/runs/48039381445)
+  - Integration gate run: [`48050598380`](https://github.com/ajoe734/execute-plans/actions/runs/48050598380)
+  - Pair ID: `dc0ad8c7e3e80fce056b56aa7db5ed1f79876c12a75507add3d9f1f4724f2f35`
+  - Frontend SHA (`ajoe734/execute-plans`): `1f228445b71639d45729e6420c54a040d8726f6b`
+  - BFF SHA (`ajoe734/pantheon`): `468294c346e43efaa19beb8d00b2954da4873487`
+    (image `sha256:be83e0497f77bcfaea19dc3fcdca08293bb755e93206ab2433e9a984ce5d364c`,
+    built `2026-12-08T10:47:09Z`; `git merge-base --is-ancestor` verified for
+    both PR #8389 merge `68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949` and approved
+    head `6d3f6380b5176bf1717fa36e3959f4ef9dfb935d`).
+- **Probe result**: Official read-only (`GET only`)
+  `docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/probe_hosted.py`
+  exited `0` with `status="passed"` at `2026-12-08T13:19:03.888105+00:00`
+  (0 hosted writes, 0 automatic Governance proposals filed).
+  - Exact readback saved at
+    `/home/chloe_ong_dev_cctech_support_com/code/pantheon-artifacts/TRADE-LESSON-HOSTED-ACCEPTANCE-20261208/backend-probe-hosted-readback.json`
+    and committed verbatim at
+    `docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/hosted-probe-readback.json`
+    (SHA-256 `fd8e1e538583285b3fb8dabafeb82a4f2f970590cbb0eb073b30167ee3233bf1`).
+  - All 9 original `tenant-dev` candidates matched independent Memory and
+    Governance state (`review_state="proposed"`, `receipt_present=false`,
+    `governance_status="not_requested"`, `governance_decision_id=null`,
+    `endorsement_ready=false`):
+    - `persona-6507750312870d03a241` (5):
+      `04bb1caa-c074-496e-ba15-1dfac47201d5`,
+      `4150a6d6-c6bf-42ef-8bad-a1a2f678ffc7`,
+      `51dc4653-f5b9-4549-923d-70ee0ab3f1f1`,
+      `5297cf82-77c6-481d-9627-0fcef0a6423f`,
+      `b931d813-c4d1-4fb9-8e7e-801f14c1c973`.
+    - `persona-2448c7053e33ea48da47` (4):
+      `0a2121e9-a9c8-4ac6-8450-d84fbeeb4d0f`,
+      `3bbdf2e9-2c4b-4ca7-afc8-6a32d42d23da`,
+      `851b15ae-f49c-4ce6-8437-eb4941a2123d`,
+      `afd6f770-7b2c-4fe2-a32b-ee748b0cb3ce`.
+
+Re-run command (read-only, requires an existing legitimate operator session):
 ```bash
 timeout 360 python3 docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/probe_hosted.py \
   --expect-bff-commit <exact-hosted-bff-sha>
 ```
 
-Residual findings for coordinator disposition:
-1. **RC6 (`FE-TRADE-LESSON-DECISION-READBACK-20261203`)**: Consume
-   `governance_review`, `governance_decision`, `governance_decision_id`, and
-   actionable Governance denial codes in `execute-plans` to link approvals and
-   resume candidates across reloads.
-2. **RC3 WP3.1 (storage owner)**: Existing Memory/Governance list endpoints are
-   unpaginated and lack a global retention/cleanup cap; inherited budget limit
-   stays attached to RC3 WP3.1.
-3. **RC1 (hosted ops)**: Hosted acceptance remains `not_accepted` until this
-   change is merged, deployed as an exact FE/BFF pair, and verified read-only
-   via `probe_hosted.py`. Zero hosted writes were performed.
+### Residual findings disposition
+
+1. **RC6 (`FE-TRADE-LESSON-DECISION-READBACK-20261203`) — satisfied in paired
+   FE task**: `execute-plans` PRs #1188/#1189 merged and passed read-only hosted
+   browser readback on the same Dev pair (`FE 1f228445b` + `BFF 468294c34`,
+   Root `48039381445`, summary SHA-256
+   `c439ee44f121bee266e27652f29f9bf5f0d92faf4e7acc3326a531c076543e39`,
+   `2026-12-08T13:22:25Z`).
+2. **RC3 WP3.1 (storage owner) — retained**: Existing Memory/Governance list
+   endpoints are unpaginated and lack a global retention/cleanup cap; inherited
+   budget limit stays attached to RC3 WP3.1.
+3. **RC1 (hosted ops) — satisfied (`2026-12-08T13:19:03Z`)**: PR #8389 is
+   deployed and verified read-only via `probe_hosted.py` on exact Dev pair
+   `FE 1f228445b` + `BFF 468294c34` (Root `48039381445`, exit 0, 0 writes).
