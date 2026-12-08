@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 
 export const TOOL_MARKET_DATA_SNAPSHOT = "market_data_get_snapshot";
 export const TOOL_MARKET_DATA_SNAPSHOT_ALIAS = "market_data.get_snapshot";
@@ -570,4 +571,24 @@ export async function serveMarketDataMcpStdio(
       output.write(`${JSON.stringify(resp)}\n`);
     }
   }
+}
+
+// Gateway-registered stdio entrypoint: `node dist/src/market_data_mcp.js --stdio` (PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208).
+// The Gateway spawns this per `mcp.servers.pantheon-market-data-mcp`; the broker URL/token come from the
+// process env (never from the registered config), and the tool stays disabled unless the owner flag is on.
+const isMarketDataStdioCli =
+  typeof process !== "undefined" &&
+  Array.isArray(process.argv) &&
+  process.argv[1] !== undefined &&
+  fileURLToPath(import.meta.url) === process.argv[1];
+
+if (isMarketDataStdioCli && process.argv.includes("--stdio")) {
+  const flag = (name: string): boolean => (process.env[name] ?? "").trim().toLowerCase() === "true";
+  const server = createMarketDataMcpServer({
+    brokerUrl: (process.env["PERSONA_TOOL_BROKER_URL"] ?? "").trim(),
+    brokerToken: (process.env["PERSONA_TOOL_BROKER_TOKEN"] ?? "").trim(),
+    enabled: flag(ENV_MARKET_DATA_MCP_ENABLED),
+    ownerApproved: flag("PERSONA_MARKET_DATA_OWNER_APPROVED"),
+  });
+  void serveMarketDataMcpStdio(process.stdin, process.stdout, server);
 }

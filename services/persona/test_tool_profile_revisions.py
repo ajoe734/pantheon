@@ -1133,7 +1133,7 @@ def test_p1b_rollback_freeze_non_resurrection_harness_enforcement_and_probe_skip
     assert proc.returncode == 77, proc.stderr
     skipped = json.loads(proc.stdout)
     assert skipped["status"] == "skipped"
-    assert "PANTHEON_PERSONA_API_URL" in skipped["missing_env"]
+    assert "PANTHEON_PERSONA_READ_TOKEN" in skipped["missing_env"]
 
 
 def test_p1b_control_plane_mount_concurrent_threads_env_freeze_controls_and_bounded_pruning(tmp_path, monkeypatch):

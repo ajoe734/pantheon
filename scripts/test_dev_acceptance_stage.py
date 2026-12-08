@@ -161,7 +161,8 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     container_services_seen = []
 
     def local_container_transport(remote_command, *, stdin_text, env, timeout):
-        for svc in ("source-ingest-scheduler", "paper-fleet-reconciler", "paper-signal-producer"):
+        for svc in ("source-ingest-scheduler", "paper-fleet-reconciler", "paper-signal-producer",
+                    "persona", "research-orchestrator-svc"):
             if f"com.docker.compose.service={svc}" in remote_command:
                 container_services_seen.append(svc)
                 break
@@ -199,8 +200,12 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:persona-member-book-admission",
         "probe:persona-member-book-official-open",
         "probe:persona-pool-member-rules",
+        "probe:persona-research-authority-readback",
         "probe:persona-risk-profile-change",
         "probe:persona-tool-capability-request-readback",
+        "probe:persona-tool-gap-intake-readback",
+        "probe:persona-tool-mcp-registration-readback",
+        "probe:persona-tool-profile-revision-readback",
         "probe:trade-journey-parked-expired",
         "probe:trade-journey-quantity-adjustment",
         "probe:trade-journey-readable",
@@ -213,6 +218,11 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "paper-signal-producer",
         "paper-signal-producer",
         "paper-signal-producer",
+        "research-orchestrator-svc",
+        "persona",
+        "persona",
+        "persona",
+        "persona",
     ]
     for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
                      "probe:paper-corporate-action-quantity",
@@ -223,6 +233,10 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
                      "probe:persona-member-book-official-open",
                      "probe:persona-risk-profile-change",
                      "probe:persona-tool-capability-request-readback",
+                     "probe:persona-tool-gap-intake-readback",
+                     "probe:persona-tool-mcp-registration-readback",
+                     "probe:persona-tool-profile-revision-readback",
+                     "probe:persona-research-authority-readback",
                      "probe:trade-journey-parked-expired",
                      "probe:trade-journey-quantity-adjustment"):
         risk_probe = next(r for r in results if r["id"] == probe_id)
@@ -230,6 +244,18 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     tcr_probe = next(r for r in results if r["id"] == "probe:persona-tool-capability-request-readback")
     assert tcr_probe["owner"] == "PERSONA-TOOL-P1-A-20261201"
     assert "probe_env_incomplete" in tcr_probe["detail"]
+    # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: the persona-tool probes now run in their hosted
+    # compose container and must skip (never pass) when the container inputs are absent.
+    for pid, owner, svc in (
+        ("persona-tool-capability-request-readback", "PERSONA-TOOL-P1-A-20261201", "persona"),
+        ("persona-tool-profile-revision-readback", "PERSONA-TOOL-P1-B-20261201", "persona"),
+        ("persona-tool-gap-intake-readback", "PERSONA-TOOL-DEV-A-20261202", "persona"),
+        ("persona-tool-mcp-registration-readback", "PERSONA-TOOL-DEV-B-20261202", "persona"),
+        ("persona-research-authority-readback", "PERSONA-TOOL-P2-C-20261201", "research-orchestrator-svc"),
+    ):
+        item = next(r for r in results if r["id"] == f"probe:{pid}")
+        assert item["owner"] == owner and item["status"] == "skipped", item
+        assert svc in container_services_seen
     ca_probe = next(r for r in results if r["id"] == "probe:paper-corporate-action-quantity")
     assert ca_probe["owner"] == "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202"
     ledger_probe = next(r for r in results if r["id"] == "probe:paper-ledger-carry-across-bindings")
@@ -1866,7 +1892,7 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
     assert runner_calls == []
     assert all(r["status"] == "failed" for r in results[1:])
 
-    # The six hosted-input probes in the repository declare their exact compose services; all others stay runner-side.
+    # The hosted-input probes in the repository declare their exact compose services; all others stay runner-side.
     repo_probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parent.parent / "acceptance" / "probes")}
     expected_container = {
         "probe:paper-corporate-action-quantity": "paper-fleet-reconciler",
@@ -1875,9 +1901,15 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
         "probe:paper-parked-operator-pause": "paper-signal-producer",
         "probe:paper-pool-drawdown-ladder": "paper-signal-producer",
         "probe:daily-bars-volume": "source-ingest-scheduler",
+        # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: hosted-internal persona tool probes.
+        "probe:persona-tool-capability-request-readback": "persona",
+        "probe:persona-tool-profile-revision-readback": "persona",
+        "probe:persona-tool-gap-intake-readback": "persona",
+        "probe:persona-tool-mcp-registration-readback": "persona",
+        "probe:persona-research-authority-readback": "research-orchestrator-svc",
     }
     assert {pid: p["compose_service"] for pid, p in repo_probes.items() if p["compose_service"]} == expected_container
-    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 6
+    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 11
 
 
 def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets(tmp_path):

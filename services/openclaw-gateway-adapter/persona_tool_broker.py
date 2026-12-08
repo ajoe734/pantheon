@@ -935,12 +935,19 @@ class BrokerConfig:
     max_calls: int = MAX_CALLS
     market_data_connector_enabled: bool = False
     market_data_store_root: str = ""
+    # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: parquet reads run in a pyarrow-bearing owner
+    # container; the adapter image carries no pyarrow, so the in-process store root is only a fallback.
+    market_data_service_url: str = ""
+    market_data_service_token: str = ""
     research_worker_mcp_enabled: bool = False
     research_worker_gateway_url: str = ""
     research_worker_gateway_token: str = ""
     research_worker_timeout_seconds: int = 45
     research_backtest_connector_enabled: bool = False
     research_orchestrator_url: str = ""
+    # Authenticated compute endpoint on the dependency-bearing research image (vectorbt / QuantLib).
+    research_compute_service_url: str = ""
+    research_compute_service_token: str = ""
     strategy_seed_store_path: str = ""
     quantlib_pricing_connector_enabled: bool = False
 
@@ -987,6 +994,8 @@ class BrokerConfig:
                 or os.getenv("GOVERNED_MARKET_STORE_ROOT")
                 or ""
             ).strip(),
+            market_data_service_url=(os.getenv("PERSONA_TOOL_BROKER_MARKET_DATA_SERVICE_URL") or "").strip(),
+            market_data_service_token=(os.getenv("PERSONA_TOOL_BROKER_MARKET_DATA_SERVICE_TOKEN") or "").strip(),
             research_worker_mcp_enabled=(
                 os.getenv("PERSONA_RESEARCH_WORKER_MCP_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
             ),
@@ -1012,6 +1021,16 @@ class BrokerConfig:
                 or os.getenv("PANTHEON_RESEARCH_ORCHESTRATOR_URL")
                 or os.getenv("RESEARCH_ORCHESTRATOR_URL")
                 or ""
+            ).strip(),
+            research_compute_service_url=(
+                os.getenv("PERSONA_TOOL_BROKER_RESEARCH_COMPUTE_SERVICE_URL")
+                or os.getenv("PERSONA_TOOL_BROKER_RESEARCH_ORCHESTRATOR_URL")
+                or os.getenv("PANTHEON_RESEARCH_ORCHESTRATOR_URL")
+                or os.getenv("RESEARCH_ORCHESTRATOR_URL")
+                or ""
+            ).strip(),
+            research_compute_service_token=(
+                os.getenv("PERSONA_TOOL_BROKER_RESEARCH_COMPUTE_SERVICE_TOKEN") or ""
             ).strip(),
             strategy_seed_store_path=(
                 os.getenv("PERSONA_TOOL_BROKER_STRATEGY_SEED_STORE_PATH")
@@ -2314,6 +2333,8 @@ class PersonaToolBroker:
             self._action_evidence_get = None
         if market_data_get is not None:
             self._market_data_get: Optional[MarketDataGet] = market_data_get
+        elif config.market_data_service_url:
+            self._market_data_get = http_market_data_get(config)
         elif config.market_data_store_root:
             self._market_data_get = governed_market_data_get(config)
         else:
@@ -7480,6 +7501,65 @@ def http_capability_get(config: BrokerConfig, *, timeout_seconds: float = 8.0) -
     return get
 
 
+class RemoteMarketDataError(RuntimeError):
+    """Fail-closed refusal reported by the market data owner service (mirrors ``GovernedMarketDatasetError``)."""
+
+    def __init__(self, code: str, detail: str = "", *, source_gap: bool = False,
+                 missing_fields: Sequence[str] = (), recommended_gap_type: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.source_gap = bool(source_gap)
+        self.missing_fields = tuple(str(f) for f in missing_fields if str(f))
+        self.recommended_gap_type = str(recommended_gap_type or "")
+
+
+MARKET_DATA_SERVICE_SNAPSHOT_PATH = "/internal/persona-market-data/v1/snapshot"
+
+
+def http_market_data_get(config: BrokerConfig) -> MarketDataGet:
+    """Read governed market snapshots from the pyarrow-bearing owner container over authenticated HTTP."""
+    import urllib.error
+    import urllib.request
+
+    def get(**kwargs: Any) -> Dict[str, Any]:
+        base = config.market_data_service_url.rstrip("/")
+        if not base or not config.market_data_service_token:
+            raise MarketDataCallError(503, "market_data_source_unconfigured", "market data service is not configured")
+        body = {k: v for k, v in kwargs.items() if v is not None}
+        req = urllib.request.Request(
+            f"{base}{MARKET_DATA_SERVICE_SNAPSHOT_PATH}",
+            data=json.dumps(body, default=str).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {config.market_data_service_token}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                err = json.loads(exc.read().decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                err = {}
+            code = str(err.get("code") or "") if isinstance(err, Mapping) else ""
+            if exc.code in (401, 403):
+                raise MarketDataCallError(503, "market_data_service_auth_failed", "market data service refused credentials") from exc
+            if not code:
+                raise MarketDataCallError(503, "market_data_service_error", f"market data service HTTP {exc.code}") from exc
+            raise RemoteMarketDataError(
+                code, str(err.get("detail") or ""), source_gap=bool(err.get("source_gap")),
+                missing_fields=err.get("missing_fields") or (),
+                recommended_gap_type=str(err.get("recommended_gap_type") or ""),
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise MarketDataCallError(503, "market_data_service_unreachable", type(exc).__name__) from exc
+        if not isinstance(parsed, dict):
+            raise MarketDataCallError(503, "market_data_service_invalid_response", "response is not an object")
+        return parsed
+
+    return get
+
+
 def governed_market_data_get(config: BrokerConfig) -> MarketDataGet:
     """Canonical read-only market data owner reader backed by ``services.research.governed_market_dataset``."""
 
@@ -7608,8 +7688,16 @@ def http_research_worker_mcp_call(config: BrokerConfig) -> ResearchWorkerCall:
     return call
 
 
-def governed_research_backtest_call(config: BrokerConfig) -> ResearchBacktestCall:
-    """Canonical governed vectorbt & Research Experiment Authority workflow bridge (P2-C)."""
+RESEARCH_COMPUTE_SERVICE_PATH = "/internal/persona-research/v1"
+
+
+def _http_research_compute_call(config: BrokerConfig, kind: str) -> Callable[..., Dict[str, Any]]:
+    """Forward a broker-validated request to the dependency-bearing research container over authenticated HTTP.
+
+    The adapter image carries neither vectorbt nor QuantLib, so nothing here imports them.
+    """
+    import urllib.error
+    import urllib.request
 
     def call(
         *,
@@ -7622,119 +7710,69 @@ def governed_research_backtest_call(config: BrokerConfig) -> ResearchBacktestCal
         trace_id: str,
     ) -> Dict[str, Any]:
         del run_ref, session_key, governance_decision_id
-        from services.research.experiment_orchestrator.authority import ResearchAuthorityHttpClient
-        from services.research.experiment_orchestrator.persona_research_workflow import (
-            PersonaResearchWorkflowError,
-            run_exploratory_hypothesis_workflow,
-            run_formal_experiment_workflow,
+        base = config.research_compute_service_url.rstrip("/")
+        if not base or not config.research_compute_service_token:
+            raise ResearchWorkerCallError(
+                503, "research_compute_service_unconfigured", "research compute service is not configured"
+            )
+        durable = arguments.get("_durable_write_authorized") is True
+        clean_args = {k: v for k, v in arguments.items() if k != "_durable_write_authorized"}
+        body = {
+            "arguments": clean_args,
+            "tenant_id": tenant_id,
+            "persona_id": persona_id,
+            "trace_id": trace_id,
+            "durable_write_authorized": durable,
+        }
+        req = urllib.request.Request(
+            f"{base}{RESEARCH_COMPUTE_SERVICE_PATH}/{kind}",
+            data=json.dumps(body, default=str).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {config.research_compute_service_token}",
+            },
+            method="POST",
         )
-
-        mode = str(arguments.get("research_mode") or "").strip().lower()
         try:
-            if mode == "exploratory":
-                seed_store = None
-                if config.strategy_seed_store_path and arguments.get("_durable_write_authorized") is True:
-                    from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
-
-                    seed_store = StrategySpecSeedStore(path=config.strategy_seed_store_path)
-                return run_exploratory_hypothesis_workflow(
-                    hypothesis=str(arguments.get("hypothesis") or ""),
-                    tenant_id=tenant_id,
-                    persona_id=persona_id,
-                    dataset=arguments.get("dataset") or {},
-                    strategy_params=arguments.get("strategy_params"),
-                    snapshot_id=arguments.get("snapshot_id"),
-                    dataset_manifest_digest=arguments.get("dataset_manifest_digest"),
-                    as_of=arguments.get("as_of"),
-                    asset_class=str(arguments.get("asset_class") or "equity"),
-                    market=str(arguments.get("market") or "TW"),
-                    in_sample_fraction=float(arguments.get("in_sample_fraction") or 0.70),
-                    init_cash=float(arguments.get("init_cash") or 100_000.0),
-                    seed=int(arguments.get("seed") or 0),
-                    diagnostics_evidence=arguments.get("diagnostics_evidence"),
-                    market_snapshot=arguments.get("market_snapshot"),
-                    seed_store=seed_store,
-                    trace_id=trace_id,
-                )
-            if mode == "formal_experiment":
-                if not config.research_orchestrator_url:
-                    raise ResearchWorkerCallError(
-                        503,
-                        "research_orchestrator_unconfigured",
-                        "Research Authority URL is not configured for formal_experiment mode",
-                    )
-                authority = ResearchAuthorityHttpClient(
-                    config.research_orchestrator_url,
-                    actor_id=f"persona:{persona_id}",
-                )
-                return run_formal_experiment_workflow(
-                    authority=authority,
-                    tenant_id=tenant_id,
-                    persona_id=persona_id,
-                    strategy_spec=arguments.get("strategy_spec") or {},
-                    strategy_spec_id=arguments.get("strategy_spec_id"),
-                    expected_checksum=str(arguments.get("strategy_spec_checksum") or ""),
-                    approval_decision_id=str(arguments.get("approval_decision_id") or ""),
-                    approver=str(arguments.get("approver") or ""),
-                    approved_at=str(arguments.get("approved_at") or ""),
-                    dataset=arguments.get("dataset") or {},
-                    strategy_artifact=arguments.get("strategy_artifact"),
-                    strategy_params=arguments.get("strategy_params"),
-                    snapshot_id=arguments.get("snapshot_id"),
-                    dataset_manifest_digest=arguments.get("dataset_manifest_digest"),
-                    as_of=arguments.get("as_of"),
-                    asset_class=str(arguments.get("asset_class") or "equity"),
-                    market=str(arguments.get("market") or "TW"),
-                    in_sample_fraction=float(arguments.get("in_sample_fraction") or 0.70),
-                    init_cash=float(arguments.get("init_cash") or 100_000.0),
-                    seed=int(arguments.get("seed") or 0),
-                    idempotency_key=arguments.get("idempotency_key"),
-                    trace_id=trace_id,
-                )
-            raise ResearchWorkerCallError(422, "invalid_research_mode", f"unsupported research_mode: {mode!r}")
-        except PersonaResearchWorkflowError as exc:
-            raise ResearchWorkerCallError(exc.status_code, exc.reason, str(exc), extra=exc.extra) from exc
+            with urllib.request.urlopen(req, timeout=float(config.research_worker_timeout_seconds)) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                err = json.loads(exc.read().decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                err = {}
+            if not isinstance(err, Mapping):
+                err = {}
+            reason = str(err.get("reason") or f"research_compute_http_{exc.code}")
+            if exc.code in (401, 403) and reason.startswith("research_compute_service_"):
+                raise ResearchWorkerCallError(
+                    503, "research_compute_service_auth_failed", "research compute service refused credentials"
+                ) from exc
+            extra = err.get("extra") if isinstance(err.get("extra"), Mapping) else None
+            raise ResearchWorkerCallError(
+                exc.code, reason, str(err.get("message") or reason), extra=dict(extra) if extra else None
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise ResearchWorkerCallError(
+                503, "research_compute_service_unreachable", type(exc).__name__
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ResearchWorkerCallError(
+                502, "research_compute_service_invalid_response", "response is not an object"
+            )
+        return parsed
 
     return call
+
+
+def governed_research_backtest_call(config: BrokerConfig) -> ResearchBacktestCall:
+    """Governed vectorbt & Research Experiment Authority workflow bridge (P2-C), executed in the research image."""
+    return _http_research_compute_call(config, "backtest")
 
 
 def governed_pricing_analytics_call(config: BrokerConfig) -> PricingAnalyticsCall:
-    """Canonical governed QuantLib pricing/Greeks/fixed-income bridge (P2C-03)."""
-    del config
-
-    def call(
-        *,
-        arguments: Mapping[str, Any],
-        tenant_id: str,
-        persona_id: str,
-        run_ref: str,
-        session_key: str,
-        governance_decision_id: str,
-        trace_id: str,
-    ) -> Dict[str, Any]:
-        del run_ref, session_key, governance_decision_id, trace_id
-        from services.research.experiment_orchestrator.persona_research_workflow import (
-            PersonaResearchWorkflowError,
-            run_governed_quantlib_analytics,
-        )
-
-        try:
-            return run_governed_quantlib_analytics(
-                dataset_id=str(arguments.get("dataset_id") or ""),
-                source_dataset_refs=arguments.get("source_dataset_refs") or (),
-                valuation_date=str(arguments.get("valuation_date") or ""),
-                option_specs=arguments.get("option_specs") or (),
-                bond_specs=arguments.get("bond_specs") or (),
-                snapshot_id=arguments.get("snapshot_id"),
-                dataset_manifest_digest=arguments.get("dataset_manifest_digest"),
-                analysis_paths=arguments.get("analysis_paths"),
-                tenant_id=tenant_id,
-                persona_id=persona_id,
-            )
-        except PersonaResearchWorkflowError as exc:
-            raise ResearchWorkerCallError(exc.status_code, exc.reason, str(exc), extra=exc.extra) from exc
-
-    return call
+    """Governed QuantLib pricing/Greeks/fixed-income bridge (P2C-03), executed in the research image."""
+    return _http_research_compute_call(config, "pricing")
 
 
 def http_action_evidence_get(config: BrokerConfig, *, timeout_seconds: float = 15.0) -> ActionEvidenceGet:
@@ -7837,7 +7875,7 @@ __all__ = [
     "PRICING_ANALYTICS_PARAMETERS_SCHEMA", "PRICING_ANALYTICS_SCHEMA_DIGEST",
     "PRICING_ANALYTICS_REQUIRED_SCOPES",
     "RECALL_REQUIRED_BEFORE_PROPOSAL", "RECALL_REQUIRED_MESSAGE",
-    "http_memory_get", "http_capability_get", "http_action_evidence_get", "governed_market_data_get",
+    "http_memory_get", "http_capability_get", "http_action_evidence_get", "governed_market_data_get", "http_market_data_get", "RemoteMarketDataError",
     "http_research_worker_mcp_call", "governed_research_backtest_call",
     "governed_pricing_analytics_call",
 ]

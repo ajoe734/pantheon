@@ -1130,7 +1130,7 @@ def test_readonly_acceptance_probe_skips_with_77_when_env_incomplete(monkeypatch
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "skipped"
     assert payload["reason"] == "probe_env_incomplete"
-    assert "PANTHEON_PERSONA_API_URL" in payload["missing_env"]
+    assert "PANTHEON_PERSONA_READ_TOKEN" in payload["missing_env"]
 
 
 def test_r3_p1a_structured_action_filter_retry_timeout_alignment_and_manifest_truth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1433,3 +1433,18 @@ def test_r4_p1a_tenant_cap_isolation_cross_cycle_dedup_and_real_terminal_transit
     assert r_after_prune.status_code == 201, r_after_prune.text
     assert records.get(req1_id) is None and records.get(req2_id) is None
 
+
+
+def test_record_engineering_sync_never_relabels_one_terminal_state_as_another():
+    from services.persona.tool_capability_requests import PersistentToolCapabilityRequestOwner
+
+    store = PersistentToolCapabilityRequestOwner.__new__(PersistentToolCapabilityRequestOwner)
+    calls = []
+    for current_status in ("declined", "rejected", "expired"):
+        current = {"status": current_status, "content_digest": "d", "persona_summary": None}
+        store.get = lambda **k: current  # type: ignore[method-assign]
+        store.record_apply_transition = lambda **k: calls.append(k)  # type: ignore[method-assign]
+        out = store.record_engineering_sync(persona_id="p", tenant_id="t", request_id="r", status="revoked",
+                                            content_digest="d", actor_id="a")
+        assert out is current
+    assert calls == []

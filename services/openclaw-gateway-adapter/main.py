@@ -136,7 +136,11 @@ from integrations.openclaw.persona_agent_sync import (
     agent_registry_lock,
     assert_persona_agent_tool_profile,
     assert_persona_research_readonly_tool_profile,
+    GOVERNED_MCP_SERVERS,
+    deny_all_agent_violations,
     desired_agent_spec,
+    ensure_governed_mcp_servers,
+    governed_mcp_activation,
     persona_agent_runtime_policy,
     persona_native_v3_enabled_for_persona,
     persona_research_child_runtime_policy,
@@ -4668,6 +4672,103 @@ def sync_persona_tool_profile_http(req: OpenClawPersonaToolProfileSyncRequest) -
             },
         )
     return JSONResponse(status_code=200, content={"status": "ok", "receipt": receipt})
+
+
+GOVERNED_MCP_RECONCILE_INTERVAL_ENV = "PERSONA_MCP_RECONCILE_INTERVAL_SECONDS"
+_governed_mcp_reconcile_state: Dict[str, Any] = {"thread": None, "stop": None, "last": None}
+
+
+def reconcile_governed_mcp_servers_once(
+    runner: Optional[Any] = None, env: Optional[Mapping[str, str]] = None
+) -> Dict[str, Any]:
+    """One reconcile pass; never raises (the loop retries), and records the last outcome."""
+    try:
+        receipt = ensure_governed_mcp_servers(runner or _gateway_state_agent_runner, env=env)
+        outcome: Dict[str, Any] = {"status": "ok", "receipt": receipt}
+    except Exception as exc:  # noqa: BLE001
+        outcome = {"status": "failed", "error": str(exc)[:300]}
+    _governed_mcp_reconcile_state["last"] = outcome
+    return outcome
+
+
+def _governed_mcp_reconcile_loop(stop: Any, interval: float, retry: float) -> None:
+    while not stop.is_set():
+        outcome = reconcile_governed_mcp_servers_once()
+        stop.wait(interval if outcome["status"] == "ok" else retry)
+
+
+@app.on_event("startup")
+def start_governed_mcp_reconcile() -> None:
+    """Production caller of ensure_governed_mcp_servers: converge Gateway ``mcp.servers`` on boot and on drift.
+
+    Runs in a daemon thread so a slow/unready Gateway never blocks adapter liveness; failures retry quickly.
+    """
+    import threading
+
+    raw = os.environ.get(GOVERNED_MCP_RECONCILE_INTERVAL_ENV, "900").strip()
+    try:
+        interval = float(raw)
+    except ValueError:
+        interval = 900.0
+    if interval <= 0 or _governed_mcp_reconcile_state.get("thread") is not None:
+        return
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=_governed_mcp_reconcile_loop,
+        args=(stop, max(30.0, interval), min(60.0, max(30.0, interval))),
+        name="governed-mcp-reconcile",
+        daemon=True,
+    )
+    _governed_mcp_reconcile_state.update(thread=thread, stop=stop)
+    thread.start()
+
+
+@app.on_event("shutdown")
+def stop_governed_mcp_reconcile() -> None:
+    stop = _governed_mcp_reconcile_state.get("stop")
+    if stop is not None:
+        stop.set()
+    _governed_mcp_reconcile_state.update(thread=None, stop=None)
+
+
+@app.post("/api/openclaw-adapter/agents/mcp/governed-servers/ensure")
+def ensure_governed_mcp_servers_http() -> JSONResponse:
+    """Reconcile the governed P2 MCP servers into Gateway ``mcp.servers`` (activation-policy driven)."""
+    try:
+        receipt = ensure_governed_mcp_servers(_gateway_state_agent_runner)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=503,
+            content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_ENSURE_FAILED",
+                     "message": str(exc)[:300]},
+        )
+    return JSONResponse(status_code=200, content={"status": "ok", "receipt": receipt})
+
+
+@app.get("/api/openclaw-adapter/agents/mcp/governed-servers")
+def readback_governed_mcp_servers_http() -> JSONResponse:
+    """Live Gateway registration vs the owner activation policy (the DEV-B parity readback)."""
+    try:
+        run = _gateway_state_agent_runner
+        servers_proc = run(["openclaw", "config", "get", "mcp.servers", "--json"])
+        servers = json.loads((servers_proc.stdout or "").strip() or "{}") if servers_proc.returncode == 0 else {}
+        agents_proc = run(["openclaw", "config", "get", "agents.list", "--json"])
+        if agents_proc.returncode != 0:
+            raise RuntimeError("agents_list_unreadable")
+        agents = json.loads((agents_proc.stdout or "").strip() or "[]")
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=503,
+            content={"status": "upstream_unavailable", "error_code": "GOVERNED_MCP_READBACK_FAILED",
+                     "message": str(exc)[:300]},
+        )
+    servers = servers if isinstance(servers, dict) else {}
+    return JSONResponse(status_code=200, content={
+        "status": "ok",
+        "desired_active": governed_mcp_activation(),
+        "registered": {sid: servers.get(sid) for sid in GOVERNED_MCP_SERVERS if sid in servers},
+        "deny_all_violations": deny_all_agent_violations(agents),
+    })
 
 
 @app.get("/api/openclaw-adapter/agents/persona/{persona_id}/tool-profile")

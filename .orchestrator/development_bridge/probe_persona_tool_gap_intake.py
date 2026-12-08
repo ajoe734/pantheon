@@ -30,6 +30,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from acceptance.persona_tool_gap_intake_check import admission_failures
 from services.governance.approval_targets import (
     classify_tool_capability_gap,
     grant_scope_errors,
@@ -141,15 +142,15 @@ def verify_tool_gap_intake_readback(
             content_digest=str(req_record.get("content_digest") or ""),
         )
         failures.extend(f"grant_scope:{err}" for err in scope_errs)
-        if classification["engineering_eligible"]:
-            if grant_scope.get("decision_kind") != "engineering_approval":
-                failures.append("engineering_gap_requires_engineering_approval_decision_kind")
-            if req_record.get("profile_changed") is True:
-                failures.append("engineering_approval_must_not_mutate_persona_profile")
-        else:
-            if grant_scope.get("decision_kind") == "engineering_approval":
-                failures.append("non_engineering_gap_must_not_hold_engineering_approval")
 
+    # Admission is judged on the Governance decision itself, not on the absence of contradictions:
+    # a revoked, expired, rejected or never-approved engineering request fails here.
+    failures.extend(admission_failures(req_record, gov_record, eligible=bool(classification["engineering_eligible"])))
+
+    if supervisor_receipt_reader is None and classification["engineering_eligible"]:
+        # Without the supervisor receipt the engineering outcome is unverified: never a pass.
+        report["receipt_unverified"] = True
+        failures.append("supervisor_receipt_unverified")
     if supervisor_receipt_reader is not None:
         receipt = supervisor_receipt_reader(
             tenant_id,
@@ -248,6 +249,8 @@ def main() -> int:
         supervisor_receipt_reader=receipt_reader,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
+    if report.get("receipt_unverified") and report["failures"] == ["supervisor_receipt_unverified"]:
+        return 77  # everything else verified, but the supervisor receipt could not be read: a skip, never a pass
     return 0 if report["passed"] else 1
 
 

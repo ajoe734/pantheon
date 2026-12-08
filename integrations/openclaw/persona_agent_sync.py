@@ -1237,6 +1237,132 @@ def agent_registry_lock() -> Any:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+# --- Governed OpenClaw MCP registration (PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208 AC1) ---
+# The P2-A market data and P2-B/P2-C research authority MCP servers shipped as plugin code with no
+# OpenClaw registration. They are registered into the Gateway ``mcp.servers`` config only under an
+# explicit activation policy, never carry a credential in the persisted config (the stdio child reads
+# the broker URL/token from the Gateway process env), and registration is verified by readback.
+# Registration grants no persona any tool: every persona still needs its own Governance grant, and
+# deny-all agents (Consultation) are re-read after the write and must still be deny-all.
+MCP_REGISTRATION_ENABLED_ENV = "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED"
+PERSONA_MCP_PLUGIN_DIST_ENV = "PANTHEON_PERSONA_MCP_PLUGIN_DIST"
+DEFAULT_PERSONA_MCP_PLUGIN_DIST = "/app/dist/extensions/pantheon-persona-tools/dist/src"
+GOVERNED_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
+    "pantheon-market-data-mcp": {
+        "entry": "market_data_mcp.js",
+        "activation_envs": ("PERSONA_MARKET_DATA_MCP_ENABLED",),
+        "owner_approval_env": "PERSONA_MARKET_DATA_OWNER_APPROVED",
+    },
+    "pantheon-research-authority-mcp": {
+        "entry": "research_authority_mcp.js",
+        "activation_envs": ("PERSONA_RESEARCH_BACKTEST_ENABLED", "PERSONA_QUANTLIB_PRICING_ENABLED"),
+        "owner_approval_env": "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED",
+    },
+}
+_TRUE = {"1", "true", "yes", "on"}
+
+
+def _env_true(env: Mapping[str, str], name: str) -> bool:
+    return str(env.get(name) or "").strip().lower() in _TRUE
+
+
+def governed_mcp_activation(env: Optional[Mapping[str, str]] = None) -> Dict[str, bool]:
+    """Which governed MCP servers should be registered now (master switch + activation + owner approval)."""
+    env = os.environ if env is None else env
+    master = _env_true(env, MCP_REGISTRATION_ENABLED_ENV)
+    return {
+        server_id: bool(
+            master
+            and _env_true(env, spec["owner_approval_env"])
+            and any(_env_true(env, name) for name in spec["activation_envs"])
+        )
+        for server_id, spec in GOVERNED_MCP_SERVERS.items()
+    }
+
+
+def build_governed_mcp_server_entry(server_id: str, env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Credential-free ``mcp.servers`` entry: exact node stdio command plus activation flags only."""
+    spec = GOVERNED_MCP_SERVERS[server_id]
+    env = os.environ if env is None else env
+    dist = str(env.get(PERSONA_MCP_PLUGIN_DIST_ENV) or DEFAULT_PERSONA_MCP_PLUGIN_DIST).rstrip("/")
+    flags = {name: "true" for name in (*spec["activation_envs"], spec["owner_approval_env"]) if _env_true(env, name)}
+    return {"command": "node", "args": [f"{dist}/{spec['entry']}", "--stdio"], "env": dict(sorted(flags.items()))}
+
+
+def _read_gateway_json(run: CliRunner, path: str) -> Any:
+    proc = run(["openclaw", "config", "get", path, "--json"])
+    if proc.returncode != 0:
+        return None
+    text = (proc.stdout or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"gateway_config_invalid_json:{path}") from exc
+
+
+def deny_all_agent_violations(agents: Any) -> List[str]:
+    """Ids of deny-all agents (``tools.deny == ["*"]``) that nonetheless allow something."""
+    out: List[str] = []
+    for agent in agents if isinstance(agents, list) else []:
+        tools = agent.get("tools") if isinstance(agent, Mapping) else None
+        if isinstance(tools, Mapping) and tools.get("deny") == ["*"] and tools.get("allow") not in (None, []):
+            out.append(str(agent.get("id") or ""))
+    return out
+
+
+def ensure_governed_mcp_servers(
+    runner: Optional[CliRunner] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Reconcile the governed MCP servers into Gateway ``mcp.servers`` with readback verification.
+
+    Only the governed server ids are touched; any other registered server is preserved byte for byte.
+    A deactivated server is removed (single rollback: turn the flag off). Deny-all agents are re-read
+    after the write and a violation rolls the governed entries back and fails the call closed.
+    """
+    run = runner or _default_runner
+    env = os.environ if env is None else env
+    desired_active = governed_mcp_activation(env)
+    receipt: Dict[str, Any] = {"status": "ok", "registered": [], "removed": [], "unchanged": [], "servers": {}}
+    with agent_registry_lock():
+        current = _read_gateway_json(run, "mcp.servers")
+        if current is None:
+            current = {}
+        if not isinstance(current, dict):
+            raise RuntimeError("gateway_mcp_servers_not_object")
+        updated = {name: value for name, value in current.items() if name not in GOVERNED_MCP_SERVERS}
+        for server_id, active in desired_active.items():
+            if active:
+                updated[server_id] = build_governed_mcp_server_entry(server_id, env)
+        if updated == current:
+            receipt["unchanged"] = sorted(GOVERNED_MCP_SERVERS)
+        else:
+            set_proc = run(["openclaw", "config", "set", "mcp.servers",
+                            json.dumps(updated, sort_keys=True, separators=(",", ":")),
+                            "--strict-json", "--replace"])
+            if set_proc.returncode != 0:
+                raise RuntimeError(f"gateway_mcp_servers_write_failed:{(set_proc.stderr or set_proc.stdout or '')[:200]}")
+            for server_id, active in desired_active.items():
+                if active and current.get(server_id) != updated.get(server_id):
+                    receipt["registered"].append(server_id)
+                if not active and server_id in current:
+                    receipt["removed"].append(server_id)
+        readback = _read_gateway_json(run, "mcp.servers") or {}
+        if readback != updated:
+            raise RuntimeError("gateway_mcp_servers_readback_mismatch")
+        violations = deny_all_agent_violations(_read_gateway_json(run, "agents.list"))
+        if violations:
+            if updated != current:
+                run(["openclaw", "config", "set", "mcp.servers",
+                     json.dumps(current, sort_keys=True, separators=(",", ":")), "--strict-json", "--replace"])
+            raise RuntimeError(f"deny_all_agent_policy_violation:{','.join(violations)[:200]}")
+        receipt["servers"] = {sid: readback.get(sid) for sid in GOVERNED_MCP_SERVERS if sid in readback}
+    return receipt
+
+
 def sync_persona_agents(
     personas: Sequence[Mapping[str, Any]],
     *,
