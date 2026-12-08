@@ -116,6 +116,14 @@ if [[ -n "$FE_HOST" ]]; then
     echo "WARN: frontend shell/deployment cache headers are missing no-store" >&2
     exit 1
   fi
+
+  echo "=== verifying frontend CSP header ==="
+  fe_csp="$(curl -sSI -m 8 "https://${FE_HOST}/agora/trading-room" | awk 'tolower($1) == "content-security-policy:" { sub(/^[^:]+:[[:space:]]*/, ""); gsub(/\r/, ""); print; exit }')"
+  echo "  /agora/trading-room Content-Security-Policy: ${fe_csp:-<missing>}"
+  if [[ -z "${fe_csp}" || "${fe_csp}" == *"unsafe-eval"* || "${fe_csp}" != *"script-src 'self'"* ]]; then
+    echo "WARN: frontend Content-Security-Policy header is missing or violates strict baseline" >&2
+    exit 1
+  fi
   exit 0
 fi
 
