@@ -95,6 +95,24 @@ for id in $(docker ps -q --no-trunc 2>/dev/null); do
   created="$(docker inspect -f '{{.Created}}' "$id" 2>/dev/null)"
   printf '%s|%s|%s|%s|%s|%s\n' "$meta" "$lim" "$peak" "${mx:--}" "${oom:--}" "${created:--}" | sed 's/^\///'
 done
+echo "@@host"
+# Host CPU count and load averages (read only).
+printf 'cpus|%s\n' "$(nproc 2>/dev/null || echo -)"
+printf 'loadavg|%s\n' "$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo -)"
+echo "@@cpu"
+# One line per running container: name|service|id|started_at|usage_usec|reason. Cumulative CPU time comes from
+# the world-readable cgroup cpu.stat; the format strings read no container settings or secrets.
+for id in $(docker ps -q --no-trunc 2>/dev/null); do
+  meta="$(docker inspect -f '{{.Name}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Id}}|{{.State.StartedAt}}' "$id" 2>/dev/null)" || continue
+  f="/sys/fs/cgroup/system.slice/docker-$id.scope/cpu.stat"
+  if [ -r "$f" ]; then
+    usec="$(awk '$1=="usage_usec"{print $2}' "$f" 2>/dev/null)"
+    if [ -n "$usec" ]; then reason=-; else usec=-; reason=usage_usec_missing; fi
+  else
+    usec=-; reason=cpu_stat_unreadable
+  fi
+  printf '%s|%s|%s\n' "$meta" "$usec" "$reason" | sed 's/^\///'
+done
 echo "@@files"
 # Discover declared /data mounts across running containers (read-only metadata only).
 # Starts find at each discovered mount root so child mounts below /data (e.g. /data/source-ingest)
@@ -279,6 +297,92 @@ def parse_memory(lines: list[str]) -> list[dict]:
                     "max_events": _int_or_none(p[5]), "oom_kill": _int_or_none(p[6]),
                     "created": p[7].strip() if len(p) == 8 and p[7].strip() not in ("", "-") else None})
     return out
+
+
+def _parse_started(text: str) -> int | None:
+    m = re.match(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})", (text or "").strip())
+    if not m:
+        return None
+    try:
+        return int(datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00").timestamp())
+    except ValueError:
+        return None
+
+
+def parse_cpu(lines: list[str]) -> list[dict]:
+    """Lines: name|service|id|started_at|usage_usec|reason."""
+    out = []
+    for line in lines:
+        p = line.split("|")
+        if len(p) != 6:
+            continue
+        usec = _int_or_none(p[4])
+        reason = p[5].strip()
+        if usec is None and reason in ("", "-"):
+            reason = "cpu_stat_unreadable"
+        out.append({"name": p[0], "service": p[1] or p[0], "id": p[2].strip(),
+                    "started_at": p[3].strip(), "started_epoch": _parse_started(p[3]),
+                    "usage_usec": usec, "null_reason": None if usec is not None else reason})
+    return out
+
+
+def parse_host(lines: list[str]) -> dict:
+    host: dict = {"cpus": None, "loadavg": None}
+    for line in lines:
+        k, _, v = line.partition("|")
+        if k == "cpus":
+            host["cpus"] = _int_or_none(v)
+        elif k == "loadavg":
+            try:
+                host["loadavg"] = [float(x) for x in v.split()][:3] or None
+            except ValueError:
+                host["loadavg"] = None
+    return host
+
+
+def cpu_rows(rows: list[dict], now: int, previous: dict | None) -> list[dict]:
+    """Measurement only: average cores since start and, for the same container id and start time as in the
+    previous report, over the interval between the two reports. Never negative, never a finding."""
+    prev_cpu = (previous or {}).get("container_cpu") or {}
+    prev_t = (previous or {}).get("collected_at")
+    table = []
+    for r in sorted(rows, key=lambda r: r["name"]):
+        since, since_reason = None, r["null_reason"]
+        if r["usage_usec"] is not None:
+            uptime = now - r["started_epoch"] if r["started_epoch"] else None
+            if uptime and uptime > 0:
+                since, since_reason = round(r["usage_usec"] / 1e6 / uptime, 3), None
+            else:
+                since_reason = "uptime_unknown"
+        interval, interval_reason = None, None
+        old = prev_cpu.get(r["id"])
+        if r["usage_usec"] is None:
+            interval_reason = r["null_reason"]
+        elif not previous or not prev_t:
+            interval_reason = "no_previous_report"
+        elif old is None or old.get("started_at") != r["started_at"]:
+            had_name = any(o.get("name") == r["name"] for o in prev_cpu.values())
+            interval_reason = "reset" if had_name else "not_in_previous_report"
+        elif old.get("usage_usec") is None:
+            interval_reason = "previous_usage_unavailable"
+        elif now <= prev_t:
+            interval_reason = "no_elapsed_time"
+        elif r["usage_usec"] < old["usage_usec"]:
+            interval_reason = "reset"
+        else:
+            interval = round((r["usage_usec"] - old["usage_usec"]) / 1e6 / (now - prev_t), 3)
+        table.append({"name": r["name"], "service": r["service"], "id": r["id"], "started_at": r["started_at"],
+                      "usage_usec": r["usage_usec"], "cores_since_start": since,
+                      "since_start_null_reason": since_reason, "cores_interval": interval,
+                      "interval_null_reason": interval_reason})
+    return table
+
+
+def top_cpu(table: list[dict], n: int = 10) -> list[dict]:
+    ranked = [r for r in table if r["cores_since_start"] is not None]
+    ranked.sort(key=lambda r: (-r["cores_since_start"], r["name"]))
+    return [{"name": r["name"], "service": r["service"], "cores_since_start": r["cores_since_start"],
+             "cores_interval": r["cores_interval"]} for r in ranked[:n]]
 
 
 def memory_findings(rows: list[dict], previous: dict | None) -> tuple[list[dict], list[dict]]:
@@ -598,6 +702,7 @@ def parse_collection(raw: str) -> dict:
         if p and p[0] == "Mem:" and len(p) >= 7:
             mem = {"total": int(p[1]), "used": int(p[2]), "available": int(p[6])}
     return {"collected_at": now, "container_memory": parse_memory(sec.get("memory", [])),
+            "container_cpu": parse_cpu(sec.get("cpu", [])), "host": parse_host(sec.get("host", [])),
             "mounts": mounts, "mount_errors": mount_errors, "diagnostics": diagnostics,
             "transport_exit": transport_exit, "files": files, "line_counts": lines, "tables": tables,
             "disk": disk, "docker_df": docker_df, "top_containers_by_memory": containers[:10], "memory": mem}
@@ -809,6 +914,8 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
 
     mem_table, mem_findings = memory_findings(data["container_memory"], previous)
     findings += mem_findings
+    # CPU is measurement only: no finding is ever created from it.
+    cpu_table = cpu_rows(data["container_cpu"], now, previous)
 
     red = [f for f in findings if f.get("severity") == "red"]
     return {
@@ -821,6 +928,8 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
         "measurements": measurements,
         "mounts": mount_table,
         "container_memory": {r["name"]: r for r in mem_table},
+        "container_cpu": {r["id"]: r for r in cpu_table},
+        "cpu_table": cpu_table,
         "memory_table": [{k: r[k] for k in ("service", "limit", "peak", "percent", "max_events", "oom_kill", "restarts")}
                          for r in mem_table],
         "coverage": {
@@ -831,7 +940,9 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
             "line_counts_status": "provided_in_raw" if data["line_counts"] else "unavailable_metadata_only",
             **mount_cov,
         },
-        "headline": {k: data[k] for k in ("disk", "memory", "docker_df", "top_containers_by_memory")},
+        "headline": {**{k: data[k] for k in ("disk", "memory", "docker_df", "top_containers_by_memory")},
+                     "host_cpus": data["host"]["cpus"], "loadavg": data["host"]["loadavg"],
+                     "top_containers_by_cpu": top_cpu(cpu_table)},
         "diagnostics": data["diagnostics"],
         "previous_collected_at": prev_t,
     }

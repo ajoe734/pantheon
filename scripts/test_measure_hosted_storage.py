@@ -992,5 +992,63 @@ class StageBoundTests(unittest.TestCase):
                 mhs.collect(d / "raw.txt", t)
 
 
+def cpu_raw(*lines, now=NOW):
+    return "\n".join(["@@time", str(now), "@@host", "cpus|12", "loadavg|7.10 9.00 12.50", "@@cpu", *lines, "@@end"])
+
+
+def iso(epoch):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+
+
+class ContainerCpu(unittest.TestCase):
+    manifest = {"entries": []}
+    START = NOW - 10000
+
+    def row(self, name, cid, usec, started=None, reason="-"):
+        return f"{name}|{name}|{cid}|{iso(started or self.START)}|{usec if usec is not None else '-'}|{reason}"
+
+    def test_since_start_and_interval(self):
+        prev = mhs.build_report(cpu_raw(self.row("a", "id1", 5_000_000_000), now=NOW - 86400), self.manifest)
+        cur = mhs.build_report(cpu_raw(self.row("a", "id1", 5_000_000_000 + 86400 * 2_000_000)), self.manifest, prev)
+        r = cur["cpu_table"][0]
+        self.assertAlmostEqual(r["cores_since_start"], round((5_000_000_000 + 86400 * 2_000_000) / 1e6 / 10000, 3))
+        self.assertEqual(r["cores_interval"], 2.0)
+        self.assertIsNone(r["interval_null_reason"])
+
+    def test_recreated_container_is_reset_never_negative(self):
+        prev = mhs.build_report(cpu_raw(self.row("a", "id1", 9_000_000_000), now=NOW - 86400), self.manifest)
+        for cid, started, usec in (("id2", NOW - 100, 1_000_000), ("id1", self.START, 1_000)):
+            cur = mhs.build_report(cpu_raw(self.row("a", cid, usec, started)), self.manifest, prev)
+            r = cur["cpu_table"][0]
+            self.assertIsNone(r["cores_interval"])
+            self.assertEqual(r["interval_null_reason"], "reset")
+
+    def test_missing_cpu_stat_is_null_with_reason(self):
+        cur = mhs.build_report(cpu_raw(self.row("a", "id1", None, reason="cpu_stat_unreadable"),
+                                       self.row("b", "id2", None, reason="-")), self.manifest)
+        for r in cur["cpu_table"]:
+            self.assertIsNone(r["cores_since_start"])
+            self.assertEqual(r["since_start_null_reason"], "cpu_stat_unreadable")
+        self.assertEqual(cur["headline"]["top_containers_by_cpu"], [])
+
+    def test_top_ten_ranking_and_headline(self):
+        rows = [self.row(f"c{i:02d}", f"id{i}", (i + 1) * 100_000_000) for i in range(12)]
+        cur = mhs.build_report(cpu_raw(*rows), self.manifest)
+        top = cur["headline"]["top_containers_by_cpu"]
+        self.assertEqual([t["name"] for t in top], [f"c{i:02d}" for i in range(11, 1, -1)])
+        self.assertEqual(cur["headline"]["host_cpus"], 12)
+        self.assertEqual(cur["headline"]["loadavg"], [7.1, 9.0, 12.5])
+
+    def test_cpu_never_creates_finding_or_red(self):
+        cur = mhs.build_report(cpu_raw(self.row("a", "id1", 10 ** 15), self.row("b", "id2", None, reason="cpu_stat_unreadable")),
+                               self.manifest)
+        self.assertEqual(cur["findings"], [])
+        self.assertEqual(cur["status"], "green")
+
+    def test_probe_never_reads_env(self):
+        self.assertNotIn("Config.Env", mhs.REMOTE_SCRIPT)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -119,6 +119,20 @@ The recorded peaks cover about one hour (evening) on release 80d4cf2ca without a
 
 cgroup `oom_kill` and `memory.peak` are reset by a restart, so a zero `oom_kill` next to a restart count above zero is not evidence that no kill happened (check dmesg on the host). Counters reset when a container is recreated; a counter lower than in the previous report is treated as a reset and reports nothing. Collection is read-only: `docker ps`, `docker inspect` (needs docker socket access, which the transport user already has) and reads of world-readable files under `/sys/fs/cgroup/system.slice/docker-<id>.scope/`. Nothing is written on hosted.
 
+## CPU measurement (measure only)
+
+The same daily run (`dev-storage-budget.yml`, 03:17Z) also reads, for every running container, the cumulative CPU time `usage_usec` from the cgroup `cpu.stat` (not `docker stats`, which is a point sample), the container id and `State.StartedAt`, plus the host CPU count and `/proc/loadavg`. Nothing is written on hosted and no container environment is read. There is no CPU limit, no finding and no gate: CPU values never turn the run red.
+
+Report fields (`cpu_table`, also keyed by container id in `container_cpu`):
+
+| field | meaning |
+|---|---|
+| `usage_usec` | cumulative CPU time of the container in microseconds; null when `cpu.stat` is unreadable (`cpu_stat_unreadable`) or has no `usage_usec` line (`usage_usec_missing`), never zero |
+| `cores_since_start` | `usage_usec` over uptime (report time minus start time): the average number of cores used since the container started; hides bursts and a long idle history |
+| `cores_interval` | average cores between the previous report and this one, only when the previous report holds the same container id with the same start time; null with `interval_null_reason` `reset` when the container was recreated or restarted (or the counter went down), `no_previous_report`, `not_in_previous_report` or `previous_usage_unavailable`; never negative |
+
+`headline.top_containers_by_cpu` lists the ten containers with the highest `cores_since_start`; `headline.host_cpus` and `headline.loadavg` give the host CPU count and 1/5/15 minute load averages next to the memory headline. Use since-start for steady consumers and the interval value for what happened since the last day.
+
 ## Rollback
 
 Limits live only in the dev compose file. Revert the commit (or set `DEV_MEM_LIMIT_<SERVICE>` to a larger value) to roll back; the previous accepted release is unaffected. Staging and production compose files are untouched (tested).

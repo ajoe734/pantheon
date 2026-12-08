@@ -1588,6 +1588,17 @@ def _resolve_scalar_param(node: Mapping[str, Any], parameters: Mapping[str, Any]
     )
 
 
+# Read-only series evaluation (evaluate_factor_series) emits null, never 0.0, on a
+# zero denominator. Live strategy evaluation keeps its historical 0.0 behaviour.
+_NULL_ON_ZERO_DENOM: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "factor_null_on_zero_denom", default=False
+)
+
+
+def _zero_denom_value() -> float:
+    return math.nan if _NULL_ON_ZERO_DENOM.get() else 0.0
+
+
 def _align_two_series(
     a: list[float],
     b: list[float],
@@ -1718,7 +1729,7 @@ def _eval_node_series(
             elif op == "mul":
                 out.append(x * y)
             elif op in {"div", "ratio"}:
-                out.append((x / y) if abs(y) > _EPSILON else 0.0)
+                out.append((x / y) if abs(y) > _EPSILON else _zero_denom_value())
             elif op == "signed_power":
                 if abs(x) <= _EPSILON:
                     out.append(0.0)
@@ -1766,7 +1777,7 @@ def _eval_node_series(
             elif op == "delta":
                 out[t] = cur - prev
             elif op == "pct_change":
-                out[t] = ((cur - prev) / prev) if abs(prev) > _EPSILON else 0.0
+                out[t] = ((cur - prev) / prev) if abs(prev) > _EPSILON else _zero_denom_value()
         return out, False
 
     # Single-series rolling window operators
@@ -1818,7 +1829,7 @@ def _eval_node_series(
                 out[t] = std
             elif op == "ts_zscore":
                 mean, std = _window_mean_std(w)
-                out[t] = ((w[-1] - mean) / std) if std > _EPSILON else 0.0
+                out[t] = ((w[-1] - mean) / std) if std > _EPSILON else _zero_denom_value()
             elif op == "ts_rank":
                 if d == 1:
                     out[t] = 0.5
@@ -1968,6 +1979,28 @@ def trailing_bars_required(
     return _required_bars(node)
 
 
+def rolling_cost(node: Mapping[str, Any], parameters: Mapping[str, Any], n_bars: int) -> int:
+    """Upper-bound CPU cost of evaluating ``node`` over ``n_bars``: the sum across the whole
+    AST of ``n_bars * window`` for rolling/correlation operators and ``n_bars`` otherwise."""
+    def _cost(n: Any) -> int:
+        if not isinstance(n, Mapping):
+            return 0
+        op = str(n.get("op", ""))
+        args = list(n.get("args", ()))
+        own = n_bars
+        if op in _ROLLING_OPERATORS or op in {"ts_corr", "ts_cov"}:
+            window_arg = args[2] if op in {"ts_corr", "ts_cov"} and len(args) > 2 else (
+                args[1] if len(args) > 1 else None
+            )
+            try:
+                own = n_bars * max(int(_resolve_scalar_param(window_arg, parameters)), 1)
+            except (FactorRuleValidationError, TypeError, ValueError):
+                raise FactorRuleValidationError("rolling window is not a bounded integer")
+        return own + sum(_cost(a) for a in args)
+
+    return _cost(node)
+
+
 def evaluate_factor_expression(
     node: Mapping[str, Any],
     env: Mapping[str, Sequence[float]],
@@ -2003,24 +2036,75 @@ def factor_rule_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _join_inputs_on_timestamps(
+    env: Mapping[str, Sequence[float]],
+    timestamps: Sequence[str],
+    input_timestamps: Mapping[str, Sequence[str]] | None,
+) -> dict[str, tuple[float, ...]]:
+    """Reindex every input onto the master UTC axis (missing bars become NaN).
+
+    Inputs without their own axis must already match the master axis length; a
+    silent tail-index alignment of differently sized inputs is never performed.
+    """
+    master = [_timestamp_utc(t) for t in timestamps]
+    if len(set(master)) != len(master):
+        raise FactorRuleValidationError("duplicate timestamps on master axis")
+    if any(a >= b for a, b in zip(master, master[1:])):
+        raise FactorRuleValidationError("master timestamps must be strictly increasing")
+    index = {t: i for i, t in enumerate(master)}
+    out: dict[str, tuple[float, ...]] = {}
+    for name, seq in env.items():
+        # None / non-finite inputs are missing bars (NaN), never a crash or a zero fill.
+        values = [math.nan if v is None else float(v) for v in seq]
+        own = (input_timestamps or {}).get(name)
+        if own is None:
+            if len(values) != len(master):
+                raise FactorRuleValidationError(
+                    f"input '{name}' has {len(values)} bars but the timestamp axis has {len(master)}"
+                )
+            out[name] = tuple(values)
+            continue
+        if len(own) != len(values):
+            raise FactorRuleValidationError(f"input '{name}' timestamps/values length mismatch")
+        joined = [math.nan] * len(master)
+        prev_u: datetime | None = None
+        for ts, v in zip(own, values):
+            u = _timestamp_utc(ts)
+            if prev_u is not None and u <= prev_u:
+                raise FactorRuleValidationError(
+                    f"input '{name}' timestamps must be strictly increasing"
+                )
+            prev_u = u
+            i = index.get(u)
+            if i is not None:
+                joined[i] = v
+        out[name] = tuple(joined)
+    return out
+
+
 def evaluate_factor_series(
     node: Mapping[str, Any],
     env: Mapping[str, Sequence[float]],
     parameters: Mapping[str, Any],
     timestamps: Sequence[str],
+    input_timestamps: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[list[tuple[str, float | None]], int]:
     """Read-only per-bar series of a factor expression via the canonical evaluator.
 
     Returns ``(points, warmup_count)``. Non-finite evaluator values become ``None``
-    (never zero-filled); warm-up is the leading run of ``None``. When binary ops
-    shorten the series, output is aligned to the tail of ``timestamps``.
+    (never zero-filled); warm-up is the leading run of ``None``.
+    Inputs are joined on UTC timestamp (``input_timestamps``) onto ``timestamps``;
+    zero denominators (div/ratio/pct_change/ts_zscore) yield ``None``, not 0.0.
     """
     parsed = parse_factor_expression(
         node, allow_cross_sectional=False, allow_literal_constants=False
     )
-    tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
-                 for k, seq in env.items()}
-    series, is_scalar = _eval_node_series(parsed, tuple_env, parameters)
+    tuple_env = _join_inputs_on_timestamps(env, timestamps, input_timestamps)
+    token = _NULL_ON_ZERO_DENOM.set(True)
+    try:
+        series, is_scalar = _eval_node_series(parsed, tuple_env, parameters)
+    finally:
+        _NULL_ON_ZERO_DENOM.reset(token)
     if is_scalar and len(series) == 1:
         series = series * len(timestamps)
     if len(series) > len(timestamps):
