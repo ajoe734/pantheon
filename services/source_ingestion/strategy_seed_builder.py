@@ -502,7 +502,7 @@ def build_exploratory_research_seed(
 
     source_ids = _unique_strings(
         (
-            f"research-backtest:{result_digest}",
+            f"research-backtest:{backtest_run_id}",
             *([f"market-snapshot:{snapshot_id}"] if snapshot_id else ()),
             *(
                 [f"quant-diagnostics:{diagnostics_evidence.get('artifact_id')}"]
@@ -529,11 +529,7 @@ def build_exploratory_research_seed(
             (market_snapshot or {}).get("trace_id") if isinstance(market_snapshot, Mapping) else None,
         )
     )
-    # Deterministic identity: the replayed backtest has a fresh ephemeral run id but the same
-    # result digest/snapshot, so bundle and source ids must not embed the run id (idempotent replay).
-    bundle_id = "evb-exploratory-" + _short_hash(
-        [clean_tenant, clean_persona, result_digest, snapshot_id, manifest_digest, clean_hypothesis]
-    )
+    bundle_id = f"evb-exploratory-{_short_hash([clean_tenant, clean_persona, backtest_run_id, result_digest])}"
     evidence_item_ids = _unique_strings(
         (
             f"evi-backtest-{_short_hash([backtest_run_id, result_digest])}",
@@ -595,7 +591,11 @@ def build_exploratory_research_seed(
         },
     )
 
-    seed_metadata = {
+    seed = StrategySpecSeedBuilder().build_seed(
+        bundle,
+        created_by=clean_persona,
+        created_at=timestamp,
+        metadata={
             "tenant_id": clean_tenant,
             "persona_id": clean_persona,
             "research_mode": "exploratory",
@@ -614,38 +614,9 @@ def build_exploratory_research_seed(
             "paper_pool_mutated": False,
             "runtime_binding_mutated": False,
             "orders_mutated": False,
-    }
-    seed = StrategySpecSeedBuilder().build_seed(
-        bundle,
-        created_by=clean_persona,
-        created_at=timestamp,
-        metadata=seed_metadata,
+        },
         negative_memory_records=negative_memory_records,
     )
-    return bundle, finalize_exploratory_seed(seed)
-
-
-def exploratory_seed_metadata(bundle: EvidenceBundle) -> dict[str, Any]:
-    """Seed metadata for an exploratory bundle (used when materializing via SeedMaterializationService)."""
-    m = dict(bundle.metadata or {})
-    return {
-        "tenant_id": m.get("tenant_id"),
-        "persona_id": m.get("persona_id"),
-        "research_mode": "exploratory",
-        "formal_experiment_allowed": False,
-        "review_inbox_target": "strategy_seed_review_inbox",
-        "backtest_run_id": m.get("backtest_run_id"),
-        "backtest_result_digest": m.get("backtest_result_digest"),
-        "snapshot_id": m.get("snapshot_id"),
-        "dataset_manifest_digest": m.get("dataset_manifest_digest"),
-        "approval_mutated": False,
-        "paper_pool_mutated": False,
-        "runtime_binding_mutated": False,
-        "orders_mutated": False,
-    }
-
-
-def finalize_exploratory_seed(seed: StrategySpecSeed) -> StrategySpecSeed:
     lineage = dict(seed.lineage)
     promo = list(lineage.get("promotion_requires") or [])
     if "seed_review_inbox" not in promo:
@@ -656,7 +627,7 @@ def finalize_exploratory_seed(seed: StrategySpecSeed) -> StrategySpecSeed:
     seed_payload = seed.to_dict()
     seed_payload["lineage"] = lineage
     seed_payload["status"] = StrategySpecSeedStatus.DRAFT.value
-    return StrategySpecSeed.from_dict(seed_payload)
+    return bundle, StrategySpecSeed.from_dict(seed_payload)
 
 
 def build_strategy_spec_seed_lineage_edge(

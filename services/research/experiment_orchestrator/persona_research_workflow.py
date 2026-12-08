@@ -558,11 +558,19 @@ def run_exploratory_hypothesis_workflow(
         backtest["trace_id"] = str(trace_id)
 
     try:
+        # The replayed backtest has a fresh ephemeral run id but the same result digest, so the seed's
+        # bundle/source identity is keyed on the digest + snapshot (idempotent replay), never the run id.
+        _seed_identity = hashlib.sha256(
+            json.dumps(
+                [clean_tenant, clean_persona, backtest.get("result_digest"), (market_snapshot or {}).get('snapshot_id') or backtest.get('snapshot_id'), hypothesis],
+                sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:16]
         evidence_bundle, strategy_seed = build_exploratory_research_seed(
             hypothesis=hypothesis,
             tenant_id=clean_tenant,
             persona_id=clean_persona,
-            backtest_evidence=backtest,
+            backtest_evidence={**backtest, "backtest_run_id": f"bt-{_seed_identity}"},
             diagnostics_evidence=diagnostics_evidence,
             market_snapshot=market_snapshot,
             asset_class=(asset_class,),
@@ -582,15 +590,45 @@ def run_exploratory_hypothesis_workflow(
         # Materialize through SeedMaterializationService: idempotent on the deterministic bundle id
         # and screened against store negative memory, like every other seed path.
         from services.source_ingestion.seed_materializer import SeedMaterializationError, SeedMaterializationService
-        from services.source_ingestion.strategy_seed_builder import exploratory_seed_metadata, finalize_exploratory_seed
+        from services.source_ingestion.strategy_seed_builder import StrategySpecSeedBuilder
+        from services.source_ingestion.strategy_seed_builder import StrategySpecSeed, StrategySpecSeedStatus
 
+        class _ExploratoryBuilder(StrategySpecSeedBuilder):
+            def build_seed(self, *args: Any, **kwargs: Any) -> Any:  # exploratory lineage, draft status
+                seed = super().build_seed(*args, **kwargs)
+                lineage = dict(seed.lineage)
+                promo = list(lineage.get("promotion_requires") or [])
+                if "seed_review_inbox" not in promo:
+                    promo.append("seed_review_inbox")
+                lineage.update(promotion_requires=promo, research_mode="exploratory", formal_experiment_allowed=False)
+                payload = seed.to_dict()
+                payload["lineage"] = lineage
+                payload["status"] = StrategySpecSeedStatus.DRAFT.value
+                return StrategySpecSeed.from_dict(payload)
+
+        bundle_meta = dict(evidence_bundle.metadata or {})
+        service = SeedMaterializationService(seed_store, created_by=clean_persona)
+        service._builder = _ExploratoryBuilder()
         try:
-            materialized = SeedMaterializationService(seed_store, created_by=clean_persona).materialize(
+            materialized = service.materialize(
                 evidence_bundle,
                 requested_by=clean_persona,
                 created_at=evidence_bundle.created_at,
-                metadata=exploratory_seed_metadata(evidence_bundle),
-                seed_finalizer=finalize_exploratory_seed,
+                metadata={
+                    "tenant_id": clean_tenant,
+                    "persona_id": clean_persona,
+                    "research_mode": "exploratory",
+                    "formal_experiment_allowed": False,
+                    "review_inbox_target": "strategy_seed_review_inbox",
+                    "backtest_run_id": bundle_meta.get("backtest_run_id"),
+                    "backtest_result_digest": bundle_meta.get("backtest_result_digest"),
+                    "snapshot_id": bundle_meta.get("snapshot_id"),
+                    "dataset_manifest_digest": bundle_meta.get("dataset_manifest_digest"),
+                    "approval_mutated": False,
+                    "paper_pool_mutated": False,
+                    "runtime_binding_mutated": False,
+                    "orders_mutated": False,
+                },
             )
         except SeedMaterializationError as exc:
             raise PersonaResearchWorkflowError("exploratory_seed_rejected", str(exc), status_code=422) from exc

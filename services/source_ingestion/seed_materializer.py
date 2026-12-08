@@ -113,7 +113,6 @@ class SeedMaterializationService:
         created_at: datetime | str | None = None,
         metadata: Mapping[str, Any] | None = None,
         negative_memory_records: Sequence[Mapping[str, Any] | Any] = (),
-        seed_finalizer: Any | None = None,
     ) -> SeedMaterializationResult:
         """Materialize one EvidenceBundle into one idempotent StrategySpecSeed."""
 
@@ -179,9 +178,6 @@ class SeedMaterializationService:
             )
         except StrategySpecSeedError as exc:
             raise SeedMaterializationError(str(exc)) from exc
-
-        if seed_finalizer is not None:
-            seed = seed_finalizer(seed)
 
         if existing is not None and _seeds_replay_equal(existing, seed):
             return SeedMaterializationResult(
