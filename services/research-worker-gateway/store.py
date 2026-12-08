@@ -233,7 +233,12 @@ class ResearchWorkerGatewayStore:
             serialized_updated = json.loads(json.dumps(updated))
             if serialized_updated != existing:
                 jobs[job_id] = serialized_updated
+                dropped = self._prune_jobs(jobs)
                 self._write_map(self.jobs_path, jobs)
+                if dropped and self.outputs_path.exists():
+                    outputs = self._read_map(self.outputs_path)
+                    self._prune_outputs(outputs, dropped)
+                    self._write_map(self.outputs_path, outputs)
             return json.loads(json.dumps(serialized_updated))
 
     def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]:

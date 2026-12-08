@@ -1246,3 +1246,20 @@ def test_worker_store_caps_jobs_and_outputs_and_keeps_active_jobs(tmp_path) -> N
     assert "j5" in job_ids and "j1" not in job_ids
     output_ids = {o["output_id"] for o in gateway_store.list_outputs()}
     assert output_ids <= {"o4", "o5"} and "o5" in output_ids
+
+
+def test_worker_store_update_job_prunes_when_running_jobs_turn_terminal(tmp_path) -> None:
+    from store import ResearchWorkerGatewayStore  # noqa: E402
+
+    gateway_store = ResearchWorkerGatewayStore(tmp_path)
+    gateway_store.max_jobs = 2
+    gateway_store.max_outputs = 10
+    for i in range(4):  # running jobs are never pruned on put
+        gateway_store.put_job({"job_id": f"j{i}", "status": "running", "created_at": f"2026-01-0{i + 1}T00:00:00Z"})
+        gateway_store.put_output({"output_id": f"o{i}", "job_id": f"j{i}", "created_at": f"2026-01-0{i + 1}T00:00:00Z"})
+    assert len(gateway_store.list_jobs()) == 4
+    for i in range(4):
+        gateway_store.update_job(f"j{i}", lambda job: {**job, "status": "completed"})
+    job_ids = {job["job_id"] for job in gateway_store.list_jobs()}
+    assert len(job_ids) == 2 and job_ids == {"j2", "j3"}
+    assert {o["output_id"] for o in gateway_store.list_outputs()} == {"o2", "o3"}

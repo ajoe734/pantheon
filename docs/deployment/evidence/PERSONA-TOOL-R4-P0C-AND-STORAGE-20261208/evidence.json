@@ -3,15 +3,25 @@
   "scope": "R4 live-path and storage-budget fixes (P0-C wait poll writer, P2-B worker jobs/outputs, P2-C research tasks/runs/artifacts)",
   "changes": {
     "services/consultation/meetings.py": "MAX_WAIT_DEADLINE_SECONDS=86400 caps _resolve_wait_deadline; unchanged waiting poll returns stored meeting (executor sync becomes put_meeting no-op); resume only on waited-ticket evidence, not earlier chair evidence",
-    "services/research-worker-gateway/store.py": "max_jobs/max_outputs (default 500, env-tunable); oldest terminal jobs and their outputs pruned in the same write; active jobs never pruned",
+    "services/research-worker-gateway/store.py": "max_jobs/max_outputs (default 500, env-tunable); oldest terminal jobs and their outputs pruned in the same write; active jobs never pruned; update_job also prunes jobs/outputs (running jobs become terminal there)",
     "services/research/store.py": "prune_record_map with per-file caps 5000/5000/10000 (env-tunable); oldest terminal records pruned in _put_record",
-    "docs/operations/storage-manifest.json": "runtime_budgets entries for worker_jobs.json, worker_outputs.json, research_tasks.json, research_runs.json, research_artifacts.json; consult_lifecycle_events.jsonl entry updated"
+    "docs/operations/storage-manifest.json": "runtime_budgets entries for worker_jobs.json, worker_outputs.json, research_tasks.json, research_runs.json, research_artifacts.json; consult_lifecycle_events.jsonl entry updated",
+    "services/consultation/workflow_executor.py": "_HttpMeetingStoreProxy records first owner read; executor skips POST /sync of an unchanged waiting_for_evidence meeting (detail view's volatile execution_state previously forced a ~14KB lifecycle append per poll)"
   },
   "verification": {
     "consultation (test_persona_meetings, evidence_binding, action_loop)": "337 passed, 18 skipped",
     "worker gateway tests + storage manifest guard + p2c workflow": "53 passed, 2 skipped, 2 failed",
     "check_storage_manifest.py": "passed: true",
-    "known_preexisting_failures": "test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_backtest and test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_and_probe fail identically on the unmodified baseline (numpy missing in the local venv)"
+    "known_preexisting_failures": "test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_backtest and test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_and_probe fail identically on the unmodified baseline (numpy missing in the local venv)",
+    "r4_rereview_fix_run": {
+      "consultation action_loop+evidence_binding+recovery_http + worker gateway tests": "171 passed, 18 skipped",
+      "test_persona_meetings.py": "212 passed",
+      "p2c workflow": "7 passed",
+      "new_tests": [
+        "test_http_proxy_detects_unchanged_wait_poll_so_executor_skips_sync",
+        "test_worker_store_update_job_prunes_when_running_jobs_turn_terminal"
+      ]
+    }
   },
   "not_verified": [
     "No hosted measurement; P2-B/P2-C tools are off on hosted so growth figures are design ceilings",

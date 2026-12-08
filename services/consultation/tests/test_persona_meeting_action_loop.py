@@ -2868,3 +2868,16 @@ def test_waiting_poll_ignores_unrelated_chair_evidence_and_returns_stored_record
     assert result == stored
     assert result["wait_state"]["status"] == "waiting"
     assert Store.puts == 0
+
+
+def test_http_proxy_detects_unchanged_wait_poll_so_executor_skips_sync(monkeypatch):
+    from services.consultation import workflow_executor as we
+
+    detail = {"meeting_id": "mtg-wait", "status": "waiting_for_evidence",
+              "execution_state": {"attempt_count": 1, "updated_at": "t1"}}
+    monkeypatch.setattr(we, "_api_get", lambda *_a, **_k: copy.deepcopy(detail))
+    proxy = we._HttpMeetingStoreProxy(object(), "mtg-wait", "trace")  # type: ignore[arg-type]
+    meeting = proxy.get_meeting("mtg-wait")
+    assert proxy.unchanged_since_load(meeting)  # volatile execution_state alone never forces a /sync
+    meeting["status"] = "round_2"
+    assert not proxy.unchanged_since_load(meeting)
