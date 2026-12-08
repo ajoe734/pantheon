@@ -8038,6 +8038,19 @@
    "size": "about 2 to 8 KB per artifact; file at cap about 20 to 80 MB",
    "task": "PERSONA-TOOL-R4-P0C-AND-STORAGE-20261208",
    "writer": "services/research/store.py ResearchOrchestratorStore._put_record (whole-file atomic rewrite; P2-C persona_research_workflow creates formal records through it)"
+  },
+  {
+   "cadence": "one file per Dev Root, written once before the image build; read only by compensation or restore of that run; 0 writes on component bff or when no baseline folder exists",
+   "cap": "one line per expected steady image reference (about 31 lines)",
+   "cleanup": "removed with its baseline-<run>-<attempt>-<candidate> folder by the existing scripts/dev_release_artifact_retention.py prune run before each root build (deploy_nonprod_vm.sh)",
+   "count_at_hosted_scale": "1 file per kept baseline folder (a handful)",
+   "growth_per_day": "bounded by Dev Roots per day; about 4 KB per Root, no new job or gate",
+   "name": "compose-image-refs.txt",
+   "owner": "dev deploy script (Dev Root compensation)",
+   "register_class": "RC1",
+   "size": "service|reference|image_id lines, about 31 lines, a few KB",
+   "task": "DEV-COMPENSATION-RETAG-BASELINE-20261208",
+   "writer": "scripts/deploy_nonprod_vm.sh record_dev_compose_image_refs inside the existing baseline folder, atomic mv, mode 0600; no new scheduler or recurring writer"
   }
  ]
 }
