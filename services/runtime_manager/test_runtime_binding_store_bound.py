@@ -299,3 +299,29 @@ def test_mid_move_canonical_write_failure_keeps_binding_in_a_file(tmp_path, monk
     r = RuntimeBindingStore(canonical, now_fn=lambda: NOW)
     assert r.get("old") is not None and r.get("live") is not None
     assert r.get("x") is None
+
+
+class _FakeSenderObserver:
+    _sender = object()
+
+    def __call__(self, binding):
+        pass
+
+
+def test_unacked_retirement_stays_hot_and_ack_lands_in_archive(tmp_path):
+    store = _store(tmp_path)
+    store.add_retirement_observer(_FakeSenderObserver())
+    store.create(_b("rb-old", pool="p-old"))
+    store.retire("rb-old", retired_at=_iso(90))
+    assert store.list_archived() == []  # unacked: held hot
+    store.patch_metadata(
+        "rb-old",
+        {"retirement_telemetry_event_id": "e1", "retirement_telemetry_acked_at": _iso(0)},
+    )
+    store.create(_b("rb-new", pool="p-new"))  # next save rotates the acked one
+    assert [b.binding_id for b in store.list_archived()] == ["rb-old"]
+    store.patch_metadata("rb-old", {"retirement_telemetry_acked_at": "2026-12-09T00:00:00Z"})
+    reloaded = _store(tmp_path)
+    assert reloaded.get("rb-old").metadata["retirement_telemetry_acked_at"] == "2026-12-09T00:00:00Z"
+    with pytest.raises(Exception):
+        store.patch_metadata("rb-old", {"other": 1})

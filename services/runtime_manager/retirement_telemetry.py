@@ -206,7 +206,8 @@ class RetirementTelemetryEmitter:
         if self._store is None:
             return []
         out: List[RuntimeBinding] = []
-        for binding in self._store.list_all():
+        lister = getattr(self._store, "list_terminal_incl_archived", None) or self._store.list_all
+        for binding in lister():
             if not binding.is_terminal() or not binding.retired_at:
                 continue
             expected = retirement_event_id(binding.binding_id, binding.retired_at)

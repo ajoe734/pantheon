@@ -70,7 +70,11 @@ ARCHIVE_METADATA_KEYS = (
     "replacement_kind",
     "replacement_parent_binding_id",
     "replacement_binding_id",
+    # Telemetry ack state, so a sweep never re-emits an archived retirement.
+    "retirement_telemetry_event_id",
+    "retirement_telemetry_acked_at",
 )
+ARCHIVE_PATCHABLE_PREFIX = "retirement_telemetry_"
 LEGACY_COPY_MARKER = ".pre-null-lineage-retire-"
 
 
@@ -381,6 +385,9 @@ class RuntimeBindingStore:
     def list_all(self) -> List[RuntimeBinding]:
         return list(self._bindings.values())
 
+    def list_terminal_incl_archived(self) -> List[RuntimeBinding]:
+        return list(self._bindings.values()) + list(self._archive.values())
+
     def list_archived(self) -> List[RuntimeBinding]:
         return list(self._archive.values())
 
@@ -535,6 +542,18 @@ class RuntimeBindingStore:
         """Merge metadata into an existing binding."""
         binding = self.require(binding_id)
         if binding_id not in self._bindings:
+            if self._archive_path and all(
+                str(k).startswith(ARCHIVE_PATCHABLE_PREFIX) for k in metadata_patch
+            ):
+                # Archived records stay immutable except for retirement
+                # telemetry ack state, which the sweep must be able to record.
+                meta = {**binding.metadata, **metadata_patch}
+                updated = RuntimeBinding(**{**binding.to_dict(), "metadata": meta})
+                new_archive = dict(self._archive)
+                new_archive[binding_id] = updated
+                self._write_archive(new_archive)
+                self._archive = new_archive
+                return updated
             raise RuntimeBindingError(
                 f"RuntimeBinding {binding_id!r} is archived and immutable."
             )
@@ -689,6 +708,15 @@ class RuntimeBindingStore:
                 continue
             ts = _parse_ts(b.retired_at)
             if ts is not None and ts < cutoff:
+                # With a retirement-telemetry emitter attached, keep an
+                # unacknowledged retirement hot until the sweep acks it.
+                if any(
+                    getattr(o, "_sender", None) is not None
+                    for o in self._retirement_observers
+                ) and not (
+                    (b.metadata or {}).get("retirement_telemetry_acked_at")
+                ):
+                    continue
                 moved.append(b)
         return moved
 

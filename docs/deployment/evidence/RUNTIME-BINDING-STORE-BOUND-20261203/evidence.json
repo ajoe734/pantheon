@@ -153,5 +153,11 @@
     "patch_metadata": "Archived bindings are immutable: patch_metadata raises RuntimeBindingError and never touches _bindings. Test: test_patch_metadata_rejects_archived_binding",
     "ac7_tests": "Real verified_paper_account_lineage across an archived predecessor (and fail-closed without it); service.replace + idempotent replay across rotation; true mid-move failure (archive already written, canonical write raises, canonical still holds the record, reload recovers)."
   },
-  "existing_tests_changed": false
+  "existing_tests_changed": false,
+  "ci_red_fix": {
+    "failure": "Service suites (runtime): 4 telemetry retirement-ack tests (services/telemetry/test_runtime_summary_projection.py TestRetirementEventDeliveryThroughRealAuth) — ack write hit 'archived and immutable' and sweep ignored archived bindings.",
+    "fix": "Rotation holds back a terminal binding whose retirement telemetry is unacked while an emitter with a sender is attached; patch_metadata allows only retirement_telemetry_* keys on archived records (archive rewritten atomically with .bak); compaction preserves ack keys; emitter.pending() scans hot+archive.",
+    "tradeoff": "If telemetry is down, unacked retirements stay in the canonical file until acked (bounded by retired count; no data loss).",
+    "tests_changed": "none weakened; added test_unacked_retirement_stays_hot_and_ack_lands_in_archive"
+  }
 }
