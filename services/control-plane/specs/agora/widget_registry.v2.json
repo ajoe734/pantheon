@@ -2399,6 +2399,58 @@
       "release": {
         "state": "active"
       }
+    },
+    {
+      "widget_type": "factor_series",
+      "display_name": "因子序列",
+      "description": "受治理的唯讀因子時間序列（PIT、null 不補零）",
+      "category": "generic",
+      "renderer": "chart_spec",
+      "allowed_chart_kinds": [
+        "line"
+      ],
+      "allowed_data_sources": [
+        "agora.factor.series"
+      ],
+      "required_fields": [
+        "timestamp",
+        "value"
+      ],
+      "optional_fields": [],
+      "allowed_transforms": [
+        "filter",
+        "sort",
+        "top_k",
+        "aggregate",
+        "window",
+        "rolling_mean",
+        "percent_change",
+        "rank",
+        "percentile",
+        "normalize",
+        "winsorize",
+        "zscore",
+        "bucket",
+        "time_bucket"
+      ],
+      "allowed_interactions": [
+        "request_widget_revision"
+      ],
+      "sensitivity": "user_private",
+      "phase": "any",
+      "status": "active",
+      "allowed_renderer_adapters": [
+        "echarts"
+      ],
+      "allowed_composition": {
+        "layer": false,
+        "facet": false,
+        "concat": false
+      },
+      "allowed_selections": [],
+      "release": {
+        "state": "active"
+      }
     }
   ]
 }
