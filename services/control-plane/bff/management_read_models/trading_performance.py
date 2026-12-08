@@ -45,6 +45,13 @@ _BINDING_ID_IN_TEXT_RE = re.compile(r"\b(rb-[a-zA-Z0-9_-]+)\b")
 _RUNTIME_ID_IN_TEXT_RE = re.compile(r"\b(rt-[a-zA-Z0-9_-]+)\b")
 
 
+def normalize_zero(value: Optional[float]) -> Optional[float]:
+    """Serve negative zero as 0.0 (adding 0.0 maps -0.0 to 0.0)."""
+    if value is None:
+        return None
+    return value + 0.0
+
+
 def finite_number(value: Any) -> Optional[float]:
     if isinstance(value, bool) or value is None or value == "":
         return None
@@ -760,7 +767,7 @@ def extract_binding_ledger_performance(
     cash, cash_reason = _extract_ledger_cash(raw, latest_obs, portfolio_value, initial_cash)
     gross_exposure: Optional[float] = None
     if portfolio_value is not None and cash is not None:
-        gross_exposure = round(portfolio_value - cash, 6)
+        gross_exposure = normalize_zero(round(round(portfolio_value, 6) - cash, 6))
     else:
         reasons["gross_exposure"] = cash_reason if cash is None else "missing_portfolio_value"
 
@@ -780,11 +787,11 @@ def extract_binding_ledger_performance(
     realized_pnl, realized_reason = _extract_fill_ledger_realized_pnl(raw)
     unrealized_pnl: Optional[float] = None
     if pnl is not None and realized_pnl is not None:
-        unrealized_pnl = round(pnl - realized_pnl, 6)
+        unrealized_pnl = normalize_zero(round(pnl - realized_pnl, 6))
     else:
         explicit_unrealized = finite_number(raw.get("unrealized_pnl"))
         if explicit_unrealized is not None:
-            unrealized_pnl = round(explicit_unrealized, 6)
+            unrealized_pnl = normalize_zero(round(explicit_unrealized, 6))
         else:
             reasons["unrealized_pnl"] = "missing_pnl" if pnl is None else (realized_reason or "realized_pnl_unavailable")
 
@@ -799,17 +806,17 @@ def extract_binding_ledger_performance(
             prior_samples = [(at, obs) for at, obs in known_obs if at < session_open_dt]
             if prior_samples:
                 prior_pnl = float(prior_samples[-1][1]["pnl"])
-                pnl_today = round(float(latest_obs["pnl"]) - prior_pnl, 6)
+                pnl_today = normalize_zero(round(float(latest_obs["pnl"]) - prior_pnl, 6))
             else:
                 inception_dt = parse_rfc3339(latest_obs.get("period_start_at"))
                 if inception_dt is not None and inception_dt >= session_open_dt:
-                    pnl_today = round(float(latest_obs["pnl"]), 6)
+                    pnl_today = normalize_zero(round(float(latest_obs["pnl"]), 6))
                 else:
                     reasons["pnl_today"] = "missing_prior_session_valuation"
     else:
         explicit_daily = finite_number(raw.get("pnl_today") if raw.get("pnl_today") is not None else raw.get("daily_pnl"))
         if explicit_daily is not None:
-            pnl_today = round(explicit_daily, 6)
+            pnl_today = normalize_zero(round(explicit_daily, 6))
         else:
             reasons["pnl_today"] = "missing_session_valuation_series"
 
@@ -835,16 +842,16 @@ def extract_binding_ledger_performance(
         {
             "valuation_method": valuation_method,
             "has_valued_sample": has_valued_sample,
-            "pnl": round(pnl, 6) if pnl is not None else None,
+            "pnl": normalize_zero(round(pnl, 6)) if pnl is not None else None,
             "initial_cash": round(initial_cash, 6) if initial_cash is not None else None,
-            "portfolio_value": round(portfolio_value, 6) if portfolio_value is not None else None,
-            "nav": round(portfolio_value, 6) if portfolio_value is not None else None,
-            "cash": cash,
+            "portfolio_value": normalize_zero(round(portfolio_value, 6)) if portfolio_value is not None else None,
+            "nav": normalize_zero(round(portfolio_value, 6)) if portfolio_value is not None else None,
+            "cash": normalize_zero(cash),
             "gross_exposure": gross_exposure,
             "return": round(return_on_capital, 8) if return_on_capital is not None else None,
             "return_on_capital": round(return_on_capital, 8) if return_on_capital is not None else None,
             "pnl_return": round(return_on_capital, 8) if return_on_capital is not None else None,
-            "realized_pnl": realized_pnl,
+            "realized_pnl": normalize_zero(realized_pnl),
             "unrealized_pnl": unrealized_pnl,
             "pnl_today": pnl_today,
             "fill_count": fill_count,
@@ -922,7 +929,7 @@ def compute_trading_portfolio_totals(
         if missing_reasons:
             reasons[out_key] = missing_reasons[0]
             return None
-        return round(sum(values), 6)
+        return normalize_zero(round(sum(values), 6))
 
     total_nav = _sum_field("portfolio_value", "totalNav")
     total_cash = _sum_field("cash", "totalCash")
@@ -933,7 +940,7 @@ def compute_trading_portfolio_totals(
 
     leverage: Optional[float] = None
     if gross_exposure is not None and total_nav is not None and total_nav > 0:
-        leverage = round(gross_exposure / total_nav, 6)
+        leverage = normalize_zero(round(gross_exposure / total_nav, 6))
     else:
         reasons["leverage"] = (
             reasons.get("grossExposure")
