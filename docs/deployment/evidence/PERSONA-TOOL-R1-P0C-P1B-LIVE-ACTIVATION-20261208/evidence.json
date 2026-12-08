@@ -5,7 +5,7 @@
   "reviewer": "Claude",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_dev_sha": "8ea0cab2315fcd84891ea96149578d006aba6745",
+  "base_dev_sha": "e6cfcd34741051327467a1a3a9a4dc17d5a8d0c3",
   "depends_on": [
     "PERSONA-TOOL-R3-ALLOWLIST-GUARDS-20261208"
   ],
@@ -44,6 +44,7 @@
   "changed_files_and_symbols": {
     "integrations/openclaw/persona_agent_sync.py": [
       "PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL",
+      "PERSONA_PLUGIN_BROKERED_TOOLS",
       "DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS",
       "ENV_PERSONA_NATIVE_V3_ENABLED",
       "persona_native_v3_rollback_active",
@@ -78,6 +79,7 @@
     ],
     "services/openclaw-gateway-adapter/persona_tool_broker.py": [
       "PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL",
+      "PERSONA_PLUGIN_BROKERED_TOOLS (plugin_runtime attestation, llm_input_observed merge, run quota reporting)",
       "MAX_CHILD_DELEGATION_EVENTS",
       "CHILD_DELEGATION_TTL_SECONDS",
       "_ActionEvidenceSegmentInput",
@@ -85,6 +87,9 @@
       "http_action_evidence_get",
       "child_delegations SQLite table + durable recovery across 1h run TTL",
       "sessions_spawn camelCase/snake_case keys, parent_persona_id check, server-derived depth cap, real cap-2 concurrency slot booking"
+    ],
+    "services/control-plane/bff/tests/test_risk_runtime_capability.py": [
+      "test_gateway_plugin_tools_cannot_drift_from_profile (aligns openclaw.plugin.json contracts.tools to PERSONA_PLUGIN_BROKERED_TOOLS while preserving v2 baseline and v3 native profile invariants)"
     ],
     "services/openclaw-gateway-adapter/main.py": [
       "POST /internal/persona-tools/v1/child-announce",
@@ -209,6 +214,18 @@
       "exit_code": 0,
       "result": "Old bug assertion fails as expected: ENSURE gw allow=['read', 'persona_proposal_submit', 'persona_memory_recall', 'persona_mental_model_read', 'persona_capability_snapshot', 'tool_search'], profile_revision preserved, grants=['tool_search'], zero unintended v3 widening.",
       "proves": "Claude's 2026-12-07 R1 daily-ensure reset reproduction no longer reproduces and preserves exact granted tools."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "result": "13 passed, 0 failed (test_risk_runtime_capability.py); check_storage_manifest passed=true, entries=392, bounded=42, waivers=4, failures=[]; test inventory ok (post-merge against origin/dev e6cfcd347)",
+      "proves": "Fixes Test sweep (shard 0) failure in test_gateway_plugin_tools_cannot_drift_from_profile by aligning plugin contracts.tools with PERSONA_PLUGIN_BROKERED_TOOLS while preserving v2 baseline and v3 native profile drift guards."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/openclaw-gateway-adapter/test_persona_tool_broker.py services/persona/test_tool_profile_revisions.py services/persona/test_tool_capability_requests.py services/control-plane/persona/ services/governance/test_lesson_rule_targets.py services/persona/test_tool_lifecycle_governance.py",
+      "exit_code": 0,
+      "result": "BFF test architecture 39/39; broker+revisions+requests 93 passed / 4 skipped; control-plane/persona+governance 248/248; Batch 1 (risk capability + runtime schema probe + rollback + agent sync + trading adapter + ooda) 142 passed / 4 skipped; plugin npm test 37/37",
+      "proves": "Zero regressions across broker attestation/quota, BFF architecture, control-plane persona, governance, and gateway plugin suites after aligning PERSONA_PLUGIN_BROKERED_TOOLS."
     }
   ],
   "runtime_budget_and_storage": {
@@ -231,7 +248,7 @@
       "governance.approval_decisions / governance.audit_events / audit.jsonl (incremental P1-A rows bounded at emission by <= 2/cycle + cross-cycle dedup + per-tenant cap; whole-table retention remains RC3 WP3.1)",
       "DEV-A bridge inbox .orchestrator/assistant-dev-packets (<= 50 pending, <= 200 terminal packets, <= 200 receipts, 90d retention via prune_persona_tool_gap_inbox)"
     ],
-    "storage_manifest_check": "passed=true, failures=[], entries=391, bounded=41"
+    "storage_manifest_check": "passed=true, failures=[], entries=392, bounded=42"
   },
   "residual_findings": [
     {
