@@ -1433,3 +1433,18 @@ def test_r4_p1a_tenant_cap_isolation_cross_cycle_dedup_and_real_terminal_transit
     assert r_after_prune.status_code == 201, r_after_prune.text
     assert records.get(req1_id) is None and records.get(req2_id) is None
 
+
+
+def test_record_engineering_sync_never_relabels_one_terminal_state_as_another():
+    from services.persona.tool_capability_requests import PersistentToolCapabilityRequestOwner
+
+    store = PersistentToolCapabilityRequestOwner.__new__(PersistentToolCapabilityRequestOwner)
+    calls = []
+    for current_status in ("declined", "rejected", "expired"):
+        current = {"status": current_status, "content_digest": "d", "persona_summary": None}
+        store.get = lambda **k: current  # type: ignore[method-assign]
+        store.record_apply_transition = lambda **k: calls.append(k)  # type: ignore[method-assign]
+        out = store.record_engineering_sync(persona_id="p", tenant_id="t", request_id="r", status="revoked",
+                                            content_digest="d", actor_id="a")
+        assert out is current
+    assert calls == []

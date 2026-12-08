@@ -3972,3 +3972,36 @@ class TestOpenClawAssistantProvider(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_governed_mcp_reconcile_has_a_production_startup_caller(monkeypatch):
+    """ensure_governed_mcp_servers must run from adapter startup, not only from a manual POST."""
+    import threading
+
+    import main as adapter_main
+
+    calls = []
+    ran = threading.Event()
+
+    def fake_ensure(runner, env=None):
+        calls.append(runner)
+        ran.set()
+        return {"status": "ok"}
+
+    monkeypatch.setattr(adapter_main, "ensure_governed_mcp_servers", fake_ensure)
+    monkeypatch.setenv(adapter_main.GOVERNED_MCP_RECONCILE_INTERVAL_ENV, "900")
+    adapter_main._governed_mcp_reconcile_state.update(thread=None, stop=None, last=None)
+    try:
+        adapter_main.start_governed_mcp_reconcile()
+        assert ran.wait(5), "startup hook never reconciled"
+        assert adapter_main._governed_mcp_reconcile_state["thread"].daemon is True
+    finally:
+        adapter_main.stop_governed_mcp_reconcile()
+    assert calls
+
+    failing = adapter_main.reconcile_governed_mcp_servers_once(
+        runner=lambda a: None, env={})
+    assert failing["status"] in {"ok", "failed"}
+    monkeypatch.setattr(adapter_main, "ensure_governed_mcp_servers",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("gateway down")))
+    assert adapter_main.reconcile_governed_mcp_servers_once()["status"] == "failed"

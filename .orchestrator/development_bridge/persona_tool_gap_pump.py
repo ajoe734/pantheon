@@ -193,9 +193,14 @@ def pump_persona_tool_gaps(
             try:
                 gov = call("GET", f"{gov_url}/api/governance/approvals/{quote(decision_id, safe='')}",
                            {"Authorization": f"Bearer {gov_token}", "X-Tenant-Id": tenant_id}, None)
-                if str(record.get("status") or "") in TERMINAL_REQUEST_STATES or \
+                record_status = str(record.get("status") or "")
+                if record_status in {"declined", "rejected"}:
+                    # Terminal and never an engineering task: relabelling it revoked would corrupt the owner record.
+                    summary["skipped"] += 1
+                    continue
+                if record_status in TERMINAL_REQUEST_STATES or \
                         str(gov.get("decision_state") or "") in {"revoked", "expired"}:
-                    outcome = "expired" if "expired" in {record.get("status"), gov.get("decision_state")} else "revoked"
+                    outcome = "expired" if "expired" in {record_status, gov.get("decision_state")} else "revoked"
                     result = reconcile_persona_tool_gap_revocation(
                         record, repo_root=repo_root, inbox_dir=inbox_dir, key_store=key_store,
                         lifecycle_outcome=outcome, now_fn=now_fn)

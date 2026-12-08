@@ -348,7 +348,17 @@ def fetch_registry_strategy_spec_entry(strategy_spec_id: str, *, registry_url: s
     base = (registry_url or os.getenv("PANTHEON_REGISTRY_URL") or "http://registry:8087").rstrip("/")
     url = f"{base}/api/registry/strategy-specs/{urllib.parse.quote(canonical_id, safe='')}"
     headers: dict[str, str] = {}
-    token = configured_service_token("ALPHA_REPLICATION_REGISTRY_SERVICE_TOKEN")
+    # The alpha-replication worker carries its own registry token; the research orchestrator itself holds the
+    # registry-reader principal under PANTHEON_REGISTRY_SERVICE_TOKEN(_FILE). Try the worker token first, then
+    # the orchestrator read token, so the strict Registry GET is authenticated on either container.
+    try:
+        token = configured_service_token("ALPHA_REPLICATION_REGISTRY_SERVICE_TOKEN")
+        if not token:
+            token = configured_service_token("PANTHEON_REGISTRY_SERVICE_TOKEN")
+    except RuntimeError as exc:
+        raise PersonaResearchWorkflowError(
+            "strategy_spec_registry_unavailable", "registry read credential is unavailable", status_code=503
+        ) from exc
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
@@ -1679,3 +1689,88 @@ __all__ = [
     "run_governed_quantlib_analytics",
     "verify_formal_experiment_replay",
 ]
+
+
+def dispatch_persona_compute_request(
+    kind: str,
+    body: Mapping[str, Any],
+    *,
+    authority_base_url: str,
+    seed_store_path: str = "",
+) -> dict[str, Any]:
+    """Run one governed backtest / pricing request inside the dependency-bearing research image.
+
+    The OpenClaw adapter image carries neither vectorbt nor QuantLib, so it forwards the broker-validated
+    arguments here over authenticated HTTP. Every refusal is a ``PersonaResearchWorkflowError``.
+    """
+    from .authority import ResearchAuthorityHttpClient
+
+    arguments = body.get("arguments")
+    if not isinstance(arguments, Mapping):
+        raise PersonaResearchWorkflowError("invalid_compute_request", "arguments object is required", status_code=422)
+    tenant_id = str(body.get("tenant_id") or "").strip()
+    persona_id = str(body.get("persona_id") or "").strip()
+    trace_id = str(body.get("trace_id") or "").strip() or None
+    if not tenant_id or not persona_id:
+        raise PersonaResearchWorkflowError(
+            "invalid_compute_request", "tenant_id and persona_id are required", status_code=422
+        )
+    if kind == "pricing":
+        return run_governed_quantlib_analytics(
+            dataset_id=str(arguments.get("dataset_id") or ""),
+            source_dataset_refs=arguments.get("source_dataset_refs") or (),
+            valuation_date=str(arguments.get("valuation_date") or ""),
+            option_specs=arguments.get("option_specs") or (),
+            bond_specs=arguments.get("bond_specs") or (),
+            snapshot_id=arguments.get("snapshot_id"),
+            dataset_manifest_digest=arguments.get("dataset_manifest_digest"),
+            analysis_paths=arguments.get("analysis_paths"),
+            tenant_id=tenant_id,
+            persona_id=persona_id,
+        )
+    if kind != "backtest":
+        raise PersonaResearchWorkflowError("invalid_compute_request", f"unknown compute kind {kind!r}", status_code=404)
+    mode = str(arguments.get("research_mode") or "").strip().lower()
+    common = dict(
+        tenant_id=tenant_id,
+        persona_id=persona_id,
+        dataset=arguments.get("dataset") or {},
+        strategy_params=arguments.get("strategy_params"),
+        snapshot_id=arguments.get("snapshot_id"),
+        dataset_manifest_digest=arguments.get("dataset_manifest_digest"),
+        as_of=arguments.get("as_of"),
+        asset_class=str(arguments.get("asset_class") or "equity"),
+        market=str(arguments.get("market") or "TW"),
+        in_sample_fraction=float(arguments.get("in_sample_fraction") or 0.70),
+        init_cash=float(arguments.get("init_cash") or 100_000.0),
+        seed=int(arguments.get("seed") or 0),
+        trace_id=trace_id,
+    )
+    if mode == "exploratory":
+        seed_store = None
+        if seed_store_path and body.get("durable_write_authorized") is True:
+            from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
+
+            seed_store = StrategySpecSeedStore(path=seed_store_path)
+        return run_exploratory_hypothesis_workflow(
+            hypothesis=str(arguments.get("hypothesis") or ""),
+            diagnostics_evidence=arguments.get("diagnostics_evidence"),
+            market_snapshot=arguments.get("market_snapshot"),
+            seed_store=seed_store,
+            **common,
+        )
+    if mode == "formal_experiment":
+        authority = ResearchAuthorityHttpClient(authority_base_url, actor_id=f"persona:{persona_id}")
+        return run_formal_experiment_workflow(
+            authority=authority,
+            strategy_spec=arguments.get("strategy_spec") or {},
+            strategy_spec_id=arguments.get("strategy_spec_id"),
+            expected_checksum=str(arguments.get("strategy_spec_checksum") or ""),
+            approval_decision_id=str(arguments.get("approval_decision_id") or ""),
+            approver=str(arguments.get("approver") or ""),
+            approved_at=str(arguments.get("approved_at") or ""),
+            strategy_artifact=arguments.get("strategy_artifact"),
+            idempotency_key=arguments.get("idempotency_key"),
+            **common,
+        )
+    raise PersonaResearchWorkflowError("invalid_research_mode", f"unsupported research_mode: {mode!r}", status_code=422)

@@ -107,3 +107,31 @@ def test_engineering_sync_route_is_digest_bound_and_never_regresses_terminal(tmp
         "status": "approved", "content_digest": record["content_digest"], "persona_summary": "again"})
     assert after.status_code == 200 and after.json()["status"] == "revoked"
     assert after.json()["profile_changed"] is False
+
+
+def test_pump_never_relabels_declined_or_rejected_requests_as_revoked():
+    """Terminal declined/rejected owner records are skipped, not turned into a revoked receipt."""
+    from unittest import mock
+
+    record = {"request_id": "req-1", "status": "declined", "governance_decision_id": "dec-1",
+              "request": {"capability_gap_type": "missing_tool_permission"}}
+
+    class _Owner:
+        def __init__(self, *a, **k):
+            pass
+
+        def list_for_persona(self, **k):
+            return [record]
+
+    env = {
+        "PANTHEON_PERSONA_API_URL": "http://persona.test", "PANTHEON_GOVERNANCE_API_URL": "http://gov.test",
+        "PANTHEON_PERSONA_TOOL_GAP_TENANT_ID": "t", "PANTHEON_PERSONA_TOOL_GAP_PERSONA_IDS": "p",
+        "PANTHEON_PERSONA_TOOL_GAP_PERSONA_TOKEN": "a", "PANTHEON_PERSONA_TOOL_GAP_GOVERNANCE_TOKEN": "b",
+    }
+    with mock.patch.object(pump, "HttpPersonaRequestOwner", _Owner), \
+            mock.patch.object(pump, "classify_persona_tool_gap", lambda _g: {"engineering_eligible": True}), \
+            mock.patch.object(pump, "reconcile_persona_tool_gap_revocation") as reconcile:
+        out = pump.pump_persona_tool_gaps(
+            env=env, http=lambda *a: {"decision_state": "decided"}, repo_root="/tmp", inbox_dir=None, key_store={})
+    reconcile.assert_not_called()
+    assert out["skipped"] == 1 and out["synced"] == 0

@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("research-orchestrator")
@@ -1466,6 +1466,48 @@ def persona_market_data_snapshot(
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=500, content={"code": "market_data_internal_error",
                                                       "detail": type(exc).__name__})
+
+
+@app.post("/internal/persona-research/v1/{kind}")
+def persona_research_compute(
+    kind: str,
+    request: Request,
+    body: Dict[str, Any] = Body(...),
+    authorization: str | None = Header(default=None),
+) -> Any:
+    """vectorbt / QuantLib compute for the persona broker (the adapter image carries neither dependency)."""
+    import hmac
+
+    from fastapi.responses import JSONResponse
+
+    from services.research.experiment_orchestrator.persona_research_workflow import (
+        PersonaResearchWorkflowError,
+        dispatch_persona_compute_request,
+    )
+
+    expected = (os.getenv("PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN") or "").strip()
+    if not expected:
+        return JSONResponse(status_code=503, content={"reason": "research_compute_service_unconfigured"})
+    presented = (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
+    if not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
+        return JSONResponse(status_code=401, content={"reason": "research_compute_service_unauthorized"})
+    if kind not in {"backtest", "pricing"}:
+        return JSONResponse(status_code=404, content={"reason": "unknown_compute_kind"})
+    try:
+        return dispatch_persona_compute_request(
+            kind,
+            body,
+            authority_base_url=f"http://127.0.0.1:{request.url.port or os.getenv('PORT', '8101')}",
+            seed_store_path=(os.getenv("STRATEGY_SEED_STORE_PATH") or "").strip(),
+        )
+    except PersonaResearchWorkflowError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"reason": exc.reason, "message": str(exc)[:300], "extra": dict(exc.extra or {})},
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=500, content={"reason": "research_compute_internal_error",
+                                                      "message": type(exc).__name__})
 
 
 @app.post("/api/research-orchestrator/tasks", status_code=201)

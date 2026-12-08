@@ -82,7 +82,18 @@ def _profile_changed_failures(
         and request_id and decision_id
     ]
     effective = [r for r in bound if r.get("state") == "effective"]
-    if not approved:
+    decision_text = str(gov_record.get("decision") or "").lower()
+    ended_after_approval = (
+        state in {"revoked", "expired"}
+        or decision_text in {"revoked", "expired"}
+        or str(req_record.get("status") or "") in {"revoked", "expired"}
+    )
+    if ended_after_approval:
+        # A grant that was approved and later revoked/expired legitimately carries a bound revision and may have
+        # profile_changed=True in its history. The invariant is that no such revision is still effective.
+        if effective:
+            out.append("revoked_grant_revision_still_effective")
+    elif not approved:
         if claims_change is not False:
             out.append("profile_changed_before_approval")
         if bound:

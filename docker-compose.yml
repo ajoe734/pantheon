@@ -1009,6 +1009,8 @@ services:
     environment:
       PORT: "8101"
       RESEARCH_ORCHESTRATOR_DATA_DIR: /data/research-orchestrator
+      # Tenant the persona research-authority readback probe and formal_experiment workflow run under.
+      PANTHEON_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}
       MEMORY_SVC_URL: http://memory:8086
       PANTHEON_MEMORY_AUTH_TOKEN: ${PANTHEON_MEMORY_AUTH_TOKEN:-}
       PANTHEON_MEMORY_AUTH_TOKEN_FILE: ${PANTHEON_MEMORY_AUTH_TOKEN_FILE:-}
@@ -1078,6 +1080,8 @@ services:
       GOVERNED_MARKET_STORE_ROOT: ${GOVERNED_MARKET_STORE_ROOT:-/data/source-ingest/market_data_store}
       # Bearer secret for POST /internal/persona-market-data/v1/snapshot (pyarrow read for the persona broker).
       PERSONA_MARKET_DATA_SERVICE_TOKEN: ${PERSONA_MARKET_DATA_SERVICE_TOKEN:-}
+      # Bearer secret for POST /internal/persona-research/v1/{backtest,pricing} (vectorbt/QuantLib run here, not in the adapter).
+      PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN: ${PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN:-}
     volumes:
       - research-orchestrator-data:/data/research-orchestrator
       - dev-paper-research-tokens:/run/pantheon-principals:ro
@@ -1292,6 +1296,8 @@ services:
       PERSONA_TOOL_BROKER_MARKET_DATA_SERVICE_URL: http://research-orchestrator-svc:8101
       PERSONA_TOOL_BROKER_MARKET_DATA_SERVICE_TOKEN: ${PERSONA_MARKET_DATA_SERVICE_TOKEN:-}
       PERSONA_TOOL_BROKER_RESEARCH_ORCHESTRATOR_URL: http://research-orchestrator-svc:8101
+      PERSONA_TOOL_BROKER_RESEARCH_COMPUTE_SERVICE_URL: http://research-orchestrator-svc:8101
+      PERSONA_TOOL_BROKER_RESEARCH_COMPUTE_SERVICE_TOKEN: ${PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN:-}
       PERSONA_TOOL_BROKER_RESEARCH_WORKER_GATEWAY_URL: http://research-worker-gateway-compute-svc:8103
       PERSONA_TOOL_BROKER_RESEARCH_WORKER_GATEWAY_TOKEN: ${RESEARCH_WORKER_GATEWAY_AUTH_TOKEN:-}
     networks: [default, memory-llm-bridge]
@@ -3411,7 +3417,7 @@ services:
       PORT: "8103"
       PYTHONPATH: /workspace:/workspace/services/research-worker-gateway
       RESEARCH_WORKER_GATEWAY_DATA_DIR: /data/research-worker-gateway
-      RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS: ${RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS:-2}
+      RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS: ${RESEARCH_WORKER_GATEWAY_COMPUTE_MAX_ACTIVE_JOBS:-1}
       RESEARCH_WORKER_GATEWAY_ENABLE_PRODUCTION_ADAPTERS: "false"
       RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED: ${RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED:-false}
       PANTHEON_STATSMODELS_BACKEND: ${PANTHEON_STATSMODELS_BACKEND:-}

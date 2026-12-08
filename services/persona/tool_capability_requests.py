@@ -713,7 +713,9 @@ class PersistentToolCapabilityRequestOwner:
         current = self.get(persona_id=persona_id, tenant_id=tenant_id, request_id=request_id)
         if str(current.get("content_digest") or "") != str(content_digest or ""):
             raise ToolCapabilityRequestError("content_digest_mismatch", 409)
-        if current.get("status") in TERMINAL_REQUEST_STATES and status not in TERMINAL_REQUEST_STATES:
+        # A terminal request (declined/rejected/expired/revoked) is final: an engineering receipt can neither
+        # reactivate it nor relabel one terminal outcome as another (declined/rejected must never become revoked).
+        if current.get("status") in TERMINAL_REQUEST_STATES and status != current.get("status"):
             return current
         summary = str(persona_summary)[:400] if persona_summary else None
         if current.get("status") == status and (summary or "") == (current.get("persona_summary") or ""):

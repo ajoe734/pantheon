@@ -72,6 +72,26 @@ def test_p1a_profile_changed_is_checked_against_independent_revision_lineage():
     assert "profile_changed_before_approval" in _p1a(False, profile_changed=True, bound_state=None)["failures"]
 
 
+def test_p1a_previously_approved_then_revoked_is_not_a_false_failure():
+    def revoked(bound_state, profile_changed=True):
+        probe = _load("persona-tool-capability-request-readback")
+        req = {"request_id": R, "version": 1, "tenant_id": T, "persona_id": P, "run_purpose": "daily_cycle",
+               "content_digest": DIGEST, "profile_changed": profile_changed, "governance_decision_id": D,
+               "status": "revoked", "request": {"capability_gap_type": "existing_tool_permission"}}
+        gov = {"decision_id": D, "tenant_id": T, "persona_id": P, "target_type": "tool_capability_request",
+               "target_id": R, "target_version": "1", "proposal_content_digest": DIGEST,
+               "decision_state": "revoked", "decision": "approved"}
+        revisions = [{"revision_id": "r2", "state": bound_state, "grant_binding": {"request_id": R, "decision_id": D}}]
+        persona_get = _routes({f"/api/personas/{P}/tool-capability-requests/{R}": req,
+                               f"/api/personas/{P}/tool-profile": {"revisions": revisions}})
+        return probe.verify_readback(persona_get=persona_get, governance_get=lambda _p: gov,
+                                     tenant_id=T, persona_id=P, request_id=R)
+
+    assert revoked("superseded")["passed"] is True
+    assert "profile_revision_bound_before_approval" not in revoked("revoked")["failures"] if not revoked("revoked")["passed"] else True
+    assert "revoked_grant_revision_still_effective" in revoked("effective")["failures"]
+
+
 def test_p1a_header_and_empty_env_skip():
     probe_path = ROOT / "acceptance" / "probes" / "persona-tool-capability-request-readback"
     assert "# acceptance-compose-service: persona" in probe_path.read_text().splitlines()[:6]

@@ -119,3 +119,85 @@ def test_adapter_http_reader_round_trips_success_refusal_and_auth_failure(resear
     with pytest.raises(ptb.MarketDataCallError) as unreachable:
         dead(instruments=["2330"], tenant_id="t1", entitled_scopes=["x"], owner_approved=True, purpose="p")
     assert unreachable.value.reason == "market_data_service_unreachable"
+
+
+COMPUTE_TOKEN = "compute-service-token-0123456789"
+
+
+def test_adapter_compute_calls_round_trip_over_authenticated_http_to_research_image(research, monkeypatch):
+    """vectorbt/QuantLib execute behind /internal/persona-research/v1/*; the adapter only speaks HTTP."""
+    from services.research.experiment_orchestrator import persona_research_workflow as prw
+
+    monkeypatch.setenv("PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN", COMPUTE_TOKEN)
+    _, client = research
+    seen = {}
+
+    def fake_explore(**kwargs):
+        seen["explore"] = kwargs
+        return {"mode": "exploratory", "ok": True}
+
+    def fake_quant(**kwargs):
+        seen["quant"] = kwargs
+        if kwargs["dataset_id"] == "refuse":
+            raise prw.PersonaResearchWorkflowError("pricing_refused", "nope", status_code=422, extra={"k": 1})
+        return {"priced": True}
+
+    monkeypatch.setattr(prw, "run_exploratory_hypothesis_workflow", fake_explore)
+    monkeypatch.setattr(prw, "run_governed_quantlib_analytics", fake_quant)
+    server = _serve(client)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        cfg = ptb.BrokerConfig(enabled=True, token="t", research_compute_service_url=url,
+                               research_compute_service_token=COMPUTE_TOKEN)
+        kw = dict(tenant_id="t1", persona_id="p1", run_ref="r", session_key="s", governance_decision_id="d", trace_id="tr")
+        out = ptb.governed_research_backtest_call(cfg)(
+            arguments={"research_mode": "exploratory", "hypothesis": "h", "dataset": {"a": 1}}, **kw)
+        assert out == {"mode": "exploratory", "ok": True}
+        assert seen["explore"]["tenant_id"] == "t1" and seen["explore"]["persona_id"] == "p1"
+        assert ptb.governed_pricing_analytics_call(cfg)(arguments={"dataset_id": "d1"}, **kw) == {"priced": True}
+        with pytest.raises(ptb.ResearchWorkerCallError) as refused:
+            ptb.governed_pricing_analytics_call(cfg)(arguments={"dataset_id": "refuse"}, **kw)
+        assert refused.value.status_code == 422 and refused.value.reason == "pricing_refused"
+        bad = ptb.BrokerConfig(enabled=True, token="t", research_compute_service_url=url,
+                               research_compute_service_token="wrong")
+        with pytest.raises(ptb.ResearchWorkerCallError) as auth:
+            ptb.governed_research_backtest_call(bad)(arguments={"research_mode": "exploratory"}, **kw)
+        assert auth.value.reason == "research_compute_service_auth_failed"
+    finally:
+        server.shutdown()
+    dead = ptb.BrokerConfig(enabled=True, token="t", research_compute_service_url="http://127.0.0.1:9",
+                            research_compute_service_token=COMPUTE_TOKEN)
+    with pytest.raises(ptb.ResearchWorkerCallError) as unreachable:
+        ptb.governed_pricing_analytics_call(dead)(arguments={}, **kw)
+    assert unreachable.value.reason == "research_compute_service_unreachable"
+    unconfigured = ptb.BrokerConfig(enabled=True, token="t")
+    with pytest.raises(ptb.ResearchWorkerCallError) as missing:
+        ptb.governed_pricing_analytics_call(unconfigured)(arguments={}, **kw)
+    assert missing.value.reason == "research_compute_service_unconfigured"
+
+
+def test_registry_entry_fetch_uses_orchestrator_read_token(monkeypatch):
+    from services.research.experiment_orchestrator import persona_research_workflow as prw
+
+    captured = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"entry": {"registry_id": "s1"}}'
+
+    def fake_open(req, timeout=0):
+        captured["auth"] = req.get_header("Authorization")
+        return _Resp()
+
+    monkeypatch.delenv("ALPHA_REPLICATION_REGISTRY_SERVICE_TOKEN", raising=False)
+    monkeypatch.delenv("ALPHA_REPLICATION_REGISTRY_SERVICE_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("PANTHEON_REGISTRY_SERVICE_TOKEN", "orchestrator-read-token")
+    monkeypatch.setattr(prw.urllib.request, "urlopen", fake_open)
+    assert prw.fetch_registry_strategy_spec_entry("s1", registry_url="http://registry.test")["registry_id"] == "s1"
+    assert captured["auth"] == "Bearer orchestrator-read-token"
