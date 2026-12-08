@@ -344,3 +344,73 @@ def test_meeting_case_file_search_carries_consult_and_owned_meeting_id(tmp_path,
     assert searched[0]["caller_decision_type"] == "consult"
     assert searched[0]["source_event_id"] == created["meeting_id"]
     assert searched[0]["request_id"] == f"case-file-meeting-{created['meeting_id']}"
+
+
+# --- envelope_publication of an empty pool: the subject is the removed members still running ---
+
+def _publication_owners(monkeypatch, members, pins, *, history_status="published"):
+    calls = []
+
+    def owners_http(endpoint, path, **kwargs):
+        calls.append(path)
+        if path.endswith("/strategy-pool"):
+            return {"pool_version": 17, "members": members}
+        if path.endswith("/strategy-pool/publish-history"):
+            return {"data": {"published": {"16": {
+                "pool_version": 16, "status": history_status,
+                "members": [{"artifact_ref": r} for r in pins]}}}}
+        if path.startswith("/api/registry/entries/"):
+            ref = path.rsplit("/", 1)[1]
+            return {"registry_id": ref, "tenant_id": TENANT, "strategy_id": "drawdown",
+                    "metadata": {"underlyings": ["2330"], "instrument_class": "equity"}}
+        return {}
+
+    monkeypatch.setattr(wf.decision_case, "http_json", owners_http)
+    monkeypatch.setenv("PANTHEON_PERSONA_API_URL", "http://persona.invalid")
+    monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", "http://registry.invalid")
+    monkeypatch.setenv(wf.PUBLISH_HISTORY_URL_ENV, "http://bff.invalid")
+    return calls
+
+
+def _compose_publication(stack):
+    return wf._compose_panel_case_file(_config(stack, "http://unused"), {
+        "from_persona_id": INITIATOR, "request_id": "r-pub",
+        "metadata": {"panel": {"touches": []}}},
+        {"type": "envelope_publication", "id": "envelope-publication-x", "target_version": "17"})
+
+
+def test_empty_pool_publication_subject_is_removed_member_still_running(stack, monkeypatch):
+    _publication_owners(monkeypatch, [{"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone"])
+    case = _compose_publication(stack)
+    assert case["subject"]["member_artifact_refs"] == ["reg-gone"]
+
+
+def test_live_pool_publication_subject_is_unchanged(stack, monkeypatch):
+    calls = _publication_owners(monkeypatch, [
+        {"artifact_ref": "reg-live", "stage": "active"},
+        {"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone", "reg-live"])
+    case = _compose_publication(stack)
+    assert case["subject"]["member_artifact_refs"] == ["reg-live"]
+    assert not any(c.endswith("/publish-history") for c in calls)
+
+
+def test_member_removed_earlier_and_not_running_is_not_in_subject(stack, monkeypatch):
+    _publication_owners(monkeypatch, [
+        {"artifact_ref": "reg-old", "stage": "removed"},
+        {"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone"])
+    assert _compose_publication(stack)["subject"]["member_artifact_refs"] == ["reg-gone"]
+
+
+@pytest.mark.parametrize("pins,status", [([], "published"), (["reg-old"], "dispatched")])
+def test_empty_pool_with_nothing_running_blocks_with_named_reason(stack, monkeypatch, pins, status):
+    _publication_owners(monkeypatch, [{"artifact_ref": "reg-gone", "stage": "removed"}], pins,
+                        history_status=status)
+    with pytest.raises(wf.WorkflowBlocked, match="running envelope holds no removed member"):
+        _compose_publication(stack)
+
+
+def test_empty_pool_without_publish_history_owner_names_the_gap(stack, monkeypatch):
+    _publication_owners(monkeypatch, [{"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone"])
+    monkeypatch.delenv(wf.PUBLISH_HISTORY_URL_ENV)
+    with pytest.raises(wf.WorkflowBlocked, match="publish history owner unconfigured"):
+        _compose_publication(stack)
