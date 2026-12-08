@@ -13,6 +13,10 @@ For worker execution, read the [verified entrypoint and retirement map](./07_EXI
 
 Revision 2.3 starts with [the correction decisions](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md). Five `SD_FREEZE_*` files define Schema/Registry, Data/Factor, Library, [Vega-Lite](./SD_FREEZE_VEGA_LITE.md) and [Plugin Runtime](./SD_FREEZE_PLUGIN_RUNTIME.md). Their contradictory examples and unsafe frozen assumptions are corrected in place, including the two freezes added in existing PR #8587. Module and wiring work travels through real task-owned PRs and `depends_on`, not an assumed patch-request channel.
 
+## Implementation verification
+
+The [2026-12-08 implementation verification](./10_IMPLEMENTATION_VERIFICATION_2026-12-08.md) publishes the fixed-source report and reproducible evidence. Read its publication note first: Factor #8605 merged after the test snapshot and Library #8606 was open at the publication readback. Historical tests do not prove the newer dev head passes.
+
 ## Approved architecture and product scope
 
 Agora owns the trader workspace, chart rendering, plugin lifecycle and Library experience. Pantheon owns governed source data, Factor Rule calculation, research/artifacts and autonomous Persona policy. OpenClaw owns agent runtime/session/tool wiring. Ordinary Widget refresh follows the existing application/BFF path to data/calculation owners.

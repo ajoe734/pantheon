@@ -1,0 +1,620 @@
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md:45-73
+file_sha256=88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29
+   45 Extend **the same** `POST /bff/agora/trading-data/query` with the following proposed generated request type, **`WidgetDataQueryRequestV2`**. These are target contract fields to implement, not fields accepted by the current model. Objects reject unknown fields.
+   46 
+   47 | Field | Type / requirement |
+   48 |---|---|
+   49 | `request_version` | Required constant `"2.0"` |
+   50 | `widget_type` | Required nonempty Registry widget type; capability/presentation cross-check only |
+   51 | `data_source_id` | Required nonempty exact Registry-allowed source ID; selects source ownership |
+   52 | `query` | Required closed source-specific query object; full query participates in dispatch and request identity |
+   53 | `registry_version` | Required exact immutable Registry release |
+   54 | `registry_checksum` | Required `sha256:` + 64 lowercase hex over that exact Registry file's bytes, as defined by Schema Freeze |
+   55 | `cutoff` | Optional canonical UTC instant; server resolves omission once per request and echoes the effective cutoff |
+   56 
+   57 Tenant/user are derived from authenticated server context and passed internally to every owner operation. V2 accepts no body identity override. `widget_type`, Registry capabilities, selected source, source/dataset entitlement, query shape/limits and dependency pins are validated server-side before reading data. A mismatched/unknown source is never ignored or replaced with a widget's first allowed source.
+   58 
+   59 `data_source_id + query` is the source lookup identity. Where two widgets need different approved projections from the same source, the owner produces the declared projection after that lookup; `widget_type` cannot redirect the source or grant additional data. No generic arbitrary endpoint, SQL, URL or frontend calculation is part of the query.
+   60 
+   61 ### 2.2 Closed source variants and current coverage
+   62 
+   63 The initial source query variants are **`TradingSourceQueryV2`** for the inventoried ordinary sources and **`FactorSeriesQueryV2`** for `agora.factor.series`. `TradingSourceQueryV2` permits only optional `strategy_id` (nonempty string) and optional `limit` (integer 1–10,000); absent strategy means only the current principal's authorized scope. The source owner applies its stricter row/default bounds, filters and deterministic order before returning a result. No existing query field is silently dropped: unsupported filter/selection/sort/window parameters fail `INVALID_REQUEST` until an explicit versioned source variant supports them. A selection needing unsupported query semantics stays local or unavailable, never becomes a hidden source read. The generated schema/discriminated source mapping belongs to the one Schema Freeze bundle owner.
+   64 
+   65 | Widget context | Exact source | Owner / activation rule |
+   66 |---|---|---|
+   67 | `signal_decision_queue` | `agora.trading.events` | Existing decision-event adapter; fix scope propagation and verify provider/field shape before live acceptance |
+   68 | `candidate_ranking_table` | `agora.candidate.members` | Existing candidate owner; explicit ranking projection and field mapping |
+   69 | `candidate_ranking_table` | `agora.candidate.score_components` | No inspected adapter; explicitly unavailable until its real owner operation exists. Do not substitute members. |
+   70 | `candidate_funnel` | `agora.candidate.members` | Same candidate source authority with approved funnel projection |
+   71 | `evidence_trace` | `agora.research.evidence_refs` | Existing research-evidence owner with scoped provider/field mapping |
+   72 | `position_action_queue` | `agora.positions.summary` or `agora.trading.events` | Existing adapter names do not establish this complete Widget contract. Keep unavailable until an explicit typed owner projection is implemented; no implicit `account_positions` alias. |
+   73 | `factor_series` | `agora.factor.series` | Adapter exists but providers/default activation do not. Requires §4–§5 and a reviewed Registry entry permitting this source before Widget use. |
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md:61-81
+file_sha256=88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29
+   61 ### 2.2 Closed source variants and current coverage
+   62 
+   63 The initial source query variants are **`TradingSourceQueryV2`** for the inventoried ordinary sources and **`FactorSeriesQueryV2`** for `agora.factor.series`. `TradingSourceQueryV2` permits only optional `strategy_id` (nonempty string) and optional `limit` (integer 1–10,000); absent strategy means only the current principal's authorized scope. The source owner applies its stricter row/default bounds, filters and deterministic order before returning a result. No existing query field is silently dropped: unsupported filter/selection/sort/window parameters fail `INVALID_REQUEST` until an explicit versioned source variant supports them. A selection needing unsupported query semantics stays local or unavailable, never becomes a hidden source read. The generated schema/discriminated source mapping belongs to the one Schema Freeze bundle owner.
+   64 
+   65 | Widget context | Exact source | Owner / activation rule |
+   66 |---|---|---|
+   67 | `signal_decision_queue` | `agora.trading.events` | Existing decision-event adapter; fix scope propagation and verify provider/field shape before live acceptance |
+   68 | `candidate_ranking_table` | `agora.candidate.members` | Existing candidate owner; explicit ranking projection and field mapping |
+   69 | `candidate_ranking_table` | `agora.candidate.score_components` | No inspected adapter; explicitly unavailable until its real owner operation exists. Do not substitute members. |
+   70 | `candidate_funnel` | `agora.candidate.members` | Same candidate source authority with approved funnel projection |
+   71 | `evidence_trace` | `agora.research.evidence_refs` | Existing research-evidence owner with scoped provider/field mapping |
+   72 | `position_action_queue` | `agora.positions.summary` or `agora.trading.events` | Existing adapter names do not establish this complete Widget contract. Keep unavailable until an explicit typed owner projection is implemented; no implicit `account_positions` alias. |
+   73 | `factor_series` | `agora.factor.series` | Adapter exists but providers/default activation do not. Requires §4–§5 and a reviewed Registry entry permitting this source before Widget use. |
+   74 
+   75 `strategy_performance`, `account_positions` and `risk_metrics` adapters lack corresponding active Registry entries at the correction baseline. Retain them for their separately inventoried callers; their presence alone does not authorize new WidgetSpec sources. `overview_decision_queue` is not an implicit alias: an unsupported context returns unavailable until the schema owner explicitly releases a compatible entry/mapping. No fabricated `pos_default`, `cand_default`, confidence, score or expected value is permitted.
+   76 
+   77 The original Registry inventory also listed the following 38 entries without mapped adapters: `strategy_status_summary`, `strategy_completeness_map`, `research_progress`, `position_action_queue`, `risk_invalidation_panel`, `servant_assessment`, `backtest_summary`, `version_comparison`, `shadow_scoreboard`, `performance_attribution`, `winner_branch_scoreboard`, `branch_profitability_table`, `branch_accumulation_heatmap`, `branch_flow_price_overlay`, `related_branch_network`, `branch_migration_sankey`, `insider_branch_probability_graph`, `event_lead_timeline`, `event_lead_distribution`, `winner_branch_score_breakdown`, `expected_value_distribution`, `position_pyramid_plan`, `confidence_decomposition`, `supply_chain_graph`, `peer_laggard_scatter`, `relative_return_matrix`, `catalyst_timeline`, `candlestick_setup`, `breakout_candidate_queue`, `volatility_regime`, `spread_zscore`, `cointegration_stability`, `regime_probability`, `volatility_surface`, `greeks_risk_grid`, `liquidity_capacity`, `slippage_impact`, `execution_schedule`. This is the historical source gap list to recheck at implementation base, not a hosted availability assertion or permission to create fake data. Work packages record each source's implemented provider, real-data acceptance or explicit unavailable disposition.
+   78 
+   79 ### 2.3 Bounded v1 reader and rollout
+   80 
+   81 Retain one bounded parser for the existing unversioned `WidgetDataQueryRequest` on the same route. It verifies legacy body identity, accepts only inventoried v1 keys, and converts known widget/parameter mappings into the same canonical v2 command. A mapping is allowed only when the legacy adapter establishes one source and every supplied parameter has a typed equivalent. Missing/ambiguous mappings and extra parameters fail closed. This parser performs no independent fetch/calculation/authorization and is never a fallback after v2 failure.
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md:155-157
+file_sha256=88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29
+  155 **Timestamp alignment.** The source owner provides a canonical UTC bar/session axis with `calendar_id`, `calendar_version`, frequency and session rules. Normalize individual features using their own timestamped observations and join by timestamp. For equal-frequency bar inputs, missing an interior observation creates a null at that axis point; it never shifts later values or shortens the series by tail index. Equal array length is not evidence of equal timestamps. Reject duplicate/non-monotonic observation timestamps, invalid UTC instants, incompatible calendars/frequencies and inconsistent axis metadata with a controlled source/validation error. For lower-frequency/event features, only the governed feature's explicit projection/availability policy can map observations onto bars; do not add generic forward/back fill. No inner join may silently erase the missing bar.
+  156 
+  157 **Per-bar PIT.** Each feature input preserves `event_time`, `available_time`, governed lag value/unit and feature-definition identity. For output decision time `t`, use observations only when both `available_time <= min(t, cutoff)` and `event_time + governed_lag <= min(t, cutoff)`, applying the canonical owner's day/minute and session policy. Reuse the existing governed FeatureDefinition/PIT authority and extend it to this series boundary; do not implement a divergent BFF filter. A published-later revision must not leak into earlier bars simply because it meets the final query cutoff. Evaluate the full required input history for each output under that output's decision-time snapshot. Do not permanently mark an observation unavailable at its own event bar and reuse that mask for later lag/window outputs: it can become eligible later, while the previously evaluated earlier output remains unchanged. A point missing a not-yet-eligible observation has `not_yet_available`; absent availability/lag metadata for the dataset is an unavailable **request**, not a guessed zero-lag policy. A snapshot-as-of series cannot claim this historical-PIT contract. Provider inability to supply the required metadata keeps Factor unavailable.
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md:155-163
+file_sha256=88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29
+  155 **Timestamp alignment.** The source owner provides a canonical UTC bar/session axis with `calendar_id`, `calendar_version`, frequency and session rules. Normalize individual features using their own timestamped observations and join by timestamp. For equal-frequency bar inputs, missing an interior observation creates a null at that axis point; it never shifts later values or shortens the series by tail index. Equal array length is not evidence of equal timestamps. Reject duplicate/non-monotonic observation timestamps, invalid UTC instants, incompatible calendars/frequencies and inconsistent axis metadata with a controlled source/validation error. For lower-frequency/event features, only the governed feature's explicit projection/availability policy can map observations onto bars; do not add generic forward/back fill. No inner join may silently erase the missing bar.
+  156 
+  157 **Per-bar PIT.** Each feature input preserves `event_time`, `available_time`, governed lag value/unit and feature-definition identity. For output decision time `t`, use observations only when both `available_time <= min(t, cutoff)` and `event_time + governed_lag <= min(t, cutoff)`, applying the canonical owner's day/minute and session policy. Reuse the existing governed FeatureDefinition/PIT authority and extend it to this series boundary; do not implement a divergent BFF filter. A published-later revision must not leak into earlier bars simply because it meets the final query cutoff. Evaluate the full required input history for each output under that output's decision-time snapshot. Do not permanently mark an observation unavailable at its own event bar and reuse that mask for later lag/window outputs: it can become eligible later, while the previously evaluated earlier output remains unchanged. A point missing a not-yet-eligible observation has `not_yet_available`; absent availability/lag metadata for the dataset is an unavailable **request**, not a guessed zero-lag policy. A snapshot-as-of series cannot claim this historical-PIT contract. Provider inability to supply the required metadata keeps Factor unavailable.
+  158 
+  159 **Value validity.** `validity_reason` is a closed enum: `null`, `missing_input`, `insufficient_history`, `not_yet_available`, `zero_denominator`, `zero_variance`, `non_finite`. Finite valid values, including zero, have `validity_reason:null`; null values have exactly one non-null reason. A nullable source value is `missing_input`, not an exception or zero. Non-finite source/arithmetic values and undefined domains use `non_finite`; wire NaN/Infinity is forbidden. Unsupported types are rejected through controlled validation before evaluation.
+  160 
+  161 For this v2 release the owner retains the existing absolute tolerance **epsilon = `1e-12`** in the declared operand units, but changes the undefined result: `abs(denominator) <= epsilon` in `div`/`ratio`/`pct_change` returns null with `zero_denominator`. `ts_zscore` returns null with `zero_variance` when its population standard deviation is `<= epsilon`; `ts_corr` does so when either operand window's population standard deviation is `<= epsilon`. For the existing OLS operators, `ts_rsquare` returns null/`zero_variance` when its dependent-value population variance is `<= epsilon`; finite `ts_slope`/`ts_resi` of a constant window remain valid zero when time variance is nonzero. Finite standard deviation/covariance of a constant series can also legitimately be zero; `ts_std`/`ts_cov` retain it because they do not divide by it. Pin these exact branches and the full operator domain/validity matrix in semantic fixtures; fixing division alone is insufficient. A future scale-relative/unit normalization change requires another semantics version; never silently change epsilon per caller. A valid zero numerator with valid nonzero denominator remains zero; a zero z-score with nonzero variance also remains zero.
+  162 
+  163 **History and propagation.** Keep one output point for every requested governed bar, including nulls. A lag/window without enough required earlier positions produces `insufficient_history`. Once a window is structurally long enough, missing/ineligible inputs propagate their reason; rolling calculations cannot skip missing bars to fabricate a shorter complete window. Internally carry validity alongside values through the same AST. Resolve simultaneous invalid inputs deterministically: structural insufficient history first; then `not_yet_available`, `missing_input`, and other child reasons in canonical AST argument order; current-node undefined arithmetic is evaluated only after its operands are valid. `warmup_count` counts only the leading structural insufficient-history run. An all-null denominator or missing-data result retains its points/reasons and is not relabeled `INSUFFICIENT_HISTORY`.
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md:159-165
+file_sha256=88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29
+  159 **Value validity.** `validity_reason` is a closed enum: `null`, `missing_input`, `insufficient_history`, `not_yet_available`, `zero_denominator`, `zero_variance`, `non_finite`. Finite valid values, including zero, have `validity_reason:null`; null values have exactly one non-null reason. A nullable source value is `missing_input`, not an exception or zero. Non-finite source/arithmetic values and undefined domains use `non_finite`; wire NaN/Infinity is forbidden. Unsupported types are rejected through controlled validation before evaluation.
+  160 
+  161 For this v2 release the owner retains the existing absolute tolerance **epsilon = `1e-12`** in the declared operand units, but changes the undefined result: `abs(denominator) <= epsilon` in `div`/`ratio`/`pct_change` returns null with `zero_denominator`. `ts_zscore` returns null with `zero_variance` when its population standard deviation is `<= epsilon`; `ts_corr` does so when either operand window's population standard deviation is `<= epsilon`. For the existing OLS operators, `ts_rsquare` returns null/`zero_variance` when its dependent-value population variance is `<= epsilon`; finite `ts_slope`/`ts_resi` of a constant window remain valid zero when time variance is nonzero. Finite standard deviation/covariance of a constant series can also legitimately be zero; `ts_std`/`ts_cov` retain it because they do not divide by it. Pin these exact branches and the full operator domain/validity matrix in semantic fixtures; fixing division alone is insufficient. A future scale-relative/unit normalization change requires another semantics version; never silently change epsilon per caller. A valid zero numerator with valid nonzero denominator remains zero; a zero z-score with nonzero variance also remains zero.
+  162 
+  163 **History and propagation.** Keep one output point for every requested governed bar, including nulls. A lag/window without enough required earlier positions produces `insufficient_history`. Once a window is structurally long enough, missing/ineligible inputs propagate their reason; rolling calculations cannot skip missing bars to fabricate a shorter complete window. Internally carry validity alongside values through the same AST. Resolve simultaneous invalid inputs deterministically: structural insufficient history first; then `not_yet_available`, `missing_input`, and other child reasons in canonical AST argument order; current-node undefined arithmetic is evaluated only after its operands are valid. `warmup_count` counts only the leading structural insufficient-history run. An all-null denominator or missing-data result retains its points/reasons and is not relabeled `INSUFFICIENT_HISTORY`.
+  164 
+  165 **Parity.** Compare scalar/series consumers only under the same explicitly selected semantic version, governed inputs and time policy. Correct v2 results cannot be required to match the known legacy invalid-zero/tail-alignment defects. BFF/frontends render null gaps and preserve valid zero; they cannot repair this by converting every `0` to null or recalculating a financial operator locally.
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md:173-203
+file_sha256=88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29
+  173 ## 5. Bounded execution under the existing calculation owner
+  174 
+  175 ### 5.1 Required missing implementation
+  176 
+  177 The inspected Factor path has no established weighted CPU admission, enforceable deadline, process executor or result cache. The existing BFF management-read thread pool is a different I/O boundary, not proof of Factor CPU isolation. Implement a **bounded process execution adapter within the existing calculation owner/BFF deployment**, exposed through the existing query service and invoking the same canonical versioned evaluator. It is missing work with its own PR/capacity evidence. Do not pretend a suitable executor or durable task queue already exists; do not add a chart research fleet, second task store or separate service.
+  178 
+  179 The request path authenticates, validates, resolves bounded provider inputs and admits/awaits bounded work; the pure-Python evaluation runs outside its request worker in a controlled process. A thread pool or response timeout alone cannot contain GIL-bound work. Provider fetches have bounded rows/bytes and their own deadline so they cannot bypass admission by materializing unlimited inputs first.
+  180 
+  181 ### 5.2 Admission and calibrated limits
+  182 
+  183 Admission accounts for serialized AST bytes, total AST nodes/operator count, depth, feature/input count, returned and warm-up bars, memory bytes and operator-specific cost. Sum per-node cost over the actual tree; include rolling full scans, multiple passes, covariance and sort-based operators. Depth alone is not a workload estimate. For a single window-504 rolling node producing 5,000 bars with 503 warm-up inputs, each complete window scan touches **5,000 × 504 = 2,520,000** elements. Validation/sum/variance can each add work. This count is not a benchmark and does not establish a universal CPU multiplier or observed production DoS.
+  184 
+  185 The implementing owner PR supplies a versioned configuration profile with finite nonzero values for every item below, exact reference hardware/worker/build identity, and cold-input measurements. These are activation prerequisites; no implicit unlimited default is allowed.
+  186 
+  187 | Budget | Required bound/evidence |
+  188 |---|---|
+  189 | Input and weighted cost | Maximum AST bytes/nodes, features, total bars/bytes and weighted cost per request; current depth/window/output ceilings are upper limits, not a right to run every combination |
+  190 | Worker/process capacity | Maximum live evaluator processes, memory per process and total CPU/memory allocation; aggregate across all BFF processes/replicas |
+  191 | Queue | Maximum queued request count and bytes; queue wait deadline; rejected/expired queued items release their bounded memory |
+  192 | Principal fairness | Per-tenant and per-user in-flight, queued and cost/rate budgets; one tenant cannot consume all configured capacity |
+  193 | Time | Provider deadline, queue deadline and evaluator wall/CPU execution budget; total response deadline cannot leave unbounded background work |
+  194 | Recovery | Bounded process termination/replacement time, restart frequency and cleanup; no accumulating zombie processes/tasks |
+  195 | Optional cache | Count/byte/TTL caps, identity/entitlement/release revalidation, eviction and cleanup; measure cold requests separately |
+  196 
+  197 Process-local semaphores multiplied across replicas are not a tenant-wide guarantee. The release configuration must state whether quotas are partitioned conservatively or coordinated by an existing owner mechanism, and prove the aggregate bound. Use the existing runtime/storage evidence manifest for configuration/telemetry; do not introduce an unbounded persistent diagnostics writer.
+  198 
+  199 ### 5.3 Cancellation, deadlines and failure isolation
+  200 
+  201 Reject over-budget input before enqueueing. A full queue/quota returns the bounded busy state; do not start speculative duplicate computation. Queued cancellation removes the request and releases its input bytes. Queue expiry and client supersession prevent execution where it has not begun.
+  202 
+  203 Running work must stop within the declared budget: add bounded cooperative cancellation checkpoints in the canonical evaluation path and a tested process termination/replacement policy for overrun. Merely calling `Future.cancel()` or timing out the HTTP response does not stop already running Python. Admission tokens remain charged until the process exits or bounded computation actually stops. Never acknowledge freed capacity while an abandoned evaluator continues consuming it. Process failure returns a controlled unavailable state, discards partial results and cleans up buffers; neighboring ordinary BFF reads remain within their measured workload limits.
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md:209-224
+file_sha256=88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29
+  209 ### 6.1 Semantic target cases
+  210 
+  211 These fixtures specify target v2 behavior. They are **not passing tests of the current source**. The implementing owner commits them as canonical contract tests and exercises the public owner/adapter path, not only a duplicate oracle or parity with private legacy `_eval_node_series`. Preserve the original fixture's source identity in git history for historical regression only; `div_zero_denominator_is_zero_not_null` is withdrawn as a new-chart acceptance requirement.
+  212 
+  213 | ID | Inputs / operation | Required outcome |
+  214 |---|---|---|
+  215 | F1 valid zero | `div(0, 1)` at an eligible bar | `{value:0, validity_reason:null}` |
+  216 | F2 denominator | `div(1,0)` and `div(1,1e-15)` | Null, `zero_denominator`; `div(1,2e-12)` remains finite under the pinned epsilon |
+  217 | F3 percent change | Eligible prices `[0,1,2]`, lag 1 | `[null,null,1]`, reasons `[insufficient_history,zero_denominator,null]`; `warmup_count=1` |
+  218 | F4 variance | Constant eligible `[5,5,5]`, z-score window 2 | Three nulls with `[insufficient_history,zero_variance,zero_variance]`; `warmup_count=1` |
+  219 | F5 legitimate zero statistics | Eligible `[1,3,2]`, z-score window 3; constant-series `ts_std` / `ts_cov` / OLS | Final z-score zero with null reason because variance is positive; standard deviation/covariance/slope/residual valid zeros remain zero; constant-series R-squared is null/`zero_variance` |
+  220 | F6 missing interior bar | A at `t1,t2,t3,t4` = `[10,20,30,40]`; B at `t1,t3,t4` = `[1,3,4]`; add on four-bar axis | `[11,null,33,44]`, only t2 has `missing_input`; no date shift, `warmup_count=0` |
+  221 | F7 timestamp mismatch despite equal lengths | Different timestamps in two equal-length inputs | Join by declared axis with explicit gaps or reject incompatible axis; never positional alignment |
+  222 | F8 unavailable then eligible | Observation event t1, available t3; governed lag allows t2 | Cannot enter t1/t2 outputs; t2 reason `not_yet_available`; becomes eligible only at t3 under declared source projection |
+  223 | F9 lag later than publication | Event t1, available t1, governed lag reaches t3 | Cannot enter t1/t2 even though publication is early; eligibility at t3 |
+  224 | F10 nullable/domain input | Source null, non-finite value, `log(0)` | `missing_input` for null; `non_finite` for non-finite/domain failure; no `float(None)` exception, NaN or Infinity wire value |
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md:220-224
+file_sha256=88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29
+  220 | F6 missing interior bar | A at `t1,t2,t3,t4` = `[10,20,30,40]`; B at `t1,t3,t4` = `[1,3,4]`; add on four-bar axis | `[11,null,33,44]`, only t2 has `missing_input`; no date shift, `warmup_count=0` |
+  221 | F7 timestamp mismatch despite equal lengths | Different timestamps in two equal-length inputs | Join by declared axis with explicit gaps or reject incompatible axis; never positional alignment |
+  222 | F8 unavailable then eligible | Observation event t1, available t3; governed lag allows t2 | Cannot enter t1/t2 outputs; t2 reason `not_yet_available`; becomes eligible only at t3 under declared source projection |
+  223 | F9 lag later than publication | Event t1, available t1, governed lag reaches t3 | Cannot enter t1/t2 even though publication is early; eligibility at t3 |
+  224 | F10 nullable/domain input | Source null, non-finite value, `log(0)` | `missing_input` for null; `non_finite` for non-finite/domain failure; no `float(None)` exception, NaN or Infinity wire value |
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/research/service.py:1397-1427
+file_sha256=4c80b68322e613a15c4622c4500b3399d891c1ed14c435f1291cfe579cdf8287
+ 1397     def member_projection(
+ 1398         self,
+ 1399         pool: Dict[str, Any],
+ 1400         member: Dict[str, Any],
+ 1401         scope: Any,
+ 1402         recipe: Dict[str, Any],
+ 1403         *,
+ 1404         evidence_summary_mode: str = "list_response",
+ 1405     ) -> Dict[str, Any]:
+ 1406         pool_id = pool["pool_id"]
+ 1407         artifact_id = member["artifact_id"]
+ 1408         score = self.store.get_candidate_score(pool_id, artifact_id)
+ 1409         projection = _candidate_public_member(member)
+ 1410         if score is not None:
+ 1411             projection["current_score"] = _score_without_private_explanations(score)
+ 1412             projection["band"] = score["band"]
+ 1413             projection["rank"] = score["rank"]
+ 1414             projection["effective_score"] = score["effective_score"]
+ 1415         projection.update(
+ 1416             _member_truth_projection(
+ 1417                 pool=pool,
+ 1418                 member=member,
+ 1419                 score=score,
+ 1420                 reviews=self.store.list_candidate_reviews(pool_id, artifact_id),
+ 1421                 monitoring=self.store.get_candidate_monitoring(pool_id, artifact_id),
+ 1422                 recipe=recipe,
+ 1423                 evidence_summary_mode=evidence_summary_mode,
+ 1424                 operator_grade=_operator_grade_scope(scope),
+ 1425             )
+ 1426         )
+ 1427         return projection
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/research/store.py:212-265
+file_sha256=67a9146e7d600441130b2122f69f7ae66916284f4bb57066dadd88d8fe6fe1a9
+  212     def list_candidate_pools(
+  213         self,
+  214         *,
+  215         user_id: str,
+  216         tenant_id: str,
+  217         lifecycle_state: Optional[str] = None,
+  218         strategy_family: Optional[str] = None,
+  219         strategy_id: Optional[str] = None,
+  220         strategy_version: Optional[str] = None,
+  221         strategy_ref: Optional[str] = None,
+  222     ) -> List[Dict[str, Any]]:
+  223         with self._lock:
+  224             pools = []
+  225             for pool in self._candidate_pools.values():
+  226                 if pool.get("user_id") != user_id or pool.get("tenant_id") != tenant_id:
+  227                     continue
+  228                 if strategy_family:
+  229                     families = (pool.get("filter") or {}).get("strategy_families") or []
+  230                     metadata_family = (pool.get("metadata") or {}).get("strategy_family")
+  231                     if strategy_family not in families and strategy_family != metadata_family:
+  232                         continue
+  233                 if strategy_id:
+  234                     meta_sid = (pool.get("metadata") or {}).get("strategy_id")
+  235                     candidate_sids = {
+  236                         c.get("strategy_id") or (c.get("strategy_ref") or "").split("/")[-1]
+  237                         for c in pool.get("candidates", [])
+  238                     }
+  239                     if meta_sid != strategy_id and strategy_id not in candidate_sids:
+  240                         continue
+  241                 if strategy_version:
+  242                     meta_ver = (pool.get("metadata") or {}).get("strategy_version")
+  243                     candidate_vers = {c.get("strategy_version") for c in pool.get("candidates", [])}
+  244                     if meta_ver != strategy_version and strategy_version not in candidate_vers:
+  245                         continue
+  246                 if strategy_ref:
+  247                     candidate_refs = {c.get("strategy_ref") for c in pool.get("candidates", [])}
+  248                     meta_ref = (pool.get("metadata") or {}).get("strategy_ref")
+  249                     if meta_ref != strategy_ref and strategy_ref not in candidate_refs:
+  250                         continue
+  251                 if lifecycle_state:
+  252                     candidates = [
+  253                         dict(candidate)
+  254                         for candidate in pool.get("candidates", [])
+  255                         if candidate.get("lifecycle_state") == lifecycle_state
+  256                     ]
+  257                     if not candidates:
+  258                         continue
+  259                     filtered = dict(pool)
+  260                     filtered["candidates"] = candidates
+  261                     filtered["total"] = len(candidates)
+  262                     pools.append(filtered)
+  263                 else:
+  264                     pools.append(dict(pool))
+  265             return sorted(pools, key=lambda p: p.get("snapshot_at", ""), reverse=True)
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/research/store.py:704-717
+file_sha256=67a9146e7d600441130b2122f69f7ae66916284f4bb57066dadd88d8fe6fe1a9
+  704     def _list(self, kind: str, *, parent_id: Optional[str] = None, subject_id: Optional[str] = None) -> List[Dict[str, Any]]:
+  705         where, params = "aggregate_kind=%s", [kind]
+  706         if parent_id is not None:
+  707             where += " AND parent_id=%s"
+  708             params.append(parent_id)
+  709         if subject_id is not None:
+  710             where += " AND subject_id=%s"
+  711             params.append(subject_id)
+  712         with self._connect() as conn:
+  713             rows = conn.execute(
+  714                 f"SELECT payload FROM {self._records} WHERE {where} ORDER BY created_at, aggregate_id",
+  715                 tuple(params),
+  716             ).fetchall()
+  717         return [self._payload(row) for row in rows]  # type: ignore[misc]
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/adapters.py:33-58
+file_sha256=56ca633eeb21933272d66b0785378b6e427a01b6a104d18bdfa2e00d29b79cac
+   33 def _read_scoped_plans(store: Any, user_id: str, tenant_id: str, strategy_id: Optional[str]) -> List[Dict[str, Any]]:
+   34     """Tenant+user scoped research-plan read over the live research store.
+   35 
+   36     Uses a store-provided ``list_research_plans`` when available; otherwise reads the
+   37     plan aggregate of the Memory (``_plans``) / Postgres (``_list('plan')``) stores.
+   38     Raises AttributeError when the store exposes no plan read path (caller reports
+   39     SOURCE_UNAVAILABLE rather than an empty ok payload).
+   40     """
+   41     reader = getattr(store, "list_research_plans", None)
+   42     if callable(reader):
+   43         return list(reader(user_id=user_id, tenant_id=tenant_id, strategy_id=strategy_id))
+   44     if hasattr(store, "_plans") and hasattr(store, "_lock"):
+   45         with store._lock:
+   46             raw = [dict(p) for p in store._plans.values()]
+   47     else:
+   48         raw = list(store._list("plan"))
+   49     out = []
+   50     for p in raw:
+   51         if p.get("user_id") != user_id or p.get("tenant_id") != tenant_id:
+   52             continue
+   53         if strategy_id:
+   54             meta = p.get("metadata") or {}
+   55             if strategy_id not in (p.get("strategy_id"), meta.get("strategy_id")):
+   56                 continue
+   57         out.append(p)
+   58     return out
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/adapters.py:510-529
+file_sha256=56ca633eeb21933272d66b0785378b6e427a01b6a104d18bdfa2e00d29b79cac
+  510         if self._data_provider is not None:
+  511             candidates, data_as_of, _ = self._data_provider.get_candidate_members(
+  512                 tenant_id=request.tenant_id,
+  513                 user_id=request.user_id,
+  514                 strategy_id=request.params.get("strategy_id"),
+  515             )
+  516         else:
+  517             try:
+  518                 res_store = self._research_store
+  519                 if res_store is None:
+  520                     raise RuntimeError("research_store not wired")
+  521                 strategy_id = request.params.get("strategy_id")
+  522                 pools = res_store.list_candidate_pools(
+  523                     user_id=request.user_id,
+  524                     tenant_id=request.tenant_id,
+  525                     strategy_id=strategy_id,
+  526                 )
+  527                 if pools:
+  528                     candidates = pools[0].get("candidates", [])
+  529                     data_as_of = pools[0].get("snapshot_at")
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/adapters.py:595-618
+file_sha256=56ca633eeb21933272d66b0785378b6e427a01b6a104d18bdfa2e00d29b79cac
+  595 
+  596         source_failed = False
+  597         candidates = []
+  598         data_as_of = None
+  599         if self._data_provider is not None:
+  600             candidates, data_as_of, _ = self._data_provider.get_candidate_members(
+  601                 tenant_id=request.tenant_id,
+  602                 user_id=request.user_id,
+  603                 strategy_id=request.params.get("strategy_id"),
+  604             )
+  605         else:
+  606             try:
+  607                 res_store = self._research_store
+  608                 if res_store is None:
+  609                     raise RuntimeError("research_store not wired")
+  610                 strategy_id = request.params.get("strategy_id")
+  611                 pools = res_store.list_candidate_pools(
+  612                     user_id=request.user_id,
+  613                     tenant_id=request.tenant_id,
+  614                     strategy_id=strategy_id,
+  615                 )
+  616                 if pools:
+  617                     candidates = pools[0].get("candidates", [])
+  618                     data_as_of = pools[0].get("snapshot_at")
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/adapters.py:611-651
+file_sha256=56ca633eeb21933272d66b0785378b6e427a01b6a104d18bdfa2e00d29b79cac
+  611                 pools = res_store.list_candidate_pools(
+  612                     user_id=request.user_id,
+  613                     tenant_id=request.tenant_id,
+  614                     strategy_id=strategy_id,
+  615                 )
+  616                 if pools:
+  617                     candidates = pools[0].get("candidates", [])
+  618                     data_as_of = pools[0].get("snapshot_at")
+  619             except Exception:
+  620                 candidates = []
+  621                 source_failed = True
+  622 
+  623         if source_failed or (not candidates and is_live_profile):
+  624             return WidgetDataQueryResponse(
+  625                 widget_type=self.widget_type,
+  626                 status=WidgetDataStatus.UNAVAILABLE.value,
+  627                 source=self.source_name,
+  628                 as_of=now_str,
+  629                 cutoff=cutoff_str,
+  630                 lineage=[],
+  631                 data={},
+  632                 unavailable_reason=(WidgetUnavailableReason.SOURCE_UNAVAILABLE if source_failed else WidgetUnavailableReason.DATA_MISSING).value,
+  633             )
+  634 
+  635         return WidgetDataQueryResponse(
+  636             widget_type=self.widget_type,
+  637             status=WidgetDataStatus.OK.value,
+  638             source=self.source_name,
+  639             as_of=data_as_of or now_str,
+  640             cutoff=cutoff_str,
+  641             lineage=[
+  642                 WidgetLineageRef(
+  643                     source_name=self.source_name,
+  644                     record_count=len(candidates),
+  645                     point_in_time=cutoff_str,
+  646                     query_hash=_compute_query_hash(
+  647                         self.source_name, request.tenant_id, request.user_id, cutoff_str
+  648                     ),
+  649                 )
+  650             ],
+  651             data={"candidates": candidates, "total": len(candidates)},
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/adapters.py:683-701
+file_sha256=56ca633eeb21933272d66b0785378b6e427a01b6a104d18bdfa2e00d29b79cac
+  683         if self._data_provider is not None:
+  684             evidence, data_as_of, _ = self._data_provider.get_evidence_traces(
+  685                 tenant_id=request.tenant_id,
+  686                 user_id=request.user_id,
+  687                 strategy_id=request.params.get("strategy_id"),
+  688             )
+  689         else:
+  690             try:
+  691                 res_store = self._research_store
+  692                 if res_store is None:
+  693                     raise RuntimeError("research_store not wired")
+  694                 strategy_id = request.params.get("strategy_id")
+  695                 plans = _read_scoped_plans(
+  696                     res_store, request.user_id, request.tenant_id, strategy_id
+  697                 )
+  698                 for p in plans:
+  699                     for ref in p.get("evidence_refs", []):
+  700                         evidence.append(ref)
+  701                 data_as_of = now_str
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/factor_series.py:44-50
+file_sha256=ba3b0c48f3808dc056d9619d47cf4c1de0037086f1041fbfdf7b459a7238ddb2
+   44 class FactorDatasetProvider(Protocol):
+   45     def get_inputs(
+   46         self, *, tenant_id: str, user_id: str, dataset_ref: str, instrument: str,
+   47         frequency: str, start: str, end: str, cutoff: str, warmup_bars: int, limit: int,
+   48     ) -> Optional[Dict[str, Any]]:
+   49         """Return PIT-filtered ``{dataset_version, unit, adjustment, as_of, timestamps, inputs}``
+   50         (warm-up bars first), None if unavailable; raise PermissionError if not entitled."""
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/factor_series.py:143-154
+file_sha256=ba3b0c48f3808dc056d9619d47cf4c1de0037086f1041fbfdf7b459a7238ddb2
+  143         stamps: List[str] = list(ds["timestamps"])
+  144         parsed = [_parse_iso(t) for t in stamps]
+  145         if any(t is None or t > cut for t in parsed) or any(
+  146             a >= b for a, b in zip(parsed, parsed[1:])
+  147         ):
+  148             return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
+  149         in_window = sum(1 for t in parsed if start <= t < end)
+  150         if in_window > self._max_points or len(stamps) > self._max_points + warmup_bars:
+  151             return self._unavailable(now, cutoff, R.WINDOW_TOO_LARGE)
+  152 
+  153         try:
+  154             points, _ = fr.evaluate_factor_series(expression, ds.get("inputs") or {}, params, stamps)
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/factor_series.py:143-156
+file_sha256=ba3b0c48f3808dc056d9619d47cf4c1de0037086f1041fbfdf7b459a7238ddb2
+  143         stamps: List[str] = list(ds["timestamps"])
+  144         parsed = [_parse_iso(t) for t in stamps]
+  145         if any(t is None or t > cut for t in parsed) or any(
+  146             a >= b for a, b in zip(parsed, parsed[1:])
+  147         ):
+  148             return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
+  149         in_window = sum(1 for t in parsed if start <= t < end)
+  150         if in_window > self._max_points or len(stamps) > self._max_points + warmup_bars:
+  151             return self._unavailable(now, cutoff, R.WINDOW_TOO_LARGE)
+  152 
+  153         try:
+  154             points, _ = fr.evaluate_factor_series(expression, ds.get("inputs") or {}, params, stamps)
+  155         except fr.FactorRuleValidationError:
+  156             return self._unavailable(now, cutoff, R.INVALID_RULE)
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/factor_series.py:153-156
+file_sha256=ba3b0c48f3808dc056d9619d47cf4c1de0037086f1041fbfdf7b459a7238ddb2
+  153         try:
+  154             points, _ = fr.evaluate_factor_series(expression, ds.get("inputs") or {}, params, stamps)
+  155         except fr.FactorRuleValidationError:
+  156             return self._unavailable(now, cutoff, R.INVALID_RULE)
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/factor_series.py:186-200
+file_sha256=ba3b0c48f3808dc056d9619d47cf4c1de0037086f1041fbfdf7b459a7238ddb2
+  186             data={
+  187                 "rule_ref": p.rule_ref,
+  188                 "rule_version": rule.get("rule_version"),
+  189                 "rule_digest": digest,
+  190                 "dataset_ref": p.dataset_ref,
+  191                 "dataset_version": ds.get("dataset_version"),
+  192                 "instrument": p.instrument,
+  193                 "frequency": p.frequency,
+  194                 "unit": ds.get("unit"),
+  195                 "adjustment": ds.get("adjustment"),
+  196                 "points": [{"timestamp": t, "value": v} for t, v in shown],
+  197                 "window": {"start": start.isoformat(), "end": end.isoformat()},
+  198                 "warmup_count": warmup_count,
+  199                 "missing_value_policy": "null",
+  200                 "truncated": False,
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/models.py:44-51
+file_sha256=b6f4635b3294a10b0c5c49ec82dbcc0f78710891b0b17c0373388d883774f5b7
+   44 class WidgetDataQueryRequest(BaseModel):
+   45     model_config = {"extra": "forbid"}
+   46 
+   47     tenant_id: str = Field(min_length=1)
+   48     user_id: str = Field(min_length=1)
+   49     widget_type: str = Field(min_length=1)
+   50     cutoff: Optional[str] = None
+   51     params: Dict[str, Any] = Field(default_factory=dict)
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/router.py:29-54
+file_sha256=edde6dbf3984fb4e20ece50ed8cff05f42f5d811376e54996add729f317c6020
+   29     @router.post("/bff/agora/trading-data/query")
+   30     def query_trading_data(
+   31         req: WidgetDataQueryRequest,
+   32         authorization: Optional[str] = Header(default=None),
+   33         x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
+   34         x_pantheon_tenant: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant"),
+   35     ) -> Dict[str, Any]:
+   36         identity = extract_identity(authorization)
+   37         require_read_role(identity)
+   38 
+   39         try:
+   40             scope = resolve_agora_user_scope(
+   41                 identity,
+   42                 utc_now=utc_now,
+   43                 requested_tenant_id=x_tenant_id or x_pantheon_tenant,
+   44             )
+   45         except AgoraScopeResolutionError as exc:
+   46             raise bff_error(exc.status_code, "FORBIDDEN", exc.message, exc.reason)
+   47 
+   48         now_str = utc_now()
+   49         res = data_service.query_widget_data(
+   50             req,
+   51             scope_tenant_id=scope.tenant_id,
+   52             scope_user_id=scope.user_id,
+   53             utc_now=now_str,
+   54         )
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/bff/agora/trading_data/service.py:38-47
+file_sha256=07d4cdc6f0eab8f171c2c8065f83285c287f164fb6dc10b5f8601bd928ec5867
+   38             registry = WidgetAdapterRegistry()
+   39             # Register default allowlisted adapters
+   40             registry.register(StrategyPerformanceWidgetAdapter())
+   41             registry.register(AccountPositionsWidgetAdapter())
+   42             registry.register(RiskMetricsWidgetAdapter())
+   43             registry.register(SignalDecisionQueueWidgetAdapter(trading_room_store=trading_room_store))
+   44             registry.register(CandidateFunnelWidgetAdapter(research_store=research_store))
+   45             registry.register(CandidateRankingWidgetAdapter(research_store=research_store))
+   46             registry.register(EvidenceTraceWidgetAdapter(research_store=research_store))
+   47             registry.register(FactorSeriesWidgetAdapter())
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/control-plane/specs/agora/widget_registry.v2.json:234-249
+file_sha256=b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225
+  234       "widget_type": "candidate_ranking_table",
+  235       "display_name": "候選排名",
+  236       "description": "候選分數、信賴值、驅動與懲罰",
+  237       "category": "generic",
+  238       "renderer": "chart_spec",
+  239       "allowed_chart_kinds": [
+  240         "table"
+  241       ],
+  242       "allowed_data_sources": [
+  243         "agora.candidate.members",
+  244         "agora.candidate.score_components"
+  245       ],
+  246       "required_fields": [
+  247         "candidate_id",
+  248         "instrument",
+  249         "effective_score"
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/registry/factor_rule.py:1591-1607
+file_sha256=3f524c56b2d4c73bfa9db45deb9f175b13c77412f7766d9ac40045ab1255e8a1
+ 1591 def _align_two_series(
+ 1592     a: list[float],
+ 1593     b: list[float],
+ 1594     *,
+ 1595     is_a_scalar: bool,
+ 1596     is_b_scalar: bool,
+ 1597 ) -> tuple[list[float], list[float]]:
+ 1598     if is_a_scalar and is_b_scalar:
+ 1599         return [a[-1]], [b[-1]]
+ 1600     if is_a_scalar:
+ 1601         return [a[-1]] * len(b), b
+ 1602     if is_b_scalar:
+ 1603         return a, [b[-1]] * len(a)
+ 1604     n = min(len(a), len(b))
+ 1605     if n == 0:
+ 1606         return [], []
+ 1607     return a[-n:], b[-n:]
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/registry/factor_rule.py:1707-1721
+file_sha256=3f524c56b2d4c73bfa9db45deb9f175b13c77412f7766d9ac40045ab1255e8a1
+ 1707         s0, sc0 = _eval_node_series(args[0], env, parameters)
+ 1708         s1, sc1 = _eval_node_series(args[1], env, parameters)
+ 1709         a0, a1 = _align_two_series(s0, s1, is_a_scalar=sc0, is_b_scalar=sc1)
+ 1710         out = []
+ 1711         for x, y in zip(a0, a1):
+ 1712             if not (math.isfinite(x) and math.isfinite(y)):
+ 1713                 out.append(math.nan)
+ 1714             elif op == "add":
+ 1715                 out.append(x + y)
+ 1716             elif op == "sub":
+ 1717                 out.append(x - y)
+ 1718             elif op == "mul":
+ 1719                 out.append(x * y)
+ 1720             elif op in {"div", "ratio"}:
+ 1721                 out.append((x / y) if abs(y) > _EPSILON else 0.0)
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/registry/factor_rule.py:2006-2023
+file_sha256=3f524c56b2d4c73bfa9db45deb9f175b13c77412f7766d9ac40045ab1255e8a1
+ 2006 def evaluate_factor_series(
+ 2007     node: Mapping[str, Any],
+ 2008     env: Mapping[str, Sequence[float]],
+ 2009     parameters: Mapping[str, Any],
+ 2010     timestamps: Sequence[str],
+ 2011 ) -> tuple[list[tuple[str, float | None]], int]:
+ 2012     """Read-only per-bar series of a factor expression via the canonical evaluator.
+ 2013 
+ 2014     Returns ``(points, warmup_count)``. Non-finite evaluator values become ``None``
+ 2015     (never zero-filled); warm-up is the leading run of ``None``. When binary ops
+ 2016     shorten the series, output is aligned to the tail of ``timestamps``.
+ 2017     """
+ 2018     parsed = parse_factor_expression(
+ 2019         node, allow_cross_sectional=False, allow_literal_constants=False
+ 2020     )
+ 2021     tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
+ 2022                  for k, seq in env.items()}
+ 2023     series, is_scalar = _eval_node_series(parsed, tuple_env, parameters)
+
+a4a7056ff533d9b5af655055971ddd13cdb5eabd:services/registry/factor_rule.py:2012-2032
+file_sha256=3f524c56b2d4c73bfa9db45deb9f175b13c77412f7766d9ac40045ab1255e8a1
+ 2012     """Read-only per-bar series of a factor expression via the canonical evaluator.
+ 2013 
+ 2014     Returns ``(points, warmup_count)``. Non-finite evaluator values become ``None``
+ 2015     (never zero-filled); warm-up is the leading run of ``None``. When binary ops
+ 2016     shorten the series, output is aligned to the tail of ``timestamps``.
+ 2017     """
+ 2018     parsed = parse_factor_expression(
+ 2019         node, allow_cross_sectional=False, allow_literal_constants=False
+ 2020     )
+ 2021     tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
+ 2022                  for k, seq in env.items()}
+ 2023     series, is_scalar = _eval_node_series(parsed, tuple_env, parameters)
+ 2024     if is_scalar and len(series) == 1:
+ 2025         series = series * len(timestamps)
+ 2026     if len(series) > len(timestamps):
+ 2027         raise FactorRuleValidationError("series longer than its timestamp axis")
+ 2028     head = len(timestamps) - len(series)
+ 2029     values: list[float | None] = [None] * head + [
+ 2030         float(v) if math.isfinite(v) else None for v in series
+ 2031     ]
+ 2032     points = list(zip(timestamps, values))

@@ -19,6 +19,7 @@
 | [Existing Entry Points & Retirement](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) | Verified source paths/symbols/API/client/store map; concrete consolidation and deletion ledger |
 | [Agent Work Packages & Dependencies](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) | Existing TaskStore dependencies, extension seams, component PRs and thin wiring/retirement PRs |
 | [Design Corrections & Delivery Plan](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md) | Verified findings, corrections to prior assumptions, one resolution per disputed contract and implementation priorities |
+| [Implementation Verification — 2026-12-08](./10_IMPLEMENTATION_VERIFICATION_2026-12-08.md) | Fixed-source test results, reproduced defects, publication freshness and cross-repository evidence; not latest-head acceptance |
 | [Schema / Registry Freeze](./SD_FREEZE_SCHEMA_REGISTRY.md) | Authoritative checksum, bundle, ChartSpec/WidgetSpec version and interaction representation |
 | [Data / Factor Freeze](./SD_FREEZE_DATA_FACTOR.md) | Authoritative source/query request, numerical validity, PIT and bounded execution contracts |
 | [Library Persistence Freeze](./SD_FREEZE_LIBRARY_PERSISTENCE.md) | Authoritative normalized Repository, same-database transaction, Library API and migration contracts |

@@ -1,0 +1,101 @@
+/workspace/scratch/cf851ce4a273/verify3_venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+...........FFFFFFF....FFFF                                               [100%]
+=================================== FAILURES ===================================
+________ test_historical_candidate_cutoff_does_not_read_future_snapshot ________
+../verify3_evidence/data/test_http_semantics.py:167: in test_historical_candidate_cutoff_does_not_read_future_snapshot
+    assert data['status'] == 'unavailable' or data['as_of'] <= cutoff, data
+E   AssertionError: {'widget_type': 'candidate_funnel', 'status': 'ok', 'source': 'agora.candidate.members', 'as_of': '2026-12-08T00:00:00Z', ...}
+E   assert ('ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok or '2026-12-08T00:00:00Z' <= '2026-12-02T00:00:00Z')
+________ test_historical_evidence_cutoff_does_not_read_future_evidence _________
+../verify3_evidence/data/test_http_semantics.py:174: in test_historical_evidence_cutoff_does_not_read_future_evidence
+    assert data['status'] == 'unavailable' or all(
+E   AssertionError: {'widget_type': 'evidence_trace', 'status': 'ok', 'source': 'agora.research.evidence_refs', 'as_of': '2026-12-08T12:00:00Z', ...}
+E   assert ('ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok or False)
+E    +  where False = all(<generator object test_historical_evidence_cutoff_does_not_read_future_evidence.<locals>.<genexpr> at 0x7ff41c1d7b90>)
+__________ test_legacy_query_limit_is_honored_or_explicitly_rejected ___________
+../verify3_evidence/data/test_http_semantics.py:180: in test_legacy_query_limit_is_honored_or_explicitly_rejected
+    assert response.status_code in (400, 422) or (
+E   AssertionError: {"data":{"widget_type":"candidate_ranking_table","status":"ok","source":"agora.candidate.members","as_of":"2026-12-08T00:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.candidate.members","record_count":2,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"6aad8943c4fb0b6d","pipeline_version":"v1"}],"data":{"candidates":[{"artifact_id":"latest-a","symbol":"2330.TW","strategy_id":"s1","lifecycle_state":"shortlisted"},{"artifact_id":"latest-b","symbol":"2317.TW","strategy_id":"s1","lifecycle_state":"shortlisted"}],"total":2},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert (200 in (400, 422) or ('ok' == 'unavailable'
+E    +  where 200 = <Response [200 OK]>.status_code
+E     
+E     - unavailable <= 1))
+E     + ok or 2
+E    +  and   2 = len([{'artifact_id': 'latest-a', 'symbol': '2330.TW', 'strategy_id': 's1', 'lifecycle_state': 'shortlisted'}, {'artifact_id': 'latest-b', 'symbol': '2317.TW', 'strategy_id': 's1', 'lifecycle_state': 'shortlisted'}])
+____________ test_unsupported_query_filter_is_not_silently_ignored _____________
+../verify3_evidence/data/test_http_semantics.py:187: in test_unsupported_query_filter_is_not_silently_ignored
+    assert response.status_code in (400, 422) or response.json()['data']['unavailable_reason'] == 'INVALID_REQUEST', response.text
+E   AssertionError: {"data":{"widget_type":"candidate_funnel","status":"ok","source":"agora.candidate.members","as_of":"2026-12-08T00:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.candidate.members","record_count":2,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"6aad8943c4fb0b6d","pipeline_version":"v1"}],"data":{"funnel_stages":{"shortlisted":2},"total_candidates":2},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert (200 in (400, 422) or None == 'INVALID_REQUEST')
+E    +  where 200 = <Response [200 OK]>.status_code
+__________ test_ranking_projection_contains_registry_required_fields ___________
+../verify3_evidence/data/test_http_semantics.py:196: in test_ranking_projection_contains_registry_required_fields
+    assert all(required <= set(row) for row in response.json()['data']['data']['candidates']), response.text
+E   AssertionError: {"data":{"widget_type":"candidate_ranking_table","status":"ok","source":"agora.candidate.members","as_of":"2026-12-08T00:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.candidate.members","record_count":2,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"6aad8943c4fb0b6d","pipeline_version":"v1"}],"data":{"candidates":[{"artifact_id":"latest-a","symbol":"2330.TW","strategy_id":"s1","lifecycle_state":"shortlisted"},{"artifact_id":"latest-b","symbol":"2317.TW","strategy_id":"s1","lifecycle_state":"shortlisted"}],"total":2},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert False
+E    +  where False = all(<generator object test_ranking_projection_contains_registry_required_fields.<locals>.<genexpr> at 0x7ff41d399620>)
+_ test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.members] _
+../verify3_evidence/data/test_http_semantics.py:210: in test_two_registry_allowed_sources_have_distinct_canonical_v2_requests
+    assert response.status_code == 200, response.text
+E   AssertionError: {"detail":[{"type":"missing","loc":["body","tenant_id"],"msg":"Field required","input":{"request_version":"2.0","widget_type":"candidate_ranking_table","data_source_id":"agora.candidate.members","query":{"limit":10},"registry_version":"widget_registry.v2","registry_checksum":"sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225","cutoff":"2026-12-08T12:00:00Z"}},{"type":"missing","loc":["body","user_id"],"msg":"Field required","input":{"request_version":"2.0","widget_type":"candidate_ranking_table","data_source_id":"agora.candidate.members","query":{"limit":10},"registry_version":"widget_registry.v2","registry_checksum":"sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225","cutoff":"2026-12-08T12:00:00Z"}},{"type":"extra_forbidden","loc":["body","request_version"],"msg":"Extra inputs are not permitted","input":"2.0"},{"type":"extra_forbidden","loc":["body","data_source_id"],"msg":"Extra inputs are not permitted","input":"agora.candidate.members"},{"type":"extra_forbidden","loc":["body","query"],"msg":"Extra inputs are not permitted","input":{"limit":10}},{"type":"extra_forbidden","loc":["body","registry_version"],"msg":"Extra inputs are not permitted","input":"widget_registry.v2"},{"type":"extra_forbidden","loc":["body","registry_checksum"],"msg":"Extra inputs are not permitted","input":"sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"}]}
+E   assert 422 == 200
+E    +  where 422 = <Response [422 Unprocessable Entity]>.status_code
+_ test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.score_components] _
+../verify3_evidence/data/test_http_semantics.py:210: in test_two_registry_allowed_sources_have_distinct_canonical_v2_requests
+    assert response.status_code == 200, response.text
+E   AssertionError: {"detail":[{"type":"missing","loc":["body","tenant_id"],"msg":"Field required","input":{"request_version":"2.0","widget_type":"candidate_ranking_table","data_source_id":"agora.candidate.score_components","query":{"limit":10},"registry_version":"widget_registry.v2","registry_checksum":"sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225","cutoff":"2026-12-08T12:00:00Z"}},{"type":"missing","loc":["body","user_id"],"msg":"Field required","input":{"request_version":"2.0","widget_type":"candidate_ranking_table","data_source_id":"agora.candidate.score_components","query":{"limit":10},"registry_version":"widget_registry.v2","registry_checksum":"sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225","cutoff":"2026-12-08T12:00:00Z"}},{"type":"extra_forbidden","loc":["body","request_version"],"msg":"Extra inputs are not permitted","input":"2.0"},{"type":"extra_forbidden","loc":["body","data_source_id"],"msg":"Extra inputs are not permitted","input":"agora.candidate.score_components"},{"type":"extra_forbidden","loc":["body","query"],"msg":"Extra inputs are not permitted","input":{"limit":10}},{"type":"extra_forbidden","loc":["body","registry_version"],"msg":"Extra inputs are not permitted","input":"widget_registry.v2"},{"type":"extra_forbidden","loc":["body","registry_checksum"],"msg":"Extra inputs are not permitted","input":"sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"}]}
+E   assert 422 == 200
+E    +  where 422 = <Response [422 Unprocessable Entity]>.status_code
+____________ test_factor_zero_denominator_is_reasoned_null_not_zero ____________
+../verify3_evidence/data/test_http_semantics.py:280: in test_factor_zero_denominator_is_reasoned_null_not_zero
+    assert all(p['value'] is None and p.get('validity_reason') == 'zero_denominator' for p in points), response.text
+E   AssertionError: {"data":{"widget_type":"factor_series","status":"ok","source":"agora.factor.series","as_of":"2026-12-08T12:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.factor.series","record_count":2,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"8f00adf592af9cf2","pipeline_version":"v1"}],"data":{"rule_ref":"recorded-rule","rule_version":"v1","rule_digest":"2d7c425520ebd760e734a550c8cc99548598fa4ae780849e9a4aa1cd167981b4","dataset_ref":"recorded-dataset","dataset_version":"recorded-v1","instrument":"2330.TW","frequency":"1d","unit":"ratio","adjustment":"none","points":[{"timestamp":"2026-12-01T00:00:00Z","value":0.0},{"timestamp":"2026-12-02T00:00:00Z","value":0.0}],"window":{"start":"2026-12-01T00:00:00+00:00","end":"2026-12-08T00:00:00+00:00"},"warmup_count":0,"missing_value_policy":"null","truncated":false},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert False
+E    +  where False = all(<generator object test_factor_zero_denominator_is_reasoned_null_not_zero.<locals>.<genexpr> at 0x7ff41c21f2a0>)
+____________ test_factor_nullable_input_is_controlled_not_http_500 _____________
+../verify3_evidence/data/test_http_semantics.py:285: in test_factor_nullable_input_is_controlled_not_http_500
+    assert response.status_code != 500, response.text
+E   AssertionError: Internal Server Error
+E   assert 500 != 500
+E    +  where 500 = <Response [500 Internal Server Error]>.status_code
+______________ test_factor_missing_interior_bar_never_tail_aligns ______________
+../verify3_evidence/data/test_http_semantics.py:294: in test_factor_missing_interior_bar_never_tail_aligns
+    assert data['status'] == 'unavailable' or [p['value'] for p in data['data']['points']] == [11, None, 33, 44], response.text
+E   AssertionError: {"data":{"widget_type":"factor_series","status":"ok","source":"agora.factor.series","as_of":"2026-12-08T12:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.factor.series","record_count":4,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"97bfc75319e426e6","pipeline_version":"v1"}],"data":{"rule_ref":"recorded-rule","rule_version":"v1","rule_digest":"913c0c9906ee40e6ed0136c1fd81416efc1958cda375a2bc56c893903af97128","dataset_ref":"recorded-dataset","dataset_version":"recorded-v1","instrument":"2330.TW","frequency":"1d","unit":"ratio","adjustment":"none","points":[{"timestamp":"2026-12-01T00:00:00Z","value":null},{"timestamp":"2026-12-02T00:00:00Z","value":21.0},{"timestamp":"2026-12-03T00:00:00Z","value":33.0},{"timestamp":"2026-12-04T00:00:00Z","value":44.0}],"window":{"start":"2026-12-01T00:00:00+00:00","end":"2026-12-08T00:00:00+00:00"},"warmup_count":1,"missing_value_policy":"null","truncated":false},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert ('ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok or [None, 21.0, 33.0, 44.0] == [11, None, 33, 44]
+E     
+E     At index 0 diff: None != 11
+E     Use -v to get more diff)
+________ test_factor_missing_pit_availability_metadata_is_not_accepted _________
+../verify3_evidence/data/test_http_semantics.py:299: in test_factor_missing_pit_availability_metadata_is_not_accepted
+    assert response.json()['data']['status'] == 'unavailable', response.text
+E   AssertionError: {"data":{"widget_type":"factor_series","status":"ok","source":"agora.factor.series","as_of":"2026-12-08T12:00:00Z","cutoff":"2026-12-08T12:00:00Z","lineage":[{"source_name":"agora.factor.series","record_count":2,"point_in_time":"2026-12-08T12:00:00Z","query_hash":"f957f18d903196df","pipeline_version":"v1"}],"data":{"rule_ref":"recorded-rule","rule_version":"v1","rule_digest":"2ef4b700100ea5b0864d2fc3af3c051002e8bbd4324c00453c522e0c828c8551","dataset_ref":"recorded-dataset","dataset_version":"recorded-v1","instrument":"2330.TW","frequency":"1d","unit":"ratio","adjustment":"none","points":[{"timestamp":"2026-12-01T00:00:00Z","value":1.0},{"timestamp":"2026-12-02T00:00:00Z","value":2.0}],"window":{"start":"2026-12-01T00:00:00+00:00","end":"2026-12-08T00:00:00+00:00"},"warmup_count":0,"missing_value_policy":"null","truncated":false},"unavailable_reason":null},"meta":{"snapshot_at":"2026-12-08T12:00:00Z","capability":"agora.trading.v1","audience":"tenant:tenant-a:user:user-a"}}
+E   assert 'ok' == 'unavailable'
+E     
+E     - unavailable
+E     + ok
+=========================== short test summary info ============================
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_historical_candidate_cutoff_does_not_read_future_snapshot
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_historical_evidence_cutoff_does_not_read_future_evidence
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_legacy_query_limit_is_honored_or_explicitly_rejected
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_unsupported_query_filter_is_not_silently_ignored
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_ranking_projection_contains_registry_required_fields
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.members]
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_two_registry_allowed_sources_have_distinct_canonical_v2_requests[agora.candidate.score_components]
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_factor_zero_denominator_is_reasoned_null_not_zero
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_factor_nullable_input_is_controlled_not_http_500
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_factor_missing_interior_bar_never_tail_aligns
+FAILED ../verify3_evidence/data/test_http_semantics.py::test_factor_missing_pit_availability_metadata_is_not_accepted
+11 failed, 15 passed, 2 warnings in 0.90s

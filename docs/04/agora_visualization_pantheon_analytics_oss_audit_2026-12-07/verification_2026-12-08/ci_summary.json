@@ -1,0 +1,259 @@
+{
+  "captured_utc": "2026-12-08T03:51:24.391020+00:00",
+  "note": "Exact-head check-runs fetched in this audit; see completed_at for CI result times.",
+  "verify3_be_current_checks": [],
+  "verify3_be_pr_checks": [
+    {
+      "id": 147174340897,
+      "name": "Runtime mirror guard",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174340897",
+      "completed_at": "2026-12-08T02:45:10Z"
+    },
+    {
+      "id": 147174328096,
+      "name": "Classify docs-only change",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174328096",
+      "completed_at": "2026-12-08T02:43:58Z"
+    },
+    {
+      "id": 147174286845,
+      "name": "Service suites",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174286845",
+      "completed_at": "2026-12-08T03:05:54Z"
+    },
+    {
+      "id": 147174286644,
+      "name": "Research suite",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174286644",
+      "completed_at": "2026-12-08T02:50:14Z"
+    },
+    {
+      "id": 147174286281,
+      "name": "Test inventory guard",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174286281",
+      "completed_at": "2026-12-08T02:50:54Z"
+    },
+    {
+      "id": 147174286274,
+      "name": "Service suites (heavy installs)",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174286274",
+      "completed_at": "2026-12-08T02:56:06Z"
+    },
+    {
+      "id": 147174286180,
+      "name": "Service suites (postgres)",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174286180",
+      "completed_at": "2026-12-08T02:59:28Z"
+    },
+    {
+      "id": 147174285704,
+      "name": "Test sweep (shard 1)",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174285704",
+      "completed_at": "2026-12-08T03:01:53Z"
+    },
+    {
+      "id": 147174285702,
+      "name": "Service suites (runtime)",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174285702",
+      "completed_at": "2026-12-08T02:55:49Z"
+    },
+    {
+      "id": 147174285297,
+      "name": "Test sweep (shard 0)",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174285297",
+      "completed_at": "2026-12-08T03:05:47Z"
+    },
+    {
+      "id": 147174285156,
+      "name": "Python packaging provision",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174285156",
+      "completed_at": "2026-12-08T02:43:58Z"
+    },
+    {
+      "id": 147174285098,
+      "name": "Service suites (misc)",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174285098",
+      "completed_at": "2026-12-08T02:59:11Z"
+    },
+    {
+      "id": 147174284285,
+      "name": "Commit trailers",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174284285",
+      "completed_at": "2026-12-08T02:50:13Z"
+    },
+    {
+      "id": 147174283988,
+      "name": "Smoke acceptance",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462866/job/147174283988",
+      "completed_at": "2026-12-08T03:39:21Z"
+    },
+    {
+      "id": 147161686200,
+      "name": "Publish canonical review status",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462842/job/147161686200",
+      "completed_at": "2026-12-08T02:40:06Z"
+    },
+    {
+      "id": 147161680408,
+      "name": "Persona provisioning owner contracts",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47972462907/job/147161680408",
+      "completed_at": "2026-12-08T02:55:26Z"
+    }
+  ],
+  "verify3_fe_current_checks": [
+    {
+      "id": 147172705766,
+      "name": "Smoke acceptance",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47973387199/job/147172705766",
+      "completed_at": "2026-12-08T03:04:38Z"
+    },
+    {
+      "id": 147168077243,
+      "name": "Component merge gate",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47973387199/job/147168077243",
+      "completed_at": "2026-12-08T03:03:41Z"
+    },
+    {
+      "id": 147164752351,
+      "name": "Run authorized one-time Persona write proof",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47973387213/job/147164752351",
+      "completed_at": "2026-12-08T02:45:27Z"
+    },
+    {
+      "id": 147164751937,
+      "name": "Authorize parent-bound hosted write proof",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47973387213/job/147164751937",
+      "completed_at": "2026-12-08T02:45:27Z"
+    },
+    {
+      "id": 147164750117,
+      "name": "integration-gate",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47973387213/job/147164750117",
+      "completed_at": "2026-12-08T03:12:05Z"
+    },
+    {
+      "id": 147164749714,
+      "name": "Generated files guard",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47973387199/job/147164749714",
+      "completed_at": "2026-12-08T02:53:01Z"
+    },
+    {
+      "id": 147164749261,
+      "name": "Commit trailers",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47973387199/job/147164749261",
+      "completed_at": "2026-12-08T02:51:39Z"
+    }
+  ],
+  "verify3_fe_pr_checks": [
+    {
+      "id": 147150169353,
+      "name": "Smoke acceptance",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47967335458/job/147150169353",
+      "completed_at": "2026-12-08T02:14:33Z"
+    },
+    {
+      "id": 147149852716,
+      "name": "Smoke acceptance",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47967331588/job/147149852716",
+      "completed_at": "2026-12-08T02:14:27Z"
+    },
+    {
+      "id": 147145255204,
+      "name": "Component merge gate",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47967335458/job/147145255204",
+      "completed_at": "2026-12-08T02:13:33Z"
+    },
+    {
+      "id": 147145113479,
+      "name": "Component merge gate",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47967331588/job/147145113479",
+      "completed_at": "2026-12-08T02:12:52Z"
+    },
+    {
+      "id": 147144330271,
+      "name": "Generated files guard",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47967335458/job/147144330271",
+      "completed_at": "2026-12-08T02:02:57Z"
+    },
+    {
+      "id": 147144329762,
+      "name": "Commit trailers",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47967335458/job/147144329762",
+      "completed_at": "2026-12-08T02:02:24Z"
+    },
+    {
+      "id": 147144319276,
+      "name": "Generated files guard",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47967331588/job/147144319276",
+      "completed_at": "2026-12-08T02:02:38Z"
+    },
+    {
+      "id": 147144318863,
+      "name": "Commit trailers",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/execute-plans/actions/runs/47967331588/job/147144318863",
+      "completed_at": "2026-12-08T02:02:15Z"
+    }
+  ]
+}

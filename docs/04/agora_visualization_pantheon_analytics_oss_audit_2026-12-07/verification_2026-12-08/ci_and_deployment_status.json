@@ -1,0 +1,421 @@
+{
+  "verify3_be_status": {
+    "state": "success",
+    "statuses": [
+      {
+        "context": "Pantheon canonical review gate",
+        "state": "success",
+        "target_url": "https://github.com/ajoe734/pantheon/actions/runs/47973503501",
+        "updated_at": "2026-12-08T02:49:47Z"
+      }
+    ]
+  },
+  "verify3_fe_status": {
+    "state": "success",
+    "statuses": [
+      {
+        "context": "Pantheon canonical review gate",
+        "state": "success",
+        "target_url": "https://github.com/ajoe734/execute-plans/actions/runs/47967730266",
+        "updated_at": "2026-12-08T02:06:49Z"
+      }
+    ]
+  },
+  "deployment_runs": [
+    {
+      "id": 47976187670,
+      "name": "Dev release b3b1ca852a429c8b85932b2b305e813ff997c4e9 + 51e4b770b4f14099a370002c2bc905df70a3d749",
+      "status": "in_progress",
+      "conclusion": null,
+      "head_sha": "e44d4aa1ffc0a3e5351c721081a91168fcc9966c",
+      "created_at": "2026-12-08T03:06:37Z",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47976187670"
+    },
+    {
+      "id": 47971359181,
+      "name": "Dev release 11aa05d19fa81afdee04ddc337e11262497fff53 + d1c245c498b3d08c6b4001734286f8e1633d5a8b",
+      "status": "completed",
+      "conclusion": "failure",
+      "head_sha": "2d72dda8e872bb5ace68d7b98c7197b7dd00f221",
+      "created_at": "2026-12-08T02:30:25Z",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47971359181"
+    },
+    {
+      "id": 47966298796,
+      "name": "Dev release aa5c7f269703ae675ad5ba89278e9f2ddf9410b3 + 03484ef46bdfeb953468ab39fce39f811b631ee6",
+      "status": "completed",
+      "conclusion": "failure",
+      "head_sha": "11aa05d19fa81afdee04ddc337e11262497fff53",
+      "created_at": "2026-12-08T01:53:16Z",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47966298796"
+    },
+    {
+      "id": 47959867093,
+      "name": "Dev release ead9b7c60d5dfb4e74f9da9c4d588132a4a8914e + 783ecffa3e5cee18020e37d0aa1c819d989f7dd6",
+      "status": "completed",
+      "conclusion": "failure",
+      "head_sha": "ead9b7c60d5dfb4e74f9da9c4d588132a4a8914e",
+      "created_at": "2026-12-08T01:07:41Z",
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47959867093"
+    }
+  ],
+  "active_deploy_jobs": {
+    "jobs": [
+      {
+        "id": 147174016320,
+        "name": "Deploy dev under shared environment lease",
+        "status": "in_progress",
+        "conclusion": null,
+        "run_id": 47976187670,
+        "logs_url": null,
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 1
+          },
+          {
+            "name": "Checkout pinned lease controller",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 2
+          },
+          {
+            "name": "Checkout requested payload",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 3
+          },
+          {
+            "name": "Checkout accepted Agora gate controller",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 4
+          },
+          {
+            "name": "Checkout accepted Agora frontend history",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 5
+          },
+          {
+            "name": "Resolve and validate dev payload",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 6
+          },
+          {
+            "name": "Resolve exact execute-plans dev payload",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 7
+          },
+          {
+            "name": "Generate immutable exact-pair admission before any dev switch",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 8
+          },
+          {
+            "name": "Capture exact hosted FE and BFF rollback baseline",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 9
+          },
+          {
+            "name": "Seal exact-pair admission artifact before any dev switch",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 10
+          },
+          {
+            "name": "Refuse compensation drill when the pair is already served",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 11
+          },
+          {
+            "name": "Enforce dev auth deployment floor",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 12
+          },
+          {
+            "name": "Prepare pinned direct SSH transport",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 13
+          },
+          {
+            "name": "Prepare fixed trusted command path",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 14
+          },
+          {
+            "name": "Acquire shared dev environment lease",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 15
+          },
+          {
+            "name": "Start identity-bound lease heartbeat",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 16
+          },
+          {
+            "name": "Deploy bootstrap predecessor pair in strict live read-only mode under lease",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 17
+          },
+          {
+            "name": "Capture actual prior artifacts under pinned dev lease",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 18
+          },
+          {
+            "name": "Upload sealed prior artifact metadata before candidate mutation",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 19
+          },
+          {
+            "name": "Deploy dev VM stack under lease",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 20
+          },
+          {
+            "name": "Validate retained candidate image seal for evidence upload",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 21
+          },
+          {
+            "name": "Upload candidate image admission receipt",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 22
+          },
+          {
+            "name": "Refresh Taiwan market session under lease after candidate stack deploy",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 23
+          },
+          {
+            "name": "Upload Taiwan market refresh evidence",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 24
+          },
+          {
+            "name": "Refresh TAIFEX contract dataset under lease after candidate stack deploy",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 25
+          },
+          {
+            "name": "Execute bounded TAIFEX contract refresh under lease",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 26
+          },
+          {
+            "name": "Upload TAIFEX contract refresh evidence",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 27
+          },
+          {
+            "name": "Intentional compensation drill failure after candidate stack is up",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 28
+          },
+          {
+            "name": "Ensure governed dev paper baseline under lease",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 29
+          },
+          {
+            "name": "Upload dev paper failure diagnostics",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 30
+          },
+          {
+            "name": "Dev evolution dispatch hosted probe",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 31
+          },
+          {
+            "name": "Upload evolution dispatch hosted evidence",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 32
+          },
+          {
+            "name": "Dev canonical paper lifecycle hosted probe",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 33
+          },
+          {
+            "name": "Upload canonical paper lifecycle hosted evidence",
+            "status": "completed",
+            "conclusion": "skipped",
+            "number": 34
+          },
+          {
+            "name": "Public dev BFF smoke and exact version proof under lease",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 35
+          },
+          {
+            "name": "Upload dev deployment posture evidence",
+            "status": "completed",
+            "conclusion": "success",
+            "number": 36
+          },
+          {
+            "name": "Dev Agora restart persistence smoke under lease",
+            "status": "in_progress",
+            "conclusion": null,
+            "number": 37
+          },
+          {
+            "name": "Record advisory functional check results",
+            "status": "pending",
+            "conclusion": null,
+            "number": 38
+          },
+          {
+            "name": "Upload advisory functional check evidence",
+            "status": "pending",
+            "conclusion": null,
+            "number": 39
+          },
+          {
+            "name": "Enforce strict functional checks when requested",
+            "status": "pending",
+            "conclusion": null,
+            "number": 40
+          },
+          {
+            "name": "Steady stack restart-loop check (two samples, read-only)",
+            "status": "pending",
+            "conclusion": null,
+            "number": 41
+          },
+          {
+            "name": "Upload steady restart-loop evidence",
+            "status": "pending",
+            "conclusion": null,
+            "number": 42
+          },
+          {
+            "name": "Retire this run's dev paper release case before deploy compensation",
+            "status": "pending",
+            "conclusion": null,
+            "number": 43
+          },
+          {
+            "name": "Compensate dev deployment failure to exact hosted baseline",
+            "status": "pending",
+            "conclusion": null,
+            "number": 44
+          },
+          {
+            "name": "Upload validated dev compensation artifact readback",
+            "status": "pending",
+            "conclusion": null,
+            "number": 45
+          },
+          {
+            "name": "Upload compensation drill marker",
+            "status": "pending",
+            "conclusion": null,
+            "number": 46
+          },
+          {
+            "name": "Upload dev paper release case retirement evidence",
+            "status": "pending",
+            "conclusion": null,
+            "number": 47
+          },
+          {
+            "name": "Stop heartbeat and release only after complete success",
+            "status": "pending",
+            "conclusion": null,
+            "number": 48
+          },
+          {
+            "name": "Summarize dev deployment",
+            "status": "pending",
+            "conclusion": null,
+            "number": 49
+          },
+          {
+            "name": "Post Checkout accepted Agora frontend history",
+            "status": "pending",
+            "conclusion": null,
+            "number": 95
+          },
+          {
+            "name": "Post Checkout accepted Agora gate controller",
+            "status": "pending",
+            "conclusion": null,
+            "number": 96
+          },
+          {
+            "name": "Post Checkout requested payload",
+            "status": "pending",
+            "conclusion": null,
+            "number": 97
+          },
+          {
+            "name": "Post Checkout pinned lease controller",
+            "status": "pending",
+            "conclusion": null,
+            "number": 98
+          }
+        ]
+      },
+      {
+        "id": 147174018044,
+        "name": "Hosted all-12 chain segment",
+        "status": "completed",
+        "conclusion": "skipped",
+        "run_id": 47976187670,
+        "logs_url": null,
+        "steps": null
+      },
+      {
+        "id": 147174018640,
+        "name": "Isolated L1-L12 gate with approved provider",
+        "status": "completed",
+        "conclusion": "skipped",
+        "run_id": 47976187670,
+        "logs_url": null,
+        "steps": null
+      },
+      {
+        "id": 147174020898,
+        "name": "Restore accepted baseline after failed compensation",
+        "status": "completed",
+        "conclusion": "skipped",
+        "run_id": 47976187670,
+        "logs_url": null,
+        "steps": null
+      }
+    ]
+  }
+}

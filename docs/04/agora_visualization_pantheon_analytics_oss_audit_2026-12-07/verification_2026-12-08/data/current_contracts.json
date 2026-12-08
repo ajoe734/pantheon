@@ -1,0 +1,97 @@
+{
+  "source_sha": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+  "WidgetDataQueryRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "tenant_id": {
+        "minLength": 1,
+        "title": "Tenant Id",
+        "type": "string"
+      },
+      "user_id": {
+        "minLength": 1,
+        "title": "User Id",
+        "type": "string"
+      },
+      "widget_type": {
+        "minLength": 1,
+        "title": "Widget Type",
+        "type": "string"
+      },
+      "cutoff": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Cutoff"
+      },
+      "params": {
+        "additionalProperties": true,
+        "title": "Params",
+        "type": "object"
+      }
+    },
+    "required": [
+      "tenant_id",
+      "user_id",
+      "widget_type"
+    ],
+    "title": "WidgetDataQueryRequest",
+    "type": "object"
+  },
+  "FactorSeriesParams": {
+    "additionalProperties": false,
+    "properties": {
+      "rule_ref": {
+        "minLength": 1,
+        "title": "Rule Ref",
+        "type": "string"
+      },
+      "rule_digest": {
+        "minLength": 1,
+        "title": "Rule Digest",
+        "type": "string"
+      },
+      "dataset_ref": {
+        "minLength": 1,
+        "title": "Dataset Ref",
+        "type": "string"
+      },
+      "instrument": {
+        "minLength": 1,
+        "title": "Instrument",
+        "type": "string"
+      },
+      "frequency": {
+        "title": "Frequency",
+        "type": "string"
+      },
+      "window": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "title": "Window",
+        "type": "object"
+      }
+    },
+    "required": [
+      "rule_ref",
+      "rule_digest",
+      "dataset_ref",
+      "instrument",
+      "frequency",
+      "window"
+    ],
+    "title": "FactorSeriesParams",
+    "type": "object"
+  },
+  "dataset_provider_signature": "(self, *, tenant_id: 'str', user_id: 'str', dataset_ref: 'str', instrument: 'str', frequency: 'str', start: 'str', end: 'str', cutoff: 'str', warmup_bars: 'int', limit: 'int') -> 'Optional[Dict[str, Any]]'",
+  "evaluator_signature": "(node: 'Mapping[str, Any]', env: 'Mapping[str, Sequence[float]]', parameters: 'Mapping[str, Any]', timestamps: 'Sequence[str]') -> 'tuple[list[tuple[str, float | None]], int]'",
+  "nullable_input_scope": "Current evaluator annotation is Sequence[float], not a declared v1 nullable contract. Corrected Freeze \u00a74.3 and F10 require nullable support. No concrete production Factor dataset provider exists in this source. HTTP 500 is reproduced through an explicitly supplied test provider; it is not a claim that live default wiring accepts nullable data.",
+  "fastapi_endpoint_execution": "async def run_endpoint_function(\n    *, dependant: Dependant, values: dict[str, Any], is_coroutine: bool\n) -> Any:\n    # Only called by get_request_handler. Has been split into its own function to\n    # facilitate profiling endpoints, since inner functions are harder to profile.\n    assert dependant.call is not None, \"dependant.call must be a function\"\n\n    if is_coroutine:\n        return await dependant.call(**values)\n    else:\n        return await run_in_threadpool(dependant.call, **values)\n"
+}
