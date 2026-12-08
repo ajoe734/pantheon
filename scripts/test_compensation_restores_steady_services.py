@@ -457,7 +457,8 @@ elif a[0] == "tag":
     d["tags"][a[2]] = a[1]; p.write_text(json.dumps(d))
 elif a[0] == "compose" and "config" in a:
     print(json.dumps({{"services": {{"svc-a": {{"image": "pantheon-svc-a:latest"}}, "svc-b": {{}},
-        "svc-p": {{"image": "pantheon-gw:2026.7.1"}}}}}}))
+        "svc-p": {{"image": "pantheon-gw:2026.7.1"}}}},
+        "filler": "x" * int(__import__("os").environ.get("STUB_COMPOSE_PAD", "0"))}}))
 """)
     stub.chmod(0o755)
     root = tmp_path / "artifacts"
@@ -504,6 +505,18 @@ def test_interrupted_build_repoints_candidate_tags_and_records_reference_without
     assert tags["pantheon-svc-a:latest"] == RT_OLD["a"] and tags["pantheon-gw:2026.7.1"] == RT_OLD["p"]
     assert f"re-pointed pantheon-svc-a:latest from {RT_CAND['a'][7:19]} to {RT_OLD['a'][7:19]}" in out
     assert "sha256" not in out and "services" not in out
+
+
+def test_record_survives_compose_config_larger_than_max_arg_strlen(tmp_path):
+    env, refs, _state = _rt_env(tmp_path, {}, [], protect={"svc-p": "dddddddddddd"})
+    env["STUB_COMPOSE_PAD"] = str(300_000)  # real docker-compose.yml config is ~210 KB (> 128 KiB E2BIG)
+    d = json.loads(_state.read_text()); d["tags"]["dddddddddddd"] = RT_OLD["p"]; _state.write_text(json.dumps(d))
+    baseline = _rt_baseline(tmp_path, [("svc-a", RT_OLD["a"]), ("svc-p", "")])
+    res = _rt_sh(env, f"record_dev_compose_image_refs {baseline}")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "no resolvable reference" not in res.stdout
+    assert refs.read_text().splitlines() == [
+        f"svc-a|pantheon-svc-a:latest|{RT_OLD['a']}", f"svc-p|pantheon-gw:2026.7.1|{RT_OLD['p']}"]
 
 
 def test_partial_switch_only_moves_mismatched_tags(tmp_path):

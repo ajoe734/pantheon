@@ -9091,22 +9091,27 @@ record_dev_compose_image_refs() {
   # Compose output stays in memory; only service|reference|image_id leave python.
   compose_json="$(docker compose -p pantheon -f docker-compose.yml --profile '*' config --format json 2>/dev/null)" || compose_json=""
   [[ -n "${compose_json}" ]] || { info "compose image reference map not recorded: compose config unavailable"; return 0; }
-  local tmp="${out}.tmp.$$" service image_id ref protect map=""
+  local tmp="${out}.tmp.$$" service image_id ref protect map="" refs_by_service
+  # One python call; compose JSON goes through stdin (not argv/environ: it exceeds
+  # MAX_ARG_STRLEN and would expose resolved config in the child environment).
+  refs_by_service="$(printf '%s' "${compose_json}" | python3 -c '
+import json, re, sys
+services = json.load(sys.stdin).get("services") or {}
+for name in sys.argv[1:]:
+    row = services.get(name)
+    if isinstance(row, dict):
+        ref = row.get("image") or "pantheon-" + name + ":latest"
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]*", ref) and "@" not in ref:
+            print(name + "|" + ref)
+' $(cut -d'|' -f1 "${baseline}" | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | sort -u) 2>/dev/null)" || refs_by_service=""
   while IFS='|' read -r service image_id; do
     [[ -n "${service}" ]] || continue
     if [[ -z "${image_id}" ]]; then
       # No container runs it: fall back to the retained pantheon-protect tag.
-      protect="$(docker image ls --filter "reference=pantheon-protect/${service}" --format '{{.ID}}' 2>/dev/null | head -n1)" || protect=""
+      protect="$(docker image ls --filter "reference=pantheon-protect/${service}" --format '{{.ID}}' 2>/dev/null | sed -n '1p')" || protect=""
       [[ -z "${protect}" ]] || image_id="$(docker image inspect --format '{{.Id}}' "${protect}" 2>/dev/null)" || image_id=""
     fi
-    ref="$(COMPOSE_JSON="${compose_json}" SERVICE="${service}" python3 -c '
-import json, os, re
-row = (json.loads(os.environ["COMPOSE_JSON"]).get("services") or {}).get(os.environ["SERVICE"])
-if isinstance(row, dict):
-    ref = row.get("image") or "pantheon-" + os.environ["SERVICE"] + ":latest"
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]*", ref) and "@" not in ref:
-        print(ref)
-' 2>/dev/null)" || ref=""
+    ref="$(awk -F'|' -v s="${service}" '$1==s{print $2; exit}' <<< "${refs_by_service}")"
     [[ -n "${ref}" && "${image_id}" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
     map+="${service}|${ref}|${image_id}"$'\n'
   done < "${baseline}"

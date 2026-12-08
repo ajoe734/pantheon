@@ -4,11 +4,17 @@
   "change": {
     "record": "deploy_nonprod_vm.sh record_dev_compose_image_refs writes service|reference|image_id (running image, else pantheon-protect tag) into the run's release-artifacts baseline folder before the build",
     "repoint": "repoint_dev_compose_image_refs re-tags each reference to its recorded image ID in the external RESTORE/VERIFY path (baseline target), rollback_dev_bff_on_failure, and the build-failure exit; logs old/new short IDs, names unrecoverable references (compose_image_retag_incomplete); tags only, removes nothing",
-    "storage_manifest": "compose-image-refs.txt registered in docs/operations/storage-manifest.json"
+    "storage_manifest": "compose-image-refs.txt registered in docs/operations/storage-manifest.json",
+    "review_fix_pr8617": "record_dev_compose_image_refs now pipes compose config JSON once via stdin to a single python3 (no argv/environ; fixes E2BIG rc=126 on the ~210 KB real config and keeps resolved config out of child environ); protect-tag lookup uses sed -n 1p instead of head -n1 (no SIGPIPE under pipefail)"
   },
   "tests": {
     "new": "scripts/test_compensation_restores_steady_services.py (5 passed: interrupted build, no-container reference via protect tag, partial switch, unrecoverable reference named, no-map noop, wiring/order)",
-    "existing": "test_compensation_restores_steady_services, test_dev_steady_state_rows, test_dev_release_artifact_retention pass; 6 failures in test_deploy_nonprod_artifact_restore and 16 in test_deploy_nonprod_vm (finmind, shared-helpers) fail identically on the unmodified script in this environment"
+    "existing": "test_compensation_restores_steady_services, test_dev_steady_state_rows, test_dev_release_artifact_retention pass; 6 failures in test_deploy_nonprod_artifact_restore and 16 in test_deploy_nonprod_vm (finmind, shared-helpers) fail identically on the unmodified script in this environment",
+    "new_review": "test_record_survives_compose_config_larger_than_max_arg_strlen (300 KB config) passes"
   },
-  "hosted_acceptance": "pending: read-only check after the next Root that fails before its switch; register row stays open until then"
+  "hosted_acceptance": "pending: read-only check after the next Root that fails before its switch; register row stays open until then",
+  "residual_findings": [
+    "scripts/fetch_dev_artifact_evidence.py restore-accepted-baseline calls run_dev_artifact_driver restore directly and bypasses the deploy_nonprod_vm.sh re-point; it is an operator-driven path, not a compensation path, and is left unchanged",
+    "Behavioral test of next-Root remove_dev_untagged_unreferenced_images_for_build (tagged kept before re-point, untagged removed after, container/protect images kept) is not added; that function is unchanged and covered by existing tests, and the task only moves tags"
+  ]
 }
