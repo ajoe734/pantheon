@@ -1,0 +1,44 @@
+{
+  "task": "PROBE-MEMBER-BOOK-OFFICIAL-OPEN-FIXED-INSTANT-20261208",
+  "fixed_instant": "2026-12-03T01:52:06Z",
+  "source": {
+    "github_deployment": 8243075421,
+    "environment": "dev",
+    "sha": "900169d0ff9f6c33869abd0ccd1029d583c1af88",
+    "first_success_status_at": "2026-12-03T01:52:06Z",
+    "root_run": 47007488353,
+    "root_run_title": "Dev release 6dcef8dc9540de541c5dc7e2351e8cb7fced7b28 + 0f6f453467acd2c12ac29d0be6f816638e52da89",
+    "root_run_phases": "Deploy 00:59Z-01:52Z, Admit and switch to 02:45Z, verdict 02:54Z (problem-register.md line ~329)",
+    "contains": {"4c18bfa08 (#8192)": true, "ec057cff3 (#8277)": true},
+    "earlier_ec057cff3_deployments_failed": [8241517194, 8242523016],
+    "method": "gh api repos/ajoe734/pantheon/deployments?environment=dev, statuses of every deployment created 2026-12-02T22:00Z..2026-12-03T12:00Z, git merge-base --is-ancestor ec057cff3 <sha> and 4c18bfa08 <sha>"
+  },
+  "caveats": [
+    "The success status 01:52:06Z is the end of the Root Deploy job (backend and paper writers); the FE Admit-and-switch job of the same Root ended 02:45Z (the later success on deployment 8244019836). The 51-minute difference is far smaller than the daily receipt (~00:28Z) and cycle (10:00Z) cadence, so no receipt or observation of interest falls between them.",
+    "I confirmed the backend contains both commits and the Root run succeeded. I did not find a direct log line proving the paper-fleet-reconciler and paper-signal-producer containers were recreated by this Root; the register records the producer container recreated by the later Root 47058752143 (~08:20Z). The reviewer should treat paper-writer switch as inferred from the Deploy job, not directly observed."
+  ],
+  "changes": [
+    "probe anchors on FIXED_INSTANT; /bff/version and deployment.json are no longer read; report key fixed_instant replaces build_time/build_session/deployed_at/deploy_cutoff",
+    "receipt qualification (completed, not pending_next_completed_run, tw-official lineage, run-bound delivery via runs/job fallbacks, valid source_timestamp) unchanged but finished_at must be > FIXED_INSTANT",
+    "a persona is judged only if member_virtual_books.observed_at > the qualifying receipt finished_at; otherwise pending entries <ref>:observation_before_latest_official_receipt:observed_at=<t>:receipt_finished_at=<t>",
+    "#8575 rules, no_active_members, no_member_books_to_check, per-fill/per-observation open checks, settlement comparison, open_mismatch, exit codes 0/1/77 untouched; GET-only, token never printed; no wall-clock threshold"
+  ],
+  "tests": {
+    "command": "python -m pytest scripts/test_dev_acceptance_stage.py",
+    "result": "97 passed",
+    "new": [
+      "test_official_open_probe_fixed_instant_constant_and_source",
+      "test_official_open_probe_later_build_time_and_deployed_at_do_not_make_it_pending",
+      "test_official_open_probe_observation_older_than_latest_receipt_is_pending",
+      "test_official_open_probe_receipt_finished_before_fixed_instant_does_not_qualify"
+    ],
+    "changed_assertions": [
+      {"what": "_official_open_probe() and _oo_main() now pin module.FIXED_INSTANT to the scenario's build/deployedAt", "why": "existing scenarios were anchored on build_time/deployedAt; pinning keeps each scenario's meaning without rewriting receipts/dates"},
+      {"what": "report['build_session'] / 'deploy_cutoff' asserts became report['fixed_instant'] asserts", "why": "those keys were removed with the build_time/deployedAt anchor"},
+      {"what": "stale observed_at test: pending entry text and comparison now against receipt finished_at (07:00Z)", "why": "AC3 new rule; the 01:30Z observation is still pending, the 10:00Z one still passes"},
+      {"what": "'deployment.json missing deployedAt -> deployed_at_unknown fail' replaced by 'no longer fails with deployed_at_unknown'", "why": "AC1: deployedAt no longer read"},
+      {"what": "probe_module.run(fetch, manifest=...) call became pinned FIXED_INSTANT + run(fetch)", "why": "manifest parameter removed"}
+    ]
+  },
+  "hosted_acceptance_AC6": "NOT DONE here: needs hosted viewer credentials and a Root run (or a coordinator read-only run) in the window after a daily cycle and before the next official receipt. Pending after merge; cite the verdict artifact then."
+}
