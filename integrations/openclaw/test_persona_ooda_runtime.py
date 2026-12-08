@@ -867,3 +867,11 @@ def test_brokered_prompt_includes_tool_experience_guidance_only_when_present_and
     assert "tool_experience_disposition" in with_exp
     assert "persona_memory:pmem-123" in with_exp
     assert len(with_exp.encode("utf-8")) < rt.TURN_INPUT_BYTES_BUDGET
+
+
+def test_r1_brokered_prompt_mentions_read_action_evidence_segment_within_budget():
+    prompt = rt.build_brokered_cycle_prompt({"persona_id": "persona-2448c7053e33ea48da47", "mandate": "TW equity"}, {})
+    assert "read_action_evidence_segment" in prompt
+    assert "continuation_hint" in prompt
+    assert len(prompt.encode("utf-8")) <= 6000
+

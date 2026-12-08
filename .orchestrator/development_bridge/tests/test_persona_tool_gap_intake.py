@@ -1514,3 +1514,97 @@ def test_r3_deva_allowed_scope_upper_bound_processing_revoke_race_real_overlap_a
         check=False,
     )
     assert proc.returncode == 0 and "SUPERVISOR_ISOLATED_OK" in proc.stdout, (proc.stdout, proc.stderr)
+
+
+def test_r4_deva_inbox_real_pruning_caps_and_pending_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC3 (R4 DEV-A): prune_persona_tool_gap_inbox enforces real age+count caps on processed/failed/receipts
+    while preserving pending/processing and non-tool-gap files; pending cap fails closed."""
+    env = _build_service_stack(tmp_path, monkeypatch)
+    inbox = dev_bridge_inbox._inbox_root(str(env["repo_root"]))
+    for sub in ("pending", "processing", "processed", "failed", "receipts"):
+        (inbox / sub).mkdir(parents=True, exist_ok=True)
+
+    # Seed old (>90d) and recent tool-gap files plus unrelated non-tool-gap files.
+    old_ts = (_FIXED_NOW - timedelta(days=95)).timestamp()
+    recent_ts = (_FIXED_NOW - timedelta(days=2)).timestamp()
+
+    # Non-tool-gap files MUST NEVER be touched by tool-gap pruning.
+    unrelated_proc = inbox / "processed" / "devpkt-unrelated-001.json"
+    unrelated_proc.write_text(json.dumps({"packetId": "devpkt-unrelated-001"}), encoding="utf-8")
+    os.utime(unrelated_proc, (old_ts, old_ts))
+
+    unrelated_rcpt = inbox / "receipts" / "devpkt-unrelated-001.json"
+    unrelated_rcpt.write_text(json.dumps({"packetId": "devpkt-unrelated-001"}), encoding="utf-8")
+    os.utime(unrelated_rcpt, (old_ts, old_ts))
+
+    # Active pending & processing tool-gap packets MUST NEVER be pruned.
+    pending_pkt = inbox / "pending" / "persona-tool-gap-active-p1.json"
+    pending_pkt.write_text(json.dumps({"packetId": "persona-tool-gap-active-p1", "personaToolGap": {"request_id": "tcr-p1"}}), encoding="utf-8")
+    os.utime(pending_pkt, (old_ts, old_ts))
+
+    proc_active = inbox / "processing" / "persona-tool-gap-active-p2.json"
+    proc_active.write_text(json.dumps({"packetId": "persona-tool-gap-active-p2", "personaToolGap": {"request_id": "tcr-p2"}}), encoding="utf-8")
+    os.utime(proc_active, (old_ts, old_ts))
+
+    # 1 expired + 3 recent terminal tool-gap packets across processed/ & failed/ (cap=2 -> 2 pruned!).
+    p_old = inbox / "processed" / "persona-tool-gap-old-1.json"
+    p_old.write_text(json.dumps({"packetId": "persona-tool-gap-old-1", "personaToolGap": {"request_id": "tcr-old"}}), encoding="utf-8")
+    os.utime(p_old, (old_ts, old_ts))
+
+    for idx in range(3):
+        f = (inbox / ("processed" if idx < 2 else "failed")) / f"persona-tool-gap-recent-{idx}.json"
+        f.write_text(json.dumps({"packetId": f"persona-tool-gap-recent-{idx}", "personaToolGap": {"request_id": f"tcr-r{idx}"}}), encoding="utf-8")
+        ts = recent_ts + idx * 10
+        os.utime(f, (ts, ts))
+
+    # 1 expired + 3 recent standalone tool-gap receipts (cap=2 -> 2 pruned!).
+    r_old = inbox / "receipts" / "persona-tool-gap-rcpt-old-1.json"
+    r_old.write_text(json.dumps({"packetId": "persona-tool-gap-rcpt-old-1", "personaToolGapReceipt": {"request_id": "tcr-old"}}), encoding="utf-8")
+    os.utime(r_old, (old_ts, old_ts))
+
+    for idx in range(3):
+        rf = inbox / "receipts" / f"persona-tool-gap-rcpt-recent-{idx}.json"
+        rf.write_text(json.dumps({"packetId": f"persona-tool-gap-rcpt-recent-{idx}", "personaToolGapReceipt": {"request_id": f"tcr-r{idx}"}}), encoding="utf-8")
+        ts = recent_ts + idx * 10
+        os.utime(rf, (ts, ts))
+
+    stats = intake.prune_persona_tool_gap_inbox(
+        repo_root=env["repo_root"],
+        now_fn=lambda: _FIXED_NOW,
+        max_retained_terminal=2,
+        max_retained_receipts=2,
+        retention_days=90,
+    )
+    assert stats["pruned_terminal_packets"] == 2
+    assert stats["pruned_receipts"] == 2
+    assert stats["remaining_terminal_packets"] == 2
+    assert stats["remaining_receipts"] == 2
+    assert not p_old.exists()
+    assert not (inbox / "processed" / "persona-tool-gap-recent-0.json").exists()
+    assert (inbox / "processed" / "persona-tool-gap-recent-1.json").exists()
+    assert (inbox / "failed" / "persona-tool-gap-recent-2.json").exists()
+    assert not r_old.exists()
+    assert not (inbox / "receipts" / "persona-tool-gap-rcpt-recent-0.json").exists()
+    assert (inbox / "receipts" / "persona-tool-gap-rcpt-recent-1.json").exists()
+    assert (inbox / "receipts" / "persona-tool-gap-rcpt-recent-2.json").exists()
+    # Unrelated & active files untouched!
+    assert unrelated_proc.exists()
+    assert unrelated_rcpt.exists()
+    assert pending_pkt.exists()
+    assert proc_active.exists()
+
+    # Pending cap enforcement fails closed with status='inbox_cap_reached'.
+    rec = _submit_via_http(env, idem_key="r4-cap-01", gap_type="missing_mcp_facade", operation="quant.cap_test")
+    gov = _approve_in_governance(env, rec, decision_kind="engineering_approval")
+    capped = intake.submit_persona_tool_gap_to_bridge(
+        rec,
+        governance_decision=gov,
+        repo_root=env["repo_root"],
+        key_store=_KEY_STORE,
+        now_fn=lambda: _FIXED_NOW,
+        max_pending_packets=1,  # pending_pkt already occupies 1 slot!
+    )
+    assert capped["status"] == "inbox_cap_reached"
+    assert capped["queued"] is False
+    assert capped["prune_stats"]["pending_packets"] == 1
+

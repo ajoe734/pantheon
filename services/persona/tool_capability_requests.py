@@ -59,11 +59,16 @@ TOOL_CAPABILITY_GOVERNANCE_TARGET = "tool_capability_request"
 
 # Enforced bounded storage limits (registered in docs/operations/storage-manifest.json).
 MAX_REQUESTS_PER_PERSONA = 200
+MAX_REQUESTS_PER_TENANT = 1000
 MAX_TOTAL_REQUESTS = 2000
+MAX_REQUESTS_PER_RUN = 2
+MAX_OWNER_REQUESTS_PER_RUN = 20
 MAX_REQUEST_BYTES = 16384
+DEFAULT_REQUEST_EXPIRY_DAYS = 30
 TERMINAL_RETENTION_DAYS = 90
 DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 200
+OPEN_DEDUP_REQUEST_STATES = frozenset({"submitted", "under_review", "approved", "applied"})
 
 # Keys that a model/persona must NEVER supply inside proposal parameters (host binds these).
 UNTRUSTED_IDENTITY_KEYS = frozenset({
@@ -208,6 +213,24 @@ def _parse_iso_aware(raw: str) -> datetime:
     if dt.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
     return dt.astimezone(timezone.utc)
+
+
+def capability_request_dedup_key(
+    tenant_id: str,
+    persona_id: str,
+    req_dict: Mapping[str, Any],
+) -> str:
+    """Deterministic cross-cycle deduplication key for an unresolved Persona capability gap."""
+    norm_op = re.sub(r"\s+", " ", str(req_dict.get("requested_operation") or "").strip().lower())
+    return _canonical_digest([
+        str(tenant_id or "").strip(),
+        str(persona_id or "").strip(),
+        str(req_dict.get("capability_gap_type") or "").strip().lower(),
+        norm_op,
+        str(req_dict.get("candidate_capability_ref") or "").strip().lower(),
+        str(req_dict.get("underlying_oss_candidate") or "").strip().lower(),
+        str(req_dict.get("existing_adapter_ref") or "").strip().lower(),
+    ])
 
 
 def intake_enabled() -> bool:
@@ -540,7 +563,9 @@ class PersistentToolCapabilityRequestOwner:
         proposer_id: str | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         max_per_persona: int = MAX_REQUESTS_PER_PERSONA,
+        max_per_tenant: int = MAX_REQUESTS_PER_TENANT,
         max_total: int = MAX_TOTAL_REQUESTS,
+        max_per_run: int = MAX_OWNER_REQUESTS_PER_RUN,
     ) -> None:
         self.records = records
         self.personas = persona_owner
@@ -554,7 +579,9 @@ class PersistentToolCapabilityRequestOwner:
         )
         self.now = now
         self.max_per_persona = max(1, int(max_per_persona))
+        self.max_per_tenant = max(1, int(max_per_tenant))
         self.max_total = max(1, int(max_total))
+        self.max_per_run = max(1, int(max_per_run))
 
     @staticmethod
     def _request_id(tenant_id: str, persona_id: str, idempotency_key: str) -> str:
@@ -572,10 +599,164 @@ class PersistentToolCapabilityRequestOwner:
         digest = _canonical_digest([tenant_id, persona_id, request_id, version, content_digest])
         return "toolcap-" + digest[:24]
 
-    def _prune_terminal_if_needed(self, persona_id: str) -> None:
-        """Bounded storage enforcement: prune expired/terminal records beyond retention window."""
+    def _is_row_overdue(self, row: Mapping[str, Any], now_dt: datetime) -> bool:
+        if row.get("status") not in {"submitted", "under_review"}:
+            return False
+        req_obj = row.get("request") if isinstance(row.get("request"), Mapping) else {}
+        explicit_exp = req_obj.get("expiry")
+        if isinstance(explicit_exp, str) and explicit_exp.strip():
+            try:
+                if _parse_iso_aware(explicit_exp) <= now_dt:
+                    return True
+            except Exception:
+                pass
+        created_raw = row.get("created_at")
+        if isinstance(created_raw, str) and created_raw.strip():
+            try:
+                if _parse_iso_aware(created_raw) + timedelta(days=DEFAULT_REQUEST_EXPIRY_DAYS) <= now_dt:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def expire_overdue_requests(
+        self,
+        *,
+        persona_id: str | None = None,
+        tenant_id: str | None = None,
+        actor_id: str = "system:expiry",
+    ) -> list[str]:
+        """Transition overdue unapproved requests to terminal 'expired' state via CAS."""
+        now_dt = self.now()
+        expired_ids: list[str] = []
+        for row in self.records.list_all():
+            if not isinstance(row, Mapping):
+                continue
+            if tenant_id and row.get("tenant_id") != tenant_id:
+                continue
+            if persona_id and row.get("persona_id") != persona_id:
+                continue
+            if not self._is_row_overdue(row, now_dt):
+                continue
+            rid = str(row.get("request_id") or "")
+            if not rid:
+                continue
+            updated = self.record_apply_transition(
+                request_id=rid,
+                status="expired",
+                actor_id=actor_id,
+                profile_changed=False,
+                governance_decision_state="expired",
+                persona_summary="Capability gap request expired before approval; effective tools unchanged.",
+            )
+            if updated is not None and updated.get("status") == "expired":
+                expired_ids.append(rid)
+        return expired_ids
+
+    def transition_terminal_status(
+        self,
+        *,
+        persona_id: str,
+        tenant_id: str,
+        request_id: str,
+        status: Literal["declined", "rejected", "expired", "revoked"],
+        actor_id: str,
+        reason: str | None = None,
+        governance_decision_state: str | None = None,
+        governance_rationale: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly transition a ToolCapabilityRequest to a terminal status (declined/rejected/expired/revoked)."""
+        if status not in TERMINAL_REQUEST_STATES:
+            raise ToolCapabilityRequestError("invalid_terminal_status", 422)
+        current = self.get(persona_id=persona_id, tenant_id=tenant_id, request_id=request_id)
+        if current.get("status") == status:
+            return current
+        summary_map = {
+            "declined": "Capability gap request declined; effective tools unchanged.",
+            "rejected": "Capability gap request rejected by Governance; effective tools unchanged.",
+            "expired": "Capability gap request expired; effective tools unchanged.",
+            "revoked": "Capability gap request revoked; effective tools unchanged.",
+        }
+        updated = self.record_apply_transition(
+            request_id=request_id,
+            status=status,
+            actor_id=actor_id,
+            profile_changed=False,
+            apply_last_error=reason,
+            governance_decision_state=governance_decision_state or status,
+            governance_rationale=governance_rationale,
+            persona_summary=summary_map[status],
+        )
+        if updated is None:
+            raise ToolCapabilityRequestError("request_not_found", 404)
+        return updated
+
+    def reconcile_terminal_statuses(
+        self,
+        *,
+        persona_id: str | None = None,
+        tenant_id: str | None = None,
+        governance_reader: Callable[[str], Mapping[str, Any] | None] | None = None,
+        actor_id: str = "persona-svc",
+    ) -> dict[str, Any]:
+        """Transition overdue requests to expired and sync Governance terminal outcomes (rejected/declined/revoked/expired)."""
+        expired_ids = self.expire_overdue_requests(
+            persona_id=persona_id,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+        )
+        transitioned: dict[str, str] = {rid: "expired" for rid in expired_ids}
+        if callable(governance_reader):
+            gov_state_map = {
+                "rejected": "rejected",
+                "declined": "declined",
+                "withdrawn": "declined",
+                "cancelled": "declined",
+                "revoked": "revoked",
+                "expired": "expired",
+            }
+            for row in self.records.list_all():
+                if not isinstance(row, Mapping):
+                    continue
+                if tenant_id and row.get("tenant_id") != tenant_id:
+                    continue
+                if persona_id and row.get("persona_id") != persona_id:
+                    continue
+                if row.get("status") in TERMINAL_REQUEST_STATES:
+                    continue
+                did = str(row.get("governance_decision_id") or "").strip()
+                rid = str(row.get("request_id") or "").strip()
+                if not did or not rid:
+                    continue
+                try:
+                    gov = governance_reader(did)
+                except Exception:
+                    continue
+                if not isinstance(gov, Mapping):
+                    continue
+                g_state = str(gov.get("decision_state") or gov.get("status") or "").strip().lower()
+                mapped = gov_state_map.get(g_state)
+                if mapped:
+                    updated = self.record_apply_transition(
+                        request_id=rid,
+                        status=mapped,
+                        actor_id=actor_id,
+                        profile_changed=False,
+                        governance_decision_state=g_state,
+                        governance_rationale=str(gov.get("rationale") or "")[:400] or None,
+                        persona_summary=f"Governance decision {mapped}; effective tools unchanged.",
+                    )
+                    if updated is not None:
+                        transitioned[rid] = mapped
+        return {"transitioned_count": len(transitioned), "transitioned": transitioned}
+
+    def _prune_terminal_if_needed(self, persona_id: str, tenant_id: str = "") -> None:
+        """Bounded storage enforcement: expire overdue rows and prune terminal records beyond retention window."""
+        self.expire_overdue_requests(persona_id=persona_id, tenant_id=tenant_id or None)
         rows = [r for r in self.records.list_all() if isinstance(r, Mapping)]
-        if len(rows) < self.max_total and sum(1 for r in rows if r.get("persona_id") == persona_id) < self.max_per_persona:
+        tenant_count = sum(1 for r in rows if tenant_id and r.get("tenant_id") == tenant_id)
+        persona_count = sum(1 for r in rows if r.get("persona_id") == persona_id)
+        if len(rows) < self.max_total and persona_count < self.max_per_persona and tenant_count < self.max_per_tenant:
             return
         cutoff = self.now() - timedelta(days=TERMINAL_RETENTION_DAYS)
         delete_cas = getattr(self.records, "delete_if_matches", None)
@@ -599,13 +780,26 @@ class PersistentToolCapabilityRequestOwner:
                 except Exception:
                     pass
 
-    def _enforce_cap(self, persona_id: str) -> None:
-        self._prune_terminal_if_needed(persona_id)
+    def _enforce_cap(self, persona_id: str, tenant_id: str = "", run_ref: str = "") -> None:
+        self._prune_terminal_if_needed(persona_id, tenant_id)
         rows = [r for r in self.records.list_all() if isinstance(r, Mapping)]
-        if len(rows) >= self.max_total:
-            raise ToolCapabilityRequestError("tool_capability_request_cap_reached", 429)
+        if tenant_id and sum(1 for r in rows if r.get("tenant_id") == tenant_id) >= self.max_per_tenant:
+            raise ToolCapabilityRequestError("tool_capability_request_tenant_cap_reached", 429)
         if sum(1 for r in rows if r.get("persona_id") == persona_id) >= self.max_per_persona:
             raise ToolCapabilityRequestError("tool_capability_request_persona_cap_reached", 429)
+        if len(rows) >= self.max_total:
+            raise ToolCapabilityRequestError("tool_capability_request_cap_reached", 429)
+        if run_ref:
+            active_in_run = sum(
+                1
+                for r in rows
+                if r.get("tenant_id") == tenant_id
+                and r.get("persona_id") == persona_id
+                and str(r.get("run_ref") or "") == run_ref
+                and r.get("status") not in TERMINAL_REQUEST_STATES
+            )
+            if active_in_run >= self.max_per_run:
+                raise ToolCapabilityRequestError("tool_capability_request_run_cap_reached", 429)
 
     def _verify_snapshot_binding(
         self,
@@ -887,7 +1081,32 @@ class PersistentToolCapabilityRequestOwner:
         if not intake_enabled():
             raise ToolCapabilityRequestError("capability_request_intake_disabled", 503)
 
-        self._enforce_cap(persona_id)
+        dedup_key = capability_request_dedup_key(tenant_id, persona_id, req_dict)
+        self.expire_overdue_requests(persona_id=persona_id, tenant_id=tenant_id)
+        # Cross-cycle deduplication: if a prior cycle already opened the same unresolved capability gap
+        # for this (tenant, persona), return the existing open record without creating duplicate rows or
+        # duplicate Governance proposals.
+        for row in self.records.list_all():
+            if not isinstance(row, Mapping):
+                continue
+            if (
+                row.get("tenant_id") != tenant_id
+                or row.get("persona_id") != persona_id
+                or row.get("status") not in OPEN_DEDUP_REQUEST_STATES
+            ):
+                continue
+            if str(row.get("packet_id") or "") == body.packet_id and str(row.get("run_ref") or "") == body.run_ref:
+                continue
+            row_key = str(row.get("capability_dedup_key") or "").strip()
+            if not row_key and isinstance(row.get("request"), Mapping):
+                row_key = capability_request_dedup_key(tenant_id, persona_id, row["request"])
+            if row_key == dedup_key:
+                if row.get("governance_delivery_status") != "submitted":
+                    updated = self._deliver_to_governance(dict(row), actor_id)
+                    return {**updated, "idempotent_replay": True, "deduplicated_existing": True}, False
+                return {**copy.deepcopy(dict(row)), "idempotent_replay": True, "deduplicated_existing": True}, False
+
+        self._enforce_cap(persona_id, tenant_id=tenant_id, run_ref=body.run_ref)
 
         version = 1
         decision_id = self._decision_id(tenant_id, persona_id, request_id, version, content_digest)
@@ -900,6 +1119,7 @@ class PersistentToolCapabilityRequestOwner:
             "persona_id": persona_id,
             "idempotency_key": clean_key,
             "content_digest": content_digest,
+            "capability_dedup_key": dedup_key,
             "status": "submitted",
             "run_purpose": body.run_purpose,
             "session_ref": body.session_ref,
@@ -1091,6 +1311,15 @@ def build_tool_capability_request_owner(
     )
 
 
+class TransitionTerminalStatusBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["declined", "rejected", "expired", "revoked"]
+    reason: str | None = Field(default=None, max_length=400)
+    governance_decision_state: str | None = Field(default=None, max_length=80)
+    governance_rationale: str | None = Field(default=None, max_length=1000)
+
+
 def register_tool_capability_request_routes(
     app: Any,
     request_owner: PersistentToolCapabilityRequestOwner,
@@ -1200,6 +1429,35 @@ def register_tool_capability_request_routes(
                 tenant_id=admitted_tenant,
                 actor_id=authority.actor_id,
                 limit=limit,
+            )
+        except ToolCapabilityRequestError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.reason, "message": exc.detail}) from exc
+
+    @app.post("/api/personas/{persona_id}/tool-capability-requests/{request_id}/status")
+    def transition_tool_capability_request_status(
+        persona_id: str,
+        request_id: str,
+        body: TransitionTerminalStatusBody,
+        authorization: str | None = Header(default=None),
+        tenant_id: str = Header(alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        try:
+            authority, admitted_tenant = resolve_persona_tenant_scope(
+                authorization, tenant_id, _AUTHENTICATED_MUTATION_ROLES
+            )
+            _require_persona_plane_owner(authority)
+        except PersonaAuthorityError as exc:
+            raise HTTPException(exc.status_code, detail={"reason": exc.code, "message": exc.message}) from exc
+        try:
+            return request_owner.transition_terminal_status(
+                persona_id=persona_id,
+                tenant_id=admitted_tenant,
+                request_id=request_id,
+                status=body.status,
+                actor_id=authority.actor_id,
+                reason=body.reason,
+                governance_decision_state=body.governance_decision_state,
+                governance_rationale=body.governance_rationale,
             )
         except ToolCapabilityRequestError as exc:
             raise HTTPException(exc.status_code, detail={"reason": exc.reason, "message": exc.detail}) from exc

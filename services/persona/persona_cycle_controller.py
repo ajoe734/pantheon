@@ -1279,6 +1279,9 @@ class PersonaCycleController:
                 self._observe_prior_lessons(persona, observe, snapshots)
                 self._observe_tool_capability_requests(persona, observe, snapshots)
                 self._observe_tool_experiences(persona, observe, snapshots)
+                ensured = cycle.get("agent_ensure") if isinstance(cycle.get("agent_ensure"), Mapping) else {}
+                if ensured.get("research_child_agent_id"):
+                    observe["research_child_agent_id"] = str(ensured["research_child_agent_id"])
                 self._observe_regime(persona, observe, cycle, packet, snapshots, run)
                 self._harness_loop().observation(persona, observe, snapshots, packet_id)
                 cycle["observe_bundle"] = observe
@@ -1362,6 +1365,7 @@ class PersonaCycleController:
                         f"{packet_id}#persona_cycle/case_files/{cycle_case['case_file_id']}"]
                     packet["status"] = "oriented"
                     cycle["decisions"] = []
+                    tcr_recorded_in_run = 0
                     # Only the existing deterministic risk decision may reweight
                     # or remove. Every other proposal stays staged until its
                     # owner verifies evidence, consultation and authority.
@@ -1378,8 +1382,11 @@ class PersonaCycleController:
                         elif proposal.kind == "meeting_action":
                             result.update(self._execute_meeting_action(persona, observe, packet, proposal))
                         elif proposal.kind == "tool_capability_request":
-                            result.update(
-                                self._execute_tool_capability_request(
+                            from services.persona.tool_capability_requests import MAX_REQUESTS_PER_RUN
+                            if tcr_recorded_in_run >= MAX_REQUESTS_PER_RUN:
+                                result.update(status="rejected", reason="tool_capability_request_run_cap_reached")
+                            else:
+                                tcr_res = self._execute_tool_capability_request(
                                     persona,
                                     observe,
                                     packet,
@@ -1388,7 +1395,9 @@ class PersonaCycleController:
                                     proposal_cases.get(index) or cycle_case,
                                     tool_use,
                                 )
-                            )
+                                if tcr_res.get("status") == "capability_request_recorded" and not tcr_res.get("deduplicated_existing"):
+                                    tcr_recorded_in_run += 1
+                                result.update(tcr_res)
                         cycle["decisions"].append(result)
                     # Record explicit Persona disposition (adopted/ignored/retested) on loaded tool experiences.
                     if observe.get("tool_experiences"):
@@ -1805,6 +1814,10 @@ class PersonaCycleController:
             "governance_delivery_status": receipt.get("governance_delivery_status"),
             "idempotency_key": idempotency_key,
             "idempotent_replay": bool(receipt.get("idempotent_replay", False)),
+            "deduplicated_existing": bool(
+                receipt.get("deduplicated_existing", False)
+                or receipt.get("deduplicated_open_request", False)
+            ),
             "profile_revision_at_submit": receipt.get("profile_revision_at_submit"),
             "profile_changed": False,
             "owner_receipt_ref": f"/api/personas/{persona_id}/tool-capability-requests/{receipt['request_id']}",
@@ -3663,8 +3676,17 @@ class CycleOwners:
         agent = payload.get("agent") if isinstance(payload, dict) else None
         if payload.get("status") != "ok" or not isinstance(agent, dict) or agent.get("agent_id") != persona_id:
             raise AgentEnsureError("mismatched_agent")
-        return {"status": "ready", "agent_id": persona_id, "agent_status": agent.get("status"),
-                "workspace_ref": profile.workspace_ref}
+        out = {
+            "status": "ready",
+            "agent_id": persona_id,
+            "agent_status": agent.get("status"),
+            "workspace_ref": profile.workspace_ref,
+        }
+        if isinstance(agent.get("profile_revision"), str) and agent["profile_revision"].strip():
+            out["profile_revision"] = agent["profile_revision"].strip()
+        if isinstance(agent.get("research_child_agent_id"), str) and agent["research_child_agent_id"].strip():
+            out["research_child_agent_id"] = agent["research_child_agent_id"].strip()
+        return out
 
     def _refresh_memory(self, persona, bundle):
         """Refresh the workspace memory cache with this cycle's own query, before the turn."""

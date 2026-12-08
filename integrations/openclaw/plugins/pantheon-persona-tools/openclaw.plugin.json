@@ -11,7 +11,8 @@
       "persona_memory_recall",
       "persona_mental_model_read",
       "persona_capability_snapshot",
-      "persona_proposal_submit"
+      "persona_proposal_submit",
+      "read_action_evidence_segment"
     ]
   },
   "toolMetadata": {
@@ -25,6 +26,9 @@
       "optional": true
     },
     "persona_proposal_submit": {
+      "optional": true
+    },
+    "read_action_evidence_segment": {
       "optional": true
     }
   },
