@@ -84,7 +84,7 @@ def _is_unretainable_snapshot(value: Any) -> bool:
         if isinstance(scope, dict) and scope.get("status") in {"unavailable", "partial"}:
             return True
         meta = value.get("meta")
-        if isinstance(meta, dict) and meta.get("partial"):
+        if isinstance(meta, dict) and (meta.get("partial") or meta.get("last_good_sections")):
             return True
         data = value.get("data")
         if isinstance(data, dict):

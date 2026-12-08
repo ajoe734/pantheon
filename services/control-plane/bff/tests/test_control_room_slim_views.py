@@ -27,6 +27,16 @@ BREAKDOWN_FIELDS = ("persona_id", "persona_name", "nav", "cash", "gross_exposure
 OMITTED = {"human_inbox", "operator_home", "alerts", "anomalies"}
 
 
+@pytest.fixture(autouse=True)
+def _isolated_section_last_good():
+    # Section last-good values are process-wide; keep one test's complete read
+    # from standing in for another test's deliberately failed read.
+    from services.control_plane.bff.management_read_models import service as msvc
+    msvc._COCKPIT_SECTION_LAST_GOOD.clear()
+    yield
+    msvc._COCKPIT_SECTION_LAST_GOOD.clear()
+
+
 # Only six wall-clock metadata fields differ across independent reads. Business
 # as_of values and all other source facts remain part of every parity assertion.
 def stable(value):

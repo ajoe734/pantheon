@@ -1096,6 +1096,7 @@ ssh_bash() {
     PANTHEON_DEV_ARTIFACT_FE_TARGET PANTHEON_DEV_ENVIRONMENT_LEASE_GUARD_LEASE_ID \
     PANTHEON_DEV_ARTIFACT_SEALED_FROM_JSON PANTHEON_DEV_ARTIFACT_SEALED_TO_JSON \
     PANTHEON_DEV_ARTIFACT_SCOPE \
+    PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY \
     PANTHEON_DEV_FE_DEPLOY_SCRIPT PANTHEON_EXECUTE_PLANS_ROOT PANTHEON_DEV_FE_CONTROLLER_SHA \
     PANTHEON_DEV_FE_NODE_BIN_DIR \
     PANTHEON_DEV_FE_ROOT PANTHEON_DEV_FE_RELEASES_DIR \
@@ -8735,9 +8736,12 @@ ARTIFACT_PY
   # three-image scope. The driver, not this shell, enforces what is allowed.
   local artifact_scope="${PANTHEON_DEV_ARTIFACT_SCOPE:-auto}"
   [[ "${artifact_scope}" =~ ^(auto|images|stack)$ ]] || error "artifact scope must be auto, images or stack"
+  # Explicit opt-in only (exact-artifact roundtrip); ordinary releases never pass the flag.
+  local -a roundtrip_args=()
+  [[ "${PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY:-}" == "true" ]] && roundtrip_args=(--roundtrip-steady)
   with_dev_bff_runtime_env "${runtime_sha}" false \
     python3 "${PANTHEON_DEV_ARTIFACT_DRIVER_PATH}" "${operation}" \
-      --scope "${artifact_scope}" \
+      --scope "${artifact_scope}" "${roundtrip_args[@]}" \
       --environment dev --project-id "${PANTHEON_DEPLOY_PROJECT_ID}" --vm pantheon-dev-deploy \
       --candidate-id "${PANTHEON_DEV_ARTIFACT_CANDIDATE_ID}" \
       --run-id "${PANTHEON_DEV_ARTIFACT_RUN_ID}" --attempt "${PANTHEON_DEV_ARTIFACT_ATTEMPT}" \
