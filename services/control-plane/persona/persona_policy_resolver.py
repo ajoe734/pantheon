@@ -345,21 +345,26 @@ _NON_LIVE_CAPITAL_PURPOSES = frozenset(
     {"daily_cycle", "consultation", "panel_interpretation", _RESEARCH_READONLY_PURPOSE}
 )
 _UNSET: Any = object()
-_FORBIDDEN_GRANTED_TOOL_RE = re.compile(
-    r"(?:^|[^a-z0-9])("
-    r"shell|exec|bash|sh|process|write|edit|apply_patch|patch|browser|web_fetch|web_search|cron|"
-    r"secret|secrets|token|credential|credentials|admin|administrator|"
-    r"order|orders|place_order|submit_order|trade|trading|broker|capital|capital_pool|"
-    r"capital_binding|runtime_binding|runtimebinding|lifecycle|lifecycle_promote|promote|deploy|"
-    r"live_execute|kill_switch|sandbox_escape|profile_patch"
-    r")(?:$|[^a-z0-9])",
-    re.I,
-)
+# Strict explicit allowlist of dynamically grantable brokered/native tools (mirrors
+# services.governance.approval_targets.GRANTABLE_PERSONA_BROKERED_TOOLS; kept stdlib-only
+# here so isolated acceptance probes can load persona_policy_resolver without extra deps).
+_GRANTABLE_PERSONA_BROKERED_TOOLS = frozenset({
+    "tool_search",
+    "tool_describe",
+    "tool_call",
+    "sessions_spawn",
+    "sessions_yield",
+    "read_action_evidence_segment",
+    "market_data_get_snapshot",
+    "quant_research_run_diagnostics",
+    "research_run_backtest",
+    "pricing_run_analytics",
+})
 
 
 def _is_forbidden_granted_tool(name: str) -> bool:
     clean = str(name or "").strip()
-    return not clean or bool(_FORBIDDEN_GRANTED_TOOL_RE.search(clean))
+    return not clean or clean not in _GRANTABLE_PERSONA_BROKERED_TOOLS
 
 
 def _grant_kill_switch_active(state: Mapping[str, Any]) -> bool:
