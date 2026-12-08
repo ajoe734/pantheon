@@ -1574,3 +1574,20 @@ These views add no writers, recurring jobs or persistent caches. They reuse
 existing bounded owner snapshots; no additional snapshot keys are retained.
 Hosted performance acceptance belongs to the coordinated round-7 release,
 including its frontend consumer and the other two BFF optimizations.
+
+**Remembered section newer than the response snapshot
+(BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208).** When an overview section is
+missing at composition and its remembered value has `last_known_at` later than
+the response `meta.snapshot_at` (compared as parsed UTC datetimes; `snapshot_at`
+has second precision), the value was completed after the snapshot by this
+request's own late section, a concurrent same-credential read or the background
+continuation. It is served as that section's completed value: no `staleness`
+cache marker, not listed in `meta.last_good_sections` and not in
+`incomplete_sections`. A remembered value at or before `snapshot_at` keeps the
+labelling above. No overview response carries a section `staleness.last_known_at`
+later than its `snapshot_at`. Cost: one timestamp comparison per served
+last-good section; no new store, writer, job or thread.
+
+## Portfolio book flat exposure (BFF-PORTFOLIO-BOOK-FLAT-EXPOSURE-20261208)
+
+`GET /bff/management/portfolio-book` and the `capital_snapshot` section of `GET /bff/management/cockpit` share one ledger helper. Each persona row's `gross_exposure` equals the served `nav` minus the served `cash`, rounded to 6 decimals, so a flat book (nav equals cash) serves exactly `0.0` and never `-1e-06`. No money value served by this helper (`nav`, `cash`, `gross_exposure`, `pnl`, `realized_pnl`, `unrealized_pnl`, `pnl_today`, and the summary `totalNav`, `totalCash`, `grossExposure`, `leverage`, `unrealizedPnl`, `pnlToday`, `total_pnl`) is served as negative zero; a computed `-0.0` is served as `0.0`. When every row is flat the summary `grossExposure` and `leverage` are `0.0`. A real exposure where nav and cash differ is unchanged; unavailable reasons and currency rules are unchanged. Gross exposure is not redefined from position market values.

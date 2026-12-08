@@ -180,6 +180,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
     assert [r["id"] for r in results] == [
         "check:deployed-pair-identity",
+        "probe:case-file-research-demand-evidence",
         "probe:case-file-research-evidence",
         "probe:cockpit-roster-under-concurrent-reads",
         "probe:daily-bars-volume",
@@ -3109,3 +3110,172 @@ def test_default_probe_dirs_discover_both_acceptance_locations():
     ids = {p["id"] for p in stage.discover_probes_in([root / d for d in stage.DEFAULT_PROBE_DIRS])}
     assert "probe:agora-viz-v22-hosted-acceptance" in ids
     assert "probe:daily-bars-volume" in ids
+
+
+_RD_PATH = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "case-file-research-demand-evidence"
+
+
+def _rd_probe():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    loader = SourceFileLoader("case_file_research_demand_evidence_probe", str(_RD_PATH))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def _rd_row(ref_id, kind, demands, redacted=False):
+    """Row in the real cited_evidence shape (_parse_string_ref): search excerpts are knowledge_object/evidence_item."""
+    source_id = ref_id.split(":", 2)[2] if ref_id.count(":") >= 2 else ref_id
+    if kind == "search_excerpt":
+        kind, owner = ("knowledge_object" if source_id.startswith("ko-") else "evidence_item"), "search"
+    else:
+        kind, owner = kind, "memory"
+    return {"id": ref_id, "ref_id": ref_id, "ref_kind": kind, "source_owner": owner, "cited_as": [ref_id],
+            "redacted": redacted,
+            "cited_by": [{"entity_type": "research_demand", "entity_ref": d, "time": t} for d, t in demands]}
+
+
+def test_rd_case_file_probe_passes_on_post_release_non_test_excerpt_and_sends_no_search():
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    seen = []
+    rows = [_rd_row("evidence:search_excerpt:ko-news-1", "search_excerpt", [("rd-new", "2026-12-09T01:00:00Z")]),
+            _rd_row("evidence:search_excerpt:ko-old", "search_excerpt", [("rd-old", "2026-12-07T01:00:00Z")]),
+            _rd_row("evidence:search_excerpt:urn:pantheon:l12-e2e:h", "search_excerpt",
+                    [("rd-e2e", "2026-12-09T02:00:00Z")]),
+            _rd_row("memory:memory_lesson:m1", "memory_lesson", [("rd-new", "2026-12-09T01:00:00Z")])]
+
+    def fetch(path):
+        seen.append(path)
+        return {"data": {"items": rows, "summary": {}}, "page_info": {"next_page_token": None}}
+    report = module.run(fetch, after)
+    assert report["passed"] and not report["skipped"]
+    assert report["cited"] == [{"demand_id": "rd-new", "excerpt_ref_ids": ["evidence:search_excerpt:ko-news-1"],
+                                "excerpt_count": 1}]
+    assert seen == [module.PATH] and all("/api/search" not in p for p in seen)
+
+
+def test_rd_case_file_probe_matches_real_compose_cited_evidence_rows():
+    from services.control_plane.bff.management_read_models import cited_evidence as ce
+
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    refs = ["evidence:search_excerpt:ko-evi-abc123", "evidence:search_excerpt:news-1"]
+    cits = [ce.Citation(ref=r, entity_type="research_demand", entity_ref="rd-new", label=None, route_href=None,
+                        time="2026-12-09T01:00:00Z") for r in refs]
+    ctx = ce.CitedReadContext(identity=None, tenant_id="t", is_operator=True, caller_user_id="u", read_store=None,
+                              snapshot_at="2026-12-09T02:00:00Z")
+    out = ce.compose_cited_evidence(ctx, readers={"research_demands": lambda c: ce.SourceResult(citations=cits, read_count=2)})
+    items = out["items"] if "items" in out else out["data"]["items"]
+    assert {r["ref_kind"] for r in items} == {"knowledge_object", "evidence_item"}
+    report = module.run(lambda path: {"data": {"items": items, "summary": {}}, "page_info": {}}, after)
+    assert report["passed"] and not report["skipped"] and report["cited"][0]["excerpt_count"] == 2
+
+
+def test_rd_case_file_probe_skips_without_post_release_citation_and_fails_without_excerpt():
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    page = lambda rows: (lambda path: {"data": {"items": rows}, "page_info": {}})
+    none_yet = module.run(page([_rd_row("evidence:search_excerpt:x", "search_excerpt",
+                                        [("rd-old", "2026-12-07T01:00:00Z")])]), after)
+    assert none_yet["skipped"] and not none_yet["passed"] and none_yet["reason"] == module.NO_DEMAND
+    memory_only = module.run(page([_rd_row("memory:memory_lesson:m1", "memory_lesson",
+                                           [("rd-new", "2026-12-09T01:00:00Z")])]), after)
+    assert not memory_only["skipped"] and not memory_only["passed"]
+
+
+def test_rd_case_file_probe_paginates_and_fails_closed_when_demand_source_not_ok():
+    module = _rd_probe()
+    after = module._instant("2026-12-08T13:00:00Z")
+    pages = {None: {"data": {"items": []}, "page_info": {"next_page_token": "t2"}},
+             "t2": {"data": {"items": [_rd_row("evidence:search_excerpt:k", "search_excerpt",
+                                               [("rd-new", "2026-12-09T01:00:00Z")])]}, "page_info": {}}}
+    report = module.run(lambda path: pages[path.split("page_token=")[1] if "page_token=" in path else None], after)
+    assert report["passed"]
+    bad = {"data": {"items": [], "summary": {"incomplete": True, "sources_not_ok": ["research_demands"]}}}
+    with pytest.raises(RuntimeError, match="research_demands_source_not_ok"):
+        module.run(lambda path: bad, after)
+
+
+def test_rd_case_file_probe_is_executable_owned_and_skips_without_variables():
+    found = {p["id"]: p for p in stage.discover_probes(_RD_PATH.parent)}
+    entry = found["probe:case-file-research-demand-evidence"]
+    assert entry["owner"] == "RD-CASE-FILE-SEARCH-GRANT-20261208" and entry["executable"]
+    run = subprocess.run([str(_RD_PATH)], capture_output=True, text=True, timeout=30, check=False,
+                         env={"PATH": os.environ["PATH"]})
+    assert run.returncode == 77 and "ACCEPTANCE_BFF_URL" in run.stdout
+
+
+def test_rd_case_file_probe_rejects_invalid_override(monkeypatch, capsys):
+    module = _rd_probe()
+    for k, v in (("ACCEPTANCE_BFF_URL", "http://bff.invalid"), ("ACCEPTANCE_VIEWER_CLIENT_ID", "id"),
+                 ("ACCEPTANCE_VIEWER_CLIENT_SECRET", "secret"), ("ACCEPTANCE_RD_CASE_FILE_AFTER", "not-a-time")):
+        monkeypatch.setenv(k, v)
+    assert module.main() == 1
+    assert "ACCEPTANCE_RD_CASE_FILE_AFTER" in capsys.readouterr().out
+
+
+def _oo_legacy_journeys(entries):
+    """entries: {journey_id: (symbol, target_bar_start|None, occurred_at|None, price)} served as listing + detail."""
+    def journeys(path):
+        if path.startswith("/bff/management/trade-journeys?"):
+            return {"data": {"items": [{"journey_id": j, "symbol": e[0], "filled_quantity": 10}
+                                       for j, e in entries.items()]},
+                    "page_info": {"next_page_token": None}, "meta": {"read_state": "formal"}}
+        jid = path.split("?")[0].rsplit("/", 1)[1]
+        symbol, target, occurred, price = entries[jid]
+        fill = {"event_type": "paper_fill_simulated", "stage_status": "succeeded", "symbol": symbol,
+                "price": price, "fill_quantity": 10}
+        if occurred:
+            fill["occurred_at"] = occurred
+        decision = {"execution_target_bar_start": target} if target else {}
+        return {"data": {"symbol": symbol, "read_state": "formal",
+                          "stage_events": {"fill_management": fill, "trade_decision": decision}},
+                "meta": {"read_state": "formal"}}
+    return journeys
+
+
+_OO_LEGACY = ("0050.TWSE", None, "2026-11-23T23:34:52Z", 190.0)
+_OO_NEW = {"tj_a": ("0050.TWSE", "2026-11-27T09:00:00+08:00", "2026-11-28T06:18:23Z", 92.8),
+           "tj_b": ("0050.TWSE", "2026-12-03T09:00:00+08:00", "2026-12-03T06:18:23Z", 97.1)}
+
+
+def _oo_legacy_run(fills, entries, latest="2026-12-03"):
+    probe_module = _official_open_probe()
+    book = _oo_book(latest, fills)
+    for f in book["fills"]:
+        f.setdefault("symbol", "0050.TW")
+    book["fills"] = [{**f, "symbol": "0050.TWSE"} for f in book["fills"]]
+    return probe_module.run(_oo_fetch({_OO_PID: _oo_detail({_OO_REF: book})}, _oo_legacy_journeys(entries))[0])
+
+
+def test_official_open_probe_skips_legacy_journeys_and_fills_before_the_attribution_start():
+    fills = [_oo_fill("2026-11-24", 180.0, symbol="0050.TWSE"), _oo_fill("2026-11-27", 92.8, symbol="0050.TWSE"),
+             _oo_fill("2026-12-03", 97.1, symbol="0050.TWSE")]
+    report = _oo_legacy_run(fills, {"tj_old": _OO_LEGACY, **_OO_NEW})
+    assert report["failed"] == {}, report["failed"]
+    assert report["legacy_not_settlement_judged"][_OO_PID] == {
+        "legacy_journeys_skipped": 1, "legacy_fills_not_settlement_judged": 1}
+
+
+def test_official_open_probe_still_compares_fills_on_or_after_the_attribution_start():
+    fills = [_oo_fill("2026-11-27", 92.0, symbol="0050.TWSE")]
+    report = _oo_legacy_run(fills, {"tj_old": _OO_LEGACY, **_OO_NEW})
+    assert report["failed"][_OO_PID] == [
+        f"fill_price_not_settlement:{_OO_REF}:0050.TWSE:2026-11-27:member=92.0:settlement=92.8"]
+
+
+def test_official_open_probe_blocks_a_targetless_journey_filled_after_the_boundary_or_without_occurred_at():
+    fills = [_oo_fill("2026-11-27", 92.8, symbol="0050.TWSE")]
+    for bad in (("0050.TWSE", None, "2026-11-27T01:00:00Z", 190.0), ("0050.TWSE", None, None, 190.0)):
+        report = _oo_legacy_run(fills, {"tj_bad": bad, **_OO_NEW})
+        assert report["failed"][_OO_PID] == [
+            f"settlement_unverified:{_OO_REF}:0050.TWSE:2026-11-27:target_session_missing:tj_bad"]
+
+
+def test_official_open_probe_still_fails_an_unfilled_pre_boundary_fill_without_a_reason():
+    fills = [_oo_fill("2026-11-24", None, False, symbol="0050.TWSE")]
+    report = _oo_legacy_run(fills, {"tj_old": _OO_LEGACY, **_OO_NEW})
+    assert any(f.startswith(f"open_not_completed:{_OO_REF}:0050.TWSE:2026-11-24") for f in report["failed"][_OO_PID])

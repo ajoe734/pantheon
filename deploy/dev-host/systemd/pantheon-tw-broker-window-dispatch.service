@@ -1,0 +1,9 @@
+[Unit]
+Description=Dispatch Dev Taiwan Market Daily Refresh dedicated broker window on time (GitHub schedule starts hours late)
+Documentation=https://github.com/ajoe734/pantheon/blob/dev/.github/workflows/dev-tw-market-refresh.yml
+
+[Service]
+Type=oneshot
+Environment=GH_PROMPT_DISABLED=1
+TimeoutStartSec=120
+ExecStart=/usr/bin/gh workflow run dev-tw-market-refresh.yml --repo ajoe734/pantheon --ref dev -f broker_window=true

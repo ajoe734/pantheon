@@ -373,8 +373,27 @@ def _cockpit_remember_section(view: Optional[str], name: str, value: Any) -> Non
     _COCKPIT_SECTION_LAST_GOOD.remember(key, stored)
 
 
-def _cockpit_last_good_section(view: Optional[str], name: str) -> Optional[Dict[str, Any]]:
-    """A private copy of the last complete section value, labelled, or None."""
+def _cockpit_parse_utc(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
+
+
+def _cockpit_last_good_section(
+    view: Optional[str], name: str, snapshot_at: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """A private copy of the last complete section value, labelled, or None.
+
+    A remembered value completed after ``snapshot_at`` is the section's
+    completed value for this response: returned unlabelled (no cache marker).
+    """
     key = _cockpit_last_good_key(view, name)
     max_age = _cockpit_last_good_max_age()
     if key is None or max_age <= 0.0:
@@ -383,6 +402,13 @@ def _cockpit_last_good_section(view: Optional[str], name: str) -> Optional[Dict[
     if cached is None or _COCKPIT_SECTION_LAST_GOOD.clock() - cached["stored_at"] > max_age:
         return None
     value = deepcopy(cached["value"])
+    if snapshot_at is not None:
+        known_dt = _cockpit_parse_utc(cached["last_known_at"])
+        snap_dt = _cockpit_parse_utc(snapshot_at)
+        if known_dt is not None and snap_dt is not None and known_dt > snap_dt:
+            value.pop("_cockpit_last_good_newer", None)
+            value["_cockpit_last_good_newer"] = True
+            return value
     surfaces = value.setdefault("meta", {}).setdefault("surfaces", {})
     surface_key = _COCKPIT_LAST_GOOD_SECTIONS[name]
     if surface_key not in surfaces and name == "trading_pulse" and "trading_pulse" in surfaces:
@@ -6670,8 +6696,10 @@ class ManagementService:
                          or psurf.get("source") in {"incomplete_read", "management_read_timeout"})
                 )
                 if missing:
-                    good = _cockpit_last_good_section(view, name)
+                    good = _cockpit_last_good_section(view, name, snap)
                     if good is not None:
+                        if good.pop("_cockpit_last_good_newer", False):
+                            return good
                         last_good_sections.append(name)
                         return good
             if name in sections:

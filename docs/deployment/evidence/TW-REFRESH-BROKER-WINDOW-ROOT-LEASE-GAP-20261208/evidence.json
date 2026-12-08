@@ -1,0 +1,140 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TW-REFRESH-BROKER-WINDOW-ROOT-LEASE-GAP-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "repairs_task": "TW-REFRESH-BROKER-WINDOW-DEV-HOST-DISPATCH-20261208 (PR #8636, merge 098fc2b34749e1ba8645ae05d8c2214f862281ff)",
+  "register_classes": [
+    "Scheduled workflows start hours late or not at all (docs/operations/problem-register.md line 659, market-data owner cb4f6795)"
+  ],
+  "base_dev_sha": "7aff939024e337d488297a658ad6fc1be9c06b58",
+  "delivery_state": "source_and_tests_ready_for_exact_head_review",
+  "independent_review": {
+    "status": "pending",
+    "reviewer": "Claude",
+    "authority": "Owner evidence manifest only; canonical exact-head handoff, independent Claude approval, and supervisor merge are required. Not merged, timer units not installed on development host, and not hosted-accepted."
+  },
+  "incident": {
+    "observed_date": "2026-12-08",
+    "pre_review_comment": "https://github.com/ajoe734/pantheon/pull/8636#issuecomment-7519195246",
+    "root_run_id": "48039381445",
+    "root_run_url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445",
+    "root_job_timings_utc": {
+      "deploy_dev_started": "2026-12-08T10:39:02Z",
+      "deploy_dev_ended_and_released_lease": "2026-12-08T11:28:54Z",
+      "coordinate_dev_release_started": "2026-12-08T11:30:55Z",
+      "coordinate_dev_release_ended": "2026-12-08T12:28:17Z",
+      "broker_window_slot": "2026-12-08T11:30:00Z"
+    },
+    "mechanism": "In .github/workflows/nonprod-deploy.yml, deploy-dev releases the shared dev environment lease at the end of its job (:3188), coordinate-dev-release (:3216) acquires no lease of its own, and dev-acceptance-stage (:4286-4294) and hosted-all12-chain-phase (:5164-5172) re-acquire with --wait-seconds 1800. Under merge 098fc2b34, a dedicated broker window dispatched at 11:30Z polled only the shared lease every 30 s for up to 3600 s, so it could take the free lease in the 11:28:54Z..11:30:55Z gap and hold it for up to ~3900 s, starving Root acceptance into exit 75 (deployed, not accepted)."
+  },
+  "before_change_reproduction": {
+    "merge_sha": "098fc2b34749e1ba8645ae05d8c2214f862281ff",
+    "standalone_replay": {
+      "scenario": "Extracted exact merge 098fc2b34 into an isolated temp directory and executed the workflow lease step at 2026-12-08T11:30:00Z with SCHEDULE=broker_window while the shared lease is free during Root 48039381445 inter-job gap (11:28:54Z..11:30:55Z).",
+      "exit_code": 0,
+      "acquire_calls": 1,
+      "acquire_flags": "--wait-seconds 3600 --poll-seconds 30",
+      "effect": "11:30:00Z broker_window immediately acquired the free lease during Root 48039381445 inter-job gap with zero deploy run-state checks."
+    },
+    "focused_test_on_098fc2b34": {
+      "command": "git archive 098fc2b34 -> isolated temp dir + copy final test files + PYTHONPATH=<tmp> .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q -k test_root_48039381445_gap_between_deploy_and_admit_does_not_acquire_until_completed --disable-warnings --tb=short",
+      "failure": "AssertionError: assert len(details['deploy_requests']) == 60 -> assert 0 == 60 (step exited 0 and acquired immediately with 0 deploy run-state reads)",
+      "exit_code": 1
+    }
+  },
+  "changes": {
+    "summary_script": "scripts/tw_refresh_outcome_summary.py: raised DEDICATED_BROKER_LEASE_POLL_SECONDS from 30 to 60 (enforced minimum 60 s in broker_lease_wait_seconds); added DeployRunReadError, parse_active_dev_deploy_run, fetch_active_dev_deploy_run (single GET /repos/{repo}/actions/workflows/nonprod-deploy.yml/runs?per_page=100 using job GITHUB_TOKEN), format_deploy_blocked_summary, format_deploy_read_failure_summary, and acquire_dedicated_broker_lease (--acquire-broker-lease CLI). While any nonprod-deploy.yml run is queued/waiting/in_progress/requested/pending, acquire_dedicated_broker_lease never invokes the lease CLI and polls at one fixed 60 s interval inside the existing broker_lease_wait_seconds clamp (<= 3600 s, strictly before 22:20:00Z / 23:25:00Z quiet cutoff). When no deploy run is active, it invokes the unchanged pinned lease CLI with --wait-seconds 0 (stripping GITHUB_TOKEN from the child environment so COORDINATION_REPO_TOKEN remains authoritative). Clamp exhaustion exits 75 with a summary line naming the blocking deploy run URL or the lease holder plus durable-cursor resume. Any HTTP error, 403/429 rate limit, network error, missing GITHUB_TOKEN, or malformed reply fails closed immediately with exit 75 and a summary line naming the read failure without acquiring.",
+    "workflow": ".github/workflows/dev-tw-market-refresh.yml: passed GITHUB_TOKEN: ${{ github.token }} (repository default read permission; no new secret) into the lease step; kept pinned lease controller commit 09955f592202d0896ccc982fd76862184ee16859 and both SHA256 checks untouched; routed SCHEDULE == 'broker_window' through scripts/tw_refresh_outcome_summary.py --acquire-broker-lease while leaving all ordinary refresh slots (06:40Z/07:40Z/10:50Z/23:30Z/00:25Z, force=true/false, and the four scheduled crons) on the unchanged zero-wait direct acquire path with zero deploy run-state reads. .github/workflows/nonprod-deploy.yml and pinned lease controller are unchanged.",
+    "tests": [
+      "scripts/test_dev_tw_market_refresh.py: updated broker_lease_wait_seconds cutoff matrix to fixed 60 s poll interval and added unit tests covering queued/waiting/in_progress deploy runs -> zero-wait acquire after completion, non-deploy lease holder release, clamp exhaustion naming deploy run URL, and malformed/rate-limit/missing-token read failures.",
+      "scripts/test_dev_tw_market_refresh_workflow.py: added end-to-end workflow-step tests replaying exact 2026-12-08 Root 48039381445 timings (11:28:54Z release, 11:30:00Z dispatch in gap, 11:30:55Z..12:28:17Z coordinate-dev-release, 12:29:00Z acquire after completion), queued/waiting/in_progress deploy blocking, non-deploy lease holder release, clamp exhaustion naming deploy URL or lease holder at 11:30Z/19:52Z/22:10Z, HTTP 500/403/429/malformed/missing-token read failures, ordinary slots at 06:40Z/07:40Z/10:50Z/23:30Z/00:25Z + force + crons making 0 deploy reads, and job-token / no-new-secret / child-env isolation."
+    ],
+    "problem_register": "docs/operations/problem-register.md: updated the scheduled-workflows row (line 659) to record PR #8636 merge 098fc2b34, the follow-on Root 48039381445 lease-gap instance with TW-REFRESH-BROKER-WINDOW-ROOT-LEASE-GAP-20261208 as repair owner, the exact API runtime budget, and that the dev-host timer units stay uninstalled until this repair merges."
+  },
+  "runtime_budget": {
+    "poll_interval_seconds": 60,
+    "admission_clamp_seconds": "At most 3600 s per dedicated window (clamped strictly before 22:20:00Z so 3900 s admission finishes before 23:25:00Z quiet cutoff).",
+    "polls_per_dedicated_window": "At most 61 poll iterations (1 + floor(3600 / 60); 60 in real wall time after network latency), at most 122 poll iterations per weekday across the two dedicated windows (11:30Z and 13:30Z).",
+    "deploy_run_state_reads": {
+      "endpoint": "GET /repos/ajoe734/pantheon/actions/workflows/nonprod-deploy.yml/runs?per_page=100",
+      "per_poll_interval": 1,
+      "max_per_window": 61,
+      "max_per_weekday_two_windows": 122,
+      "token": "GITHUB_TOKEN (${{ github.token }}, job-scoped default read permission; no new secret)",
+      "hourly_limit": "1,000 requests/hour per repository (GitHub Actions GITHUB_TOKEN standard limit; <= 6.1% during a worst-case 1-hour wait)"
+    },
+    "lease_acquire_attempts": {
+      "command": "pinned dev_environment_lease.py acquire --wait-seconds 0 --poll-seconds 5",
+      "while_deploy_run_active": "0 acquire attempts and 0 COORDINATION_REPO_TOKEN reads",
+      "per_poll_interval_when_no_deploy_active": "At most 1 acquire attempt (2 GitHub REST GETs inside unchanged pinned CLI: get_ref + get_content; plus 1 PUT only on actual acquisition)",
+      "max_attempts_per_window_non_deploy_holder": 61,
+      "max_rest_reads_per_window_non_deploy_holder": 122,
+      "max_attempts_per_weekday_two_windows": 122,
+      "max_rest_reads_per_weekday_two_windows": 244,
+      "token": "COORDINATION_REPO_TOKEN (PANTHEON_ENVIRONMENT_LEASE_TOKEN, shared ajoe734 PAT)",
+      "hourly_limit": "5,000 requests/hour user PAT limit (<= 2.44% during a worst-case 1-hour non-deploy lease contention; 0% while a nonprod-deploy.yml Root is active)"
+    },
+    "ordinary_refresh_slots": "06:40Z, 07:40Z, 10:50Z, 23:30Z, 00:25Z (force=true/false) and the four scheduled crons perform 0 deploy run-state reads and 1 zero-wait lease acquire attempt (unchanged).",
+    "persistent_writers_and_jobs": "Zero new persistent writers, tables, queues, caches, recurring jobs, or timers. Temporary summary/stderr files live strictly inside job-scoped RUNNER_TEMP. Storage manifest check passed (393 entries, 0 failures)."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "result": "Provisioned checkout-scoped .venv-pantheon from PANTHEON_DEPENDENCY_PYTHON; foreign-cwd imports verified without PYTHONPATH",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or parse_active_dev_deploy or fetch_active_dev_deploy' --disable-warnings",
+      "result": "82 passed, 141 deselected in 8.18s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+      "result": "92 passed in 125.80s (followed by post-shim-guard verification: 41 passed, 51 deselected in 52.15s)",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py::test_refresh_lease_wait_defaults_to_twice_steady_interval -q --disable-warnings",
+      "result": "1 passed in 8.81s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'tw_refresh_outcome_summary or broker or outcome_summary' --disable-warnings",
+      "result": "7 passed, 296 deselected in 13.55s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs",
+      "result": "27 passed in 9.17s",
+      "exit_code": 0
+    },
+    {
+      "command": "bash -n on all 14 workflow shell steps; .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "result": "14/14 workflow shell steps passed bash -n; storage manifest passed=true (393 entries, 0 failures)",
+      "exit_code": 0
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending_merge_install_and_five_weekday_dispatches",
+    "worker_actions_not_taken": "Worker did not dispatch dev-tw-market-refresh.yml and did not install, enable, or start any systemd timer/service on the development host.",
+    "owner_post_merge_steps": "After this repair merges to dev, market-data owner cb4f6795 installs deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.{timer,service} from merged dev (putting the change in effect) and performs the read-only hosted check over the first five weekdays.",
+    "required_record": [
+      "Over the first five weekdays, every 11:30Z and 13:30Z dispatch either runs the dedicated broker window or ends with exit 75 naming an active deploy run URL or lease holder",
+      "No dev deploy run in that five-weekday period fails a lease acquire while a dedicated broker window holds the lease",
+      "Register row stays open until this hosted read-only evidence is recorded"
+    ]
+  },
+  "residual_findings": [
+    {
+      "class": "A Taiwan refresh can take the shared lease between a Root's Deploy and Admit jobs (docs/operations/problem-register.md line 662, release owner)",
+      "finding": "Per AC 4, ordinary refresh slots (06:40Z/07:40Z/10:50Z/23:30Z/00:25Z and the four scheduled crons) intentionally never read deploy run state and keep zero-wait acquire unchanged; their separate low-probability inter-job race remains tracked in the existing release-owner row at line 662.",
+      "disposition": "Already tracked in docs/operations/problem-register.md line 662."
+    },
+    {
+      "class": "Scheduled workflows start hours late or not at all (hosted acceptance pending, docs/operations/problem-register.md line 659)",
+      "finding": "Dev-host timer units remain uninstalled until this repair merges; five-weekday read-only hosted acceptance (AC 9) remains open for market-data owner cb4f6795 after merge and timer install.",
+      "disposition": "Tracked in docs/operations/problem-register.md line 659."
+    }
+  ]
+}

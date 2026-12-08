@@ -3035,6 +3035,13 @@
       "rationale": "Risk runtime classification and shared code capability catalog with real domain routers."
     },
     {
+      "file": "tests/test_portfolio_book_flat_exposure.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Hosted-shape flat-book gross_exposure and negative-zero normalization tests on the shared ledger performance helper with zero main.py imports."
+    },
+    {
       "file": "tests/test_cockpit_trading_overview.py",
       "layer": "router",
       "imports_main": false,
@@ -3075,6 +3082,13 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
+    },
+    {
+      "file": "tests/test_cockpit_last_good_newer_than_snapshot.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208: hosted-shape overview serves a remembered section newer than the response snapshot as a completed section without a cache marker (own late section, concurrent read, background continuation), keeps the round 8 label for older values, and passes the roster probe check(); no main imports."
     },
     {
       "file": "tests/test_cockpit_late_section_completion.py",
