@@ -1,8 +1,8 @@
 # Agora Visualization & Pantheon Analytics OSS Audit
 
-- Current revision: 2.2 — approved scope, SD closure, retirement and parallel execution
-- Original source audit date: 2026-12-07
-- Source review baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
+- Current revision: 2.3 — P0 remediation gate, Vega/Plugin freezes, normalized Library persistence, and serialized TaskStore delivery
+- Original source audit date: 2026-12-07; v2.3 live reconciliation: 2026-12-08
+- Source review baselines: Pantheon `ead9b7c60` (audit `29f8b9161e163bf97c978645ef150d42a787be9e`); execute-plans `03484ef46` (audit `3a082b207e9fdb615501d25099a1f3c6036f8f85`)
 
 ## Start here
 
@@ -33,7 +33,7 @@ Commercial payments, commissions, settlement and paid billing/subscriptions rema
 | OSS | Ownership / role | Decision |
 |---|---|---|
 | ECharts | Agora renderer | Keep; use existing capabilities and Custom Series where appropriate |
-| Recharts | Agora renderer | Keep for existing standard charts |
+| Recharts | Agora renderer (`TEMP_COMPAT` → `MIGRATE_DELETE`) | Migrate `line`/`area`/`bar` callers to lazy-loaded ECharts / Vega-Lite and remove `recharts` 2.15.4 before program acceptance (avoiding 4 parallel renderers) |
 | Vega-Lite / Vega | Agora renderer adapter | Integrate as formal scope; pin a compatible compiler/runtime/interpreter set in the implementation lock and enforce the SD subset |
 | Lightweight Charts | Optional specialized financial renderer candidate | Evaluate only for a measured product requirement; not a prerequisite for this scope |
 | Plotly.js | Optional browser renderer | No addition authorized merely by Python Plotly usage in research |
@@ -50,4 +50,4 @@ The recurring OSS inventory stays with existing OSS-A. Its inspected evidence do
 - [D1 Widget Plugin Pipeline](../pantheon_agora_cross_repo_2026-06-20/design-closure/D1_custom_widget_plugin_pipeline.md)
 - [Persona Tool Autonomy](../pantheon_persona_tool_autonomy_2026-12-01/04_CAPABILITY_AND_TOOL_CONTRACTS.md)
 
-Revision 2.1's scope correction remains binding; revision 2.2 adds enforceable SD completion, retirement and parallel work ownership while preserving the existing authorities and release process. No product code, package lock, deployment or task fleet changes are included in this documentation update.
+Revision 2.1's scope correction remains binding; revision 2.2 added SD completion and retirement gates; **revision 2.3** reconciles the pack against live `origin/dev` code, closes all 5 SD freezes (including Vega-Lite and Plugin Runtime), establishes the P0 remediation gate (`P0-1`..`P0-5`) ahead of WP-5/WP-7, decouples Library relational persistence from the legacy `trading_room_store_state` JSONB blob, and re-sequences TaskStore `depends_on` chains. No product code or deployment state is changed by this documentation PR.

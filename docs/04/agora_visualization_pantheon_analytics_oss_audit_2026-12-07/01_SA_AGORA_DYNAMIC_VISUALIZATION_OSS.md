@@ -1,9 +1,9 @@
 # SA — Agora Dynamic Visualization & Pantheon Capability Architecture
 
-- Revision: 2.2 — architecture consolidation, canonical operations and delivery closure
-- Date: 2026-12-07
-- Status: target implementation design with required SD completion; revision 2.1's scope correction remains binding and revision 2.2 adds completion/retirement/parallel-work obligations; runtime acceptance remains separate
-- Source baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
+- Revision: 2.3 — P0 remediation, normalized Library repository, real D1 build pipeline, and serialized delivery
+- Date: 2026-12-08
+- Status: binding target & remediation architecture (v2.3); runtime acceptance remains separate
+- Source baselines: Pantheon `ead9b7c60` (historical audit `29f8b9161e163bf97c978645ef150d42a787be9e`); execute-plans `03484ef46` (historical audit `3a082b207e9fdb615501d25099a1f3c6036f8f85`)
 
 ## 1. Executive decision
 
@@ -165,7 +165,7 @@ Pantheon Persona Registry/policy is materialized by existing Persona-to-OpenClaw
 | Save Widget or workspace template | Agora WidgetSpec / DashboardRecipe revision lifecycle | Private versioned configuration; no publication implied |
 | Publish/share | Existing Agora product access/lifecycle owner | Immutable publication referencing compatible Registry and configuration versions |
 | Search/install/import | Agora Library and existing proposal/apply flow | Authorized preview, recipient source rebinding and exact installation pins |
-| Publish a new executable plugin | Existing D1 review/release and A3 Registry | Reviewed module included in a known frontend release and identified by exact version/digest |
+| Publish a new executable plugin | New real D1 build/digest/manifest workstream (`SD_FREEZE_PLUGIN_RUNTIME.md`) + A3 Registry | Reviewed module included in a known frontend release and identified by exact build-hashed version/digest (D1 previously existed only as a 2026-06 design note) |
 | Render a plugin | Existing Agora Workspace runtime | Host-provided typed data/events, lifecycle cleanup, bounded resources and explicit failure/disabled state |
 | Revoke publication or plugin | Existing publication/release owner | Access or executable eligibility withdrawn; affected installations enter a clear state without silently switching versions |
 
@@ -236,7 +236,11 @@ This SA consolidates and extends:
 - Persona Tool Autonomy (2026-12-01).
 - OpenClaw upstream agent runtime/session/tool wiring architecture.
 
-Revision 2.1 takes precedence over earlier scope restrictions in this visualization program. Existing A3/D1/Dynamic UI/Persona authorities remain canonical; required successor schema/runtime versions follow their existing release process.
+Revision 2.3 takes precedence over earlier revisions (including v2.1/v2.2 gaps) in this visualization program:
+- **No new microservice ≠ reusing a single-JSONB-row blob:** Library persistence MUST live in normalized PostgreSQL tables (`agora.library_*`, `agora.trading_room_idempotency`) via a real SQL migration runner inside the existing BFF process and `agora` schema, not inside `trading_room_store_state`'s single-row JSONB cell (`library-v1`).
+- **D1 is a real build/release deliverable:** WP-7 implements the Vite allowlist manifest generator, chunk digest parity, and revocation revalidation specified in [SD_FREEZE_PLUGIN_RUNTIME.md](./SD_FREEZE_PLUGIN_RUNTIME.md).
+- **CSP, Factor-series hardening, and renderer consolidation:** Vega-Lite and Plugins depend on real Caddy strict CSP (`AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208`) and hardened Factor-series evaluation (timestamp-join, PIT verification, CPU/cache guard, `div`→`null`); frontend consolidates toward two chart engines (lazy ECharts + lazy Vega-Lite) plus Plugin Host by retiring Recharts 2.15.4.
+- Existing A3/D1/Dynamic UI/Persona authorities remain canonical; required successor schema/runtime versions follow their existing release process.
 
 ## 12. Architecture acceptance
 

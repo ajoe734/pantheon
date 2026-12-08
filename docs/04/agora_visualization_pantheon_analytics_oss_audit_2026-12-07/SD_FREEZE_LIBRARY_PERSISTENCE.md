@@ -1,10 +1,10 @@
 # SD Freeze — Agora Library Operations, Atomic CAS Persistence, and Workspace Alias Inventory
 
-- **Task ID:** `AGORA-VIZ-SD-LIBRARY-PERSISTENCE-20261207`
-- **Contract Freeze ID:** `agora.sd-freeze.library-persistence.v1`
-- **Revision:** `1.0` (2026-12-07)
-- **Work Package:** WP-0 / WP-8 (`08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md §4 Card 3`)
-- **Contract State:** `SPECIFIED` *(design handoff label per SD §14.1 only — NOT a canonical TaskStore `done` state and NOT a `merged`, `deployed`, or `accepted` runtime claim; no application code, database migrations, dependency locks, or deployments are modified by this freeze document)*
+- **Task ID:** `AGORA-VIZ-SD-LIBRARY-PERSISTENCE-20261207` (v2.3 reconciled under `AGORA-VIZ-ARCH-V23-DOCS-20261208`)
+- **Contract Freeze ID:** `agora.sd-freeze.library-persistence.v2`
+- **Revision:** `2.3` (2026-12-08)
+- **Work Package:** WP-0 / WP-8 / `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208`
+- **Contract State:** `SPECIFIED (v2.3 reconciled; P0 migration required)` *(PR #8571 implemented a temporary `library-v1` JSONB row with a 512 MiB cap, unwired `library_entitlement_fn`, and `libprev_*` store because BFF lacked a SQL migration runner; v2.3 explicitly forbids keeping the single-JSONB cell as final hosted persistence and assigns full normalized-table + migration delivery to `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208`)*
 - **Owner / Reviewer:** `Antigravity` / `Claude`
 - **Parent Authorities:**
   - [SD v2.2 §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract)
@@ -53,11 +53,13 @@ Verified source configuration across deployment manifests:
 
 > **Evidence boundary:** Compose declarations prove target configuration in source; hosted runtime durability proof remains a separate delivery gate.
 
-#### Selected Atomic Persistence Architecture (ONE Decision — Zero Unresolved Alternatives)
+#### Selected Atomic Persistence Architecture (v2.3 Reaffirmed — Temporary `library-v1` JSONB Deviation Must Be Retired)
 
-**Chosen design: Single-Database PostgreSQL ACID Transaction (`PostgresTradingRoomStore`) + Equivalent Copy-on-Write `RLock` Transaction (`TradingRoomStore`).**
+**Chosen design: Single-Database PostgreSQL Normalized Relational Schema + SQL Migration Runner (`agora.library_*` & `agora.trading_room_idempotency`) + Equivalent Copy-on-Write `RLock` Transaction (`TradingRoomStore`).**
 
-No pending/reconciliation state machine or background reconciliation scheduler is selected or permitted, because **both** the existing workspace state (`"agora"."trading_room_store_state"`, `state_id = 'trading-room-v1'`) **and** the new normalized Library/idempotency tables (`"agora"."trading_room_idempotency"` and `"agora"."library_*"`) reside in the **exact same PostgreSQL database (`AGORA_TRADING_ROOM_STORE_DSN`) and schema (`AGORA_TRADING_ROOM_STORE_SCHEMA`, default `agora`)**, owned by `PostgresTradingRoomStore`.
+> **v2.3 Post-PR #8571 Architectural Correction:** PR #8571 (`AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207`) temporarily placed Library state in a second single-cell JSONB row (`state_id = 'library-v1'` in `agora.trading_room_store_state`) capped at `LIBRARY_PHYSICAL_CEILING_BYTES = 512 MiB` (128× below the 64 GiB design) because `services/control-plane/bff/` lacked a SQL migration runner. **Revision 2.3 explicitly rejects keeping single-JSONB `library-v1` as final hosted persistence.** `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208` MUST ship an idempotent SQL migration runner + `migrations/001_agora_library_and_idempotency.sql` implementing the 10 normalized tables below inside the **same BFF process and `agora` PostgreSQL schema** (decoupled from the legacy JSONB blob while retaining single-TX ACID atomicity with `trading_room_store_state`), converge `libprev_*` onto canonical `TradingRoomWorkspaceProposal`, retire the remaining 8 legacy `check_idempotency` sites in `service.py`, wire fail-closed `library_entitlement_fn` via `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208`, and verify against real PostgreSQL (`TEST_DATABASE_URL`). Until that P0 migration lands, `storage-manifest.json` MUST state the active 512 MiB temporary physical ceiling honestly.
+
+No pending/reconciliation state machine or background reconciliation scheduler is selected or permitted, because **both** the existing workspace state (`"agora"."trading_room_store_state"`, `state_id = 'trading-room-v1'`) **and** the normalized Library/idempotency tables (`"agora"."trading_room_idempotency"` and `"agora"."library_*"`) reside in the **exact same PostgreSQL database (`AGORA_TRADING_ROOM_STORE_DSN`) and schema (`AGORA_TRADING_ROOM_STORE_SCHEMA`, default `agora`)**, owned within the same BFF domain owner.
 
 1. **PostgreSQL adapter (`PostgresTradingRoomStore`):**
    - Every logical mutation opens **one** `psycopg` connection/transaction (`with self._connect() as conn:`) and commits or rolls back ALL participating writes atomically.
@@ -472,7 +474,7 @@ All routes share `TradingRoomRouteContext` (`extract_identity`, `require_read_ro
 | `library.releases.get` | `GET /bff/agora/library/releases/{release_id}` | Auth | `get_release` | Returns immutable release, exact `dependency_lock`, compatibility status for caller, and newer eligible release summary if any |
 | `library.releases.deprecate` | `POST /bff/agora/library/releases/{release_id}/deprecate` | Auth, `Idempotency-Key` | `deprecate_release` | Publisher/admin; transitions `published -> deprecated` with optional `replacementReleaseId` & `reason`; updates search `compatibility_status='deprecated'` |
 | `library.releases.unlist` | `POST /bff/agora/library/releases/{release_id}/unlist` | Auth, `Idempotency-Key` | `unlist_release` | Publisher/admin; transitions `published|deprecated -> unlisted`; deletes `shared_release` row from `library_search_index` in same TX; denies all new installs (including direct ID & post-preview apply); preserves existing installations |
-| `library.releases.revoke` | `POST /bff/agora/library/releases/{release_id}/revoke` | Auth (admin / D1 security role), `Idempotency-Key` | `revoke_release` | Transitions any non-revoked state → `revoked`; deletes search row; marks active `library_installations` referencing `release_id` as `revoked_blocked` (preserving layout/config for repair); blocks new installs AND runtime activation/execution |
+| `library.releases.revoke` | `POST /bff/agora/library/releases/{release_id}/revoke` | Auth (`agora:security:revoke` / admin role in `identity/scope.py`), `Idempotency-Key` | `revoke_release` | Transitions any non-revoked state → `revoked`; deletes search row; marks active `library_installations` referencing `release_id` as `revoked_blocked` (preserving layout/config for repair); blocks new installs AND runtime activation/execution. Role constant MUST be explicitly mapped in `services/control-plane/bff/agora/identity/scope.py` (never implied). |
 | `library.grants.put` | `PUT /bff/agora/library/assets/{asset_id}/grants` | Auth, `If-Match`, `Idempotency-Key` | `upsert_grant` | Owner-only; adds/updates explicit `(principalType, principalId, permission)` grant inside same tenant; rejects cross-tenant principals |
 | `library.grants.delete` | `DELETE /bff/agora/library/assets/{asset_id}/grants/{grant_id}` | Auth, `Idempotency-Key` | `revoke_grant` | Owner-only; sets `revoked_at = now()`; immediately stops further reads/downloads/installs under that grant |
 | `library.collections.list` | `GET /bff/agora/library/collections` | Auth | `list_collections` | Lists caller's personal bookmarks, folders, personal tags, `followUpdates`, and read-time `updateAvailable` badge (computed on Library read — ZERO background polling scheduler) |
@@ -497,7 +499,7 @@ Every persisted `library_asset_revisions.dependency_lock`, `library_releases.dep
   "lock_schema_version": "1.0",
   "registry": {
     "registry_version": "widget_registry.v1",
-    "registry_checksum": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
+    "registry_checksum": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
   },
   "widget_definitions": [
     {
@@ -683,7 +685,7 @@ Zero files overlap between component workers and shared integration owners. Comp
 |---|---|---|
 | **WP-8 Backend Library Persistence Worker** *(exclusive new files under existing `trading_room` owner)* | `services/control-plane/bff/agora/trading_room/library_budgets.py`<br>`services/control-plane/bff/agora/trading_room/library_models.py`<br>`services/control-plane/bff/agora/trading_room/library_store.py`<br>`services/control-plane/bff/agora/trading_room/library_service.py`<br>`services/control-plane/bff/agora/trading_room/routes/library.py`<br>`services/control-plane/bff/agora/trading_room/migrations/001_agora_library_and_idempotency.sql`<br>`services/control-plane/bff/agora/trading_room/test_workspace_atomic_cas.py`<br>`services/control-plane/bff/agora/trading_room/test_library_persistence.py` | Creates and owns all Library logic, DDL, budgets, and focused tests; submits exact wiring patch request to Backend Integrator |
 | **Backend Integration Owner** *(shared existing files)* | `services/control-plane/bff/agora/trading_room/store.py`<br>`services/control-plane/bff/agora/trading_room/service.py`<br>`services/control-plane/bff/agora/trading_room/router.py`<br>`services/control-plane/bff/agora/trading_room/routes/workspaces.py`<br>`services/control-plane/bff/agora/trading_room/routes/common.py`<br>`services/control-plane/bff/agora/trading_room/test_agora_projections_workspace_pool_identity.py`<br>`services/control-plane/bff/contract_snapshots/backend_routes_manifest.json`<br>`docs/bff/contract_snapshots/route-diff-baseline.json`<br>`docs/operations/storage-manifest.json` | Sole writer applying atomic CAS/`If-Match`/idempotency hooks, mounting `build_library_router(ctx)`, registering `storage-manifest.json`, and retiring Alias A |
-| **Canonical Contract Owner** *(shared spec files)* | `services/control-plane/specs/agora/v16/agora_library_v1.schema.json`<br>`services/control-plane/specs/agora/v16/capability_manifest_v1_15.json`<br>`services/control-plane/specs/agora/bundle_index.v1_15.json`<br>`services/control-plane/openapi/agora_v1_15.openapi.yaml` | Publishes canonical Library JSON Schemas and OpenAPI bundle consumed by `execute-plans/scripts/contract-drift-check.mjs --write` |
+| **Canonical Contract Owner** *(shared spec files)* | `services/control-plane/specs/agora/v3_1/agora_library_v1.schema.json`<br>`services/control-plane/specs/agora/v3_1/capability_manifest_v1_15.json`<br>`services/control-plane/specs/agora/bundle_index.v1_15.json`<br>`services/control-plane/openapi/agora_v1_15.openapi.yaml` | Publishes canonical Library JSON Schemas and OpenAPI bundle consumed by `execute-plans/scripts/contract-drift-check.mjs --write` (reconciled to `v3_1/` + `bundle_index.v1_15.json`, retiring any separate `v16/` path) |
 
 ### 5.2 `ajoe734/execute-plans` Exclusive Ownership Map
 
@@ -749,7 +751,7 @@ Inspected via full-repository `git grep` across `ajoe734/pantheon@d541fac0b7c726
 | Required Field | Frozen Decision |
 |---|---|
 | **Artifact / Symbol** | `pantheon:services/control-plane/bff/agora/trading_room/routes/workspaces.py:229` (`@router.get("/bff/agora/trading-room/strategies/{strategy_id}/workspace")`) |
-| **Accountable Owner** | Backend Integration Owner (`pantheon` `workspaces.py` + route snapshots + BE test) & Frontend Integration Owner (`execute-plans` `e2e/agora-shell-hosted.spec.ts:742`) |
+| **Accountable Owner** | `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` (`pantheon` `workspaces.py` + route snapshots + BE test) & `AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208` (`execute-plans` `e2e/agora-shell-hosted.spec.ts:742`) |
 | **Supported Consumers During Window** | Only the 2 test call sites listed above (`test_agora_projections_workspace_pool_identity.py:86,110` and `e2e/agora-shell-hosted.spec.ts:742`) plus any pre-cutover dev browser sessions in flight |
 | **Behavior During Window** | Strictly delegates to `ctx.service.get_strategy_workspace` (zero independent validation or logic); emits `Deprecation: true` and `Link: </bff/agora/strategies/{strategy_id}/trading-room/workspace>; rel="successor-version"` |
 | **Exact Removal Trigger** | All four conditions satisfied: (1) `e2e/agora-shell-hosted.spec.ts:742` branch deleted on `execute-plans` `dev`; (2) `test_agora_projections_workspace_pool_identity.py:86,110` migrated to Alias B + 404 assertion added; (3) `backend_routes_manifest.json` & `route-diff-baseline.json` regenerated; (4) hosted dev BFF access logs show `0` non-synthetic requests to `/bff/agora/trading-room/strategies/*/workspace` for 7 consecutive calendar days after WP-8 lifecycle PR deploys |

@@ -1,8 +1,8 @@
 # Existing Entry Points, Ownership and Retirement Ledger
 
-- Revision: 2.2 — source-pinned operation map and mandatory consolidation
-- Date: 2026-12-07
-- Status: binding design and implementation constraints; source verification, not runtime acceptance
+- Revision: 2.3 — verified live `origin/dev` entry points, completed deletions (#1200/#1201), and P0 remaining retirement ledger
+- Date: 2026-12-08
+- Status: binding v2.3 consolidation and retirement ledger; runtime acceptance remains separate
 - Related: [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract), [Roadmap §4](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md#4-consolidation-and-retirement-order), [agent work packages](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md)
 - Scope of this documentation PR: specify extensions, migration and deletion obligations; no application code is deleted by this PR.
 
@@ -12,8 +12,8 @@ The maps below were checked against these immutable source snapshots:
 
 | Repository | Evidence commit | Meaning |
 |---|---|---|
-| `ajoe734/pantheon` | `975f608ca37c5a72c99acb49f2562cae2f25327d` | PR #8536 head inspected for the existing BFF, Registry, workspace and OpenClaw owners |
-| `ajoe734/execute-plans` | `3a082b207e9fdb615501d25099a1f3c6036f8f85` | Reviewed frontend baseline inspected for clients, data selection, Registry and rendering |
+| `ajoe734/pantheon` | `ead9b7c60` (prior audit `975f608ca`) | Live `origin/dev` verified across PRs #8556, #8558–#8561, #8563, #8565, #8571, #8576 |
+| `ajoe734/execute-plans` | `03484ef46` (prior audit `3a082b207`) | Live `origin/dev` verified across PR #1200 (`ChartSpecV1` retired) and PR #1201 (`getWidgetData` retired) |
 
 These are source evidence identities. They do not assert the current `dev` head,
 the deployed FE/BFF pair, or an accepted runtime. The earlier SA/SD audit baseline
@@ -178,19 +178,18 @@ hand-maintained definition. Do not create a third type to mask the disagreement.
 WP-0 starts this ledger; each owning feature package updates it against its actual
 base and closes its rows. The initial rows are source findings, not deletion receipts.
 
-| File + symbol / artifact | Known callers or consumers | Target owner | Action | Required evidence and deletion timing |
+| File + symbol / artifact | Known callers or consumers | Target owner | Action (v2.3 live status) | Required evidence and deletion timing |
 |---|---|---|---|---|
-| FE `src/agora/trading-room/WorkspaceGridEditor.tsx:getWidgetData` | `WorkspaceWidgetCard` → `ChartSpecRenderer` data prop | Common WidgetSpec source/query path through existing data owner | `MIGRATE_DELETE` | Inventory every active widget/source; query/error/empty/unavailable parity; migrate callers and delete superseded switch branches within WP-1, before that package is complete |
-| Same function: candidate `score` / `confidence` defaults `85` / `0.85`; `expected_value` missing-to-zero and `pos_default` / `cand_default` identifiers | Candidate and position queue branches | Authoritative candidate/position data projection | `MIGRATE_DELETE` | Distinguish missing data from valid zero and real identifiers; no invented success value or identity; remove superseded defaults with migrated branches in WP-1 |
-| FE `src/lib/bff-v1/agora/tradingRoomTypes.ts:ChartSpecV1` and generated `src/lib/bff-v1/agora/types.ts:ChartSpecV1` | Renderer, workspace types and Registry validation | Canonical schema + generated FE contract | `MIGRATE_DELETE` | Record payload/params mapping and all imports; supported-record round trips and typecheck; remove duplicate hand-written declaration in WP-2 after migration; retain generated canonical type |
-| FE `src/agora/widgets/widget_registry.v1.json` | `src/agora/widgets/registry.ts` | Pantheon canonical Registry projection | `KEEP` | Keep until generated/pinned projection and drift proof exist; then record actual replacement/import changes rather than deleting preemptively |
-| FE `src/agora/widgets/ChartSpecRenderer.tsx:EChartsRenderer`, `RechartsRenderer`, `BuiltinChartRenderer` | `ChartSpecRenderer`; existing recipes | Same renderer dispatcher | `EXTEND` | Existing chart fixtures and interaction behavior pass; adding Vega/plugins does not retire supported renderers |
-| BE `services/control-plane/bff/agora/trading_room/routes/common.py:_generate_workspace_proposal`, `_build_winner_branch_views`; OpenClaw generator in §5 | `TradingRoomService.create_workspace_proposal` | Existing workspace proposal owner | `EXTEND` | Generalized factory and supported old templates pass; remove superseded fixed-only branches within WP-3 after consumers migrate |
-| BE `services/control-plane/bff/agora/trading_room/routes/workspaces.py:build_workspaces_router`; `service.py:TradingRoomService` and `store.py` at the same trading-room owner in §4 | Existing FE clients, manual edits, Servant proposals and future Library apply | `TradingRoomService` + existing store contract | `EXTEND` | One operation trace per semantic action; atomic CAS/version/audit/retry tests; remove superseded mutation branches in the same lifecycle package |
-| BE `services/control-plane/bff/agora/trading_room/store.py:TradingRoomStore`, `PostgresTradingRoomStore`, `make_trading_room_store` | Router/service and supported tests/configurations | Same store contract | `KEEP` | Adapter contract parity; durable deployment checked separately; memory adapter is not deleted solely because another backend exists |
-| Existing supported-version readers, recipe conversions and pinned plugin releases | Saved workspaces, rollback/version readers, installations | Canonical compatibility and release owners | `KEEP` | Enumerate actual files and supported versions in WP-0; no deletion while supported readers/pins require them |
-| BE `services/control-plane/bff/agora/trading_room/routes/workspaces.py:get_strategy_workspace` route aliases | One verified FE client uses `/bff/agora/strategies/{strategy_id}/trading-room/workspace`; remaining callers require inventory | Same service read operation | `TEMP_COMPAT` | Owner, complete caller inventory, canonical alias, supported clients and deadline must be set in WP-0; remove an obsolete alias only after its consumers migrate |
-| Library search/publish/install/import operations | Planned Library UI and Servant flows | Existing Agora product owner, converging on workspace lifecycle for apply | `NOT_FOUND` | Exact owner symbols, routes, schemas and authorization are SD target contracts; WP-0/SD §14 must close them before implementation |
+| FE `src/agora/trading-room/WorkspaceGridEditor.tsx:getWidgetData` & `85`/`0.85`/`pos_default`/`cand_default`/`\|\| 0` | `WorkspaceWidgetCard` → `ChartSpecRenderer` | `WidgetDataResolver` | **`DELETED_MERGED` (PR #1201 `03484ef46`)** | Deleted in #1201; `P0-1` completes `params` forwarding, record-pinned `registryVersion`, and generated query types |
+| FE `src/lib/bff-v1/agora/tradingRoomTypes.ts:ChartSpecV1` (`payload`) & `registry.ts` structural adapter | Renderer, workspace types and Registry validation | Generated `types.ts:ChartSpecV1/V2` | **`DELETED_MERGED` (PR #1200 `783ecffa3`)** | Deleted in #1200 (read-only `decodeLegacyChartSpecV1` kept as `TEMP_COMPAT` for historical v1 records) |
+| FE `src/agora/widgets/widget_registry.v1.json` & `widget_registry.v2.json` | `src/agora/widgets/registry.ts` | Pantheon canonical Registry projection | `KEEP` (generated) | Generated/verified by `scripts/contract-drift-check.mjs` in #1200; `P0-4` adds `bundle_index.v1_15.json` (`v3_1/`) |
+| FE `src/agora/widgets/ChartSpecRenderer.tsx:RechartsRenderer` & `recharts` 2.15.4 | `ChartSpecRenderer` (`line`/`area`/`bar`) | Lazy ECharts / Vega-Lite adapters | `TEMP_COMPAT` → **`MIGRATE_DELETE` (WP-5)** | Migrate `line`/`area`/`bar` callers to lazy ECharts/Vega-Lite and remove `recharts` in `AGORA-VIZ-WP5-VEGA-LITE-ADAPTER-20261208` |
+| BE `services/control-plane/bff/agora/widget_registry.py:_REGISTRY_VERSION`, `_WIDGET_REGISTRY_PATH`, `_WIDGET_REGISTRY` singleton (`R6`) | `common.py:729`, `skill.py`, tests | `load_registry(version)` | **`MIGRATE_DELETE` (`P0-2`)** | Left behind in #8561; `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` migrates callers and deletes single-version globals |
+| BE `services/control-plane/bff/agora/trading_room/routes/workspaces.py:229` (Alias A) & `e2e/agora-shell-hosted.spec.ts:742` | 2 test sites, route snapshots (0 prod callers) | Alias B (`/bff/agora/strategies/{id}/trading-room/workspace`) | **`MIGRATE_DELETE` (`P0-2` + `P0-1`)** | Delete Alias A decorator, migrate test sites, regenerate route snapshots |
+| BE `services/control-plane/bff/agora/trading_data/adapters.py:398` (`SignalDecisionQueueWidgetAdapter` missing `scope`) & broken `from ..research.router import _get_store` | `TradingDataService.query_widget_data` | Real `trading_room_store` (with `scope`) + `research_store` | **`MIGRATE_DELETE` (`P0-2`)** | Fix cross-tenant leak and delete silent `ImportError` swallow in `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` |
+| BE `services/control-plane/bff/agora/trading_room/service.py:2178-2209` (`_WINNER_BRANCH_VIEW_IDS` hardcode) | `create_workspace_proposal` | Generalized `lenses.py` / `view_factory` | **`MIGRATE_DELETE` (`P0-2`)** | Wire `strategyLens`/`installedTemplate`/`recipientBindings` and delete Winner-Branch-only rejection |
+| BE `services/control-plane/bff/agora/trading_room/store.py` (`library-v1` JSONB cell) + `libprev_*` + 8 legacy `check_idempotency` sites in `service.py` | Library store & remaining workspace mutations | 10 normalized `agora.library_*` tables + canonical `TradingRoomWorkspaceProposal` + `agora.trading_room_idempotency` | **`MIGRATE_DELETE` (`P0-4`)** | Landed temporarily in #8571; replace via SQL migration runner in `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208` |
+| BE `services/control-plane/bff/agora/servant/router.py` & `turn_worker.py` `openclaw_*` vendor leaks (WP-6 residuals) | Servant status/error payloads | Agora-neutral error & field names | **`MIGRATE_DELETE` (Servant follow-through)** | Recorded in WP-6 (`#8576`) & `problem-register.md` |
 
 Each expanded row must contain repository + base SHA, exact file and symbol, all
 callers/imports/routes, target owner/operation, one of `KEEP`, `EXTEND`,

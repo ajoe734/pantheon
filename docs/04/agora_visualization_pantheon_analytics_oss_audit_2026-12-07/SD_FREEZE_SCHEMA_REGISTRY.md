@@ -1,8 +1,8 @@
 # SD Freeze: WidgetSpec 2.1, ChartSpec 2.0 and widget_registry.v2
 
-- Task: AGORA-VIZ-SD-SCHEMA-REGISTRY-20261207 (WP-0 / WP-2)
-- Date: 2026-12-07
-- Contract label (SD §14.1): **SPECIFIED** — all schema, Registry, generation-path and compatibility choices below are fixed; no consumer integration is claimed (not VERIFIED). No application, renderer or workspace file is changed by this document.
+- Task: AGORA-VIZ-SD-SCHEMA-REGISTRY-20261207 (WP-0 / WP-2), reconciled in `AGORA-VIZ-ARCH-V23-DOCS-20261208` (v2.3)
+- Date: 2026-12-08
+- Contract label (SD §14.1): **SPECIFIED (v2.3 reconciled)** — schema, Registry, generation-path and compatibility choices below are fixed; BE (#8561) and FE (#1200) landed the initial v3_1/v2 contracts, while remaining v2.3 closures (`bundle_index.v1_15.json`, `factor_series` Registry entry, `widget_registry.py` R6 singleton retirement, and Alias A removal) are assigned to `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` and `AGORA-VIZ-P0-FACTOR-HARDENING-20261208`.
 - Parents: [SD §8/§14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), [07 entry points](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md), [08 WP-0/WP-2 card](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md)
 
 ## 1. Source reconciliation (doc 07 vs live dev)
@@ -137,7 +137,7 @@ Positive: a v1-carried entry with `allowed_renderer_adapters:["echarts"]`. Posit
 
 ### 2.4 Interaction args (closes the `payload`/`params` question)
 
-Canonical name is **`args`** in ChartSpec 2.0 and **`params`** remains the only name in ChartSpec 1.0 (Pantheon source of truth, unchanged). Per-kind closed `args`: `open_*` → `{id: string}`; `filter_workspace` → `{group_id, fields: string[≤4], values?: (string|number)[≤200]}`; `cross_highlight` → `{group_id, keys?: string[≤200]}`; `request_more_research`/`send_to_shadow`/`park_candidate`/`add_to_monitoring`/`remove_from_monitoring` → `{candidate_id?: string, instrument?: string}`; `request_widget_revision` → `{note?: string ≤ 500}`; `create_journal_note` → `{ref_id?: string}`. `_FORBIDDEN_INTERACTIONS` in `widget_registry.py` continues to apply to `kind` for both 2.x and 1.x.
+Canonical interaction field in **ChartSpec 2.0** (`specs/agora/v3_1/chart_spec_v2.schema.json`, merged in PR #8561 / #1200) is closed-`oneOf` **`args`**, while **ChartSpec 1.0** retains **`params`** (Pantheon source of truth, unchanged; legacy FE `click_action.payload` is read-only decoded to `params` and retired on write). No fourth interaction property name is permitted; adapters map `1.0 params ↔ 2.0 args` through one shared helper. Per-kind closed `args`: `open_*` → `{id: string}`; `filter_workspace` → `{group_id, fields: string[≤4], values?: (string|number)[≤200]}`; `cross_highlight` → `{group_id, keys?: string[≤200]}`; `request_more_research`/`send_to_shadow`/`park_candidate`/`add_to_monitoring`/`remove_from_monitoring` → `{candidate_id?: string, instrument?: string}`; `request_widget_revision` → `{note?: string ≤ 500}`; `create_journal_note` → `{ref_id?: string}`. `_FORBIDDEN_INTERACTIONS` in `widget_registry.py` continues to apply to `kind` for both 2.x and 1.x.
 
 ## 3. ChartSpecV1 payload/params consolidation plan
 
@@ -145,7 +145,7 @@ Decision: **one canonical definition = the Pantheon JSON Schema**; FE types deri
 
 | Step | Owner / lane | Action |
 |---|---|---|
-| 1 | WP-2 contract owner | Land §2 schemas in Pantheon; add `v3_1` files to a new bundle index (`bundle_index.v1_15.json` or next free) so `contract-drift-check.mjs --write` generates `ChartSpecV2`, `WidgetSpecV2_1` into `types.ts`/`contract-snapshot.json` |
+| 1 | WP-2 / P0-4 contract owner | Land §2 schemas in `specs/agora/v3_1/`; add `v3_1` files (including `agora_library_v1.schema.json` — retiring any separate `v16/` folder) into **`bundle_index.v1_15.json`** and update `execute-plans/scripts/contract-drift-check.mjs` default from `v1_13` to `v1_15` so `ChartSpecV2`, `WidgetSpecV2_1`, `TradingDataQueryRequest/Response`, and Library types generate into `types.ts`/`contract-snapshot.json` |
 | 2 | FE integrator | Replace `tradingRoomTypes.ts:ChartSpecV1` with `export type { ChartSpecV1 } from "./types"` (generated). Where legacy FE data uses `click_action.payload`, one bounded decode function `legacyClickActionToParams(payload)` (in `registry.ts` or a `compat/` module) maps `payload → params` on read of saved records; writes never produce `payload` |
 | 3 | FE integrator | Delete the structural-subset comment/workaround in `registry.ts` (lines ~211–212 at `d6c109ad2`) once both imports resolve to the generated type; typecheck is the proof |
 | 4 | WP-2 | Round-trip fixtures: v1 record with `params` → valid v1; legacy FE record with `payload` → decode → valid v1; v1 → 2.0 migration preview (`params → args`, `click_action → interactions[0]`, leaf wrapper `node_type:"leaf", node_id:"root"`) |
@@ -189,8 +189,8 @@ Creation gate (SD §8.1 step 3): new-format records are written only when every 
 | R3 | execute-plans `d6c109ad2` | `src/agora/widgets/widget_registry.v1.json` | `registry.ts` | generated projection | `KEEP` → generated | WP-2 | becomes generator output; drift check green |
 | R4 | pantheon `d541fac0b` | `specs/agora/widget_registry.v1.json`, `v2/widget_spec_v2.schema.json`, `v2/chart_spec_v1.schema.json` | BE, workspace schema ref, saved records | supported historical readers | `KEEP` | — | no deletion while v1/2.0 pins exist |
 | R5 | pantheon `d541fac0b` | `specs/agora/widget_spec.schema.json` (legacy 1.0) | `bundle_index.v1_1/v1_5`, `scripts/test_agora_v1_5_bundle.py` | none (historical) | `KEEP` | WP-0 | caller inventory above; revisit only with bundle retirement |
-| R6 | pantheon `d541fac0b` | `widget_registry.py:_REGISTRY_VERSION`, `_WIDGET_REGISTRY_PATH`, `_WIDGET_REGISTRY` singleton | `common.py`, `skill.py`, tests | `load_registry(version)` | `EXTEND` | WP-2 | single-version global replaced; no dual loader remains |
-| R7 | pantheon `d541fac0b` | `routes/workspaces.py:get_strategy_workspace` alias pair (L229–230) | FE uses `/strategies/{id}/trading-room/workspace` only (verified); other alias callers not found in inspected FE/BE scope | same handler | `TEMP_COMPAT` | owner WP-3; canonical = `/bff/agora/strategies/{id}/trading-room/workspace`; remove `/trading-room/strategies/{id}/workspace` after a full-repo caller grep in WP-3 and one release; deadline: before WP-3 completes |
+| R6 | pantheon `d541fac0b` | `widget_registry.py:_REGISTRY_VERSION`, `_WIDGET_REGISTRY_PATH`, `_WIDGET_REGISTRY` singleton | `common.py`, `skill.py`, tests | `load_registry(version)` | `EXTEND` → `MIGRATE_DELETE` | WP-2 / `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` | `#8561` added `load_registry(version)` but kept old globals; P0-2 finishes caller migration and deletes single-version globals |
+| R7 | pantheon `d541fac0b` | `routes/workspaces.py:get_strategy_workspace` alias pair (L229–230) | FE uses `/strategies/{id}/trading-room/workspace` only (verified); other alias callers only in tests/snapshots | same handler | `MIGRATE_DELETE` | `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` (reconciles WP-3 vs WP-8 split) | Canonical = `/bff/agora/strategies/{id}/trading-room/workspace`; migrate test sites + regenerate route snapshots + remove `/trading-room/strategies/{id}/workspace` in P0-2 |
 | R8 | execute-plans `d6c109ad2` | `WorkspaceGridEditor.tsx:getWidgetData` (L487) | `WorkspaceWidgetCard` | common resolver | `MIGRATE_DELETE` | WP-1 | owned by WP-1, not this freeze; unchanged here |
 | R9 | pantheon `d541fac0b` | Workspace schema `WorkspaceLayoutOperation.payload` | layout ops | itself | `KEEP` | — | unrelated to ChartSpec `payload/params` |
 

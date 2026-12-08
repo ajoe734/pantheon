@@ -1,9 +1,9 @@
 # SD Freeze — WidgetDataResolver Data Contract and Factor-series Contract
 
-- Task: `AGORA-VIZ-SD-DATA-FACTOR-20261207` (WP-0 / WP-1 / WP-4, Card 2 of [08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md))
-- Date: 2026-12-07
-- Contract labels (SD §14.1): **Data/Widget mapping = SPECIFIED, with open decisions D1–D3 that block WP-1 `widget_data` implementation (§6)**; **Factor-series request/result = SPECIFIED for shape, semantics and fixtures, with open decisions D1, D5–D7 that block WP-4 `factor_series` (§6)**; D4 is frozen.
-- Scope: documentation with an embedded frozen fixture and guard test. No application code is changed or deleted here; deletions below are WP-1 obligations.
+- Task: `AGORA-VIZ-SD-DATA-FACTOR-20261207` (WP-0 / WP-1 / WP-4), **v2.3 Closure** via `AGORA-VIZ-ARCH-V23-DOCS-20261208`
+- Date: 2026-12-08
+- Contract labels (SD §14.1): **SPECIFIED (D1–D7 CLOSED in v2.3)** — all previously open decisions (`D1–D3`, `D5–D7`) are closed below and assigned to `AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208`, `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208`, and `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` ahead of WP-5/WP-7.
+- Scope: documentation with embedded frozen parity fixture (`factor_series_parity.v1`) and v2.3 remediation decisions. No application code is changed here.
 - Non-goals (binding): no second query service, no new DSL/evaluator, no chart-triggered Research Run/StrategyArtifact.
 
 ## 0. Source identities inspected
@@ -126,15 +126,15 @@ This maps 1:1 onto the SD §5.3 conceptual shape; `asOf` is the envelope `as_of`
 
 ### 4.3 Frozen semantics
 
-1. **Series length**: for a single-ref expression, output length = input length (evaluator verified: elementwise, lag and rolling ops preserve length; fixture asserts 8→8). Binary ops over two series align by **tail** (`_align_two_series`), so mixed-length inputs can shorten the series; the adapter must align output timestamps to the **tail** of the input timestamps and report the shortened head as warm-up. Fixture-proven only for equal-length input.
+1. **Series length & timestamp alignment (v2.3 D7 closure):** For a single-ref expression, output length equals input length. For multi-series binary ops, `_align_two_series` (`factor_rule.py:1591–1607`) **MUST NOT align by tail index count** when timestamps differ: `evaluate_factor_series` MUST join inputs on exact canonical UTC timestamps before elementwise/rolling evaluation, marking unmatched bars as `null` rather than shifting dates.
 2. **Warm-up** = leading non-finite run; reported in `warmup_count`; points are **kept as `value:null`** (not dropped) so the axis is stable. Chart renders gaps.
 3. **Null**: any non-finite evaluator value (`NaN`; e.g. `log` of non-positive, any op on a non-finite operand, insufficient window) → JSON `null`. `NaN`/`Infinity` never appear on the wire. Null is never coerced to `0` by BE or FE.
-4. **Evaluator zero-semantics are inherited, not hidden**: `div`/`ratio` with `|denominator| ≤ _EPSILON` yields `0.0` in the canonical evaluator (fixture `div_zero_denominator_is_zero_not_null`). The series contract preserves parity (value `0`), and lists this as an owner-visible semantic (decision D6: UI should surface this operator's behavior; change belongs to the Factor Rule owner via canonical change, not a series-side patch).
-5. **Timestamps**: the dataset owner's canonical UTC instants (daily bars = session close instant as stored, e.g. fixture `05:30:00Z` = 13:30 Asia/Taipei). Browser local time never used. PIT: inputs pass `_filter_point_in_time_series` with `decision_time = cutoff`; feature lags from `FeatureDefinition` apply.
-6. **Parity**: for the last bar, `points[-1].value` must equal `evaluate_factor_expression` on the same inputs (fixture-checked) — unless last value is non-finite, where evaluate raises and the series returns `null`.
-7. **Identity**: `rule_digest` and `dataset_version` are echoed from what was actually evaluated; response with a digest ≠ request digest is a contract violation.
-8. **Errors** (`status=unavailable`, `reason` ∈ extended set; HTTP 200 with envelope, auth errors per router): `TENANT_MISMATCH`/403 (existing), `UNWIRED_WIDGET_TYPE` (adapter absent), `RULE_NOT_FOUND`, `RULE_DIGEST_MISMATCH`, `DATASET_NOT_ENTITLED`, `DATASET_UNAVAILABLE`, `WINDOW_TOO_LARGE`, `INVALID_RULE` (FactorRuleValidationError message not echoed verbatim to browsers), `INSUFFICIENT_HISTORY` (all-null window). Extending `WidgetUnavailableReason` is a schema-owner change (D5).
-9. **Side effects**: none; no Research Run, StrategyArtifact, order or broker call; refresh is idempotent for fixed `(rule_digest, dataset_version, window, cutoff)`; caching key includes those plus tenant/user.
+4. **Zero-denominator chart-series rule (v2.3 D6 closure):** While legacy scalar strategy evaluation (`evaluate_factor_rule_view`) historically preserved `0.0` on `|denominator| <= _EPSILON` for `div`/`ratio`/`pct_change`/`ts_zscore`, `evaluate_factor_series` MUST emit **`null`** when `|denominator| <= _EPSILON` (honoring `02_SD §5.3`'s promise never to zero-fill invalid values and avoiding misleading false zero-lines in Trader charts). `FactorSeriesWidgetAdapter` / UI notes the policy (`missing_value_policy: "null"`).
+5. **Timestamps & PIT verification (v2.3 D7 closure):** The dataset owner's canonical UTC instants (daily bars = session close instant as stored). Browser local time never used. `FactorSeriesWidgetAdapter` MUST explicitly invoke `resolve_point_in_time_inputs` / `assert_governed_feature_observations` (not trust caller inputs blindly) with `decision_time = cutoff` and `FeatureDefinition` lags.
+6. **CPU, concurrency & caching guard (v2.3 D7 closure):** Pure-Python `_eval_node_series` (`factor_rule.py`) cannot run unbounded on synchronous BFF request paths (`5,000 × 504` nested rolling loops). `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` MUST add bounded expression/window cost caps, per-user rate limiting, and short-TTL read caching keyed by `(tenant_id, user_id, rule_digest, dataset_version, instrument, frequency, window, cutoff)` (or offload heavy rolling ops to vectorized/bounded execution).
+7. **Identity (`rule_digest` reconciliation):** `rule_digest` hashes canonical `{expression, parameters}` via `fr.factor_rule_digest(expression, params)` (matching implemented PR #8563 `factor_series.py:106` and `factor_rule.py`) and is echoed alongside `dataset_version`; mismatch returns `RULE_DIGEST_MISMATCH`.
+8. **Errors** (`status=unavailable`, `reason` ∈ extended `WidgetUnavailableReason` enum): `TENANT_MISMATCH`/403, `UNWIRED_WIDGET_TYPE`, `INVALID_REQUEST`, `RULE_NOT_FOUND`, `RULE_DIGEST_MISMATCH`, `DATASET_NOT_ENTITLED`, `DATASET_UNAVAILABLE`, `WINDOW_TOO_LARGE`, `INVALID_RULE` (never echo raw internal validation tracebacks), `INSUFFICIENT_HISTORY` (all-null window).
+9. **Side effects**: none; no Research Run, StrategyArtifact, order or broker call; refresh is idempotent for fixed `(rule_digest, dataset_version, window, cutoff)`.
 
 ### 4.4 Frozen fixtures (executable)
 
@@ -158,19 +158,21 @@ Inputs are synthetic and prove evaluator parity only; they are **not** evidence 
 | Any series-specific duplicate calc/helper that WP-4 replaces | WP-4 | none exist in inspected scope (`NOT_FOUND` in `services/registry/`, `trading_data/`); re-grep at WP-4 base |
 | Adapters `strategy_performance`/`account_positions`/`risk_metrics` unreachable from Registry | WP-2 decision (D2) | KEEP until decided; not deleted here |
 
-## 6. Open decisions (must be closed by named owner before dependent implementation)
+## 6. Closed Decisions & Remediation Owners (v2.3)
 
-| ID | Decision | Owner | Blocks |
-|---|---|---|---|
-| D1 | Request keying: keep `widget_type` as key (recommended; Registry `allowed_data_sources` validated FE-side against it) vs add `data_source_id` to `WidgetDataQueryRequest` | trading-data owner + WP-2 schema | WP-1 client generation |
-| D2 | Position data source: extend `account_positions` for `position_action_queue` or leave UNAVAILABLE; reconcile 3 non-Registry adapters | trading-data owner / WP-2 | WP-1 branch 2 |
-| D3 | `overview_decision_queue`: add to Registry or unavailable | WP-2 | WP-1 branch 1 |
-| D4 | `empty` vs `unavailable` mapping (frozen in §2.4; revise only via contract revision) | — | — |
-| D5 | Extend `WidgetUnavailableReason` with §4.3.8 codes and add `factor_series` adapter + params schema | trading-data owner | WP-4 wiring |
-| D6 | Surface `div` near-zero→0 semantic in UI / canonical change | Factor Rule owner | WP-4 UI |
-| D7 | Governed-dataset snapshot fixture and `dataset_version`/entitlement source symbols | data owner | WP-4 integrated cases |
+All seven contract decisions (`D1–D7`) are **CLOSED** in Revision 2.3; implementation belongs to the named P0 tasks before WP-5 / WP-7 proceed:
 
-Per SD §14.1 the Widget-data map and Factor shape/fixtures are frozen at revision `1`; changes increment the revision and notify WP-1/WP-4 consumers.
+| ID | Status & Closed Decision | Accountable Task |
+|---|---|---|
+| D1 | **CLOSED:** Keep `widget_type` as request key on `POST /bff/agora/trading-data/query`. `WidgetDataResolver` / `useWidgetData` MUST forward full widget `params` (not only `strategy_id`), record-pinned `registryVersion`, and use generated BFF types (retiring hand-typed interfaces). Frontend validates `data_source_id` against the pinned Registry entry before querying. | `AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208` + `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` |
+| D2 | **CLOSED:** Fix `SignalDecisionQueueWidgetAdapter` (`adapters.py:398`) missing `scope={tenant_id, user_id}` leak immediately; wire real `research_store` + `trading_room_store` + live providers in `agora/router.py:446`, deleting the broken `from ..research.router import _get_store` silent `ImportError` swallow. Unwired planned widgets stay explicitly `SOURCE_UNAVAILABLE` (never silent `ok` with `[]`). | `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` |
+| D3 | **CLOSED:** Keep `overview_decision_queue` mapped to `signal_decision_queue` or explicitly `UNWIRED_WIDGET_TYPE` until promoted into Registry; never synthesize client rows. | `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` |
+| D4 | **CLOSED (Frozen):** `empty` vs `unavailable` mapping in §2.4 (implemented in PR #1201). | Complete (`#1201`) |
+| D5 | **CLOSED:** `WidgetUnavailableReason` closed enum includes `INVALID_REQUEST` (landed in #8563) plus `RULE_NOT_FOUND`, `RULE_DIGEST_MISMATCH`, `DATASET_NOT_ENTITLED`, `DATASET_UNAVAILABLE`, `WINDOW_TOO_LARGE`, `INVALID_RULE`, `INSUFFICIENT_HISTORY`; register `factor_series` in `widget_registry.v2.json`. | `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` |
+| D6 | **CLOSED:** `evaluate_factor_series` emits **`null`** (not `0.0`) when `|denominator| <= _EPSILON` in `div`/`ratio`/`pct_change`/`ts_zscore` (chart-series `missing_value_policy: "null"`). Update parity fixture `factor_series_parity.v1` `evaluator_zero` case accordingly. | `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` |
+| D7 | **CLOSED:** Replace tail-index `_align_two_series` with timestamp-join alignment, add explicit PIT lag assertion + bounded CPU/rate-limit/cache guard, wire real governed `FactorRuleProvider`/`FactorDatasetProvider` in `agora/router.py:446`, and ship a governed-dataset parity fixture. | `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` |
+
+Per SD §14.1, this contract is frozen at revision `2.3` (`D1–D7` closed).
 
 ## 7. Appendix — frozen fixture JSON
 

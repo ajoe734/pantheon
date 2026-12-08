@@ -1,10 +1,10 @@
 # Implementation Roadmap & Acceptance — Agora Visualization and Widget Library
 
-- Revision: 2.2 — parallel work ownership, SD closure and mandatory retirement
-- Date: 2026-12-07
-- Parents: [SA v2.2](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD v2.2](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), and [Scope Decision and Library Contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
-- Source-review baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
-- Status: implementation plan for the approved product scope; this document does not create tasks, change product code, enable features, or authorize deployment
+- Revision: 2.3 — P0 remediation gate, serialized TaskStore dependencies, Recharts retirement, and hosted probes
+- Date: 2026-12-08
+- Parents: [SA v2.3](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD v2.3](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), and [Scope Decision and Library Contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
+- Source-review baselines: Pantheon `ead9b7c60` (audit `29f8b9161e163bf97c978645ef150d42a787be9e`); execute-plans `03484ef46` (audit `3a082b207e9fdb615501d25099a1f3c6036f8f85`)
+- Status: binding v2.3 implementation roadmap; this document does not itself mutate code, deploy, or claim hosted acceptance
 
 ## 1. Delivery scope and principle
 
@@ -19,6 +19,16 @@ The WP labels below are document references, not canonical task IDs. Before exec
 The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) is the executable decomposition of WP-0 through WP-8: per-lane inputs/outputs, contract prerequisites, write ownership, parallel start conditions, integration and retirement. The [source map and retirement ledger](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) anchors concrete existing symbols. [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract) defines the design information each lane must finish before handing its contract to a consumer.
 
 ## 2. Work packages
+
+### Phase P0 — Security, Cross-Repo Stability, Live Data Wiring, Normalized Persistence & CSP Gate (v2.3)
+
+Added after the 2026-12-08 code audit (`pantheon@ead9b7c60`, `execute-plans@03484ef46`). **WP-5, WP-7, and WP-8 FE are gated behind the relevant P0 tasks below:**
+
+1. **`P0-1` (`AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208`):** Send `If-Match` on `acceptTradingRoomWorkspaceProposalWithMeta` (unblocking `#8571` 428), forward full `params` + record-pinned `registryVersion` in `WidgetDataResolver`, and replace hand-typed query types with generated `types.ts`.
+2. **`P0-2` (`AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208`):** Fix `SignalDecisionQueueWidgetAdapter` cross-tenant `scope` leak, wire live `research_store`/`trading_room_store`/data providers in `agora/router.py:446` (deleting broken `research.router._get_store` import), wire fail-closed `library_entitlement_fn`, forward `strategyLens`/`installedTemplate` in `service.py:2178-2209` (removing `_WINNER_BRANCH_VIEW_IDS` hardcode), retire Alias A + `widget_registry.py` R6 singleton, and regenerate backend route snapshots.
+3. **`P0-3` (`AGORA-VIZ-P0-FACTOR-HARDENING-20261208`):** Replace tail-index `_align_two_series` with timestamp-join alignment, enforce explicit PIT lag checks in `FactorSeriesWidgetAdapter`, emit `null` on zero-denominator in `evaluate_factor_series`, add CPU/rate-limit/cache guards, wire live Factor providers, and register `factor_series` in `widget_registry.v2.json`.
+4. **`P0-4` (`AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208`):** Ship SQL migration runner + `001_agora_library_and_idempotency.sql` (10 normalized `agora.library_*` & `agora.trading_room_idempotency` tables), migrate `library_store.py` off `library-v1` JSONB cell, converge `libprev_*` onto `TradingRoomWorkspaceProposal`, retire remaining 8 legacy `check_idempotency` sites, map explicit RBAC `revoke` role, unify `v3_1/` + `bundle_index.v1_15.json`, test against real PostgreSQL, and align `storage-manifest.json`.
+5. **`P0-5` (`AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208`):** Ship strict CSP headers without `unsafe-eval` in `deploy/caddy/*.Caddyfile*`.
 
 ### WP-0 — Contract and ownership inventory
 
@@ -101,12 +111,11 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 
 **Owner:** Agora frontend, with the A3 contract owner.
 
-1. Implement the SD's Vega-Lite adapter inside the existing renderer architecture, alongside retained ECharts/Recharts paths.
-2. Pin the Vega-Lite/Vega/interpreter dependency set and record compatibility and frontend OSS inventory evidence through the existing OSS-A owner.
-3. Validate the supported declarative subset at the canonical boundary. Compile/render it through the adapter with host-provided data; reject arbitrary URLs, scripts, unapproved expressions and unsupported grammar.
-4. Follow the SD's strict-CSP execution strategy and runtime budgets. Application data access stays in WidgetDataResolver; the renderer cannot select an internal service or introduce a separate calculation owner.
-5. Implement lifecycle cleanup, resizing, product-safe errors and the normalized Workspace interaction contract. Linked selections must not produce loops or unintended re-query storms.
-6. Deliver representative approved layer/composition and linked-selection Widgets, including an applicable Factor Rule series example, through Registry validation and saved-recipe compatibility.
+1. Implement [SD_FREEZE_VEGA_LITE.md](./SD_FREEZE_VEGA_LITE.md) inside `ChartSpecRenderer`, converting `echarts`/`echarts-for-react` and the Vega-Lite adapter to lazy `import()` chunks within `scripts/bundle-budget-check.mjs` (800 KB initial gzip cap).
+2. Migrate standard `line`/`area`/`bar` callers off `RechartsRenderer` onto lazy ECharts/Vega-Lite and retire `recharts` 2.15.4 per `07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md`.
+3. Pin the `vega-lite`/`vega`/`vega-interpreter` dependency set, record OSS-A inventory evidence, enforce `DENY_REMOTE_LOADER` + text-only tooltips + UTC timestamps, and verify under real Caddy CSP (`P0-5`).
+4. Implement lifecycle cleanup, resizing, zh-TW i18n copy (`src/agora/i18n.ts`), and the normalized Workspace interaction contract without loop storms.
+5. Deliver representative approved layer/composition and linked-selection Widgets (including a Factor Rule series example via `P0-1`/`P0-3`), benchmarked against the 10k-row/4-leaf fixture.
 
 **Acceptance:** the target Widgets render with exact pinned contracts, resize and restore correctly, and share selection with another eligible Widget. Strict-CSP execution, rejected external data/executable input, null/freshness semantics, cleanup, failure isolation and the SD's performance budgets are verified. Existing ECharts/Recharts recipes pass regression checks. Vega-Lite ships as required scope; per-view renderer choice is not a reason to postpone the adapter.
 
@@ -152,23 +161,20 @@ The [agent work packages and dependency plan](./08_AGENT_WORK_PACKAGES_AND_DEPEN
 
 **Acceptance:** one Widget and one Workspace Template complete save/private collection → publish/share → recipient search/preview → install or import → recipient data binding → preview/apply → reload/reuse → explicit upgrade → rollback. The test includes Vega and a reviewed plugin, cross-account denial, an unavailable dependency, pinned-version behavior after author update, and revoked-artifact behavior. No publication grants new data rights; metadata storage remains bounded; there is one A3 definition authority and one Workspace/Widget revision lifecycle.
 
-## 3. Dependency order
+## 3. Dependency order (v2.3 serialized TaskStore graph)
 
-| Package | Prerequisites for production activation | Work that can proceed in parallel |
-|---|---|---|
-| WP-0 inventory | Existing source snapshots and owner access | Bounded gap/contract mapping |
-| WP-2 Registry/schema | WP-0 owner/consumer map | Target schema and migration design |
-| WP-1 data path | WP-2 compatible pinned release | Mapping existing Widgets and resolver implementation |
-| WP-3 proposal/template flow | WP-2 compatible pinned release | Factory generalization and preview UX |
-| WP-4 Factor Rule series | WP-0 calculation/data owner map | Existing owner/API extension |
-| WP-5 Vega-Lite | WP-1 data path and WP-2 renderer/schema support; WP-4 for calculated-series examples | Adapter implementation and declarative fixtures |
-| WP-6 boundary | WP-0 role/operation map | Applies continuously across every package |
-| WP-7 Plugin Runtime | WP-1 data path, WP-2 plugin/schema support and the shared interaction contract | Host lifecycle and reviewed plugin implementation; does not wait for Vega completion |
-| WP-8 Library | WP-2 pins/access contracts and WP-3 preview/revision flow; WP-1 for resolved data; WP-5/WP-7 for their installed examples | Collections, listing/search, metadata and publication UX |
+To eliminate simultaneous conflicting edits on shared frontend (`src/agora/widgets/`, `src/agora/trading-room/`) and backend (`trading_room/`, `trading_data/`) surfaces, remaining work is serialized via explicit TaskStore `depends_on`:
 
-This table lists production activation prerequisites, not a blanket implementation barrier. The more granular contract-versus-runtime dependencies, task cards and write ownership are in [document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md). Resolver, Factor series, Vega, plugin, Library persistence, Library UI and proposal-factory work can proceed against their own frozen boundary/fixtures. Shared files are integrated by their designated writer as each slice becomes ready. Contract test fixtures cannot ship as a replacement data source.
+```text
+[P0-1 (FE If-Match/params)] ──┐
+[P0-2 (BE Data/Security/WP3)] ┼─► [P0-3 (Factor)] ─┐
+[P0-5 (Caddy CSP)]            │                    ├─► [WP-5 (Vega + Recharts retirement)] ─► [WP-7 (Plugin Runtime + D1)] ─► [WP-8 FE (Library UI)] ─► [Program Hosted Acceptance]
+                              └─► [P0-4 (Library PG Migration)] ──────────────────────────────────────────────────────────┘
+```
 
-WP-5, WP-7 and WP-8 are all committed scope. Their independent implementation can overlap once their consumed contracts are specified. A release may expose only its supported entries until dependencies are ready; remaining entries stay visibly unavailable. That activation rule does not remove any required feature from the program.
+- `P0-1`, `P0-2`, and `P0-5` have disjoint files and execute immediately in parallel.
+- `WP-5`, `WP-7`, and `WP-8 FE` execute sequentially on `execute-plans` after their P0 gates merge.
+- **Executable Hosted Acceptance (`AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207`):** Per `AGENTS.md`, `0 / 15` tasks may report `accepted` until the read-only hosted probe passes against exact deployed FE/BFF/Registry/plugin SHAs and `storage-manifest.json` budgets. Note also that `docs/operations/problem-register.md` tracks the operator-authorized scope exception under the active Feature Freeze.
 
 ## 4. Consolidation and retirement order
 

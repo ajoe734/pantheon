@@ -1,11 +1,11 @@
-# ADR 2.1 — Required Renderer Scope and Widget / Workspace Template Library
+# ADR 2.3 — Required Renderer Scope, Normalized Library Persistence & Lifecycle Contract
 
-- Revision: 2.2 — SD closure and canonical-operation integration; ADR 2.1 scope decision retained
-- Date: 2026-12-07
-- Decision status: product scope accepted by the operator; implementation and hosted acceptance remain pending
+- Revision: 2.3 — P0 normalized Postgres migration, fail-closed entitlement wiring, RBAC role closure, and storage-manifest honesty
+- Date: 2026-12-08
+- Decision status: product scope and v2.3 persistence remediation accepted by the operator; implementation and hosted acceptance remain pending
 - Scope: design documentation; this decision does not change runtime code, create canonical tasks, install packages or deploy features
-- Source baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
-- Parents: [SA](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), [Roadmap](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md)
+- Source baselines: Pantheon `ead9b7c60` (historical audit `29f8b9161e163bf97c978645ef150d42a787be9e`); execute-plans `03484ef46` (historical audit `3a082b207e9fdb615501d25099a1f3c6036f8f85`)
+- Parents: [SA](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), [Roadmap](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md), [Library Persistence Freeze](./SD_FREEZE_LIBRARY_PERSISTENCE.md)
 
 ## 1. Decision and reason for correction
 
@@ -22,7 +22,7 @@ Revision 2.0 correctly required reuse of existing domain owners, but incorrectly
 | Author update visibility | **IMPLEMENT** | Show that a newer eligible version is available; let the user inspect and explicitly upgrade or retain a pin |
 | Commercial marketplace | **DEFER** | Payments, commissions, seller settlement and billing subscriptions are outside this implementation scope |
 
-ECharts and Recharts remain supported. Renderer routing is a per-view decision within the accepted product scope. The term “marketplace” must not be used to defer the required discovery, publication, sharing or installation experience. Optional in-product update following is not a billing subscription.
+ECharts remains supported while Recharts 2.15.4 is retired onto lazy-loaded ECharts/Vega-Lite (`SD_FREEZE_VEGA_LITE.md §2`). Renderer routing is a per-view decision within the accepted product scope. The term “marketplace” must not be used to defer the required discovery, publication, sharing or installation experience. Optional in-product update following is not a billing subscription.
 
 This ADR supersedes conflicting scope statements in revision 2.0. It extends the frozen contracts through their existing owners; it does not silently amend a published schema or claim that the new runtimes already exist. [SD §8](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#8-required-vega-lite-integration-and-widget-plugin-runtime) defines the successor renderer contracts and migration requirements.
 
@@ -30,7 +30,7 @@ This ADR supersedes conflicting scope statements in revision 2.0. It extends the
 
 [A3](../pantheon_agora_cross_repo_2026-06-20/design-closure/A3_widget_registry_and_chart_grammar_spec.md) already assigns canonical Widget definitions, data/interaction allowlists, Registry release/checksum and renderer validation. [D1](../pantheon_agora_cross_repo_2026-06-20/design-closure/D1_custom_widget_plugin_pipeline.md) already assigns proposal, review, implementation, versioned release and controlled activation. The [Dynamic UI pack](../agora_design_pack_dynui_2026-06-28/README.md) already requires full workspace proposals, Widget revision preview, explicit apply, per-trader versions and rollback.
 
-The Library is an Agora product feature implemented in the existing frontend, product BFF and Workspace / Widget persistence owner. It may add metadata tables or indexes under that owner where no equivalent exists. It must not add another Widget definition authority, another recipe store, a generic capability manager, an agent runtime or a separate deployed Library service.
+The Library is an Agora product feature implemented in the existing frontend and product BFF process (`agora` PostgreSQL schema). **Revision 2.3 persistence rule:** *"no new microservice"* does **not** mean stuffing Library data into `PostgresTradingRoomStore`'s single-row JSONB cell (`trading_room_store_state`). PR #8571's temporary `library-v1` JSONB row (512 MiB cap, global lock) MUST be replaced by `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208` with a real SQL migration runner and the 10 normalized `agora.library_*` & `agora.trading_room_idempotency` tables (`SD_FREEZE_LIBRARY_PERSISTENCE.md §2.2`), decoupled from the JSONB blob while retaining single-TX ACID coordination with Workspace revisions. Similarly, `libprev_*` must converge onto canonical `TradingRoomWorkspaceProposal`, `library_entitlement_fn` MUST be wired fail-closed in `agora/router.py:400` (`P0-2`), and the `revoke` role MUST be explicitly mapped in `identity/scope.py` (`groups` claims fail closed until JWT `groups` extraction is wired).
 
 Implementation first maps the existing owner records and operations. New field names, migrations and routes are then introduced through that owner's versioned contract and generated types. The logical model below specifies required semantics; it is not evidence that these fields or endpoints already exist.
 
@@ -166,7 +166,7 @@ Operational logs retain correlation IDs, owner scope, operation type, release/re
 
 ## 10. Writer, retention and scale budgets
 
-These are proposed initial acceptance ceilings, not measurements of current hosted usage. The implementation owner must record actual hosted user count and measured encoded sizes, apply any tighter existing owner policy, and register added writers in the existing storage manifest. Budget tuning may reduce or raise a ceiling with evidence under the same owner; it does not defer the Library feature.
+These are proposed initial acceptance ceilings, not measurements of current hosted usage. The implementation owner must record actual hosted user count and measured encoded sizes, apply any tighter existing owner policy, and register added writers in the existing storage manifest. **Honesty rule (`AGENTS.md` Runtime Budget):** `docs/operations/storage-manifest.json` `bound_proof` MUST cite the real enforced physical ceiling (e.g., recording PR #8571's temporary 512 MiB `LIBRARY_PHYSICAL_CEILING_BYTES` while JSONB `library-v1` is active, then updating to the 64 GiB normalized-table cap once `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208` lands). Budget tuning may reduce or raise a ceiling with evidence under the same owner; it does not defer the Library feature.
 
 Admission allows at most 200 total user-initiated Library mutations per user per day, including at most 20 operations that create revision, publication or import payloads. Collection edits, installation changes, sharing changes and update preferences consume the same 200-operation allowance. A retry reuses the admitted operation identity and receipt; it creates no additional audit or idempotency row. Denied or excess requests use the existing bounded diagnostic aggregation rather than an unbounded per-attempt Library writer. Each admitted operation has a maximum 16 KiB aggregate of changed Library metadata, excluding the separately bounded canonical payload, idempotency record, audit record and search projection. Large changes must respect these admission limits through the existing owner's bounded operation design; they cannot bypass the atomic installation contract.
 

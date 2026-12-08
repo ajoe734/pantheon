@@ -1,22 +1,38 @@
 # Agent Work Packages and Dependencies — Agora Visualization and Widget Library
 
-- Revision: 2.2 — parallel delivery with explicit contract and file ownership
-- Date: 2026-12-07
-- Parents: [SD](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), [Roadmap WP-0–WP-8](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md), [Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
+- Revision: 2.3 — TaskStore `depends_on` serialization, P0 remediation tasks, and real PR workflow alignment
+- Date: 2026-12-08
+- Parents: [SD v2.3](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), [Roadmap WP-0–WP-8](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md), [Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
 - Source inventory: [Existing entrypoints and retirement](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md); use its exact source identities and recheck changed paths before implementation
-- Status: documentation-only work decomposition; no product implementation, task creation, fleet dispatch, activation or deployment is performed by this document
+- Status: binding v2.3 work sequencing; canonical tasks are maintained only via `scripts/human-ops-status.sh`
 
-## 1. Binding execution model
+## 1. Binding execution model (v2.3 TaskStore `depends_on` serialization)
 
-Reuse the existing owner and canonical entry point. Each worker first closes the SD contracts needed by its own slice, then implements only its assigned files, including removal of the code that slice supersedes. There must be one authoritative implementation per domain operation, not one endpoint for every different operation. Different UI actions and renderer adapters may delegate to the same owner; they must not acquire independent validation, data access, calculation or persistence semantics.
+> **v2.3 Process Correction:** Revision 2.2 proposed an "Integration Owner" who received "precise wiring patch requests" from component workers. In Pantheon's actual supervisor + cross-family PR workflow, workers open independent PRs against `dev` and no patch-request relay exists—causing PRs #8563, #8565, #8571, #1200, and #1201 to edit shared files directly and causing `SD_FREEZE_*.md` updates to stay out of sync with the base pack. **Revision 2.3 retires the patch-request Integration Owner model** and replaces it with:
+> 1. **Explicit TaskStore `depends_on` serialization** whenever two tasks touch shared files (`execute-plans:src/agora/widgets/`, `execute-plans:src/agora/trading-room/`, `pantheon:services/control-plane/bff/agora/trading_room/`, `trading_data/`);
+> 2. **Mandatory base-doc synchronization** inside the docs PR (`AGORA-VIZ-ARCH-V23-DOCS-20261208`) so `00_INDEX`..`08` and all 5 `SD_FREEZE_*.md` files never drift apart;
+> 3. **Cross-family owner/reviewer pairs** and executable read-only hosted probes (`AGENTS.md`).
 
-These cards refine **existing WP-0 through WP-8**. Their titles and contract names are document references, not new canonical TaskStore IDs, a replacement task fleet or authorization to dispatch. The coordinator attaches scoped work to the existing owning task through the repository's current workflow; duplicate active ownership must be reconciled before dispatch.
+Reuse the existing owner and canonical entry point. Each worker implements only its TaskStore-authorized `artifacts` surface, including removal of the code that slice supersedes. There must be one authoritative implementation per domain operation, not one endpoint for every different operation.
 
-Parallelize source inspection, independent contract decisions and implementation behind frozen interfaces. Do not wait for all SD sections or every runtime component before starting a slice whose own prerequisites are closed. Contract freezing is a design dependency, not a new functional gate on the dev deployment path. Actual runnable agent count depends on available workers, provider capacity and disjoint files; this document makes no capacity claim.
+## 2. Live v2.3 TaskStore Execution Graph
 
-Before any write, assign one accountable writer to every `repository:path`, including tests, generated files, manifests and migrations. A worker may propose changes to another owner's file but may not apply them. Ownership transfers require an explicit handoff with the source commit and completed work; section-level simultaneous editing of the same file is not permitted. Narrow integration windows serialize shared-file edits, not all upstream work.
+| TaskStore ID | Repo | Status (2026-12-08) | `depends_on` | Primary Scope & Exclusive Shared-Window Owner |
+|---|---|---|---|---|
+| `AGORA-VIZ-ARCH-V23-DOCS-20261208` | `pantheon` | active docs PR | — | v2.3 Design Pack + `SD_FREEZE_VEGA_LITE.md` + `SD_FREEZE_PLUGIN_RUNTIME.md` |
+| `AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208` | `execute_plans` | **P0 immediate** | — | Send `If-Match` on proposal accept; forward `params` + pinned `registryVersion`; generated query types |
+| `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` | `pantheon` | **P0 immediate** | — | Fix `SignalDecisionQueue` tenant `scope`; wire live stores/providers + `library_entitlement_fn`; wire WP-3 `service.py`; retire Alias A + R6 singleton; regen route snapshots |
+| `AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208` | `pantheon` | **P0 immediate** | — | Ship real strict Caddy CSP without `unsafe-eval` |
+| `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` | `pantheon` | **P0** | `P0-BE-DATA-SECURITY-WIRING` | Timestamp-join alignment; PIT check; zero-denom→`null`; CPU/cache guard; live Factor providers; `factor_series` Registry entry |
+| `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208` | `pantheon` | **P0** | `P0-BE-DATA-SECURITY-WIRING` | SQL migration runner + 10 normalized `agora.library_*` tables; retire `library-v1` JSONB + `libprev_*` + 8 legacy `check_idempotency` sites; RBAC `revoke`; `v3_1/` + `bundle_index.v1_15.json`; real PG tests; `storage-manifest.json` |
+| `AGORA-VIZ-WP5-VEGA-LITE-ADAPTER-20261208` | `execute_plans` | **WP-5 (serialized)** | `ARCH-V23`, `P0-FE`, `P0-BE`, `P0-FACTOR`, `P0-CSP` | Lazy Vega-Lite + `vega-interpreter` adapter; lazy ECharts + **Recharts 2.15.4 retirement**; zh-TW i18n; 10k/4-leaf CSP benchmark (supersedes `20261207`) |
+| `AGORA-VIZ-WP7-PLUGIN-RUNTIME-20261208` | `execute_plans` | **WP-7 (serialized)** | `WP5-20261208`, `ARCH-V23`, `P0-CSP` | Real D1 build allowlist + digest verification; Host ABI; `ErrorBoundary`; revocation polling; first reviewed plugin; zh-TW i18n (supersedes `20261207`) |
+| `AGORA-VIZ-WP8-LIBRARY-FRONTEND-20261207` | `execute_plans` | **WP-8 FE (serialized)** | `P0-LIBRARY-PG`, `P0-FE`, `WP7-20261208` | Full Library UX + Vega/Plugin/Template E2E journeys |
+| `AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207` | `pantheon` | **Hosted Acceptance** | `P0-1..5`, `WP5-20261208`, `WP6`, `WP7-20261208`, `WP8-FE` | Executable read-only hosted probe, `storage-manifest.json` verification, `merged`/`deployed`/`accepted` report |
 
-## 2. Exclusive write ownership
+*(Completed/merged v2.2 baseline tasks retained in history: `#8556` Docs v2.2, `#8558` SD Schema, `#8559` SD Data/Factor, `#8560` SD Library, `#8561` WP-2 BE, `#1200` WP-2 FE, `#8563` WP-4, `#8565` WP-3, `#8571` WP-8 BE, `#8576` WP-6, `#1201` WP-1.)*
+
+### Legacy Reference Ownership Table (Historical v2.2 Reference — Superseded by `depends_on` Serialization Above)
 
 Repository labels below identify the source root. `execute-plans` means `ajoe734/execute-plans`, a separate repository; never materialize that repository inside Pantheon. The integration role below has one accountable writer for each listed file, even when separate repository PRs are needed.
 
@@ -188,4 +204,4 @@ Each handoff contains: owning existing WP/task reference; exact input source/con
 
 Worker prompt:
 
-> Reuse the existing owner and canonical entry point. Work within the assigned existing WP and exclusive file list. First close only the SD contract prerequisites for this slice in the original documents through their owner, with exact paths/symbols, final types/API/storage rules, examples and compatibility decisions. Then implement the assigned slice without waiting for unrelated SD/runtime work. Consume the frozen versioned fixtures only in tests; production calls must use the real existing owners. Do not create a second Registry, data route, evaluator, workspace apply/revision writer, renderer entry, SDK, scheduler or runtime for an operation already owned. Submit shared-file changes to the sole integration owner. Migrate callers and remove this slice's superseded code, routes, registrations, flags, configuration and dependencies in the same delivery; preserve only bounded documented compatibility. Provide meaningful verification and exact source/artifact evidence. Report local verification separately from the repository's merged, deployed and accepted delivery states; do not mutate canonical tasks or claim hosted completion merely because fixtures pass.
+> Reuse the existing owner and canonical entry point. Work only within your TaskStore `artifacts` contract and serialized `depends_on` sequence (v2.3 docs + all five `SD_FREEZE_*.md` specifications). Consume frozen versioned fixtures only in tests; production calls must use real existing owners with fail-closed auth/entitlement checks. Do not create a second Registry, data route, evaluator, workspace apply/revision writer, JSONB Library cell, renderer entry, SDK, scheduler or runtime. Migrate callers and delete this slice's superseded code, routes, registrations, flags, configuration and unused dependencies (including Recharts in WP-5) in the same delivery; add zh-TW i18n keys for every user-visible state. Provide meaningful verification (including real PostgreSQL when touching DB migrations) and exact source/artifact evidence. Report local verification separately from `merged`, `deployed` and `accepted`; never mutate canonical tasks or claim hosted completion merely because fixtures pass.

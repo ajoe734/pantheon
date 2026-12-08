@@ -1,0 +1,39 @@
+{
+  "task_id": "AGORA-VIZ-ARCH-V23-DOCS-20261208",
+  "revision": "2.3",
+  "delivery_mode": "documentation_only",
+  "supersedes_docs_revision": "2.2",
+  "pantheon_base_sha": "ead9b7c60",
+  "execute_plans_base_sha": "03484ef46",
+  "scope": "documentation_only",
+  "validation": {
+    "markdown_files_checked": 15,
+    "relative_links_checked": 114,
+    "errors": 0,
+    "freezes_linked": [
+      "SD_FREEZE_SCHEMA_REGISTRY.md",
+      "SD_FREEZE_DATA_FACTOR.md",
+      "SD_FREEZE_LIBRARY_PERSISTENCE.md",
+      "SD_FREEZE_VEGA_LITE.md",
+      "SD_FREEZE_PLUGIN_RUNTIME.md"
+    ]
+  },
+  "file_sha256": {
+    "00_INDEX.md": "845869edd830b415bb74802441acb49c60fd9367a752c3fc0dd9f0fe060a743f",
+    "01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md": "97cc6901b796883e1dae07ccc193fd727a8af1c3ecce5679f4e1431c9c260a25",
+    "02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md": "4eb392e6fd1580e02a242da581b9dd71fcde3c45cd22783429a26d6dc3435c5b",
+    "03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md": "cd50b0bf72553ad8f70f0500268038abbf2bc81c1bbe78611802b13eb5b97505",
+    "04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md": "63e6bca53c612592d9094f3bc42fcaac930008f1ddadaf7af503d4b727ea9893",
+    "05_ARCHITECTURE_DEEP_RESEARCH.md": "2be6b036a77dae9617021c1de99866aea8ddacd418e491369eb042f190d8bc77",
+    "06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md": "4a5d55f263b0571a7a4f413e5e20125ca70ca79c0d1eab1fe403d5a5729adee8",
+    "07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md": "ff2b770778bffa21d8e1c4f1316315cf0d6bda128db7711ee6c013d2cd9d7daf",
+    "08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md": "de6df5cd0a60aa428f1b24620324f3e5c0c7aff08d10dd58b376b198836dd9ce",
+    "README.md": "1dec1d4040174592a3f3a8163f43795121fc7d575c952f13a9d9960d8b6af121",
+    "SD_FREEZE_DATA_FACTOR.md": "111055d5de8f3cd32b16a639d273fd88e4ce7333fd6e0c1f1c75db18b4b3dd05",
+    "SD_FREEZE_LIBRARY_PERSISTENCE.md": "7400dc7cd296922a4d8e23325d74ecd9110dd47ab17d87ca49989253511b5b26",
+    "SD_FREEZE_PLUGIN_RUNTIME.md": "d75f6b1106740f3462511673621ee477144ff48845bb6f4313cd55bc8d7bb663",
+    "SD_FREEZE_SCHEMA_REGISTRY.md": "32a4cc784c03bb80298b8abbe65445ef69bfac7765b53a62062c56f35dd0f039",
+    "SD_FREEZE_VEGA_LITE.md": "f20f0ef090d51c058c28e61a8315bf86ab73dd63279238e04eb33e4446b1e614"
+  },
+  "delivery_state_note": "Documentation update only; product implementation (P0-1..P0-5, WP-5, WP-7, WP-8 FE) and hosted acceptance remain separate."
+}

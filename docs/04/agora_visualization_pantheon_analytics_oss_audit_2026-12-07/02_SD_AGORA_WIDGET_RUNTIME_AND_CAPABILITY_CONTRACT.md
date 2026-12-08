@@ -1,12 +1,12 @@
 # SD — Agora Widget Runtime, Data Resolution and Factor-Series Integration
 
-- Revision: 2.2 — SD completion, canonical entry points and mandatory retirement
-- Date: 2026-12-07
-- Parent: SA v2.2; [scope decision and Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
-- Baselines: Pantheon `29f8b9161e163bf97c978645ef150d42a787be9e`; execute-plans `3a082b207e9fdb615501d25099a1f3c6036f8f85`
-- Status: target contract for extending existing components; the three approved product capabilities are required scope. This document does not claim they are implemented or deployed.
+- Revision: 2.3 — closed SD freezes (Schema, Data/Factor, Library, Vega-Lite, Plugin Runtime) and P0 remediation
+- Date: 2026-12-08
+- Parent: SA v2.3; [scope decision and Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md)
+- Baselines: Pantheon `ead9b7c60`; execute-plans `03484ef46`
+- Status: binding SD specification across all five freeze documents; implementation of P0 remediation (`P0-1`..`P0-5`) and WP-5/WP-7/WP-8 FE remains pending.
 
-**Readiness:** this pack is sufficient to assign bounded SD completion and implementation work, but its conceptual interfaces are not a finished wire/storage specification. Section 14 makes each missing decision a required, owned deliverable before its consumers implement against it. The [existing-entrypoint map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) supplies verified source anchors; the [agent work plan](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) assigns parallel work and shared-file ownership. Neither publication of these documents nor a contract freeze proves product delivery.
+**Readiness (v2.3):** The five `SD_FREEZE_*.md` documents ([Schema/Registry](./SD_FREEZE_SCHEMA_REGISTRY.md), [Data/Factor](./SD_FREEZE_DATA_FACTOR.md), [Library Persistence](./SD_FREEZE_LIBRARY_PERSISTENCE.md), [Vega-Lite](./SD_FREEZE_VEGA_LITE.md), [Plugin Runtime](./SD_FREEZE_PLUGIN_RUNTIME.md)) close all previously `OPEN` wire, storage, CSP, Host ABI, and factor-series semantics (`D1–D7`). Remaining code work is gated by the P0 remediation sequence (`P0-1`..`P0-5`) before WP-5, WP-7, and WP-8 FE proceed.
 
 ## 1. Binding design constraints
 
@@ -100,22 +100,31 @@ Responsibilities:
 
 Do not create a WidgetDataBinding table/registry, new Data API service or second query language. Plugins receive data through this same resolver and a bounded in-process host interface; they do not receive a separate network data API.
 
-### 4.3 Conceptual resolver interface
+### 4.3 Frozen resolver interface (replaces conceptual `Existing*` placeholders)
 
-This is a conceptual module interface, not a new persisted schema. The `Existing*` names below are placeholders, not declared source types. SD closure under §14 must replace them with exact imports/generated types, field mapping and product error/status enums before the resolver boundary is handed to consumers:
+Implemented in `execute-plans/src/agora/widgets/WidgetDataResolver.ts` (PR #1201) and closed per [SD_FREEZE_DATA_FACTOR.md §2.4](./SD_FREEZE_DATA_FACTOR.md). Remaining P0 closure (`AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208`): replace hand-typed `TradingDataQueryRequest`/`Response` in `tradingRoom.ts` with generated `types.ts` contracts, forward widget `params` (including `factor_series` params) and record-pinned `registryVersion`:
 
 ~~~ts
-type ResolveWidgetDataInput = {
-  widgetSpec: ExistingWidgetSpecV2;
-  workspaceContext: ExistingWorkspaceContext;
-  abortSignal?: AbortSignal;
+import type { components } from "@/lib/bff-v1/agora/types"; // generated via contract-drift-check.mjs
+export type WidgetDataState = "ok" | "empty" | "stale" | "denied" | "unavailable" | "loading";
+export type WidgetDataScope = {
+  tenantId: string | null;
+  userId: string | null;
+  entitlementKey: string;
+  registryVersion: string; // pinned from WidgetSpec, never hardcoded v1
 };
-
-type ResolveWidgetDataResult<T> =
-  | { status: "ready"; data: T; freshness?: ExistingFreshnessMetadata }
-  | { status: "empty"; reason?: "no_data" }
-  | { status: "stale"; data: T; asOf: string }
-  | { status: "unavailable"; reason: ExistingProductErrorCode };
+export type WidgetDataRequest = {
+  widgetType: string;
+  strategyId?: string | null;
+  cutoff?: string | null;
+  params?: Record<string, unknown>;
+};
+export type WidgetDataResult = {
+  state: WidgetDataState;
+  rows: Record<string, unknown>[];
+  asOf?: string;
+  reason?: string;
+};
 ~~~
 
 ### 4.4 Owner mapping and migration
@@ -171,13 +180,13 @@ type FactorSeriesResult = {
 };
 ~~~
 
-Semantics:
+Semantics (reconciled in [SD_FREEZE_DATA_FACTOR.md §4.3](./SD_FREEZE_DATA_FACTOR.md)):
 
-- Timestamp is the source owner's canonical market/session timestamp, not browser-local time.
-- Frequency, unit, adjustment and point-in-time behavior come from the bound source/dataset.
-- Warm-up and null/missing values are explicit; never silently convert to zero.
-- Include exact rule and dataset version/digest.
-- Bound query window and point count under existing owner policy.
+- Timestamp is the source owner's canonical market/session UTC timestamp, not browser-local time; multi-series binary ops MUST join by exact timestamp (never tail-index `_align_two_series`).
+- Frequency, unit, adjustment and point-in-time behavior come from the bound source/dataset; `FactorSeriesWidgetAdapter` explicitly enforces `resolve_point_in_time_inputs` / `assert_governed_feature_observations`.
+- Warm-up and null/missing values are explicit (`missing_value_policy: "null"`); `evaluate_factor_series` emits `null` (not `0.0`) on `|denominator| <= _EPSILON` in `div`/`ratio`/`pct_change`/`ts_zscore`.
+- Include exact rule (`{expression, parameters}` digest) and dataset version/digest.
+- Bound query window, point count, CPU rolling cost, per-user rate limit, and short-TTL read cache under existing owner policy (`AGORA-VIZ-P0-FACTOR-HARDENING-20261208`).
 - Read-only; no order, broker or execution side effect.
 
 ### 5.4 Formal research remains separate
@@ -259,13 +268,17 @@ The allowed subset includes declared marks/encodings, bounded layer/facet/concat
 
 The host injects the authorized resolver result into a named dataset. Vega receives no source credentials, arbitrary URL or independent fetch capability. Provide a deny-remote loader when constructing the View, before any data request could occur; changing the loader afterward is too late for initial loads. Render tooltip values as text. Set locale/time handling from source and workspace contracts, not implicit browser defaults. Use the View update API for data/size changes and finalize the View on replacement or unmount. These lifecycle and loader requirements follow the official [Vega View API](https://vega.github.io/vega/docs/api/view/).
 
-Vega's default expression execution generates JavaScript functions. Keep CSP without `unsafe-eval`: parse compiled Vega with AST output enabled and construct the View with the official `vega-interpreter` expression evaluator. The official interpreter documentation describes this option and its potential performance cost; benchmark the selected version and actual views under the shipped CSP instead of relaxing CSP. [Official expression interpreter documentation](https://vega.github.io/vega/usage/interpreter/).
+See [SD_FREEZE_VEGA_LITE.md](./SD_FREEZE_VEGA_LITE.md) for the complete WP-5 contract (compiler subset, `vega-interpreter` CSP hardening, `DENY_REMOTE_LOADER`, lazy-chunk split under the 800 KB budget, **Recharts 2.15.4 retirement path**, reference 10k-row/4-leaf benchmark fixture, and zh-TW i18n keys). Real Caddy strict CSP without `unsafe-eval` (`AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208`) is a hard prerequisite because `deploy/caddy/*.Caddyfile*` currently omits CSP headers.
+
+Vega's default expression execution generates JavaScript functions. Keep CSP without `unsafe-eval`: parse compiled Vega with AST output enabled and construct the View with the official `vega-interpreter` expression evaluator and benchmark under the shipped Caddy CSP. [Official expression interpreter documentation](https://vega.github.io/vega/usage/interpreter/).
 
 Selection definitions expose only approved point/interval projection and `global` / `union` / `intersect` resolution. The adapter translates between Vega selection signals and the typed Workspace interaction below. Do not persist arbitrary event-stream or expression text provided by an author. Supported projections must respect the documented restrictions for aggregate, interval and binned fields. [Official Vega-Lite selection documentation](https://vega.github.io/vega-lite/docs/selection.html).
 
 ### 8.4 Reviewed plugin release and runtime
 
-Reuse the [D1 pipeline](../pantheon_agora_cross_repo_2026-06-20/design-closure/D1_custom_widget_plugin_pipeline.md): proposal, UX/data/security review, implementation in a frontend feature branch, tests, Registry candidate, approved versioned release, controlled activation and monitoring/retirement. D1's development sandbox is not evidence of runtime isolation. The runtime work below is a required delivery in that existing pipeline.
+See [SD_FREEZE_PLUGIN_RUNTIME.md](./SD_FREEZE_PLUGIN_RUNTIME.md) for the complete WP-7 contract: concrete D1 build-time Vite allowlist generator (`manifest.generated.ts`) + emitted chunk digest/SRI verification (replacing the prior misconception that D1 already existed as code), typed `AgoraWidgetPlugin` Host ABI, `ErrorBoundary` isolation, `WidgetDataResolver` mediation, bounded ETag revocation polling, and zh-TW i18n keys.
+
+Reuse the [D1 pipeline](../pantheon_agora_cross_repo_2026-06-20/design-closure/D1_custom_widget_plugin_pipeline.md) design intent by implementing its missing build, digest, allowlist, and revocation checks in `execute-plans` and `pantheon`. D1's development sandbox is not evidence of runtime isolation.
 
 A plugin is reviewed source shipped in the normal Agora frontend build, optionally as an application-owned lazy-loaded chunk. The Registry module key maps through a build-generated allowlist. No remote module URL, arbitrary uploaded JavaScript, iframe, `eval` or dynamic function construction is accepted from a saved Widget or Library item. Private visibility changes discovery/authorization, not the code review or release requirements. The implemented Library must let users create private configurations of approved components within their existing permissions; a new executable component still follows D1.
 
@@ -386,17 +399,18 @@ Use document 07 as the starting inventory, then re-read the execution branch. A 
 
 ### 14.3 Required closure matrix
 
-| Boundary | Decisions and artifacts required | Owning work |
+| Boundary | Freeze document & v2.3 status | Accountable task |
 |---|---|---|
-| Widget data resolution | Map every active Registry source/query to the existing trading-data client/router/service operation or an explicitly added owner operation; replace §4.3 placeholders with real imports and status/error variants; define cancellation, auth-scoped request identity and unavailable behavior | WP-0/WP-1; data contract stream |
-| Factor series | Pin evaluator and data-owner symbols; exact operation/request/result schemas, rule/dataset identities, timestamps, unit/frequency, bounds, warm-up/null/PIT semantics, permission errors and frozen numeric parity fixture | WP-4 with the data contract stream |
-| Registry and presentation schemas | Implement exact WidgetSpec/ChartSpec/Registry successor schema fields, discriminators, enum/required/limit rules and old/new fixtures; normalize both existing ChartSpec type consumers through the canonical generator; define Registry projection generation/sync and drift proof | WP-2; contract/type owner |
-| Renderer/plugin boundary | Exact adapter and host module exports/signatures, configuration schema, lifecycle order, cancellation/disposal, error propagation, digest/host-API compatibility and release resolution; retain one renderer dispatcher | WP-5/WP-7 with the contract/type owner |
-| Workspace interaction | Resolve existing `click_action.payload` versus `params`; exact generated action/selection payloads, local bridge signatures, sync-group ownership, event ordering/loop suppression and access-safe re-query mapping | WP-2/WP-5/WP-7; shared host integration owner |
-| Workspace mutation | Map preview/create/get/accept/revision/rollback to document 07's existing operations; define initial creation versus update preconditions, atomic workspace/version writing, ETag/CAS and replayable idempotency under the existing service/store | WP-3/WP-8; persistence contract stream and shared writer |
-| Library persistence and API | Exact metadata tables/keys/indexes/foreign references/access predicates, migrations/backfill, pagination/search projection, export schema, release/version policy and routes under the existing owner; select one implementable transaction/recovery design for each deployed backend | WP-8; Library contract and persistence lanes |
-| Compatibility and retirement | Full active-caller matrix, supported reader/artifact/pin scope, two ChartSpec declarations and legacy switch disposition, aliases/registrations/flags/dependencies, rollout cutover and deletion evidence | Every affected WP; integration owner verifies each slice |
-| Acceptance workload | Exact browser/device/build fixture, input dataset and data-access context; defined performance/resource measurements and executable read-only hosted probe coverage | Each feature lane with existing release/acceptance owner |
+| Widget data resolution | [SD_FREEZE_DATA_FACTOR.md](./SD_FREEZE_DATA_FACTOR.md) — **SPECIFIED (D1–D4 closed)**; WP-1 PR #1201 merged (`getWidgetData` deleted); live BFF providers, `SignalDecisionQueue` tenant scope fix, and FE `params`/generated-types parity remain P0 | `AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208` + `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` |
+| Factor series | [SD_FREEZE_DATA_FACTOR.md](./SD_FREEZE_DATA_FACTOR.md) — **SPECIFIED (D5–D7 closed)**; PR #8563 landed `evaluate_factor_series`, but live providers are `None` and timestamp-join/PIT/CPU/`null` hardening are P0 | `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` |
+| Registry and presentation schemas | [SD_FREEZE_SCHEMA_REGISTRY.md](./SD_FREEZE_SCHEMA_REGISTRY.md) — **SPECIFIED**; PR #8561 (BE) & PR #1200 (FE) landed `v3_1` + `v2`; `bundle_index.v1_15.json`, `factor_series` Registry entry, and R6 singleton cleanup remain P0 | `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` + `AGORA-VIZ-P0-FACTOR-HARDENING-20261208` |
+| Vega-Lite adapter & Recharts retirement | [SD_FREEZE_VEGA_LITE.md](./SD_FREEZE_VEGA_LITE.md) — **SPECIFIED**; gated behind P0 CSP + P0 FE/BE/Factor | `AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208` → `AGORA-VIZ-WP5-VEGA-LITE-ADAPTER-20261208` |
+| Renderer/plugin boundary & D1 pipeline | [SD_FREEZE_PLUGIN_RUNTIME.md](./SD_FREEZE_PLUGIN_RUNTIME.md) — **SPECIFIED**; concrete Host ABI, Vite manifest/digest verification & revocation polling | `AGORA-VIZ-WP5-VEGA-LITE-ADAPTER-20261208` → `AGORA-VIZ-WP7-PLUGIN-RUNTIME-20261208` |
+| Workspace interaction | [SD_FREEZE_SCHEMA_REGISTRY.md §2.4](./SD_FREEZE_SCHEMA_REGISTRY.md) — **SPECIFIED**; ChartSpec 1.0 uses `params` (legacy `payload` read-only decoded), ChartSpec 2.0 closed `oneOf` uses `args`, normalized via one shared adapter | Complete (`#8561` / `#1200`); Vega selection bridge in WP-5 |
+| Workspace mutation & proposal factory | [SD_FREEZE_LIBRARY_PERSISTENCE.md §1](./SD_FREEZE_LIBRARY_PERSISTENCE.md) — **SPECIFIED**; PR #8571 added atomic CAS + `If-Match` 428; FE `If-Match`, WP-3 `service.py` lens forwarding, Alias A removal, and 8 legacy `check_idempotency` sites remain P0 | `AGORA-VIZ-P0-FE-IF-MATCH-AND-PARAMS-20261208` + `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` |
+| Library persistence and API | [SD_FREEZE_LIBRARY_PERSISTENCE.md §§2–4](./SD_FREEZE_LIBRARY_PERSISTENCE.md) — **SPECIFIED**; PR #8571 temporarily used JSONB `library-v1` (512 MiB cap) & unwired `library_entitlement_fn`; SQL migration runner + 10 normalized `agora.library_*` tables + real PG tests + RBAC role + `libprev_*` convergence are P0 | `AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208` → `AGORA-VIZ-WP8-LIBRARY-FRONTEND-20261207` |
+| i18n (zh-TW) & RC6 error UX | [SD_FREEZE_VEGA_LITE.md §6](./SD_FREEZE_VEGA_LITE.md), [SD_FREEZE_PLUGIN_RUNTIME.md §5](./SD_FREEZE_PLUGIN_RUNTIME.md) — **SPECIFIED**; zero raw internal codes or English fallback strings in trader-facing UI | Every FE lane (`P0-1`, `WP-5`, `WP-7`, `WP-8 FE`) |
+| Acceptance workload & Caddy CSP | [SD_FREEZE_VEGA_LITE.md §5](./SD_FREEZE_VEGA_LITE.md), [03 Roadmap §6](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md#6-program-acceptance-and-definition-of-done) — **SPECIFIED**; real Caddy CSP + executable read-only hosted probe | `AGORA-VIZ-P0-CADDY-CSP-BASELINE-20261208` + `AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207` |
 
 The successor version identifiers in §8.1 remain target choices until canonical artifacts exist; the same names must be used consistently across producers, validators and generated consumers. An `any`, open options bag or third hand-written ChartSpec type is not closure.
 
