@@ -21,6 +21,38 @@ authorization: ContextVar[Optional[str]] = ContextVar("owner_read_authorization"
 selected_tenant: ContextVar[Optional[str]] = ContextVar("owner_read_selected_tenant", default=None)
 request_read_cache: ContextVar[Optional[dict[Any, Any]]] = ContextVar("owner_read_request_cache", default=None)
 management_read_deadline: ContextVar[Optional[float]] = ContextVar("management_read_deadline", default=None)
+
+
+class ReadGrace:
+    """Late-completion window for the cut sections of one overview cockpit read.
+
+    ``response_deadline`` is the route deadline; ``grace_deadline`` is the later
+    bound a section continuing after the response may read until. ``denied`` is
+    set when no continuation was granted, so the response deadline then stays in
+    force. Carried only by the four last-good sections' contexts.
+    """
+
+    def __init__(self, response_deadline: float, grace_deadline: float) -> None:
+        self.response_deadline = response_deadline
+        self.grace_deadline = grace_deadline
+        self.denied = False
+
+
+management_read_grace: ContextVar[Optional[ReadGrace]] = ContextVar("management_read_grace", default=None)
+
+
+def effective_read_deadline() -> Optional[float]:
+    """The active read deadline, extended to the grace deadline for a continuing section."""
+    deadline = management_read_deadline.get()
+    grace = management_read_grace.get()
+    if (
+        grace is not None and deadline is not None and deadline == grace.response_deadline
+        and not grace.denied and time.monotonic() >= grace.response_deadline
+    ):
+        return grace.grace_deadline
+    return deadline
+
+
 cockpit_read_reuse: ContextVar[bool] = ContextVar("cockpit_read_reuse", default=False)
 fresh_telemetry_reads: ContextVar[bool] = ContextVar("fresh_telemetry_reads", default=False)
 _retaining_port_source: ContextVar[bool] = ContextVar("retaining_port_source", default=False)
@@ -225,7 +257,7 @@ class ReadSnapshots:
     def read(self, key, compute):
         while True:
             now = self.clock()
-            caller_deadline = management_read_deadline.get()
+            caller_deadline = effective_read_deadline()
             with self.lock:
                 self._prune(now)
                 entry = self.entries.get(key)
@@ -318,7 +350,7 @@ def _seed_request_sources(caller: bytes) -> None:
     if cache is None:
         return
     tenant = selected_tenant.get()
-    caller_deadline = management_read_deadline.get()
+    caller_deadline = effective_read_deadline()
     now = cockpit_snapshots.clock()
     to_seed: list[tuple[Any, Any, Optional[float]]] = []
     with cockpit_snapshots.lock:
@@ -421,7 +453,7 @@ def remaining_management_read_budget(
     reserve_seconds: float = 0.0,
 ) -> Optional[float]:
     """Return remaining seconds before the active management_read_deadline, if any."""
-    deadline = management_read_deadline.get()
+    deadline = effective_read_deadline()
     if deadline is None:
         return default
     remaining = max(0.0, deadline - time.monotonic() - max(0.0, reserve_seconds))
@@ -522,7 +554,7 @@ def cached_owner_call(key: Any, fn: Any) -> Any:
     cache = request_read_cache.get()
     if cache is None:
         return fn()
-    caller_deadline = management_read_deadline.get()
+    caller_deadline = effective_read_deadline()
     cached = _get_reusable_cached_entry(cache, key, caller_deadline)
     if cached is not None:
         ok, val = cached
