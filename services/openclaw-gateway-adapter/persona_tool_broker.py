@@ -58,6 +58,7 @@ from integrations.openclaw.persona_agent_sync import (
     PERSONA_MEMORY_RECALL_TOOL,
     PERSONA_MENTAL_MODEL_READ_TOOL,
     PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+    PERSONA_PLUGIN_BROKERED_TOOLS,
     PERSONA_PROPOSAL_TOOL,
     PERSONA_RESEARCH_CHILD_ALLOWED_TOOLS,
     PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
@@ -2196,7 +2197,7 @@ def _validate_plugin_runtime(
 ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Fail-closed validation of host-authenticated plugin runtime metadata.
 
-    Only attests tools owned by `pantheon-persona-tools` (`PERSONA_BROKERED_TOOLS`);
+    Only attests tools owned by `pantheon-persona-tools` (`PERSONA_PLUGIN_BROKERED_TOOLS`);
     core/MCP/foreign entries are always ignored so they remain `unknown`.
     """
     if raw is None:
@@ -2249,7 +2250,7 @@ def _validate_plugin_runtime(
         if not isinstance(item, Mapping):
             continue
         name = str(item.get("name") or "").strip()
-        if not name or name not in PERSONA_BROKERED_TOOLS or name in verified_tools:
+        if not name or name not in PERSONA_PLUGIN_BROKERED_TOOLS or name in verified_tools:
             # Core/MCP/foreign tools are outside this plugin's authority and stay unknown.
             continue
         parameters = item.get("parameters")
@@ -6496,7 +6497,7 @@ class PersonaToolBroker:
         gw = gateway_entry if isinstance(gateway_entry, Mapping) else {}
         quota: Any = "unknown"
         if tool_name in (
-            *PERSONA_BROKERED_TOOLS,
+            *PERSONA_PLUGIN_BROKERED_TOOLS,
             PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
             PERSONA_QUANT_DIAGNOSTICS_TOOL,
             PERSONA_RESEARCH_BACKTEST_TOOL,
@@ -6772,7 +6773,7 @@ class PersonaToolBroker:
                     degraded_reasons.append("plugin_runtime_version_mismatch")
                 else:
                     for tool_name, gw_entry in list(gateway_tools.items()):
-                        if tool_name not in PERSONA_BROKERED_TOOLS:
+                        if tool_name not in PERSONA_PLUGIN_BROKERED_TOOLS:
                             continue
                         gw_source = str(gw_entry.get("source") or "").strip().lower()
                         gw_plugin_id = str(gw_entry.get("plugin_id") or "").strip()
