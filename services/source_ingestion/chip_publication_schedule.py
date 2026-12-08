@@ -389,6 +389,29 @@ def latest_published_chip_session(
     raise ValueError(f"no published chip session found for {resolved_id} within lookback window")
 
 
+def latest_closed_trading_session(
+    now: datetime,
+    *,
+    is_session_day: Callable[[date], bool] | None = None,
+    max_lookback_days: int = 20,
+) -> date:
+    """Latest Taiwan trading session whose 13:30 Taipei close is at or before ``now``.
+
+    Uses the governed calendar (``governed_chip_session_day``) unless ``is_session_day`` is given.
+    """
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    session_day = is_session_day or governed_chip_session_day
+    now_t = now.astimezone(TAIPEI_TZ)
+    cursor = now_t.date()
+    for _ in range(max_lookback_days):
+        if cursor.weekday() < 5 and session_day(cursor):
+            if now_t >= datetime(cursor.year, cursor.month, cursor.day, 13, 30, tzinfo=TAIPEI_TZ):
+                return cursor
+        cursor -= timedelta(days=1)
+    raise ValueError("no closed trading session found within lookback window")
+
+
 def governed_chip_session_day(day: date) -> bool:
     """Use the same governed Taiwan closures as bounded-refresh preflight/proof."""
     from .connectors.taiwan_official import governed_taiwan_calendar_evidence
@@ -748,13 +771,52 @@ def finmind_fundamental_publication_fresh(
         return False
     if deadline is None:
         return False
-    return source_timestamp.astimezone(TAIPEI_TZ).date() >= deadline
+    stamp = source_timestamp.astimezone(TAIPEI_TZ).date()
+    return stamp >= deadline and finmind_fundamental_stamp_is_statutory(dataset, stamp, now)
+
+
+def finmind_fundamental_stamp_is_statutory(dataset: str, stamp: date, now: datetime) -> bool:
+    """True when ``stamp`` equals the statutory deadline of a closed period (grace window included).
+
+    A stored period's source_timestamp is its statutory publication date, so a future stamp that
+    is not exactly such a deadline is not a real closed-period stamp.
+    """
+    from services.source_ingestion.feature_catalogue import statutory_available_date
+
+    today = now.astimezone(TAIPEI_TZ).date()
+    try:
+        ends = set(expected_finmind_fundamental_period_ends(dataset, today))
+        ends |= set(
+            expected_finmind_fundamental_period_ends(
+                dataset, today - timedelta(days=FINMIND_FUNDAMENTAL_PUBLICATION_GRACE_DAYS)
+            )
+        )
+    except ValueError:
+        return False
+    return stamp in {statutory_available_date(dataset, end) for end in ends}
+
+
+def finmind_fundamental_max_publication_date(dataset: str, now: datetime) -> date | None:
+    """Latest statutory timestamp date a stored period may carry at ``now``.
+
+    An early-published period is the newest *closed* period (its statutory deadline may still be
+    in the future); a period that has not closed yet is not acceptable. ``None`` when unresolved.
+    """
+    from services.source_ingestion.feature_catalogue import statutory_available_date
+
+    try:
+        latest_closed = max(expected_finmind_fundamental_period_ends(dataset, now.astimezone(TAIPEI_TZ).date()))
+    except ValueError:
+        return None
+    return statutory_available_date(dataset, latest_closed)
 
 
 __all__ = [
     "FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS",
     "FINMIND_FUNDAMENTAL_PUBLICATION_GRACE_DAYS",
     "finmind_fundamental_publication_fresh",
+    "finmind_fundamental_max_publication_date",
+    "finmind_fundamental_stamp_is_statutory",
     "CHIP_PUBLICATION_SCHEDULES",
     "ChipPublicationSchedule",
     "ChipPublicationVerdict",
@@ -767,6 +829,7 @@ __all__ = [
     "expected_finmind_fundamental_period_ends",
     "get_chip_publication_schedule",
     "latest_published_chip_session",
+    "latest_closed_trading_session",
 ]
 
 
