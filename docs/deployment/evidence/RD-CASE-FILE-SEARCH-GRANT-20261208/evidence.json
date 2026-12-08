@@ -1,0 +1,95 @@
+{
+  "task_id": "RD-CASE-FILE-SEARCH-GRANT-20261208",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "operator_decision": {
+    "date": "2026-12-08",
+    "source": "chat e181450a (Meeting Center case files), answer 同意",
+    "question": "研究需求案卷（case-file-rd-*）要不要也給研究資料授權？",
+    "scope": "dev only; same grant as CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207; nothing wider; staging/production and the evolution executor case file excluded"
+  },
+  "principal": {
+    "variable": "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
+    "subject": "pantheon-dev-research-case-file-search-reader",
+    "roles": [
+      "case_file_search_reader"
+    ],
+    "scope": "pantheon:dev-owner-read",
+    "access_scopes": [
+      "operator",
+      "research",
+      "public"
+    ],
+    "license_scopes": [
+      "internal",
+      "open",
+      "collector_public_web"
+    ],
+    "entitlements": [
+      "news-research",
+      "social-research",
+      "macro-research",
+      "paper-research",
+      "collector-research"
+    ],
+    "delivery": "file only, mounted to research-orchestrator-svc alone (docker-compose.yml: RESEARCH_CASE_FILE_SEARCH_READ_TOKEN_FILE; default PANTHEON_SEARCH_SERVICE_TOKEN(_FILE) stays unset)",
+    "signing": "existing dev issuer secret; no new signing secret; issue_environment still refuses every environment except dev/tenant-dev"
+  },
+  "role_justification": {
+    "why_new_role": "every existing Search read role is write-capable elsewhere (researcher is a memory write role; analyst writes Agora notes/signals; operator/admin/system are admin)",
+    "search": "case_file_search_reader added to _SEARCH_READ_ROLES only; absent from _SEARCH_ADMIN_ROLES",
+    "refused_by": "memory _MEMORY_WRITE_ROLES and every *_WRITE_ROLES list (guarded by test_research_case_file_principals_are_read_only_...), and by Search admin routes (HTTP-level test)"
+  },
+  "wiring": {
+    "research_demand": "services/research/research_demand.py ResearchDemandStore._attach_case_file -> Owners.from_env(token_keys={'search': 'RESEARCH_CASE_FILE_SEARCH_READ_TOKEN'})",
+    "evolution_executor": "unchanged; compose_member_case_file still uses Owners.from_env() and sends no Search credential (test_evolution_executor_case_file_still_sends_no_search_credential)",
+    "not_changed": [
+      "services/knowledge/case_file.py",
+      "Search license/entitlement policy code",
+      "problem register"
+    ]
+  },
+  "tests": {
+    "scripts/test_issue_dev_paper_principals.py + scripts/test_dev_paper_principal_renewal.py": "passed (135 with the Search grant file)",
+    "services/search/tests/test_case_file_collector_grant.py": "16 passed (hosted row shapes: news/social/collector+social/macro/paper, E2E test-origin excluded, exact citation read, both entitlements needed, zero without claims, external audience blocked, all 4 Search admin routes (refresh, source-completions, reload, materialize) return HTTP 403 and memory write route refuse the role)",
+    "services/research/test_research_demand_case_file_search.py": "3 passed",
+    "scripts/test_dev_acceptance_stage.py": "106 passed (new probe included; probe checked against real compose_cited_evidence rows: ref_kind knowledge_object/evidence_item, source_owner search, cited_as evidence:search_excerpt:*)",
+    "services/search/tests (excluding test_qdrant_backend.py, which fails to import here), services/knowledge/test_case_file.py, research demand tests": "passed",
+    "services/research/tests/test_retrieval_influence_case_file.py + services/research/alpha_replication/test_evolution_executor_case_file.py": "41 passed",
+    "combined run (principals, renewal, rd search, search grant, knowledge case_file, evolution, retrieval influence, acceptance stage)": "331 passed, 0 errors after the two superseded assertions were updated"
+  },
+  "changed_assertions": [
+    {
+      "file": "scripts/test_issue_dev_paper_principals.py",
+      "change": "CONSUMER_FILES tuple and the 'no search reader is issued' assertion replaced by assertions for the new read-only reader",
+      "justification": "operator decision 2026-12-08 replaces the earlier decision those assertions encoded; the read-only principle is kept and asserted"
+    },
+    {
+      "file": "services/search/tests/test_case_file_collector_grant.py",
+      "change": "test_issued_claims_are_exact_and_only_on_the_persona_search_principal also allows RESEARCH_CASE_FILE_SEARCH_READ_TOKEN to carry the two grant claims",
+      "justification": "same operator decision extends the identical grant to exactly this one additional principal; every other principal still must not carry them"
+    }
+  ],
+  "acceptance_probe": {
+    "path": "acceptance/probes/case-file-research-demand-evidence",
+    "owner_header": "acceptance-owner: RD-CASE-FILE-SEARCH-GRANT-20261208",
+    "read": "GET /bff/management/evidence?scope=cited (research_demand citations); never sends a Search query or writes a demand",
+    "exit_codes": "0 passed; 1 failed or invalid ACCEPTANCE_RD_CASE_FILE_AFTER; 77 skipped (no credentials, or no research demand citation after the cut-off)",
+    "cutoff": "2026-12-08T13:00:00Z (operator decision; rd case files returned 0 Search rows before it), override ACCEPTANCE_RD_CASE_FILE_AFTER"
+  },
+  "runtime_budget": "one new rotating credential file of about 1 KB on hosted dev, refreshed on the existing hourly cadence; no new job, table, queue or persistent writer; Search query volume unchanged (the same one query per demand case file)",
+  "evidence_hygiene": "claim names and values only; no token bytes, credential file contents or environment dumps",
+  "residual_findings": [
+    "hosted dev search-svc runs the default permissive auth mode: a network caller without a bearer can declare its own license_scopes/entitlements in access_context (same class as the register row about permissive default auth mode on runtime-manager)",
+    "the evolution executor case file in research-orchestrator-svc stays without Search credentials by decision"
+  ],
+  "hosted_acceptance": "pending: operator acceptance task after a dev release serving this change and SEARCH-HYBRID-SEMANTIC-HNSW-INDEX-SCAN-20261208; no hosted or VM access was used",
+  "superseded_assertions": {
+    "files": [
+      "services/research/alpha_replication/test_evolution_executor_case_file.py",
+      "services/research/tests/test_retrieval_influence_case_file.py"
+    ],
+    "change": "'RESEARCH_CASE_FILE_SEARCH_READ_TOKEN not in issued' became 'in issued'; justified by the 2026-12-08 operator decision (AC5/AC10). Mount behaviour assertions are unchanged: default Search credential stays unset and the evolution executor still sends no Search credential."
+  },
+  "review_fixes": "probe search_excerpt check matches real cited_evidence row shape; HTTP admin-route test covers all 4 routes; stale out_of_contract block removed; retrieval_influence fixture delenv for RESEARCH_CASE_FILE_SEARCH_READ_TOKEN(_FILE)"
+}

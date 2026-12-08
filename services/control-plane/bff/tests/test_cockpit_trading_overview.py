@@ -1554,3 +1554,56 @@ def test_cockpit_today_and_trading_pulse_propagate_hold_action_unchanged_schema(
     assert pulse_by_pid[CHENGCHUAN["persona_id"]]["latest_outcome"]["action"] == "hold"
     assert pulse_by_pid[CHENGCHUAN["persona_id"]]["latest_outcome"]["reason_code"] == "target_session_not_reconciled_by_expiry"
     assert pulse_by_pid[QINGHE["persona_id"]]["latest_outcome"]["action"] == "sell"
+
+
+def test_served_portfolio_book_and_cockpit_text_has_no_negative_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BFF-PORTFOLIO-BOOK-FLAT-EXPOSURE-20261208: no negative-zero money value in served JSON text."""
+    import re
+
+    neg_zero = re.compile(r'"(?:gross_exposure|grossExposure|leverage|unrealized_pnl|unrealizedPnl|pnl_today|pnlToday|cash|nav|totalCash|totalNav)":\s*-0\.0\b')
+    store = _build_hosted_dev_store()
+    client = _build_client(monkeypatch, store)
+    for path in ("/bff/management/portfolio-book", "/bff/management/cockpit"):
+        resp = client.get(path, headers=OPERATOR_HEADERS)
+        assert resp.status_code == 200
+        assert not neg_zero.search(resp.text), path
+    pb = client.get("/bff/management/portfolio-book", headers=OPERATOR_HEADERS).json()["data"]
+    for row in pb["persona_breakdown"]:
+        if row["nav"] is not None and row["cash"] is not None:
+            assert row["gross_exposure"] == round(row["nav"] - row["cash"], 6)
+
+
+def test_flat_cap_r90_1_books_serve_zero_exposure_through_both_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BFF-PORTFOLIO-BOOK-FLAT-EXPOSURE-20261208: cap-r90-1 flat rows via portfolio-book and cockpit."""
+    import re
+
+    flat = {
+        CHENGCHUAN["persona_id"]: (99411.2453125, 99411.245313),  # half-unit residue row
+        QINGHE["persona_id"]: (101905.277125, 101905.277125),
+        HENGYUE["persona_id"]: (116455.284196, 116455.284196),
+    }
+    for trader in TRADERS:
+        equity, cash = flat[trader["persona_id"]]
+        monkeypatch.setitem(trader, "pnl", equity - trader["initial_cash"])
+        monkeypatch.setitem(trader, "prior_pnl", equity - trader["initial_cash"])
+        monkeypatch.setitem(trader, "cash", cash)
+    bad = re.compile(r"-0\.0(?![\d])|-1e-06")
+    store = _build_hosted_dev_store()
+    client = _build_client(monkeypatch, store)
+
+    pb_resp = client.get("/bff/management/portfolio-book", headers=OPERATOR_HEADERS)
+    cockpit_resp = client.get("/bff/management/cockpit?view=overview", headers=OPERATOR_HEADERS)
+    assert pb_resp.status_code == 200 and cockpit_resp.status_code == 200
+    assert not bad.search(pb_resp.text)
+    assert not bad.search(cockpit_resp.text)
+
+    pb = pb_resp.json()["data"]
+    cap = cockpit_resp.json()["data"]["portfolio_book_summary"]
+    for summary in (pb, cap):
+        rows = {r["persona_id"]: r for r in summary["persona_breakdown"] if r.get("persona_id") in flat}
+        assert set(rows) == set(flat)
+        for pid, row in rows.items():
+            assert row["gross_exposure"] == 0.0, pid
+            assert row["nav"] == row["cash"], pid
+    for key in ("grossExposure", "leverage"):
+        assert pb[key] == 0.0
