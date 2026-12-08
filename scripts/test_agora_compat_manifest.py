@@ -1040,3 +1040,125 @@ def test_build_manifest_resolves_each_handoff_at_its_runtime_commit(
 
     assert (module.BACKEND_HANDOFF_PATH, backend_runtime) in seen
     assert (module.FRONTEND_HANDOFF_PATH, frontend_runtime) in seen
+
+
+def _rebind_frontend_tip(root: Path) -> str:
+    pair_commit = _git(root, "rev-parse", "HEAD")
+    handoff_path = _frontend_handoff_path(root)
+    newer = json.loads(handoff_path.read_text(encoding="utf-8"))
+    (root / "later-runtime.txt").write_text("later\n", encoding="utf-8")
+    _git(root, "add", "later-runtime.txt")
+    _git(root, "commit", "-m", "test: later runtime")
+    newer["frontend"]["runtime_commit"] = _git(root, "rev-parse", "HEAD")
+    newer["frontend"]["generated_types_sha256"] = "f" * 64
+    _write_json(handoff_path, newer)
+    _git(root, "add", str(handoff_path.relative_to(root)))
+    _git(root, "commit", "-m", "test: rebind frontend handoff on dev tip")
+    return pair_commit
+
+
+def test_write_and_gate_pass_when_frontend_root_is_left_on_newer_dev_tip(
+    tmp_path: Path,
+    frontend_repo: dict[str, object],
+) -> None:
+    root = frontend_repo["root"]
+    assert isinstance(root, Path)
+    pair_commit = _rebind_frontend_tip(root)
+    assert _git(root, "rev-parse", "HEAD") != pair_commit  # Root 47971359181 layout
+
+    output = tmp_path / "tip.json"
+    result = _run(*_write_args(root, output, pair_commit))
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads(output.read_text(encoding="utf-8"))
+    assert manifest["frontend"]["handoff_commit"] == frontend_repo["handoff_commit"]
+
+    gate = _gate(
+        output,
+        root,
+        backend_runtime_commit=_git(ROOT, "rev-parse", "HEAD"),
+        frontend_runtime_commit=pair_commit,
+    )
+    assert gate.returncode == 0, gate.stderr
+
+
+def test_working_tree_binding_pins_git_bytes_only_when_head_differs(
+    frontend_repo: dict[str, object],
+) -> None:
+    module = _load_module()
+    root = frontend_repo["root"]
+    assert isinstance(root, Path)
+    pair_commit = _rebind_frontend_tip(root)
+    handoff_sha = _sha256_git(root, pair_commit)
+    backend = json.loads(BACKEND_HANDOFF.read_text(encoding="utf-8"))
+    kwargs = {
+        "frontend_root": root,
+        "backend_handoff_sha": _sha256(BACKEND_HANDOFF),
+        "frontend_handoff_sha": handoff_sha,
+        "backend_handoff": backend,
+        "backend_runtime_commit": _git(ROOT, "rev-parse", "HEAD"),
+        "frontend_handoff_commit": pair_commit,
+    }
+    # HEAD (dev tip) != pinned runtime: git bytes at the pinned commit are used.
+    assert module.working_tree_binding_reasons(**kwargs, frontend_runtime_commit=pair_commit) == []
+    # No pin: the on-disk tip is hashed and mismatches.
+    assert "frontend-handoff-working-tree-hash-mismatch" in module.working_tree_binding_reasons(
+        **kwargs, frontend_runtime_commit=""
+    )
+    # HEAD == runtime_commit and a dirty working tree is still refused.
+    _git(root, "checkout", "-q", pair_commit)
+    _frontend_handoff_path(root).write_text("{}\n", encoding="utf-8")
+    assert "frontend-handoff-working-tree-hash-mismatch" in module.working_tree_binding_reasons(
+        **kwargs, frontend_runtime_commit=pair_commit
+    )
+
+
+def test_handoff_commit_at_pair_ignores_malformed_runtime_commit(
+    frontend_repo: dict[str, object],
+) -> None:
+    module = _load_module()
+    root = frontend_repo["root"]
+    assert isinstance(root, Path)
+    got = module.handoff_commit_at_pair(
+        root, "--bad", "refs/heads/dev", module.FRONTEND_HANDOFF_PATH
+    )
+    assert got == frontend_repo["handoff_commit"]
+
+
+def _sha256_git(root: Path, commit: str) -> str:
+    raw = subprocess.run(
+        ["git", "show", f"{commit}:docs/contracts/agora/frontend-generation-output.v1_13.json"],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout
+    return hashlib.sha256(raw).hexdigest()
+
+
+def test_backend_tip_newer_reads_git_bytes_at_pinned_runtime(tmp_path: Path) -> None:
+    module = _load_module()
+    repo = tmp_path / "backend"
+    repo.mkdir()
+    _git(repo, "init", "-b", "dev")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    rel = "docs/contracts/agora/x.json"
+    (repo / rel).parent.mkdir(parents=True)
+    (repo / rel).write_text("v1\n", encoding="utf-8")
+    _git(repo, "add", rel)
+    _git(repo, "commit", "-m", "v1")
+    pair = _git(repo, "rev-parse", "HEAD")
+    (repo / rel).write_text("v2\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "v2")
+    v1 = hashlib.sha256(b"v1\n").hexdigest()
+
+    # Tip is newer than the pair: pinned git bytes win over the disk file.
+    pin = module.pinned_runtime_commit(repo, pair, pair)
+    assert pin == pair
+    assert module.file_sha256_at(repo, pin, rel) == v1
+    # HEAD == runtime: disk is authoritative, so a dirty tree is visible.
+    head = _git(repo, "rev-parse", "HEAD")
+    assert module.pinned_runtime_commit(repo, head, head) == ""
+    (repo / rel).write_text("dirty\n", encoding="utf-8")
+    assert module.file_sha256_at(repo, "", rel) != hashlib.sha256(b"v2\n").hexdigest()
+    # A runtime that does not contain the handoff never pins.
+    assert module.pinned_runtime_commit(repo, pair, head) == ""

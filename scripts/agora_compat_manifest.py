@@ -156,7 +156,7 @@ def handoff_commit_at_pair(repo_root: Path, runtime_commit: str, dev_ref: str, r
     The dev ref is only a fallback when no deploy commit is given or it cannot
     be resolved, so the reachability checks report the real reason.
     """
-    if runtime_commit:
+    if runtime_commit and COMMIT_RE.fullmatch(runtime_commit):
         try:
             return latest_file_commit(repo_root, runtime_commit, rel_path)
         except ManifestError:
@@ -277,6 +277,34 @@ def _load_backend_generator(repo_root: Path | None = None) -> Any:
     return module
 
 
+def pinned_runtime_commit(root: Path, runtime_commit: str, handoff_commit: str = "") -> str:
+    """Runtime commit to read git bytes at, or "" to hash the working tree.
+
+    The working tree is authoritative only while it is checked out at the
+    commit the Root deploys; otherwise the pinned commit's bytes are read.
+    """
+    if not runtime_commit or not COMMIT_RE.fullmatch(runtime_commit):
+        return ""
+    # The runtime only pins the bytes when it contains the handoff it deploys.
+    if handoff_commit and (
+        not COMMIT_RE.fullmatch(handoff_commit)
+        or git_process(root, ["merge-base", "--is-ancestor", handoff_commit, runtime_commit]).returncode != 0
+    ):
+        return ""
+    head = git_output(root, ["rev-parse", "HEAD"])
+    return "" if head == runtime_commit else runtime_commit
+
+
+def file_sha256_at(root: Path, pinned: str, rel_path: str) -> str | None:
+    if pinned:
+        try:
+            return sha256_bytes(git_bytes(root, pinned, rel_path))
+        except ManifestError:
+            return None
+    path = root / rel_path
+    return sha256_file(path) if path.is_file() else None
+
+
 def working_tree_binding_reasons(
     *,
     frontend_root: Path,
@@ -284,9 +312,15 @@ def working_tree_binding_reasons(
     frontend_handoff_sha: str,
     backend_handoff: dict[str, Any],
     backend_root: Path | None = None,
+    backend_runtime_commit: str = "",
+    frontend_runtime_commit: str = "",
+    backend_handoff_commit: str = "",
+    frontend_handoff_commit: str = "",
 ) -> list[str]:
     reasons: list[str] = []
     b_root = backend_root or REPO_ROOT
+    b_pin = pinned_runtime_commit(b_root, backend_runtime_commit, backend_handoff_commit)
+    f_pin = pinned_runtime_commit(frontend_root, frontend_runtime_commit, frontend_handoff_commit)
     backend_contract = _mapping(backend_handoff, "contract")
     expected_contract_hashes = (
         (BUNDLE_PATH, _mapping(backend_contract, "bundle_index").get("sha256"), "backend-bundle"),
@@ -298,28 +332,25 @@ def working_tree_binding_reasons(
         ),
     )
     for rel_path, expected, label in expected_contract_hashes:
-        local_file = b_root / rel_path
-        if not local_file.is_file() or sha256_file(local_file) != expected:
+        if file_sha256_at(b_root, b_pin, rel_path) != expected:
             reasons.append(f"{label}-working-tree-hash-mismatch")
-    handoff_file = b_root / BACKEND_HANDOFF_PATH
-    if not handoff_file.is_file() or sha256_file(handoff_file) != backend_handoff_sha:
+    if file_sha256_at(b_root, b_pin, BACKEND_HANDOFF_PATH) != backend_handoff_sha:
         reasons.append("backend-handoff-working-tree-hash-mismatch")
     source_files = backend_handoff.get("source_files")
     if isinstance(source_files, list):
         for entry in source_files:
             if isinstance(entry, dict) and "path" in entry and "sha256" in entry:
                 try:
-                    local_file = b_root / entry["path"]
-                    if not local_file.is_file() or sha256_file(local_file) != entry["sha256"]:
+                    if file_sha256_at(b_root, b_pin, entry["path"]) != entry["sha256"]:
                         reasons.append("backend-source-file-working-tree-hash-mismatch")
                         break
                 except (ManifestError, Exception):
                     reasons.append("backend-source-file-working-tree-hash-mismatch")
                     break
-    frontend_handoff_path = frontend_root / FRONTEND_HANDOFF_PATH
-    if not frontend_handoff_path.is_file():
+    frontend_actual = file_sha256_at(frontend_root, f_pin, FRONTEND_HANDOFF_PATH)
+    if frontend_actual is None:
         reasons.append("frontend-handoff-working-tree-missing")
-    elif sha256_file(frontend_handoff_path) != frontend_handoff_sha:
+    elif frontend_actual != frontend_handoff_sha:
         reasons.append("frontend-handoff-working-tree-hash-mismatch")
     return reasons
 
@@ -550,6 +581,10 @@ def build_manifest(args: argparse.Namespace) -> dict[str, Any]:
             backend_handoff_sha=backend_handoff_sha,
             frontend_handoff_sha=frontend_handoff_sha,
             backend_handoff=backend_handoff,
+            backend_runtime_commit=args.backend_runtime_commit,
+            frontend_runtime_commit=args.frontend_runtime_commit,
+            backend_handoff_commit=backend_handoff_commit,
+            frontend_handoff_commit=frontend_handoff_commit,
         )
     )
     backend = _mapping(backend_handoff, "backend")
@@ -803,6 +838,14 @@ def validate_handoff_bindings(
         backend_handoff_sha=backend_sha,
         frontend_handoff_sha=frontend_sha,
         backend_handoff=backend_handoff,
+        backend_runtime_commit=str((manifest.get("backend") or {}).get("runtime_commit") or "")
+        if isinstance(manifest.get("backend"), dict)
+        else "",
+        frontend_runtime_commit=str((manifest.get("frontend") or {}).get("runtime_commit") or "")
+        if isinstance(manifest.get("frontend"), dict)
+        else "",
+        backend_handoff_commit=backend_commit,
+        frontend_handoff_commit=frontend_commit,
     ):
         issues.append(f"working tree validation failed: {reason}")
 
@@ -859,11 +902,27 @@ def validate_handoff_bindings(
 
 def validate_local_contract_hashes(manifest: dict[str, Any]) -> list[str]:
     backend = manifest.get("backend") if isinstance(manifest.get("backend"), dict) else {}
-    expected = {
-        "bundle_index_sha256": sha256_file(require_local_file(BUNDLE_PATH)),
-        "openapi_sha256": sha256_file(require_local_file(OPENAPI_PATH)),
-        "capability_manifest_sha256": sha256_file(require_local_file(CAPABILITY_PATH)),
-    }
+    source = manifest.get("source_handoffs") if isinstance(manifest.get("source_handoffs"), dict) else {}
+    backend_source = source.get("backend") if isinstance(source.get("backend"), dict) else {}
+    pin = pinned_runtime_commit(
+        REPO_ROOT,
+        str(backend.get("runtime_commit") or ""),
+        str(backend_source.get("commit") or ""),
+    )
+
+    def local_sha(rel_path: str) -> str:
+        if pin:
+            return sha256_bytes(git_bytes(REPO_ROOT, pin, rel_path))
+        return sha256_file(require_local_file(rel_path))
+
+    try:
+        expected = {
+            "bundle_index_sha256": local_sha(BUNDLE_PATH),
+            "openapi_sha256": local_sha(OPENAPI_PATH),
+            "capability_manifest_sha256": local_sha(CAPABILITY_PATH),
+        }
+    except ManifestError as exc:
+        return [str(exc)]
     return [
         f"backend.{key} does not match local exact bytes: expected {actual}, got {backend.get(key)}"
         for key, actual in expected.items()

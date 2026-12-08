@@ -107,3 +107,5 @@ manifest digest and backend/frontend Git commit/tree identities for the
 frontend release controller to consume before its hosted symlink switch.
 `verify --allow-pending` remains a repository-inspection path only; it is never
 used by the accepting deployment workflow.
+
+Pinned reads (follow-up): when a checkout's HEAD differs from the Root's runtime commit and that runtime contains the handoff commit, working-tree and local-contract hashes are verified against git bytes at the runtime commit; when HEAD equals the runtime commit the on-disk tree is still hashed, so a dirty tree is refused.
