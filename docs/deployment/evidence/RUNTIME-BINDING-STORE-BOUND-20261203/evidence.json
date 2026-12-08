@@ -156,8 +156,8 @@
   "existing_tests_changed": false,
   "ci_red_fix": {
     "failure": "Service suites (runtime): 4 telemetry retirement-ack tests (services/telemetry/test_runtime_summary_projection.py TestRetirementEventDeliveryThroughRealAuth) — ack write hit 'archived and immutable' and sweep ignored archived bindings.",
-    "fix": "Rotation holds back a terminal binding whose retirement telemetry is unacked while an emitter with a sender is attached; patch_metadata allows only retirement_telemetry_* keys on archived records (archive rewritten atomically with .bak); compaction preserves ack keys; emitter.pending() scans hot+archive.",
+    "fix": "Rotation holds back a terminal binding whose retirement telemetry is unacked while any retirement emitter is attached; patch_metadata allows only retirement_telemetry_* keys on archived records (archive rewritten with .bak); compaction preserves ack keys; service.py gives the emitter a hot+archive store view so the sweep acks archived retirements.",
     "tradeoff": "If telemetry is down, unacked retirements stay in the canonical file until acked (bounded by retired count; no data loss).",
-    "tests_changed": "none weakened; added test_unacked_retirement_stays_hot_and_ack_lands_in_archive"
+    "tests_changed": "none weakened; added test_unacked_retirement_stays_hot_and_ack_lands_in_archive; test_service_replace_and_replay_across_rotation now acks the retired source first (rotation intentionally waits for ack when an emitter is attached)."
   }
 }

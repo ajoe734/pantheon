@@ -702,6 +702,23 @@ class EvolutionRedeployRequest:
 # Service
 # ---------------------------------------------------------------------------
 
+class _TelemetryStoreView:
+    """Store view for the retirement sweep: hot plus archived bindings.
+
+    Archived records accept only ``retirement_telemetry_*`` metadata patches,
+    so the sweep can ack an archived retirement and never re-emit it.
+    """
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def list_all(self) -> List[Any]:
+        return self._store.list_all() + self._store.list_archived()
+
+    def patch_metadata(self, binding_id: str, patch: Dict[str, Any]) -> Any:
+        return self._store.patch_metadata(binding_id, patch)
+
+
 class RuntimeManagerService:
     """
     Deployable service layer for RuntimeBinding write operations.
@@ -742,7 +759,7 @@ class RuntimeManagerService:
         _sender = retirement_telemetry_sender or _env_sender
         self._retirement_emitter = RetirementTelemetryEmitter(
             _sender,
-            store=self._store,
+            store=_TelemetryStoreView(self._store),
             lock=self._control_lock,
         )
         self._store.add_retirement_observer(self._retirement_emitter)

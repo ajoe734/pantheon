@@ -264,6 +264,11 @@ def test_service_replace_and_replay_across_rotation(tmp_path):
     # Move the clock past the hot window; the next save rotates the retired source.
     later = datetime.now(timezone.utc) + timedelta(days=60)
     svc.store._now_fn = lambda: later
+    # An attached retirement emitter holds an unacked retirement hot; ack it.
+    svc.store.patch_metadata(
+        old.binding_id,
+        {"retirement_telemetry_event_id": "e", "retirement_telemetry_acked_at": "2026-12-08T00:00:00Z"},
+    )
     svc.store.patch_metadata(new_id, {"touch": 1})
     assert old.binding_id not in {b.binding_id for b in svc.store.list_all()}
     assert svc.get(old.binding_id).status == "retired"
@@ -302,8 +307,6 @@ def test_mid_move_canonical_write_failure_keeps_binding_in_a_file(tmp_path, monk
 
 
 class _FakeSenderObserver:
-    _sender = object()
-
     def __call__(self, binding):
         pass
 

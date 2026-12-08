@@ -385,9 +385,6 @@ class RuntimeBindingStore:
     def list_all(self) -> List[RuntimeBinding]:
         return list(self._bindings.values())
 
-    def list_terminal_incl_archived(self) -> List[RuntimeBinding]:
-        return list(self._bindings.values()) + list(self._archive.values())
-
     def list_archived(self) -> List[RuntimeBinding]:
         return list(self._archive.values())
 
@@ -710,10 +707,7 @@ class RuntimeBindingStore:
             if ts is not None and ts < cutoff:
                 # With a retirement-telemetry emitter attached, keep an
                 # unacknowledged retirement hot until the sweep acks it.
-                if any(
-                    getattr(o, "_sender", None) is not None
-                    for o in self._retirement_observers
-                ) and not (
+                if self._retirement_observers and not (
                     (b.metadata or {}).get("retirement_telemetry_acked_at")
                 ):
                     continue
