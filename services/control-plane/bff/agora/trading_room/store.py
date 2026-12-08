@@ -1017,7 +1017,7 @@ class PostgresTradingRoomStore(TradingRoomStore):
         self._init_library_state()
         self._codec.load(conn, self, None, with_library=True, with_receipts=True)
         for attr in self._LIBRARY_ATTRS:
-            if attr == "_lib_previews":
+            if attr in ("_lib_previews", "_lib_receipts"):
                 continue
             legacy = lib_payload.get(attr)
             if not legacy:

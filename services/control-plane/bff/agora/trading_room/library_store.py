@@ -408,7 +408,9 @@ class LibraryStoreMixin:
         total += sum(json_bytes(r) for r in self._lib_grants.values() if r.get("tenant_id") == tenant_id)
         total += sum(json_bytes(r) for r in self._lib_audit if r.get("tenant_id") == tenant_id)
         prefix = f"{tenant_id}|"
-        total += sum(json_bytes(r) for k, r in itertools.chain(self._lib_receipts.items(), () if self._library_only else self._idempotency_receipts.items()) if k.startswith(prefix))
+        merged_receipts = dict(self._idempotency_receipts) if not self._library_only else {}
+        merged_receipts.update(self._lib_receipts)
+        total += sum(json_bytes(r) for k, r in merged_receipts.items() if k.startswith(prefix))
         return total
 
     def tenant_release_count(self, tenant_id: str) -> int:
@@ -555,9 +557,9 @@ class LibraryStoreMixin:
         before = len(self._lib_audit)
         self._lib_audit = [a for a in self._lib_audit if str(a.get("expires_at") or "") > now]
         removed["audit"] = before - len(self._lib_audit)
-        before_r = len(self._lib_receipts) + len(self._idempotency_receipts)
+        before_r = len(set(self._lib_receipts) | set(self._idempotency_receipts))
         self._purge_expired_receipts(now)
-        removed["receipts"] = before_r - len(self._lib_receipts) - len(self._idempotency_receipts)
+        removed["receipts"] = before_r - len(set(self._lib_receipts) | set(self._idempotency_receipts))
         return removed
 
     def library_cleanup(self, *, now: str, tenant_id: Optional[str] = None, workspace_scope: bool = True) -> Dict[str, int]:

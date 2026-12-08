@@ -185,3 +185,30 @@ def test_legacy_jsonb_backfill_moves_library_receipts_and_libprev_into_normalize
     # an install preview created before cutover still applies after it
     ok = apply(make_app(again, Clock()), pv["previewId"], ws["etag"])
     assert ok.status_code == 200, ok.text
+
+
+def test_backfill_conflicting_legacy_library_receipt_fails_closed():
+    """A legacy library-v1 receipt that conflicts with a committed normalized receipt must abort the cutover."""
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    schema = _schema()
+    receipt = {"request_sha256": "a" * 64, "state": "completed", "response_status": 201, "response_etag": None,
+               "response_body": {"ok": True}, "created_at": "2026-06-22T10:00:00Z", "expires_at": "2099-01-01T00:00:00Z"}
+    key = "t1|u1|library.assets.create|u1|dup-key"
+    legacy_lib = {"_lib_receipts": {key: receipt}}
+    with psycopg.connect(_dsn()) as conn:
+        conn.execute(f'CREATE SCHEMA "{schema}"')
+        conn.execute(f'CREATE TABLE "{schema}".trading_room_store_state (state_id TEXT PRIMARY KEY, '
+                     "payload JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+        conn.execute(f'INSERT INTO "{schema}".trading_room_store_state (state_id, payload) VALUES '
+                     "('trading-room-v1', '{}'), ('library-v1', %s)", (Jsonb(legacy_lib),))
+    store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)  # first cutover commits the receipt
+    conflicting = dict(receipt, request_sha256="c" * 64)
+    with psycopg.connect(_dsn()) as conn:
+        conn.execute(f'INSERT INTO "{schema}".trading_room_store_state (state_id, payload) VALUES '
+                     "('library-v1', %s)", (Jsonb({"_lib_receipts": {key: conflicting}}),))
+    with pytest.raises(RuntimeError, match="backfill conflict"):
+        store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    row = _q(schema, "SELECT request_sha256 FROM {s}.trading_room_idempotency WHERE idempotency_key = %s", ("dup-key",))
+    assert row and row[0][0] == "a" * 64
