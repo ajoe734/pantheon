@@ -2,7 +2,7 @@
   "task_id": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208",
   "owner": "Antigravity",
   "reviewer": "Claude",
-  "base_commit": "9a8c0750491857ee43c8e599c934b04e47e0ac3a",
+  "base_commit": "7aff939024e337d488297a658ad6fc1be9c06b58",
   "spec_authority": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md",
   "acceptance": {
     "1_versioned_canonical_evaluator": {
@@ -32,24 +32,9 @@
   "verification": {
     "commands": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/tests/test_factor_series_contract_fixture.py services/registry/tests/test_strategy_artifact_bar_frequency.py services/registry/test_alpha_template.py services/control-plane/bff/agora/trading_data/test_factor_series.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_factor_rule.py services/registry/tests/test_factor_series_contract_fixture.py services/registry/tests/test_strategy_artifact_bar_frequency.py services/registry/test_alpha_template.py services/control-plane/bff/agora/trading_data/test_factor_series.py services/registry/test_candidate_pool.py services/registry/test_strategy_artifact.py services/research/tests/test_template_demand_search.py services/source_ingestion/tests/test_feature_catalogue.py",
         "exit_code": 0,
-        "result": "225 passed"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_candidate_pool.py services/registry/test_strategy_artifact.py",
-        "exit_code": 0,
-        "result": "120 passed"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py",
-        "exit_code": 0,
-        "result": "84 passed"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_feature_catalogue.py",
-        "exit_code": 0,
-        "result": "50 passed"
+        "result": "479 passed"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py -k factor",
@@ -65,16 +50,41 @@
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/deployment/test_inline_paper_execution_projection.py -k factor_rule",
         "exit_code": 0,
         "result": "2 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py",
+        "exit_code": 0,
+        "result": "69 passed (59 + 10)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_paper_scope_registry.py services/registry/test_owner_durability.py services/registry/test_sector_features.py services/registry/test_strategy_artifact_minimum_closes.py services/registry/test_registry_positives.py services/registry/test_lineage_read.py services/registry/test_regime_evaluate_memory_bound.py",
+        "exit_code": 0,
+        "result": "58 passed, 23 skipped"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifacts.py -k test_source_probe_qualifies_journal_over_old_bound_with_bounded_memory",
+        "exit_code": 0,
+        "result": "1 passed"
       }
     ],
-    "total_passed": 487,
+    "total_passed": 615,
     "total_failed": 0
+  },
+  "ci_return_diagnosis": {
+    "pr_number": 8645,
+    "prior_head": "25214157ec4e0c18c0fe999c8102e7173cee6337",
+    "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/48088049859/job/147553856308",
+    "failed_test": "scripts/test_dev_release_artifacts.py::test_source_probe_qualifies_journal_over_old_bound_with_bounded_memory",
+    "assertion": "assert 204936 < (200 * 1024)",
+    "root_cause": "Out-of-scope test instrumentation defect in scripts/test_dev_release_artifacts.py::_run_probe (L1497-1500): passing cwd=repo to subprocess.run disables Linux posix_spawn and uses fork()+chdir()+execve(), so resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss inherits the parent 2681-test pytest process RSS (~204 MiB on ubuntu-latest Python 3.12.16) rather than measuring the child probe's own memory. Locally confirmed a no-op python3 -c pass with cwd='.' reports child ru_maxrss == parent ru_maxrss (191620 KiB) after collecting the Persona Owner Contract suite; standalone test passes (1 passed) and services/registry/factor_rule.py occupies only ~91.6 KiB live memory.",
+    "branch_refresh": "Merged origin/dev (7aff939024e337d488297a658ad6fc1be9c06b58) cleanly and re-verified all 615 focused tests."
   },
   "runtime_budget": "Pure in-memory deterministic computation with no recurring jobs, emitters, caches, or persistent writers added.",
   "downstream_consumers": [
     "AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208"
   ],
   "residual_findings": [
-    "services/control-plane/bff/agora/trading_data/factor_series.py still invokes the backwards-compatible evaluate_factor_series tuple view, applies its legacy next-bar available_at check, and computes its own leading-null warmup heuristic; wiring evaluate_factor_series_detailed, require_pit_metadata=True, and per-point validity_reason into factor_series.py is explicitly owned by downstream task AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208."
+    "services/control-plane/bff/agora/trading_data/factor_series.py still invokes the backwards-compatible evaluate_factor_series tuple view, applies its legacy next-bar available_at check, and computes its own leading-null warmup heuristic; wiring evaluate_factor_series_detailed, require_pit_metadata=True, and per-point validity_reason into factor_series.py is explicitly owned by downstream task AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208.",
+    "Out-of-scope CI test defect in scripts/test_dev_release_artifacts.py::_run_probe (L1497-1538, introduced in DEV-SOURCE-JOURNAL-QUALIFY-STREAMING-R2-20261115): subprocess.run(..., cwd=repo) uses fork()+chdir()+execve() on Linux, causing resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss to inherit the parent pytest process's high-water RSS (~204 MiB across the 2681-test Persona Owner Contract collection) and intermittently/narrowly exceed the 200*1024 KiB bound (204936 KiB in run 48088049859). Fix belongs in a dev-artifact tooling task: measure RUSAGE_SELF inside the probe child (or drop cwd=repo to allow posix_spawn) instead of parent RUSAGE_CHILDREN."
   ]
 }
