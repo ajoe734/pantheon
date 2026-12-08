@@ -292,6 +292,8 @@ CONSUMER_FILES = {
         "EVOLUTION_REGISTRY_SERVICE_TOKEN",
         "EVOLUTION_PERSONA_SERVICE_TOKEN",
         "EVOLUTION_EXECUTE_PROPOSER_TOKEN",
+        # Existing Capital GET reader only; no scheduler proposer/gate credentials.
+        "AUTO_CONSUMER_CAPITAL_TOKEN",
     ),
     "evolution-daily-sweep-scheduler": (
         "AUTO_CONSUMER_PERSONA_TOKEN",
