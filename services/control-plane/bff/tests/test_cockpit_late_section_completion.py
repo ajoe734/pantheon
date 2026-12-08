@@ -68,7 +68,14 @@ def _slow_pulse(server, monkeypatch, delay=PULSE_SECONDS, owner_read_after=False
     return seen
 
 
+def _next_second():
+    """Cross into a new whole second so remembered values predate the next snapshot_at
+    (BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208)."""
+    time.sleep(1.0 - (time.time() % 1.0) + 0.02)
+
+
 def _cut_read(client, server, monkeypatch, headers=AUTH, **kw):
+    _next_second()
     hs._clear_all_caches(server)
     seen = _slow_pulse(server, monkeypatch, **kw)
     response = client.get(OVERVIEW, headers=headers)
@@ -103,6 +110,7 @@ def test_cut_sections_finish_after_response_and_reread_serves_all_four(calibrate
     stored = {k[3]: v[1]["last_known_at"] for k, v in msvc._COCKPIT_SECTION_LAST_GOOD.entries.items()}
     assert all(stored[name] for name in FOUR)
     # The re-read (cut again) serves all four from their stored values.
+    _next_second()
     hs._clear_all_caches(server)
     again = client.get(OVERVIEW, headers=AUTH).json()
     assert set(again["meta"]["last_good_sections"]) >= set(FOUR)

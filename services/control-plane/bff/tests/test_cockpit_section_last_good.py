@@ -50,7 +50,14 @@ def _slow_pulse(server, monkeypatch, delay=SLOW_PULSE_SECONDS):
     monkeypatch.setattr(server.cockpit_service, "get_trading_pulse", slow)
 
 
+def _next_second():
+    """Cross into a new whole second so remembered values predate the next snapshot_at
+    (BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208: a value newer than the snapshot is a completed value)."""
+    time.sleep(1.0 - (time.time() % 1.0) + 0.02)
+
+
 def _slow_read(client, server, monkeypatch, headers=AUTH):
+    _next_second()
     hs._clear_all_caches(server)
     _slow_pulse(server, monkeypatch)
     response = client.get(OVERVIEW, headers=headers)
@@ -100,6 +107,7 @@ def test_late_computation_is_stored_for_next_timed_out_read(calibrated_control_r
     ):
         time.sleep(0.05)
     hs._clear_all_caches(server)
+    _next_second()
     warm = client.get(OVERVIEW, headers=AUTH).json()
     assert warm["meta"]["surfaces"]["trading_pulse"]["staleness"]["served_from"] == "cache"
     assert "trading_pulse" in warm["meta"]["last_good_sections"]
