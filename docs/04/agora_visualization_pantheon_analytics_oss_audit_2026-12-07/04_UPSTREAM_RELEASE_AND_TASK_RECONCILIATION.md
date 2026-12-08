@@ -1,8 +1,9 @@
 # Research Addendum — Upstream Releases, OSS-A State & Adoption Decisions
 
-- Date: 2026-12-07
-- Current revision: 2.2 — execution alignment; original release observations retained
-- Delivery branch: docs/agora-architecture-consolidation-20261207
+- Original audit date: 2026-12-07
+- Correction date: 2026-12-08
+- Current revision: 2.3 — renderer convergence; original release observations retained
+- Original delivery branch: docs/agora-architecture-consolidation-20261207
 - Original audit branch: docs/oss-visualization-analytics-audit-20261207
 - Scope: official upstream release verification and read-only GitHub task/PR/evidence reconciliation
 - No package upgrades, worker changes, deployment, or task dispatch performed
@@ -11,7 +12,7 @@
 
 Release and task observations below are the recorded audit snapshot, not a fresh claim of latest package or hosted state. Revision 2.1 changes the adoption direction to match the approved product scope in the [SA](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md), [SD](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md) and [scope decision](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md). It does not change package pins or existing architectural ownership. Implementation must read back exact current locks and upstream compatibility before choosing the dependency tuple.
 
-Revision 2.2 adds [concrete entrypoint/retirement evidence](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) and [parallel work ownership](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md). Dependency manifests, lockfiles and release evidence have one designated writer in that plan; renderer/plugin workers submit exact requirements to the existing release/OSS-A owner. Remove a superseded direct dependency only after current consumers and supported pins are checked. This addendum creates no additional scheduler, task fleet or package-upgrade scope.
+Revision 2.3 adds [corrected entrypoint/retirement evidence](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) and [actual task/PR dependencies](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md). Dependency and release contributions are real task-owned PRs ordered with their consumers, not a patch handoff to an assumed integrator. Recharts migration/retirement and measured route/bundle cost follow [document 09](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md#6-renderer-convergence-and-investment-order). Remove a dependency only after all relevant consumers and supported pins are checked. This addendum creates no second scheduler, task fleet or unrelated package-upgrade scope.
 
 ### 1.1 Verified upstream release state as of 2026-12-07
 
@@ -97,14 +98,14 @@ Source of truth for this reconciliation:
 
 ### 3.1 Visualization
 
-1. Keep ECharts 6.1.0 and Recharts 2.15.4 as the existing renderers.
+1. The audit snapshot contains ECharts 6.1.0 and Recharts 2.15.4. Retain working readers during migration, converge the Agora general-chart path on ECharts and retire its Recharts path after parity; other frontend callers must be handled before global dependency removal. These recorded versions are not a newly verified latest-version recommendation.
 2. Integrate Vega-Lite as a required declarative adapter in the existing Agora ChartSpecRenderer. The recorded candidate is 6.5.0; implementation selects and locks a compatible Vega-Lite/Vega/interpreter tuple with regression evidence. Integration is not conditional on ECharts failing a requirement. The SD defines allowed composition, interaction, expression compilation, data loading and CSP behavior; user-authored arbitrary execution and remote data loading are not supported.
 3. Benchmark ECharts Custom Series for:
    - accumulation / flow heatmap;
    - volume profile or custom financial range visualization.
 4. Only evaluate Lightweight Charts 5.3.0 if benchmark evidence shows ECharts fails agreed finance-chart latency, pane, interaction or rendering targets.
 5. Do not add Plotly.js merely because Python vectorbt uses Plotly for plotting extras; that does not establish a browser-side Agora requirement.
-6. Keep Recharts 3.11.3 as a recorded major migration candidate, not an immediate update.
+6. Recharts 3.11.3 is a historical release observation only. This plan creates no new Agora major-upgrade lane; Agora converges on ECharts and retires its Recharts path.
 7. Implement Widget Plugin Runtime through existing A3/D1 and Workspace owners, with reviewed shipped module pins, host lifecycle and resource cleanup. Extend the existing OSS-A frontend inventory handoff to cover its dependency/release manifest.
 8. Deliver Widget / Workspace Template Library with personal/private collection, search, publication/sharing, install/reuse, export/import and exact version pins. These product flows do not require commercial marketplace billing. Payments, commissions, settlement and paid billing/subscriptions remain deferred.
 
@@ -138,7 +139,7 @@ A solver dry-run is only dependency-resolution evidence. A package import is onl
 - Weekly OSS inventory and Dependabot reachability: existing PERSONA-TOOL-OSS-A-20261201.
 - Active Research Numba 0.68.1 candidate: existing RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202.
 - Existing vectorbt/statsmodels/QuantLib/Qlib adapters: extend their owning work; do not create replacement engines.
-- Agora Dynamic UI / ChartSpec / Widget Registry: extend existing implementation and D1 pipeline; do not rebuild a second dashboard/plugin framework.
+- Agora Dynamic UI / ChartSpec / Widget Registry: extend existing implementations and implement missing D1-specific stages through existing PR/CI/release mechanisms; retain one dashboard/plugin host.
 
 Any further task must be reconciled with canonical TaskStore and current worker/PR state before dispatch.
 

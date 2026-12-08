@@ -1,7 +1,7 @@
 # Architecture Deep Review — Pantheon × Agora × OpenClaw
 
-- Revision: 2.2 — pinned findings, concrete consolidation and parallel execution
-- Date: 2026-12-07
+- Revision: 2.3 — historical findings with corrected current-source interpretation
+- Date: 2026-12-08
 - Review baselines: Pantheon 29f8b9161e163bf97c978645ef150d42a787be9e; execute-plans 3a082b207e9fdb615501d25099a1f3c6036f8f85
 - Focus: ownership, reuse, call paths, domain authority and maintainability; security is a constraint, not the main review axis
 
@@ -11,19 +11,21 @@ The repositories already contain the main building blocks:
 - Agora frontend Widget Registry, ChartSpec renderer, Trading Room composition and Dynamic UI foundations.
 - Pantheon WidgetSpec / ChartSpec / DashboardRecipe contracts, Agora BFF/Servant operations, Factor Rule parser/evaluator, Research Worker and StrategyArtifact conversion.
 - Pantheon Persona-to-OpenClaw synchronization, OODA runtime and tool broker.
-- A3 Registry/schema checksum rule, D1 Widget proposal/review/release lifecycle and Dynamic UI proposal/revision/version/rollback lifecycle.
+- A3 Registry/schema checksum rule and Dynamic UI proposal/revision/version/rollback lifecycle, plus the D1 proposal/review/release governance design whose executable stages remain incomplete.
 
 The primary issue is incomplete convergence. Revision 2.1 also corrects the earlier scope conclusion: existing architecture is a reason to extend its owners, not to defer the approved Vega-Lite adapter, Widget Plugin Runtime or Widget / Workspace Template Library. These three capabilities are required deliverables; their implementation is not established by this source review.
 
-The most important code-level gap is that Agora workspace data selection still uses a Widget-type switch while canonical WidgetSpec already declares source/query semantics. Registry metadata and runtime data resolution have not fully converged.
+The original audit found a Widget-type switch despite canonical source/query semantics. That switch is now removed in the current pinned source; the replacement resolver still lacks complete source/query/cache identity and provider wiring. Registry metadata and runtime data resolution have not fully converged.
 
 The second gap is that Factor Rule is canonical for calculations, but the inspected scalar/strategy-oriented interfaces do not establish a chart-ready bounded time-series read contract. This is a narrow extension of the existing calculation owner, not a new Indicator Engine.
 
 The third gap is that Workspace Proposal Generator has a reusable view_factory seam, but reviewed implementation remains specialized around Winner Branch views. Generalize this seam instead of creating a Workspace Compiler service.
 
-The required extension work then closes three product gaps: a versioned Vega rendering adapter, a real reviewed/pinned Plugin Runtime behind the existing D1 process, and Library collection/publication/installation flows over canonical Widget/recipe revisions. The source distinction between designed and implemented remains important; it no longer changes the approved scope. The [scope decision / Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md) records lifecycle and acceptance details.
+The required extension work closes three product gaps: a versioned Vega adapter, a reviewed/pinned Plugin Runtime with the missing D1 executable stages, and Library collection/publication/installation over canonical revisions and normalized persistence. D1 governance does not imply an existing release implementation. The [scope decision / Library contract](./06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md) records lifecycle and acceptance details.
 
-The v2.2 [entrypoint and retirement map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) adds concrete route/client/store symbols at Pantheon `975f608ca37c5a72c99acb49f2562cae2f25327d`, retaining the reviewed frontend baseline. It verifies two independent ChartSpec types (`payload`/`params` drift), fabricated candidate defaults in the data switch and missing proof of atomic workspace/version writes and replayable idempotency. These are explicit SD/consolidation obligations, not claims of product fixes in this documentation change.
+The historical v2.2 entrypoint map inspected Pantheon `975f608ca37c5a72c99acb49f2562cae2f25327d` and the original frontend baseline. It found duplicate ChartSpec V1 types, fabricated switch defaults and missing atomic-write evidence. The current [entrypoint map](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md) explicitly records subsequent type/switch deletion and CAS/receipt code, while separating remaining contract/storage defects from completed source work.
+
+**Current-source correction:** the body below records the original audit, not an unchanged description of current dev. At the 2026-12-08 snapshots in [document 09](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md), the frontend has removed the old switch and duplicate hand-written V1 type; the backend has atomic Workspace mutation/CAS/receipt code. Remaining defects include incomplete source/query identity, incorrect frozen Factor time/invalid-value semantics, Library persistence diverging from its normalized-table freeze, missing D1 executable stages and incompatible task handoff assumptions. Document 07 now distinguishes those states explicitly.
 
 ## 2. Exact baselines and evidence limits
 
@@ -114,24 +116,24 @@ The shared Registry release/checksum spans the browser projection, backend valid
 - **KEEP:** Dynamic UI lifecycle, A3 Registry/WidgetSpec/ChartSpec, Agora ChartSpecRenderer, existing BFF owner operations, Factor Rule, StrategyArtifact, Research Workers, Agora Servant, Pantheon Persona, OpenClaw integration, D1 lifecycle.
 - **EXTEND:** Agora in-app data resolver; Workspace Proposal view_factory; Factor Rule chart-series read; Registry release/checksum synchronization; versioned canonical schemas and existing render host.
 - **IMPLEMENT — required:** Vega-Lite adapter; reviewed/pinned Widget Plugin Runtime; Widget / Workspace Template Library including private collection, search, publication/sharing, install/reuse, export/import, version pins and explicit upgrades/rollback.
-- **CONSOLIDATE:** frontend Registry snapshot into generated/pinned projection; Widget type switch into existing WidgetSpec source/query resolution.
+- **CONSOLIDATE:** generated Registry projection and current resolver around exact release/source/query identity; preserve the switch/type deletion already present in current source.
 - **REMOVE from target design:** new WidgetDataBinding authority; Workspace Compiler service; Indicator DSL/evaluator; generic Capability Manager; new Persona runtime; OpenClaw/MCP hop for ordinary chart refresh.
 - **DEFER:** commercial payments, commissions, settlement and paid billing/subscriptions. Non-commercial discovery, publishing, sharing and installation are in scope.
 - **OUTSIDE THIS CHANGE:** unrequested research/data dependency upgrades remain with their existing owners and compatibility process.
 - **NEW (narrow):** chart-ready bounded Factor Rule time-series read operation in existing calculation owner. Not a new service.
 
-`REMOVE from target design` rejects a proposed architecture; it does not establish that any matching source file exists. Actual retirement uses document 07's path/symbol/caller ledger and Roadmap §4: migrate callers, verify behavior and remove superseded code/registrations/dependencies before the owning feature closes. Preserve supported ECharts/Recharts paths, schema readers, installed pins and the consumed Registry projection. Neither “cleanup later” nor an error fallback to the old implementation satisfies consolidation.
+`REMOVE from target design` rejects a proposed architecture; it does not establish that a matching source file exists. Actual retirement uses document 07 and Roadmap §4: migrate callers, verify behavior and remove superseded paths before the owning feature closes. Preserve ECharts, supported schema readers, installed pins and the Registry projection. Recharts remains only during its bounded caller migration; an active fallback to the retired path does not satisfy consolidation.
 
 ## 7. Clean implementation sequence
 
-The numbered list below groups obligations, not a global serial schedule. [Document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) defines parallel contract streams, independently runnable modules and one writer for each shared file. Freeze each consumed boundary under [SD §14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md#14-sd-completion-and-canonical-operation-contract), then integrate ready slices with their own retirement evidence.
+The numbered list below groups obligations, not a global serial schedule. [Document 08](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md) now uses actual task-owned PRs, prerequisite extension seams and thin wiring/retirement tasks with `depends_on`. Its source-writer order replaces the prior abstract shared-file writer/patch-request assumption. The corrected freezes and [document 09](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md) take precedence over obsolete implementation assumptions in the historical inventory.
 
 1. Registry/data-owner inventory: map active Widget to Registry entry, WidgetSpec, renderer, source/query and existing owner operation.
 2. Registry release sync: pin/generate frontend projection and align backend/OpenClaw validators to same version/checksum.
-3. Widget resolver: reuse the existing resolution responsibility, migrate legitimate switch behavior, remove fabricated defaults and delete the superseded dispatch after parity within the same package.
+3. Widget resolver: preserve the completed switch deletion; fix source/query V2, exact Registry identity, source entitlement, provider wiring and cache isolation in the current resolver.
 4. Workspace factory: extract strategy-specific views from Winner Branch into templates behind existing view_factory.
 5. Factor series: add chart-ready read to existing Factor Rule owner; UI compiles to factor_rule_v1; preserve research artifact flow.
-6. Required Vega integration: release compatible ChartSpec/schema extensions and render composed/interactive views through the existing Agora entry point. Keep ECharts/Recharts routing for existing views.
+6. Required Vega integration: release compatible versioned contracts and render composed views through the same entry point; migrate Agora Recharts to ECharts with parity, retaining legacy routing only until the explicit cutover.
 7. Required Plugin Runtime: implement reviewed, pinned module loading and host lifecycle/data/event/cleanup/revocation contracts through A3/D1 and Workspace.
 8. Required Library: implement private save/collection, publish/share/search/install/import and exact version update/rollback using the existing proposal/revision flow.
 9. Cross-capability acceptance: validate a saved Vega Widget and a reviewed plugin through Library install/upgrade/revoke journeys, including recipient entitlements, compatibility and bounded resource cleanup. All three are completion requirements; dependency order is not scope deferral.
@@ -153,6 +155,10 @@ The numbered list below groups obligations, not a global serial schedule. [Docum
 13. Calling conceptual interfaces a completed SD while types, route/storage names, concurrency or errors remain undecided for their consumers.
 14. Giving several agents write ownership of the same registry, host, service/store, generated types or lockfile, or creating a second entry point to avoid integration conflicts.
 15. Reporting feature completion while superseded code, writer, route registration or failure fallback remains active without a bounded compatibility reason.
+16. Treating one domain authority as one class or global JSONB collection; normalization and independent Repository modules in the same BFF do not create a second business authority.
+17. Calling a D1 design diagram an implemented release pipeline, or treating schema fixtures as proof of artifact activation/revocation.
+18. Freezing tail-index alignment, undefined numerical zeros or global-cutoff-only checks as valid chart-series/PIT semantics.
+19. Treating a merged consumer PR that inferred an unavailable contract as evidence that the dependency has been satisfied.
 
 ## 9. Pinned source links
 

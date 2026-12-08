@@ -1,39 +1,110 @@
 {
   "task_id": "AGORA-VIZ-ARCH-V23-DOCS-20261208",
   "revision": "2.3",
+  "corrected_on": "2026-12-08",
   "delivery_mode": "documentation_only",
   "supersedes_docs_revision": "2.2",
-  "pantheon_base_sha": "ead9b7c60",
-  "execute_plans_base_sha": "03484ef46",
-  "scope": "documentation_only",
+  "pantheon_base_sha": "ead9b7c60d5dfb4e74f9da9c4d588132a4a8914e",
+  "execute_plans_base_sha": "03484ef46bdfeb953468ab39fce39f811b631ee6",
+  "upstream_integration_base_sha": "cf6dc0b4c551c670c5dbb1cdee6be9041024c800",
+  "previous_pr_head": "e513f1e60f36bb0b73669130d7e1bfe8c1cb765f",
+  "additional_source_reconciliation": {
+    "problem_register_sha": "aa5c7f269703ae675ad5ba89278e9f2ddf9410b3",
+    "existing_plugin_pr": "https://github.com/ajoe734/execute-plans/pull/1202",
+    "existing_plugin_pr_head": "ab38c675e422a9f2f695695a45510a21e3252895",
+    "existing_plugin_task": "AGORA-VIZ-WP7-PLUGIN-RUNTIME-20261207",
+    "v23_follow_through_reference": "AGORA-VIZ-WP7-V23-D1-WIRING-20261208",
+    "taskstore_read_or_changed": false
+  },
+  "scope": {
+    "pack_markdown_files": 16,
+    "original_d1_markdown_files": 1,
+    "evidence_json_files": 1,
+    "total_files": 18,
+    "product_code_or_schema_artifacts_changed": false,
+    "runtime_or_database_changed": false
+  },
   "validation": {
-    "markdown_files_checked": 15,
-    "relative_links_checked": 114,
-    "errors": 0,
-    "freezes_linked": [
-      "SD_FREEZE_SCHEMA_REGISTRY.md",
-      "SD_FREEZE_DATA_FACTOR.md",
-      "SD_FREEZE_LIBRARY_PERSISTENCE.md",
-      "SD_FREEZE_VEGA_LITE.md",
-      "SD_FREEZE_PLUGIN_RUNTIME.md"
-    ]
+    "markdown_files_checked": 17,
+    "pack_markdown_files": 16,
+    "relative_links_checked": 149,
+    "relative_anchors_checked": 10,
+    "json_blocks_checked": 4,
+    "git_diff_check": true,
+    "errors": []
+  },
+  "fixture_verification": {
+    "method": "Independent Python canonical JSON/digest recomputation and timestamp-keyed join; document fixtures only, not product runtime tests.",
+    "library_fixture_c": {
+      "registry_checksum": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+      "registry_hash_input": "Exact services/control-plane/specs/agora/widget_registry.v1.json bytes at the pinned Pantheon source.",
+      "content_sha256": "a972930f88d29f9ae2d3aa0fd21ba261e8975217e5ebb015f1d6e48bd10f0f9b",
+      "content_canonical_bytes": 1067,
+      "package_sha256": "0aca498dd2820e7a86d6504e77b2a1e7e1c0c16e8c172dd6b2daf5a446abee88",
+      "package_unsigned_canonical_bytes": 2628,
+      "package_full_canonical_bytes": 2712,
+      "result": "pass"
+    },
+    "factor_f6_target": {
+      "axis": [
+        "t1",
+        "t2",
+        "t3",
+        "t4"
+      ],
+      "a": [
+        10,
+        20,
+        30,
+        40
+      ],
+      "b_timestamps": [
+        "t1",
+        "t3",
+        "t4"
+      ],
+      "b_values": [
+        1,
+        3,
+        4
+      ],
+      "expected_and_computed": [
+        11,
+        null,
+        33,
+        44
+      ],
+      "result": "pass",
+      "current_evaluator_pass_not_asserted": true
+    }
+  },
+  "review_and_acceptance": {
+    "editorial_review": "Three delegated domain reviews and root cross-document reconciliation; not canonical independent approval.",
+    "previous_canonical_review_applies_only_to": "e513f1e60f36bb0b73669130d7e1bfe8c1cb765f",
+    "fresh_exact_head_canonical_review_required": true,
+    "runtime_tests_executed_for_this_docs_change": false,
+    "hosted_acceptance_executed": false,
+    "canonical_task_state_changed": false,
+    "implementation_status": "Target contracts and implementation/retirement dependencies are documented; source implementation, migration, CI/build and hosted evidence remain required."
   },
   "file_sha256": {
-    "00_INDEX.md": "845869edd830b415bb74802441acb49c60fd9367a752c3fc0dd9f0fe060a743f",
-    "01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md": "97cc6901b796883e1dae07ccc193fd727a8af1c3ecce5679f4e1431c9c260a25",
-    "02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md": "4eb392e6fd1580e02a242da581b9dd71fcde3c45cd22783429a26d6dc3435c5b",
-    "03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md": "cd50b0bf72553ad8f70f0500268038abbf2bc81c1bbe78611802b13eb5b97505",
-    "04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md": "63e6bca53c612592d9094f3bc42fcaac930008f1ddadaf7af503d4b727ea9893",
-    "05_ARCHITECTURE_DEEP_RESEARCH.md": "2be6b036a77dae9617021c1de99866aea8ddacd418e491369eb042f190d8bc77",
-    "06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md": "4a5d55f263b0571a7a4f413e5e20125ca70ca79c0d1eab1fe403d5a5729adee8",
-    "07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md": "ff2b770778bffa21d8e1c4f1316315cf0d6bda128db7711ee6c013d2cd9d7daf",
-    "08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md": "de6df5cd0a60aa428f1b24620324f3e5c0c7aff08d10dd58b376b198836dd9ce",
-    "README.md": "1dec1d4040174592a3f3a8163f43795121fc7d575c952f13a9d9960d8b6af121",
-    "SD_FREEZE_DATA_FACTOR.md": "111055d5de8f3cd32b16a639d273fd88e4ce7333fd6e0c1f1c75db18b4b3dd05",
-    "SD_FREEZE_LIBRARY_PERSISTENCE.md": "7400dc7cd296922a4d8e23325d74ecd9110dd47ab17d87ca49989253511b5b26",
-    "SD_FREEZE_PLUGIN_RUNTIME.md": "d75f6b1106740f3462511673621ee477144ff48845bb6f4313cd55bc8d7bb663",
-    "SD_FREEZE_SCHEMA_REGISTRY.md": "32a4cc784c03bb80298b8abbe65445ef69bfac7765b53a62062c56f35dd0f039",
-    "SD_FREEZE_VEGA_LITE.md": "f20f0ef090d51c058c28e61a8315bf86ab73dd63279238e04eb33e4446b1e614"
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/00_INDEX.md": "8bbab6366870fcae563088e354884d03bbb482c70865462f93126c905ed2ce81",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md": "52c019f14607f5c6e8d7f814452a5ee37050f7de1ffbd6736e6ae7dec731f21e",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md": "01696f85ee0302241efd47568c6fc8d851bc7c70c48fcd01d9f08aadd706788f",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md": "fecdcc86a8bebb12e49f6c4bb38f85a8bd39e9004922b147a2e94a0f0d920d46",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md": "3fe6348d6a413fe392d91afec544d2cb99f125c4da81543fe11029dae2f3c8de",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/05_ARCHITECTURE_DEEP_RESEARCH.md": "2cf9b98a733bac549b9bd92ed2cccbd7f5915ef6e8e85178c6930938e316dee1",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/06_SCOPE_DECISION_AND_LIBRARY_CONTRACT.md": "2fb900635c8c73e2290d6057a00d22452e5e52fa49179851037c512ecf0b09b5",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md": "e61c4dfcc530e8250b10c40cdd96c9e3602b7e11599ca4da371f9946b32b0cd2",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md": "25950916620b9c3f27435ca487be912ff8e76b79fbcc8ff53311b3efe1bb3f50",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md": "1f97ba5b39e236e7c971666725c41196f5036cc4733c0ceed38d48c28f320eec",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/README.md": "fc29da630902da3f62dd368eb59995ef16c7abcee927bbea7b40990424a8aeba",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_DATA_FACTOR.md": "88b14abe2fb3ac1a2049bc8be4ccd0cb0b8a38016847d80e21cf75a7cd5b7a29",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_LIBRARY_PERSISTENCE.md": "6d6025791cdf4f05791b050b4f284cd6d7410dc8b35b84a75d9d61050c9c26d4",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_PLUGIN_RUNTIME.md": "5487854f102f516a47bfb8229f5ced8c0740cb2610072732a23d0c6bce7c31c5",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_SCHEMA_REGISTRY.md": "3cfbdf8b3a4a93aba9297396eb6a9f2b243f6918a0654d727d0195fad16cfe9d",
+    "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_VEGA_LITE.md": "8ee99fba60e26a5bfe73f6f2e89519b449207dc374ee18f5e7e4fd1621e62f1a",
+    "docs/04/pantheon_agora_cross_repo_2026-06-20/design-closure/D1_custom_widget_plugin_pipeline.md": "9a05cc794cfeba19b14f3d367fb0b72e94b4761446b7a6dcce1b5e009cec35a1"
   },
-  "delivery_state_note": "Documentation update only; product implementation (P0-1..P0-5, WP-5, WP-7, WP-8 FE) and hosted acceptance remain separate."
+  "hash_scope_note": "Repository-relative Markdown files. This evidence JSON does not hash itself; the Git tree/commit binds its exact bytes."
 }

@@ -1,203 +1,242 @@
-# SD Freeze: WidgetSpec 2.1, ChartSpec 2.0 and widget_registry.v2
+# SD Freeze: canonical schemas, Registry pins and versioned consumer migration
 
-- Task: AGORA-VIZ-SD-SCHEMA-REGISTRY-20261207 (WP-0 / WP-2), reconciled in `AGORA-VIZ-ARCH-V23-DOCS-20261208` (v2.3)
-- Date: 2026-12-08
-- Contract label (SD §14.1): **SPECIFIED (v2.3 reconciled)** — schema, Registry, generation-path and compatibility choices below are fixed; BE (#8561) and FE (#1200) landed the initial v3_1/v2 contracts, while remaining v2.3 closures (`bundle_index.v1_15.json`, `factor_series` Registry entry, `widget_registry.py` R6 singleton retirement, and Alias A removal) are assigned to `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` and `AGORA-VIZ-P0-FACTOR-HARDENING-20261208`.
-- Parents: [SD §8/§14](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), [07 entry points](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md), [08 WP-0/WP-2 card](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md)
+- Owning task chain: `AGORA-VIZ-SD-SCHEMA-REGISTRY-20261207` / WP-0 / WP-2. This is a historical ownership reference, not evidence of a live task state or a newly dispatched task.
+- Original freeze: 2026-12-07. Correction revision: **2.3**, 2026-12-08.
+- Contract label: **SPECIFIED**. The correction defines implementation and migration requirements; it does not claim that the new versions, integration or hosted acceptance already exist.
+- Parents: [SD](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md), [entry points](./07_EXISTING_ENTRYPOINTS_AND_RETIREMENT.md), [task/PR dependencies](./08_AGENT_WORK_PACKAGES_AND_DEPENDENCIES.md), [correction decisions](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md).
+- Related authorities: [Data/Factor freeze](./SD_FREEZE_DATA_FACTOR.md) owns query/evaluator semantics; [Library freeze](./SD_FREEZE_LIBRARY_PERSISTENCE.md) owns persistence, package and transaction semantics; [Vega freeze](./SD_FREEZE_VEGA_LITE.md) owns the bounded adapter; [Plugin freeze](./SD_FREEZE_PLUGIN_RUNTIME.md) owns reviewed artifact/host/status behavior. Their Registry pins and schema references must use this contract.
 
-## 1. Source reconciliation (doc 07 vs live dev)
+## 1. Provenance and current source reconciliation
 
-| Repo | Doc 07 evidence SHA | Live dev SHA inspected | Result |
-|---|---|---|---|
-| `ajoe734/pantheon` | `975f608ca` | `d541fac0b7c7268667c5cff8138fa8fa42e3a6f9` (this task's base) | All doc 07 Pantheon paths exist at the live SHA; see blob table |
-| `ajoe734/execute-plans` | `3a082b207` | `d6c109ad29975d64d5227759f92c26c6888ddc14` (origin/dev, local clone ref; fetch was blocked by a read-only `.git`, so this is the last locally known dev ref) | FE paths and symbols below re-read at this SHA |
+The original freeze inspected Pantheon `d541fac0b7c7268667c5cff8138fa8fa42e3a6f9` and execute-plans `d6c109ad29975d64d5227759f92c26c6888ddc14`. The latter was the then locally known dev ref; the original worker reported a read-only `.git` and did not claim a fresh fetch. The original document-07 baselines were `975f608ca` and `3a082b207`, respectively. These identities remain historical provenance, not the current implementation baseline.
 
-Pantheon blobs at `d541fac0b`:
+Original Pantheon blob evidence at `d541fac0b`:
 
 | Path | Blob |
 |---|---|
-| `services/control-plane/specs/agora/widget_registry.v1.json` (42 entries) | `7a31dde1cb6df3e3040d8c6e31a38c83f982afe6` — **equal** to doc 07 value and to the FE snapshot |
+| `services/control-plane/specs/agora/widget_registry.v1.json` | `7a31dde1cb6df3e3040d8c6e31a38c83f982afe6` — identical to the original FE projection |
 | `services/control-plane/specs/agora/v2/widget_spec_v2.schema.json` | `d64cc936d7e504aae48ded7a4a1eed42df53fe5a` |
 | `services/control-plane/specs/agora/v2/chart_spec_v1.schema.json` | `8357d4db19b5ae1972b7eb05150cd67590920a42` |
 | `services/control-plane/specs/agora/trading_room_workspace.schema.json` | `6520adefcbd2c57162c03ad8a6c0b07586c2c09a` |
 | `services/control-plane/bff/agora/widget_registry.py` | `fda95e8b6b777b13412fce5a5a4d2461c099ebc9` |
-| `.../trading_room/routes/workspaces.py` / `common.py` / `service.py` / `store.py` | `757b21e7…` / `a1a318b0…` / `66f793f4…` / `ba274759…` |
-| `.../trading_data/router.py`, OpenClaw `skill.py` | `43f42916…`, `bd318978…` |
 
-execute-plans blobs at `d6c109ad2`: `widget_registry.v1.json` `7a31dde1…` (identical), `registry.ts` `4b21606b…`, `tradingRoomTypes.ts` `550e1216…`, generated `types.ts` `a9138b8a…`, `scripts/contract-drift-check.mjs` `67a5e714…`, `ChartSpecRenderer.tsx` `0da1c37f…`, `WorkspaceGridEditor.tsx` `74e67b0b…`.
+Original execute-plans blobs at `d6c109ad2`: Registry v1 `7a31dde1…`, `registry.ts` `4b21606b…`, `tradingRoomTypes.ts` `550e1216…`, generated `types.ts` `a9138b8a…`, generator `67a5e714…`, renderer `0da1c37f…`, Workspace host `74e67b0b…`.
 
-Reconciliation findings (corrections/additions to doc 07):
+Correction inspection pins:
 
-1. **Three** WidgetSpec-family files exist, not two: the legacy `specs/agora/widget_spec.schema.json` (`spec_version` `1.0`, `$id` `…/widget_spec/v1`, a fixed `widget_type` enum unrelated to the Registry) is a retired-era artifact. It is not the canonical lineage; freeze below targets `v2/widget_spec_v2.schema.json`. It stays untouched (`KEEP` as supported historical reader, no new callers).
-2. Canonical schemas have **ChartSpec `interaction.params`** (`chart_spec_v1.schema.json#/definitions/interaction`). The Workspace schema reuses it via `"chartSpec": {"$ref": "v2/chart_spec_v1.schema.json"}`, so the Pantheon side is already single-sourced on `params`. The FE hand-written `tradingRoomTypes.ts:ChartSpecV1.click_action` uses `payload` (lines ~70–72, 110); generated `types.ts:ChartSpecV1` (line ~2105) uses the schema’s `interaction`. The divergence is FE-only. `WorkspaceLayoutOperation.payload` in the Workspace schema is an unrelated layout-op field and is **not** part of this consolidation.
-3. Both `get_strategy_workspace` GET aliases are present in `routes/workspaces.py` (lines 229–230). FE client `tradingRoom.ts` uses `/bff/agora/strategies/{id}/trading-room/workspace` (line ~1359); line ~1123 builds `/bff/agora/trading-room/strategies/{id}` (not the alias; no verified caller of the other alias).
-4. `bundle_index.v1_13.json` / `v1_14.json` do not list the Registry or v2 chart/widget specs as bundle members; Registry JSON is therefore not covered by the existing `contract-drift-check.mjs --write` generator (confirms doc 07 §5.1).
-5. `widget_registry.py` hard-codes `_REGISTRY_VERSION = "widget_registry.v1"` and one `_WIDGET_REGISTRY_PATH`; `_validate_widget_spec` and `common.py:760` (`"registry_version": _REGISTRY_VERSION`) are the producers that must become version-aware.
-6. Existing Registry entries: 42, `renderer` ∈ {`chart_spec` ×41, `builtin` ×1 (`servant_assessment`)}, all `status: active`.
-
-## 2. Frozen contracts
-
-Identifiers are used exactly as below by all producers, validators and generated consumers. Files are new additions under `services/control-plane/specs/agora/v3_1/`; v1/v2 files are never edited in place.
-
-| Artifact | Frozen path | `$id` |
+| Repository | Exact inspected source | Decisive current findings |
 |---|---|---|
-| ChartSpec 2.0 | `specs/agora/v3_1/chart_spec_v2.schema.json` | `https://pantheon/agora/chart_spec/v2` |
-| WidgetSpec 2.1 | `specs/agora/v3_1/widget_spec_v2_1.schema.json` | `https://pantheon/agora/widget_spec/v2_1` |
-| Registry release | `specs/agora/widget_registry.v2.json` (v1 file retained) | n/a (JSON data) |
-| Registry JSON Schema | `specs/agora/v3_1/widget_registry_v2.schema.json` | `https://pantheon/agora/widget_registry/v2` |
+| [ajoe734/pantheon](https://github.com/ajoe734/pantheon/tree/ead9b7c60d5dfb4e74f9da9c4d588132a4a8914e) | `ead9b7c60d5dfb4e74f9da9c4d588132a4a8914e` | ChartSpec 2.0, WidgetSpec 2.1, Registry v2, release manifest and version-aware loaders now exist. Both Workspace GET aliases still exist. Bundle 1.14 exists; 1.15 and Library `v16/` do not yet exist at this pin. |
+| [ajoe734/execute-plans](https://github.com/ajoe734/execute-plans/tree/03484ef46bdfeb953468ab39fce39f811b631ee6) | `03484ef46bdfeb953468ab39fce39f811b631ee6` | `tradingRoomTypes.ts` re-exports generated ChartSpec/WidgetSpec types. Registry projections are generated and checked. The generator still defaults to bundle 1.13 and separately loads a hardcoded `widgetV31SchemaRels` list. A V1 legacy `payload` decoder and V1-to-2.0 `args` migration already exist. |
 
-All schemas: draft-07, `additionalProperties: false` at every object level, no open `options` / `metadata` bag for runtime information (existing `options`/`metadata` retained only for 1.0/2.0 compatibility semantics; in 2.x `options` is a closed object of the presentation keys listed in §2.1).
+Source findings that determine this correction:
 
-### 2.1 ChartSpec 2.0
+1. `v2/chart_spec_v1.schema.json#/definitions/interaction` uses **`params`**. The Workspace schema references that definition. The former handwritten FE V1 `payload` definition was a divergence; it is not a reason to choose a third name.
+2. Published `v3_1/chart_spec_v2.schema.json` uses **`args`**. Published `widget_spec_v2_1.schema.json` references that schema for both `chart_spec` and `interactions`. Their constants and meanings cannot be rewritten in place.
+3. `widget_registry.py:registry_file_checksum` / `load_registry` return `"sha256:" + hashlib.sha256(raw_file_bytes).hexdigest()`. The Library service obtains its pin through this loader. Raw-hex Library examples conflict with that implementation and must be regenerated.
+4. Registry v2's interaction capability list contains action kinds, not an `args`-specific parameter schema. The `params` correction alone therefore needs no new Registry content release. At the inspected pin, one entry allows `vega_lite`, none uses `plugin`, and no entry allows `recharts`. Runtime renderer selection must be checked against these actual pins; schema validity alone does not prove routing consistency.
+5. `v3_1/` and the planned Library `v16/` are different schema groups. Both belong in one release bundle; renaming or relocating already published `v3_1/` files would create another compatibility problem.
+6. Legacy `specs/agora/widget_spec.schema.json` (`spec_version: "1.0"`) is a historical bundle artifact, not the modern canonical WidgetSpec lineage. Retain supported historical readers until their actual consumers are retired.
 
-Top-level is a discriminated union on `spec_version` plus node type:
+## 2. Versioned target contract
 
+Published artifacts remain immutable. New writes converge on **ChartSpec 2.1 + WidgetSpec 2.2** after the participating consumers support them. This document does not relabel a 2.0 payload as 2.1 or mutate the existing WidgetSpec 2.1 constant.
+
+Paths below are relative to `services/control-plane/` in Pantheon.
+
+| Artifact | Path | Identity / disposition |
+|---|---|---|
+| ChartSpec 1.0 | `specs/agora/v2/chart_spec_v1.schema.json` | Published; `params`; versioned reader retained |
+| ChartSpec 2.0 | `specs/agora/v3_1/chart_spec_v2.schema.json` | Published `$id https://pantheon/agora/chart_spec/v2`; `args`; versioned reader retained |
+| **ChartSpec 2.1** | `specs/agora/v3_1/chart_spec_v2_1.schema.json` | New `$id https://pantheon/agora/chart_spec/v2_1`; generated `ChartSpecV2_1`; new actions use `params` |
+| WidgetSpec 2.0 / 2.1 | `specs/agora/v2/widget_spec_v2.schema.json` / `specs/agora/v3_1/widget_spec_v2_1.schema.json` | Published; retain original refs, constants and readers |
+| **WidgetSpec 2.2** | `specs/agora/v3_1/widget_spec_v2_2.schema.json` | New `$id https://pantheon/agora/widget_spec/v2_2`; generated `WidgetSpecV2_2`; both chart and interaction refs target ChartSpec 2.1 |
+| Registry v1 / v2 | `specs/agora/widget_registry.v1.json` / `widget_registry.v2.json` | Exact released bytes retained; current new-record default remains v2 |
+| Registry v2 schema | `specs/agora/v3_1/widget_registry_v2.schema.json` | Published `$id https://pantheon/agora/widget_registry/v2`; retain its original constants |
+
+All new schema objects use draft-07 and closed properties. Intentionally schema-bound data such as source-specific filters and plugin configuration must be validated by their registered schema; a generic `metadata`, `options` or `any` bag cannot carry executable or unvalidated runtime behavior.
+
+### 2.1 One interaction spelling per wire version
+
+| Wire format | Accepted action argument field | Write policy |
+|---|---|---|
+| Canonical ChartSpec 1.0 | `params` | Historical reader; preserve original bytes/pins |
+| Historical FE V1 records | `payload` only through the identified legacy decoder | Read migration only; no new writer |
+| Published ChartSpec 2.0 / WidgetSpec 2.1 | `args` | Historical reader after cutover; do not reinterpret its schema |
+| **ChartSpec 2.1 / WidgetSpec 2.2** | **`params`** | Sole new-write spelling after cutover; reject `args`, `payload` and combinations |
+
+`Interaction := { kind, params? }`. Action kinds remain the current permitted kinds. Each `params` schema is closed:
+
+| Kind | Parameter object |
+|---|---|
+| Existing `open_*` actions | `{id: string}` |
+| `filter_workspace` | `{group_id, fields: string[1..4], values?: (string\|number)[0..200]}` |
+| `cross_highlight` | `{group_id, keys?: string[0..200]}` |
+| `request_more_research`, `send_to_shadow`, `park_candidate`, `add_to_monitoring`, `remove_from_monitoring` | `{candidate_id?: string, instrument?: string}` |
+| `request_widget_revision` | `{note?: string}` with length at most 500 |
+| `create_journal_note` | `{ref_id?: string}` |
+
+`widget_registry.py:_FORBIDDEN_INTERACTIONS` continues to apply in every version. The new version does not add actions, grant authority or make formerly forbidden action payloads legal. `WorkspaceLayoutOperation.payload` is an unrelated layout operation field and remains unchanged. Workspace API camelCase projections remain projections over generated canonical schemas; do not rename `chartSpec`, `widgetType` or other published Workspace fields as a side effect of this correction.
+
+### 2.2 ChartSpec 2.1 shape and bounds
+
+ChartSpec 2.1 preserves the closed composition, mark, encoding, transformation, selection and presentation semantics of published 2.0. Its wire change is the version discriminator and the return to `params`.
+
+```text
+ChartSpecV2_1 := { spec_version: "2.1", chart: ChartNode,
+                  interactions?: Interaction[], selections?: SelectionDef[] }
+ChartNode    := LeafChart | LayerNode | FacetNode | ConcatNode
+LeafChart    := { node_type: "leaf", node_id, kind, encodings,
+                  transforms?, tooltip_fields?, thresholds?, options? }
+LayerNode    := { node_type: "layer", node_id, children: ChartNode[1..8] }
+FacetNode    := { node_type: "facet", node_id, facet: {field, type}, child: ChartNode }
+ConcatNode   := { node_type: "concat", node_id, direction: "horizontal"|"vertical",
+                  children: ChartNode[2..8] }
+SelectionDef := { selection_id, type: "point"|"interval", fields: string[1..4],
+                  encodings?: ("x"|"y")[], resolve: "global"|"union"|"intersect", group_id }
 ```
-ChartSpecV2 := { spec_version: "2.0", chart: ChartNode, interactions?: Interaction[], selections?: SelectionDef[] }
-ChartNode   := LeafChart | LayerNode | FacetNode | ConcatNode
-LeafChart   := { node_type: "leaf", node_id, kind, encodings, transforms?, tooltip_fields?, thresholds?, options? }
-LayerNode   := { node_type: "layer",  node_id, children: ChartNode[1..8] }
-FacetNode   := { node_type: "facet",  node_id, facet: {field, type}, child: ChartNode }
-ConcatNode  := { node_type: "concat", node_id, direction: "horizontal"|"vertical", children: ChartNode[2..8] }
-SelectionDef:= { selection_id, type: "point"|"interval", fields: string[1..4], encodings?: ("x"|"y")[], resolve: "global"|"union"|"intersect", group_id }
-```
 
-Rules (validator-enforced, executable in fixtures):
+Validator requirements:
 
-- `kind`, `encodings` property names, `field_encoding`, `transform.type` enums are **identical to ChartSpecV1** (`chart_spec_v1.schema.json`); 2.0 adds no new kind, mark or transform. `rolling_sum` remains included as in v1.
-- `node_id`: `^[a-z][a-z0-9_]{0,31}$`, unique per ChartSpec; composition depth ≤ 4; total leaf count ≤ 8. All three limits are schema/validator checked before any compile.
-- Every encoded field of every leaf must be in the owning Registry entry's `required_fields ∪ optional_fields`; this is Registry-validated (the schema cannot know it).
-- `selections[*].fields` must be encoded fields of at least one leaf; `group_id` must match `^[a-z][a-z0-9_]{0,31}$`.
-- `Interaction := { kind, args? }` where `kind` enum equals the v1 interaction enum and `args` is a per-kind closed object (§2.4). **`params`/`payload` are not valid property names in 2.0.**
-- Forbidden anywhere (rejected, not stripped): raw Vega/Vega-Lite objects, expression strings, `callback`, `formatter` code, HTML, `http(s)://` URLs, event selectors.
-- 2.0 `options` closed keys: `{stacked: bool, legend: bool, palette_ref: enum[default|diverging|sequential], number_format_ref: enum[int|pct|price|compact]}`.
+- Existing chart kinds, encodings and transform enums, including `rolling_sum`, retain their published meaning. Financial/PIT calculations use the canonical Factor owner; a renderer must not implement a second evaluator.
+- `node_id` and `group_id` use `^[a-z][a-z0-9_]{0,31}$`; node IDs are unique. Composition depth is at most 4 and total leaves at most 8. Validate before compilation.
+- Encoded fields belong to the pinned Registry entry's `required_fields ∪ optional_fields`. Selection fields must be encoded by a leaf. At most 16 interactions and 8 selections are allowed.
+- Closed presentation options remain `stacked`, `legend`, `palette_ref` (`default|diverging|sequential`) and `number_format_ref` (`int|pct|price|compact`).
+- Reject raw Vega/Vega-Lite objects, executable expressions/callbacks/formatters, HTML, external data URLs and event selectors. Never silently strip them into a different valid chart.
+- New-write adapters are ECharts or the explicitly allowed Vega-Lite subset; plugin hosting is a separately governed component capability. The contract owner publishes the closed per-kind presentation transform parameters defined in Vega Freeze §3.2 and its adapter-specific rejection rules through this same schema/validator release; the frontend does not maintain a second transform schema. Recharts is retained only for bounded historical compatibility until its owning migration completes.
 
-Positive example (layered price/flow with shared interval selection):
+Positive example:
 
 ```json
-{"spec_version":"2.0","chart":{"node_type":"layer","node_id":"root","children":[
+{"spec_version":"2.1","chart":{"node_type":"layer","node_id":"root","children":[
  {"node_type":"leaf","node_id":"price","kind":"line","encodings":{"x":{"field":"ts","type":"temporal"},"y":{"field":"close","type":"quantitative"}}},
  {"node_type":"leaf","node_id":"flow","kind":"bar","encodings":{"x":{"field":"ts","type":"temporal"},"y":{"field":"net_flow","type":"quantitative"}}}]},
  "selections":[{"selection_id":"brush","type":"interval","fields":["ts"],"encodings":["x"],"resolve":"global","group_id":"g1"}],
- "interactions":[{"kind":"cross_highlight","args":{"group_id":"g1"}}]}
+ "interactions":[{"kind":"cross_highlight","params":{"group_id":"g1"}}]}
 ```
 
-Negative examples (each MUST fail validation; fixture IDs `chart2.neg.*`):
+Negative fixtures must cover unknown properties/versions, 5-level depth, 9 leaves, duplicate IDs, unregistered fields, executable expressions, forbidden actions, invalid per-kind parameters, and `args`/`payload` in 2.1. An old 2.0 `args` fixture must continue to validate only through its 2.0 reader. Error codes remain the existing schema/Registry codes (`SCHEMA_ADDITIONAL_PROPERTY`, `CHART_DEPTH_EXCEEDED`, `CHART_LEAF_LIMIT_EXCEEDED`, `CHART_NODE_ID_DUPLICATE`, `FIELD_NOT_REGISTERED`, `SPEC_VERSION_UNSUPPORTED`); compatibility adapters do not convert failures to success.
 
-| ID | Input | Expected error code |
-|---|---|---|
-| `neg.unknown_top_prop` | add `"vega":{...}` at root | `SCHEMA_ADDITIONAL_PROPERTY` |
-| `neg.depth5` | nested layer depth 5 | `CHART_DEPTH_EXCEEDED` |
-| `neg.leaf9` | concat with 9 leaves | `CHART_LEAF_LIMIT_EXCEEDED` |
-| `neg.dup_node_id` | two nodes `id=price` | `CHART_NODE_ID_DUPLICATE` |
-| `neg.expression` | encoding `field` = `"datum.x*2"` or `transforms[].params.expr` | `CHART_FORBIDDEN_EXPRESSION` |
-| `neg.url` | `options.logo = "https://…"` | `SCHEMA_ADDITIONAL_PROPERTY` |
-| `neg.v1_params` | `interactions[0].params` | `SCHEMA_ADDITIONAL_PROPERTY` |
-| `neg.field_not_in_registry` | encoded field outside Registry entry | `FIELD_NOT_REGISTERED` |
-| `neg.unknown_version` | `spec_version:"2.5"` | `SPEC_VERSION_UNSUPPORTED` (never treated as newest) |
+### 2.3 WidgetSpec 2.2 and data identity
 
-### 2.2 WidgetSpec 2.1
+Retain the current required identity, title, source, query, sensitivity, export, version, timestamp, interactions and dependency-pin fields. Changes and constraints are explicit:
 
-Same required set as WidgetSpec 2.0 (`widget_id`, `widget_type`, `title`, `data_source_id`, `query`, `sensitivity`, `can_export`, `version`, `created_at`, `interactions`) except as noted; discriminated by `spec_version: "2.1"` **and** `render_mode`.
-
-| Field | Rule |
+| Field / behavior | Rule |
 |---|---|
-| `spec_version` | const `"2.1"` |
-| `registry_version` | enum `["widget_registry.v1","widget_registry.v2"]`; a pin, never "latest". Validator loads exactly the pinned release; unknown value → `REGISTRY_VERSION_UNSUPPORTED` |
-| `registry_checksum` | required: `sha256:` + 64 hex of the pinned Registry file bytes |
-| `render_mode` | enum `["builtin","chart_spec","plugin"]`; must equal the Registry entry's `renderer` (saved config cannot self-select) |
-| `chart_spec` | `ChartSpecV2` — required iff `render_mode == "chart_spec"`; optional only when the Registry entry declares `plugin.accepts_chart_spec=true`; forbidden for `builtin` unless entry allows (same as 2.0 behaviour for `servant_assessment`) |
-| `renderer_adapter` | optional enum `["echarts","recharts","builtin","vega_lite"]`; must be in entry `allowed_renderer_adapters`; omitted → entry default |
-| `plugin` | required iff `render_mode == "plugin"`: `{plugin_id, plugin_version (semver), artifact_digest "sha256:…", host_api_version, config}`; `config` validated against the Registry descriptor’s `config_schema` (closed JSON Schema subset: object/string/number/boolean/enum/array with `maxItems`). No dummy `chart_spec` |
-| `dependency_pins` | required: `{registry: {version, checksum}, plugin?: {…same as plugin…}, vega?: {vega_lite, vega, vega_interpreter}}` and must be consistent with the fields above (`PIN_MISMATCH`) |
-| `interactions[]` | `Interaction` of §2.1 (`args`, not `params`) |
-| Size | serialized canonical widget ≤ 128 KiB (SD §8.5) |
-| `query.limit` | unchanged (≤ 10000); Vega/plugin admission cap 10,000 rows |
+| `spec_version` | Const `"2.2"` |
+| `chart_spec` | References ChartSpec 2.1. Required for `chart_spec` render mode; only allowed for plugins whose reviewed descriptor declares `accepts_chart_spec`; preserve the existing builtin rule. Never insert a dummy chart for a plugin. |
+| `interactions[]` | References ChartSpec 2.1's closed `params` interaction definition |
+| `registry_version` | Syntactically `^widget_registry\.v[1-9][0-9]*$`; semantic acceptance requires an exact supported entry in the release manifest and available bytes. A matching string alone grants no support; unknown/missing releases fail closed. The initial new-write release is the current v2 pin. |
+| `registry_checksum` | Required canonical prefixed digest from §2.4 |
+| `dependency_pins.registry` | Exact same `{version, checksum}` as the top-level pin; mismatch is `PIN_MISMATCH` |
+| `render_mode` | `builtin\|chart_spec\|plugin`, equal to the pinned Registry entry's renderer; saved config cannot select a different capability |
+| `renderer_adapter` | New-write enum `echarts\|builtin\|vega_lite`; selected runtime adapter must be allowed by the exact entry. For chart mode, omission selects ECharts only if allowlisted and capable of that chart; otherwise return `compatibility_unavailable`. Vega requires an explicit permitted selection. Builtin mode uses its builtin component; plugin mode uses its reviewed host descriptor. No implicit Recharts or alternate-engine fallback. |
+| `plugin` | Required iff plugin mode: reviewed `{plugin_id, plugin_version, artifact_digest, host_api_version, config}`; config validates against the pinned closed descriptor schema and module is in the build allowlist |
+| `dependency_pins.plugin` / `.vega` | Exact reviewed artifact/host identities or locked `vega_lite`, `vega`, `vega_interpreter` versions as applicable; validate consistency with runtime |
+| `data_source_id`, `query`, `widget_type` | The data source/query selects the registered operation; `widget_type` is a pinned Registry capability cross-check, not the operation dispatcher. Use the Data/Factor freeze's V2 request contract. |
+| `query` schema | Reference the same closed source-discriminated union as the V2 request: `TradingSourceQueryV2` for approved ordinary sources and `FactorSeriesQueryV2` for the Factor source. Do not retain the old WidgetSpec 2.1 required `filters` bag as a second new-write query format. An old filter/sort/window without a typed equivalent blocks migration instead of being discarded. |
+| Size / row bounds | Canonical serialized widget at most 128 KiB; ordinary-source `query.limit` at most 10,000 and Vega/plugin admission at most 10,000 rows. Factor uses its own window and lower bounds from the Data/Factor freeze, not an extra untyped `limit`. |
 
-Positive: chart_spec instance with the §2.1 example, `renderer_adapter:"vega_lite"`, pins pointing at `widget_registry.v2` and its checksum. Positive: `plugin` instance with `plugin.config` satisfying descriptor, no `chart_spec`.
+The canonical query types are `WidgetDataQueryRequestV2`, `TradingSourceQueryV2`, `FactorSeriesQueryV2` and `FactorSeriesResultV2`, generated from the Data/Factor owner's schemas through §4. Its request uses `request_version: "2.0"`, `data_source_id`, `query`, `widget_type`, `registry_version`, `registry_checksum` and the specified optional cutoff. Tenant/user authority comes from authenticated server context. Factor semantics use `evaluator_semantics_version: "factor_rule_eval.v2"` and per-point `validity_reason`; this document does not redefine those fields or limits.
 
-Negative (`widget21.neg.*`): `plugin` with `chart_spec` present when descriptor forbids it → `PLUGIN_CHART_SPEC_NOT_DECLARED`; `render_mode` ≠ Registry renderer → `RENDERER_MISMATCH`; plugin without `artifact_digest` → `SCHEMA_REQUIRED`; `artifact_digest` ≠ Registry release → `PLUGIN_DIGEST_MISMATCH`; `renderer_adapter:"vega_lite"` for an entry not allowing it → `ADAPTER_NOT_ALLOWED`; `dependency_pins.registry.checksum` ≠ file → `REGISTRY_CHECKSUM_MISMATCH`; unknown `spec_version` → `SPEC_VERSION_UNSUPPORTED`; a 2.1 record carrying `chart_spec.spec_version:"1.0"` → `CHART_VERSION_MISMATCH` (no mixed lineage inside 2.1; migration §3 converts first).
+Widget negative fixtures include chart 2.0 embedded in Widget 2.2, chart 2.1 embedded in published Widget 2.1, render-mode disagreement, disallowed actual adapter, missing/unmatched Registry checksum, inconsistent dependency pins, unavailable plugin module/artifact, invalid plugin config and Registry-known widget paired with a forbidden source/query.
 
-### 2.3 widget_registry.v2
+### 2.4 Registry bytes, checksum and future releases
 
-Envelope: `{registry_version:"widget_registry.v2", schema_version:"2.0.0", created_at, supersedes:"widget_registry.v1", entries:[…]}`. Checksum is **not** embedded; it is the SHA-256 of the file bytes (as already computed by `widget_registry.py`), published in the release manifest (§4).
+Canonical Registry checksum is exactly:
 
-Each entry = every v1 field (unchanged semantics, same 42 `widget_type` values carried forward verbatim — **no second catalog**) plus:
+```text
+registry_checksum = "sha256:" + lowercase_hex(SHA256(exact_released_file_bytes))
+pattern           = ^sha256:[a-f0-9]{64}$
+```
 
-| Added field | Rule |
-|---|---|
-| `renderer` | enum `builtin|chart_spec|plugin` (v1 had first two) |
-| `allowed_renderer_adapters` | for `chart_spec`: subset of `echarts|recharts|builtin|vega_lite`; v1-carried entries default to their current adapter only; `vega_lite` is added only to entries that a reviewed fixture proves (initially `branch_flow_price_overlay` and one faceted entry chosen by WP-5) |
-| `allowed_composition` | `{layer,facet,concat}` booleans, default all false; max depth/leaves from §2.1 |
-| `allowed_selections` | `[{type, fields, resolve[]}]` — maps to `cross_highlight`/`filter_workspace` |
-| `plugin` | present iff `renderer=="plugin"`: `{plugin_id, plugin_version, artifact_digest, host_api_version, module_key, config_schema, accepts_chart_spec, capabilities:{data:[…], interactions:[…]}}`; immutable once released; `module_key` must exist in the FE build-generated allowlist |
-| `release` | `{state: active|deprecated|revoked, deprecated_at?, revoked_at?, replacement?}` — v1 `status` field retained and must equal `release.state` for non-plugin entries |
+Hash the released bytes including their actual whitespace/newlines. Do not parse/re-serialize JSON, strip whitespace, use Git blob IDs or omit the prefix. Example of the already released v1 pin:
 
-Positive: a v1-carried entry with `allowed_renderer_adapters:["echarts"]`. Positive: one plugin entry with full descriptor. Negative (`registry2.neg.*`): plugin entry missing `artifact_digest`; `module_key` outside allowlist; entry `renderer:"plugin"` with `allowed_chart_kinds` non-empty and `accepts_chart_spec:false`; duplicate `widget_type`; `status` ≠ `release.state`; `phase` outside v1 enum; modified descriptor under an already-released `plugin_version` (immutability drift test).
+```text
+sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4
+```
 
-### 2.4 Interaction args (closes the `payload`/`params` question)
+This applies to Registry pins in WidgetSpecs, data requests, Library lockfiles, dependency pins, release manifests and FE projections. It does **not** rename or change independently specified raw `request_sha256`, `content_sha256`, bundle-file SHA or package digest fields. Correcting a Library fixture's inner Registry pin requires recomputing any enclosing canonical payload/package digest by the Library algorithm. Verify a historical package's original digest before a versioned reader produces an explicit new-revision migration; do not rewrite an immutable stored package in place.
 
-Canonical interaction field in **ChartSpec 2.0** (`specs/agora/v3_1/chart_spec_v2.schema.json`, merged in PR #8561 / #1200) is closed-`oneOf` **`args`**, while **ChartSpec 1.0** retains **`params`** (Pantheon source of truth, unchanged; legacy FE `click_action.payload` is read-only decoded to `params` and retired on write). No fourth interaction property name is permitted; adapters map `1.0 params ↔ 2.0 args` through one shared helper. Per-kind closed `args`: `open_*` → `{id: string}`; `filter_workspace` → `{group_id, fields: string[≤4], values?: (string|number)[≤200]}`; `cross_highlight` → `{group_id, keys?: string[≤200]}`; `request_more_research`/`send_to_shadow`/`park_candidate`/`add_to_monitoring`/`remove_from_monitoring` → `{candidate_id?: string, instrument?: string}`; `request_widget_revision` → `{note?: string ≤ 500}`; `create_journal_note` → `{ref_id?: string}`. `_FORBIDDEN_INTERACTIONS` in `widget_registry.py` continues to apply to `kind` for both 2.x and 1.x.
+Registry v2 remains the exact published JSON and schema. Its entries retain the canonical widget catalog, data/field/interaction allowlists, composition/selection capabilities, sensitivity, phase and release semantics. No second runtime catalog is created. Existing Registry v2 has no plugin entry and no `factor_series` / `agora.factor.series` capability. Both Factor enablement and later plugin activation **require** a reviewed new immutable Registry content release; neither may overwrite `widget_registry.v2.json`. The Factor release defines the exact `factor_series` source/field/interaction capability and its generated data contract. It belongs to the P0 Factor path and must not wait for plugin implementation. The same release owner serializes any later plugin release on those immutable artifacts.
 
-## 3. ChartSpecV1 payload/params consolidation plan
+The same WP-2 contract/release owner allocates the next unoccupied Registry release identity for each required capability activation, supplies its matching versioned Registry schema rather than changing the published v2 `const`, and updates the release manifest, loader support, FE generated projection, fixtures and consumer compatibility identities together. New WidgetSpec 2.2 lookup uses the supported release manifest; old WidgetSpec readers keep their old enum semantics. Unknown releases never fall back to latest. A mutable revocation decision uses the existing governed release/activation path with explicit release identity; it must not change immutable artifact bytes or create a revocation microservice.
 
-Decision: **one canonical definition = the Pantheon JSON Schema**; FE types derive from it via the existing generator, not by hand.
+### 2.5 Plugin artifact identity is distinct from source provenance
 
-| Step | Owner / lane | Action |
+`plugin.artifact_digest` is `sha256:` plus lowercase SHA-256 of the **canonical plugin artifact graph manifest bytes**, using the exact canonicalization rule in Plugin Freeze. It is not the reviewed source digest or the hash of only the entry chunk. The manifest binds plugin/version/host ABI, entry and every approved emitted JS/CSS/asset member with its exact-file-byte digest and size. Its own digest and Registry/loader metadata are excluded from the hashed payload. `source_digest` remains review provenance; Registry descriptors, Widget dependency pins and Library locks all use the same artifact-manifest digest.
+
+The existing frontend build fixes the plugin output graph first, then assembles host/static-loader metadata that references those fixed outputs; build checks reject graph changes and circular digest inputs. This is one CI/release/Registry authority, not a new builder service. The proposed generated `PluginArtifactManifestV1`, `PluginRuntimeStatusRequestV1` and `PluginRuntimeStatusResponseV1`, including shared errors, are published through the same bundle owner. `PLUGIN-REVOKE` owns the target backend `POST /bff/agora/widget-runtime/status` module; its real `PLUGIN-STATUS-WIRE` router PR precedes activation. The status contract uses an HTTP 200 full/unchanged envelope and version identity, not an assumed existing status endpoint or undocumented 304 behavior. Their exact fields, contextual authorization, freshness and revocation rules belong to Plugin Freeze; the status operation is new implementation work, not evidence of an existing endpoint.
+
+## 3. Consumer migration and compatibility handoff
+
+`tradingRoomTypes.ts` already re-exports generated types at the inspected FE pin. Preserve that achievement; no new handwritten ChartSpec family or structural-subset workaround is needed. Existing V1 legacy decoding is retained as one bounded reader. Existing V1-to-2.0 preview may read historical material; the new-save target becomes WidgetSpec 2.2 / ChartSpec 2.1.
+
+| Input | Reader / migration behavior | New write after cutover |
 |---|---|---|
-| 1 | WP-2 / P0-4 contract owner | Land §2 schemas in `specs/agora/v3_1/`; add `v3_1` files (including `agora_library_v1.schema.json` — retiring any separate `v16/` folder) into **`bundle_index.v1_15.json`** and update `execute-plans/scripts/contract-drift-check.mjs` default from `v1_13` to `v1_15` so `ChartSpecV2`, `WidgetSpecV2_1`, `TradingDataQueryRequest/Response`, and Library types generate into `types.ts`/`contract-snapshot.json` |
-| 2 | FE integrator | Replace `tradingRoomTypes.ts:ChartSpecV1` with `export type { ChartSpecV1 } from "./types"` (generated). Where legacy FE data uses `click_action.payload`, one bounded decode function `legacyClickActionToParams(payload)` (in `registry.ts` or a `compat/` module) maps `payload → params` on read of saved records; writes never produce `payload` |
-| 3 | FE integrator | Delete the structural-subset comment/workaround in `registry.ts` (lines ~211–212 at `d6c109ad2`) once both imports resolve to the generated type; typecheck is the proof |
-| 4 | WP-2 | Round-trip fixtures: v1 record with `params` → valid v1; legacy FE record with `payload` → decode → valid v1; v1 → 2.0 migration preview (`params → args`, `click_action → interactions[0]`, leaf wrapper `node_type:"leaf", node_id:"root"`) |
-| 5 | WP-2 | Remove the hand-written declaration **in the same WP**; no third type; `any`/open bag not acceptable (SD §14.3) |
+| Widget 2.0 / Chart 1.0 / Registry v1 | Validate original `params`; legacy FE `payload` only via the named decoder; preserve saved revision | Explicit preview to Widget 2.2 / Chart 2.1, retaining valid exact Registry pin |
+| Widget 2.1 / Chart 2.0 / supported v1 or v2 | Validate published `args`; preserve original revision | Explicit preview converts `args → params` and bumps both schema versions |
+| Widget 2.2 / Chart 2.1 / exact supported release | Validate canonical `params`, capability/pin/runtime parity | Sole standard new-write family |
+| Unknown schema/release, unavailable module or mismatched digest | Product-safe `compatibility_unavailable`; no reinterpretation or newest-version fallback | Rejected |
 
-Migration (v1 → 2.0/2.1) is explicit-preview only; originals preserved; unsupported fields (e.g. unknown `options` keys) are listed in the preview and block silent save.
+Migration is an explicit preview accepted through the existing Workspace proposal/revision operation. A version bump is not an in-place rewrite; retain originals for rollback. V1 charts are wrapped in the same supported leaf structure, `click_action` becomes the appropriate interaction, and unsupported presentation/action fields are listed and block silent save. CamelCase Workspace wire projections keep their existing API shape.
 
-## 4. Registry projection generation path
+Before enabling new writes, one compatibility record binds exact source/artifact identities for all participating consumers:
 
-Today: Pantheon `widget_registry.v1.json` (canonical) is hand-copied to execute-plans `src/agora/widgets/widget_registry.v1.json`; no generator covers it (verified). Frozen path:
+| Consumer | Required handoff |
+|---|---|
+| BFF `widget_registry.py` | Add new schema refs, supported version dispatch and Registry-manifest validation; retain published version readers |
+| Trading Room proposals/service and OpenClaw `skill.py` | Produce Widget 2.2 / Chart 2.1 `params` only after support is available; preserve canonical proposal/accept/revision writer |
+| FE generated `types.ts`, snapshot and `tradingRoomTypes.ts` | Generate/export both new types and supported old readers from the same pinned bundle |
+| FE `registry.ts` / renderer / Workspace host | Version-aware validation/decoding; actual dispatch agrees with exact Registry adapter/plugin pin |
+| Library export/import/install/upgrade | Exact schema and Registry pin validation, original-digest verification, explicit revision migration and rollback support |
+| Data query owner / FE resolver | Matching `WidgetDataQueryRequestV2` source/query/capability semantics and authenticated context |
 
-1. **Canonical source**: Pantheon `specs/agora/widget_registry.v2.json` (and retained `…v1.json`), single editable authority. BE `widget_registry.py` changes from a single path/version constant to `load_registry(version)` over a map `{v1: path, v2: path}`; `_REGISTRY_VERSION` becomes the *default for new records*, not a global.
-2. **Release manifest** `specs/agora/widget_registry.release.json`: `{releases:[{registry_version, file, sha256, state, created_at}]}`; produced by `scripts/agora/registry_release.py --write` (new script in Pantheon, deterministic) and verified by `--check` in the existing Agora contract test (`scripts/test_agora_v1_5_bundle.py` pattern). `--check` fails on checksum drift, duplicate `widget_type`, descriptor mutation under an existing plugin version, or v2 dropping a v1 `widget_type` without `release.state` explanation.
-3. **FE projection**: execute-plans copies are **generated, not hand-edited**: extend `scripts/contract-drift-check.mjs` (existing generator) with a `registry` section that, given a pinned Pantheon SHA, writes `src/agora/widgets/widget_registry.v{1,2}.json` + `registry.release.json` and fails `--check` on any byte difference. Pin = Pantheon commit recorded in `contract-snapshot.json`.
-4. **Consumers** (`registry.ts`, `widget_registry.py`, OpenClaw `skill.py`) take the Registry **by pinned version from the record**; none reads "latest".
-5. **Drift proof** per release: sha256(Pantheon file) == sha256(FE file) == manifest entry == record pin.
-6. The v1 FE JSON is `KEEP` until step 3 lands and its drift check is green, then it becomes a generated file (no deletion while saved v1 records exist).
+The compatibility record belongs in the existing release/handoff artifacts; it is not a new service or dispatch system. An unsupported participating consumer blocks that format's creation, not unrelated development or the dev deployment switch. Hosted acceptance remains separate from source integration.
 
-## 5. Consumer compatibility matrix
+## 4. One bundle, one generator authority
 
-Legend: R = reads/validates, W = may write new records, X = must return product-safe `compatibility_unavailable` state (never reinterpret).
+At the inspected pins, generated v3_1 types and Registry projections **already exist**. The remaining defect is split bundle coverage: FE's generator defaults to bundle 1.13 while its hardcoded `widgetV31SchemaRels` list separately adds three v3_1 schemas. Do not describe these types or projections as wholly manual or unverified.
 
-| Consumer | WidgetSpec 2.0 / ChartSpec 1.0 / reg.v1 | WidgetSpec 2.1 / ChartSpec 2.0 / reg.v1 | WidgetSpec 2.1 / ChartSpec 2.0 / reg.v2 |
+The WP-2 canonical contract owner delivers one coordinated release chain:
+
+1. Start from existing `bundle_index.v1_14.json`, preserving its inherited 1.13 members, v15 capability/handoff schemas and OpenAPI identity. Candidate **`bundle_index.v1_15.json` extends 1.14**. The owner checks the actual implementation base before allocating; if 1.15 is occupied, allocate the next free bundle once and update every reference/consumer in that release. Independent lanes may not each pick or overwrite a version.
+2. Include the existing three v3_1 schemas, new ChartSpec 2.1 and WidgetSpec 2.2 schemas, frozen Data/Factor V2 request/result schemas, Plugin artifact/status schemas, Library `v16/` schemas and the Registry release/projection inputs in the same authoritative bundle and manifest traversal. The v3_1/v16 directory distinction is preserved. Enumerate actual member paths and hashes in the bundle; do not leave a prose-only extra schema list.
+3. Preserve `specs/agora/widget_registry.release.json` as the canonical list of supported immutable Registry releases. Existing `services/control-plane/bff/tests/registry_release.py` calls `widget_registry.py:build_release_manifest` / `check_registry_drift` to write/check release digests; `scripts/agora_schema_bundle.py --verify` checks bundle, parent and OpenAPI hashes. Extend these existing paths instead of assuming the originally proposed `scripts/agora/registry_release.py` exists. The bundle identifies the manifest and its released members; generator coverage must verify every referenced supported release.
+4. The BE contract PR publishes schema/manifest/bundle bytes and fixtures. A real FE contract PR depends on that actual task and merged SHA, updates `scripts/contract-drift-check.mjs`'s default bundle and generation-output handoff, regenerates `types.ts`, `contract-snapshot.json`, Registry projections/release manifest and affected re-exports, and records the exact Pantheon pin. No hand edits to generated JSON or types.
+5. Once the new bundle owns v3_1 membership, **remove `widgetV31SchemaRels` and the equivalent hardcoded supplemental loading path**. One bundle traversal is the schema inventory. Registry references may be traversed from its manifest; that is a generated dependency graph, not a second manually maintained catalog.
+6. The same release proves `SHA256(BE released bytes) == SHA256(FE projection bytes) == manifest digest == record pin`, interpreted with the appropriate prefixed Registry format. Both old and new schema fixtures must pass. A handoff missing any consuming default, snapshot, type or manifest cannot close the contract correction.
+
+Parallel component PRs consume this merged interface and own their module changes. Shared-file wiring is delivered through actual dependent PRs described in document 08, not patch requests to a universal file writer.
+
+## 5. Retirement and single-owner rules
+
+| ID | Source surface / observed state | Required action and accountable owner | Closure evidence |
 |---|---|---|---|
-| Pantheon BFF validator (`widget_registry.py`) | R, W (until cutover) | R | R, W after step gate |
-| Trading Room service/proposals (`common.py`, `service.py`) | R, W | R | R, W after gate |
-| OpenClaw `skill.py` generator | R, W | R | W after skill update (checks reg.v2 pin) |
-| FE `registry.ts` / `ChartSpecRenderer` | R | R (chart, no Vega) | R; Vega adapter only with pinned lib identities |
-| FE `WorkspaceGridEditor` | R | R | R; plugin mount only with allowlisted `module_key` |
-| Saved workspaces / version & rollback readers | R (preserved) | R | R |
-| Library import/install (WP-8) | R | R | R, W; exact pin tuple required |
+| R1 | FE former handwritten `tradingRoomTypes.ts:ChartSpecV1` | Already replaced by generated re-export; WP-2 FE owner preserves it and adds generated new-version exports | No handwritten duplicate; generated diff/check and consumer typecheck |
+| R2 | FE V1 legacy `payload` decoder and published V2 `args` reader | WP-2 FE owner retains version-scoped readers; all new producers move to `params` in the new version | Positive historical reads; negative alternate spellings in new writer; no generic alias bag |
+| R3 | FE `widget_registry.v{1,2}.json` / `registry.release.json` | Keep as generated pinned projections, never alternate authorities | Exact-byte drift check and consumer pin equality |
+| R4 | Published schemas, old Registry bytes and legacy bundle members | Keep while a supported stored revision/bundle references them; retirement requires its owner's actual consumer inventory | Supported rollback/read fixtures and an explicit artifact retention policy |
+| R5 | FE generator `widgetV31SchemaRels` supplemental list | WP-2 FE owner deletes after common bundle migration | All prior and new members generated from the one bundle; no duplicate source list |
+| R6 | BE legacy Registry globals and new version loaders | WP-2 BE owner migrates modern consumers to exact version/release lookup; retain only explicitly scoped historical wrappers | Source-backed call map; no modern path bypasses pin validation |
+| **R7** | Alias A and B still share `routes/workspaces.py:get_strategy_workspace`; BE tests call A and FE E2E accepts A or B | **Single accountable target task: `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208`, acting as the WP-8 Backend Workspace lifecycle retirement owner.** The task identity is listed in PR 8587, not a claim of current live assignment. Its actual artifact/dependency contract must be reconciled through existing governance; no competing WP-8 retirement task is created. Its thin retirement PR depends on the real FE consumer/test migration task and any earlier PR writing the same BE file. Canonical **B** is `/bff/agora/strategies/{strategy_id}/trading-room/workspace`; remove **A** `/bff/agora/trading-room/strategies/{strategy_id}/workspace`. WP-3 and an unnamed BE/FE integrator are not alternative owners. | FE clients/stubs use B; BE deletes A decorator and updates tests/snapshots; B succeeds and A is 404; supported external consumers are inventoried and migrated or given an explicit version/deadline under this same owner. No arbitrary seven-day global wait. |
+| R8 | FE Widget resolver/Workspace host changes already landed | WP-1 owner verifies actual source/query V2 wiring and removes any replaced fallback/mapping it still finds; historical `getWidgetData` location is not a claim it still exists | Real query-owner trace, capability mismatch tests and no fabricated-data fallback |
+| R9 | Workspace `WorkspaceLayoutOperation.payload` | Keep; unrelated to action argument consolidation | Existing Workspace operation compatibility |
+| R10 | Agora `chartRendererForKind` can still choose Recharts despite no v2 adapter allowlist entry | WP-5 renderer migration owner moves the existing subset to ECharts with parity, then removes Agora's Recharts routing/adapter | Actual runtime selection equals the pinned allowlist; supported legacy mappings documented; scoped renderer deletion |
 
-Creation gate (SD §8.1 step 3): new-format records are written only when every participating consumer advertises support, recorded in `compatibility_manifest` with consumer SHAs. Any consumer missing the schema/module/checksum → `X`. Rollback: old reader kept; v1 records never rewritten by this release.
+Alias retirement is a source-delivery requirement with one owner and a real dependency chain. Repository caller searches do not prove an absence of live external callers; hosted evidence must be identified separately. A compatibility exception must name the actual supported consumer/version, deadline and owning migration, and cannot become an unowned permanent alias.
 
-## 6. Retirement ledger (rows for this freeze)
+Agora Recharts retirement does not authorize deleting a package still imported by other product surfaces. Repository-wide package removal additionally requires the owners of `src/components/ui/chart.tsx` and the Management `PersonaEvaluationsTab`, `StrategyPerformanceTab` and `FormulaStudio` consumers to migrate or prove no remaining imports. The renderer/module plan and existing budget checks are in document 08.
 
-| ID | Repo + base SHA | File + symbol | Callers | Target | Action | Package | Timing / evidence |
-|---|---|---|---|---|---|---|---|
-| R1 | execute-plans `d6c109ad2` | `src/lib/bff-v1/agora/tradingRoomTypes.ts:ChartSpecV1` (hand-written, `payload`) | `registry.ts`, `ChartSpecRenderer.tsx`, workspace types | generated `types.ts:ChartSpecV1/V2` | `MIGRATE_DELETE` | WP-2 (FE integrator) | delete in WP-2 after step 2 typecheck; evidence: reference search 0 hits + round-trip fixtures |
-| R2 | execute-plans `d6c109ad2` | `registry.ts` structural-subset adapter + comment (~L211) | Registry validation | generated types | `MIGRATE_DELETE` | WP-2 | removed with R1 |
-| R3 | execute-plans `d6c109ad2` | `src/agora/widgets/widget_registry.v1.json` | `registry.ts` | generated projection | `KEEP` → generated | WP-2 | becomes generator output; drift check green |
-| R4 | pantheon `d541fac0b` | `specs/agora/widget_registry.v1.json`, `v2/widget_spec_v2.schema.json`, `v2/chart_spec_v1.schema.json` | BE, workspace schema ref, saved records | supported historical readers | `KEEP` | — | no deletion while v1/2.0 pins exist |
-| R5 | pantheon `d541fac0b` | `specs/agora/widget_spec.schema.json` (legacy 1.0) | `bundle_index.v1_1/v1_5`, `scripts/test_agora_v1_5_bundle.py` | none (historical) | `KEEP` | WP-0 | caller inventory above; revisit only with bundle retirement |
-| R6 | pantheon `d541fac0b` | `widget_registry.py:_REGISTRY_VERSION`, `_WIDGET_REGISTRY_PATH`, `_WIDGET_REGISTRY` singleton | `common.py`, `skill.py`, tests | `load_registry(version)` | `EXTEND` → `MIGRATE_DELETE` | WP-2 / `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` | `#8561` added `load_registry(version)` but kept old globals; P0-2 finishes caller migration and deletes single-version globals |
-| R7 | pantheon `d541fac0b` | `routes/workspaces.py:get_strategy_workspace` alias pair (L229–230) | FE uses `/strategies/{id}/trading-room/workspace` only (verified); other alias callers only in tests/snapshots | same handler | `MIGRATE_DELETE` | `AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208` (reconciles WP-3 vs WP-8 split) | Canonical = `/bff/agora/strategies/{id}/trading-room/workspace`; migrate test sites + regenerate route snapshots + remove `/trading-room/strategies/{id}/workspace` in P0-2 |
-| R8 | execute-plans `d6c109ad2` | `WorkspaceGridEditor.tsx:getWidgetData` (L487) | `WorkspaceWidgetCard` | common resolver | `MIGRATE_DELETE` | WP-1 | owned by WP-1, not this freeze; unchanged here |
-| R9 | pantheon `d541fac0b` | Workspace schema `WorkspaceLayoutOperation.payload` | layout ops | itself | `KEEP` | — | unrelated to ChartSpec `payload/params` |
+## 6. Decidable acceptance
 
-## 7. Acceptance mapping
+The correction is complete only when the corresponding real PRs provide:
 
-1. Reconcile doc 07 against live dev SHAs — §1 (Pantheon `d541fac0b`, execute-plans `d6c109ad2`; corrections 1–6).
-2. Freeze WidgetSpec 2.1, ChartSpec 2.0, widget_registry.v2 with positive/negative examples and consolidation plan — §2, §3.
-3. Registry generation path, compatibility matrix, retirement rows — §4, §5, §6.
+1. Published old schema/Registry bytes unchanged; new Widget 2.2 and Chart 2.1 schemas/types/validators/producers agree on `params`, including Library and OpenClaw consumers.
+2. Exact-prefixed Registry checksums across BE/FE/query/Library examples and generated artifacts, with enclosing Library/package hashes recomputed by their own canonical algorithm.
+3. One allocated bundle extending 1.14, complete v3_1/Data/Factor/v16 coverage, matching FE generation/default/snapshot identities and deletion of the hardcoded supplemental schema list.
+4. Versioned positive/negative migration fixtures, the Factor capability Registry release → FE generated projection → Factor enable dependency chain, and actual renderer/Registry parity. Schema-only checks cannot close a runtime Recharts mismatch or unimplemented plugin capability.
+5. The single Alias A retirement PR under the named P0-BE / WP-8 lifecycle task and its FE migration dependency, plus the relevant source searches, positive B/negative A tests and identified hosted limitations.
+6. Exact source, PR, CI/review and artifact identities. Local fixture verification, merged source, deployed identity and hosted acceptance are reported separately under the existing workflow.
 
-Not claimed: schema files do not exist yet, no fixtures were executed, no consumer was integrated, execute-plans dev was not re-fetched (read-only `.git`).
+At the correction pins, the new ChartSpec 2.1 / WidgetSpec 2.2 release, common bundle migration and the remaining retirements are **requirements, not completed product work**. Existing ChartSpec 2.0 / WidgetSpec 2.1 / Registry v2 implementations and FE generation are acknowledged as implemented source; this document supplies no new test execution or hosted evidence for them.
