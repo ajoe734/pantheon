@@ -76,29 +76,93 @@ def _cut_read(client, server, monkeypatch, headers=AUTH, **kw):
     return response.json(), seen
 
 
+def _slow_capital(monkeypatch, delay=PULSE_SECONDS):
+    from services.control_plane.bff.pm12 import service as pm12
+
+    original = pm12._control_room_capital_snapshot
+
+    def slow(*args, **kwargs):
+        result = original(*args, **kwargs)
+        time.sleep(delay)
+        return result
+
+    monkeypatch.setattr(pm12, "_control_room_capital_snapshot", slow)
+
+
 def test_cut_sections_finish_after_response_and_reread_serves_all_four(calibrated_control_room_client, monkeypatch):
     client, server = calibrated_control_room_client
-    first, seen = _cut_read(client, server, monkeypatch, owner_read_after=True)
+    hs._clear_all_caches(server)
+    seen = _slow_pulse(server, monkeypatch, owner_read_after=True)
+    _slow_capital(monkeypatch)
+    first = client.get(OVERVIEW, headers=AUTH).json()
     assert first["meta"]["partial"] is True
-    assert {"trading_pulse", "today", "attention", "capital_snapshot"} & set(first["data"]["incomplete_sections"]) \
-        or first["meta"]["last_good_sections"] == []
+    assert set(FOUR) <= set(first["data"]["incomplete_sections"]), first["data"]["incomplete_sections"]
     assert first["meta"]["last_good_sections"] == []
     assert _wait(lambda: set(FOUR) <= _stored_names()), _stored_names()
     assert seen["post_deadline_read"] == "read"
     stored = {k[3]: v[1]["last_known_at"] for k, v in msvc._COCKPIT_SECTION_LAST_GOOD.entries.items()}
     assert all(stored[name] for name in FOUR)
-    # The re-read (still cut) serves every section from its stored value.
+    # The re-read (cut again) serves all four from their stored values.
     hs._clear_all_caches(server)
     again = client.get(OVERVIEW, headers=AUTH).json()
-    # Capital is quick enough to be read fresh again; the other three are cut
-    # again and served from the stored values with their own last_known_at.
-    cached = {"trading_pulse", "today", "attention"}
-    assert set(again["meta"]["last_good_sections"]) >= cached
-    for name in cached:
+    assert set(again["meta"]["last_good_sections"]) >= set(FOUR)
+    for name in FOUR:
         staleness = again["meta"]["surfaces"][name]["staleness"]
         assert staleness["served_from"] == "cache" and staleness["last_known_at"] == stored[name]
     assert not set(FOUR) & set(again["data"]["incomplete_sections"])
     assert "runtime_health" not in again["meta"]["last_good_sections"]
+
+
+def test_tenant_header_isolates_continued_value(calibrated_control_room_client, monkeypatch):
+    client, server = calibrated_control_room_client
+    _cut_read(client, server, monkeypatch)
+    assert _wait(lambda: set(FOUR) <= _stored_names())
+    assert {k[1] for k in msvc._COCKPIT_SECTION_LAST_GOOD.entries} == {None}
+    hs._clear_all_caches(server)
+    response = client.get(OVERVIEW, headers={**AUTH, "X-Tenant-Id": "tenant-other"})
+    if response.status_code == 200:
+        assert response.json()["meta"]["last_good_sections"] == []
+    else:
+        assert response.status_code in (400, 403)
+    assert _idle()
+
+
+def test_failed_pulse_inside_grace_spawns_no_dependents_and_keeps_last_good(calibrated_control_room_client, monkeypatch):
+    client, server = calibrated_control_room_client
+    _cut_read(client, server, monkeypatch)
+    assert _wait(lambda: set(FOUR) <= _stored_names())
+    assert _idle()
+    # capital_snapshot does not depend on the pulse and may legitimately refresh.
+    def pulse_chain():
+        return {k[3]: v[1]["last_known_at"] for k, v in msvc._COCKPIT_SECTION_LAST_GOOD.entries.items()
+                if k[3] != "capital_snapshot"}
+
+    before = pulse_chain()
+    hs._clear_all_caches(server)
+
+    def failing(*args, **kwargs):
+        time.sleep(PULSE_SECONDS)
+        raise TimeoutError("pulse owner read timed out")
+
+    monkeypatch.setattr(server.cockpit_service, "get_trading_pulse", failing)
+    assert client.get(OVERVIEW, headers=AUTH).status_code == 200
+    assert _idle()
+    assert pulse_chain() == before and set(before) == {"trading_pulse", "today", "attention"}
+
+
+def test_failed_runtime_health_spawns_no_attention(calibrated_control_room_client, monkeypatch):
+    client, server = calibrated_control_room_client
+    hs._clear_all_caches(server)
+    _slow_pulse(server, monkeypatch)
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("health owner unavailable")
+
+    monkeypatch.setattr(server.cockpit_service, "get_operator_health_status", failing)
+    assert client.get(OVERVIEW, headers=AUTH).status_code == 200
+    assert _idle()
+    assert "attention" not in _stored_names()
+    assert "today" in _stored_names()
 
 
 def test_section_past_grace_is_not_remembered(calibrated_control_room_client, monkeypatch):

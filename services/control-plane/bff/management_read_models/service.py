@@ -323,29 +323,45 @@ def _cockpit_section_surface(name: str, value: Any) -> Optional[Dict[str, Any]]:
     return surf if isinstance(surf, dict) else None
 
 
-def _cockpit_remember_section(view: Optional[str], name: str, value: Any) -> None:
-    """Remember a completed, non-failed section value; failures never replace it."""
-    key = _cockpit_last_good_key(view, name)
-    if key is None or not isinstance(value, dict):
-        return
+def _cockpit_value_rememberable(name: str, value: Any) -> bool:
+    """True for a complete, non-failed section value of a last-good section."""
+    if not isinstance(value, dict):
+        return False
     surf = _cockpit_section_surface(name, value)
     if not isinstance(surf, dict):
-        return
+        return False
     if (
         surf.get("status") == "unavailable" or surf.get("reason") in _COCKPIT_LAST_GOOD_BAD_REASONS
         or surf.get("source") in {"incomplete_read", "management_read_timeout", "error"}
     ):
-        return
+        return False
     if name == "trading_pulse":
         inner = value.get("data") if isinstance(value.get("data"), dict) else value
         scope = (inner.get("summary") or {}).get("operator_scope") if isinstance(inner, dict) else None
         if not isinstance(scope, dict) and isinstance(value.get("operator_scope"), dict):
             scope = value["operator_scope"]
         if isinstance(scope, dict) and scope.get("status") in {"unavailable", "partial"}:
-            return
+            return False
         roster = ((value.get("meta") or {}).get("surfaces") or {}).get("runtime_roster")
         if isinstance(roster, dict) and roster.get("status") == "unavailable":
-            return
+            return False
+    return True
+
+
+def _cockpit_health_usable(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    surf = ((value.get("meta") or {}).get("surfaces") or {}).get("health_status")
+    return not (isinstance(surf, dict) and surf.get("status") == "unavailable")
+
+
+def _cockpit_remember_section(view: Optional[str], name: str, value: Any) -> None:
+    """Remember a completed, non-failed section value; failures never replace it."""
+    key = _cockpit_last_good_key(view, name)
+    if key is None or not isinstance(value, dict):
+        return
+    if not _cockpit_value_rememberable(name, value):
+        return
     try:
         stored = {
             "value": deepcopy(value),
@@ -6449,7 +6465,12 @@ class ManagementService:
             # for the next read; failures are filtered out inside. A section
             # holding a grace window is not remembered past its grace deadline.
             grace = management_read_grace.get()
-            if grace is None or grace.denied or time.monotonic() <= grace.grace_deadline:
+            inputs_ok = True
+            if name in ("today", "attention"):
+                # A dependent built from a failed upstream must never replace the last good value.
+                inputs_ok = _cockpit_value_rememberable("trading_pulse", results.get("trading_pulse")) and (
+                    name == "today" or _cockpit_health_usable(results.get("runtime_health")))
+            if inputs_ok and (grace is None or grace.denied or time.monotonic() <= grace.grace_deadline):
                 _cockpit_remember_section(view, name, value)
             if grace is not None and management_read_deadline.get() is not None:
                 # Response-side publication stays bound to the response deadline.
@@ -6512,23 +6533,29 @@ class ManagementService:
             background_lock = threading.RLock()
             background_submitted: Set[str] = set()
 
+            def background_ready() -> List[Any]:
+                """Dependents whose inputs are valid and whose grace has not expired."""
+                if grace is None or grace.denied or time.monotonic() > grace.grace_deadline:
+                    return []
+                ready = []
+                pulse_ok = "trading_pulse" in results and _cockpit_value_rememberable("trading_pulse", results["trading_pulse"])
+                if pulse_ok and "today" not in background_submitted:
+                    background_submitted.add("today")
+                    ready.append(("today", build_today))
+                if (
+                    pulse_ok and "runtime_health" in results and _cockpit_health_usable(results["runtime_health"])
+                    and "attention" not in background_submitted
+                ):
+                    background_submitted.add("attention")
+                    ready.append(("attention", build_attention))
+                return ready
+
             def background_step(cont: _CockpitContinuation, name: str, future: Any) -> None:
                 """Runs on the thread that finished ``future``; only submits."""
                 with background_lock:
                     results[name] = future.result()
-                    ready = []
-                    if name == "trading_pulse" and "today" not in background_submitted:
-                        background_submitted.add("today")
-                        ready.append(("today", build_today))
-                    if (
-                        {"runtime_health", "trading_pulse"} <= results.keys()
-                        and "attention" not in background_submitted
-                    ):
-                        background_submitted.add("attention")
-                        ready.append(("attention", build_attention))
-                    for dep, builder in ready:
-                        dep_future = spawn(dep, dep, builder)
-                        cont.track(dep_future, partial(background_step, cont, dep))
+                    for dep, builder in background_ready():
+                        cont.track(spawn(dep, dep, builder), partial(background_step, cont, dep))
 
             def hand_off_to_background() -> bool:
                 """Keep unfinished last-good sections running past the response."""
@@ -6547,17 +6574,7 @@ class ManagementService:
                     for fut, fname in list(pending.items()):
                         cont.track(fut, partial(background_step, cont, fname))
                     pending.clear()
-                    late_ready = []
-                    if "trading_pulse" in results and "today" not in background_submitted:
-                        background_submitted.add("today")
-                        late_ready.append(("today", build_today))
-                    if (
-                        {"runtime_health", "trading_pulse"} <= results.keys()
-                        and "attention" not in background_submitted
-                    ):
-                        background_submitted.add("attention")
-                        late_ready.append(("attention", build_attention))
-                    for dep, builder in late_ready:
+                    for dep, builder in background_ready():
                         cont.track(spawn(dep, dep, builder), partial(background_step, cont, dep))
                 cont.close()
                 return True
