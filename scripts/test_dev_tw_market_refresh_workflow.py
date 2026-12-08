@@ -1228,7 +1228,7 @@ def _run_lease_step(
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     steps = {s.get("id"): s for s in _steps() if s.get("id")}
     lease_run = steps["lease"]["run"]
-    assert "a4b0cdca261b714c386341534b07fc43badd1a7e" in lease_run
+    assert "09955f592202d0896ccc982fd76862184ee16859" in lease_run
     assert "sha256sum --check --strict" in lease_run
     # Execute the exact post-pin lease admission lines from the workflow YAML.
     body = lease_run.split("sha256sum --check --strict\n", 1)[1].replace("${{ github.event.schedule }}", schedule)

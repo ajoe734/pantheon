@@ -218,7 +218,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           repository: ajoe734/pantheon
-          ref: a4b0cdca261b714c386341534b07fc43badd1a7e
+          ref: 09955f592202d0896ccc982fd76862184ee16859
           path: .lease-controller
           fetch-depth: 1
           persist-credentials: false
@@ -886,12 +886,12 @@ jobs:
           unset BASH_ENV ENV PYTHONPATH PYTHONHOME CDPATH
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           controller="${GITHUB_WORKSPACE}/.lease-controller"
-          [[ "$(git -C "${controller}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           # This is an observed engineering budget, not reserved capacity.
@@ -962,6 +962,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -977,12 +978,13 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           exec {token_fd}<<<"${lease_token}"
           env -i \
             PATH="${PATH}" HOME="${HOME}" LANG=C.UTF-8 \
+            PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA="${PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA:-1500}" \
             PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONSTARTUP= PYTHONINSPECT= \
             python3 "${controller}/scripts/dev_environment_lease.py" heartbeat-loop \
               --repository ajoe734/execute-plans \
@@ -1298,8 +1300,8 @@ jobs:
         run: |
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           exec "${controller}/scripts/run_with_dev_environment_lease.sh" \
             python3 "${GITHUB_WORKSPACE}/.agora-gate-controller/scripts/capture_dev_artifact_baseline.py" \
@@ -1477,8 +1479,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           case "${DEV_AUTH_PROFILE}" in
             strict)
@@ -1590,8 +1592,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           outcome_dir="${RUNNER_TEMP}/pantheon-market-refresh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           install -d -m 0700 "${outcome_dir}"
@@ -1773,8 +1775,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           outcome_dir="${RUNNER_TEMP}/pantheon-taifex-refresh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           install -d -m 0700 "${outcome_dir}"
@@ -1865,8 +1867,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           outcome_dir="${RUNNER_TEMP}/pantheon-bounded-taifex-refresh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           install -d -m 0700 "${outcome_dir}"
@@ -1983,8 +1985,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           # The guard binary above is the immutable pinned trust root; the
           # guarded command below comes from the accepted dev-tip controller
@@ -2234,8 +2236,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           PANTHEON_ENVIRONMENT_LEASE_TOKEN="${lease_token}" \
             exec "${GITHUB_WORKSPACE}/.lease-controller/scripts/run_with_dev_environment_lease.sh" \
@@ -2334,8 +2336,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           # Advisory mode: the guarded child always exits 0 so the lease guard
           # keeps the heartbeat and never quarantines the lease; the real exit
@@ -2715,8 +2717,8 @@ jobs:
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           case "${DEV_AUTH_PROFILE}" in
             strict)
@@ -3060,6 +3062,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -3083,8 +3086,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           heartbeat_stopped() {
@@ -3151,6 +3154,9 @@ jobs:
             echo "Could not identity-safely stop heartbeat; refusing release." >&2
             exit 75
           }
+          if [[ -n "${LEASE_HEARTBEAT_LOG:-}" && -s "${LEASE_HEARTBEAT_LOG}" ]]; then
+            sed -n '1,200p' "${LEASE_HEARTBEAT_LOG}" >&2 || true
+          fi
 
           if [[ "${complete_success}" != "true" || -e "${LEASE_FAILURE_FILE}" ]]; then
             echo "Protected dev sequence was incomplete; lease quarantined until TTL." >&2
@@ -3201,7 +3207,7 @@ jobs:
             echo "- Rollback BFF baseline: \`${{ steps.rollback_baseline.outputs.sha }}\`"
             echo "- Rollback FE baseline: \`${{ steps.rollback_baseline.outputs.frontend_sha }}\`"
             echo "- Lease: \`${{ steps.lease.outputs.lease_id }}\`"
-            echo "- Controller: \`a4b0cdca261b714c386341534b07fc43badd1a7e\`"
+            echo "- Controller: \`09955f592202d0896ccc982fd76862184ee16859\`"
             echo "- Target: \`dev/${TARGET_COMPONENT}\`"
             echo "- Deploy deadline: \`${{ vars.DEV_DEPLOY_DEADLINE_SECONDS || '7200' }}s\`"
             echo "- PPL-ALLOC-009 dev proof enabled: \`${PPL_ALLOC_009_DEV_PROOF_ENABLED}\`"
@@ -3247,7 +3253,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           repository: ajoe734/pantheon
-          ref: a4b0cdca261b714c386341534b07fc43badd1a7e
+          ref: 09955f592202d0896ccc982fd76862184ee16859
           path: .lease-controller
           fetch-depth: 1
           persist-credentials: false
@@ -4126,7 +4132,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           repository: ajoe734/pantheon
-          ref: a4b0cdca261b714c386341534b07fc43badd1a7e
+          ref: 09955f592202d0896ccc982fd76862184ee16859
           path: .lease-controller
           fetch-depth: 1
           persist-credentials: false
@@ -4252,11 +4258,11 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           [[ -n "${lease_token}" ]] || { echo "COORDINATION_REPO_TOKEN is required for the qualification lease." >&2; exit 1; }
           controller="${GITHUB_WORKSPACE}/.lease-controller"
-          [[ "$(git -C "${controller}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
@@ -4420,6 +4426,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -4433,8 +4440,8 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           heartbeat_stopped() {
@@ -4487,6 +4494,9 @@ jobs:
             echo "Could not identity-safely stop heartbeat; refusing release." >&2
             exit 75
           }
+          if [[ -n "${LEASE_HEARTBEAT_LOG:-}" && -s "${LEASE_HEARTBEAT_LOG}" ]]; then
+            sed -n '1,200p' "${LEASE_HEARTBEAT_LOG}" >&2 || true
+          fi
           if [[ -e "${LEASE_FAILURE_FILE}" ]]; then
             echo "Lease heartbeat failed; lease quarantined until TTL." >&2
             sed -n '1,200p' "${LEASE_FAILURE_FILE}" >&2 2>/dev/null || true
@@ -4700,7 +4710,7 @@ jobs:
           git checkout -q --detach "${target_sha}"
           git submodule update --init --recursive --depth 1
           # Immutable trust root for every lease operation, separate from the payload.
-          controller_sha=a4b0cdca261b714c386341534b07fc43badd1a7e
+          controller_sha=09955f592202d0896ccc982fd76862184ee16859
           mkdir .lease-controller
           git -C .lease-controller init -q
           git -C .lease-controller remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
@@ -5126,11 +5136,11 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           [[ -n "${lease_token}" ]] || { echo "COORDINATION_REPO_TOKEN is required for the qualification lease." >&2; exit 1; }
           controller="${GITHUB_WORKSPACE}/.lease-controller"
-          [[ "$(git -C "${controller}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
@@ -5834,6 +5844,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -5847,8 +5858,8 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           heartbeat_stopped() {
@@ -5901,6 +5912,9 @@ jobs:
             echo "Could not identity-safely stop heartbeat; refusing release." >&2
             exit 75
           }
+          if [[ -n "${LEASE_HEARTBEAT_LOG:-}" && -s "${LEASE_HEARTBEAT_LOG}" ]]; then
+            sed -n '1,200p' "${LEASE_HEARTBEAT_LOG}" >&2 || true
+          fi
           if [[ -e "${LEASE_FAILURE_FILE}" ]]; then
             echo "Lease heartbeat failed; lease quarantined until TTL." >&2
             sed -n '1,200p' "${LEASE_FAILURE_FILE}" >&2 2>/dev/null || true
@@ -6008,7 +6022,7 @@ jobs:
           target_sha="$(git rev-parse --verify "${TARGET_REF}^{commit}")"
           git checkout -q --detach "${target_sha}"
           git submodule update --init --recursive --depth 1
-          controller_sha=a4b0cdca261b714c386341534b07fc43badd1a7e
+          controller_sha=09955f592202d0896ccc982fd76862184ee16859
           mkdir .lease-controller
           git -C .lease-controller init -q
           git -C .lease-controller remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
@@ -6145,11 +6159,11 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           [[ -n "${lease_token}" ]] || { echo "COORDINATION_REPO_TOKEN is required for the deployment lease." >&2; exit 1; }
           controller="${GITHUB_WORKSPACE}/.lease-controller"
-          [[ "$(git -C "${controller}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
           chmod 0700 "${lease_dir}"
@@ -6325,8 +6339,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           export DEV_DEPLOY_SSH_KEY_FILE="${credentials_dir}/deploy_key"
@@ -6410,6 +6424,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -6424,8 +6439,8 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           heartbeat_stopped() {
@@ -6478,6 +6493,9 @@ jobs:
             echo "Could not identity-safely stop heartbeat; refusing release." >&2
             exit 75
           }
+          if [[ -n "${LEASE_HEARTBEAT_LOG:-}" && -s "${LEASE_HEARTBEAT_LOG}" ]]; then
+            sed -n '1,200p' "${LEASE_HEARTBEAT_LOG}" >&2 || true
+          fi
           if [[ "${RESTORE_OUTCOME}" != "success" || -e "${LEASE_FAILURE_FILE}" ]]; then
             echo "Restore accepted baseline was incomplete; lease quarantined until TTL." >&2
             sed -n '1,200p' "${LEASE_FAILURE_FILE}" >&2 2>/dev/null || true

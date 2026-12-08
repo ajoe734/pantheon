@@ -52,8 +52,8 @@ def test_baseline_is_guarded_and_uploaded_before_candidate_mutation():
     assert sorted(required, key=order.index) == required
     capture = step(DEPLOY, "artifact_baseline")
     assert "run_with_dev_environment_lease.sh" in capture["run"]
-    assert "d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac" in capture["run"]
-    assert "6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2" in capture["run"]
+    assert "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1" in capture["run"]
+    assert "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9" in capture["run"]
     assert "capture_dev_artifact_baseline.py" in capture["run"]
     assert "acquire" not in capture["run"]  # no replacement lease authority
     assert "CLIENT_SECRET" not in step(DEPLOY, "artifact_baseline_upload")["with"]["path"]

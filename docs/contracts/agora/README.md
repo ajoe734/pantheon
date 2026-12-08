@@ -94,6 +94,12 @@ reachable from `dev`, descend from the respective handoff runtime, and retain
 the exact generated frontend type bytes. This lets the manifest bind a later
 workflow/controller-only delivery commit without weakening the source
 contract proof or creating a self-referential handoff commit.
+When explicit runtime commits are given, `write` reads each Agora handoff at
+the commit the Root deploys (`git log -n1 <runtime> -- <handoff>`), not at the
+moving dev tip; the dev refs only prove those commits are on `dev`. A later
+handoff-binding merge therefore cannot reject an older exact pair, and a pair
+whose own handoff does not match it is still refused. The manifest records the
+handoff commit it read for each side, and `deployment-gate` reuses it.
 The two runtime arguments bind the actual deployment payloads to the accepted
 manifest instead of merely proving that older compatible commits remain in
 `dev` history. With both arguments present, `--evidence-out` records the exact
@@ -101,3 +107,5 @@ manifest digest and backend/frontend Git commit/tree identities for the
 frontend release controller to consume before its hosted symlink switch.
 `verify --allow-pending` remains a repository-inspection path only; it is never
 used by the accepting deployment workflow.
+
+Pinned reads (follow-up): when a checkout's HEAD differs from the Root's runtime commit and that runtime contains the handoff commit, working-tree and local-contract hashes are verified against git bytes at the runtime commit; when HEAD equals the runtime commit the on-disk tree is still hashed, so a dirty tree is refused.
