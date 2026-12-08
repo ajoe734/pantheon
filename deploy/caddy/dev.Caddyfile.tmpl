@@ -7,11 +7,12 @@
 #
 # Upstream is the operator-bff container published on the dev compose stack.
 __BFF_HOST__ {
-	# Edge HSTS + drop the upstream Server banner. The app itself sets
-	# X-Content-Type-Options / X-Frame-Options / Referrer-Policy (BFF
-	# _SecurityHeadersMiddleware), so they are not duplicated here.
+	# Edge HSTS + strict API CSP + drop the upstream Server banner. The app
+	# itself sets X-Content-Type-Options / X-Frame-Options / Referrer-Policy
+	# (BFF _SecurityHeadersMiddleware), so they are not duplicated here.
 	header {
 		Strict-Transport-Security "max-age=31536000"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
 		-Server
 	}
 	# DoS backstop: the operator API only takes JSON command/metadata bodies
@@ -26,14 +27,18 @@ __BFF_HOST__ {
 # Static execute-plans build installed by the dev FE deploy flow.
 __FE_HOST__ {
 	root * __FE_ROOT__
-	# Baseline security headers for the browser-facing operator SPA. CSP is
-	# intentionally omitted here (it needs the FE build's script/style origins
-	# to avoid breaking the app) and tracked as a follow-up.
+	# Baseline security headers for the browser-facing operator SPA.
+	# Strict CSP per SD_FREEZE_VEGA_LITE §1 & §4: script-src is locked strictly
+	# to 'self' (no dynamic eval or inline scripts) so Vega-Lite runs via
+	# vega-interpreter AST evaluation and D1-reviewed plugins stay same-origin
+	# while allowing the Vite bundle, BFF API/SSE origin, and GCP Identity
+	# Platform auth endpoints.
 	header {
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy no-referrer
 		Strict-Transport-Security "max-age=31536000"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://__BFF_HOST__ wss://__BFF_HOST__ https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://*.web.app; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 		-Server
 	}
 	# The release manifest must never fall through to the SPA shell.  An empty

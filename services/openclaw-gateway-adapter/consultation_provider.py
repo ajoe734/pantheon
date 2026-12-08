@@ -804,6 +804,43 @@ MEETING_ROUND_EVENT_CONTENT_SCHEMA: dict[str, Any] = {
         "changed": {"type": "boolean"},
         "label": {"type": "string"},
         "assigned_case": {"type": ["string", "null"]},
+        "chair_decision": {
+            "type": "object",
+            "required": ["decision"],
+            "properties": {
+                "decision": {"type": "string", "enum": ["continue", "conclude", "wait_for_evidence"]},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "wait_for": {
+                    "type": "object",
+                    "properties": {
+                        "ticket_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "question": {"type": "string", "minLength": 1, "maxLength": 2000},
+                        "assignee": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "assignee_kind": {"enum": ["persona", "human"]},
+                        "deliverable": {"type": "string", "minLength": 1, "maxLength": 2000},
+                        "acceptance_criterion": {"type": "string", "minLength": 1, "maxLength": 2000},
+                        "source_refs": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": {"type": "string", "maxLength": 256},
+                        },
+                        "source_action_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "deadline_at": {"type": "string", "maxLength": 64},
+                        "wait_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                        "human_requirement": {"type": "string", "minLength": 1, "maxLength": 2000},
+                        "required_data": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "uniqueItems": True,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 256},
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "additionalProperties": False,
+        },
     },
     "additionalProperties": False,
 }
@@ -848,9 +885,12 @@ MEETING_SYNTHESIS_EVENT_CONTENT_SCHEMA: dict[str, Any] = {
                         "required": ["source_action_id", "assignee", "assignee_kind", "deliverable",
                                      "acceptance_criterion", "source_refs"],
                         "properties": {
-                            "source_action_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                            "source_action_id": {"type": "string", "minLength": 1, "maxLength": 256,
+                                                 "description": "Stable identity of distinct new work; never a prior_actions action_id/ticket_id or a canonical Research rt-action-<32 lowercase hex digits> ticket reference, plain or meeting_action: prefixed, even when not loaded."},
                             "assignee": {"type": "string", "minLength": 1, "maxLength": 256},
                             "assignee_kind": {"enum": ["persona", "human"]},
+                            "subject": {"type": "string", "minLength": 1, "maxLength": 120,
+                                        "description": "Brief, specific, operator-readable ticket subject written for this work in the meeting's language when known; not a copy of the deliverable or criterion."},
                             "deliverable": {"type": "string", "minLength": 1, "maxLength": 2000},
                             "acceptance_criterion": {"type": "string", "minLength": 1, "maxLength": 2000},
                             "source_refs": {"type": "array", "minItems": 1, "maxItems": 8,
@@ -876,7 +916,7 @@ MEETING_SYNTHESIS_EVENT_CONTENT_SCHEMA: dict[str, Any] = {
                     "type": "array", "maxItems": 8,
                     "items": {
                         "type": "object",
-                        "required": ["action_id", "decision", "reason", "acceptance_criterion", "evidence_refs"],
+                        "required": ["action_id", "decision", "reason", "evidence_refs"],
                         "properties": {
                             "action_id": {"type": "string", "maxLength": 256},
                             "decision": {"enum": ["accept", "return"]},
@@ -978,8 +1018,9 @@ def _meeting_persona_prompt(
             "and empirical test; otherwise record outcome=no_testable_hypothesis."
             " Round suggestions are advisory and must never be automatically adopted. Explicitly adopt "
             "research follow-up in actions, independently of formal proposals (zero proposals is valid). "
-            "Each action needs a stable source_action_id, accountable assignee and assignee_kind, testable "
-            "deliverable, acceptance_criterion, source_refs and due_at or explicitly identified next_review. "
+            "Each action needs a stable source_action_id, accountable assignee and assignee_kind, a brief "
+            "specific operator-readable subject (at most 120 characters, in the meeting's language when "
+            "known, not a truncated copy of the deliverable), testable deliverable, acceptance_criterion, source_refs and due_at or explicitly identified next_review. "
             "Declare optional required_data as at most 8 dataset IDs only when this deliverable actually "
             "needs them, including restricted/licensed feeds. Evidence-only analysis of supplied case "
             "contents may omit required_data; do not infer a feed requirement from Persona defaults. "
@@ -990,12 +1031,27 @@ def _meeting_persona_prompt(
             "Use assignee=operator for human work: this is the existing tenant operator inbox, "
             "where an authenticated operator can supply the material. Do not invent usernames or "
             "infer a human recipient from convened_by, role labels or the chair's identity. "
-            "Review prior_actions first: compare submitted evidence contents to the exact acceptance_criterion; "
-            "emit action_reviews with the original action_id, accept/return, reason, exact criterion, "
-            "its submitted revision and evidence_refs naming every submitted evidence artifact_id you read "
-            "(optionally adding meeting_action:<action_id> as context). "
+            "Review prior_actions first: compare submitted evidence contents to the original acceptance_criterion; "
+            "emit action_reviews with the original action_id, submitted_revision (the exact integer revision you read), "
+            "accept/return, reason, and evidence_refs naming every submitted evidence artifact_id you read "
+            "(optionally adding meeting_action:<action_id> as context). The service retrieves the full canonical "
+            "acceptance_criterion from that exact submitted revision; you may omit acceptance_criterion when "
+            "submitted_revision is supplied, and if you restate acceptance_criterion it must match verbatim. "
+            "Return corrections on that original ticket through action_reviews with decision=return "
+            "and an actionable reason explaining the unmet criterion and the correction required. "
+            "Never repeat a prior action_id or ticket_id (including meeting_action:<action_id>) as an "
+            "actions source_action_id: that would open a second Research ticket. Reserve actions for "
+            "distinct new work, which may use prior research as cited support and may have the same assignee. "
+            "Research ticket identities rt-action-<32 lowercase hex digits>, plain or meeting_action: "
+            "prefixed, are reserved even when their prior_actions page is not loaded or its owner read "
+            "is unavailable. Leave such references visibly unresolved until their evidence is read; "
+            "never invent an action_review from an unloaded reference. "
             "Do not accept evidence that is unavailable, truncated or not read. "
             "Outstanding, overdue or blocked work stays on its original ticket; do not create replacements. "
+            "When prior_actions_source.named_original is present, the Persona explicitly asked to continue that "
+            "one original ticket at its stated submitted revision: review the prior_actions item marked "
+            "named_original first. If its status is not ok (missing, denied, revision changed or unavailable), "
+            "state that exact reason and keep the original open; never substitute another ticket for it. "
             "Continuation pages remain pending agenda, never imply completion. For justified no action, "
             "emit actions=[] with no_action_reason; REVIEW creates no work."
         )
@@ -1005,6 +1061,14 @@ def _meeting_persona_prompt(
             "Every round-1 position is labelled by role and style only. State what you accept "
             "(accepted), what you dispute and why (disputed), and whether your position changed "
             "(changed: true/false)."
+            + (
+                " Before the round-2 evidence cutoff, the chair may optionally include chair_decision "
+                "(decision: continue, conclude, or wait_for_evidence with wait_for naming ticket_id "
+                "or a concrete research assignment, question, assignee, assignee_kind, acceptance_criterion, "
+                "and deadline_at/wait_seconds)."
+                if round_val == 2
+                else ""
+            )
             + role_instruction
         )
     else:

@@ -425,3 +425,128 @@ def test_issuer_without_pre_deploy_container_keeps_empty_image_baseline(tmp_path
     assert result.returncode == 0, result.stdout + result.stderr
     assert next(r for r in final if r["service"] == "dev-paper-principal-issuer")["image"] == CAND
     assert not (tmp_path / "tags.json").exists()
+
+
+# ---- DEV-COMPENSATION-RETAG-BASELINE-20261208: tag map restored on compensation ----
+
+RT_OLD = {"a": "sha256:" + "a" * 64, "b": "sha256:" + "b" * 64, "p": "sha256:" + "d" * 64}
+RT_CAND = {"a": "sha256:" + "1" * 64, "b": "sha256:" + "2" * 64, "p": "sha256:" + "3" * 64}
+
+
+def _rt_env(tmp_path: Path, tags: dict, retained: list[str], protect: dict | None = None):
+    state = tmp_path / "tags.json"
+    state.write_text(json.dumps({"tags": tags, "retained": retained, "protect": protect or {}}))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "docker"
+    stub.write_text(f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+p = Path({str(state)!r}); d = json.loads(p.read_text()); a = sys.argv[1:]
+if a[:2] == ["image", "inspect"]:
+    ref = a[-1]
+    if "--format" in a:
+        if ref in d["tags"]: print(d["tags"][ref]); sys.exit(0)
+        sys.exit(1)
+    sys.exit(0 if ref in d["retained"] else 1)
+elif a[:2] == ["image", "ls"]:
+    for k, v in d["protect"].items():
+        if k in " ".join(a): print(v)
+elif a[0] == "tag":
+    if a[2].endswith("unwritable"): sys.exit(1)
+    d["tags"][a[2]] = a[1]; p.write_text(json.dumps(d))
+elif a[0] == "compose" and "config" in a:
+    print(json.dumps({{"services": {{"svc-a": {{"image": "pantheon-svc-a:latest"}}, "svc-b": {{}},
+        "svc-p": {{"image": "pantheon-gw:2026.7.1"}}}},
+        "filler": "x" * int(__import__("os").environ.get("STUB_COMPOSE_PAD", "0"))}}))
+""")
+    stub.chmod(0o755)
+    root = tmp_path / "artifacts"
+    (root / "baseline-1-1-c").mkdir(parents=True, mode=0o700)
+    return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PANTHEON_DEV_ARTIFACT_ROOT": str(root),
+            "PANTHEON_DEV_ARTIFACT_RUN_ID": "1", "PANTHEON_DEV_ARTIFACT_ATTEMPT": "1",
+            "PANTHEON_DEV_ARTIFACT_CANDIDATE_ID": "c"}, root / "baseline-1-1-c" / "compose-image-refs.txt", state
+
+
+def _rt_sh(env, body: str):
+    prelude = 'set -euo pipefail\ninfo() { echo "[info] $*"; }\n' + _function("dev_compose_image_refs_file") \
+        + _function("record_dev_compose_image_refs") + _function("repoint_dev_compose_image_refs")
+    return subprocess.run(["bash", "-c", prelude + body], env=env, capture_output=True, text=True, timeout=60)
+
+
+def _rt_baseline(tmp_path, rows):
+    f = tmp_path / "baseline.txt"
+    f.write_text("".join(f"{s}|{i}\n" for s, i in rows))
+    return f
+
+
+def test_interrupted_build_repoints_candidate_tags_and_records_reference_without_container(tmp_path):
+    env, refs, state = _rt_env(tmp_path, {"pantheon-svc-a:latest": RT_OLD["a"], "pantheon-svc-b:latest": RT_OLD["b"],
+                                       "pantheon-gw:2026.7.1": RT_OLD["p"]},
+                            list(RT_OLD.values()), protect={"svc-p": "dddddddddddd"})
+    # svc-p has no running container (empty baseline image): recorded via its pantheon-protect tag.
+    d = json.loads(state.read_text()); d["tags"]["dddddddddddd"] = RT_OLD["p"]; state.write_text(json.dumps(d))
+    baseline = _rt_baseline(tmp_path, [("svc-a", RT_OLD["a"]), ("svc-b", RT_OLD["b"]), ("svc-p", "")])
+    res = _rt_sh(env, f'record_dev_compose_image_refs {baseline}')
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert refs.read_text().splitlines() == [
+        f"svc-a|pantheon-svc-a:latest|{RT_OLD['a']}", f"svc-b|pantheon-svc-b:latest|{RT_OLD['b']}",
+        f"svc-p|pantheon-gw:2026.7.1|{RT_OLD['p']}"]
+    assert oct(refs.stat().st_mode & 0o777) == "0o600"
+    # The compose build tagged candidates; the external compensation (new process) re-points them.
+    d = json.loads(state.read_text())
+    d["tags"].update({"pantheon-svc-a:latest": RT_CAND["a"], "pantheon-svc-b:latest": RT_CAND["b"],
+                      "pantheon-gw:2026.7.1": RT_CAND["p"]})
+    d["retained"] += list(RT_CAND.values()); state.write_text(json.dumps(d))
+    res = _rt_sh(env, "repoint_dev_compose_image_refs")
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    tags = json.loads(state.read_text())["tags"]
+    assert tags["pantheon-svc-a:latest"] == RT_OLD["a"] and tags["pantheon-gw:2026.7.1"] == RT_OLD["p"]
+    assert f"re-pointed pantheon-svc-a:latest from {RT_CAND['a'][7:19]} to {RT_OLD['a'][7:19]}" in out
+    assert "sha256" not in out and "services" not in out
+
+
+def test_record_survives_compose_config_larger_than_max_arg_strlen(tmp_path):
+    env, refs, _state = _rt_env(tmp_path, {}, [], protect={"svc-p": "dddddddddddd"})
+    env["STUB_COMPOSE_PAD"] = str(300_000)  # real docker-compose.yml config is ~210 KB (> 128 KiB E2BIG)
+    d = json.loads(_state.read_text()); d["tags"]["dddddddddddd"] = RT_OLD["p"]; _state.write_text(json.dumps(d))
+    baseline = _rt_baseline(tmp_path, [("svc-a", RT_OLD["a"]), ("svc-p", "")])
+    res = _rt_sh(env, f"record_dev_compose_image_refs {baseline}")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "no resolvable reference" not in res.stdout
+    assert refs.read_text().splitlines() == [
+        f"svc-a|pantheon-svc-a:latest|{RT_OLD['a']}", f"svc-p|pantheon-gw:2026.7.1|{RT_OLD['p']}"]
+
+
+def test_partial_switch_only_moves_mismatched_tags(tmp_path):
+    env, refs, state = _rt_env(tmp_path, {"pantheon-svc-a:latest": RT_OLD["a"], "pantheon-svc-b:latest": RT_CAND["b"]},
+                            list(RT_OLD.values()) + list(RT_CAND.values()))
+    refs.write_text(f"svc-a|pantheon-svc-a:latest|{RT_OLD['a']}\nsvc-b|pantheon-svc-b:latest|{RT_OLD['b']}\n")
+    res = _rt_sh(env, "repoint_dev_compose_image_refs")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "re-pointed 1 compose image references" in res.stdout
+    assert json.loads(state.read_text())["tags"]["pantheon-svc-b:latest"] == RT_OLD["b"]
+
+
+def test_unrecoverable_reference_is_named(tmp_path):
+    env, refs, _state = _rt_env(tmp_path, {"pantheon-svc-a:latest": RT_CAND["a"]}, [RT_CAND["a"]])
+    refs.write_text(f"svc-a|pantheon-svc-a:latest|{RT_OLD['a']}\n")
+    res = _rt_sh(env, "repoint_dev_compose_image_refs")
+    assert res.returncode != 0
+    assert "compose_image_retag_incomplete: svc-a|pantheon-svc-a:latest|recorded image" in res.stdout + res.stderr
+
+
+def test_no_map_is_a_noop(tmp_path):
+    env, _refs, _s = _rt_env(tmp_path, {}, [])
+    res = _rt_sh(env, "repoint_dev_compose_image_refs")
+    assert res.returncode == 0 and "tags not re-pointed" in res.stdout
+
+
+def test_every_compensation_path_repoints_and_record_precedes_build():
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "repoint_dev_compose_image_refs || true" in _function("rollback_dev_bff_on_failure")
+    external = source[source.index("artifact_rc=0"): source.index("component bff exact artifact")]
+    assert "repoint_dev_compose_image_refs" in external and "PANTHEON_DEV_ARTIFACT_TARGET" in external
+    root = source[source.index("DEV_STEADY_SERVICE_BASELINE_FILE=\"$(mktemp)\""):]
+    assert root.index("record_dev_compose_image_refs") < root.index("docker compose -p pantheon -f docker-compose.yml build")

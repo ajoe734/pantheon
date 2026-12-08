@@ -112,6 +112,16 @@ class DirectoryLedger:
 @pytest.fixture
 def hosted_client(monkeypatch, request):
     source._setup_env.__wrapped__(monkeypatch)
+    from http.server import ThreadingHTTPServer
+
+    class ConcurrentOwners(ThreadingHTTPServer):
+        # One fixture socket represents independent hosted owner services.
+        # Serial handlers and TCPServer's five-slot backlog inject connection
+        # timeouts into the parallel section contract, before an owner reads.
+        request_queue_size = 128
+        daemon_threads = True
+
+    monkeypatch.setattr(source, "HTTPServer", ConcurrentOwners)
     dataset = hosted_dataset(getattr(request, "param", 165))
     ledger = DirectoryLedger(dataset["personas"])
     monkeypatch.setattr(ps, "_persona_provisioning_store", lambda: ledger)
@@ -240,8 +250,8 @@ def test_seven_concurrent_reads(hosted_client, monkeypatch):
     assert responses[0].json()["data"]["id"] == "management-cockpit"
     assert calls["_pm12_persona_league_rows"] == 1
     assert calls["_pm12_attach_ranking_snapshot"] == 2  # rolling + quarterly
-    # One rolling and one quarterly projection of each row.
-    assert calls["_pm12_persona_league_ranking_item"] == 170 * 2
+    # One rolling and one quarterly projection per admitted trading persona (3 active runtimes; retired probes excluded per AC 1).
+    assert calls["_pm12_persona_league_ranking_item"] == 3 * 2
     assert server.ledger.calls == 1
     for name in ("personas_collection", "bindings_collection", "runtime_bindings_collection",
                  "capital_pools_collection", "deployment_plans_collection", "telemetry_summaries_collection",

@@ -454,3 +454,60 @@ def test_paper_gate_alone_completes_a_pool_activation_whatever_its_direction():
     assert t.required_deciders('capital_pool_activation',
                                _pool_activation('increase', [('other', 'automated_gate')])) == 2
     assert t.required_deciders('rebalance_apply', _pool_activation('increase', gate)) == 2
+
+
+def test_trade_lesson_candidate_target_validation_and_human_only_authority():
+    from services.governance import main as gov_main
+    from services.governance.models import ProposeApprovalRequest, TargetType
+
+    assert TargetType.TRADE_LESSON_CANDIDATE.value == 'trade_lesson_candidate'
+    assert ad.TargetType.TRADE_LESSON_CANDIDATE.value == 'trade_lesson_candidate'
+
+    valid_body = ProposeApprovalRequest.model_validate({
+        'expected_version': 0,
+        'tenant_id': 'tenant-alpha',
+        'owner_user_id': 'op-1',
+        'target_type': 'trade_lesson_candidate',
+        'target_id': 'lesson-4',
+        'target_version': 'v1',
+        'persona_id': 'p1',
+        'risk_level': 'medium',
+        'expires_at': '2099-01-01T00:00:00Z',
+        'subject': {
+            'purpose': 'trade_lesson_endorsement',
+            'lesson_candidate_id': 'lesson-4',
+            'reflection_version': 'v1',
+            'persona_id': 'p1',
+        },
+    })
+    assert gov_main.lesson_candidate_proposal_errors(valid_body) == []
+    decision = ad.ApprovalDecision.create_proposed(
+        decision_id='apv-tlc-unit',
+        **valid_body.model_dump(mode='json', exclude={'expected_version', 'decision_id'}),
+    )
+    assert not decision.validate()
+    with pytest.raises(ValueError, match='not authorized'):
+        decision.accept_review('automated_gate', 'bot-1')
+    decision.accept_review('governance_reviewer', 'rev-1')
+    decision.decide('approved', 'reviewed lesson', actor_role='governance_reviewer', actor_id='rev-1')
+    evidence = ApprovalEvidence.model_validate(snapshot(decision))
+    evidence.require_valid(expected={
+        'tenant_id': 'tenant-alpha',
+        'target_type': 'trade_lesson_candidate',
+        'target_id': 'lesson-4',
+        'target_version': 'v1',
+    })
+    # Cannot satisfy unrelated target consumers.
+    for other_target in ('registry_entry', 'lesson_gate_check_proposal', 'strategy_spec'):
+        with pytest.raises(ApprovalInvalid):
+            evidence.require_valid(expected={'target_type': other_target})
+
+    # Low risk, missing persona_id, or mismatched subject fail closed.
+    low_risk = valid_body.model_copy(update={'risk_level': 'low'})
+    assert any('risk_level' in e for e in gov_main.lesson_candidate_proposal_errors(low_risk))
+    no_persona = valid_body.model_copy(update={'persona_id': None})
+    assert any('persona_id' in e for e in gov_main.lesson_candidate_proposal_errors(no_persona))
+    bad_purpose = valid_body.model_copy(update={'subject': {**valid_body.subject, 'purpose': 'other'}})
+    assert any('purpose' in e for e in gov_main.lesson_candidate_proposal_errors(bad_purpose))
+    bad_target = valid_body.model_copy(update={'subject': {**valid_body.subject, 'lesson_candidate_id': 'other'}})
+    assert any('lesson_candidate_id' in e for e in gov_main.lesson_candidate_proposal_errors(bad_target))

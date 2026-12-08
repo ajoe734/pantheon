@@ -221,15 +221,21 @@ def create_management_router(runtime: SourceIngestionRuntime) -> APIRouter:
     def list_management_sources(
         source_kind: str | None = None,
         lifecycle_state: str | None = None,
+        include_state: bool = False,
     ) -> dict[str, Any]:
         instances = runtime.source_management_store.list_instances(
             source_kind=source_kind,
             lifecycle_state=lifecycle_state,
         )
-        return {
+        response = {
             "sources": [inst.to_dict() for inst in instances],
             "count": len(instances),
         }
+        if include_state:
+            response["states"] = runtime.source_management_store.get_instance_states(
+                [inst.data_source_id for inst in instances]
+            )
+        return response
 
     @router.get("/api/source-ingest/management/sources/{source_instance_id}")
     def get_management_source(source_instance_id: str) -> dict[str, Any]:

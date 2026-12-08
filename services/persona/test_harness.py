@@ -360,3 +360,35 @@ def test_internal_unknown_action_cannot_bypass_adoption(system):
     with pytest.raises(HarnessError, match="unknown_harness_action"):
         system[2].operate("p-alpha", "patch-1", "typo", "owner-actor")
     assert system[2].read("p-alpha")["active_version"] == 1
+
+
+@pytest.mark.parametrize(("patch_type", "change", "expected_reason"), [
+    # Guardrails cannot be mutated at all, even when shrinking or repeating allowed_tools.
+    ("tool_profile", {"guardrails": {"allowed_tools": [], "forbidden_solo_actions": BASE["guardrails"]["forbidden_solo_actions"]}}, "use_tool_capability_request"),
+    ("behavior", {"guardrails": copy.deepcopy(BASE["guardrails"])}, "use_tool_capability_request"),
+    # tool_guidance for an ungranted tool redirects to ToolCapabilityRequest.
+    ("tool_profile", {"tool_guidance": {"research.read": "ok", "source.events.read": "ask"}}, "use_tool_capability_request"),
+    # Nested security/permission/sandbox/credential/tenant/governance keys are rejected fail-closed.
+    ("threshold", {"cycle_thresholds": {"minimum_evidence_count": 4, "minimum_confidence": 0.85, "allowed_tools": ["exec"]}}, "use_tool_capability_request"),
+    ("threshold", {"cycle_thresholds": {"minimum_evidence_count": 4, "minimum_confidence": 0.85, "sandbox": "disabled"}}, "forbidden_nested_harness_field"),
+    ("consult_policy", {"consult_policy": [{"action": "trial_admission", "required_roles": ["risk_persona"], "tenant_scope": "all"}]}, "forbidden_nested_harness_field"),
+    ("workflow", {"workflow": {"cadence_seconds": 3600, "steps": ["observe", "consult", "review"], "credential": "raw-secret"}}, "forbidden_nested_harness_field"),
+    ("memory_policy", {"memory_retrieval_policy": {"scopes": ["own_private"], "max_items": 5, "minimum_confidence": 0.9, "governance_decision": "approved"}}, "forbidden_nested_harness_field"),
+])
+def test_harness_patch_restricts_approved_learning_fields_including_nested_inputs(system, patch_type, change, expected_reason):
+    initialize(system)
+    submit(system, patch_type=patch_type, proposed_change=change)
+    resp = system[0].post(ROOT + "/patches/patch-1/precheck", headers=headers())
+    assert resp.status_code == 422, resp.text
+    assert expected_reason in resp.json()["detail"]["reasons"]
+    state = system[2].read("p-alpha")
+    assert state["active_version"] == 1 and len(state["versions"]) == 1
+    assert state["versions"][0]["surface"]["guardrails"] == BASE["guardrails"]
+
+
+def test_harness_tool_profile_still_allows_tool_guidance_for_existing_allowed_tools(system):
+    initialize(system)
+    submit(system, patch_type="tool_profile", proposed_change={"tool_guidance": {"research.read": "Prefer PIT snapshots first."}})
+    resp = system[0].post(ROOT + "/patches/patch-1/precheck", headers=headers())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "previewed"

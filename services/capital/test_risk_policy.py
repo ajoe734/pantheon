@@ -2742,6 +2742,9 @@ def test_blueprint_limits_evaluator_missing_facts_reduce_only_and_configured_bou
         "max_leverage",
         "max_single_name_weight",
         "min_cash_reserve_pct",
+        # Operator decision 2026-11-24: the paper pool drawdown ladder bounds.
+        "drawdown_warn",
+        "drawdown_risk_off",
     }
 
     policy = RiskPolicy.from_mapping(
@@ -2761,6 +2764,7 @@ def test_blueprint_limits_evaluator_missing_facts_reduce_only_and_configured_bou
                 "min_avg_daily_volume": 500_000.0,
                 "max_order_pct_adv": 0.05,
             },
+            "drawdown_actions": {"warn": 0.05, "risk_off": 0.10},
         }
     )
     evaluator = RiskPolicyEvaluator()
@@ -2945,3 +2949,91 @@ def test_empty_paper_activation_does_not_skip_policy_validation_or_order_facts()
     )
     assert {c.code for c in result.checks if c.status == "failed"} >= {
         "sector_exposures_unavailable", "liquidity_unavailable"}
+
+
+# --- Paper pool drawdown ladder (SD_PAPER_RISK_MANAGEMENT 3.2; operator decision 2026-11-24) -----------------------
+def _ladder_policy(**actions):
+    return {
+        "risk_policy_id": "rp-ladder", "version": "2.0", "status": "active", "allowed_stages": ["paper"],
+        "gross_limit": 1.6, "net_limit": 1.0, "max_leverage": 1.6, "max_single_name_weight": 0.20,
+        "min_cash_reserve_pct": 0.15, "drawdown_actions": actions,
+    }
+
+
+def test_drafted_policy_needs_a_ladder_inside_the_operator_bounds() -> None:
+    from services.capital.risk_policy import validate_drafted_pool_risk_policy
+
+    ok = _ladder_policy(warn=0.05, risk_off=0.10)
+    assert validate_drafted_pool_risk_policy(ok, profile="low")[1] is None
+    assert validate_drafted_pool_risk_policy(_ladder_policy(warn=0.03, risk_off=0.06), profile="low")[1] is None
+    no_ladder = {k: v for k, v in ok.items() if k != "drawdown_actions"}
+    for policy in (no_ladder, _ladder_policy(), _ladder_policy(warn=0.05), _ladder_policy(risk_off=0.10)):
+        assert validate_drafted_pool_risk_policy(policy, profile="low")[1] == "risk_policy_draft_missing_limit:drawdown_actions"
+    cases = {
+        "risk_policy_draft_drawdown_order": _ladder_policy(warn=0.10, risk_off=0.10),
+        "risk_policy_draft_limit_not_positive:drawdown_actions.warn": _ladder_policy(warn=0.0, risk_off=0.10),
+        "risk_policy_draft_limit_not_positive:drawdown_actions.risk_off": _ladder_policy(warn=0.05, risk_off=-0.1),
+        "risk_policy_draft_drawdown_not_a_fraction:drawdown_actions.warn": _ladder_policy(warn=5, risk_off=10),
+        "risk_policy_draft_outside_bounds:drawdown_actions.warn=0.06 exceeds low bound 0.05":
+            _ladder_policy(warn=0.06, risk_off=0.10),
+        "risk_policy_draft_outside_bounds:drawdown_actions.risk_off=0.11 exceeds low bound 0.1":
+            _ladder_policy(warn=0.05, risk_off=0.11),
+    }
+    for reason, policy in cases.items():
+        got = validate_drafted_pool_risk_policy(policy, profile="low")[1]
+        assert got is not None and got.startswith(reason), (reason, got)
+
+
+def test_compare_treats_added_or_lowered_ladder_as_stricter_and_removed_or_raised_as_looser() -> None:
+    from services.capital.risk_policy import compare_risk_policies
+
+    base = _ladder_policy(warn=0.05, risk_off=0.10)
+    legacy = {k: v for k, v in base.items() if k != "drawdown_actions"}
+    assert compare_risk_policies(base, legacy)["risk_direction"] == "reduce"  # adding the ladder (SD 3.3)
+    assert compare_risk_policies(legacy, base)["risk_direction"] == "increase"  # removing it
+    assert compare_risk_policies(_ladder_policy(warn=0.04, risk_off=0.10), base)["risk_direction"] == "reduce"
+    assert compare_risk_policies(_ladder_policy(warn=0.05, risk_off=0.12), base)["risk_direction"] == "increase"
+    assert compare_risk_policies(base, base)["risk_direction"] == "neutral"
+    assert compare_risk_policies(base, legacy)["risk_comparison"]["drawdown_actions"] == "stricter"
+
+
+def test_drawdown_ladder_is_deterministic_halves_recovers_and_reduce_only_needs_a_new_policy_version() -> None:
+    from services.capital.risk_policy import drawdown_ladder_step
+
+    th = (0.05, 0.10)
+    state = None
+    seen = []
+    for day, (equity, key) in enumerate([(100, "v1"), (96, "v1"), (94, "v1"), (97, "v1"), (97.6, "v1"), (89, "v1"),
+                                         (101, "v1"), (101, "v2"), (95, "v2")]):
+        state, transition = drawdown_ladder_step(state, equity=equity, thresholds=th, policy_key=key, as_of=str(day))
+        seen.append((state["state"], transition and (transition["from"], transition["to"])))
+    assert seen == [
+        ("normal", None), ("normal", None), ("halved", ("normal", "halved")), ("halved", None),
+        ("normal", ("halved", "normal")),  # 97.6 >= 0.975 x trigger peak 100 (Q1)
+        ("reduce_only", ("normal", "reduce_only")),
+        ("reduce_only", None),             # recovered equity alone never clears reduce_only
+        ("normal", ("reduce_only", "normal")),  # only a newly bound policy version clears it
+        ("halved", ("normal", "halved")),
+    ]
+    assert state["peak"] == 101.0  # the peak was reset to 101 when v2 was bound, not carried from before
+    # the same input sequence always produces the same states (no clock, no randomness)
+    again = None
+    for day, (equity, key) in enumerate([(100, "v1"), (94, "v1")]):
+        again, _ = drawdown_ladder_step(again, equity=equity, thresholds=th, policy_key=key, as_of=str(day))
+    assert again["state"] == "halved"
+    # unknown equity or no thresholds never invents a state
+    kept, none = drawdown_ladder_step(again, equity=None, thresholds=th, policy_key="v1", as_of="x")
+    assert kept["state"] == "halved" and none is None
+    free, _ = drawdown_ladder_step(None, equity=50, thresholds=None, policy_key="v1", as_of="x")
+    assert free["state"] == "normal"
+
+
+def test_pure_reducing_order_is_never_refused_by_a_drawdown_action_and_an_increase_is() -> None:
+    policy = RiskPolicy.from_mapping(_ladder_policy(warn=0.05, risk_off=0.10))
+    base = {"target_type": "runtime_action", "target_id": "o", "capital_pool_id": "p", "stage": "paper",
+            "gross_exposure": 0.2, "net_exposure": 0.2, "leverage": 0.2, "target_weights": {"2330": 0.1},
+            "drawdown_pct": 0.12, "cash_reserve_pct": 0.8}
+    reduce = RiskPolicyEvaluator().evaluate(policy, {**base, "runtime_action": "order_reduce"})
+    assert not any(c.check_name == "drawdown" for c in reduce.checks)
+    increase = RiskPolicyEvaluator().evaluate(policy, {**base, "runtime_action": "order_increase"})
+    assert any(c.code == "drawdown_risk_off" and c.status == "failed" for c in increase.checks)

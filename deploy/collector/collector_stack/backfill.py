@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import time
+from uuid import uuid4
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +29,124 @@ TWO_YEARS_DAYS = 731
 MONTHLY_SOURCE = "collector-tw-twse-taiex-history"
 STATUS_SOURCES = {"collector-tw-twse-price-history": "TWSE", "collector-tw-tpex-price-history": "TPEx"}
 STATUS_MAX_DATES = 600  # finite recovery ledger, never a new recurring history writer
+CORPORATE_ACTION_MAX_WINDOW_DAYS = 92
+
+
+def corporate_action_history_windows(
+    start_date: str,
+    end_date: str,
+    *,
+    max_window_days: int = CORPORATE_ACTION_MAX_WINDOW_DAYS,
+) -> list[tuple[str, str]]:
+    """Split an inclusive history range into consecutive windows of at most 92 calendar days."""
+    if not 1 <= int(max_window_days) <= CORPORATE_ACTION_MAX_WINDOW_DAYS:
+        raise ValueError(f"max_window_days must be 1..{CORPORATE_ACTION_MAX_WINDOW_DAYS}")
+    first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    if first > last:
+        raise ValueError(f"start date {start_date} is after end date {end_date}")
+    windows: list[tuple[str, str]] = []
+    step = timedelta(days=int(max_window_days) - 1)
+    cur = first
+    while cur <= last:
+        w_end = min(last, cur + step)
+        windows.append((cur.isoformat(), w_end.isoformat()))
+        cur = w_end + timedelta(days=1)
+    return windows
+
+
+def run_corporate_action_backfill(
+    runner: CollectorRunner, *, end_date: str, start_date: str = "2024-11-11",
+    allow_disabled: bool = False, now: datetime | None = None,
+    max_window_days: int = CORPORATE_ACTION_MAX_WINDOW_DAYS,
+) -> dict[str, Any]:
+    """Operator-only bounded official capital-event history run in <=92-day windows, no retry.
+
+    Runs consecutive windows of at most 92 calendar days (one run id and bundle
+    per window) using the same source's 1024-request / 64-MiB / 400-archive-page
+    caps and venue gate. Stops at the first incomplete window and reports its
+    range in the output. No new ledger or temporary tree.
+    The worker must not execute this against the collector or hosted.
+    """
+    from .spiders import TwCorporateActionSpider
+
+    first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    today = (now or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=8))).date()
+    if not TwCorporateActionSpider.HISTORY_START <= start_date <= end_date <= today.isoformat() or (last - first).days > 800:
+        raise ValueError("capital-event history must be within 2024-11-11..today and <=800 days")
+    planned = corporate_action_history_windows(start_date, end_date, max_window_days=max_window_days)
+    source_id = TwCorporateActionSpider.source_id
+    completed_windows: list[dict[str, Any]] = []
+    for w_start, w_end in planned:
+        run_id = f"capital-history-{w_start}-{w_end}"
+        # Preserve every earlier observation, including a failed window from
+        # another day. A retry uses a fresh bundle, never overwrites evidence.
+        root_dir = getattr(runner, "root_dir", None)
+        if root_dir is not None and any(
+            (Path(root_dir) / "bundles" / source_id).glob(f"*/{run_id}")
+        ):
+            run_id += f"-resume-{uuid4().hex}"
+        try:
+            outcome = runner.run_source(
+                source_id,
+                run_id=run_id,
+                started_at=now,
+                finished_at=now,
+                allow_disabled=allow_disabled,
+                collect_kwargs={"start_date": w_start, "end_date": w_end},
+            )
+        except (SourcePausedError, FetchAccessBlockedError, FetchBackendUnavailableError) as exc:
+            return {
+                "source_id": source_id,
+                "start_date": start_date,
+                "end_date": end_date,
+                "max_window_days": int(max_window_days),
+                "windows_planned": len(planned),
+                "windows_completed": len(completed_windows),
+                "windows": completed_windows,
+                "complete": False,
+                "status": "stopped",
+                "run_id": run_id,
+                "stopped_reason": str(exc),
+                "stopped_window": {"start_date": w_start, "end_date": w_end, "run_id": run_id},
+            }
+        reason = outcome.bundle.manifest.get("reason")
+        window_entry = {
+            "start_date": w_start,
+            "end_date": w_end,
+            "run_id": outcome.run_id,
+            "status": outcome.status,
+            "reason": reason,
+        }
+        if outcome.status != "complete":
+            return {
+                "source_id": source_id,
+                "start_date": start_date,
+                "end_date": end_date,
+                "max_window_days": int(max_window_days),
+                "windows_planned": len(planned),
+                "windows_completed": len(completed_windows),
+                "windows": [*completed_windows, window_entry],
+                "complete": False,
+                "status": outcome.status,
+                "run_id": outcome.run_id,
+                "stopped_reason": reason or outcome.status,
+                "stopped_window": {"start_date": w_start, "end_date": w_end, "run_id": outcome.run_id},
+            }
+        completed_windows.append(window_entry)
+    return {
+        "source_id": source_id,
+        "start_date": start_date,
+        "end_date": end_date,
+        "max_window_days": int(max_window_days),
+        "windows_planned": len(planned),
+        "windows_completed": len(completed_windows),
+        "windows": completed_windows,
+        "complete": True,
+        "status": "complete",
+        "run_id": completed_windows[-1]["run_id"],
+        "stopped_reason": None,
+        "stopped_window": None,
+    }
 
 
 def recollection_dates(inventory: dict[str, Any], source_id: str) -> list[str]:
@@ -271,3 +390,38 @@ def run_backfill(
             result.stopped_at = trade_date
             break
     return result
+
+
+def corporate_action_main(argv: Sequence[str] | None = None) -> int:
+    """Explicit operator invocation on the installed collector; disabled policy refuses."""
+    import argparse
+    from .config import load_collector_config
+    from .privacy import AuthorHasher
+
+    parser = argparse.ArgumentParser(description="Bounded official Taiwan corporate-action backfill")
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--salt-file", type=Path, required=True)
+    parser.add_argument("--start-date", default="2024-11-11")
+    parser.add_argument("--end-date", required=True)
+    parser.add_argument(
+        "--window-days",
+        type=int,
+        default=CORPORATE_ACTION_MAX_WINDOW_DAYS,
+        help=f"Maximum calendar days per consecutive window (1..{CORPORATE_ACTION_MAX_WINDOW_DAYS}, default {CORPORATE_ACTION_MAX_WINDOW_DAYS})",
+    )
+    args = parser.parse_args(argv)
+    runner = CollectorRunner(load_collector_config(args.policy), root_dir=args.root,
+                             hasher=AuthorHasher.from_file(args.salt_file))
+    result = run_corporate_action_backfill(
+        runner,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        max_window_days=args.window_days,
+    )
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["complete"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(corporate_action_main())

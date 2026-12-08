@@ -218,7 +218,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           repository: ajoe734/pantheon
-          ref: a4b0cdca261b714c386341534b07fc43badd1a7e
+          ref: 09955f592202d0896ccc982fd76862184ee16859
           path: .lease-controller
           fetch-depth: 1
           persist-credentials: false
@@ -886,12 +886,12 @@ jobs:
           unset BASH_ENV ENV PYTHONPATH PYTHONHOME CDPATH
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           controller="${GITHUB_WORKSPACE}/.lease-controller"
-          [[ "$(git -C "${controller}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           # This is an observed engineering budget, not reserved capacity.
@@ -962,6 +962,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -977,12 +978,13 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           exec {token_fd}<<<"${lease_token}"
           env -i \
             PATH="${PATH}" HOME="${HOME}" LANG=C.UTF-8 \
+            PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA="${PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA:-1500}" \
             PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONSTARTUP= PYTHONINSPECT= \
             python3 "${controller}/scripts/dev_environment_lease.py" heartbeat-loop \
               --repository ajoe734/execute-plans \
@@ -1298,8 +1300,8 @@ jobs:
         run: |
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           exec "${controller}/scripts/run_with_dev_environment_lease.sh" \
             python3 "${GITHUB_WORKSPACE}/.agora-gate-controller/scripts/capture_dev_artifact_baseline.py" \
@@ -1477,8 +1479,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           case "${DEV_AUTH_PROFILE}" in
             strict)
@@ -1590,8 +1592,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           outcome_dir="${RUNNER_TEMP}/pantheon-market-refresh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           install -d -m 0700 "${outcome_dir}"
@@ -1773,8 +1775,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           outcome_dir="${RUNNER_TEMP}/pantheon-taifex-refresh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           install -d -m 0700 "${outcome_dir}"
@@ -1865,8 +1867,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           outcome_dir="${RUNNER_TEMP}/pantheon-bounded-taifex-refresh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           install -d -m 0700 "${outcome_dir}"
@@ -1983,8 +1985,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           # The guard binary above is the immutable pinned trust root; the
           # guarded command below comes from the accepted dev-tip controller
@@ -2234,8 +2236,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           PANTHEON_ENVIRONMENT_LEASE_TOKEN="${lease_token}" \
             exec "${GITHUB_WORKSPACE}/.lease-controller/scripts/run_with_dev_environment_lease.sh" \
@@ -2334,8 +2336,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           # Advisory mode: the guarded child always exits 0 so the lease guard
           # keeps the heartbeat and never quarantines the lease; the real exit
@@ -2715,8 +2717,8 @@ jobs:
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           case "${DEV_AUTH_PROFILE}" in
             strict)
@@ -3060,6 +3062,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -3083,8 +3086,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           heartbeat_stopped() {
@@ -3151,6 +3154,9 @@ jobs:
             echo "Could not identity-safely stop heartbeat; refusing release." >&2
             exit 75
           }
+          if [[ -n "${LEASE_HEARTBEAT_LOG:-}" && -s "${LEASE_HEARTBEAT_LOG}" ]]; then
+            sed -n '1,200p' "${LEASE_HEARTBEAT_LOG}" >&2 || true
+          fi
 
           if [[ "${complete_success}" != "true" || -e "${LEASE_FAILURE_FILE}" ]]; then
             echo "Protected dev sequence was incomplete; lease quarantined until TTL." >&2
@@ -3201,7 +3207,7 @@ jobs:
             echo "- Rollback BFF baseline: \`${{ steps.rollback_baseline.outputs.sha }}\`"
             echo "- Rollback FE baseline: \`${{ steps.rollback_baseline.outputs.frontend_sha }}\`"
             echo "- Lease: \`${{ steps.lease.outputs.lease_id }}\`"
-            echo "- Controller: \`a4b0cdca261b714c386341534b07fc43badd1a7e\`"
+            echo "- Controller: \`09955f592202d0896ccc982fd76862184ee16859\`"
             echo "- Target: \`dev/${TARGET_COMPONENT}\`"
             echo "- Deploy deadline: \`${{ vars.DEV_DEPLOY_DEADLINE_SECONDS || '7200' }}s\`"
             echo "- PPL-ALLOC-009 dev proof enabled: \`${PPL_ALLOC_009_DEV_PROOF_ENABLED}\`"
@@ -3247,7 +3253,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           repository: ajoe734/pantheon
-          ref: a4b0cdca261b714c386341534b07fc43badd1a7e
+          ref: 09955f592202d0896ccc982fd76862184ee16859
           path: .lease-controller
           fetch-depth: 1
           persist-credentials: false
@@ -3400,6 +3406,9 @@ jobs:
           PANTHEON_DEV_ARTIFACT_CANDIDATE_ACTIONS_ARTIFACT_SHA256: ${{ needs.deploy-dev.outputs.artifact_candidate_digest }}
           PANTHEON_DEV_ARTIFACT_OPERATION: verify
           PANTHEON_DEV_ARTIFACT_TARGET: final
+          # Opt-in roundtrip only: this explicit flag (not scope, which prepare rewrites) makes the driver seal the steady expectation.
+          PANTHEON_DEV_ARTIFACT_SCOPE: auto
+          PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY: ${{ inputs.run_exact_artifact_roundtrip && 'true' || 'false' }}
           GITHUB_TOKEN: ${{ github.token }}
           REMOTE_USER: ${{ vars.NONPROD_REMOTE_USER }}
           DEV_VM: ${{ vars.DEV_VM || 'pantheon-dev-deploy' }}
@@ -3969,63 +3978,14 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npx --no-install playwright install --with-deps chromium
 
-      - name: Original paired four-role read-only QA (supplementary, non-gating)
-        id: original_paired_readonly_qa
-        if: ${{ always() && steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && !inputs.run_exact_artifact_roundtrip }}
-        continue-on-error: true
-        timeout-minutes: 75
-        env:
-          DEV_DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEV_DEPLOY_SSH_PRIVATE_KEY }}
-          DEV_DEPLOY_SSH_KNOWN_HOSTS: ${{ vars.DEV_DEPLOY_SSH_KNOWN_HOSTS }}
-          DEV_DEPLOY_SSH_HOST: ${{ vars.DEV_DEPLOY_SSH_HOST }}
-          DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID || 'pantheon-dev-viewer-v1' }}
-          DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}
-          DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_ID || 'pantheon-dev-operator-a-v1' }}
-          DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET }}
-          DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_ID || 'pantheon-dev-operator-b-v1' }}
-          DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_SECRET }}
-          DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_ID || 'pantheon-dev-admin-test' }}
-          DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_SECRET }}
-          QA_TENANT_ID: ${{ vars.DEV_ORIGINAL_QA_TENANT_ID }}
-          QA_PERSONA_ID: ${{ vars.DEV_ORIGINAL_QA_PERSONA_ID }}
-          QA_EXPECTED_ROLES_JSON: ${{ vars.DEV_ORIGINAL_QA_EXPECTED_ROLES_JSON }}
-          QA_BASELINE_REMOTE_PATH: ${{ vars.DEV_ORIGINAL_QA_BASELINE_PATH }}
-          QA_BASELINE_SHA256: ${{ vars.DEV_ORIGINAL_QA_BASELINE_SHA256 }}
-          QA_PAIR_ID: ${{ steps.frontend_release.outputs.pair_id }}
-          QA_BACKEND_SHA: ${{ needs.deploy-dev.outputs.backend_sha }}
-          QA_FRONTEND_SHA: ${{ needs.deploy-dev.outputs.frontend_sha }}
-        shell: /bin/bash --noprofile --norc -uo pipefail {0}
-        run: |
-          # Raw outcome (pass/failed/unproven) lives in the evidence file; this
-          # step is continue-on-error and is not read by the Root outcome gate.
-          evidence="${RELEASE_EVIDENCE_DIR}/original-paired-readonly-qa.json"
-          credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-qa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          transport="${GITHUB_WORKSPACE}/.target/scripts/dev_vm_ssh.sh"
-          "${transport}" prepare "${credentials_dir}" >/dev/null 2>&1 || true
-          export DEV_DEPLOY_SSH_KEY_FILE="${credentials_dir}/deploy_key" DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE="${credentials_dir}/known_hosts"
-          out_dir="${RUNNER_TEMP}/original-qa-private-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          install -d -m 0700 "${out_dir}"
-          python3 "${GITHUB_WORKSPACE}/.target/scripts/run_dev_paired_readonly_qa.py" \
-            --fe-url "${DEV_FE_URL}" --bff-url "${DEV_BFF_URL}" \
-            --fe-sha "${QA_FRONTEND_SHA}" --bff-sha "${QA_BACKEND_SHA}" \
-            --root-run-id "${GITHUB_RUN_ID}" --run-attempt "${GITHUB_RUN_ATTEMPT}" --pair-id "${QA_PAIR_ID}" \
-            --tenant-id "${QA_TENANT_ID}" --persona-id "${QA_PERSONA_ID}" \
-            --expected-roles-json "${QA_EXPECTED_ROLES_JSON}" \
-            --frontend-checkout "${GITHUB_WORKSPACE}/.original-qa-frontend" \
-            --baseline-remote-path "${QA_BASELINE_REMOTE_PATH}" --baseline-sha256 "${QA_BASELINE_SHA256}" \
-            --out-dir "${out_dir}" --evidence-out "${evidence}"
-          qa_status=$?
-          echo "- original paired read-only QA (supplementary, non-gating): exit ${qa_status}; raw outcome in original-paired-readonly-qa.json" >> "${GITHUB_STEP_SUMMARY}"
-          exit "${qa_status}"
-
       - name: Trading Pulse page read-only browser QA (supplementary, non-gating)
         id: trading_pulse_readonly_qa
-        # Same supplementary position as the paired QA above: viewer profile
+        # Supplementary measurement after Root acceptance: viewer profile
         # only, exact served FE/BFF pair, sources witness built in the caller
         # from independent registry/ledger reads.  Its outcome never feeds the
         # deploy, switch or rollback decision.  Evidence is one sanitized
         # summary plus at most two masked screenshots (<= 5 MiB per release).
-        if: ${{ always() && steps.original_qa_prepare.outcome == 'success' && steps.original_paired_readonly_qa.outcome != 'skipped' }}
+        if: ${{ always() && steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && !inputs.run_exact_artifact_roundtrip && steps.original_qa_prepare.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 30
         env:
@@ -4172,7 +4132,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           repository: ajoe734/pantheon
-          ref: a4b0cdca261b714c386341534b07fc43badd1a7e
+          ref: 09955f592202d0896ccc982fd76862184ee16859
           path: .lease-controller
           fetch-depth: 1
           persist-credentials: false
@@ -4298,11 +4258,11 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           [[ -n "${lease_token}" ]] || { echo "COORDINATION_REPO_TOKEN is required for the qualification lease." >&2; exit 1; }
           controller="${GITHUB_WORKSPACE}/.lease-controller"
-          [[ "$(git -C "${controller}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
@@ -4466,6 +4426,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -4479,8 +4440,8 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           heartbeat_stopped() {
@@ -4533,6 +4494,9 @@ jobs:
             echo "Could not identity-safely stop heartbeat; refusing release." >&2
             exit 75
           }
+          if [[ -n "${LEASE_HEARTBEAT_LOG:-}" && -s "${LEASE_HEARTBEAT_LOG}" ]]; then
+            sed -n '1,200p' "${LEASE_HEARTBEAT_LOG}" >&2 || true
+          fi
           if [[ -e "${LEASE_FAILURE_FILE}" ]]; then
             echo "Lease heartbeat failed; lease quarantined until TTL." >&2
             sed -n '1,200p' "${LEASE_FAILURE_FILE}" >&2 2>/dev/null || true
@@ -4746,7 +4710,7 @@ jobs:
           git checkout -q --detach "${target_sha}"
           git submodule update --init --recursive --depth 1
           # Immutable trust root for every lease operation, separate from the payload.
-          controller_sha=a4b0cdca261b714c386341534b07fc43badd1a7e
+          controller_sha=09955f592202d0896ccc982fd76862184ee16859
           mkdir .lease-controller
           git -C .lease-controller init -q
           git -C .lease-controller remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
@@ -4872,7 +4836,8 @@ jobs:
           version = fetch(os.environ["DEV_BFF_URL"].rstrip("/") + "/bff/version")
           sha = re.compile(r"^[0-9a-f]{40}$")
           backend, frontend = str(manifest.get("bffCommit") or ""), str(manifest.get("frontendSha") or "")
-          if manifest.get("deploymentState") not in {"accepted", "functional-accepted"} or not manifest.get("releaseAdmission"):
+          dep_state = manifest.get("deploymentState")
+          if not isinstance(dep_state, str) or dep_state not in {"accepted", "functional-accepted"} or not manifest.get("releaseAdmission"):
               raise SystemExit("hosted baseline is not an accepted exact pair; refusing to run a chain segment")
           if not (sha.match(backend) and sha.match(frontend)) or version.get("source_commit_sha") != backend:
               raise SystemExit("hosted FE manifest and BFF /bff/version do not agree on one exact backend commit")
@@ -4886,8 +4851,80 @@ jobs:
           }
           with open(sys.argv[1], "w", encoding="utf-8") as handle:
               json.dump(record, handle, indent=2, sort_keys=True)
+          # The exact served manifest feeds the formal verdict step; it is never refetched.
+          with open(os.path.join(os.path.dirname(sys.argv[1]), "served-manifest.json"), "w", encoding="utf-8") as handle:
+              json.dump(manifest, handle, sort_keys=True)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"backend_sha={backend}\n")
+              out.write(f"frontend_sha={frontend}\n")
+          PY
+
+      # Deployment identity (completed release workflow + FE admission) is not
+      # acceptance. Before any lease, stimulus or phase action the exact served
+      # pair must carry its passed formal verdict from the manifest's controller
+      # run and attempt, read only through the read-only Actions API. E_close
+      # (safe cleanup) never claims the pair, so it proceeds without the binding.
+      - name: Require formal acceptance verdict for the served pair
+        id: formal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          python3 - "${{ steps.validate.outputs.evidence_dir }}" <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          sys.dont_write_bytecode = True
+          authority_rel = pathlib.Path("tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py")
+          repo_root = pathlib.Path(os.environ.get("GITHUB_WORKSPACE") or ".").resolve()
+          if not (repo_root / authority_rel).is_file():
+              raise SystemExit(f"shared hosted all-12 qualification authority not found at {repo_root / authority_rel}")
+          sys.path.insert(0, str(repo_root))
+          from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority
+
+          evidence = pathlib.Path(sys.argv[1])
+          identity_path = evidence / "accepted-identity.json"
+          repository = os.environ["GITHUB_REPOSITORY"]
+
+          def gh(path, binary=False):
+              done = subprocess.run(["gh", "api", path], check=False, capture_output=True, timeout=120)
+              if done.returncode != 0:
+                  raise authority.StimulusProofError(
+                      f"formal acceptance verdict: read-only Actions read of {path} failed: {done.stderr.decode('utf-8', 'replace')[:200]}"
+                  )
+              return done.stdout if binary else json.loads(done.stdout.decode("utf-8"))
+
+          try:
+              manifest = json.loads((evidence / "served-manifest.json").read_text(encoding="utf-8"))
+              identity = json.loads(identity_path.read_text(encoding="utf-8"))
+              pair = authority.parse_accepted_pair(identity, label="current accepted-identity.json")
+              run_id = authority.formal_controller_run_id(manifest)
+              run = gh(f"repos/{repository}/actions/runs/{run_id}")
+              artifacts = gh(f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100")
+              name = f"{authority.FORMAL_VERDICT_ARTIFACT_PREFIX}{run_id}-{run.get('run_attempt')}"
+              hits = [a for a in artifacts.get("artifacts", []) if isinstance(a, dict) and a.get("name") == name]
+              verdict = None
+              if len(hits) == 1 and isinstance(hits[0].get("id"), int) and hits[0].get("expired") is False:
+                  verdict = authority.read_formal_verdict_from_artifact_zip(
+                      gh(f"repos/{repository}/actions/artifacts/{hits[0]['id']}/zip", binary=True)
+                  )
+              formal = authority.verify_formal_acceptance_verdict(
+                  manifest=manifest, run=run, artifacts=artifacts, verdict=verdict,
+                  repository=repository,
+                  accepted_backend_sha=pair["accepted_backend_sha"],
+                  accepted_frontend_sha=pair["accepted_frontend_sha"],
+              )
+          except (authority.StimulusProofError, OSError, ValueError, subprocess.SubprocessError) as exc:
+              if os.environ.get("CHAIN_PHASE") == "E_close":
+                  print(f"::warning::formal acceptance not verified; E_close proceeds as cleanup only: {exc}")
+                  raise SystemExit(0)
+              raise SystemExit(f"::error::{exc}")
+          identity["formal_acceptance"] = formal
+          identity_path.write_text(json.dumps(identity, indent=2, sort_keys=True), encoding="utf-8")
+          print(f"formal acceptance verified: run {formal['run_id']} attempt {formal['run_attempt']}")
           PY
 
       # The prior receipt is a lookup hint only; owners remain the truth.
@@ -4901,19 +4938,129 @@ jobs:
           download_dir="$(mktemp -d "${RUNNER_TEMP}/hosted-all12-prior-XXXXXX")"
           gh run download "${PRIOR_RECEIPT_RUN_ID}" --repo "${GITHUB_REPOSITORY}" \
             --pattern "hosted-all12-${CHAIN_ID}-*" --dir "${download_dir}"
-          python3 - "${download_dir}" "${evidence_dir}/prior-receipt.json" <<'PY'
+          python3 - "${download_dir}" "${evidence_dir}/prior-receipt.json" "${evidence_dir}/accepted-identity.json" "${evidence_dir}/prior-accepted-identity.json" <<'PY'
           import json
           import os
           import pathlib
           import sys
 
+          sys.dont_write_bytecode = True
+          ws = os.environ.get("GITHUB_WORKSPACE", "").strip()
+          authority_rel = pathlib.Path("tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py")
+          repo_root = (
+              pathlib.Path(ws).resolve()
+              if ws
+              else next(
+                  (p for p in (pathlib.Path.cwd().resolve(), *pathlib.Path.cwd().resolve().parents) if (p / authority_rel).is_file()),
+                  pathlib.Path.cwd().resolve(),
+              )
+          )
+          if not (repo_root / authority_rel).is_file():
+              raise SystemExit(f"shared hosted all-12 qualification authority not found at {repo_root / authority_rel}")
+          if str(repo_root) not in sys.path:
+              sys.path.insert(0, str(repo_root))
+          from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority
+
+          def parse_pair_obj(data, label):
+              try:
+                  pair = authority.parse_accepted_pair(data, label=label)
+              except authority.StimulusProofError as exc:
+                  raise SystemExit(str(exc)) from exc
+              return pair["accepted_backend_sha"], pair["accepted_frontend_sha"], data
+
+          def parse_pair(path, label):
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError) as exc:
+                  raise SystemExit(f"{label} is missing or unreadable JSON: {exc}") from exc
+              return parse_pair_obj(data, label)
+
           found = sorted(pathlib.Path(sys.argv[1]).rglob("receipt.json"))
           if len(found) != 1:
               raise SystemExit(f"expected exactly one prior receipt for this chain, found {len(found)}")
           receipt = json.loads(found[0].read_text(encoding="utf-8"))
-          hosted = receipt.get("hosted") or {}
+          if not isinstance(receipt, dict):
+              raise SystemExit("prior receipt must be a JSON object")
+          hosted = receipt.get("hosted")
+          if hosted is None:
+              hosted = {}
+          if not isinstance(hosted, dict):
+              raise SystemExit("prior receipt hosted payload must be a JSON object")
           if hosted.get("chain_id") != os.environ["CHAIN_ID"]:
               raise SystemExit("prior receipt belongs to a different chain id")
+          curr_be, curr_fe, _ = parse_pair(pathlib.Path(sys.argv[3]), "current accepted-identity.json")
+          prior_id_path = found[0].parent / "accepted-identity.json"
+          prior_id_out = pathlib.Path(sys.argv[4])
+          phase = os.environ.get("CHAIN_PHASE", "")
+          if phase != "E_close":
+              if hosted.get("pair_identity_verified") is False or hosted.get("pair_identity_mismatch") not in (None, ""):
+                  raise SystemExit("prior receipt carries an unverified or mismatched FE/BFF pair identity")
+              prior_loop_errors = hosted.get("loop_set_errors")
+              if prior_loop_errors is not None and not (isinstance(prior_loop_errors, list) and len(prior_loop_errors) == 0):
+                  raise SystemExit("prior receipt carries unresolved loop_set_errors")
+              prior_be, prior_fe, prior_id_data = parse_pair(prior_id_path, "prior accepted-identity.json")
+              receipt_sha = receipt.get("expected_sha")
+              if not isinstance(receipt_sha, str) or receipt_sha != prior_be:
+                  raise SystemExit(
+                      "prior receipt expected_sha is missing, malformed, or disagrees with prior accepted-identity.json"
+                  )
+              hosted_id = hosted.get("accepted_identity")
+              if hosted_id is not None:
+                  emb_be, emb_fe, _ = parse_pair_obj(hosted_id, "prior receipt hosted.accepted_identity")
+                  if (emb_be, emb_fe) != (prior_be, prior_fe):
+                      raise SystemExit(
+                          "prior receipt hosted.accepted_identity disagrees with prior accepted-identity.json"
+                      )
+              if (prior_be, prior_fe) != (curr_be, curr_fe):
+                  raise SystemExit(
+                      f"prior receipt FE/BFF pair ({prior_be}, {prior_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
+                  )
+              try:
+                  cur_formal = authority.parse_formal_acceptance(
+                      json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")), label="current accepted-identity.json"
+                  )
+                  prior_formal = authority.parse_formal_acceptance(prior_id_data, label="prior accepted-identity.json")
+              except authority.StimulusProofError as exc:
+                  raise SystemExit(f"prior segment formal admission cannot be verified: {exc}") from exc
+              if authority._formal_identity_key(cur_formal) != authority._formal_identity_key(prior_formal):
+                  raise SystemExit("prior segment formal admission differs from the current formal admission")
+              raw_phases = hosted.get("phases")
+              if raw_phases is not None and not isinstance(raw_phases, dict):
+                  raise SystemExit("prior receipt hosted.phases must be a JSON object")
+              phases = raw_phases or {}
+              if isinstance(hosted.get("loops"), list) and hosted["loops"] and not phases:
+                  raise SystemExit("prior receipt carries loop evidence without phase provenance")
+              for phase_name, phase_record in sorted(phases.items()):
+                  if not isinstance(phase_record, dict):
+                      raise SystemExit(f"prior phase {phase_name} record must be a JSON object")
+                  if phase_record.get("accepted_identity") is None:
+                      raise SystemExit(f"prior phase {phase_name} lacks accepted_identity")
+                  p_be, p_fe, _ = parse_pair_obj(
+                      phase_record.get("accepted_identity"),
+                      f"prior phase {phase_name} accepted_identity",
+                  )
+                  if (p_be, p_fe) != (curr_be, curr_fe):
+                      raise SystemExit(
+                          f"prior phase {phase_name} FE/BFF pair ({p_be}, {p_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
+                      )
+              _, loop_errors = authority.qualify_hosted_loop_receipts(hosted.get("loops"), allow_none=True)
+              if loop_errors:
+                  raise SystemExit(
+                      f"prior receipt hosted.loops failed qualification: {'; '.join(loop_errors)}"
+                  )
+              prior_id_out.write_text(json.dumps(prior_id_data, sort_keys=True), encoding="utf-8")
+          elif prior_id_path.is_file():
+              # Safe E_close cleanup still carries the prior sidecar so the parent runner can retire
+              # verified earlier chain resources while denying any cross-pair all-12 claim.
+              prior_id_out.write_text(prior_id_path.read_text(encoding="utf-8"), encoding="utf-8")
+          else:
+              prior_id_out.write_text(
+                  json.dumps(
+                      {"_malformed_accepted_identity_error": "prior accepted-identity.json sidecar is missing"},
+                      sort_keys=True,
+                  ),
+                  encoding="utf-8",
+              )
           pathlib.Path(sys.argv[2]).write_text(json.dumps(receipt, sort_keys=True), encoding="utf-8")
           PY
 
@@ -4989,11 +5136,11 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           [[ -n "${lease_token}" ]] || { echo "COORDINATION_REPO_TOKEN is required for the qualification lease." >&2; exit 1; }
           controller="${GITHUB_WORKSPACE}/.lease-controller"
-          [[ "$(git -C "${controller}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
@@ -5364,6 +5511,8 @@ jobs:
 
               packet = os.path.join(scratch, "chain-input.json")
               prior = os.path.join(scratch, "prior-receipt.json")
+              accepted_id = os.path.join(scratch, "accepted-identity.json")
+              prior_accepted_id = os.path.join(scratch, "prior-accepted-identity.json")
               receipt = os.path.join(scratch, "receipt.json")
               compose_input = compose_files(bff_cid)
               if not compose_input:
@@ -5386,6 +5535,10 @@ jobs:
               )
               if os.path.exists(prior):
                   environment["PANTHEON_L12_HOSTED_CHAIN_PRIOR_RECEIPT"] = prior
+              if os.path.exists(accepted_id):
+                  environment["PANTHEON_L12_HOSTED_CHAIN_ACCEPTED_IDENTITY"] = accepted_id
+              if os.path.exists(prior_accepted_id):
+                  environment["PANTHEON_L12_HOSTED_CHAIN_PRIOR_ACCEPTED_IDENTITY"] = prior_accepted_id
               if use_staged_harness:
                   existing_py = environment.get("PYTHONPATH", "").strip()
                   environment["PYTHONPATH"] = (
@@ -5443,7 +5596,10 @@ jobs:
             cp "${GITHUB_WORKSPACE}/${harness_rel}" "${WHEELS_DIR}/harness/${harness_rel}"
           done
           cp "${EVIDENCE_DIR}/chain-input.json" "${WHEELS_DIR}/chain-input.json"
+          [[ -s "${EVIDENCE_DIR}/accepted-identity.json" ]] || { echo "accepted-identity.json missing" >&2; exit 1; }
+          cp "${EVIDENCE_DIR}/accepted-identity.json" "${WHEELS_DIR}/accepted-identity.json"
           [[ -f "${EVIDENCE_DIR}/prior-receipt.json" ]] && cp "${EVIDENCE_DIR}/prior-receipt.json" "${WHEELS_DIR}/prior-receipt.json"
+          [[ -f "${EVIDENCE_DIR}/prior-accepted-identity.json" ]] && cp "${EVIDENCE_DIR}/prior-accepted-identity.json" "${WHEELS_DIR}/prior-accepted-identity.json"
           rc=0
           tar -C "${WHEELS_DIR}" -cf - . | timeout --kill-after=10 300 "${transport}" exec \
             "set -euo pipefail; umask 077; rm -rf -- ${scratch_q}; mkdir -m 700 ${scratch_q}; tar -xf - -C ${scratch_q}; python3 ${scratch_q}/run_phase.py bootstrap --scratch ${scratch_q} --pins ${pins_q}" \
@@ -5513,6 +5669,23 @@ jobs:
           import pathlib
           import sys
 
+          sys.dont_write_bytecode = True
+          ws = os.environ.get("GITHUB_WORKSPACE", "").strip()
+          authority_rel = pathlib.Path("tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py")
+          repo_root = (
+              pathlib.Path(ws).resolve()
+              if ws
+              else next(
+                  (p for p in (pathlib.Path.cwd().resolve(), *pathlib.Path.cwd().resolve().parents) if (p / authority_rel).is_file()),
+                  pathlib.Path.cwd().resolve(),
+              )
+          )
+          if not (repo_root / authority_rel).is_file():
+              raise SystemExit(f"shared hosted all-12 qualification authority not found at {repo_root / authority_rel}")
+          if str(repo_root) not in sys.path:
+              sys.path.insert(0, str(repo_root))
+          from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority
+
           directory, rc, phase = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 
           def load(name):
@@ -5522,25 +5695,94 @@ jobs:
               except (OSError, ValueError):
                   return None
 
-          receipt, meta = load("receipt.json") or {}, load("segment-meta.json") or {}
-          hosted = receipt.get("hosted") or {}
+          raw_receipt, raw_meta = load("receipt.json"), load("segment-meta.json")
+          receipt = raw_receipt if isinstance(raw_receipt, dict) else {}
+          meta = raw_meta if isinstance(raw_meta, dict) else {}
+          accepted_identity = load("accepted-identity.json")
+          raw_hosted = receipt.get("hosted")
+          hosted = raw_hosted if isinstance(raw_hosted, dict) else {}
           status = hosted.get("phase_status")
+
+          def try_pair_obj(obj):
+              try:
+                  return authority.parse_accepted_pair(obj, label="accepted_identity")
+              except authority.StimulusProofError:
+                  return None
+
+          parsed_current = try_pair_obj(accepted_identity)
+          expected_pair = (
+              parsed_current
+              if (
+                  parsed_current is not None
+                  and parsed_current["accepted_backend_sha"] == os.environ.get("ACCEPTED_BACKEND_SHA", "")
+              )
+              else None
+          )
+          hosted_pair = try_pair_obj(hosted.get("accepted_identity"))
+          hosted_phases = hosted.get("phases") if isinstance(hosted.get("phases"), dict) else {}
+          phases_pair_ok = bool(
+              expected_pair is not None
+              and all(
+                  isinstance(hosted_phases.get(p), dict)
+                  and hosted_phases[p].get("phase_status") == "completed"
+                  and try_pair_obj(hosted_phases[p].get("accepted_identity")) == expected_pair
+                  for p in authority.HOSTED_PHASES
+              )
+          )
+          pair_ok = bool(
+              expected_pair is not None
+              and receipt.get("expected_sha") == expected_pair["accepted_backend_sha"]
+              and hosted.get("pair_identity_verified") is True
+              and hosted.get("pair_identity_mismatch") is None
+              and hosted_pair == expected_pair
+              and phases_pair_ok
+          )
+          raw_loops = hosted.get("loops")
+          qualifying_loops, loop_shape_errors = authority.qualify_hosted_loop_receipts(
+              raw_loops,
+              require_complete=True,
+              require_canonical_order=True,
+          )
+          loop_set_errors = hosted.get("loop_set_errors")
+          no_loop_errors = loop_set_errors is None or (isinstance(loop_set_errors, list) and len(loop_set_errors) == 0)
+          loops_exact = (
+              isinstance(raw_loops, list)
+              and not loop_shape_errors
+              and len(raw_loops) == len(authority.CANONICAL_LOOP_IDS)
+              and len(qualifying_loops) == len(authority.CANONICAL_LOOP_IDS)
+              and tuple(qualifying_loops) == authority.CANONICAL_LOOP_IDS
+              and no_loop_errors
+          )
+          reported_loop_errors = loop_set_errors
+          if no_loop_errors and loop_shape_errors and phase == "E_close":
+              reported_loop_errors = loop_shape_errors
+          e_close_phase = hosted_phases.get("E_close") if isinstance(hosted_phases.get("E_close"), dict) else {}
+          baseline_ok = e_close_phase.get("baseline_fleet_check") == "verified"
+          claim_allowed = bool(
+              rc == 0
+              and phase == "E_close"
+              and status == "completed"
+              and hosted.get("all12_passed") is True
+              and pair_ok
+              and loops_exact
+              and baseline_ok
+          )
           result = {
-              "accepted_identity": load("accepted-identity.json"),
+              "accepted_identity": accepted_identity,
               "accepted_runtime_sha": os.environ.get("ACCEPTED_BACKEND_SHA", ""),
-              "all12_claim_allowed": bool(
-                  rc == 0 and phase == "E_close" and status == "completed" and hosted.get("all12_passed") is True
-              ),
+              "all12_claim_allowed": claim_allowed,
               "all12_natural": bool(
-                  rc == 0 and phase == "E_close" and status == "completed" and hosted.get("all12_passed") is True
-                  and hosted.get("l10_trigger") == "natural"
+                  claim_allowed and hosted.get("all12_natural") is True and hosted.get("l10_trigger") == "natural"
               ),
               "blocked_before": hosted.get("blocked_before"),
               "chain_id": os.environ["CHAIN_ID"],
               "complete": status == "completed",
-              "harness_source_sha": (meta.get("harness_source") or {}).get("sha") or os.environ.get("GITHUB_SHA", ""),
+              "harness_source_sha": (meta["harness_source"].get("sha") if isinstance(meta.get("harness_source"), dict) else None) or os.environ.get("GITHUB_SHA", ""),
               "l10_trigger": hosted.get("l10_trigger"),
               "incomplete_reason": None if status == "completed" else (hosted.get("blocked_before") or "segment_not_completed"),
+              "loop_set_errors": reported_loop_errors,
+              "pair_identity_mismatch": hosted.get("pair_identity_mismatch"),
+              "pair_identity_verified": hosted.get("pair_identity_verified"),
               "phase": phase,
               "phase_status": status,
               "pytest_exit": rc,
@@ -5602,6 +5844,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -5615,8 +5858,8 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           heartbeat_stopped() {
@@ -5669,6 +5912,9 @@ jobs:
             echo "Could not identity-safely stop heartbeat; refusing release." >&2
             exit 75
           }
+          if [[ -n "${LEASE_HEARTBEAT_LOG:-}" && -s "${LEASE_HEARTBEAT_LOG}" ]]; then
+            sed -n '1,200p' "${LEASE_HEARTBEAT_LOG}" >&2 || true
+          fi
           if [[ -e "${LEASE_FAILURE_FILE}" ]]; then
             echo "Lease heartbeat failed; lease quarantined until TTL." >&2
             sed -n '1,200p' "${LEASE_FAILURE_FILE}" >&2 2>/dev/null || true
@@ -5776,7 +6022,7 @@ jobs:
           target_sha="$(git rev-parse --verify "${TARGET_REF}^{commit}")"
           git checkout -q --detach "${target_sha}"
           git submodule update --init --recursive --depth 1
-          controller_sha=a4b0cdca261b714c386341534b07fc43badd1a7e
+          controller_sha=09955f592202d0896ccc982fd76862184ee16859
           mkdir .lease-controller
           git -C .lease-controller init -q
           git -C .lease-controller remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
@@ -5913,11 +6159,11 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           [[ -n "${lease_token}" ]] || { echo "COORDINATION_REPO_TOKEN is required for the deployment lease." >&2; exit 1; }
           controller="${GITHUB_WORKSPACE}/.lease-controller"
-          [[ "$(git -C "${controller}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
           chmod 0700 "${lease_dir}"
@@ -6093,8 +6339,8 @@ jobs:
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
           credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           export DEV_DEPLOY_SSH_KEY_FILE="${credentials_dir}/deploy_key"
@@ -6178,6 +6424,7 @@ jobs:
           GIT_ASKPASS: ""
           SSH_ASKPASS: ""
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA: ${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}
           LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
           LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
@@ -6192,8 +6439,8 @@ jobs:
           unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${controller}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
 
           heartbeat_stopped() {
@@ -6246,6 +6493,9 @@ jobs:
             echo "Could not identity-safely stop heartbeat; refusing release." >&2
             exit 75
           }
+          if [[ -n "${LEASE_HEARTBEAT_LOG:-}" && -s "${LEASE_HEARTBEAT_LOG}" ]]; then
+            sed -n '1,200p' "${LEASE_HEARTBEAT_LOG}" >&2 || true
+          fi
           if [[ "${RESTORE_OUTCOME}" != "success" || -e "${LEASE_FAILURE_FILE}" ]]; then
             echo "Restore accepted baseline was incomplete; lease quarantined until TTL." >&2
             sed -n '1,200p' "${LEASE_FAILURE_FILE}" >&2 2>/dev/null || true

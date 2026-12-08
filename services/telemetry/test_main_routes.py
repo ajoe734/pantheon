@@ -308,6 +308,65 @@ class TestMainRoutes(unittest.TestCase):
         cls.raw_client = _main.app.test_client()
         cls.client = _AuthorizedClient(cls.raw_client)
 
+    def test_paper_account_history_is_tenant_scoped_and_incomplete_is_typed(self):
+        from unittest.mock import Mock
+        binding = dict(vars(_KNOWN_BINDING), tenant_id=_TENANT_ID)
+        owner = Mock()
+        owner.get_binding.return_value = binding
+        owner.list_by_pool.return_value = [binding]
+        reader = Mock()
+        reader.complete_paper_account_history.return_value = {
+            'complete': True, 'initial_cash': 100000, 'events': []}
+        svc = types.SimpleNamespace(_binding_store=owner, _paper_account_history_reader=reader)
+        url = '/api/telemetry/paper-accounts/lean-worker-1/history?binding_id=' + _KNOWN_BINDING_ID
+        with patch.object(_main, '_get_service', return_value=svc):
+            result = self.client.get(url)
+            self.assertEqual(result.status_code, 200)
+            reader.complete_paper_account_history.assert_called_once_with(binding, [binding])
+            reader.reset_mock()
+            result = self.client.get(url.replace('lean-worker-1', 'foreign-runtime'))
+            self.assertEqual(result.status_code, 404)
+            reader.complete_paper_account_history.assert_not_called()
+            owner.get_binding.return_value = dict(binding, tenant_id='foreign-tenant')
+            self.assertEqual(self.client.get(url).status_code, 404)
+            owner.get_binding.return_value = binding
+            reader.complete_paper_account_history.return_value = {
+                'complete': False, 'reason': 'paper_account_history_page_limit'}
+            result = self.client.get(url)
+            self.assertEqual(result.status_code, 503)
+            self.assertEqual(result.json, {'complete': False, 'reason': 'paper_account_history_page_limit'})
+            self.assertEqual(self.raw_client.get(url).status_code, 401)
+
+    def test_built_service_exposes_recovered_account_through_summary_gets(self):
+        import tempfile
+        from unittest.mock import Mock
+        from services.telemetry.test_runtime_summary_projection import TestPaperAccountSummaryCarry
+        case = TestPaperAccountSummaryCarry()
+        case.setUp()
+        for binding in case.bindings:
+            binding["tenant_id"] = _TENANT_ID
+        case.rows[0]["tenant_id"] = _TENANT_ID
+        event = case.heartbeat()
+        env = {"TELEMETRY_BUFFER_BACKEND": "memory", "TELEMETRY_DB_DSN": "postgresql://unused/unused",
+               "PANTHEON_RUNTIME_MANAGER_URL": "http://owner.test"}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, dict(env, TELEMETRY_STORAGE_DIR=tmp)), \
+                patch.object(_main, "build_postgres_write_fn", return_value=None), \
+                patch.object(_main, "build_postgres_event_reader", return_value=(Mock(), case.source)), \
+                patch.object(_main, "_RuntimeBindingAdapter", return_value=case.owner):
+            svc = _main._build_service()
+            svc._runtime_summary_store.project_event(event)
+            calls = case.source.paper_account_snapshot.call_count
+            with patch.object(_main, "_get_service", return_value=svc):
+                result = self.client.get("/api/telemetry/runtime-summaries/runtime-a")
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json["executed_trade_count"], 1)
+                self.assertEqual(result.json["positions"][0]["quantity"], 6)
+                self.assertEqual(result.json["ledger_cash"], 99399)
+                rows = self.client.get("/api/telemetry/runtime-summaries").json["summaries"]
+                self.assertEqual(rows[0]["executed_trade_count"], 1)
+                self.assertEqual(case.source.paper_account_snapshot.call_count, calls)
+                self.assertEqual(calls, 1)  # GETs never cause recovery scans
+
     @classmethod
     def tearDownClass(cls):
         if cls._svc is not None:
@@ -1510,6 +1569,157 @@ class TestTelemetryFuturesEpisodeStartupBackfill(unittest.TestCase):
 
 
 class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
+    def test_complete_paper_account_snapshot_pages_and_detects_terminal_gap(self):
+        import asyncpg
+        import json
+        from datetime import datetime, timedelta, timezone
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+        bindings = PaperAccountCarryTest.bindings()
+        # Isolate from every other integration fixture's tenant and binding ids.
+        for index, binding in enumerate(bindings):
+            binding.update(tenant_id=self._TENANT, runtime_id='account-replay-runtime',
+                           capital_pool_id='account-replay-pool', binding_id=f'account-replay-{index}')
+        bindings[1]['metadata']['replacement_parent_binding_id'] = bindings[0]['binding_id']
+        rows = []
+        for i in range(126):
+            bid = bindings[0 if i < 125 else 1]['binding_id']
+            event = PaperAccountCarryTest.fill(f'account-replay-fill-{i:03}', bid, i + 1 if i < 125 else 1, 1, 100, 1)
+            event.update(tenant_id=self._TENANT, runtime_id='account-replay-runtime', capital_pool_id='account-replay-pool',
+                         created_at=(datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(seconds=i)).isoformat())
+            event['metadata']['ledger_initial_cash'] = 100000
+            rows.append(event)
+        checkpoint = dict(rows[0], event_id='account-replay-checkpoint', event_type='pnl_snapshot',
+                          metrics={'initial_cash': 100000, 'fill_count': 125})
+        async def insert(events):
+            connection = await asyncpg.connect(self.dsn)
+            try:
+                for event in events:
+                    await connection.execute(
+                        'INSERT INTO telemetry_events(event_id,event_type,created_at,payload) VALUES($1,$2,$3,$4::jsonb) '
+                        'ON CONFLICT(event_id) DO UPDATE SET payload=EXCLUDED.payload',
+                        event['event_id'], event['event_type'], datetime.fromisoformat(event['created_at']), json.dumps(event))
+            finally:
+                await connection.close()
+        asyncio.run(insert(rows + [checkpoint]))
+        _, source = build_postgres_event_reader(self.dsn)
+        reader = CanonicalFillHistoryReader(None, source)
+        history = reader.complete_paper_account_history(bindings[-1], bindings)
+        self.assertTrue(history['complete'], history)
+        self.assertEqual(len(history['events']), 126)
+        self.assertEqual(history['events'][125]['event_id'], 'account-replay-fill-125')
+        checkpoint['metrics']['fill_count'] = 126
+        asyncio.run(insert([checkpoint]))
+        history = reader.complete_paper_account_history(bindings[-1], bindings)
+        self.assertEqual(history, {'complete': False, 'reason': 'paper_account_committed_fill_history_gap'})
+    def test_account_cursor_uses_indexes_at_hosted_fill_scale(self):
+        """240k unrelated rows, default planner, real cursor and EXPLAIN BUFFERS."""
+        from pathlib import Path
+        import asyncpg
+        import json
+        import time
+        import uuid
+        from unittest.mock import patch
+        table = 'account_scale_' + uuid.uuid4().hex[:10]
+        queries, batches = [], []
+        original_cursor = asyncpg.Connection.cursor
+        original_fetch = asyncpg.cursor.Cursor.fetch
+
+        def cursor(connection, query, *args, **kwargs):
+            queries.append((query, args))
+            return original_cursor(connection, query, *args, **kwargs)
+
+        async def fetch(cursor, *args, **kwargs):
+            started = time.monotonic()
+            records = await original_fetch(cursor, *args, **kwargs)
+            batches.append({'rows': len(records), 'seconds': time.monotonic() - started})
+            return records
+
+        async def setup():
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                await conn.execute(f"CREATE TABLE {table} (LIKE telemetry_events INCLUDING DEFAULTS)")
+                await conn.execute(f"""
+                    INSERT INTO {table} (event_id, event_type, created_at, payload)
+                    SELECT 'noise-' || i, CASE WHEN i <= 120000 THEN 'paper_fill_simulated' ELSE 'pnl_snapshot' END,
+                           now(), jsonb_build_object('event_id', 'noise-' || i, 'tenant_id', 'scale-tenant',
+                           'binding_id', 'unrelated-' || (i % 4000),
+                           'runtime_binding_id', 'unrelated-' || (i % 4000),
+                           'metadata', jsonb_build_object('binding_id', 'unrelated-' || (i % 4000)))
+                    FROM generate_series(1, 240000) i;
+                    CREATE INDEX {table}_binding ON {table} ((payload->>'binding_id'), created_at DESC, ingested_seq DESC);
+                    CREATE INDEX {table}_payload ON {table} USING gin(payload);
+                    CREATE INDEX {table}_type ON {table}(event_type);
+                """)
+                # Alias-only and conflicting rows must remain visible for strict
+                # identity validation; redundant aliases must not duplicate fills.
+                for i in range(126):
+                    payload = {'event_id': f'scale-{i:03}', 'tenant_id': 'scale-tenant',
+                               'binding_id': 'old' if i < 125 else 'new'}
+                    if i < 3:
+                        payload['runtime_binding_id'] = payload['binding_id']
+                        payload['metadata'] = {'binding_id': payload['binding_id']}
+                    if i == 3:
+                        payload.pop('binding_id')
+                        payload['runtime_binding_id'] = 'old'
+                    if i == 4:
+                        payload.pop('binding_id')
+                        payload['metadata'] = {'binding_id': 'old'}
+                    if i == 5:
+                        payload.update(binding_id='foreign', runtime_binding_id='old')
+                    await conn.execute(f"INSERT INTO {table}(event_id,event_type,created_at,payload) "
+                                       "VALUES($1,'paper_fill_simulated',now(),$2::jsonb)",
+                                       payload['event_id'], json.dumps(payload))
+                await conn.execute(f'ANALYZE {table}')
+            finally:
+                await conn.close()
+
+        async def explain(query, args):
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                async with conn.transaction(readonly=True):
+                    return json.loads(await conn.fetchval(
+                        'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + query, *args, timeout=5.0))[0]
+            finally:
+                await conn.close()
+
+        async def cleanup():
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                await conn.execute(f'DROP TABLE IF EXISTS {table}')
+            finally:
+                await conn.close()
+
+        try:
+            asyncio.run(setup())
+            _, source = build_postgres_event_reader(self.dsn, table=table)
+            with patch.object(asyncpg.Connection, 'cursor', cursor), patch.object(asyncpg.cursor.Cursor, 'fetch', fetch):
+                history = source.paper_account_snapshot(['old', 'new', 'third'], 'scale-tenant')
+                empty = source.paper_account_snapshot(['no-history'], 'scale-tenant')
+            self.assertTrue(history['complete'], history)
+            self.assertEqual(len(history['events']), 126)
+            self.assertEqual(len({e['event_id'] for e in history['events']}), 126)
+            self.assertEqual([e['event_id'] for e in history['events']], [f'scale-{i:03}' for i in range(126)])
+            self.assertEqual(empty, {'complete': True, 'events': []})
+            self.assertEqual(len(queries), 2)  # one execution per account, no OFFSET reruns
+            plans = [asyncio.run(explain(*query)) for query in queries]
+            for plan in plans:
+                encoded = json.dumps(plan)
+                self.assertIn(table + '_binding', encoded)
+                self.assertIn(table + '_payload', encoded)
+                self.assertNotIn('"Node Type": "Seq Scan"', encoded)
+                self.assertLess(plan['Execution Time'], 1000)  # ample margin below 5s operation deadline
+            self.assertTrue(all(batch['seconds'] < 1 for batch in batches), batches)
+            report = {'rows': 240126, 'unrelated_fills': 120000, 'unrelated_anchors': 120000,
+                      'batches': batches, 'plans': plans}
+            output = os.getenv('PAPER_ACCOUNT_QUERY_EVIDENCE')
+            if output:
+                Path(output).write_text(json.dumps(report, indent=2) + '\n')
+            print('account query scale evidence: ' + json.dumps({
+                'batches': batches, 'explain_execution_ms': [plan['Execution Time'] for plan in plans]}))
+        finally:
+            asyncio.run(cleanup())
+
     """Reproduces and resolves the lineage read restart gap across telemetry restarts.
 
     Acceptance criteria:

@@ -15,6 +15,7 @@ from .adapters import (
     StrategyPerformanceWidgetAdapter,
     WidgetAdapterRegistry,
 )
+from .factor_series import FactorSeriesWidgetAdapter
 from .models import (
     WidgetDataQueryRequest,
     WidgetDataQueryResponse,
@@ -30,6 +31,10 @@ class TradingDataService:
         self,
         registry: Optional[WidgetAdapterRegistry] = None,
         is_live_profile: Optional[bool] = None,
+        trading_room_store: Optional[Any] = None,
+        research_store: Optional[Any] = None,
+        factor_rule_provider: Optional[Any] = None,
+        factor_dataset_provider: Optional[Any] = None,
     ) -> None:
         if registry is None:
             registry = WidgetAdapterRegistry()
@@ -37,10 +42,11 @@ class TradingDataService:
             registry.register(StrategyPerformanceWidgetAdapter())
             registry.register(AccountPositionsWidgetAdapter())
             registry.register(RiskMetricsWidgetAdapter())
-            registry.register(SignalDecisionQueueWidgetAdapter())
-            registry.register(CandidateFunnelWidgetAdapter())
-            registry.register(CandidateRankingWidgetAdapter())
-            registry.register(EvidenceTraceWidgetAdapter())
+            registry.register(SignalDecisionQueueWidgetAdapter(trading_room_store=trading_room_store))
+            registry.register(CandidateFunnelWidgetAdapter(research_store=research_store))
+            registry.register(CandidateRankingWidgetAdapter(research_store=research_store))
+            registry.register(EvidenceTraceWidgetAdapter(research_store=research_store))
+            registry.register(FactorSeriesWidgetAdapter(factor_rule_provider, factor_dataset_provider))
         self.registry = registry
 
         if is_live_profile is None:

@@ -1,0 +1,313 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "BFF-INBOX-READINESS-READ-LESS-20261203",
+  "register_class": "RC3",
+  "work_package": "WP3.4",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "delivery_state": "in_review",
+  "deployed": false,
+  "accepted": false,
+  "vm_or_ssh_accessed": false,
+  "upstream_dependency": {
+    "task_id": "BFF-COCKPIT-PARALLEL-READS-REVERT-20261203",
+    "pr": 8369,
+    "merge_sha": "a0b1e3f9264a564cfa7efb546694377ccc341864",
+    "contained_in_base": true
+  },
+  "ac1_before_measurement": {
+    "unmodified_base_sha": "0dc89ced5",
+    "fixture_shape": {
+      "personas": 175,
+      "active_trading_personas": 3,
+      "agora_servant_personas": 1,
+      "retired_personas": 171,
+      "league_rows": 175
+    },
+    "no_wall_clock_bound_in_required_tests": true,
+    "standalone_unmodified_split": {
+      "rows_built": 175,
+      "inbox_items": 1,
+      "calls": {
+        "directory_read": 1,
+        "league_read": 1,
+        "context_defaults": 1,
+        "context_overlay": 175,
+        "json_clones": 529
+      },
+      "median_split_ms": {
+        "total": {"wall_ms": 6.139, "cpu_ms": 6.139},
+        "directory_read": {"wall_ms": 1.881, "cpu_ms": 1.883},
+        "league_read": {"wall_ms": 0.71, "cpu_ms": 0.71},
+        "context_defaults": {"wall_ms": 0.039, "cpu_ms": 0.039},
+        "context_overlay": {"wall_ms": 0.379, "cpu_ms": 0.381},
+        "item_building": {"wall_ms": 3.259, "cpu_ms": 3.254}
+      }
+    },
+    "cockpit_unmodified_split": {
+      "rows_built": 1,
+      "inbox_items": 1,
+      "calls": {
+        "directory_read": 1,
+        "league_read": 1,
+        "context_defaults": 1,
+        "context_overlay": 175,
+        "json_clones": 7
+      },
+      "median_split_ms": {
+        "total": {"wall_ms": 3.022, "cpu_ms": 3.021},
+        "directory_read": {"wall_ms": 1.528, "cpu_ms": 1.529},
+        "league_read": {"wall_ms": 0.698, "cpu_ms": 0.698},
+        "context_defaults": {"wall_ms": 0.039, "cpu_ms": 0.039},
+        "context_overlay": {"wall_ms": 0.285, "cpu_ms": 0.297},
+        "item_building": {"wall_ms": 0.454, "cpu_ms": 0.44}
+      }
+    },
+    "with_market_default_overlay_active_and_retired_recs_before": {
+      "latent_unmodified_error": "NameError: name '_PERSONA_FLEET_CONTEXT_METADATA_KEYS' is not defined",
+      "measured_with_keys_present": {
+        "rows_built": 175,
+        "inbox_items": 2,
+        "calls": {
+          "directory_read": 1,
+          "league_read": 1,
+          "context_defaults": 1,
+          "context_overlay": 175,
+          "json_clones": 533
+        },
+        "median_split_ms": {
+          "total": {"wall_ms": 12.662, "cpu_ms": 12.662},
+          "directory_read": {"wall_ms": 1.6, "cpu_ms": 1.601},
+          "league_read": {"wall_ms": 0.748, "cpu_ms": 0.749},
+          "context_defaults": {"wall_ms": 0.144, "cpu_ms": 0.144},
+          "context_overlay": {"wall_ms": 6.606, "cpu_ms": 6.622},
+          "item_building": {"wall_ms": 3.61, "cpu_ms": 3.58}
+        }
+      }
+    },
+    "bounded_unpatched_port_before": {
+      "median_wall_ms": 11.172,
+      "median_cpu_ms": 11.287,
+      "rows_built": 175,
+      "reason": null,
+      "port_calls": {
+        "personas": 2,
+        "league": 1,
+        "bindings": 1,
+        "capital_pools": 1,
+        "runtime_bindings": 1
+      }
+    },
+    "http_solo_human_inbox_before": {
+      "median_wall_ms": 821.101,
+      "median_bff_cpu_ms": 55.874,
+      "bytes": 186590,
+      "item_count": 9,
+      "owner_http_calls": {
+        "governance_approvals_collection": 1,
+        "deployment_plans_collection": 1,
+        "incidents_collection": 1,
+        "personas_collection": 1,
+        "evolution_decisions_collection": 1,
+        "bindings_collection": 1,
+        "capital_pools_collection": 1,
+        "runtime_bindings_collection": 1,
+        "other:/api/consult/meetings": 1,
+        "other:/api/consult/meetings/proposals": 1,
+        "other:/api/consult/meetings/catalogue": 1,
+        "strategy_specs_collection": 1
+      }
+    }
+  },
+  "ac2_after_optimization_and_parity": {
+    "changes": [
+      "services/control-plane/bff/governance/human_inbox.py: _build_persona_readiness_items defaults to only_human_needed=True, reuses list_persona_league per request via existing cached_owner_call, indexes only league rows that can yield or modify a readiness item (preserving last-entry-wins duplicate semantics and retired personas that carry recommendations), decides human_needed before computing context defaults or calling _persona_fleet_context_overlay, lazily computes context defaults only on the first actionable persona, and skips overlaying and building non-actionable rows.",
+      "services/control-plane/bff/management_read_models/service.py: removes the dead 4-table warm reads (list_personas, list_bindings, list_capital_pools, list_runtime_bindings) from _bounded_persona_readiness_rows and get_human_inbox (retaining list_deployment_plans warm for governance_review_queue), and passes only_human_needed=True for standalone as well as cockpit human_inbox.",
+      "services/control-plane/bff/personas/service.py: restores missing _PERSONA_FLEET_CONTEXT_METADATA_KEYS constant referenced by _persona_fleet_context_overlay."
+    ],
+    "after_standalone_split": {
+      "rows_built": 1,
+      "inbox_items": 1,
+      "calls": {
+        "directory_read": 1,
+        "league_read": 1,
+        "context_defaults": 1,
+        "context_overlay": 1,
+        "json_clones": 7
+      },
+      "median_split_ms": {
+        "total": {"wall_ms": 2.446, "cpu_ms": 2.446},
+        "directory_read": {"wall_ms": 1.491, "cpu_ms": 1.492},
+        "league_read": {"wall_ms": 0.697, "cpu_ms": 0.698},
+        "context_defaults": {"wall_ms": 0.038, "cpu_ms": 0.039},
+        "context_overlay": {"wall_ms": 0.004, "cpu_ms": 0.004},
+        "item_building": {"wall_ms": 0.258, "cpu_ms": 0.257}
+      }
+    },
+    "after_with_overlay_active_and_retired_recs": {
+      "rows_built": 2,
+      "inbox_items": 2,
+      "calls": {
+        "directory_read": 1,
+        "league_read": 1,
+        "context_defaults": 1,
+        "context_overlay": 2,
+        "json_clones": 14
+      },
+      "median_split_ms": {
+        "total": {"wall_ms": 2.648, "cpu_ms": 2.648},
+        "directory_read": {"wall_ms": 1.449, "cpu_ms": 1.45},
+        "league_read": {"wall_ms": 0.667, "cpu_ms": 0.668},
+        "context_defaults": {"wall_ms": 0.129, "cpu_ms": 0.129},
+        "context_overlay": {"wall_ms": 0.085, "cpu_ms": 0.086},
+        "item_building": {"wall_ms": 0.307, "cpu_ms": 0.306}
+      }
+    },
+    "after_zero_actionable": {
+      "rows_built": 0,
+      "inbox_items": 0,
+      "calls": {
+        "directory_read": 1,
+        "league_read": 1,
+        "context_defaults": 0,
+        "context_overlay": 0,
+        "json_clones": 0
+      },
+      "median_split_ms": {
+        "total": {"wall_ms": 2.423, "cpu_ms": 2.423},
+        "directory_read": {"wall_ms": 1.573, "cpu_ms": 1.574},
+        "league_read": {"wall_ms": 0.675, "cpu_ms": 0.676},
+        "context_defaults": {"wall_ms": 0.0, "cpu_ms": 0.0},
+        "context_overlay": {"wall_ms": 0.0, "cpu_ms": 0.0},
+        "item_building": {"wall_ms": 0.172, "cpu_ms": 0.171}
+      }
+    },
+    "after_bounded_unpatched_port": {
+      "median_wall_ms": 2.86,
+      "median_cpu_ms": 2.871,
+      "rows_built": 1,
+      "reason": null,
+      "port_calls": {
+        "personas": 1,
+        "league": 1,
+        "bindings": 0,
+        "capital_pools": 0,
+        "runtime_bindings": 0
+      }
+    },
+    "after_http_solo_human_inbox": {
+      "median_wall_ms": 35.701,
+      "median_bff_cpu_ms": 39.343,
+      "bytes": 186590,
+      "item_count": 9,
+      "owner_http_calls": {
+        "governance_approvals_collection": 1,
+        "deployment_plans_collection": 1,
+        "evolution_decisions_collection": 1,
+        "personas_collection": 1,
+        "incidents_collection": 1,
+        "other:/api/consult/meetings": 1,
+        "other:/api/consult/meetings/proposals": 1,
+        "other:/api/consult/meetings/catalogue": 1,
+        "strategy_specs_collection": 1
+      }
+    },
+    "deterministic_parity_proofs": {
+      "test_file": "services/control-plane/bff/tests/test_human_inbox_persona_readiness_cost.py",
+      "hosted_fixture_field_by_field_equal": true,
+      "retired_persona_with_recommendation_field_by_field_equal": true,
+      "suppressed_retired_persona_excluded_without_overlay": true,
+      "duplicate_league_last_entry_wins_preserved": true
+    }
+  },
+  "ac3_standalone_and_cockpit_budgets_unchanged": {
+    "human_inbox_surface_timeout_seconds": 1.0,
+    "human_inbox_route_timeout_seconds": 2.5,
+    "cockpit_read_timeout_seconds": 3.0,
+    "standalone_and_cockpit_readiness_items_identical": true,
+    "no_item_dropped_to_meet_bound": true
+  },
+  "ac4_runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_caches": 0,
+    "new_services": 0,
+    "new_threads_or_executors": 0,
+    "request_scoped_reuse": "Existing core/owner_reads.py::cached_owner_call only (shared_persona_directory_list and persona_readiness_league_list); cleared on request_read_scope exit.",
+    "removed_unused_owner_reads_per_inbox_request": [
+      "list_bindings",
+      "list_capital_pools",
+      "list_runtime_bindings",
+      "duplicate list_personas warm copy"
+    ]
+  },
+  "ac5_hosted_acceptance": {
+    "status": "pending_deploy",
+    "owner": "RC3 WP3.4 chain owner after deploy",
+    "before_hosted_solo_human_inbox": {
+      "wall_ms": 731,
+      "cpu_seconds": 0.36
+    },
+    "required_after_deploy": "Record solo time and CPU of GET /bff/management/human-inbox after deploy and the count of rounds with persona_readiness read_timeout in ten rounds of the six control-room reads."
+  },
+  "ac6_problem_register": {
+    "path": "docs/operations/problem-register.md",
+    "row": "RC3 WP3.4 cockpit CPU row (line 753)",
+    "recorded_state": "in review (source + focused deterministic tests; not merged, deployed, or accepted)"
+  },
+  "ac7_test_integrity_and_validation": {
+    "existing_tests_weakened_or_deleted": 0,
+    "existing_assertions_changed": 0,
+    "batches": [
+      {
+        "name": "readiness_cost_and_test_architecture",
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_human_inbox_persona_readiness_cost.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "44 passed, 3 warnings in 45.81s"
+      },
+      {
+        "name": "human_inbox_and_persona_fleet",
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_promotion_review_production_defects.py services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
+        "exit_code": 0,
+        "result": "65 passed, 3 warnings in 35.23s"
+      },
+      {
+        "name": "cockpit_and_directory_roster",
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 0,
+        "result": "38 passed, 11 warnings in 18.64s"
+      },
+      {
+        "name": "meetings_human_inbox",
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_meetings_human_inbox.py",
+        "exit_code": 0,
+        "result": "52 passed, 3 warnings in 16.84s"
+      },
+      {
+        "name": "promotion_review_governance_non_preexisting",
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/test_bff_promotion_review_governance.py -k \"not (test_human_inbox_degrades_cleanly_when_persona_readiness_blocks or test_human_inbox_capacity_bound_rejects_late_submission_while_occupied)\"",
+        "exit_code": 0,
+        "result": "11 passed, 2 deselected, 1 warning in 15.51s"
+      },
+      {
+        "name": "hosted_scale_inbox_dedupe_and_ten_round_roster",
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py -k \"test_cockpit_human_inbox_embed_compact_and_full_inbox_unchanged or test_cockpit_request_local_dedupe_and_cross_request_telemetry_freshness or test_reverted_cockpit_keeps_hosted_roster_under_six_concurrent_reads\"",
+        "exit_code": 0,
+        "result": "3 passed, 6 deselected, 3 warnings in 38.33s"
+      },
+      {
+        "name": "ci_test_inventory_and_diff_check",
+        "command": "python3 scripts/ci_test_inventory.py check && git diff --check",
+        "exit_code": 0,
+        "result": "test inventory ok"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "finding": "Two pre-existing tests in services/control-plane/bff/test_bff_promotion_review_governance.py (test_human_inbox_degrades_cleanly_when_persona_readiness_blocks and test_human_inbox_capacity_bound_rejects_late_submission_while_occupied) fail unchanged on unmodified origin/dev 0dc89ced5: they set PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS (0.2 / 0.1 s) expecting the outer route timeout to fire and populate meta.surfaces.human_inbox.reason='read_timeout', whereas _get_human_inbox_read_timeout() uses human_inbox_surface_timeout_seconds() + 1.5 (2.5 s) and human_inbox is an aggregate surface whose per-contributor timeout reason is recorded on meta.surfaces.persona_readiness.",
+      "disposition": "Pre-existing defect outside this task scope; neither test was weakened or modified (AC7) and no timeout budget was changed (AC3). Recorded for RC3/Human Inbox test maintenance owner."
+    }
+  ]
+}

@@ -66,6 +66,10 @@ COMMAND_PID=""
 COMMAND_PGID=""
 COMMAND_SID=""
 GUARD_LEASE_ID=""
+QUOTA_WAIT_ACTIVE=0
+QUOTA_WAIT_RESET_AT=""
+QUOTA_WAIT_SAFE_DEADLINE=0
+QUOTA_WAIT_FILE=""
 
 error() {
   echo "[dev-environment-lease-guard] ERROR: $*" >&2
@@ -211,6 +215,9 @@ stop_heartbeat_for_quarantine() {
 cleanup_command() {
   local original_status=$?
   trap - EXIT INT TERM
+  if [[ -n "${QUOTA_WAIT_FILE}" ]]; then
+    rm -f "${QUOTA_WAIT_FILE}" 2>/dev/null || true
+  fi
   if [[ -n "${COMMAND_PGID}" ]] && process_group_has_live_members "${COMMAND_PGID}"; then
     terminate_process_group "${COMMAND_PGID}"
   fi
@@ -234,10 +241,21 @@ cleanup_command() {
 }
 
 verify_lease() {
+  local mode="${1:-blocking}"
+  local extra_args=(--wait-for-heartbeat-renewal-seconds 10)
+  if [[ -n "${QUOTA_WAIT_RESET_AT}" ]]; then
+    extra_args+=(--require-heartbeat-after "${QUOTA_WAIT_RESET_AT}")
+  fi
+  if [[ "${mode}" == "periodic" && "${QUOTA_WAIT_ACTIVE}" -eq 0 ]]; then
+    QUOTA_WAIT_FILE="$(dirname -- "${STATE_FILE}")/.quota-wait.$$"
+    rm -f "${QUOTA_WAIT_FILE}"
+    extra_args+=(--defer-primary-quota-wait-out "${QUOTA_WAIT_FILE}")
+  fi
   PANTHEON_ENVIRONMENT_LEASE_TOKEN="${lease_token}" \
     python3 "${LEASE_CLI}" verify \
     --state-file "${STATE_FILE}" \
-    --max-heartbeat-age-seconds "${MAX_HEARTBEAT_AGE_SECONDS}"
+    --max-heartbeat-age-seconds "${MAX_HEARTBEAT_AGE_SECONDS}" \
+    "${extra_args[@]}"
 }
 
 heartbeat_is_healthy() {
@@ -348,6 +366,9 @@ while command_process_is_running; do
     fail_guarded_command "lease heartbeat identity/health was lost; guarded process group terminated"
   fi
   command_process_is_running || break
+  if (( QUOTA_WAIT_ACTIVE == 1 && SECONDS >= QUOTA_WAIT_SAFE_DEADLINE && SECONDS < next_remote_verify )); then
+    next_remote_verify="${SECONDS}"
+  fi
   if (( SECONDS >= next_remote_verify )); then
     if ! pause_process_group; then
       command_process_is_running || break
@@ -357,12 +378,52 @@ while command_process_is_running; do
       show_heartbeat_failure
       fail_guarded_command "lease heartbeat was lost during remote verification"
     fi
-    if ! verify_lease; then
+    verify_status=0
+    verify_lease periodic || verify_status=$?
+    if [[ "${verify_status}" -eq 76 ]]; then
+      quota_wait_parsed="$(
+        python3 - "${QUOTA_WAIT_FILE}" <<'PY'
+import json
+import math
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    payload = json.load(handle)
+wait_s = float(payload["waitSeconds"])
+safe_s = float(payload["remainingSafeSeconds"])
+reset_at = str(payload["rateLimitResetAt"]).strip()
+if not reset_at or wait_s <= 0 or safe_s <= 0 or wait_s >= safe_s:
+    raise SystemExit(1)
+wait_int = max(1, int(math.ceil(wait_s)))
+safe_int = int(math.floor(safe_s))
+if safe_int <= 0 or wait_int >= safe_int:
+    raise SystemExit(1)
+print(f"{wait_int} {safe_int} {reset_at}")
+PY
+      )" || {
+        rm -f "${QUOTA_WAIT_FILE}" 2>/dev/null || true
+        fail_guarded_command "remote lease primary quota wait metadata was invalid; guarded process group terminated"
+      }
+      rm -f "${QUOTA_WAIT_FILE}" 2>/dev/null || true
+      read -r quota_wait_int quota_safe_int quota_reset_at <<<"${quota_wait_parsed}"
+      QUOTA_WAIT_ACTIVE=1
+      QUOTA_WAIT_RESET_AT="${quota_reset_at}"
+      QUOTA_WAIT_SAFE_DEADLINE=$((SECONDS + quota_safe_int))
+      next_remote_verify=$((SECONDS + quota_wait_int))
+      resume_process_group \
+        || fail_guarded_command "guarded process group could not resume during bounded primary quota wait"
+    elif [[ "${verify_status}" -ne 0 ]]; then
+      rm -f "${QUOTA_WAIT_FILE}" 2>/dev/null || true
       fail_guarded_command "remote lease verification failed; guarded process group terminated"
+    else
+      rm -f "${QUOTA_WAIT_FILE}" 2>/dev/null || true
+      QUOTA_WAIT_ACTIVE=0
+      QUOTA_WAIT_RESET_AT=""
+      QUOTA_WAIT_SAFE_DEADLINE=0
+      resume_process_group \
+        || fail_guarded_command "guarded process group could not resume after lease verification"
+      next_remote_verify=$((SECONDS + REMOTE_VERIFY_INTERVAL_SECONDS))
     fi
-    resume_process_group \
-      || fail_guarded_command "guarded process group could not resume after lease verification"
-    next_remote_verify=$((SECONDS + REMOTE_VERIFY_INTERVAL_SECONDS))
   fi
   sleep 0.5
 done

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -56,7 +57,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Mapping, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, Header, Request
@@ -74,7 +75,13 @@ from persona_tool_broker import (
     adapter_memory_credential,
     BrokerConfig as PersonaToolBrokerConfig,
     BrokerRefusal as PersonaToolBrokerRefusal,
+    CapabilityCallError as PersonaToolCapabilityCallError,
+    GatewayCatalogError as PersonaToolGatewayCatalogError,
+    PURPOSE_RESEARCH_CHILD,
+    PURPOSE_RESEARCH_READONLY,
     PersonaToolBroker,
+    http_action_evidence_get as _persona_tool_http_action_evidence_get,
+    http_capability_get as _persona_tool_http_capability_get,
     http_memory_get as _persona_tool_http_memory_get,
 )
 from session_lifecycle import (
@@ -125,9 +132,20 @@ from assistant_provider_runtime import (
 )
 from integrations.openclaw.adapter.agora_servant import ensure_agora_servant_agent
 from integrations.openclaw.persona_agent_sync import (
+    PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL,
     agent_registry_lock,
+    assert_persona_agent_tool_profile,
+    assert_persona_research_readonly_tool_profile,
     desired_agent_spec,
     persona_agent_runtime_policy,
+    persona_native_v3_enabled_for_persona,
+    persona_research_child_runtime_policy,
+    persona_research_readonly_runtime_policy,
+    persona_tool_profile_revision,
+    readback_agent_tool_profile,
+    research_child_agent_id,
+    resolve_persona_ensure_runtime_policy,
+    sync_and_verify_persona_tool_profile,
     sync_persona_agents,
 )
 from integrations.openclaw.persona_memory_bridge import materialize_persona_memory_from_api
@@ -2005,15 +2023,679 @@ async def memory_llm_chat_completions(
     return JSONResponse(status_code=response.status_code, content=response.body, headers=response.headers)
 
 
+def _config_requires_openclaw_cli(value: Any) -> bool:
+    """True when a parsed JSON value contains OpenClaw $include or ${VAR} directives."""
+    if isinstance(value, str):
+        return "${" in value
+    if isinstance(value, list):
+        return any(_config_requires_openclaw_cli(item) for item in value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "$include" or _config_requires_openclaw_cli(item):
+                return True
+    return False
+
+
+def _read_gateway_state_agents_list_direct() -> Optional[List[Dict[str, Any]]]:
+    """Read agents.list directly from the mounted Gateway openclaw.json (~1 ms vs 4-12 s CLI spawn).
+
+    Returns None when the file is absent, unreadable, non-plain-JSON, missing an
+    agents.list array, or contains $include/${VAR} directives so the caller falls
+    back to `openclaw config get agents.list --json`.
+    """
+    config_path = _OPENCLAW_AGENT_STATE_DIR / "openclaw.json"
+    try:
+        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or "$include" in parsed:
+        return None
+    agents_cfg = parsed.get("agents")
+    if not isinstance(agents_cfg, dict) or "$include" in agents_cfg:
+        return None
+    agents = agents_cfg.get("list")
+    if not isinstance(agents, list) or _config_requires_openclaw_cli(agents):
+        return None
+    return agents
+
+
 def _persona_agent_registry_lookup(agent_id: str) -> Optional[Dict[str, Any]]:
-    """One agent's entry from the gateway's `agents.list` (the persona agent registry)."""
-    proc = _gateway_state_agent_runner(["openclaw", "config", "get", "agents.list", "--json"])
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "OpenClaw agent config read failed")[:200])
-    agents = json.loads(proc.stdout or "[]")
-    if not isinstance(agents, list):
-        raise RuntimeError("OpenClaw agent config is not a JSON list")
+    """One agent's entry from the gateway's `agents.list` (the persona agent registry).
+
+    Reads the mounted Gateway state `openclaw.json` directly when the default runner is
+    active and the file is plain JSON without $include/${VAR} directives, eliminating
+    the 4-12 s OpenClaw CLI cold startup on broker authorize and run registration
+    (RC2 WP2.3). Falls back to `_gateway_state_agent_runner` whenever overridden (tests)
+    or when CLI parsing/interpolation is needed.
+    """
+    agents: Optional[List[Any]] = None
+    if _gateway_state_agent_runner is _DEFAULT_GATEWAY_STATE_AGENT_RUNNER:
+        agents = _read_gateway_state_agents_list_direct()
+    if agents is None:
+        proc = _gateway_state_agent_runner(["openclaw", "config", "get", "agents.list", "--json"])
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "OpenClaw agent config read failed")[:200])
+        agents = json.loads(proc.stdout or "[]")
+        if not isinstance(agents, list):
+            raise RuntimeError("OpenClaw agent config is not a JSON list")
     return next((a for a in agents if isinstance(a, dict) and str(a.get("id") or "") == agent_id), None)
+
+
+def _gateway_str_list(raw: Any) -> List[str]:
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if isinstance(item, (str, int, float)) and str(item).strip()]
+
+
+def _gateway_pattern_matches(name: str, patterns: List[str]) -> bool:
+    needle = name.strip().lower()
+    if not needle:
+        return False
+    for raw_pattern in patterns:
+        pat = raw_pattern.strip().lower()
+        if not pat:
+            continue
+        if pat == "*" or pat == needle or fnmatch.fnmatchcase(needle, pat):
+            return True
+    return False
+
+
+def _gateway_plugin_enabled(plugins_cfg: Dict[str, Any], plugin_id: str) -> bool:
+    if plugins_cfg.get("enabled") is False:
+        return False
+    deny = _gateway_str_list(plugins_cfg.get("deny"))
+    if _gateway_pattern_matches(plugin_id, deny):
+        return False
+    allow = _gateway_str_list(plugins_cfg.get("allow"))
+    if allow and not _gateway_pattern_matches(plugin_id, allow):
+        return False
+    entries = plugins_cfg.get("entries")
+    if isinstance(entries, dict):
+        plugin_entry = entries.get(plugin_id)
+        if isinstance(plugin_entry, dict) and plugin_entry.get("enabled") is False:
+            return False
+    return True
+
+
+def _gateway_policy_layers(config: Dict[str, Any], agent_entry: Dict[str, Any], runner: str) -> List[Dict[str, Any]]:
+    layers: List[Dict[str, Any]] = []
+    agents_cfg = config.get("agents") if isinstance(config.get("agents"), dict) else {}
+    defaults_cfg = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
+    provider = runner.split("/", 1)[0].strip().lower() if "/" in runner else ""
+    runner_lower = runner.strip().lower()
+
+    def _add_tool_layer(raw_layer: Any) -> None:
+        if not isinstance(raw_layer, dict):
+            return
+        layers.append(raw_layer)
+        by_provider = raw_layer.get("byProvider")
+        if isinstance(by_provider, dict):
+            for key, sub in by_provider.items():
+                if not isinstance(sub, dict):
+                    continue
+                k_norm = str(key or "").strip().lower()
+                if k_norm and (k_norm == runner_lower or (provider and k_norm == provider)):
+                    layers.append(sub)
+
+    global_tools = config.get("tools")
+    defaults_tools = defaults_cfg.get("tools")
+    agent_tools = agent_entry.get("tools")
+    _add_tool_layer(global_tools)
+    _add_tool_layer(defaults_tools)
+    _add_tool_layer(agent_tools)
+
+    sandbox_cfg = agent_entry.get("sandbox") if isinstance(agent_entry.get("sandbox"), dict) else (
+        defaults_cfg.get("sandbox") if isinstance(defaults_cfg.get("sandbox"), dict) else {}
+    )
+    sandbox_mode = str(sandbox_cfg.get("mode") or "off").strip().lower()
+    if sandbox_mode not in {"", "off", "none", "false"}:
+        for base in (global_tools, defaults_tools, agent_tools):
+            if isinstance(base, dict):
+                sb = base.get("sandbox")
+                if isinstance(sb, dict) and isinstance(sb.get("tools"), dict):
+                    layers.append(sb["tools"])
+    return layers
+
+
+def _gateway_tool_policy_allows(
+    tool_name: str, *, config: Dict[str, Any], agent_entry: Dict[str, Any], runner: str
+) -> bool:
+    layers = _gateway_policy_layers(config, agent_entry, runner)
+    # Deny wins across every policy layer (global, defaults, agent, byProvider, sandbox).
+    for layer in layers:
+        if _gateway_pattern_matches(tool_name, _gateway_str_list(layer.get("deny"))):
+            return False
+    # Every layer declaring an explicit allow list must permit the tool.
+    for layer in layers:
+        if isinstance(layer.get("allow"), list):
+            allowed = _gateway_str_list(layer.get("allow")) + _gateway_str_list(layer.get("alsoAllow"))
+            if not _gateway_pattern_matches(tool_name, allowed):
+                return False
+    return True
+
+
+def _extract_runtime_tool_records(
+    payload: Any, *, gateway_version: str = ""
+) -> Optional[List[Dict[str, Any]]]:
+    """Parse genuine runtime tool registrations from Gateway tools.effective / tools.catalog RPC.
+
+    Never invents server_id, version, or schema_digest from adapter-local constants;
+    any omitted runtime field stays "unknown".
+    """
+    if not isinstance(payload, dict):
+        return None
+    status = str(payload.get("status") or "").strip().lower()
+    if status and status != "ok":
+        return None
+    has_groups = isinstance(payload.get("groups"), list)
+    has_tools = isinstance(payload.get("tools"), list)
+    if not has_groups and not has_tools:
+        return None
+
+    by_name: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+
+    def _ingest(item: Any, group_meta: Dict[str, Any]) -> None:
+        if not isinstance(item, dict):
+            return
+        if item.get("enabled") is False:
+            return
+        name = str(item.get("name") or item.get("id") or "").strip()
+        if not name:
+            return
+        source = str(item.get("source") or group_meta.get("source") or "").strip()
+        plugin_id = str(
+            item.get("pluginId") or item.get("plugin_id")
+            or group_meta.get("pluginId") or group_meta.get("plugin_id") or ""
+        ).strip()
+        channel_id = str(
+            item.get("channelId") or item.get("channel_id")
+            or group_meta.get("channelId") or group_meta.get("channel_id") or ""
+        ).strip()
+        server_id = str(
+            item.get("server_id") or item.get("serverId")
+            or group_meta.get("server_id") or group_meta.get("serverId")
+            or plugin_id or channel_id or ""
+        ).strip()
+        if not server_id:
+            if source.lower() in {"core", "builtin"}:
+                server_id = "openclaw-gateway-core"
+            elif ":" in source:
+                server_id = source
+            else:
+                server_id = "unknown"
+        version = str(
+            item.get("version") or item.get("toolVersion") or item.get("tool_version")
+            or item.get("pluginVersion") or item.get("plugin_version")
+            or group_meta.get("version") or group_meta.get("pluginVersion") or ""
+        ).strip()
+        if not version and source.lower() in {"core", "builtin"} and gateway_version and gateway_version != "unknown":
+            version = gateway_version
+        if not version:
+            version = "unknown"
+
+        runtime_schema: Optional[Dict[str, Any]] = None
+        for skey in ("parameters", "inputSchema", "input_schema", "schema"):
+            candidate = item.get(skey)
+            if isinstance(candidate, dict):
+                runtime_schema = candidate
+                break
+
+        schema_digest = str(item.get("schema_digest") or item.get("schemaDigest") or "").strip()
+        if not schema_digest and runtime_schema:
+            canonical = json.dumps(runtime_schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            schema_digest = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if not schema_digest:
+            schema_digest = "unknown"
+
+        rec: Dict[str, Any] = {
+            "name": name,
+            "server_id": server_id,
+            "version": version,
+            "schema_digest": schema_digest,
+            "source": source or "unknown",
+            "plugin_id": plugin_id,
+        }
+        desc = str(item.get("description") or "").strip()
+        if desc:
+            rec["description"] = desc
+        if runtime_schema is not None:
+            rec["schema"] = runtime_schema
+
+        if name not in by_name:
+            order.append(name)
+            by_name[name] = rec
+        else:
+            existing = by_name[name]
+            for field in ("server_id", "version", "schema_digest", "source"):
+                if existing.get(field) in ("", "unknown") and rec.get(field) not in ("", "unknown"):
+                    existing[field] = rec[field]
+            if not existing.get("plugin_id") and rec.get("plugin_id"):
+                existing["plugin_id"] = rec["plugin_id"]
+            if not existing.get("description") and rec.get("description"):
+                existing["description"] = rec["description"]
+            if "schema" not in existing and "schema" in rec:
+                existing["schema"] = rec["schema"]
+
+    if has_groups:
+        for group in payload.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            gmeta = {
+                "source": group.get("source") or "",
+                "pluginId": group.get("pluginId") or group.get("plugin_id") or "",
+                "serverId": group.get("serverId") or group.get("server_id") or "",
+                "version": group.get("version") or group.get("pluginVersion") or "",
+            }
+            for item in group.get("tools") or []:
+                _ingest(item, gmeta)
+    if has_tools:
+        for item in payload.get("tools") or []:
+            _ingest(item, {})
+    return [by_name[name] for name in order]
+
+
+_ORIGINAL_PROVIDER_GATEWAY_CALL = AssistantOpenClawProvider._gateway_call
+_OPENCLAW_BUNDLED_NODE_BIN = "/opt/openclaw/bin/node"
+_PERSONA_GATEWAY_WS_BATCH_TIMEOUT_SECONDS = 10.0
+
+# Single-connection authenticated OpenClaw 2026.7.1 WS RPC batch client (protocol v4,
+# read-only `operator.read` scope, existing adapter Ed25519 device identity). Avoids
+# 3x sequential 9-12 s `openclaw` CLI bundle startups per capability snapshot call
+# while keeping the exact pinned Gateway RPC contract and zero secrets in argv.
+_OPENCLAW_WS_BATCH_SCRIPT = r"""
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+
+function emitAndExit(obj) {
+  const payload = JSON.stringify(obj);
+  process.stdout.write(payload, () => process.exit(0));
+}
+
+(function main() {
+let spec;
+try {
+  spec = JSON.parse(fs.readFileSync(0, "utf8"));
+} catch {
+  return emitAndExit({ ok: false, stage: "input", error: "invalid_spec", results: {} });
+}
+
+if (typeof globalThis.WebSocket !== "function") {
+  return emitAndExit({ ok: false, stage: "runtime", error: "websocket_unavailable", results: {} });
+}
+
+let dev, privKey, pubRawB64Url;
+try {
+  dev = JSON.parse(fs.readFileSync(spec.devicePath, "utf8"));
+  if (!dev || typeof dev.deviceId !== "string" || !dev.deviceId || !dev.privateKeyPem || !dev.publicKeyPem) {
+    throw new Error("incomplete_device_identity");
+  }
+  privKey = crypto.createPrivateKey(dev.privateKeyPem);
+  const pubDer = crypto.createPublicKey(dev.publicKeyPem).export({ type: "spki", format: "der" });
+  pubRawB64Url = pubDer.subarray(pubDer.length - 32).toString("base64url");
+} catch {
+  return emitAndExit({ ok: false, stage: "device_identity", error: "invalid_device_identity", results: {} });
+}
+
+const calls = Array.isArray(spec.calls) ? spec.calls : [];
+const expected = new Set(calls.map((c) => String(c.id)));
+const results = {};
+let done = false;
+let connectSent = false;
+let connected = false;
+let ws = null;
+
+function finish(obj) {
+  if (done) return;
+  done = true;
+  clearTimeout(timer);
+  try { if (ws) ws.close(); } catch {}
+  emitAndExit(obj);
+}
+
+const timeoutMs = Math.max(250, Math.min(Number(spec.timeoutMs) || 10000, 25000));
+const timer = setTimeout(() => {
+  finish({ ok: false, stage: connected ? "rpc" : "connect", error: "TimeoutError", results });
+}, timeoutMs);
+
+try {
+  ws = new WebSocket(spec.url);
+} catch {
+  return finish({ ok: false, stage: "connect", error: "invalid_ws_url", results });
+}
+
+ws.addEventListener("message", (ev) => {
+  let msg;
+  try { msg = JSON.parse(String(ev.data)); } catch { return; }
+  if (msg.type === "event" && msg.event === "connect.challenge" && !connectSent) {
+    connectSent = true;
+    const nonce = String((msg.payload && msg.payload.nonce) || "");
+    const signedAt = Date.now();
+    const scopes = ["operator.read"];
+    const payloadStr = [
+      "v3", dev.deviceId, "gateway-client", "backend", "operator",
+      scopes.join(","), String(signedAt), String(spec.token || ""), nonce, process.platform, ""
+    ].join("|");
+    let sig;
+    try {
+      sig = crypto.sign(null, Buffer.from(payloadStr, "utf8"), privKey).toString("base64url");
+    } catch {
+      finish({ ok: false, stage: "device_identity", error: "sign_failed", results });
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "req",
+      id: "__connect__",
+      method: "connect",
+      params: {
+        minProtocol: 4,
+        maxProtocol: 4,
+        client: { id: "gateway-client", version: "2026.7.1", platform: process.platform, mode: "backend" },
+        role: "operator",
+        scopes,
+        auth: { token: String(spec.token || "") },
+        device: { id: dev.deviceId, publicKey: pubRawB64Url, signature: sig, signedAt, nonce },
+      },
+    }));
+    return;
+  }
+  if (msg.type === "res" && msg.id === "__connect__") {
+    if (!msg.ok) {
+      const code = (msg.error && (msg.error.code || msg.error.message)) || "connect_failed";
+      finish({ ok: false, stage: "connect", error: String(code).slice(0, 120), results });
+      return;
+    }
+    connected = true;
+    if (expected.size === 0) {
+      finish({ ok: true, results });
+      return;
+    }
+    for (const c of calls) {
+      ws.send(JSON.stringify({ type: "req", id: String(c.id), method: String(c.method), params: c.params || {} }));
+    }
+    return;
+  }
+  if (msg.type === "res" && expected.has(String(msg.id))) {
+    const id = String(msg.id);
+    if (msg.ok) {
+      results[id] = { ok: true, payload: msg.payload === undefined ? {} : msg.payload };
+    } else {
+      const code = (msg.error && (msg.error.code || msg.error.message)) || "rpc_error";
+      results[id] = { ok: false, error: String(code).slice(0, 120) };
+    }
+    if (Object.keys(results).length >= expected.size) {
+      finish({ ok: true, results });
+    }
+  }
+});
+
+ws.addEventListener("error", () => {
+  finish({ ok: false, stage: connected ? "rpc" : "connect", error: "ws_error", results });
+});
+ws.addEventListener("close", (ev) => {
+  finish({ ok: false, stage: connected ? "rpc" : "connect", error: `ws_closed_${ev.code || 0}`, results });
+});
+})();
+"""
+
+
+def _openclaw_node_binary() -> Optional[str]:
+    explicit = os.getenv("OPENCLAW_NODE_BIN", "").strip()
+    if explicit and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+        return explicit
+    if os.path.isfile(_OPENCLAW_BUNDLED_NODE_BIN) and os.access(_OPENCLAW_BUNDLED_NODE_BIN, os.X_OK):
+        return _OPENCLAW_BUNDLED_NODE_BIN
+    return None
+
+
+def _openclaw_adapter_device_identity_path() -> Path:
+    explicit = os.getenv("OPENCLAW_DEVICE_IDENTITY_PATH", "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path.home() / ".openclaw" / "identity" / "device.json"
+
+
+def _can_use_direct_gateway_ws_batch() -> bool:
+    """True when production direct WS batching is safe and no test has patched _gateway_call."""
+    if "_gateway_call" in _OPENCLAW_AGENT_PROVIDER.__dict__:
+        return False
+    if getattr(_OPENCLAW_AGENT_PROVIDER._gateway_call, "__func__", None) is not _ORIGINAL_PROVIDER_GATEWAY_CALL:
+        return False
+    if _OPENCLAW_AGENT_PROVIDER._run is not subprocess.run:
+        return False
+    if not _OPENCLAW_AGENT_PROVIDER._token:
+        return False
+    if _openclaw_node_binary() is None:
+        return False
+    return _openclaw_adapter_device_identity_path().is_file()
+
+
+def _persona_gateway_ws_batch_call(
+    calls: List[Tuple[str, str, Dict[str, Any]]],
+    *,
+    timeout_seconds: float = _PERSONA_GATEWAY_WS_BATCH_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Execute read-only OpenClaw Gateway RPCs over one authenticated WS connection."""
+    node_bin = _openclaw_node_binary()
+    if not node_bin:
+        return {"ok": False, "stage": "runtime", "error": "node_unavailable", "results": {}}
+    raw_url = (_OPENCLAW_AGENT_PROVIDER._gateway_url or "ws://openclaw-gateway:18789").strip()
+    if raw_url.startswith("http://"):
+        raw_url = "ws://" + raw_url[len("http://"):]
+    elif raw_url.startswith("https://"):
+        raw_url = "wss://" + raw_url[len("https://"):]
+    spec = {
+        "url": raw_url,
+        "token": _OPENCLAW_AGENT_PROVIDER._token,
+        "devicePath": str(_openclaw_adapter_device_identity_path()),
+        "timeoutMs": int(max(0.25, float(timeout_seconds)) * 1000),
+        "calls": [{"id": cid, "method": method, "params": params} for cid, method, params in calls],
+    }
+    try:
+        proc = subprocess.run(
+            [node_bin, "-e", _OPENCLAW_WS_BATCH_SCRIPT],
+            input=json.dumps(spec, separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout_seconds) + 2.0),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "stage": "timeout", "error": "TimeoutExpired", "results": {}}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "stage": "runtime", "error": type(exc).__name__, "results": {}}
+    try:
+        parsed = json.loads(proc.stdout or "")
+    except ValueError:
+        return {"ok": False, "stage": "runtime", "error": f"node_exit_{proc.returncode}", "results": {}}
+    if not isinstance(parsed, dict):
+        return {"ok": False, "stage": "runtime", "error": "invalid_ws_response", "results": {}}
+    return parsed
+
+
+def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
+    """Read live Gateway effective tool catalog via authenticated OpenClaw 2026.7.1 RPCs.
+
+    Uses only genuine RPCs supported by the pinned deployed OpenClaw commit
+    `2d2ddc43d0dcf71f31283d780f9fe9ff4cc04fe4`:
+      - `config.get` for layered Gateway/plugin/agent/provider/sandbox policy and runner;
+      - `tools.effective` (or `tools.catalog` when no session key is bound) for live tool
+        inventory (`id`, `label`, `description`, `rawDescription`, `source`, `pluginId`/`channelId`);
+      - `status` (best-effort) for live Gateway `runtimeVersion`.
+
+    Upstream `2d2ddc43` `ToolsEffectiveEntrySchema` and `ToolCatalogEntrySchema` enforce
+    `additionalProperties: false` and omit per-tool `parameters`/`schema_digest` and per-plugin
+    `version`. Those fields intentionally remain `"unknown"` here (never synthesized from
+    adapter constants or masked via a dead `tools.catalog` enrichment call). Preserving genuine
+    `source` and `plugin_id` lets `PersonaToolBroker` merge verified session-bound runtime
+    metadata strictly for `pantheon-persona-tools` plugin entries while keeping core/MCP and
+    any unverified entries fail-closed as `"unknown"` (`runtime_identity_unverified`).
+
+    In production, all three read-only RPCs are multiplexed over a single authenticated
+    Gateway WS session (`_persona_gateway_ws_batch_call`, `operator.read` scope) so cold
+    CLI bundle startups (9-12 s each) never exhaust broker/plugin call budgets (RC2 WP2.3).
+    """
+    from integrations.openclaw.persona_agent_sync import PERSONA_BROKERED_TOOLS
+
+    default_deployed = os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown"
+    gateway_digest = os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown"
+
+    rpc_method = "tools.effective" if session_key else "tools.catalog"
+    rpc_params: Dict[str, Any] = (
+        {"sessionKey": session_key, "agentId": agent_id}
+        if session_key
+        else {"agentId": agent_id, "includePlugins": True}
+    )
+
+    ws_batch: Optional[Dict[str, Any]] = None
+    if _can_use_direct_gateway_ws_batch():
+        ws_batch = _persona_gateway_ws_batch_call(
+            [
+                ("config.get", "config.get", {}),
+                (rpc_method, rpc_method, rpc_params),
+                ("status", "status", {}),
+            ],
+            timeout_seconds=_PERSONA_GATEWAY_WS_BATCH_TIMEOUT_SECONDS,
+        )
+
+    if ws_batch is not None:
+        ws_results = ws_batch.get("results") if isinstance(ws_batch.get("results"), dict) else {}
+        cfg_res = ws_results.get("config.get")
+        if not isinstance(cfg_res, dict) or cfg_res.get("ok") is not True:
+            err_label = (
+                str(cfg_res.get("error") or "") if isinstance(cfg_res, dict) else ""
+            ) or str(ws_batch.get("error") or "ws_unavailable")
+            raise PersonaToolGatewayCatalogError(f"gateway_config_unavailable:{err_label}")
+        snapshot = cfg_res.get("payload")
+    else:
+        try:
+            snapshot = _OPENCLAW_AGENT_PROVIDER._gateway_call("config.get", timeout_seconds=8.0)
+        except Exception as exc:  # noqa: BLE001
+            raise PersonaToolGatewayCatalogError(f"gateway_config_unavailable:{type(exc).__name__}") from exc
+    if not isinstance(snapshot, dict) or snapshot.get("valid") is not True:
+        raise PersonaToolGatewayCatalogError("gateway_config_invalid")
+    config = snapshot.get("config") if isinstance(snapshot.get("config"), dict) else {}
+    agents_cfg = config.get("agents") if isinstance(config.get("agents"), dict) else {}
+    entries = agents_cfg.get("list") if isinstance(agents_cfg.get("list"), list) else []
+    matches = [item for item in entries if isinstance(item, dict) and str(item.get("id") or "") == agent_id]
+    if len(matches) != 1:
+        return {
+            "status": "unavailable",
+            "reason": "gateway_agent_not_found",
+            "tools": [],
+            "runner": "unknown",
+            "deployed_version": default_deployed,
+            "gateway_digest": gateway_digest,
+        }
+    entry = matches[0]
+
+    def _extract_model(raw: Any) -> str:
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        if isinstance(raw, dict):
+            primary = str(raw.get("primary") or "").strip()
+            if primary:
+                return primary
+        return ""
+
+    defaults_cfg = agents_cfg.get("defaults") if isinstance(agents_cfg.get("defaults"), dict) else {}
+    runner = _extract_model(entry.get("model")) or _extract_model(defaults_cfg.get("model")) or "unknown"
+
+    # Query genuine live Gateway runtime tool inventory (`tools.effective` for a session,
+    # `tools.catalog` only when no session key is provided).
+    if ws_batch is not None:
+        ws_results = ws_batch.get("results") if isinstance(ws_batch.get("results"), dict) else {}
+        inv_res = ws_results.get(rpc_method)
+        if not isinstance(inv_res, dict) or inv_res.get("ok") is not True:
+            err_label = (
+                str(inv_res.get("error") or "") if isinstance(inv_res, dict) else ""
+            ) or str(ws_batch.get("error") or "ws_unavailable")
+            return {
+                "status": "unavailable",
+                "reason": f"gateway_runtime_catalog_unavailable:{err_label}",
+                "runner": runner,
+                "deployed_version": default_deployed,
+                "gateway_digest": gateway_digest,
+                "tools": [],
+            }
+        runtime_payload = inv_res.get("payload")
+    else:
+        try:
+            runtime_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call(rpc_method, rpc_params, timeout_seconds=8.0)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "status": "unavailable",
+                "reason": f"gateway_runtime_catalog_unavailable:{type(exc).__name__}",
+                "runner": runner,
+                "deployed_version": default_deployed,
+                "gateway_digest": gateway_digest,
+                "tools": [],
+            }
+
+    # Read genuine live Gateway runtimeVersion from the existing `status` RPC (best-effort;
+    # omitted/failed status leaves deployed_version at env fallback or "unknown" and core tool
+    # version at "unknown").
+    live_runtime_version = ""
+    if ws_batch is not None:
+        ws_results = ws_batch.get("results") if isinstance(ws_batch.get("results"), dict) else {}
+        st_res = ws_results.get("status")
+        status_payload = st_res.get("payload") if isinstance(st_res, dict) and st_res.get("ok") is True else None
+        if isinstance(status_payload, dict):
+            live_runtime_version = str(status_payload.get("runtimeVersion") or "").strip()
+    else:
+        try:
+            status_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call("status", timeout_seconds=5.0)
+            if isinstance(status_payload, dict):
+                live_runtime_version = str(status_payload.get("runtimeVersion") or "").strip()
+        except Exception:  # noqa: BLE001 - best-effort; missing version remains "unknown" and fails closed
+            live_runtime_version = ""
+
+    deployed_version = live_runtime_version or default_deployed
+    records = _extract_runtime_tool_records(runtime_payload, gateway_version=live_runtime_version)
+    if records is None:
+        return {
+            "status": "unavailable",
+            "reason": "gateway_runtime_catalog_invalid",
+            "runner": runner,
+            "deployed_version": deployed_version,
+            "gateway_digest": gateway_digest,
+            "tools": [],
+        }
+
+    plugins_cfg = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
+    persona_plugin_enabled = _gateway_plugin_enabled(plugins_cfg, "pantheon-persona-tools")
+    tools_out: List[Dict[str, Any]] = []
+    for rec in records:
+        tool_name = rec["name"]
+        if not _gateway_tool_policy_allows(tool_name, config=config, agent_entry=entry, runner=runner):
+            continue
+        if (tool_name in PERSONA_BROKERED_TOOLS or tool_name == PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL) and not persona_plugin_enabled:
+            continue
+        plugin_id = str(rec.get("plugin_id") or "").strip()
+        if plugin_id and not _gateway_plugin_enabled(plugins_cfg, plugin_id):
+            continue
+        item_out: Dict[str, Any] = {
+            "name": tool_name,
+            "server_id": rec["server_id"],
+            "schema_digest": rec["schema_digest"],
+            "version": rec["version"],
+            "source": rec["source"],
+        }
+        if plugin_id:
+            item_out["plugin_id"] = plugin_id
+        if rec.get("description"):
+            item_out["description"] = rec["description"]
+        if isinstance(rec.get("schema"), dict):
+            item_out["schema"] = rec["schema"]
+        tools_out.append(item_out)
+
+    return {
+        "status": "ok",
+        "runner": runner,
+        "deployed_version": deployed_version,
+        "gateway_digest": gateway_digest,
+        "tools": tools_out,
+    }
 
 
 _PERSONA_TOOL_BROKER_CONFIG = PersonaToolBrokerConfig.from_env()
@@ -2021,6 +2703,9 @@ _PERSONA_TOOL_BROKER = PersonaToolBroker(
     _PERSONA_TOOL_BROKER_CONFIG,
     agent_lookup=_persona_agent_registry_lookup,
     memory_get=_persona_tool_http_memory_get(_PERSONA_TOOL_BROKER_CONFIG),
+    capability_get=_persona_tool_http_capability_get(_PERSONA_TOOL_BROKER_CONFIG),
+    action_evidence_get=_persona_tool_http_action_evidence_get(_PERSONA_TOOL_BROKER_CONFIG),
+    gateway_catalog_get=_persona_gateway_catalog_get,
 )
 _PERSONA_TOOLS_INTERNAL_PREFIX = "/internal/persona-tools/v1"
 
@@ -2063,6 +2748,9 @@ class PersonaToolRunRegistration(BaseModel):
     # The gateway session identity the dispatch will use (the OpenResponses `user` value
     # or the explicit session key); unique per run.
     session_user: str = Field(min_length=1, max_length=400)
+    tenant_id: Optional[str] = Field(default=None, max_length=120)
+    snapshot_id: Optional[str] = Field(default=None, max_length=160)
+    profile_revision: Optional[str] = Field(default=None, max_length=160)
 
 
 @app.post(f"{_AGENTS_API_PREFIX}/persona-tools/runs")
@@ -2071,7 +2759,15 @@ async def register_persona_tool_run(req: PersonaToolRunRegistration) -> JSONResp
     if not _PERSONA_TOOL_BROKER_CONFIG.enabled:
         return JSONResponse(status_code=404, content={"status": "disabled", "error_code": "PERSONA_TOOL_BROKER_DISABLED"})
     try:
-        run = await run_in_threadpool(_PERSONA_TOOL_BROKER.register_run, req.persona_id, req.purpose, req.session_user)
+        run = await run_in_threadpool(
+            _PERSONA_TOOL_BROKER.register_run,
+            req.persona_id,
+            req.purpose,
+            req.session_user,
+            tenant_id=req.tenant_id,
+            snapshot_id=req.snapshot_id,
+            profile_revision=req.profile_revision,
+        )
     except PersonaToolBrokerRefusal as exc:
         return JSONResponse(status_code=exc.status_code, content={
             "status": "refused", "error_code": "PERSONA_TOOL_RUN_REFUSED", "reason": exc.reason, "message": exc.message})
@@ -2085,6 +2781,59 @@ def read_persona_tool_run(run_ref: str) -> JSONResponse:
     if record is None:
         return JSONResponse(status_code=404, content={"status": "not_found", "error_code": "PERSONA_TOOL_RUN_NOT_FOUND"})
     return JSONResponse(status_code=200, content={"status": "ok", "record": record})
+
+
+class PersonaChildAnnounceRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    parent_run_ref: str = Field(min_length=1, max_length=160)
+    child_run_id: str = Field(min_length=1, max_length=160)
+    result_id: str = Field(min_length=1, max_length=160)
+    case_ref: str = Field(min_length=1, max_length=240)
+    artifact_id: str = Field(default="", max_length=200)
+    checksum: str = Field(default="", max_length=128)
+    status: str = Field(default="completed", max_length=40)
+    late: bool = False
+
+
+@app.post(f"{_PERSONA_TOOLS_INTERNAL_PREFIX}/child-announce")
+async def persona_tool_child_announce(
+    req: PersonaChildAnnounceRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    """Native child announce callback correlated idempotently across 1h run TTL."""
+    if not _PERSONA_TOOL_BROKER._authenticated(authorization):
+        return JSONResponse(status_code=401, content={"error": "unauthorized", "reason": "invalid_broker_token"})
+    try:
+        receipt = await run_in_threadpool(
+            _PERSONA_TOOL_BROKER.record_child_announce,
+            req.parent_run_ref,
+            child_run_id=req.child_run_id,
+            result_id=req.result_id,
+            case_ref=req.case_ref,
+            artifact_id=req.artifact_id,
+            checksum=req.checksum,
+            status=req.status,
+            late=req.late,
+        )
+    except PersonaToolBrokerRefusal as exc:
+        return JSONResponse(status_code=exc.status_code, content={"error": "refused", "reason": exc.reason, "message": exc.message})
+    return JSONResponse(status_code=200, content={"status": "ok", "announce": receipt})
+
+
+@app.get(f"{_AGENTS_API_PREFIX}/persona-tools/delegations/recover")
+def recover_persona_child_delegations(
+    tenant_id: str,
+    persona_id: str,
+    case_ref: str,
+) -> JSONResponse:
+    """Durable same-case delegation recovery surviving across 1h run TTL and restarts."""
+    result = _PERSONA_TOOL_BROKER.recover_case_delegations(
+        tenant_id=tenant_id,
+        persona_id=persona_id,
+        case_ref=case_ref,
+    )
+    return JSONResponse(status_code=200, content={"status": "ok", "delegations": result})
 
 
 # OpenClaw 2026.7.1 replaces args/resumeArgs wholesale from the cliBackends
@@ -2737,10 +3486,13 @@ class OpenClawPersonaOpinionEnsureRequest(BaseModel):
 
 
 class OpenClawTradingPersonaEnsureRequest(BaseModel):
-    """Registry record of one trading persona to reconcile into its own agent.
+    """Registry record of one persona to reconcile into its own agent.
 
     The harness (``metadata.persona_harness``) travels with the Persona owner
     record and is validated by the shared SOUL renderer; it is never invented.
+    ``profile_scope`` defaults closed to ``ordinary``; ``research_readonly``
+    requires an explicitly opted-in ``research_only`` persona with
+    ``execution_authority='none'`` and live Persona owner authorization.
     """
 
     model_config = {"extra": "forbid"}
@@ -2748,6 +3500,8 @@ class OpenClawTradingPersonaEnsureRequest(BaseModel):
     persona: Dict[str, Any]
     workspace_ref: str
     model_routing: Optional[Dict[str, Any]] = None
+    profile_scope: Literal["ordinary", "research_readonly", "research_child"] = "ordinary"
+    snapshot_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
 
     @model_validator(mode="after")
     def validate_trading_persona(self) -> "OpenClawTradingPersonaEnsureRequest":
@@ -2756,10 +3510,39 @@ class OpenClawTradingPersonaEnsureRequest(BaseModel):
             raise ValueError("trading persona id is not a canonical agent id")
         if persona_id.startswith(("agora-servant-", _PERSONA_OPINION_AGENT_PREFIX)) or persona_id == "main":
             raise ValueError("trading persona agent cannot reuse a servant, opinion or main agent id")
-        expected = (_OPENCLAW_AGENT_WORKSPACE_ROOT / persona_id).resolve()
+        if self.profile_scope == "research_child":
+            expected = (_OPENCLAW_AGENT_WORKSPACE_ROOT / "research-child" / persona_id).resolve()
+        else:
+            expected = (_OPENCLAW_AGENT_WORKSPACE_ROOT / persona_id).resolve()
         workspace = Path(str(self.workspace_ref or "").strip()).resolve()
         if workspace != expected or _OPENCLAW_AGENT_WORKSPACE_ROOT not in workspace.parents:
             raise ValueError("workspace_ref does not match the trading persona agent")
+        persona_meta = self.persona.get("metadata") if isinstance(self.persona.get("metadata"), dict) else {}
+        if self.profile_scope == "ordinary":
+            if persona_meta.get("research_readonly_enabled") is True:
+                raise ValueError("research_readonly persona cannot be provisioned with ordinary trading profile")
+            return self
+        if self.profile_scope == "research_child":
+            if not str(self.persona.get("tenant_id") or "").strip():
+                raise ValueError("research_child ensure requires an explicit persona tenant_id")
+            return self
+        from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source
+
+        if not str(self.persona.get("tenant_id") or "").strip():
+            raise ValueError("research_readonly ensure requires an explicit persona tenant_id")
+        if str(self.persona.get("lifecycle_state") or "") != "research_only":
+            raise ValueError("research_readonly ensure requires lifecycle_state='research_only'")
+        if str(self.persona.get("status") or "active") != "active":
+            raise ValueError("research_readonly ensure requires status='active'")
+        if (
+            persona_meta.get("research_readonly_enabled") is not True
+            or str(persona_meta.get("execution_authority") or "").strip() != "none"
+        ):
+            raise ValueError(
+                "research_readonly ensure requires metadata.research_readonly_enabled=true and execution_authority='none'"
+            )
+        if non_trading_identity_source(self.persona) is not None:
+            raise ValueError("research_readonly ensure rejects consult_panel and agora_servant personas")
         return self
 
 
@@ -2887,6 +3670,9 @@ def _gateway_state_agent_runner(args: List[str]) -> "subprocess.CompletedProcess
         group=1000,
         check=False,
     )
+
+
+_DEFAULT_GATEWAY_STATE_AGENT_RUNNER = _gateway_state_agent_runner
 
 
 _PERSONA_OPINION_RUNTIME_POLICY = {
@@ -3122,8 +3908,12 @@ def _apply_persona_opinion_runtime_policy(
 
 def _gateway_state_soul_writer(workspace: str, soul: str) -> None:
     workspace_path = Path(str(workspace or "").strip()).resolve()
+    allowed_parents = {
+        _OPENCLAW_AGENT_WORKSPACE_ROOT,
+        (_OPENCLAW_AGENT_WORKSPACE_ROOT / "research-child").resolve(),
+    }
     if (
-        workspace_path.parent != _OPENCLAW_AGENT_WORKSPACE_ROOT
+        workspace_path.parent not in allowed_parents
         or _OPENCLAW_AGENT_WORKSPACE_ROOT not in workspace_path.parents
     ):
         raise ValueError("SOUL workspace is outside the governed Persona workspace root")
@@ -3200,19 +3990,103 @@ def _gateway_state_memory_materializer(
     return result
 
 
+def _verify_research_readonly_ensure_authority(
+    persona_id: str,
+    *,
+    tenant_id: str,
+    snapshot_id: Optional[str] = None,
+) -> str:
+    """Independently verify bounded research_readonly authority with the real Persona owner."""
+    capability_get = getattr(_PERSONA_TOOL_BROKER, "_capability_get", None)
+    if capability_get is None:
+        raise RuntimeError("persona_owner_unconfigured_for_research_readonly_ensure")
+    try:
+        owner_payload = capability_get(
+            persona_id,
+            tenant_id=tenant_id,
+            run_purpose=PURPOSE_RESEARCH_READONLY,
+            snapshot_id=snapshot_id,
+        )
+    except PersonaToolCapabilityCallError as exc:
+        if exc.status_code in (401, 403, 404):
+            raise ValueError(f"research_readonly_owner_authorization_denied:{exc.reason}") from exc
+        raise RuntimeError(f"persona_owner_unavailable_for_research_readonly_ensure:{exc.reason}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"persona_owner_unavailable_for_research_readonly_ensure:{type(exc).__name__}"
+        ) from exc
+    try:
+        resolved_snapshot, _ = PersonaToolBroker._verify_research_readonly_owner_payload(
+            persona_id,
+            owner_payload,
+            expected_snapshot_id=str(snapshot_id or "").strip(),
+        )
+    except PersonaToolBrokerRefusal as exc:
+        if exc.status_code >= 500:
+            raise RuntimeError(
+                f"persona_owner_unavailable_for_research_readonly_ensure:{exc.message or exc.reason}"
+            ) from exc
+        raise ValueError(
+            f"research_readonly_owner_authorization_denied:{exc.message or exc.reason}"
+        ) from exc
+    return resolved_snapshot
+
+
 def _sync_trading_persona_agent(req: OpenClawTradingPersonaEnsureRequest) -> Dict[str, Any]:
-    """Create/update the persona's own agent; memory failure degrades, never hides."""
+    """Create/update the persona's own agent; preserves approved P1-B grants and wires P0-C v3 + child."""
 
     persona = dict(req.persona)
     persona["workspace_ref"] = req.workspace_ref
-    spec = desired_agent_spec(persona, route_policy=req.model_routing)
+    persona_id = str(persona.get("persona_id") or persona.get("id") or "").strip()
+    tenant_id = str(persona.get("tenant_id") or "").strip()
+    is_research_readonly = req.profile_scope == PURPOSE_RESEARCH_READONLY
+    is_research_child = req.profile_scope == PURPOSE_RESEARCH_CHILD
+    resolved_snapshot_id: Optional[str] = None
+    if is_research_readonly:
+        resolved_snapshot_id = _verify_research_readonly_ensure_authority(
+            persona_id,
+            tenant_id=tenant_id,
+            snapshot_id=req.snapshot_id,
+        )
+        runtime_policy = persona_research_readonly_runtime_policy()
+        if tenant_id:
+            runtime_policy["tenant_id"] = tenant_id
+        runtime_policy["profile_revision"] = persona_tool_profile_revision(runtime_policy["tools"])
+        materializer = None
+    elif is_research_child:
+        runtime_policy = persona_research_child_runtime_policy()
+        if tenant_id:
+            runtime_policy["tenant_id"] = tenant_id
+        parent_id = str(persona.get("parent_persona_id") or "").strip()
+        if parent_id:
+            runtime_policy["parent_persona_id"] = parent_id
+        runtime_policy["profile_revision"] = persona_tool_profile_revision(runtime_policy["tools"])
+        materializer = None
+    else:
+        existing_entry: Optional[Mapping[str, Any]] = None
+        try:
+            existing_entry = _persona_agent_registry_lookup(persona_id)
+        except Exception:  # noqa: BLE001 - best-effort lookup before reconcile
+            existing_entry = None
+        runtime_policy = resolve_persona_ensure_runtime_policy(
+            persona,
+            existing_target=existing_entry,
+            base_runtime_policy=persona_agent_runtime_policy(),
+        )
+        materializer = _gateway_state_memory_materializer
+    spec = desired_agent_spec(
+        persona,
+        route_policy=req.model_routing,
+        profile_scope=req.profile_scope,
+    )
     report = sync_persona_agents(
         [persona],
         runner=_gateway_state_agent_runner,
         soul_writer=_gateway_state_soul_writer,
-        memory_materializer=_gateway_state_memory_materializer,
+        memory_materializer=materializer,
         route_policy_resolver=(lambda _persona: req.model_routing) if req.model_routing else None,
-        runtime_policy=persona_agent_runtime_policy(),
+        runtime_policy=runtime_policy,
+        profile_scope=req.profile_scope,
     ).to_dict()
     memory_failures = [
         item for item in report["failed"]
@@ -3221,18 +4095,65 @@ def _sync_trading_persona_agent(req: OpenClawTradingPersonaEnsureRequest) -> Dic
     agent_failures = [item for item in report["failed"] if item not in memory_failures]
     if agent_failures:
         raise RuntimeError(str(agent_failures[0].get("error") or "trading persona agent sync failed"))
+    _PERSONA_TOOL_BROKER.invalidate_registry_cache(spec.persona_id)
     if spec.persona_id in report["created"]:
         status = "created"
     elif spec.persona_id in report["updated"]:
         status = "updated"
     else:
         status = "unknown"
-    memory = (
-        {"status": "degraded", "reason": str(memory_failures[0]["error"])[:300]}
-        if memory_failures
-        else {"status": "materialized" if spec.persona_id in report["memory_materialized"] else "not_requested"}
-    )
-    return {
+
+    ensured_child_id: Optional[str] = None
+    if (
+        not is_research_readonly
+        and not is_research_child
+        and persona_native_v3_enabled_for_persona(spec.persona_id, persona)
+        and "sessions_spawn" in (runtime_policy.get("tools", {}).get("allow") or [])
+    ):
+        child_id = research_child_agent_id(spec.persona_id)
+        child_workspace = str((_OPENCLAW_AGENT_WORKSPACE_ROOT / "research-child" / child_id).resolve())
+        child_persona: Dict[str, Any] = {
+            "persona_id": child_id,
+            "id": child_id,
+            "name": f"{persona.get('name') or spec.persona_id} Research Child",
+            "mandate": f"Bounded read-only research child delegated by {spec.persona_id}",
+            "tenant_id": tenant_id,
+            "parent_persona_id": spec.persona_id,
+            "workspace_ref": child_workspace,
+            "lifecycle_state": "research_only",
+            "status": "active",
+        }
+        child_policy = persona_research_child_runtime_policy()
+        child_policy["profile_scope"] = PURPOSE_RESEARCH_CHILD
+        child_policy["profile_revision"] = persona_tool_profile_revision(child_policy["tools"])
+        child_policy["parent_persona_id"] = spec.persona_id
+        if tenant_id:
+            child_policy["tenant_id"] = tenant_id
+        child_report = sync_persona_agents(
+            [child_persona],
+            runner=_gateway_state_agent_runner,
+            soul_writer=_gateway_state_soul_writer,
+            memory_materializer=None,
+            route_policy_resolver=(lambda _persona: req.model_routing) if req.model_routing else None,
+            runtime_policy=child_policy,
+            profile_scope=PURPOSE_RESEARCH_CHILD,
+        ).to_dict()
+        if child_report["failed"]:
+            raise RuntimeError(
+                f"research_child_agent_sync_failed:{child_report['failed'][0].get('error', 'unknown')}"
+            )
+        _PERSONA_TOOL_BROKER.invalidate_registry_cache(child_id)
+        ensured_child_id = child_id
+
+    if is_research_readonly or is_research_child:
+        memory: Dict[str, Any] = {"status": f"disabled_for_{req.profile_scope}"}
+    else:
+        memory = (
+            {"status": "degraded", "reason": str(memory_failures[0]["error"])[:300]}
+            if memory_failures
+            else {"status": "materialized" if spec.persona_id in report["memory_materialized"] else "not_requested"}
+        )
+    out: Dict[str, Any] = {
         "status": status,
         "agent_id": spec.persona_id,
         "model_id": f"openclaw/{spec.persona_id}",
@@ -3241,9 +4162,18 @@ def _sync_trading_persona_agent(req: OpenClawTradingPersonaEnsureRequest) -> Dic
         "model_policy": spec.model_policy(),
         "routing_mode": spec.routing_mode,
         "workspace_ref": spec.workspace,
-        "tool_profile": persona_agent_runtime_policy()["tools"],
+        "tool_profile": runtime_policy["tools"],
+        "profile_revision": runtime_policy.get("profile_revision") or persona_tool_profile_revision(runtime_policy["tools"]),
         "memory": memory,
     }
+    if ensured_child_id:
+        out["research_child_agent_id"] = ensured_child_id
+    if is_research_readonly:
+        out["profile_scope"] = PURPOSE_RESEARCH_READONLY
+        out["snapshot_id"] = resolved_snapshot_id
+    elif is_research_child:
+        out["profile_scope"] = PURPOSE_RESEARCH_CHILD
+    return out
 
 
 def _refresh_trading_persona_memory(
@@ -3670,6 +4600,96 @@ def ensure_trading_persona_agent(
     )
 
 
+class OpenClawPersonaToolProfileSyncRequest(BaseModel):
+    """Authenticated HTTP request from Persona owner to atomically sync & verify a P1-B tool profile."""
+
+    model_config = {"extra": "forbid"}
+
+    persona: Dict[str, Any]
+    tool_profile: Dict[str, Any]
+    expected_revision: str = Field(min_length=1, max_length=160)
+    tenant_id: str = Field(min_length=1, max_length=120)
+    tool_grants: Dict[str, Any] = Field(default_factory=dict)
+    must_exclude_tools: List[str] = Field(default_factory=list, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_sync_target(self) -> "OpenClawPersonaToolProfileSyncRequest":
+        persona_id = str(self.persona.get("persona_id") or self.persona.get("id") or "").strip()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", persona_id):
+            raise ValueError("persona_id is not a canonical agent id")
+        if persona_id.startswith(("agora-servant-", _PERSONA_OPINION_AGENT_PREFIX)) or persona_id == "main":
+            raise ValueError("tool-profile sync cannot target servant, opinion, or main agents")
+        persona_meta = self.persona.get("metadata") if isinstance(self.persona.get("metadata"), dict) else {}
+        if persona_meta.get("research_readonly_enabled") is True:
+            raise ValueError("tool-profile sync cannot mutate research_readonly agents")
+        persona_tenant = str(self.persona.get("tenant_id") or "").strip()
+        if persona_tenant and persona_tenant != self.tenant_id.strip():
+            raise ValueError("persona tenant_id does not match request tenant_id")
+        return self
+
+
+@app.post("/api/openclaw-adapter/agents/persona/tool-profile/sync")
+def sync_persona_tool_profile_http(req: OpenClawPersonaToolProfileSyncRequest) -> JSONResponse:
+    """Atomically sync & readback-verify a governed P1-B persona tool profile over HTTP."""
+    persona_id = str(req.persona.get("persona_id") or req.persona.get("id") or "").strip()
+    persona_payload = dict(req.persona)
+    if not str(persona_payload.get("workspace_ref") or "").strip():
+        persona_payload["workspace_ref"] = str((_OPENCLAW_AGENT_WORKSPACE_ROOT / persona_id).resolve())
+    try:
+        with _agent_registry_lock():
+            receipt = sync_and_verify_persona_tool_profile(
+                persona_payload,
+                tool_profile=req.tool_profile,
+                expected_revision=req.expected_revision,
+                tenant_id=req.tenant_id,
+                tool_grants=req.tool_grants,
+                must_exclude_tools=req.must_exclude_tools,
+                runner=_gateway_state_agent_runner,
+                soul_writer=_gateway_state_soul_writer,
+                memory_materializer=None,
+            )
+            _PERSONA_TOOL_BROKER.invalidate_registry_cache(persona_id)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "invalid_request",
+                "error_code": "TOOL_PROFILE_SYNC_REJECTED",
+                "message": str(exc)[:300],
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "upstream_unavailable",
+                "error_code": "OPENCLAW_TOOL_PROFILE_SYNC_FAILED",
+                "message": str(exc)[:300],
+            },
+        )
+    return JSONResponse(status_code=200, content={"status": "ok", "receipt": receipt})
+
+
+@app.get("/api/openclaw-adapter/agents/persona/{persona_id}/tool-profile")
+def readback_persona_tool_profile_http(persona_id: str) -> JSONResponse:
+    """Read back a persona agent's live persisted Gateway tool profile and revision."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", str(persona_id or "").strip()):
+        return JSONResponse(
+            status_code=400,
+            content={"status": "invalid_request", "error_code": "INVALID_PERSONA_ID"},
+        )
+    try:
+        profile = readback_agent_tool_profile(_gateway_state_agent_runner, persona_id.strip())
+    except RuntimeError as exc:
+        msg = str(exc)
+        status_code = 404 if "agent_missing" in msg else 503
+        return JSONResponse(
+            status_code=status_code,
+            content={"status": "error", "error_code": "TOOL_PROFILE_READBACK_FAILED", "message": msg[:300]},
+        )
+    return JSONResponse(status_code=200, content={"status": "ok", "profile": profile})
+
+
 class OpenClawPersonaMemoryRefreshRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -3681,6 +4701,41 @@ class OpenClawPersonaMemoryRefreshRequest(BaseModel):
     tags: List[str] = Field(default_factory=list, max_length=40)
 
 
+def _assert_ordinary_persona_memory_authority(persona_id: str) -> None:
+    """Positively establish ordinary persona memory authority from the Gateway registry.
+
+    Fail closed on lookup outage (RuntimeError -> 503) and on unregistered,
+    mismatched, research_readonly, or malformed/denied tool profiles (ValueError -> 400).
+    """
+    try:
+        agent_entry = _persona_agent_registry_lookup(persona_id)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"persona_agent_registry_unavailable:{type(exc).__name__}") from exc
+    if not isinstance(agent_entry, dict) or str(agent_entry.get("id") or "") != persona_id:
+        raise ValueError("memory materialization requires a registered ordinary persona agent")
+    tools = agent_entry.get("tools")
+    if not isinstance(tools, dict):
+        raise ValueError("memory materialization requires a valid ordinary persona tool profile")
+    if not isinstance(tools.get("allow"), list) or not isinstance(tools.get("deny"), list):
+        raise ValueError("memory materialization requires explicit allow/deny tool lists")
+    try:
+        assert_persona_research_readonly_tool_profile(tools)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("memory materialization is denied for research_readonly persona agents")
+    extra_grants = (
+        list(agent_entry.get("pantheon_tool_grants").keys())
+        if isinstance(agent_entry.get("pantheon_tool_grants"), Mapping)
+        else None
+    )
+    assert_persona_agent_tool_profile(tools, allow_legacy=True, extra_allowed_tools=extra_grants or None)
+    allow_list = _gateway_str_list(tools.get("allow"))
+    deny_list = _gateway_str_list(tools.get("deny"))
+    if any(_gateway_pattern_matches(tool, deny_list) for tool in (*allow_list, "read")):
+        raise ValueError("memory materialization is denied by persona tool profile")
+
+
 @app.post("/api/openclaw-adapter/agents/persona/memory/materialize")
 def materialize_trading_persona_memory(req: OpenClawPersonaMemoryRefreshRequest) -> JSONResponse:
     """Refresh one persona's workspace memory cache before a cycle turn."""
@@ -3690,6 +4745,7 @@ def materialize_trading_persona_memory(req: OpenClawPersonaMemoryRefreshRequest)
         OpenClawTradingPersonaEnsureRequest(
             persona={"persona_id": req.persona_id}, workspace_ref=req.workspace_ref
         )
+        _assert_ordinary_persona_memory_authority(req.persona_id)
         result = _refresh_trading_persona_memory(req.persona_id, req.workspace_ref, req.query, req.tags)
     except ValueError as exc:
         return JSONResponse(

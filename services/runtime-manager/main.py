@@ -703,10 +703,12 @@ def list_bindings():
     plan_id = request.args.get("plan_id")
 
     svc = _get_service()
+    # Archived compact lineage records are included so account lineage and
+    # case readers resolve across archived predecessors.
     if pool_id:
-        bindings = svc.list_by_pool(pool_id)
+        bindings = svc.list_by_pool(pool_id, include_archived=True)
     elif plan_id:
-        bindings = svc.list_by_plan(plan_id)
+        bindings = svc.list_by_plan(plan_id, include_archived=True)
     else:
         bindings = svc.list_all()
 

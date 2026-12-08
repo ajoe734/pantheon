@@ -20,12 +20,12 @@ if str(SCRIPTS) not in sys.path:
 import dev_environment_lease as lease
 WORKFLOW = ROOT / ".github" / "workflows" / "nonprod-deploy.yml"
 DEPLOY = ROOT / "scripts" / "deploy_nonprod_vm.sh"
-CONTROLLER_SHA = "a4b0cdca261b714c386341534b07fc43badd1a7e"
+CONTROLLER_SHA = "09955f592202d0896ccc982fd76862184ee16859"
 CONTROLLER_SCRIPT_SHA256 = (
-    "d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac"
+    "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
 )
 CONTROLLER_WRAPPER_SHA256 = (
-    "6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2"
+    "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
 )
 CHECKOUT_SHA = "34e114876b0b11c390a56381ad16ebd13914f8d5"
 AUTH_SHA = "c200f3691d83b41bf9bbd8638997a462592937ed"
@@ -102,6 +102,19 @@ def test_controller_checksums_match_pinned_controller_files() -> None:
     # This catches the historical case where local tests covered newer code
     # but deployments continued executing the older fail-on-first-500 blob.
     assert hashlib.sha256((SCRIPTS / "dev_environment_lease.py").read_bytes()).hexdigest() == CONTROLLER_SCRIPT_SHA256
+    assert hashlib.sha256((SCRIPTS / "run_with_dev_environment_lease.sh").read_bytes()).hexdigest() == CONTROLLER_WRAPPER_SHA256
+
+
+def test_heartbeat_forwards_quota_floor_and_cleanup_surfaces_heartbeat_log() -> None:
+    steps = _dev_steps()
+    heartbeat = next(step for step in steps if step.get("id") == "heartbeat")
+    assert (
+        heartbeat["env"]["PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA"]
+        == "${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}"
+    )
+    assert 'PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA="${PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA:-1500}"' in heartbeat["run"]
+    cleanup = next(step for step in steps if step.get("id") == "lease_cleanup")
+    assert 'sed -n \'1,200p\' "${LEASE_HEARTBEAT_LOG}" >&2' in cleanup["run"]
 
 
 def test_compensation_and_other_lease_callers_use_the_repaired_controller(tmp_path: Path) -> None:
