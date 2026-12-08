@@ -94,6 +94,12 @@ class JobSourceSpec:
     # query, ``page_info.next_page_token`` in the body). The BFF then never asks
     # for the unbounded list.
     bounded_list: bool = False
+    # Largest page_size the bounded owner accepts (None: ``_OWNER_PAGE_SIZE``).
+    owner_max_page_size: Optional[int] = None
+    # Keep the per-status active read (control-room shell-summary count path:
+    # ``statuses`` without ``limit``) on the owner's legacy list form; only
+    # ``limit`` (jobs list) reads page the bounded owner newest first.
+    legacy_active_status_reads: bool = False
 
 
 # Native ID prefixes and env vars mirror downstream_health_monitor.py's
@@ -123,6 +129,9 @@ _JOB_SOURCES: Tuple[JobSourceSpec, ...] = (
         list_path="/api/training/preview-jobs",
         get_path_template="/api/training/preview-jobs/{native_id}",
         native_id_field="job_id",
+        bounded_list=True,
+        owner_max_page_size=200,
+        legacy_active_status_reads=True,
     ),
     JobSourceSpec(
         prefix="job-ingest-",
@@ -337,7 +346,7 @@ class JobReadPort:
         kept). ``owner_total`` is the bounded owner's reported ``page_info.total``
         and ``None`` when the owner did not report one.
         """
-        if not spec.bounded_list:
+        if not spec.bounded_list or (spec.legacy_active_status_reads and statuses and limit is None):
             if statuses:
                 # These owners accept ONE exact status, not a comma-separated
                 # union. Query each active state and decode no terminal history.
@@ -371,11 +380,12 @@ class JobReadPort:
         records: List[Dict[str, Any]] = []
         owner_total: Optional[int] = None
         token: Optional[str] = None
+        cap = spec.owner_max_page_size or _OWNER_PAGE_SIZE
         for _ in range(max_pages):
             if limit is not None:
-                size = min(max(limit - len(records), 1), _OWNER_PAGE_SIZE)
+                size = min(max(limit - len(records), 1), cap)
             else:
-                size = page_size or _OWNER_PAGE_SIZE
+                size = min(page_size or cap, cap)
             page_query = {**query, "page_size": size}
             if token:
                 page_query["page_token"] = token
@@ -489,7 +499,12 @@ class JobReadPort:
                 native_id = str(record.get(spec.native_id_field) or record.get("id") or "").strip()
                 if not native_id:
                     continue
-                source_jobs.append(_project_job(spec, native_id, record))
+                projected = _project_job(spec, native_id, record)
+                if not projected.get("created_at") and record.get("requested_at"):
+                    # Preview jobs carry only ``requested_at``; without a
+                    # timestamp they would sort after every dated job.
+                    projected["created_at"] = record["requested_at"]
+                source_jobs.append(projected)
             if wanted:
                 source_jobs = [j for j in source_jobs if j.get("status") in wanted]
             jobs.extend(source_jobs)

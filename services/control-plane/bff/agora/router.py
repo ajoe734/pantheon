@@ -56,6 +56,10 @@ from .candidate_decisions.adapters import (
 from .candidate_decisions.router import create_candidate_decision_router
 from .candidate_decisions.service import CandidateDecisionService
 from .candidate_decisions.store import CandidateDecisionStore
+from .trading_data.factor_providers import (
+    GovernedFactorDatasetProvider,
+    GovernedFactorRuleProvider,
+)
 from .trading_data.router import create_trading_data_router
 from .decision_projection.router import create_decision_projection_router
 from .operational_readiness import (
@@ -167,6 +171,9 @@ def create_agora_router(
     get_journal_write_owner: Optional[Callable[[], Any]] = None,
     dataset_store: Optional[Any] = None,
     library_entitlement_provider: Optional[Callable[[str, str], Any]] = None,
+    factor_rule_lookup: Optional[Callable[..., Any]] = None,
+    factor_dataset_reader: Optional[Callable[..., Any]] = None,
+    factor_entitlement_check: Optional[Callable[..., bool]] = None,
 ) -> APIRouter:
     """Return the Agora top-level APIRouter.
 
@@ -470,6 +477,14 @@ def create_agora_router(
         **_kw,
         trading_room_store=trading_room_store,
         research_store=router.research_store,
+        # Governed live Factor providers; fail-closed (unavailable) unless all are wired.
+        factor_rule_provider=(
+            GovernedFactorRuleProvider(factor_rule_lookup) if factor_rule_lookup else None
+        ),
+        factor_dataset_provider=(
+            GovernedFactorDatasetProvider(factor_dataset_reader, factor_entitlement_check)
+            if factor_dataset_reader and factor_entitlement_check else None
+        ),
     ))
     router.include_router(create_decision_projection_router(**_kw, require_write_role=require_write_role, trading_room_store=trading_room_store))
     router.include_router(create_operational_readiness_router(

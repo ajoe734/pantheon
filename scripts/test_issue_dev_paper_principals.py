@@ -384,6 +384,7 @@ def test_evolution_owner_read_principals_are_reader_only_and_file_delivered():
     expected = {
         "EVOLUTION_REGISTRY_SERVICE_TOKEN": ["registry-reader"],
         "EVOLUTION_PERSONA_SERVICE_TOKEN": ["viewer"],
+        "AUTO_CONSUMER_CAPITAL_TOKEN": ["capital-reader"],
     }
     for variable, roles in expected.items():
         claims = verify(values[variable])
@@ -1228,3 +1229,23 @@ def test_consultation_case_file_research_reader_is_admitted_by_owner_binding_and
     assert Owners.from_env(env).research.token == values["PERSONA_RESEARCH_SERVICE_TOKEN"]  # other callers unchanged
     assert issuer.revoked_environment(
         {**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})[variable] == ""
+
+
+def test_evolution_capital_reader_uses_own_mount_without_scheduler_authority(tmp_path):
+    import yaml
+
+    compose = yaml.safe_load(Path("docker-compose.yml").read_text())
+    evolution = compose["services"]["evolution"]
+    assert "dev-paper-evolution-tokens:/run/pantheon-principals:ro" in evolution["volumes"]
+    assert not any("scheduler-tokens" in mount for mount in evolution["volumes"])
+    assert evolution["environment"]["AUTO_CONSUMER_CAPITAL_TOKEN_FILE"] == (
+        "${AUTO_CONSUMER_CAPITAL_TOKEN_FILE:-/run/pantheon-principals/AUTO_CONSUMER_CAPITAL_TOKEN}")
+    scheduler_only = set(CONSUMER_FILES["evolution-daily-sweep-scheduler"]) - {"AUTO_CONSUMER_CAPITAL_TOKEN"}
+    assert scheduler_only.isdisjoint(CONSUMER_FILES["evolution"])
+    assert not any(key in evolution["environment"] for key in scheduler_only)
+    values = issue_environment(configured(), now=NOW)
+    claims = verify(values["AUTO_CONSUMER_CAPITAL_TOKEN"])
+    assert claims["sub"] == "runtime-manager"  # unchanged existing Capital reader identity
+    assert claims["roles"] == ["capital-reader"]
+    assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
+    assert claims["iss"] == "isolated-issuer" and claims["aud"] == "isolated-audience"

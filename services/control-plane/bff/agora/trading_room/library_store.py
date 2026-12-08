@@ -40,7 +40,6 @@ LIBRARY_ATTRS = (
     "_lib_grants",
     "_lib_collections",
     "_lib_installations",
-    "_lib_previews",
     "_lib_search",
     "_lib_audit",
     "_lib_quota",
@@ -95,6 +94,93 @@ class LibraryOpResult:
         self.outcome = outcome
 
 
+PREVIEW_SOURCE_KIND = "library_install"
+
+
+def is_library_preview_record(rec: Dict[str, Any]) -> bool:
+    return (rec.get("proposal") or {}).get("sourceKind") == PREVIEW_SOURCE_KIND
+
+
+class LibraryPreviewView:
+    """Dict-like view of Library install previews stored as canonical Workspace proposals.
+
+    ``libprev_*`` objects are ``TradingRoomWorkspaceProposal`` envelopes (``sourceKind=library_install``) in
+    ``_workspace_proposals`` (SD_FREEZE_LIBRARY_PERSISTENCE §2.1: no second preview authority). The Library preview
+    row is the bounded ``generation_meta.library_preview`` record; ``proposal.status`` mirrors its lifecycle.
+    """
+
+    _STATUS = {"preview": "preview", "applied": "accepted", "consumed": "accepted", "expired": "cancelled"}
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def _recs(self) -> Dict[str, Dict[str, Any]]:
+        return self._store._workspace_proposals
+
+    def __getitem__(self, key: str) -> Dict[str, Any]:
+        rec = self._recs().get(key)
+        if rec is None or not is_library_preview_record(rec):
+            raise KeyError(key)
+        return rec["generation_meta"]["library_preview"]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key: object) -> bool:
+        rec = self._recs().get(key)  # type: ignore[arg-type]
+        return rec is not None and is_library_preview_record(rec)
+
+    def __setitem__(self, key: str, row: Dict[str, Any]) -> None:
+        self._recs()[key] = {
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "proposal": {
+                "proposalId": key, "strategyId": f"library:{row.get('release_id')}", "strategyVersion": "library",
+                "generatedAt": row.get("created_at"), "status": self._STATUS.get(row.get("status"), "preview"),
+                "views": [], "rationale": "Library install preview", "dataAvailability": {}, "warnings": [],
+                "personalizationApplied": {}, "sourceKind": PREVIEW_SOURCE_KIND, "workspaceId": row.get("workspace_id"),
+                "expiresAt": row.get("expires_at"),
+            },
+            "generation_meta": {"workspaceId": row.get("workspace_id"), "library_preview": row},
+        }
+
+    def __delitem__(self, key: str) -> None:
+        if key not in self:
+            raise KeyError(key)
+        del self._recs()[key]
+
+    def pop(self, key: str, default: Any = None) -> Any:
+        row = self.get(key)
+        if row is None:
+            return default
+        del self[key]
+        return row
+
+    def keys(self) -> List[str]:
+        return [k for k, r in self._recs().items() if is_library_preview_record(r)]
+
+    def values(self) -> List[Dict[str, Any]]:
+        return [self[k] for k in self.keys()]
+
+    def items(self) -> List[Tuple[str, Dict[str, Any]]]:
+        return [(k, self[k]) for k in self.keys()]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.keys())
+
+    def __len__(self) -> int:
+        return len(self.keys())
+
+    def sync_status(self) -> None:
+        """Mirror each preview row's lifecycle onto its canonical proposal status."""
+        for key in self.keys():
+            rec = self._recs()[key]
+            rec["proposal"]["status"] = self._STATUS.get(rec["generation_meta"]["library_preview"].get("status"), "preview")
+
+
 class LibraryStoreMixin:
     # Backends whose physical layout cannot hold the full business cap set this (bytes);
     # the effective tenant cap is then min(business cap, ceiling) so admission fails closed.
@@ -116,7 +202,6 @@ class LibraryStoreMixin:
         self._lib_grants: Dict[str, Dict[str, Any]] = {}
         self._lib_collections: Dict[str, Dict[str, Any]] = {}
         self._lib_installations: Dict[str, Dict[str, Any]] = {}
-        self._lib_previews: Dict[str, Dict[str, Any]] = {}
         self._lib_search: Dict[str, Dict[str, Any]] = {}
         self._lib_audit: List[Dict[str, Any]] = []
         self._lib_quota: Dict[str, Dict[str, Any]] = {}
@@ -150,8 +235,9 @@ class LibraryStoreMixin:
         return self._lib_installations
 
     @property
-    def previews(self) -> Dict[str, Dict[str, Any]]:
-        return self._lib_previews
+    def previews(self) -> "LibraryPreviewView":
+        """Library install previews live as canonical Workspace proposals (``sourceKind=library_install``)."""
+        return LibraryPreviewView(self)
 
     @property
     def search_rows(self) -> Dict[str, Dict[str, Any]]:
@@ -268,6 +354,14 @@ class LibraryStoreMixin:
             "expires_at": _iso(_parse(now) + timedelta(seconds=B.IDEMPOTENCY_TTL_SECONDS)),
         }
 
+    def record_idempotency_receipt(
+        self, tenant_id: str, user_id: str, ctx: Optional[IdempotencyContext], *, status: int,
+        etag: Optional[str], body: Dict[str, Any], ref: Dict[str, Any], now: str,
+    ) -> None:
+        """Record a completed receipt for a mutation that is not a Workspace CAS commit (shared receipt relation)."""
+        with self._atomic():
+            self._record_receipt(tenant_id, user_id, ctx, status=status, etag=etag, body=body, ref=ref, now=_norm(now))
+
     def idempotency_receipt_count(self, tenant_id: str, user_id: str) -> int:
         return sum(1 for key in self._rcpt if key.startswith(f"{tenant_id}|{user_id}|"))
 
@@ -310,11 +404,13 @@ class LibraryStoreMixin:
             int(i.get("record_bytes") or 0) for i in self._lib_installations.values() if i["tenant_id"] == tenant_id
         )
         total += sum(json_bytes(r["projection_json"]) for r in self._lib_search.values() if r["tenant_id"] == tenant_id)
-        total += sum(json_bytes(r) for r in self._lib_previews.values() if r.get("tenant_id") == tenant_id)
+        total += sum(json_bytes(r) for r in self.previews.values() if r.get("tenant_id") == tenant_id)
         total += sum(json_bytes(r) for r in self._lib_grants.values() if r.get("tenant_id") == tenant_id)
         total += sum(json_bytes(r) for r in self._lib_audit if r.get("tenant_id") == tenant_id)
         prefix = f"{tenant_id}|"
-        total += sum(json_bytes(r) for k, r in itertools.chain(self._lib_receipts.items(), () if self._library_only else self._idempotency_receipts.items()) if k.startswith(prefix))
+        merged_receipts = dict(self._idempotency_receipts) if not self._library_only else {}
+        merged_receipts.update(self._lib_receipts)
+        total += sum(json_bytes(r) for k, r in merged_receipts.items() if k.startswith(prefix))
         return total
 
     def tenant_release_count(self, tenant_id: str) -> int:
@@ -356,10 +452,11 @@ class LibraryStoreMixin:
                 f"Library metadata exceeds {B.LIBRARY_MAX_METADATA_BYTES_PER_OP} bytes per operation",
             )
         day = now[:10]
-        marker = self._lib_quota.get("cleanup:daily")
+        marker_key = f"cleanup:daily:{tenant_id}"  # per-tenant: hydration is tenant-scoped
+        marker = self._lib_quota.get(marker_key)
         if marker is None or marker.get("utc_day") != day:
             self._prune(now)  # daily cleanup pass; no extra scheduler
-            self._lib_quota["cleanup:daily"] = {"utc_day": day, "tenant_id": "", "user_id": None}
+            self._lib_quota[marker_key] = {"utc_day": day, "tenant_id": tenant_id, "user_id": None}
         user_row = self._quota_row(f"user:{tenant_id}:{user_id}", tenant_id, user_id, day)
         self._quota_row(f"tenant:{tenant_id}", tenant_id, None, day)
         if user_row["daily_mutations_count"] >= B.LIBRARY_DAILY_MUTATIONS_PER_USER:
@@ -427,12 +524,12 @@ class LibraryStoreMixin:
                 del self._lib_releases[rel_id]
                 removed["releases"] += 1
         removed["previews"] = removed["grants"] = removed["installations"] = 0
-        for pid, prev in list(self._lib_previews.items()):
+        for pid, prev in list(self.previews.items()):
             if tenant_id and prev.get("tenant_id") != tenant_id:
                 continue
             exp = prev.get("expires_at")
             if not exp or _parse(exp) <= now_dt:
-                del self._lib_previews[pid]
+                del self.previews[pid]
                 removed["previews"] += 1
         grant_cut = now_dt - timedelta(seconds=B.REVOKED_GRANT_PRUNE_SECONDS)
         for gid, grant in list(self._lib_grants.items()):
@@ -446,7 +543,7 @@ class LibraryStoreMixin:
             i.get("previous_installation_id") for i in self._lib_installations.values()
             if i["status"] in ("active", "revoked_blocked") and i.get("previous_installation_id")
         }
-        pending_targets = {p.get("installation_id") for p in self._lib_previews.values() if p.get("installation_id")}
+        pending_targets = {p.get("installation_id") for p in self.previews.values() if p.get("installation_id")}
         for iid, ins in list(self._lib_installations.items()):
             if tenant_id and ins["tenant_id"] != tenant_id:
                 continue
@@ -460,14 +557,16 @@ class LibraryStoreMixin:
         before = len(self._lib_audit)
         self._lib_audit = [a for a in self._lib_audit if str(a.get("expires_at") or "") > now]
         removed["audit"] = before - len(self._lib_audit)
-        before_r = len(self._lib_receipts) + len(self._idempotency_receipts)
+        before_r = len(set(self._lib_receipts) | set(self._idempotency_receipts))
         self._purge_expired_receipts(now)
-        removed["receipts"] = before_r - len(self._lib_receipts) - len(self._idempotency_receipts)
+        removed["receipts"] = before_r - len(set(self._lib_receipts) | set(self._idempotency_receipts))
         return removed
 
-    def library_cleanup(self, *, now: str) -> Dict[str, int]:
+    def library_cleanup(self, *, now: str, tenant_id: Optional[str] = None, workspace_scope: bool = True) -> Dict[str, int]:
         with self._atomic(), self._library_only_scope():
-            return self._prune(_norm(now))
+            removed = self._prune(_norm(now), tenant_id=tenant_id)
+            self.previews.sync_status()
+            return removed
 
     # ------------------------------------------------------------------
     # generic atomic Library commit
@@ -486,8 +585,13 @@ class LibraryStoreMixin:
         fn: Callable[["LibraryStoreMixin"], LibraryOpResult],
         payload_write: bool = False,
         metadata_bytes: int = 0,
+        workspace_scope: bool = False,
     ) -> AtomicCommitResult:
-        """Replay-or-run ``fn`` atomically with quota, audit and receipt."""
+        """Replay-or-run ``fn`` atomically with quota, audit and receipt.
+
+        ``workspace_scope=True`` marks operations that also write Workspace-owned records (install previews are
+        canonical Workspace proposals); the Postgres adapter then also locks/loads the Workspace state.
+        """
         now = _norm(now)
         with self._atomic(), self._library_only_scope():
             replay = self.idempotency_replay(tenant_id, user_id, idempotency, now)
@@ -497,6 +601,7 @@ class LibraryStoreMixin:
                 tenant_id, user_id, now=now, payload_write=payload_write, metadata_bytes=metadata_bytes
             )
             result = fn(self)
+            self.previews.sync_status()
             self._append_audit(
                 tenant_id=tenant_id,
                 actor=user_id,
@@ -526,7 +631,10 @@ class LibraryStoreMixin:
         finally:
             self._library_only = prev
 
-    def library_read(self, fn: Callable[["LibraryStoreMixin"], Any]) -> Any:
+    def library_read(
+        self, fn: Callable[["LibraryStoreMixin"], Any], *, tenant_id: Optional[str] = None,
+        workspace_scope: bool = False,
+    ) -> Any:
         return fn(self)
 
     def _append_audit(
@@ -818,6 +926,7 @@ class LibraryStoreMixin:
                 "etag": etag,
                 **(built.get("body") or {}),
             }
+            self.previews.sync_status()
             self._record_receipt(
                 tenant_id, user_id, idempotency,
                 status=200, etag=etag, body=body, ref=built.get("ref") or {"workspaceId": workspace["id"]},

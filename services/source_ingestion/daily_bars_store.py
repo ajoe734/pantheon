@@ -30,11 +30,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
 from datetime import date as _date
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -1836,10 +1837,283 @@ KEYED_DATASETS: dict[str, DatasetKeyDeclaration] = {d.dataset: d for d in (
           retention=365, budget=20 * _MB, readers=("services/search/index_pipeline.py",)),
     _decl("collector_social_posts", ("item", "trade_date"), (("url", "content_ref", "source_id"), _DATE_ALIASES),
           retention=365, budget=20 * _MB, readers=("services/search/index_pipeline.py",)),
+    # SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204: auxiliary survivorship datasets moved into 6A keyed store
+    # with write-time per-date summaries in _manifest/date=*.json and 7-year retention matching daily_bars.
+    _decl("tw_trading_suspension", ("venue", "trade_date", "symbol", "suspended_date", "coverage_endpoint"),
+          (("venue", "exchange"), _DATE_ALIASES, _SYMBOL_ALIASES, ("suspended_date",), ("coverage_endpoint",)),
+          optional=("symbol", "suspended_date", "coverage_endpoint"), retention=2555, budget=500_000,
+          readers=("services/source_ingestion/candidate_pool_market_feed.py",
+                   "services/source_ingestion/survivorship_attestation.py")),
+    _decl("tw_trading_holidays", ("venue", "trade_date", "holiday_name"),
+          (("venue", "exchange"), _DATE_ALIASES, ("holiday_name",)),
+          optional=("holiday_name",), retention=2555, budget=50_000,
+          readers=("services/source_ingestion/candidate_pool_market_feed.py",
+                   "services/source_ingestion/survivorship_attestation.py",
+                   "services/source_ingestion/connectors/collector_bundle.py")),
+    _decl("tw_market_status_capture", ("venue", "trade_date"),
+          (("venue", "exchange"), _DATE_ALIASES),
+          retention=2555, budget=512_000,
+          readers=("services/source_ingestion/candidate_pool_market_feed.py",
+                   "services/source_ingestion/survivorship_attestation.py",
+                   "services/source_ingestion/connectors/collector_bundle.py")),
 )}
+SURVIVORSHIP_AUX_KEYED_DATASETS = frozenset({
+    "tw_trading_suspension",
+    "tw_trading_holidays",
+    "tw_market_status_capture",
+})
+KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION = "keyed_survivorship_summary.v1"
+_HOLIDAY_ENDPOINT = {
+    "TWSE": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?",
+    "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?",
+}
+_SUSPENSION_ENDPOINT = {
+    "TWSE": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?",
+    "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?",
+}
+_SUSPENSION_EVENT_FETCH_METADATA_FIELDS = frozenset({"api_endpoint", "serial_no"})
+_TAIPEI_TZ = timezone(timedelta(hours=8))
 KEYED_VOLATILE_FIELDS = frozenset({
     "ingest_time", "available_time", "ingest_run_id", "fetched_at", "observed_at", "created_at", "raw_ref", "content_ref"})
 KEYED_SCHEMA_VERSION = "keyed_dataset_manifest.v1"
+
+
+def parse_suspension_endpoint(venue: str, endpoint: str) -> tuple[str, str, str] | None:
+    """Extract official suspension fetch coverage ``(first_date, last_date, endpoint)`` for TWSE/TPEx."""
+    prefix = _SUSPENSION_ENDPOINT.get(venue)
+    if not prefix or not endpoint.startswith(prefix):
+        return None
+    if venue == "TWSE":
+        start = re.search(r"startDate=(\d{8})", endpoint)
+        end = re.search(r"endDate=(\d{8})", endpoint)
+        if not (start and end):
+            return None
+        first = f"{start.group(1)[:4]}-{start.group(1)[4:6]}-{start.group(1)[6:]}"
+        last = f"{end.group(1)[:4]}-{end.group(1)[4:6]}-{end.group(1)[6:]}"
+        return first, last, endpoint
+    year = re.search(r"date=(\d{4})(?:&|$)", endpoint)
+    if not year:
+        return None
+    return f"{year.group(1)}-01-01", f"{year.group(1)}-12-31", endpoint
+
+
+def _suspension_coverage_record(
+    venue: str,
+    first: str,
+    last: str,
+    endpoint: str,
+    *,
+    connector_id: str = "collector-tw-trading-suspension",
+) -> dict[str, Any]:
+    return {
+        "source_id": f"coverage:{venue}:{first}:{last}:{_sha(endpoint)[:12]}",
+        "connector_id": connector_id,
+        "dataset": "tw_trading_suspension",
+        "metadata": {
+            "dataset": "tw_trading_suspension",
+            "normalized_row": {
+                "dataset": "tw_trading_suspension",
+                "record_kind": "fetch_coverage",
+                "venue": venue,
+                "trade_date": last,
+                "date": last,
+                "api_endpoint": endpoint,
+                "coverage_endpoint": endpoint,
+                "coverage_start": first,
+                "coverage_end": last,
+            },
+        },
+    }
+
+
+def _keyed_manifest_file_signatures(manifest: Mapping[str, Any], base_dir: Path) -> list[list[Any]] | None:
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        return None
+    sigs: list[list[Any]] = []
+    for entry in files:
+        if not isinstance(entry, Mapping):
+            return None
+        rel = entry.get("path")
+        expected_bytes = entry.get("bytes")
+        if not isinstance(rel, str) or not rel or isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int):
+            return None
+        path = base_dir / rel
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return None
+        if st.st_size != expected_bytes:
+            return None
+        sigs.append([rel, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+    return sigs
+
+
+def keyed_survivorship_summary_binding(
+    manifest: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> str | None:
+    """Bind a keyed partition's ``survivorship_summary`` to manifest content and on-disk part signatures."""
+    payload: dict[str, Any] = {
+        "dataset": manifest.get("dataset"),
+        "partition": manifest.get("partition"),
+        "key_fields": manifest.get("key_fields"),
+        "row_count": manifest.get("row_count"),
+        "bytes": manifest.get("bytes"),
+        "files": manifest.get("files"),
+        "content_digest": manifest.get("content_digest"),
+    }
+    if base_dir is not None:
+        sigs = _keyed_manifest_file_signatures(manifest, base_dir)
+        if sigs is None:
+            return None
+        payload["file_signatures"] = sigs
+    return _sha(payload)
+
+
+def _status_capture_observation(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+    nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+    venue = _EXCHANGE_VENUE.get(str(nrow.get("exchange") or meta.get("exchange") or "").upper(), "")
+    collector = meta.get("collector") if isinstance(meta.get("collector"), Mapping) else {}
+    endpoint = f"bundle://{collector.get('source_id')}"
+    upstream = str(nrow.get("upstream_endpoint") or meta.get("upstream_endpoint") or "")
+    session = str(nrow.get("trade_date") or nrow.get("date") or "")[:10]
+    if _ALL_MARKET_BUNDLES.get(venue) != endpoint or upstream != _ALL_MARKET_UPSTREAM[venue] or len(session) != 10:
+        return None
+    sha = str(nrow.get("response_sha256") or "")
+    if not (
+        nrow.get("schema_version") == "tw_market_status_capture.v1"
+        and nrow.get("dataset") == "tw_market_status_capture"
+        and len(sha) == 64
+        and all(c in "0123456789abcdef" for c in sha)
+        and meta.get("content_hash") == f"sha256:{sha}"
+        and collector.get("bundle_status") == "complete"
+    ):
+        return None
+    bundle_sha12 = str(collector.get("bundle_sha256") or "")[:12]
+    ref = f"{endpoint}/tw_market_status_capture/{session}@{upstream}#{bundle_sha12} response-sha256:{sha}"
+    non_traded = nrow.get("non_traded")
+    return {
+        "trade_date": session,
+        "venue": venue,
+        "status_known": nrow.get("status_known"),
+        "no_data": nrow.get("no_data"),
+        "row_count": nrow.get("row_count"),
+        "non_traded": list(non_traded) if isinstance(non_traded, list) else None,
+        "ref": ref,
+        "fetched_at": meta.get("available_time"),
+    }
+
+
+def build_keyed_survivorship_summary(
+    dataset: str,
+    partition: str,
+    manifest: Mapping[str, Any],
+    records: Iterable[Mapping[str, Any]],
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build the write-time per-date survivorship summary for one keyed auxiliary partition."""
+    binding = keyed_survivorship_summary_binding(manifest, base_dir=base_dir)
+    base: dict[str, Any] = {
+        "schema_version": KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION,
+        "dataset": dataset,
+        "partition": partition,
+        "content_digest": str(manifest.get("content_digest") or ""),
+        "binding_digest": binding,
+    }
+    if dataset == "tw_trading_suspension":
+        windows: dict[str, set[tuple[str, str, str]]] = {}
+        events: dict[str, set[tuple[str, str, str | None]]] = {}
+        for row in records:
+            meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+            nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+            if nrow.get("dataset") != "tw_trading_suspension":
+                continue
+            venue = str(nrow.get("venue") or "")
+            endpoint = str(nrow.get("api_endpoint") or meta.get("api_endpoint") or "")
+            parsed = parse_suspension_endpoint(venue, endpoint)
+            if parsed is None:
+                continue
+            windows.setdefault(venue, set()).add(parsed)
+            if nrow.get("record_kind") == "fetch_coverage":
+                continue
+            symbol = str(nrow.get("symbol") or "")
+            suspended = nrow.get("suspended_date")
+            if symbol and suspended:
+                resumed = str(nrow["resumed_date"]) if nrow.get("resumed_date") else None
+                events.setdefault(venue, set()).add((f"{symbol}.{venue}", str(suspended), resumed))
+        base["windows"] = {v: [list(w) for w in sorted(ws)] for v, ws in sorted(windows.items())}
+        base["events"] = {
+            v: [[sym, start, end] for sym, start, end in sorted(es, key=lambda e: (e[0], e[1], e[2] or ""))]
+            for v, es in sorted(events.items())
+        }
+        return base
+    if dataset == "tw_trading_holidays":
+        closed_days: dict[str, dict[str, str]] = {}
+        for row in records:
+            meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+            nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+            if nrow.get("dataset") != "tw_trading_holidays":
+                continue
+            venue = str(nrow.get("venue") or "")
+            endpoint = str(nrow.get("api_endpoint") or meta.get("api_endpoint") or "")
+            prefix = _HOLIDAY_ENDPOINT.get(venue)
+            if not prefix or not endpoint.startswith(prefix):
+                continue
+            day = str(nrow.get("date") or "")[:10]
+            if nrow.get("closed") is True and len(day) == 10:
+                closed_days.setdefault(day, {}).setdefault(venue, f"{endpoint}#tw_trading_holidays/{day}")
+        base["closed_days"] = {d: dict(sorted(vs.items())) for d, vs in sorted(closed_days.items())}
+        return base
+    if dataset == "tw_market_status_capture":
+        observations: list[dict[str, Any]] = []
+        for row in records:
+            obs = _status_capture_observation(row)
+            if obs is not None:
+                observations.append(obs)
+        observations.sort(key=lambda o: (str(o.get("trade_date") or ""), str(o.get("venue") or ""), str(o.get("ref") or "")))
+        base["observations"] = observations
+        return base
+    raise KeyedDatasetError(f"unsupported survivorship summary dataset: {dataset}")
+
+
+def valid_keyed_survivorship_summary(
+    manifest: Mapping[str, Any] | None,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Return the manifest's ``survivorship_summary`` only when fresh and bound to current partition content."""
+    if not isinstance(manifest, Mapping):
+        return None
+    dataset = str(manifest.get("dataset") or "")
+    if dataset not in SURVIVORSHIP_AUX_KEYED_DATASETS:
+        return None
+    summary = manifest.get("survivorship_summary")
+    if not isinstance(summary, Mapping):
+        return None
+    if summary.get("schema_version") != KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION:
+        return None
+    if summary.get("dataset") != dataset or summary.get("partition") != manifest.get("partition"):
+        return None
+    digest = manifest.get("content_digest")
+    if not isinstance(digest, str) or not digest or summary.get("content_digest") != digest:
+        return None
+    expected_binding = keyed_survivorship_summary_binding(manifest, base_dir=base_dir)
+    if expected_binding is None or summary.get("binding_digest") != expected_binding:
+        return None
+    if dataset == "tw_trading_suspension":
+        if not isinstance(summary.get("windows"), Mapping) or not isinstance(summary.get("events"), Mapping):
+            return None
+    elif dataset == "tw_trading_holidays":
+        if not isinstance(summary.get("closed_days"), Mapping):
+            return None
+    elif dataset == "tw_market_status_capture":
+        if not isinstance(summary.get("observations"), list):
+            return None
+    return dict(summary)
 
 
 class KeyedDatasetError(DailyBarsError):
@@ -1918,7 +2192,14 @@ class KeyedDatasetStore:
     def content_hash(record: Mapping[str, Any]) -> str:
         sources = KeyedDatasetStore._sources(record)
         nrow = sources[0] or sources[1]
-        cleaned = {k: v for k, v in nrow.items() if k not in KEYED_VOLATILE_FIELDS}
+        meta = sources[1] if len(sources) > 1 else {}
+        dataset = str(nrow.get("dataset") or meta.get("dataset") or record.get("dataset") or "")
+        ignored = KEYED_VOLATILE_FIELDS
+        if dataset == "tw_trading_suspension" and nrow.get("record_kind") != "fetch_coverage":
+            # Fetch-window query range and row ordinal vary per request even when the suspension
+            # event itself is unchanged; fetch coverage is preserved separately per official range.
+            ignored = ignored | _SUSPENSION_EVENT_FETCH_METADATA_FIELDS
+        cleaned = {k: v for k, v in nrow.items() if k not in ignored}
         raw_row = cleaned.get("raw_row")
         if isinstance(raw_row, Mapping):
             cleaned["raw_row"] = {k: v for k, v in raw_row.items() if k not in KEYED_VOLATILE_FIELDS}
@@ -1930,6 +2211,25 @@ class KeyedDatasetStore:
                 parsed = None
             if isinstance(parsed, Mapping):
                 cleaned["body"] = {k: v for k, v in parsed.items() if k not in KEYED_VOLATILE_FIELDS}
+        if dataset == "tw_market_status_capture":
+            collector = meta.get("collector") if isinstance(meta.get("collector"), Mapping) else None
+            content_hash = meta.get("content_hash")
+            if collector is not None or content_hash is not None:
+                prov: dict[str, Any] = {
+                    "content_hash": content_hash,
+                    "collector_source_id": collector.get("source_id") if collector else None,
+                    "bundle_status": collector.get("bundle_status") if collector else None,
+                    "bundle_sha256": collector.get("bundle_sha256") if collector else None,
+                }
+                if nrow.get("no_data") is True and meta.get("available_time"):
+                    day = str(nrow.get("trade_date") or nrow.get("date") or "")[:10]
+                    try:
+                        stamp = datetime.fromisoformat(str(meta["available_time"]).replace("Z", "+00:00"))
+                        if stamp.tzinfo is not None and len(day) == 10:
+                            prov["observed_after_day"] = stamp.astimezone(_TAIPEI_TZ).date().isoformat() > day
+                    except ValueError:
+                        pass
+                cleaned["_status_provenance"] = prov
         return _sha(cleaned)
 
     # -- files -------------------------------------------------------------------------------
@@ -1943,6 +2243,21 @@ class KeyedDatasetStore:
             return None
         except ValueError as exc:
             raise KeyedDatasetError(f"manifest of {self.declaration.dataset} {partition} is not valid JSON") from exc
+
+    def committed_part_paths(self, manifest: Mapping[str, Any]) -> list[Path]:
+        """Return verified on-disk part paths referenced by a committed partition manifest."""
+        base_resolved = self.base.resolve()
+        paths: list[Path] = []
+        for entry in manifest.get("files", ()):
+            path = (self.base / entry["path"]).resolve()
+            if not path.is_relative_to(base_resolved) or not path.is_file() or path.stat().st_size != int(entry["bytes"]):
+                raise KeyedDatasetError(f"{self.declaration.dataset} file {entry['path']} is missing or has a different size")
+            paths.append(path)
+        return paths
+
+    def read_partition(self, manifest: Mapping[str, Any]) -> dict[tuple[str, ...], dict[str, Any]]:
+        """Read all committed records of a partition manifest, keyed by the dataset's key tuple."""
+        return self._read_partition(manifest)
 
     def _read_partition(self, manifest: Mapping[str, Any]) -> dict[tuple[str, ...], dict[str, Any]]:
         import gzip
@@ -2005,26 +2320,77 @@ class KeyedDatasetStore:
     # -- write -------------------------------------------------------------------------------
     def write_records(self, records: Iterable[Mapping[str, Any]], *, ingest_run_id: str = "") -> dict[str, Any]:
         by_part: dict[str, dict[tuple[str, ...], dict[str, Any]]] = {}
+        coverage_seen: dict[tuple[str, str, str, str], str] = {}
         rejected = 0
         for record in records:
+            if self.declaration.dataset == "tw_trading_suspension":
+                sources = self._sources(record)
+                nrow = sources[0] or {}
+                meta = sources[1] if len(sources) > 1 else {}
+                venue = str(nrow.get("venue") or meta.get("venue") or "")
+                endpoint = str(nrow.get("api_endpoint") or meta.get("api_endpoint") or "")
+                parsed = parse_suspension_endpoint(venue, endpoint)
+                if parsed is not None:
+                    first, last, ep = parsed
+                    coverage_seen.setdefault(
+                        (venue, first, last, ep),
+                        str(record.get("connector_id") or "collector-tw-trading-suspension"),
+                    )
             keyed = self.key_of(record)
             if keyed is None:
                 rejected += 1
                 continue
             key, partition = keyed
             by_part.setdefault(partition, {})[key] = {"_hash": self.content_hash(record), **dict(record)}
+        if self.declaration.dataset == "tw_trading_suspension" and coverage_seen:
+            for (venue, first, last, endpoint), connector_id in sorted(coverage_seen.items()):
+                cov = _suspension_coverage_record(venue, first, last, endpoint, connector_id=connector_id)
+                keyed_cov = self.key_of(cov)
+                if keyed_cov is not None:
+                    cov_key, cov_part = keyed_cov
+                    by_part.setdefault(cov_part, {})[cov_key] = {"_hash": self.content_hash(cov), **cov}
         self.counters["rejected_no_key"] += rejected
         written: list[str] = []
         unchanged: list[str] = []
+        partition_refs: dict[str, dict[str, Any]] = {}
         for partition in sorted(by_part):
-            (written if self._write_partition(partition, by_part[partition]) else unchanged).append(partition)
+            changed, ref = self._write_partition(partition, by_part[partition])
+            (written if changed else unchanged).append(partition)
+            if ref is not None:
+                partition_refs[partition] = ref
         return {"partitions_written": written, "partitions_unchanged": unchanged, "rejected_no_key": rejected,
-                "rows": sum(len(v) for v in by_part.values())}
+                "rows": sum(len(v) for v in by_part.values()), "partition_refs": partition_refs}
 
-    def _write_partition(self, partition: str, incoming: Mapping[tuple[str, ...], dict[str, Any]]) -> bool:
+    def _write_manifest_atomic(self, partition: str, new_manifest: Mapping[str, Any]) -> None:
+        manifest_path = self._manifest_path(partition)
+        tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
+        with open(tmp_manifest, "wb") as handle:
+            handle.write(json.dumps(new_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        self._hit("before_manifest_rename")
+        os.replace(tmp_manifest, manifest_path)  # LAST
+        _fsync_dir(self.manifest_dir)
+
+    def _partition_ref(self, manifest: Mapping[str, Any]) -> dict[str, Any] | None:
+        files = manifest.get("files") or ()
+        if not files:
+            return None
+        entry = files[0]
+        return {
+            "partition": str(manifest.get("partition") or ""),
+            "uri": (self.base / str(entry["path"])).as_posix(),
+            "row_count": int(manifest.get("row_count") or 0),
+            "bytes": int(manifest.get("bytes") or 0),
+            "generation": int(manifest.get("generation") or 0),
+            "content_digest": str(manifest.get("content_digest") or ""),
+        }
+
+    def _write_partition(self, partition: str, incoming: Mapping[tuple[str, ...], dict[str, Any]]) -> tuple[bool, dict[str, Any] | None]:
         import gzip
 
         decl = self.declaration
+        wants_summary = decl.dataset in SURVIVORSHIP_AUX_KEYED_DATASETS
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
         with self._lock, open(self.manifest_dir / ".lock", "a+") as lock_handle:
             fcntl.flock(lock_handle, fcntl.LOCK_EX)
@@ -2037,8 +2403,17 @@ class KeyedDatasetStore:
                         merged[key] = item
                 digest = _sha(sorted([list(k), v["_hash"]] for k, v in merged.items()))
                 if manifest and manifest.get("content_digest") == digest and manifest.get("key_fields") == list(decl.key_fields):
-                    self.counters["days_unchanged"] += 1
-                    return False
+                    if not wants_summary or valid_keyed_survivorship_summary(manifest, base_dir=self.base) is not None:
+                        self.counters["days_unchanged"] += 1
+                        return False, self._partition_ref(manifest)
+                    # Content unchanged but summary missing/stale: refresh manifest atomically under lock.
+                    refreshed = dict(manifest)
+                    refreshed["survivorship_summary"] = build_keyed_survivorship_summary(
+                        decl.dataset, partition, refreshed, merged.values(), base_dir=self.base,
+                    )
+                    self._write_manifest_atomic(partition, refreshed)
+                    self.counters["days_written"] += 1
+                    return True, self._partition_ref(refreshed)
                 generation = int(manifest.get("generation", 0)) + 1 if manifest else 1
                 part_dir = self.base / f"date={partition}"
                 part_dir.mkdir(parents=True, exist_ok=True)
@@ -2057,27 +2432,23 @@ class KeyedDatasetStore:
                 if decl.day_budget_bytes is not None and size > decl.day_budget_bytes:
                     final.unlink(missing_ok=True)
                     raise DailyBudgetError(decl.dataset, partition, size, decl.day_budget_bytes)
-                new_manifest = {
+                new_manifest: dict[str, Any] = {
                     "schema_version": KEYED_SCHEMA_VERSION, "dataset": decl.dataset, "key_fields": list(decl.key_fields),
                     "partition": partition, "generation": generation, "row_count": len(merged), "bytes": size,
                     "files": [{"path": final.relative_to(self.base).as_posix(), "rows": len(merged), "bytes": size}],
                     "content_digest": digest,
                 }
-                manifest_path = self._manifest_path(partition)
-                tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
-                with open(tmp_manifest, "wb") as handle:
-                    handle.write(json.dumps(new_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                self._hit("before_manifest_rename")
-                os.replace(tmp_manifest, manifest_path)  # LAST
-                _fsync_dir(self.manifest_dir)
+                if wants_summary:
+                    new_manifest["survivorship_summary"] = build_keyed_survivorship_summary(
+                        decl.dataset, partition, new_manifest, merged.values(), base_dir=self.base,
+                    )
+                self._write_manifest_atomic(partition, new_manifest)
                 for stale in part_dir.iterdir():
                     if stale != final:
                         stale.unlink(missing_ok=True)
                 self.counters["rows_written"] += len(merged)
                 self.counters["days_written"] += 1
-                return True
+                return True, self._partition_ref(new_manifest)
             finally:
                 fcntl.flock(lock_handle, fcntl.LOCK_UN)
 

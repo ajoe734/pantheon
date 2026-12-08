@@ -1472,8 +1472,6 @@ class TradingRoomRouteContext:
         scope = _workspace_scope(identity)
         return f"{scope['tenant_id']}:{scope['user_id'] or 'unknown'}:{endpoint}"
 
-    def _check_idempotency(self, identity: Any, endpoint: str, key: str) -> None:
-        self.service.check_idempotency(identity, endpoint, key)
 
     def _validation_failed(self, errors: List[str], *, status_code: int = 422) -> None:
         self.service.validation_failed(errors, status_code=status_code)
@@ -1574,7 +1572,6 @@ class TradingRoomRouteContext:
     require_x_request_id = _require_x_request_id
     require_if_match = _require_if_match
     idempotency_scope = _idempotency_scope
-    check_idempotency = _check_idempotency
     validation_failed = _validation_failed
     raise_workspace_forbidden = _raise_workspace_forbidden
     load_proposal_for_identity = _load_proposal_for_identity
