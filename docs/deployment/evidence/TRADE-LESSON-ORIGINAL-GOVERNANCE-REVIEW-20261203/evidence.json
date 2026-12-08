@@ -6,10 +6,19 @@
     "repository": "ajoe734/pantheon",
     "branch": "task/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203",
     "target": "dev",
-    "base_commit": "9dc09f7d60a231b5abf1065ba8efc34409b640ac",
-    "source_status": "pending_independent_review_and_merge",
-    "hosted_status": "not_accepted",
-    "approval": "Reviewer Codex must independently review the handoff-bound exact PR head. This owner manifest is not an approval."
+    "base_commit": "1ccae67d86c20732da1c22ab1cb128ec732ff0c8",
+    "closeout_class": "evidence_only_hosted_proof",
+    "prior_source_pr": 8389,
+    "prior_source_pr_url": "https://github.com/ajoe734/pantheon/pull/8389",
+    "prior_source_base_commit": "9dc09f7d60a231b5abf1065ba8efc34409b640ac",
+    "prior_source_head_sha": "6d3f6380b5176bf1717fa36e3959f4ef9dfb935d",
+    "prior_source_merge_commit": "68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949",
+    "prior_source_merged_at": "2026-12-03T21:32:18Z",
+    "prior_source_review_proof_tag": "refs/tags/pantheon-review/approve/6d3f6380b5176bf1717fa36e3959f4ef9dfb935d",
+    "source_status": "merged",
+    "hosted_status": "accepted",
+    "delivery_state": "accepted",
+    "approval": "Reviewer Codex must independently review this evidence-only hosted-proof closeout PR head before merge and final done closeout. Prior source PR #8389 was independently approved by Codex and merged to dev at 68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949."
   },
   "scope": {
     "owned": [
@@ -55,10 +64,76 @@
     "terminal_output": "validation.log"
   },
   "hosted_evidence": {
+    "status": "accepted",
     "pre_change_reference": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/original-lesson-review-20261203/",
     "original_candidates": {"persona-6507750312870d03a241": 5, "persona-2448c7053e33ea48da47": 4},
-    "authenticated_current_check": "not run: pending merge and exact-pair dev deploy; genuine human business transitions only if separately made by a legitimate human",
-    "writes": 0
+    "executed_at": "2026-12-08T13:19:03.888105+00:00",
+    "canonical_hosted_milestone_updated_at": "2026-12-08T13:21:15Z",
+    "canonical_hosted_milestone_updated_by": "Human/Ops",
+    "probe_script": "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/probe_hosted.py",
+    "probe_method": "GET only",
+    "probe_exit_code": 0,
+    "probe_status": "passed",
+    "release_pair": {
+      "root_run_id": "48039381445",
+      "root_run_url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445",
+      "integration_gate_run_id": "48050598380",
+      "integration_gate_run_url": "https://github.com/ajoe734/execute-plans/actions/runs/48050598380",
+      "pair_id": "dc0ad8c7e3e80fce056b56aa7db5ed1f79876c12a75507add3d9f1f4724f2f35",
+      "frontend_sha": "1f228445b71639d45729e6420c54a040d8726f6b",
+      "expected_bff": "468294c346e43efaa19beb8d00b2954da4873487",
+      "served_bff": "468294c346e43efaa19beb8d00b2954da4873487",
+      "bff_image_digest": "sha256:be83e0497f77bcfaea19dc3fcdca08293bb755e93206ab2433e9a984ce5d364c",
+      "bff_build_time": "2026-12-08T10:47:09Z",
+      "pr_8389_merge_is_ancestor_of_served_bff": true,
+      "pr_8389_head_is_ancestor_of_served_bff": true,
+      "bookend_pair_identical": true
+    },
+    "artifact_path": "/home/chloe_ong_dev_cctech_support_com/code/pantheon-artifacts/TRADE-LESSON-HOSTED-ACCEPTANCE-20261208/backend-probe-hosted-readback.json",
+    "committed_artifact": "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/hosted-probe-readback.json",
+    "artifact_sha256": "fd8e1e538583285b3fb8dabafeb82a4f2f970590cbb0eb073b30167ee3233bf1",
+    "authenticated_current_check": "2026-12-08T13:19:03.888105+00:00 official read-only probe_hosted.py exited 0 (status=passed) on accepted Dev pair FE 1f228445b71639d45729e6420c54a040d8726f6b + BFF 468294c346e43efaa19beb8d00b2954da4873487 (Root 48039381445, PR #8389 ancestor verified, bookend identical). All 9 original tenant-dev lesson candidates (5 on persona-6507750312870d03a241, 4 on persona-2448c7053e33ea48da47) matched independent Memory and Governance state (review_state=proposed, receipt_present=false, governance_status=not_requested, governance_decision_id=null, endorsement_ready=false) with zero hosted writes and zero automatic governance proposals.",
+    "verified_candidates": {
+      "persona-6507750312870d03a241": [
+        "04bb1caa-c074-496e-ba15-1dfac47201d5",
+        "4150a6d6-c6bf-42ef-8bad-a1a2f678ffc7",
+        "51dc4653-f5b9-4549-923d-70ee0ab3f1f1",
+        "5297cf82-77c6-481d-9627-0fcef0a6423f",
+        "b931d813-c4d1-4fb9-8e7e-801f14c1c973"
+      ],
+      "persona-2448c7053e33ea48da47": [
+        "0a2121e9-a9c8-4ac6-8450-d84fbeeb4d0f",
+        "3bbdf2e9-2c4b-4ca7-afc8-6a32d42d23da",
+        "851b15ae-f49c-4ce6-8437-eb4941a2123d",
+        "afd6f770-7b2c-4fe2-a32b-ee748b0cb3ce"
+      ]
+    },
+    "writes": 0,
+    "automatic_governance_proposals_filed": 0,
+    "closeout_scope": {
+      "product_or_test_files_modified": [],
+      "evidence_files_updated": [
+        "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/evidence.json",
+        "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/README.md",
+        "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/hosted-probe-readback.json"
+      ]
+    }
+  },
+  "completion_tracks": {
+    "functional": {
+      "status": "done",
+      "updated_at": "2026-12-03T21:36:14Z",
+      "updated_by": "Antigravity",
+      "pr": 8389,
+      "merge_commit": "68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949"
+    },
+    "hosted": {
+      "status": "done",
+      "updated_at": "2026-12-08T13:21:15Z",
+      "updated_by": "Human/Ops",
+      "root_run_id": "48039381445",
+      "artifact_sha256": "fd8e1e538583285b3fb8dabafeb82a4f2f970590cbb0eb073b30167ee3233bf1"
+    }
   },
   "runtime_budget": {
     "cadence": "user/operator-initiated only; zero new scheduled jobs, emitters, dispatchers, queues, or persistent writers",
@@ -72,17 +147,22 @@
     {
       "class": "RC6",
       "owner": "frontend coordinator (FE-TRADE-LESSON-DECISION-READBACK-20261203)",
-      "finding": "Consume governance_review, governance_decision, governance_decision_id and actionable denial codes in execute-plans so operators can link pending/decided Governance approvals and resume candidates after reload."
+      "status": "satisfied_in_paired_fe_task",
+      "satisfied_at": "2026-12-08T13:22:25Z",
+      "finding": "Paired FE task FE-TRADE-LESSON-DECISION-READBACK-20261203 merged PRs #1188/#1189 in ajoe734/execute-plans and passed read-only hosted browser readback on the same Dev pair FE 1f228445b71639d45729e6420c54a040d8726f6b + BFF 468294c346e43efaa19beb8d00b2954da4873487 (Root 48039381445, summary SHA-256 c439ee44f121bee266e27652f29f9bf5f0d92faf4e7acc3326a531c076543e39)."
     },
     {
       "class": "RC3 WP3.1",
       "owner": "storage coordinator",
+      "status": "retained",
       "finding": "Existing Memory candidate/idempotency store and Governance append-only history lack a global retention/cleanup cap. This change adds no new writer and bounds the newly added BFF Governance readback to the displayed page's exact candidate/version set with SQL limit=256 and 256 KiB response byte cap."
     },
     {
       "class": "RC1",
       "owner": "release and hosted operations coordinator",
-      "finding": "Hosted acceptance remains not_accepted until this PR merges to dev, deploys as an exact FE/BFF pair, and passes read-only probe_hosted.py with a legitimate operator session."
+      "status": "satisfied",
+      "satisfied_at": "2026-12-08T13:19:03.888105+00:00",
+      "finding": "Satisfied on hosted Dev pair FE 1f228445b71639d45729e6420c54a040d8726f6b + BFF 468294c346e43efaa19beb8d00b2954da4873487 (Root 48039381445, PR #8389 merge 68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949 ancestor verified): read-only probe_hosted.py exited 0 (status=passed, 0 writes, SHA-256 fd8e1e538583285b3fb8dabafeb82a4f2f970590cbb0eb073b30167ee3233bf1) and Human/Ops recorded completion_tracks.hosted=done at 2026-12-08T13:21:15Z."
     }
   ]
 }
