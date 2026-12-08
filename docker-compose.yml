@@ -1076,6 +1076,8 @@ services:
       RESEARCH_REGIME_STORE_ROOT: ${RESEARCH_REGIME_STORE_ROOT:-/data/source-ingest/market_data_store}
       # Template search dataset: the governed whole-market dataset read from the stored daily bars (read-only mount).
       GOVERNED_MARKET_STORE_ROOT: ${GOVERNED_MARKET_STORE_ROOT:-/data/source-ingest/market_data_store}
+      # Bearer secret for POST /internal/persona-market-data/v1/snapshot (pyarrow read for the persona broker).
+      PERSONA_MARKET_DATA_SERVICE_TOKEN: ${PERSONA_MARKET_DATA_SERVICE_TOKEN:-}
     volumes:
       - research-orchestrator-data:/data/research-orchestrator
       - dev-paper-research-tokens:/run/pantheon-principals:ro
@@ -1153,6 +1155,14 @@ services:
       # shared openclaw-data volume. BASE_PATCH still strips any plugin path/entry an earlier candidate
       # persisted (one config write per start), and startup deletes the legacy overlay file.
       PERSONA_TOOL_BROKER_URL: http://openclaw-gateway-adapter:8104/internal/persona-tools/v1
+      # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: the registered P2 MCP stdio servers are node children
+      # of this gateway and read their activation from this env (the adapter registers them in mcp.servers
+      # only when PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED and the same flags are on). All default off.
+      PERSONA_MARKET_DATA_MCP_ENABLED: ${PERSONA_MARKET_DATA_MCP_ENABLED:-false}
+      PERSONA_MARKET_DATA_OWNER_APPROVED: ${PERSONA_MARKET_DATA_OWNER_APPROVED:-false}
+      PERSONA_RESEARCH_BACKTEST_ENABLED: ${PERSONA_RESEARCH_BACKTEST_ENABLED:-false}
+      PERSONA_QUANTLIB_PRICING_ENABLED: ${PERSONA_QUANTLIB_PRICING_ENABLED:-false}
+      PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED: ${PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED:-false}
       PANTHEON_OPENCLAW_BASE_PATCH: '{"gateway":{"http":{"endpoints":{"responses":{"enabled":true}}}},"plugins":{"load":{"paths":null},"entries":{"pantheon-persona-tools":null}}}'
     depends_on:
       openclaw-data-init:
@@ -1269,6 +1279,21 @@ services:
       PERSONA_TOOL_BROKER_ENABLED: ${PERSONA_TOOL_BROKER_ENABLED:-false}
       PERSONA_TOOL_BROKER_TOKEN: ${PERSONA_TOOL_BROKER_TOKEN:-}
       PERSONA_TOOL_BROKER_STATE_PATH: /root/.openclaw/persona-tool-broker.sqlite3
+      # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: governed P2 activation, all default off. Compute and
+      # parquet reads never run in this image (no statsmodels/vectorbt/QuantLib/pyarrow): the broker calls the
+      # dependency-bearing owner containers over HTTP.
+      PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED: ${PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED:-false}
+      PERSONA_MARKET_DATA_MCP_ENABLED: ${PERSONA_MARKET_DATA_MCP_ENABLED:-false}
+      PERSONA_MARKET_DATA_OWNER_APPROVED: ${PERSONA_MARKET_DATA_OWNER_APPROVED:-false}
+      PERSONA_RESEARCH_WORKER_MCP_ENABLED: ${PERSONA_RESEARCH_WORKER_MCP_ENABLED:-false}
+      PERSONA_RESEARCH_BACKTEST_ENABLED: ${PERSONA_RESEARCH_BACKTEST_ENABLED:-false}
+      PERSONA_QUANTLIB_PRICING_ENABLED: ${PERSONA_QUANTLIB_PRICING_ENABLED:-false}
+      PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED: ${PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED:-false}
+      PERSONA_TOOL_BROKER_MARKET_DATA_SERVICE_URL: http://research-orchestrator-svc:8101
+      PERSONA_TOOL_BROKER_MARKET_DATA_SERVICE_TOKEN: ${PERSONA_MARKET_DATA_SERVICE_TOKEN:-}
+      PERSONA_TOOL_BROKER_RESEARCH_ORCHESTRATOR_URL: http://research-orchestrator-svc:8101
+      PERSONA_TOOL_BROKER_RESEARCH_WORKER_GATEWAY_URL: http://research-worker-gateway-compute-svc:8103
+      PERSONA_TOOL_BROKER_RESEARCH_WORKER_GATEWAY_TOKEN: ${RESEARCH_WORKER_GATEWAY_AUTH_TOKEN:-}
     networks: [default, memory-llm-bridge]
     volumes:
       - ${PANTHEON_ASSISTANT_CODEX_HOST_HOME:-/srv/pantheon-assistant/.codex}:${PANTHEON_ASSISTANT_CODEX_CONTAINER_HOME:-/home/pantheon-assistant/.codex}:${PANTHEON_ASSISTANT_CREDENTIAL_MOUNT_MODE:-rw}
@@ -3367,6 +3392,55 @@ services:
       retries: 10
       start_period: 5s
 
+  research-worker-gateway-compute-svc:
+    # PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208: the P2-B statsmodels diagnostics worker. The stock
+    # research-worker-gateway-svc image carries no statsmodels/numpy/pandas/pyarrow, so the real backend failed
+    # there. This runs the same gateway app inside the dependency-bearing research image (same lock as the
+    # orchestrator), with the sandbox memory bounded below the container limit.
+    # Deliberately NOT in the "root" profile: every root service needs a measured peak in
+    # docs/deployment/evidence/dev-container-memory-budget (test_compose_memory_limits), and this worker has no
+    # measurement yet. Hosted activation adds the root profile together with that evidence.
+    profiles: ["research"]
+    mem_limit: ${DEV_MEM_LIMIT_RESEARCH_WORKER_GATEWAY_COMPUTE_SVC:-1536m}
+    build:
+      context: .
+      dockerfile: services/research/Dockerfile
+    restart: unless-stopped
+    command: ["sh", "-c", "exec uvicorn main:app --app-dir services/research-worker-gateway --host 0.0.0.0 --port ${PORT:-8103}"]
+    environment:
+      PORT: "8103"
+      PYTHONPATH: /workspace:/workspace/services/research-worker-gateway
+      RESEARCH_WORKER_GATEWAY_DATA_DIR: /data/research-worker-gateway
+      RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS: ${RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS:-2}
+      RESEARCH_WORKER_GATEWAY_ENABLE_PRODUCTION_ADAPTERS: "false"
+      RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED: ${RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED:-false}
+      PANTHEON_STATSMODELS_BACKEND: ${PANTHEON_STATSMODELS_BACKEND:-}
+      RESEARCH_WORKER_GATEWAY_AUTH_TOKEN: ${RESEARCH_WORKER_GATEWAY_AUTH_TOKEN:-}
+      RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB: ${RESEARCH_WORKER_GATEWAY_COMPUTE_SANDBOX_MEMORY_MB:-1024}
+      RESEARCH_ORCHESTRATOR_URL: http://research-orchestrator-svc:8101
+      DATABASE_URL: ${DATABASE_URL:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
+      PANTHEON_PERSISTENCE_POSTURE: ${PANTHEON_PERSISTENCE_POSTURE:-dev}
+      RESEARCH_WORKER_GATEWAY_EVENT_STORE_BACKEND: ${RESEARCH_WORKER_GATEWAY_EVENT_STORE_BACKEND:-jsonl}
+      RESEARCH_WORKER_GATEWAY_EVENT_STORE_DSN: ${RESEARCH_WORKER_GATEWAY_EVENT_STORE_DSN:-}
+    volumes:
+      - research-worker-gateway-compute-data:/data/research-worker-gateway
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+      research-orchestrator-svc:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import os, urllib.request; port=os.environ.get('PORT','8103'); urllib.request.urlopen(f'http://127.0.0.1:{port}/readyz', timeout=5).read()\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   smoke-stack:
     profiles: ["smoke"]
     build:
@@ -3798,6 +3872,7 @@ volumes:
   reconciliation-drift-data:
   research-orchestrator-data:
   research-worker-gateway-data:
+  research-worker-gateway-compute-data:
   runtime-data:
   search-data:
   training-session-data:
