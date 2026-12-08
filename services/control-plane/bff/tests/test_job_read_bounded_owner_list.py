@@ -489,3 +489,42 @@ def test_training_preview_rows_with_only_requested_at_sort_newest_first(monkeypa
     port = JobReadPort(http_get=lambda url: (True, {"jobs": rows, "page_info": {"total": 2, "next_page_token": None}}),
                        sources=tuple(s for s in _JOB_SOURCES if s.name == "training_session"))
     assert [j["id"] for j in port.list_jobs_bff(limit=10)] == ["job-trainer-pj-b", "job-trainer-pj-a"]
+
+
+def test_gateway_service_call_sends_the_tenant_header_the_gateway_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BFF -> research worker gateway must use X-Pantheon-Tenant-Id (what the gateway job routes read)."""
+    import re
+    from pathlib import Path
+    from unittest import mock
+
+    from services.control_plane.bff.ports import job_read as job_read_module
+
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", "gw-token")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", _SECRET)
+    monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", _ISS)
+    monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", _AUD)
+    token = _headers()["Authorization"]
+    seen: Dict[str, Any] = {}
+
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"{}"
+
+    def fake_urlopen(req, timeout=None):
+        seen.update({k.lower(): v for k, v in req.header_items()})
+        return _Resp()
+
+    ctx_tokens = (job_read_module.authorization.set(token), job_read_module.selected_tenant.set("tenant-dev"))
+    try:
+        with mock.patch.object(job_read_module.urllib.request, "urlopen", fake_urlopen):
+            ok, _ = job_read_module._default_http_get("http://x/api/research-worker-gateway/jobs")
+    finally:
+        job_read_module.authorization.reset(ctx_tokens[0])
+        job_read_module.selected_tenant.reset(ctx_tokens[1])
+    assert ok is True
+    assert seen.get("x-pantheon-tenant-id") == "tenant-dev"
+    assert "x-tenant-id" not in seen
+    gateway_src = (Path(__file__).resolve().parents[4] / "services" / "research-worker-gateway" / "main.py").read_text()
+    assert re.search(r'alias="X-Pantheon-Tenant-Id"', gateway_src)

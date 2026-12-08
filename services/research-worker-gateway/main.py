@@ -813,6 +813,28 @@ def _default_governed_verifier(validated_args: Mapping[str, Any]) -> None:
         raise McpFacadeRefusal(
             403, "governed_dataset_mismatch", "snapshot_id/dataset_manifest_digest do not match the governed Source owner"
         )
+    _bind_series_to_owner_bars(validated_args)
+
+
+def _bind_series_to_owner_bars(validated_args: Mapping[str, Any]) -> None:
+    """Bind persona-supplied series VALUES to the owner's bars at the verified snapshot (owner-side check)."""
+    try:
+        from services.research import governed_market_dataset as gmd
+
+        gmd.verify_series_bound_to_owner_bars(
+            str(validated_args["snapshot_id"]),
+            dict(validated_args["price_series"]),
+            dict(validated_args["factor_series"]),
+        )
+    except McpFacadeRefusal:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        code = getattr(exc, "code", None) or getattr(exc, "reason", None)
+        if code in {"governed_series_mismatch", "governed_series_unbound"}:
+            raise McpFacadeRefusal(403, str(code), str(exc)) from exc
+        raise McpFacadeRefusal(
+            503, "governed_dataset_unverifiable", "governed series binding against the owner failed"
+        ) from exc
 
 
 # Overridable seam (tests inject a stub owner); production uses the Source owner module.
@@ -849,7 +871,7 @@ def _verify_governed_inputs(validated_args: Mapping[str, Any]) -> None:
             datetime.fromisoformat(snapshot_day)
         except ValueError:
             snapshot_day = ""
-        if snapshot_day and as_of.date().isoformat() <= snapshot_day:
+        if snapshot_day and as_of.astimezone(timezone.utc).date().isoformat() <= snapshot_day:
             raise McpFacadeRefusal(403, "as_of_precedes_snapshot", "as_of precedes the snapshot end day (look-ahead)")
     _governed_verifier(validated_args)
 

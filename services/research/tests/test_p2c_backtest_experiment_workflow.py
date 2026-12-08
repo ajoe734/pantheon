@@ -889,6 +889,13 @@ def test_r2_persona_params_outside_the_approved_spec_are_refused() -> None:
     with pytest.raises(PersonaResearchWorkflowError) as exc:
         run_formal_experiment_workflow(**_formal_kwargs(spec, dataset=outside))
     assert exc.value.reason == "symbol_scope_denied"
+    # A dataset carrying an extra, unapproved symbol next to the approved ones is also denied (superset bypass).
+    superset = _governed_tw_dataset()
+    extra = [dict(r, instrument="9999.TWSE") for r in superset["records"] if r["instrument"].startswith("2330")]
+    superset["records"] = list(superset["records"]) + extra
+    with pytest.raises(PersonaResearchWorkflowError) as exc:
+        run_formal_experiment_workflow(**_formal_kwargs(spec, dataset=superset))
+    assert exc.value.reason == "symbol_scope_denied"
 
 
 def test_r2_is_oos_split_is_a_shared_session_boundary_across_instruments() -> None:
@@ -925,3 +932,45 @@ def test_r2_measurement_preview_never_claims_readback_before_it_exists() -> None
     src = inspect.getsource(run_formal_experiment_workflow)
     preview = src.split("run_measurement_preview = _build_research_owner_measurement(")[1].split("assessed_by")[0]
     assert "independent_readback_ok=False" in preview and "independent_readback_ok=True" not in preview
+
+
+def _exploratory_kwargs(dataset, seed_store, **over):
+    kw = dict(
+        hypothesis="TWSE 2330/2317 short-horizon momentum beats costs out-of-sample.",
+        tenant_id="tenant-alpha", persona_id="persona-alpha", dataset=dataset,
+        strategy_params={"short_window": 5, "long_window": 18},
+        snapshot_id="gmd-twse-20261201-exp", dataset_manifest_digest="sha256:" + "c" * 64,
+        as_of="2026-12-03T00:00:00Z", snapshot_verifier=_owner_ok, seed_store=seed_store, seed=42,
+    )
+    kw.update(over)
+    return kw
+
+
+def test_r2_exploratory_seed_replay_is_idempotent_through_seed_materialization(tmp_path: Path) -> None:
+    pytest.importorskip("vectorbt")
+    store = StrategySpecSeedStore(path=tmp_path / "seeds.jsonl")
+    with mock.patch.dict(os.environ, {"PANTHEON_VECTORBT_BACKEND": "real"}):
+        first = run_exploratory_hypothesis_workflow(**_exploratory_kwargs(_governed_tw_dataset(), store))
+        second = run_exploratory_hypothesis_workflow(**_exploratory_kwargs(_governed_tw_dataset(), store))
+    assert first["seed_readback"]["seed_id"] == second["seed_readback"]["seed_id"]
+    assert len(store.list_all()) == 1
+
+
+def test_r2_exploratory_seed_is_screened_by_store_negative_memory(tmp_path: Path) -> None:
+    pytest.importorskip("vectorbt")
+
+    class _NegStore(StrategySpecSeedStore):
+        def list_negative_memory_records(self):
+            return [{
+                "experiment_run_id": "exp-failed-momentum", "status": "failed",
+                "title": "Failed TWSE 2330/2317 short-horizon momentum experiment",
+                "summary": "TWSE 2330/2317 short-horizon momentum beats costs out-of-sample failed.",
+                "asset_class": ["equity"], "market_scope": ["TWSE"],
+                "failure_reason": "Lookahead bias and unstable OOS drawdown.",
+            }]
+
+    store = _NegStore(path=tmp_path / "seeds.jsonl")
+    with mock.patch.dict(os.environ, {"PANTHEON_VECTORBT_BACKEND": "real"}):
+        with pytest.raises(PersonaResearchWorkflowError) as exc:
+            run_exploratory_hypothesis_workflow(**_exploratory_kwargs(_governed_tw_dataset(), store))
+    assert exc.value.reason == "exploratory_seed_rejected"

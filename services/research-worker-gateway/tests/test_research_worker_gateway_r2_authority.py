@@ -189,3 +189,31 @@ def test_markov_switching_obs_bounds() -> None:
                     factor_series={"F": [0.1] * n})
         with pytest.raises(McpFacadeRefusal):
             validate_diagnostics_arguments(bad)
+
+
+def test_as_of_is_compared_to_the_snapshot_day_in_utc() -> None:
+    module, env = _load()
+    with mock.patch.dict("os.environ", env):
+        module._governed_verifier = lambda a: None
+        # 2026-11-25T01:00+08:00 is 2026-11-24T17:00Z: not after the snapshot day in UTC.
+        with pytest.raises(module.McpFacadeRefusal) as exc:
+            module._verify_governed_inputs(_args(as_of="2026-11-25T01:00:00+08:00"))
+        assert exc.value.reason == "as_of_precedes_snapshot"
+        module._verify_governed_inputs(_args(as_of="2026-11-24T20:00:00-05:00"))  # = 2026-11-25T01:00Z
+
+
+def test_inline_series_binding_refusals_map_to_403_and_owner_failure_fails_closed() -> None:
+    module, env = _load()
+    import services.research.governed_market_dataset as gmd
+
+    with mock.patch.dict("os.environ", env):
+        for code in ("governed_series_mismatch", "governed_series_unbound"):
+            with mock.patch.object(gmd, "verify_series_bound_to_owner_bars",
+                                   side_effect=gmd.GovernedMarketDatasetError(code, "x")):
+                with pytest.raises(module.McpFacadeRefusal) as exc:
+                    module._bind_series_to_owner_bars(_args())
+            assert exc.value.reason == code and exc.value.status_code == 403
+        with mock.patch.object(gmd, "verify_series_bound_to_owner_bars", side_effect=RuntimeError("down")):
+            with pytest.raises(module.McpFacadeRefusal) as exc:
+                module._bind_series_to_owner_bars(_args())
+        assert exc.value.reason == "governed_dataset_unverifiable"

@@ -1225,3 +1225,33 @@ def test_r2_snapshot_manifest_digest_matches_read_and_rejects_forged_id(tmp_path
     assert gmd.snapshot_manifest_digest(snap["snapshot_id"], tmp_path, policy=SMALL) == snap["manifest_digest"]
     forged = snap["snapshot_id"][:-4] + "0000"
     assert gmd.snapshot_manifest_digest(forged, tmp_path, policy=SMALL) is None
+
+
+def test_r2_series_values_must_bind_to_owner_bars() -> None:
+    from unittest import mock
+
+    import services.research.governed_market_dataset as gmd
+
+    n = 120
+    a = [100.0 + i for i in range(n + 1)]
+    b = [50.0 + i * 0.5 for i in range(n + 1)]
+    owner = {"A": a, "B": b}
+
+    def fake_resolve(**kw):
+        sym = kw["symbols"][0]
+        return {"records": [{"instrument": sym, "date": f"2026-01-{i:03d}", "close": c} for i, c in enumerate(owner[sym])]}
+
+    factor = [a[i + 1] / a[i] - 1.0 for i in range(n)]
+    with mock.patch.object(gmd, "resolve_governed_dataset", fake_resolve):
+        gmd.verify_series_bound_to_owner_bars("gmd-x", {"A": a[-n:], "B": b[-n:]}, {"F": factor})
+        with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
+            gmd.verify_series_bound_to_owner_bars("gmd-x", {"A": [x * 2 for x in a[-n:]], "B": b[-n:]}, {"F": factor})
+        assert exc.value.code == "governed_series_mismatch"
+        with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
+            gmd.verify_series_bound_to_owner_bars("gmd-x", {"A": a[-n:], "B": b[-n:]}, {"F": [0.01 * (i % 7) for i in range(n)]})
+        assert exc.value.code == "governed_series_unbound"
+    with mock.patch.object(gmd, "resolve_governed_dataset",
+                           side_effect=gmd.GovernedMarketDatasetError("symbols_not_in_store", "A")):
+        with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
+            gmd.verify_series_bound_to_owner_bars("gmd-x", {"A": a[-n:]}, {})
+        assert exc.value.code == "governed_series_unbound"

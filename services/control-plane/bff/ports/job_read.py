@@ -208,7 +208,7 @@ def _default_http_get(url: str) -> Tuple[bool, Any]:
                 headers={
                     "Accept": "application/json",
                     "X-Pantheon-Service": "control-plane-bff",
-                    "X-Tenant-Id": tenant_id,
+                    "X-Pantheon-Tenant-Id": tenant_id,
                     "Authorization": f"Bearer {service_token}",
                 },
                 method="GET",

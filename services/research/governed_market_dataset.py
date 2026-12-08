@@ -1326,3 +1326,67 @@ if __name__ == "__main__":
         print(json.dumps(probe_persona_market_snapshot(args.root, instruments=inst, snapshot_id=args.snapshot_id), sort_keys=True))
     else:
         print(json.dumps(probe_selection(args.root, snapshot_id=args.snapshot_id), sort_keys=True))
+
+
+_SERIES_REL_TOL = 1e-6
+
+
+def _series_close(a: Sequence[float], b: Sequence[float]) -> bool:
+    return len(a) == len(b) and all(
+        abs(float(x) - float(y)) <= _SERIES_REL_TOL * max(1.0, abs(float(y))) for x, y in zip(a, b)
+    )
+
+
+def verify_series_bound_to_owner_bars(
+    snapshot_id: str,
+    price_series: Mapping[str, Sequence[float]],
+    factor_series: Mapping[str, Sequence[float]],
+    *,
+    root: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Persona-supplied series are governed only when their VALUES equal the owner's bars at the snapshot.
+
+    Each price series must equal the trailing closes of the owner's symbol of that name; each factor series
+    must be the simple or log return of a bound price series (optionally with a leading 0.0 pad). Anything
+    else raises ``governed_series_unbound`` / ``governed_series_mismatch`` and is not governed data.
+    """
+    import math
+
+    owner_closes: dict[str, list[float]] = {}
+    for name, values in price_series.items():
+        try:
+            dataset = resolve_governed_dataset(
+                symbols=[str(name)], snapshot_id=snapshot_id, min_instruments=1, root=root, env=env)
+        except GovernedMarketDatasetError as exc:
+            raise GovernedMarketDatasetError(
+                "governed_series_unbound", f"price_series {name!r} cannot be resolved against the snapshot: {exc.code}") from exc
+        owner = [
+            float(r["close"])
+            for r in sorted(dataset.get("records") or [], key=lambda r: str(r.get("date")))
+            if r.get("close") is not None
+        ]
+        n = len(values)
+        if len(owner) < n or not _series_close(list(values), owner[-n:]):
+            raise GovernedMarketDatasetError(
+                "governed_series_mismatch", f"price_series {name!r} does not match the owner bars of the snapshot")
+        owner_closes[str(name)] = owner
+    for name, values in factor_series.items():
+        n = len(values)
+        ok = False
+        for closes in owner_closes.values():
+            if len(closes) < n or any(c <= 0 for c in closes[-(n + 1):]):
+                continue
+            for tail, pad in ((closes[-(n + 1):], 0), (closes[-n:], 1)):
+                if len(tail) < n + 1 - pad:
+                    continue
+                simple = [0.0] * pad + [tail[i + 1] / tail[i] - 1.0 for i in range(len(tail) - 1)]
+                logret = [0.0] * pad + [math.log(tail[i + 1] / tail[i]) for i in range(len(tail) - 1)]
+                if _series_close(list(values), simple) or _series_close(list(values), logret):
+                    ok = True
+                    break
+            if ok:
+                break
+        if not ok:
+            raise GovernedMarketDatasetError(
+                "governed_series_unbound", f"factor_series {name!r} is not derived from a bound owner price series")

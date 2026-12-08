@@ -579,15 +579,22 @@ def run_exploratory_hypothesis_workflow(
 
     seed_readback: dict[str, Any] | None = None
     if seed_store is not None:
-        # Idempotent materialization (as SeedMaterializationService): an existing seed for the same
-        # evidence bundle is reused, never duplicated under a new id.
-        existing_seed = seed_store.get_by_bundle_idempotent(
-            evidence_bundle.evidence_bundle_id, evidence_bundle.source_ids
-        )
-        if existing_seed is not None:
-            strategy_seed = existing_seed
-        else:
-            seed_store.save(strategy_seed)
+        # Materialize through SeedMaterializationService: idempotent on the deterministic bundle id
+        # and screened against store negative memory, like every other seed path.
+        from services.source_ingestion.seed_materializer import SeedMaterializationError, SeedMaterializationService
+        from services.source_ingestion.strategy_seed_builder import exploratory_seed_metadata, finalize_exploratory_seed
+
+        try:
+            materialized = SeedMaterializationService(seed_store, created_by=clean_persona).materialize(
+                evidence_bundle,
+                requested_by=clean_persona,
+                created_at=evidence_bundle.created_at,
+                metadata=exploratory_seed_metadata(evidence_bundle),
+                seed_finalizer=finalize_exploratory_seed,
+            )
+        except SeedMaterializationError as exc:
+            raise PersonaResearchWorkflowError("exploratory_seed_rejected", str(exc), status_code=422) from exc
+        strategy_seed = materialized.seed
         loaded = seed_store.get(strategy_seed.seed_id)
         if loaded is None or loaded.seed_id != strategy_seed.seed_id:
             raise PersonaResearchWorkflowError(
@@ -790,10 +797,18 @@ def run_formal_experiment_workflow(
             approved_at=registry_approval["approved_at"],
             strategy_spec_id=clean_spec_id,
             expected_tenant_id=clean_tenant,
-            allowed_symbols=tuple(dataset_instruments),
         )
     except ApprovedStrategySpecVerificationError as exc:
         raise PersonaResearchWorkflowError(exc.reason, "dataset instruments are outside the approved StrategySpec scope", status_code=403) from exc
+    # Dataset instruments must be a subset of the approved spec symbols (an extra unapproved symbol is denied).
+    from services.research.strategy_spec.models import _normalize_symbol_token
+
+    _ds_syms = {_normalize_symbol_token(s) for s in (dataset_instruments or ()) if str(s).strip()}
+    _spec_syms = {_normalize_symbol_token(s) for s in proof.strategy_spec.market_scope.symbols if str(s).strip()}
+    if not _ds_syms or not _ds_syms <= _spec_syms:
+        raise PersonaResearchWorkflowError(
+            "symbol_scope_denied", "dataset instruments are outside the approved StrategySpec scope", status_code=403
+        )
     spec_meta = dict(proof.strategy_spec.metadata or {})
     spec_params = spec_meta.get("backtest_params")
     if isinstance(spec_params, Mapping):

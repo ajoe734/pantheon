@@ -22,6 +22,7 @@ def _gateway_service_token(monkeypatch):
         import services.research.governed_market_dataset as gmd
 
         monkeypatch.setattr(gmd, "snapshot_manifest_digest", lambda *a, **k: STUB_OWNER_DIGEST)
+        monkeypatch.setattr(gmd, "verify_series_bound_to_owner_bars", lambda *a, **k: None)
     except Exception:  # noqa: BLE001 - optional deps absent: verifier then fails closed
         pass
     original = TestClient.request

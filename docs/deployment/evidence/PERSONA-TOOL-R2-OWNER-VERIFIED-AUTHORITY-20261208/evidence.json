@@ -10,9 +10,9 @@
     "integrations/openclaw/plugins/pantheon-persona-tools npm test": "38 pass, 0 fail; tsc --noEmit clean"
   },
   "residuals": [
-    "P2-B verifies snapshot identity and manifest digest with the owner but does not bind persona-supplied series values to the owner's bars",
+    "P2-B now binds price series values to owner closes and requires factor series to be simple/log returns of a bound price series (verify_series_bound_to_owner_bars); exogenous factors (e.g. index returns) fail closed as governed_series_unbound",
     "P2-A: 10 calls per run cannot page the default 1,200 rows (default page limit unchanged)",
-    "SeedMaterializationService class is not called; equivalent negative-memory and idempotent-bundle logic is used",
+    "Exploratory seeds now route through SeedMaterializationService with deterministic bundle/source ids (result_digest-based, not run id)",
     "No real hosted persona requests were made; verification is local (real Node MCP over HTTP in tests)"
   ]
 }

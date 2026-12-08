@@ -8158,6 +8158,7 @@ def test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_t
     import services.research.governed_market_dataset as _gmd
 
     monkeypatch.setattr(_gmd, "snapshot_manifest_digest", lambda *a, **k: "sha256:" + "b" * 64)
+    monkeypatch.setattr(_gmd, "verify_series_bound_to_owner_bars", lambda *a, **k: None)  # owner bars stubbed
 
     import importlib.util
     import socket
@@ -8808,6 +8809,10 @@ def test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_re
     pytest.importorskip("vectorbt")
     pytest.importorskip("statsmodels.tsa.stattools")
     pytest.importorskip("QuantLib")
+    import services.research.governed_market_dataset as _gmd_bind
+
+    # Series here are synthetic; the owner-bars value binding is unit-tested in test_governed_market_dataset.py.
+    monkeypatch.setattr(_gmd_bind, "verify_series_bound_to_owner_bars", lambda *a, **k: None)
     import importlib.util
     import math
     import socket
