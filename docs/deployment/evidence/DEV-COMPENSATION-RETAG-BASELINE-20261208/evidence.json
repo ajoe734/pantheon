@@ -7,7 +7,7 @@
     "storage_manifest": "compose-image-refs.txt registered in docs/operations/storage-manifest.json"
   },
   "tests": {
-    "new": "scripts/test_compensation_retag_baseline.py (5 passed: interrupted build, no-container reference via protect tag, partial switch, unrecoverable reference named, no-map noop, wiring/order)",
+    "new": "scripts/test_compensation_restores_steady_services.py (5 passed: interrupted build, no-container reference via protect tag, partial switch, unrecoverable reference named, no-map noop, wiring/order)",
     "existing": "test_compensation_restores_steady_services, test_dev_steady_state_rows, test_dev_release_artifact_retention pass; 6 failures in test_deploy_nonprod_artifact_restore and 16 in test_deploy_nonprod_vm (finmind, shared-helpers) fail identically on the unmodified script in this environment"
   },
   "hosted_acceptance": "pending: read-only check after the next Root that fails before its switch; register row stays open until then"
