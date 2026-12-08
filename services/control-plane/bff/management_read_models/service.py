@@ -243,11 +243,23 @@ def _cockpit_remember_section(view: Optional[str], name: str, value: Any) -> Non
     if key is None or not isinstance(value, dict):
         return
     surf = _cockpit_section_surface(name, value)
-    if isinstance(surf, dict) and (
+    if not isinstance(surf, dict):
+        return
+    if (
         surf.get("status") == "unavailable" or surf.get("reason") in _COCKPIT_LAST_GOOD_BAD_REASONS
         or surf.get("source") in {"incomplete_read", "management_read_timeout", "error"}
     ):
         return
+    if name == "trading_pulse":
+        inner = value.get("data") if isinstance(value.get("data"), dict) else value
+        scope = (inner.get("summary") or {}).get("operator_scope") if isinstance(inner, dict) else None
+        if not isinstance(scope, dict) and isinstance(value.get("operator_scope"), dict):
+            scope = value["operator_scope"]
+        if isinstance(scope, dict) and scope.get("status") in {"unavailable", "partial"}:
+            return
+        roster = ((value.get("meta") or {}).get("surfaces") or {}).get("runtime_roster")
+        if isinstance(roster, dict) and roster.get("status") == "unavailable":
+            return
     try:
         stored = {
             "value": deepcopy(value),
@@ -6343,7 +6355,9 @@ class ManagementService:
                 value = {"meta": {"surfaces": {surface_key: {
                     "status": "unavailable", "source": "error",
                     "reason": ("read_timeout" if isinstance(exc, TimeoutError) else "capital_read_error")
-                    if name == "capital_snapshot" else "section_error",
+                    if name == "capital_snapshot" else (
+                        "read_timeout" if isinstance(exc, TimeoutError) and name in _COCKPIT_LAST_GOOD_SECTIONS
+                        else "section_error"),
                 }}}}
             # A computation that finishes after the deadline is still remembered
             # for the next read; failures are filtered out inside.
@@ -6461,7 +6475,7 @@ class ManagementService:
             if view == "overview" and name in _COCKPIT_LAST_GOOD_SECTIONS:
                 present = sections.get(name)
                 psurf = _cockpit_section_surface(name, present) if present is not None else None
-                missing = present is None or (
+                missing = (present is None and incomplete_reason in (None, "read_timeout")) or (
                     isinstance(psurf, dict) and psurf.get("status") == "unavailable"
                     and (psurf.get("reason") == "read_timeout"
                          or psurf.get("source") in {"incomplete_read", "management_read_timeout"})

@@ -42,8 +42,10 @@ def _slow_pulse(server, monkeypatch, delay=SLOW_PULSE_SECONDS):
 
     def slow(*args, **kwargs):
         _slow_started.append(time.monotonic())
+        # Read first so the roster is complete, then finish after the deadline.
+        result = original(*args, **kwargs)
         time.sleep(delay)
-        return original(*args, **kwargs)
+        return result
 
     monkeypatch.setattr(server.cockpit_service, "get_trading_pulse", slow)
 
@@ -185,4 +187,49 @@ def test_default_cockpit_unchanged(calibrated_control_room_client):
     client, _ = calibrated_control_room_client
     body = get(client, "/bff/management/cockpit")
     assert "last_good_sections" not in body["meta"]
+    assert not msvc._COCKPIT_SECTION_LAST_GOOD.entries
+
+
+def test_failed_runtime_bindings_read_does_not_replace_remembered_pulse(calibrated_control_room_client, monkeypatch):
+    client, server = calibrated_control_room_client
+    monkeypatch.setenv("PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS", "30")
+    first = get(client, OVERVIEW)
+    good_rankings = first["data"]["trading_pulse"]["rankings"]
+    assert good_rankings
+    hs._clear_all_caches(server)
+    store = server.cockpit_service._resolve_store()
+
+    def boom(*args, **kwargs):
+        raise TimeoutError("bindings")
+
+    monkeypatch.setattr(store, "list_runtime_bindings", boom, raising=False)
+    get(client, OVERVIEW)
+    pulses = [v[1]["value"] for k, v in msvc._COCKPIT_SECTION_LAST_GOOD.entries.items() if k[3] == "trading_pulse"]
+    assert len(pulses) == 1
+    stored = pulses[0].get("data", pulses[0])
+    assert stored["rankings"] == good_rankings
+
+
+def test_last_good_response_is_not_retained_by_cockpit_snapshots():
+    body = {"data": {}, "meta": {"last_good_sections": ["capital_snapshot"]}}
+    assert reads._is_unretainable_snapshot(body) is True
+    assert reads._is_unretainable_snapshot({"data": {}, "meta": {"last_good_sections": []}}) is False
+
+
+def test_max_age_default_cap_and_zero(monkeypatch):
+    env = msvc._COCKPIT_LAST_GOOD_MAX_AGE_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert msvc._cockpit_last_good_max_age() == 300.0
+    monkeypatch.setenv(env, "99999")
+    assert msvc._cockpit_last_good_max_age() == 600.0
+    monkeypatch.setenv(env, "0")
+    assert msvc._cockpit_last_good_max_age() == 0.0
+
+
+def test_unavailable_operator_scope_pulse_is_not_remembered(monkeypatch):
+    monkeypatch.setattr(msvc, "_cockpit_last_good_key", lambda v, n: ("k", None, v, n))
+    msvc._COCKPIT_SECTION_LAST_GOOD.clear()
+    bad = {"summary": {"operator_scope": {"status": "unavailable"}}, "rankings": [],
+           "meta": {"surfaces": {"management_trading_pulse": {"status": "degraded"}}}}
+    msvc._cockpit_remember_section("overview", "trading_pulse", bad)
     assert not msvc._COCKPIT_SECTION_LAST_GOOD.entries

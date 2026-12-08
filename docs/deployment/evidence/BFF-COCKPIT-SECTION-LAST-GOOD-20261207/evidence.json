@@ -71,5 +71,12 @@
   "changed_existing_test_files": {
     "test_control_room_slim_views.py": "added autouse fixture clearing the section last-good store; no assertion changed. Needed because test_capital_failure_has_named_state_and_nulls[TimeoutError] now correctly finds a last complete capital value left by an earlier test in the same process"
   },
-  "hosted_acceptance": "item 9 is measured by the chain owner after release; nothing hosted was run here"
+  "hosted_acceptance": "item 9 is measured by the chain owner after release; nothing hosted was run here",
+  "review_rework_round_2": {
+    "defect_1": "_cockpit_remember_section now refuses trading_pulse with operator_scope unavailable/partial or runtime_roster unavailable, and requires a dict surface; test_failed_runtime_bindings_read_does_not_replace_remembered_pulse, test_unavailable_operator_scope_pulse_is_not_remembered",
+    "defect_2": "core/owner_reads._is_unretainable_snapshot rejects meta.last_good_sections; test_last_good_response_is_not_retained_by_cockpit_snapshots",
+    "also": "TimeoutError in a last-good section -> reason read_timeout; present-is-None fallback gated on incomplete_reason in (None, read_timeout); test_max_age_default_cap_and_zero",
+    "changed_assertion_justification": "test helper _slow_pulse now reads then sleeps past the deadline; previously the late value was computed with the roster unavailable (the defect), so it must not be remembered. No assertion weakened.",
+    "ran": "section_last_good 15 pass; slim_views+shared_read_deadline+hosted_scale 31 pass 1 skip; bff_management_cockpit 34 pass"
+  }
 }
