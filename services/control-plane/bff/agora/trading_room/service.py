@@ -94,6 +94,7 @@ from .routes.common import (
     _tr_sse_format,
 )
 from .store import TradingRoomStore, make_trading_room_store
+from .workspace_revision_port import StoreWorkspaceRevisionPort
 from services.control_plane.bff.agora.strategy_workshop.store import (
     MemoryWorkshopStore,
     PostgresWorkshopStore,
@@ -800,6 +801,12 @@ class TradingRoomService:
             )
         raise ValueError(f"unknown replay shape {shape!r}")
 
+    def _workspace_port(self) -> StoreWorkspaceRevisionPort:
+        port = self.__dict__.get("_ws_port")
+        if port is None or port._store is not self.store:
+            port = self.__dict__["_ws_port"] = StoreWorkspaceRevisionPort(self.store)
+        return port
+
     def persist_workspace_with_version(
         self,
         workspace: Dict[str, Any],
@@ -830,7 +837,7 @@ class TradingRoomService:
         now = self.utc_now()
         etag = expected_etag if expected_etag is not None else state.expected_etag
         try:
-            result = self.store.commit_workspace_mutation(
+            result = self._workspace_port().commit_workspace_mutation(
                 tenant_id=scope["tenant_id"],
                 user_id=scope["user_id"],
                 workspace=workspace,

@@ -24,6 +24,8 @@ from .library_models import json_bytes
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 LEDGER_TABLE = "trading_room_schema_migrations"
 INLINE_RECEIPT_BODY_BYTES = 3_500  # 4 KiB logical receipt budget minus envelope; larger bodies use one payload artifact
+RECEIPT_SHAPE_ID = "inline.v1"
+RECEIPT_SERIALIZER = "json.v1"
 _PK = "(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)"
 _RECEIPT_UPSERT = ""  # key rewrites delete-then-insert so the response_mode CHECK always holds
 _RECEIPT_UPSERT_REFS = ""
@@ -400,8 +402,8 @@ class LibraryRelationalCodec:
                 # Exact immutable payload artifact (<= 256 KiB, same UoW). No truncation stub.
                 conn.execute(
                     f"INSERT INTO {ptbl} (tenant_id, user_id, payload_sha256, response_shape_id, "
-                    "serializer_version, payload, payload_bytes) VALUES (%s,%s,%s,'inline.v1','json.v1',%s,%s) "
-                    "ON CONFLICT DO NOTHING", (t, u, body_sha, raw, len(raw)))
+                    "serializer_version, payload, payload_bytes) VALUES (%s,%s,%s,%s,%s,%s,%s) "
+                    "ON CONFLICT DO NOTHING", (t, u, body_sha, RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, raw, len(raw)))
                 descriptor = {
                     "descriptor_version": "agora.idempotency-replay.v1", "response_shape_id": "inline.v1",
                     "serializer_version": "json.v1", "body_sha256": body_sha, "body_bytes": len(raw),
@@ -413,9 +415,10 @@ class LibraryRelationalCodec:
                     "response_sha256, response_bytes, response_shape_id, serializer_version, "
                     "replay_payload_sha256, replay_payload_shape_id, replay_payload_serializer_version, "
                     "receipt_bytes, created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,"
-                    "'immutable_refs',%s,%s,%s,'inline.v1','json.v1',%s,'inline.v1','json.v1',%s,%s,%s) "
+                    "'immutable_refs',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                     + _RECEIPT_UPSERT_REFS,
-                    (*common, Jsonb(descriptor), body_sha, len(raw), body_sha,
+                    (*common, Jsonb(descriptor), body_sha, len(raw), RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, body_sha,
+                     RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER,
                      min(4096, len(_canon(descriptor)) + 256), _parse_ts(r["created_at"]),
                      _parse_ts(r["expires_at"])))
 

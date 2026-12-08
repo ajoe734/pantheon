@@ -9,17 +9,26 @@
    "cap": "LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736 (64 GiB) enforced by admit_payload_bytes against the normalized tables (no physical ceiling on Postgres); CHECK constraints in 001_agora_library_and_idempotency.sql bound row sizes (payload 256 KiB, listing 8 KiB, record 4 KiB, search/audit rows, receipt 4 KiB); trading_room_schema_migrations holds one row per applied migration",
    "cleanup": "LibraryStoreMixin._prune (daily + quota-triggered, inside the commit path): superseded revisions/retired releases/audit after 30 days, receipts after 7 days, revoked grants and retired installations after 30 days, expired previews (canonical proposals) after 1 h; revoked release tombstones are never pruned",
    "growth_driver": "Library user mutations (<= 200 admitted/user/UTC day, <= 20 payload writes) and Workspace/Library/Trading-Room idempotency receipts; one row per admitted record, written in the committing transaction",
+   "migration_spec": {
+    "digest_algorithm": "sha256 over exact file bytes, recorded per applied version in trading_room_schema_migrations (library_pg.run_migrations fails closed with MigrationDigestMismatch on drift)",
+    "file": "services/control-plane/bff/agora/trading_room/migrations/001_agora_library_and_idempotency.sql",
+    "sha256": "249ba6eeb39fc3d122ff505f6ac3e61a403ee96d82041bdc2416cd64d052e9f2"
+   },
+   "restore_proof": "Reverse/restore plan: the pre-cutover legacy rows are kept as trading-room-v1 (still carries _idempotency_receipts) and library-v1.retired; restore = pg_restore of the agora schema backup, or rename library-v1.retired back to library-v1 and DROP the normalized tables inside one maintenance transaction before old writers resume. Proven on real PostgreSQL 16 by test_library_normalized_pg.py (backfill + restartable second boot + conflicting-receipt fail-closed) and by a restart read-back of exact immutable receipts (test_large_response_receipt_is_exact_immutable_payload_not_a_truncation_stub).",
+   "runtime_budget_proof": "Request-scoped unit of work (transaction.py): one connection and one COMMIT per request; receipts <= 1400/user, inline body <= 3500 B (4 KiB logical receipt budget), larger exact responses stored once as one immutable trading_room_idempotency_payloads artifact <= 262144 B (LIBRARY idempotency cap IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES, enforced pre-commit with 413), referenced by FK ON DELETE RESTRICT and deleted in the same transaction as its last receipt (7-day TTL); payload bytes count toward the 32 MiB/user and 64 GiB/tenant caps. PostgresLibraryRepository.search applies tenant/user ACL, filters, ORDER BY and keyset LIMIT (page <= 50) inside SQL so no tenant row set is hydrated in Python.",
    "growth_per_day": "Same bound as the WP8 Library runtime budget entry (AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207): per-user daily admission caps, 32 MiB/user and 64 GiB tenant retained-byte caps; receipts <= 1400/user x 4 KiB; audit/search rows <= 2 KiB",
    "kind": "table",
    "owner": "Agora trading-room persistence owner (trading_room/library_pg.py + migrations/001_agora_library_and_idempotency.sql)",
    "pattern": "services/control-plane/bff/agora/trading_room/(migrations/001_agora_library_and_idempotency\\.sql::\\$\\{AGORA_SCHEMA\\}\\.(library_[a-z_]+|trading_room_idempotency(_payloads)?)|library_pg\\.py::\\{schema\\}\\.\\{LEDGER_TABLE\\})",
    "readers": [
     "services/control-plane/bff/agora/trading_room/library_pg.py",
+    "services/control-plane/bff/agora/trading_room/library_repository.py",
     "services/control-plane/bff/agora/trading_room/library_service.py",
-    "services/control-plane/bff/agora/trading_room/store.py"
+    "services/control-plane/bff/agora/trading_room/store.py",
+    "services/control-plane/bff/agora/trading_room/transaction.py"
    ],
    "register_class": "RC4",
-   "task": "AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208"
+   "task": "AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208 (amended by AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208)"
   },
   {
    "bound_proof": {

@@ -505,7 +505,7 @@ def test_postgres_store_routes_paper_execution_methods_through_the_locked_row():
 
     class _Probe(store_module.PostgresTradingRoomStore):
         def __init__(self):  # no database
-            self.__dict__["_inside_persisted_call"] = False
+            pass
 
         def _call(self, method, *args, write=False, **kwargs):
             calls.append((method, write))
