@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -307,7 +308,8 @@ def check_library(ctx: Context, ledger: Ledger) -> None:
     title = f"{PROOF_PREFIX}-{ctx.run_id}"
 
     def create(kind: str, payload: Mapping[str, Any], name: str) -> tuple[str, str]:
-        reply = c.write(op, "POST", f"{LIB}/assets", {"assetKind": kind, "title": f"{title}-{name}", "payload": payload})
+        reply = c.write(op, "POST", f"{LIB}/assets", {"assetKind": kind, "title": f"{title}-{name}", "payload": payload,
+                                                  "canExport": True})
         body = expect(reply, (201,), f"create {kind}")
         asset_id = str(find(body, "assetId") or "")
         if not asset_id:
@@ -367,10 +369,12 @@ def check_library(ctx: Context, ledger: Ledger) -> None:
                 raise ProofError(f"{actor.name} could read a private asset by id")
             if title in json.dumps(expect(c.call(actor, "GET", f"{LIB}/search?q={title}&scope=all"), (200,), "peer search")):
                 raise ProofError(f"{actor.name} search leaked a private title")
-        cross = c.call(op, "GET", f"{LIB}/assets/{w}", tenant=ctx.foreign_tenant_id)
-        if not denied(cross):
-            raise ProofError(f"foreign-tenant header returned HTTP {cross[0]} for a private asset")
-        return "peer/viewer/foreign-tenant denied by id and search"
+        # routes/library.py does not inspect X-Tenant-Id, so the foreign-tenant negative control uses a route
+        # that enforces it (/bff/agora/me, as probe_agora_hosted_service_journey does): exactly 403.
+        cross = c.call(op, "GET", "/bff/agora/me", tenant=ctx.foreign_tenant_id)
+        if cross[0] != 403:
+            raise ProofError(f"foreign-tenant /bff/agora/me returned HTTP {cross[0]}, expected 403")
+        return "peer/viewer denied by id and search; foreign-tenant identity scope refused (403)"
     step(("library_experience.journeys.journey_2", "product_boundaries.journeys.journey_2"), "journey_2", j2)
 
     # ---- journey 3 + 6 + 7: publish, install as peer, pins, upgrade, rollback, unlist, deprecate, revoke
@@ -444,13 +448,18 @@ def check_library(ctx: Context, ledger: Ledger) -> None:
         after = find(expect(c.call(peer, "GET", f"{LIB}/installations/{inst}"), (200,), "pin after"), "releaseId")
         if pinned != after or after != state["rel1"]:
             raise ProofError("publishing v2 changed an existing installation pin")
-        prev = c.write(peer, "POST", f"{LIB}/installations/{inst}/upgrade-preview", {"releaseId": state["rel2"]})
-        pid = str(find(expect(prev, (201,), "upgrade preview"), "previewId") or "")
-        expect(c.write(peer, "POST", f"{LIB}/installations/{inst}/upgrade-apply", {"previewId": pid},
-                       etag=str(prev[1].get("etag") or "") or None), (200, 201), "upgrade apply")
-        rprev = c.write(peer, "POST", f"{LIB}/installations/{inst}/rollback-preview", {})
-        rid = str(find(expect(rprev, (201,), "rollback preview"), "previewId") or "")
-        expect(c.write(peer, "POST", f"{LIB}/installations/{inst}/rollback-apply", {"previewId": rid},
+        prev = c.write(peer, "POST", f"{LIB}/installations/{inst}/upgrade-preview", {"targetReleaseId": state["rel2"]})
+        pid = str(find(expect(prev, (200, 201), "upgrade preview"), "previewId") or "")
+        applied = expect(c.write(peer, "POST", f"{LIB}/installations/{inst}/upgrade-apply", {"previewId": pid},
+                                 etag=str(prev[1].get("etag") or "") or None), (200, 201), "upgrade apply")
+        # upgrade supersedes the old installation; rollback must target the NEW (active) one.
+        new_inst = str(dig(applied, "data.installationId") or find(applied, "installationId") or "")
+        if not new_inst or new_inst == inst:
+            raise ProofError("upgrade apply returned no new installationId")
+        state["inst_upgraded"] = new_inst
+        rprev = c.write(peer, "POST", f"{LIB}/installations/{new_inst}/rollback-preview", {})
+        rid = str(find(expect(rprev, (200, 201), "rollback preview"), "previewId") or "")
+        expect(c.write(peer, "POST", f"{LIB}/installations/{new_inst}/rollback-apply", {"previewId": rid},
                        etag=str(rprev[1].get("etag") or "") or None), (200, 201), "rollback apply")
         return "pin stable across publish; explicit upgrade and rollback applied"
     step(("version_lifecycle.journeys.journey_6", "version_lifecycle.flows.immutable_pins",
@@ -501,13 +510,19 @@ def check_library(ctx: Context, ledger: Ledger) -> None:
         if a != b or str(second[1].get("idempotency-replayed", "")).lower() != "true":
             raise ProofError("idempotent replay did not return the original result with Idempotency-Replayed")
 
+        if not state.get("w"):
+            raise ProofError("journey_1 produced no asset to race on")
+        race_etag = current_etag(op, state["w"])
+        if not race_etag:
+            raise ProofError("no ETag readable for the CAS race target")
+
         def racer(i: int) -> int:
             return c.write(op, "PATCH", f"{LIB}/assets/{state['w']}", {"description": f"race {i}"},
-                           etag=state["w_etag"])[0]
+                           etag=race_etag)[0]
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             codes = list(pool.map(racer, range(4)))
-        if any(code >= 500 for code in codes) or sum(1 for code in codes if code == 200) > 1:
-            raise ProofError(f"concurrent writes with one If-Match produced {codes}")
+        if sorted(codes) != [200, 412, 412, 412]:
+            raise ProofError(f"concurrent same-If-Match writes must yield exactly one 200 and three 412, got {codes}")
         return f"replay deduplicated; concurrent same-etag writes {codes}"
     step(("resource_operation.journeys.journey_9",), "journey_9", j9)
 
@@ -515,7 +530,9 @@ def check_library(ctx: Context, ledger: Ledger) -> None:
 def cleanup(ctx: Context, ledger: Ledger) -> None:
     """Delete only proof-created data; revoke proof releases.  Failure here fails cleanup keys."""
     c, op = ctx.client, ctx.operator
-    keys = ("resource_operation.checks.cleanup_quota", "plugin_runtime.cases.cleanup")
+    # Library delete/revoke proves Library cleanup only; plugin host teardown is NOT exercised here, so
+    # plugin_runtime.cases.cleanup stays unproven unless a declared fixture probe observes it.
+    keys = ("resource_operation.checks.cleanup_quota",)
     if op is None:
         ledger.record(keys, False, "cleanup could not run: no operator session")
         return
@@ -545,11 +562,12 @@ def check_concurrent_tenants(ctx: Context, ledger: Ledger) -> None:
             raise ProofError("no operator session")
 
         def read(tenant: str) -> int:
-            return c.call(op, "GET", f"{LIB}/search?q={PROOF_PREFIX}", tenant=tenant)[0]
+            # /bff/agora/me enforces X-Tenant-Id; /bff/agora/library/* does not inspect it.
+            return c.call(op, "GET", "/bff/agora/me", tenant=tenant)[0]
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             own = list(pool.map(read, [ctx.tenant_id] * 3))
             foreign = list(pool.map(read, [ctx.foreign_tenant_id] * 3))
-        if any(code != 200 for code in own) or any(code < 400 or code >= 500 for code in foreign):
+        if any(code != 200 for code in own) or any(code != 403 for code in foreign):
             raise ProofError(f"own tenant {own}, foreign tenant {foreign}")
         ledger.record(keys, True, f"concurrent own={own} foreign-denied={foreign}")
     except (ProofError, OSError) as exc:
@@ -560,10 +578,17 @@ def check_plugin_status_lease(ctx: Context, ledger: Ledger) -> None:
     keys = ("plugin_runtime.cases.lifecycle",)
     ids = ctx.fixtures.get("plugin_widget_ids")
     try:
+        pctx = ctx.fixtures.get("plugin_status_context")
         if not ids or ctx.operator is None:
             raise ProofError("fixtures.plugin_widget_ids missing")
-        body = expect(ctx.client.call(ctx.operator, "POST", "/bff/agora/widget-runtime/status",
-                                      {"widget_ids": ids}), (200,), "widget-runtime status")
+        if not (isinstance(pctx, Mapping) and all(isinstance(pctx.get(k), str) and pctx.get(k)
+                                                   for k in ("kind", "id", "revision"))):
+            raise ProofError("fixtures.plugin_status_context {kind,id,revision} missing")
+        request = {"request_version": "1.0",
+                   "context": {"kind": pctx["kind"], "id": pctx["id"], "revision": pctx["revision"]},
+                   "widget_ids": list(ids)}
+        body = expect(ctx.client.call(ctx.operator, "POST", "/bff/agora/widget-runtime/status", request),
+                      (200,), "widget-runtime status")
         data = body.get("data", body)
         checked, valid = verifier._ts(data.get("checked_at")), verifier._ts(data.get("valid_until"))
         if not checked or not valid or int((valid - checked).total_seconds()) != 120:
@@ -573,6 +598,32 @@ def check_plugin_status_lease(ctx: Context, ledger: Ledger) -> None:
         ledger.record(keys, False, f"plugin status lease FAILED: {exc}")
 
 
+DEFAULT_PSQL = "docker compose -p pantheon -f docker-compose.yml exec -T postgres psql -U postgres -d pantheon -At"
+SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+
+
+def agora_schema(ctx: Context) -> str:
+    schema = str(ctx.fixtures.get("agora_schema") or os.environ.get("AGORA_SCHEMA") or "agora")
+    if not SCHEMA_RE.fullmatch(schema):
+        raise ProofError(f"unsafe AGORA schema name {schema!r}")
+    return schema
+
+
+def remote_psql(ctx: Context, sql: str) -> str:
+    """Run one SQL statement on the dev VM.  DEV_REMOTE_DIR is expanded LOCALLY and shell-quoted, because the
+    remote shell never sees our environment; the SQL is quoted as a single argument."""
+    if ctx.shell is None:
+        raise ProofError("no SSH/compose transport configured")
+    remote_dir = os.environ.get("DEV_REMOTE_DIR", "").strip()
+    if not remote_dir:
+        raise ProofError("DEV_REMOTE_DIR is not set")
+    psql = str(ctx.fixtures.get("psql_command") or os.environ.get("AGORA_PSQL_COMMAND") or DEFAULT_PSQL)
+    rc, out = ctx.shell(f"cd {shlex.quote(remote_dir)} && {psql} -c {shlex.quote(sql)}")
+    if rc != 0:
+        raise ProofError(f"psql exited {rc}")
+    return out.strip()
+
+
 def check_postgres(ctx: Context, ledger: Ledger) -> None:
     """SQL index counts, EXPLAIN plans and storage-budget readback via SSH/compose (no hosted mutation)."""
     idx_keys = ("resource_operation.checks.normalized_sql_index_counts",)
@@ -580,16 +631,12 @@ def check_postgres(ctx: Context, ledger: Ledger) -> None:
     if ctx.shell is None:
         ledger.record(idx_keys + plan_keys, False, "no SSH/compose transport configured; Postgres unobserved")
         return
-    psql = str(ctx.fixtures.get("psql_command") or os.environ.get("AGORA_PSQL_COMMAND") or
-               "docker compose -p pantheon -f docker-compose.yml exec -T postgres psql -U pantheon -d pantheon -At")
+    schema = agora_schema(ctx)
 
     def run(sql: str) -> str:
-        rc, out = ctx.shell(f"cd \"$DEV_REMOTE_DIR\" && {psql} -c {json.dumps(sql)}")  # type: ignore[misc]
-        if rc != 0:
-            raise ProofError(f"psql exited {rc}")
-        return out.strip()
+        return remote_psql(ctx, sql)
     try:
-        count = int(run("select count(*) from pg_indexes where tablename like 'library\\_%'").splitlines()[-1])
+        count = int(run(f"select count(*) from pg_indexes where schemaname = '{schema}' and tablename like 'library\\_%'").splitlines()[-1])
         if count < 1:
             raise ProofError("no library_* indexes found")
         ledger.record(idx_keys, True, f"{count} library_* indexes observed")
@@ -597,7 +644,7 @@ def check_postgres(ctx: Context, ledger: Ledger) -> None:
         ledger.record(idx_keys, False, f"index count FAILED: {exc}")
     try:
         sql = str(ctx.fixtures.get("explain_sql") or
-                  "select search_row_id from library_search_index where tenant_id = 'x' limit 1")
+                  f"select search_row_id from {schema}.library_search_index where tenant_id = 'x' limit 1")
         plan = run(f"set enable_seqscan=off; explain (format json) {sql}")
         text = plan[plan.index("["):] if "[" in plan else plan
         node = json.dumps(json.loads(text))
@@ -644,14 +691,9 @@ def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
     for key, sql in (ctx.fixtures.get("writer_budget_sql") or {}).items():
         if key not in verifier.WRITER_CEILINGS or ctx.shell is None:
             continue
-        psql = str(ctx.fixtures.get("psql_command") or os.environ.get("AGORA_PSQL_COMMAND") or
-                   "docker compose -p pantheon -f docker-compose.yml exec -T postgres psql -U pantheon -d pantheon -At")
-        rc, out = ctx.shell(f"cd \"$DEV_REMOTE_DIR\" && {psql} -c {json.dumps(sql)}")
         try:
-            if rc != 0:
-                raise ValueError("psql failed")
-            measured[key] = float(out.strip().splitlines()[-1])
-        except (ValueError, IndexError):
+            measured[key] = float(remote_psql(ctx, str(sql)).splitlines()[-1])
+        except (ProofError, ValueError, IndexError):
             ledger.notes.append(f"writer_budget.{key} not measurable")
     users = ctx.fixtures.get("hosted_active_users")
     return {"hosted_active_users": users if isinstance(users, int) and not isinstance(users, bool) else None,
@@ -659,9 +701,9 @@ def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
 
 
 def check_edge(ctx: Context, ledger: Ledger, fetch: Callable[[str], Mapping[str, Any]],
-               raw: verifier.RawFetch) -> dict[str, Any]:
+               raw: verifier.RawFetch, manifest_path: Path | None = None) -> dict[str, Any]:
     """Reuse the verifier's live read-only assertions, then add a real-browser CSP check (fail closed)."""
-    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, verifier.STORAGE_MANIFEST)
+    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path or verifier.STORAGE_MANIFEST)
     for name, result in live.items():
         ledger.record(("delivery_truth.checks.complete",), result["status"] == "passed",
                       f"live:{name} {'; '.join(result['problems'])}".strip())
@@ -775,7 +817,7 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
                 setattr(ctx, name, login(ctx, name, cid, secret))
             if len({getattr(ctx, n).subject for n in creds}) != len(creds):  # type: ignore[attr-defined]
                 raise ProofError("operator/peer/viewer dev-login identities must be distinct")
-            check_edge(ctx, ledger, fetch, raw)
+            check_edge(ctx, ledger, fetch, raw, manifest_path)
             check_library(ctx, ledger)
             check_concurrent_tenants(ctx, ledger)
             check_plugin_status_lease(ctx, ledger)

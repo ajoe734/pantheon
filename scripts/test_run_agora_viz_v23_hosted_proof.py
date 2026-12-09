@@ -65,6 +65,8 @@ class FakeBff:
         role = "viewer" if "viewer" in who else ("peer" if "operator-b" in who else "operator")
         tenant = headers.get("X-Tenant-Id")
         if path == "/bff/agora/me":
+            if tenant != "tenant-dev":
+                return 403, {}, {"error": "tenant"}
             return 200, {}, {"data": {"user_id": f"user-{role}", "tenant_id": "tenant-dev"}}
         if path == "/bff/agora/widget-runtime/status":
             return 200, {}, {"data": {"checked_at": "2026-12-09T06:00:00Z", "valid_until": "2026-12-09T06:02:00Z"}}
@@ -233,39 +235,110 @@ def test_browser_clean_and_live_csp_pass():
     assert ledger.proven("vega_lite.checks.csp_allowlist")
 
 
-def test_plugin_status_lease_must_be_exactly_120s():
-    ctx = make_ctx(FakeBff(), {"plugin_widget_ids": ["w1"]})
+PLUGIN_CTX = {"kind": "workspace", "id": "ws-1", "revision": "r1"}
+
+
+def test_plugin_status_lease_must_be_exactly_120s_and_request_matches_schema():
+    seen = []
+
+    def ok(method, url, headers, body):
+        seen.append(body)
+        return 200, {}, {"data": {"checked_at": "2026-12-09T06:00:00Z", "valid_until": "2026-12-09T06:02:00Z"}}
+    ctx = make_ctx(ok, {"plugin_widget_ids": ["w1"], "plugin_status_context": PLUGIN_CTX})
     ctx.operator = runner.Actor("operator", "tok-op", "tenant-dev")
     ledger = runner.Ledger()
     runner.check_plugin_status_lease(ctx, ledger)
     assert ledger.proven("plugin_runtime.cases.lifecycle")
+    assert seen == [{"request_version": "1.0", "context": PLUGIN_CTX, "widget_ids": ["w1"]}]
+    schema = json.loads((Path(__file__).resolve().parents[1] / "services/control-plane/specs/agora/v3_1/plugin_v1.schema.json")
+                        .read_text(encoding="utf-8"))
+    req = schema["definitions"]["PluginRuntimeStatusRequestV1"]
+    assert set(req["required"]) <= set(seen[0]) and set(seen[0]) <= set(req["properties"])
 
     def long_lease(method, url, headers, body):
         return 200, {}, {"data": {"checked_at": "2026-12-09T06:00:00Z", "valid_until": "2026-12-09T06:10:00Z"}}
-    ctx2 = make_ctx(long_lease, {"plugin_widget_ids": ["w1"]})
+    ctx2 = make_ctx(long_lease, {"plugin_widget_ids": ["w1"], "plugin_status_context": PLUGIN_CTX})
     ctx2.operator = runner.Actor("operator", "t", "tenant-dev")
     ledger2 = runner.Ledger()
     runner.check_plugin_status_lease(ctx2, ledger2)
     assert not ledger2.proven("plugin_runtime.cases.lifecycle")
 
 
-def test_postgres_without_transport_is_unproven_and_with_plan_is_proven():
+def test_plugin_status_without_context_fixture_is_unproven_and_sends_nothing():
+    ctx = make_ctx(FakeBff(), {"plugin_widget_ids": ["w1"]})
+    ctx.operator = runner.Actor("operator", "t", "tenant-dev")
+    ledger = runner.Ledger()
+    runner.check_plugin_status_lease(ctx, ledger)
+    assert not ledger.proven("plugin_runtime.cases.lifecycle")
+    assert not [c for c in ctx.client.log if "widget-runtime" in c]
+
+
+def test_postgres_without_transport_is_unproven_and_with_plan_is_proven(monkeypatch):
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon dev")
     ledger = runner.Ledger()
     runner.check_postgres(make_ctx(FakeBff()), ledger)
     assert not ledger.proven("resource_operation.checks.indexed_plans")
 
     ctx = make_ctx(FakeBff())
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
-    ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else f"SET\n{plan}\n")
+    cmds = []
+
+    def shell(cmd):
+        cmds.append(cmd)
+        return 0, "7\n" if "pg_indexes" in cmd else f"SET\n{plan}\n"
+    ctx.shell = shell
     ledger2 = runner.Ledger()
     runner.check_postgres(ctx, ledger2)
     assert ledger2.proven("resource_operation.checks.normalized_sql_index_counts")
     assert ledger2.proven("resource_operation.checks.indexed_plans")
+    for cmd in cmds:  # remote shell must receive a locally expanded, quoted dir and the real compose defaults
+        assert cmd.startswith("cd '/srv/pantheon dev' && "), cmd
+        assert "$DEV_REMOTE_DIR" not in cmd
+        assert "-U postgres" in cmd and "-U pantheon" not in cmd
+    import shlex
+    sqls = [shlex.split(c)[-1] for c in cmds]  # the SQL travels as exactly one shell-quoted argument
+    assert any("agora.library_search_index" in q for q in sqls)
+    assert any("schemaname = 'agora'" in q for q in sqls)
 
     ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else json.dumps([{"Plan": {"Node Type": "Seq Scan"}}]))
     ledger3 = runner.Ledger()
     runner.check_postgres(ctx, ledger3)
     assert not ledger3.proven("resource_operation.checks.indexed_plans")
+
+
+def test_postgres_without_remote_dir_fails_closed(monkeypatch):
+    monkeypatch.delenv("DEV_REMOTE_DIR", raising=False)
+    ctx = make_ctx(FakeBff())
+    ctx.shell = lambda cmd: (0, "7\n")
+    ledger = runner.Ledger()
+    runner.check_postgres(ctx, ledger)
+    assert not ledger.proven("resource_operation.checks.normalized_sql_index_counts")
+    assert not ledger.proven("resource_operation.checks.indexed_plans")
+
+
+def test_writer_budget_uses_quoted_remote_dir(monkeypatch):
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/x y")
+    key = next(iter(verifier.WRITER_CEILINGS))
+    cmds = []
+    ctx = make_ctx(FakeBff(), {"writer_budget_sql": {key: "select 3"}, "hosted_active_users": 2})
+    ctx.shell = lambda cmd: (cmds.append(cmd) or (0, "3\n"))
+    out = runner.run_writer_budget(ctx, runner.Ledger())
+    assert out["measured"] == {key: 3.0}
+    assert cmds[0].startswith("cd '/srv/x y' && ") and "$DEV_REMOTE_DIR" not in cmds[0]
+
+
+def test_check_edge_uses_supplied_manifest_path(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(verifier, "live_checks", lambda fe, bff, f, r, m: seen.append(m) or {})
+    mp = tmp_path / "manifest.json"
+    runner.check_edge(make_ctx(FakeBff()), runner.Ledger(), fetch, raw, mp)
+    assert seen == [mp]
+
+
+def test_workflow_sets_target_env_dev_for_lease_wrapper():
+    wf = (Path(__file__).resolve().parents[1] / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text("utf-8")
+    proof_step = wf[wf.index("id: proof"):wf.index("Upload redacted")]
+    assert "TARGET_ENV: dev" in proof_step
 
 
 def test_fixture_probe_assertions_and_unknown_keys():
@@ -364,3 +437,247 @@ def test_main_rejects_http_origins_bad_sha_and_missing_secrets(tmp_path, monkeyp
 
 def test_runner_does_not_modify_verifier_and_imports_it():
     assert runner.verifier is verifier
+
+
+# --------------------------------------------------------------------------- BFF request/response contracts (j3-j9)
+
+class ContractBff(FakeBff):
+    """Strict stand-in mirroring library_service.py contracts the reviewer cited: canExport gate, targetReleaseId,
+    superseded installations cannot roll back, If-Match CAS (412), unlist/revoke gates, foreign tenant on /me."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        import threading
+        self.lock = threading.Lock()
+        self.ver: dict[str, int] = {}
+        self.releases: dict[str, dict] = {}
+        self.previews: dict[str, dict] = {}
+        self.installs: dict[str, dict] = {}
+        self.seq = 0
+        self.rejected: list[str] = []
+
+    def nid(self, p):
+        self.seq += 1
+        return f"{p}-{self.seq}"
+
+    def __call__(self, method, url, headers, body):
+        path = url.replace(BFF_URL, "")
+        base = "/bff/agora/library"
+        if not path.startswith(base) or path.startswith(base + "/search") or path == base + "/collections":
+            return super().__call__(method, url, headers, body)
+        who = headers.get("Authorization", "").replace("Bearer tok-", "")
+        role = "viewer" if "viewer" in who else ("peer" if "operator-b" in who else "operator")
+        tail = path[len(base):]
+        with self.lock:
+            self.calls.append((method, path))
+            reply = self._route(method, tail, headers, body, role)
+        return reply if reply is not None else super().__call__(method, url, headers, body)
+
+    def _etag(self, aid):
+        return f'"{aid}-{self.ver[aid]}"'
+
+    def _route(self, method, tail, headers, body, role):
+        if tail == "/assets" and method == "POST":
+            if role == "viewer":
+                return 403, {}, {}
+            key = headers["Idempotency-Key"]
+            if key in self.idem:
+                return 200, {"idempotency-replayed": "true"}, self.idem[key][1]
+            aid = self.nid("liba")
+            self.assets[aid] = {"owner": role, "title": body["title"], "can_export": bool(body.get("canExport", False))}
+            self.ver[aid] = 1
+            reply = {"data": {"asset": {"assetId": aid}}}
+            self.idem[key] = (201, reply)
+            return 201, {"etag": self._etag(aid)}, reply
+        m = re.fullmatch(r"/assets/([\w-]+)", tail)
+        if m and method in ("GET", "PATCH", "DELETE"):
+            aid = m.group(1)
+            a = self.assets.get(aid)
+            if a is None or a["owner"] != role:
+                return 404, {}, {}
+            if method == "GET":
+                return 200, {"etag": self._etag(aid)}, {"data": {"asset": {"assetId": aid}}}
+            if method == "DELETE":
+                del self.assets[aid]
+                return 200, {}, {}
+            if headers.get("If-Match") != self._etag(aid):
+                return 412, {}, {"error": "PRECONDITION_FAILED"}
+            self.ver[aid] += 1
+            return 200, {"etag": self._etag(aid)}, {"data": {"asset": {"assetId": aid}}}
+        m = re.fullmatch(r"/assets/([\w-]+)/publish-preview", tail)
+        if m:
+            return 200, {}, {"data": {"confirmationToken": "ct", "previewDigest": "pd"}}
+        m = re.fullmatch(r"/assets/([\w-]+)/releases", tail)
+        if m:
+            aid = m.group(1)
+            if headers.get("If-Match") != self._etag(aid) or body.get("confirmationToken") != "ct":
+                return 412, {}, {}
+            rid = self.nid("librel")
+            n = 1 + sum(1 for r in self.releases.values() if r["asset"] == aid)
+            self.releases[rid] = {"asset": aid, "n": n, "state": "published"}
+            return 201, {}, {"data": {"release": {"releaseId": rid}}}
+        m = re.fullmatch(r"/releases/([\w-]+)", tail)
+        if m and method == "GET":
+            return (200, {}, {"data": {"releaseId": m.group(1)}}) if m.group(1) in self.releases else (404, {}, {})
+        m = re.fullmatch(r"/releases/([\w-]+)/(unlist|deprecate|revoke)", tail)
+        if m:
+            self.releases[m.group(1)]["state"] = m.group(2)
+            return 200, {}, {"data": {}}
+        if tail == "/installations/preview":
+            rel = self.releases.get(body.get("releaseId"))
+            if rel is None or rel["state"] in ("unlist", "revoke") or not body.get("workspaceId"):
+                return 409, {}, {"error": "library_release_unavailable"}
+            pid = self.nid("prev")
+            self.previews[pid] = {"kind": "install", "release": body["releaseId"]}
+            return 201, {"etag": '"w"'}, {"data": {"previewId": pid}}
+        if tail == "/installations/apply":
+            pv = self.previews.get(body.get("previewId"))
+            if pv is None or self.releases[pv["release"]]["state"] in ("unlist", "revoke"):
+                return 409, {}, {}
+            iid = self.nid("libins")
+            self.installs[iid] = {"release": pv["release"], "status": "active", "prev": None}
+            return 201, {}, {"data": {"installationId": iid, "installation": {"installationId": iid}}}
+        m = re.fullmatch(r"/installations/([\w-]+)", tail)
+        if m and method == "GET":
+            ins = self.installs.get(m.group(1))
+            return (200, {}, {"data": {"installation": {"releaseId": ins["release"]}}}) if ins else (404, {}, {})
+        m = re.fullmatch(r"/installations/([\w-]+)/(upgrade|rollback)-preview", tail)
+        if m:
+            ins = self.installs.get(m.group(1))
+            if ins is None or ins["status"] != "active":
+                self.rejected.append(f"{m.group(2)}-preview on non-active installation")
+                return 409, {}, {"error": "library_no_rollback_target" if m.group(2) == "rollback" else "state"}
+            if m.group(2) == "upgrade":
+                tgt = body.get("targetReleaseId")
+                if tgt not in self.releases or self.releases[tgt]["asset"] != self.releases[ins["release"]]["asset"]:
+                    return 422, {}, {"error": "library_upgrade_target_invalid"}
+            elif ins["prev"] is None:
+                return 409, {}, {"error": "library_no_rollback_target"}
+            pid = self.nid("prev")
+            self.previews[pid] = {"kind": m.group(2), "ins": m.group(1), "target": body.get("targetReleaseId")}
+            return 201, {"etag": '"w"'}, {"data": {"previewId": pid}}
+        m = re.fullmatch(r"/installations/([\w-]+)/(upgrade|rollback)-apply", tail)
+        if m:
+            pv = self.previews.get(body.get("previewId"))
+            old = self.installs[m.group(1)]
+            if pv is None or old["status"] != "active":
+                return 409, {}, {}
+            iid = self.nid("libins")
+            if m.group(2) == "upgrade":
+                old["status"] = "upgraded"
+                self.installs[iid] = {"release": pv["target"], "status": "active", "prev": m.group(1)}
+            else:
+                old["status"] = "rolled_back"
+                self.installs[iid] = {"release": self.installs[old["prev"]]["release"], "status": "active", "prev": None}
+            return 200, {}, {"data": {"installationId": iid}}
+        m = re.fullmatch(r"/assets/([\w-]+)/export", tail)
+        if m:
+            a = self.assets.get(m.group(1))
+            if a is None or a["owner"] != role:
+                return 404, {}, {}
+            if not a["can_export"]:
+                return 403, {}, {"error": "library_export_not_permitted"}
+            return 200, {}, {"data": {"package": {"title": a["title"], "payload_digest": "d" * 64, "dependency_lock": {}}}}
+        if tail == "/import":
+            pkg = body["package"]
+            if pkg.get("payload_digest") != "d" * 64 or pkg.get("dependency_lock") != {} or "script" in pkg:
+                return 422, {}, {}
+            aid = self.nid("liba")
+            self.assets[aid] = {"owner": role, "title": pkg["title"], "can_export": False}
+            self.ver[aid] = 1
+            return 201, {}, {"data": {"asset": {"assetId": aid}}}
+        return None
+
+
+FULL_FX = {"widget_payload": {"widgetType": "w"}, "template_payload": {"views": [{}]},
+           "vega_widget_payload": {"widgetType": "vega"}, "plugin_widget_payload": {"widgetType": "plugin"},
+           "workspace_ids": {"peer": "ws-peer"}}
+
+
+def test_journeys_3_to_9_pass_against_strict_contract_backend():
+    bff = ContractBff()
+    (evidence, _), _ = run_execute(bff, FULL_FX)
+    lib, ver, res = (evidence["areas"][n] for n in ("library_experience", "version_lifecycle", "resource_operation"))
+    refs = " ".join(lib["evidence_refs"] + ver["evidence_refs"] + res["evidence_refs"])
+    for j in range(1, 6):
+        assert lib["journeys"][f"journey_{j}"] is not False, refs
+    assert lib["flows"]["export_import"]["passed"] is True, refs  # needs canExport=True
+    assert ver["journeys"]["journey_6"]["passed"] is True, refs  # targetReleaseId + rollback on NEW installation
+    assert ver["journeys"]["journey_7"]["passed"] is True, refs
+    assert res["journeys"]["journey_9"]["passed"] is True, refs
+    assert not bff.rejected, bff.rejected
+    assert bff.assets == {}
+
+
+def test_create_requests_carry_can_export_true():
+    bodies = []
+
+    class Spy(ContractBff):
+        def _route(self, method, tail, headers, body, role):
+            if tail == "/assets" and method == "POST":
+                bodies.append(body)
+            return super()._route(method, tail, headers, body, role)
+    run_execute(Spy(), FULL_FX)
+    authored = [b for b in bodies if b["title"].endswith(("-widget", "-template"))]
+    assert len(authored) == 2 and all(b.get("canExport") is True for b in authored)
+
+
+def test_upgrade_preview_uses_target_release_id_and_rollback_uses_new_installation():
+    bff = ContractBff()
+    run_execute(bff, FULL_FX)
+    ups = [p for m, p in bff.calls if p.endswith("/upgrade-preview")]
+    rbs = [p for m, p in bff.calls if p.endswith("/rollback-preview")]
+    assert ups and rbs
+    assert rbs[0] != ups[0].replace("upgrade-preview", "rollback-preview"), "rollback must use the new installation id"
+
+
+def test_export_without_can_export_is_unproven():
+    class NoExport(ContractBff):
+        def _route(self, method, tail, headers, body, role):
+            if tail == "/assets" and method == "POST":
+                body = {k: v for k, v in body.items() if k != "canExport"}
+            return super()._route(method, tail, headers, body, role)
+    (evidence, _), _ = run_execute(NoExport(), FULL_FX)
+    assert evidence["areas"]["library_experience"]["flows"]["export_import"] is False
+
+
+def _cas_ctx(codes):
+    class Cas(ContractBff):
+        def _route(self, method, tail, headers, body, role):
+            if method == "PATCH" and tail.startswith("/assets/") and str(body.get("description", "")).startswith("race"):
+                code = codes.pop(0)
+                return code, {}, {}
+            return super()._route(method, tail, headers, body, role)
+    return Cas()
+
+
+@pytest.mark.parametrize("codes,ok", [([200, 412, 412, 412], True), ([404, 404, 404, 404], False),
+                                      ([412, 412, 412, 412], False), ([200, 200, 412, 412], False),
+                                      ([200, 412, 412, 500], False)])
+def test_concurrent_cas_requires_exactly_one_200_and_rest_412(codes, ok):
+    (evidence, _), _ = run_execute(_cas_ctx(list(codes)), FULL_FX)
+    j9 = evidence["areas"]["resource_operation"]["journeys"]["journey_9"]
+    assert (j9 is not False) == ok
+
+
+def test_library_cleanup_does_not_prove_plugin_cleanup():
+    (evidence, _), _ = run_execute(ContractBff(), FULL_FX)
+    assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
+    assert evidence["areas"]["plugin_runtime"]["cases"]["cleanup"] is False
+
+
+def test_foreign_tenant_negative_control_uses_enforcing_route_and_exact_403():
+    bff = ContractBff()
+    (evidence, _), ctx = run_execute(bff, FULL_FX)
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_2"]["passed"] is True
+    assert ("GET", "/bff/agora/me") in bff.calls
+    assert not [c for c in ctx.client.log if "/library/" in c and "-> 403" in c and "tenant" in c]
+
+    class Open(ContractBff):  # a backend that ignores the tenant header must FAIL the control
+        def __call__(self, method, url, headers, body):
+            if url.endswith("/bff/agora/me"):
+                return 200, {}, {"data": {"user_id": "u-" + headers.get("Authorization", ""), "tenant_id": "tenant-dev"}}
+            return super().__call__(method, url, headers, body)
+    (ev2, _), _ = run_execute(Open(), FULL_FX)
+    assert ev2["areas"]["library_experience"]["journeys"]["journey_2"] is False
+    assert ev2["areas"]["resource_operation"]["checks"]["concurrent_tenants"] is False
