@@ -519,6 +519,57 @@ jobs:
             exit 1
           fi
 
+      - name: Execute bounded FinMind KBar 1m refresh
+        # Non-blocking, post-close only (KBar publishes after 15:50 Asia/Taipei): afternoon crons and manual
+        # dispatch. Reuses the INTRADAY-EXISTING-OWNER-WRITER-20261204 owner path (connector config upsert,
+        # active-universe schedule, run-scheduled). No new schedule, daemon, table or writer; tw_price_daily
+        # official truth is untouched. A missing token, 402 or any provider error is a recorded outcome,
+        # never a failed official close refresh.
+        if: ${{ env.REFRESH_SLOT != '0 7 * * 1-5' && env.REFRESH_SLOT != '0 8 * * 1-5' && env.REFRESH_SLOT != 'broker_window' }}
+        id: finmind_kbar_1m_refresh
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: 900
+          DEV_DEPLOY_DEADLINE_SECONDS: 840
+          PANTHEON_DEPLOY_WORKTREE_ROOT: ${{ vars.DEV_DEPLOY_WORKTREE_ROOT }}
+          TARGET_ENV: dev
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.ld }}/state.json
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE: ${{ steps.lease.outputs.ld }}/heartbeat.pid
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_IDENTITY_FILE: ${{ steps.lease.outputs.ld }}/heartbeat-identity.json
+          PANTHEON_DEV_ENVIRONMENT_LEASE_FAILURE_FILE: ${{ steps.lease.outputs.ld }}/heartbeat-failure.json
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_LOG: ${{ steps.lease.outputs.ld }}/heartbeat.log
+          PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS: api.finmindtrade.com
+          SOURCE_INGEST_BOUNDED_CONNECTOR_ID: tw-finmind-kbar-1m
+          SOURCE_INGEST_BOUNDED_DATASET: tw_price_1m
+          FINMIND_API_TOKEN: ${{ secrets.FINMIND_API_TOKEN }}
+          REFRESH_OUTPUT_PATH: ${{ runner.temp }}/tw-finmind-kbar-1m-refresh-outcome.json
+          FORCE_REFRESH: ${{ inputs.force || false }}
+          PANTHEON_RUN_HOSTS: ${{ steps.plan.outputs.hosts }}
+          PANTHEON_RUN_FINMIND: ${{ steps.plan.outputs.finmind }}
+          PANTHEON_RUN_MAX_RECORDS: ${{ steps.plan.outputs.max_records }}
+        run: |
+          refresh_rc=0
+          if [[ -z "${FINMIND_API_TOKEN}" || "${PANTHEON_RUN_FINMIND}" != "true" ]]; then
+            printf '%s\n' '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","log":"","reason":"missing_credential","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
+            echo "FinMind KBar 1m refresh skipped: missing_credential"
+            exit 0
+          fi
+          .lease-controller/scripts/run_with_dev_environment_lease.sh \
+            bash -c '
+              force_arg=()
+              [[ "${FORCE_REFRESH}" == "true" ]] && force_arg=(--force)
+              run_args=(--bounded-runtime-run --run-hosts "${PANTHEON_RUN_HOSTS}" --run-max-records "${PANTHEON_RUN_MAX_RECORDS}" --run-finmind)
+              ./scripts/deploy_nonprod_vm.sh --refresh-only --non-blocking "${force_arg[@]}" "${run_args[@]}" --connector-id tw-finmind-kbar-1m --allowed-hosts api.finmindtrade.com --dataset tw_price_1m --output "${REFRESH_OUTPUT_PATH}" || exit 0
+            ' || refresh_rc=$?
+          if [[ ! -s "${REFRESH_OUTPUT_PATH}" ]]; then
+            printf '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","log":"","reason":"exit_%s","status":"failed"}\n' "${refresh_rc}" > "${REFRESH_OUTPUT_PATH}"
+          fi
+          echo "FinMind KBar 1m refresh rc=${refresh_rc} (non-blocking)"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("FinMind KBar 1m outcome: status=%s reason=%s" % (d.get("status"), d.get("reason")))' "${REFRESH_OUTPUT_PATH}" || true
+          exit 0
+
       - name: Re-arm lease heartbeat after a guarded step quarantine
         # run_with_dev_environment_lease.sh stops the heartbeat and writes
         # heartbeat-failure.json after ANY failed, timed-out or cancelled guarded step, and then refuses
@@ -710,6 +761,7 @@ jobs:
             ${{ runner.temp }}/tw-finmind-monthly-revenue-refresh-outcome.json
             ${{ runner.temp }}/tw-finmind-quarterly-statements-refresh-outcome.json
             ${{ runner.temp }}/tw-finmind-valuation-refresh-outcome.json
+            ${{ runner.temp }}/tw-finmind-kbar-1m-refresh-outcome.json
 
       - name: Stop heartbeat and release lease
         if: ${{ always() && steps.lease.outcome == 'success' }}

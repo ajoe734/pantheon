@@ -1346,7 +1346,7 @@ with os.fdopen(fd, "wb") as stream:
         verify_refresh_outcome_belongs_to_call "${REFRESH_OUTPUT_PATH}" "${refresh_call_id}"
         "$SCRIPT_DIR/dev_vm_ssh.sh" exec "rm -f $(shell_quote "${remote_output}")" >/dev/null 2>&1 || true
       fi
-      if [[ "${remote_component}" == "refresh-only" && "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ ]]; then
+      if [[ "${remote_component}" == "refresh-only" && "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$ ]]; then
         if [[ -n "${REFRESH_OUTPUT_PATH:-}" && ! -s "${REFRESH_OUTPUT_PATH}" ]]; then
           printf '{"connector_id":"%s","dataset":"%s","log":"","reason":"transport_failed","status":"failed"}\n' "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" > "${REFRESH_OUTPUT_PATH}"
         fi
@@ -1564,6 +1564,14 @@ elif sys.argv[2] == "tw-finmind-broker-daily-report":
         )
     if dataset and dataset != "tw_broker_top":
         raise SystemExit(f"FinMind broker refresh requires dataset tw_broker_top, got: {dataset}")
+elif sys.argv[2] == "tw-finmind-kbar-1m":
+    required = {"api.finmindtrade.com"}
+    if hosts != required:
+        raise SystemExit(
+            "FinMind KBar 1m refresh requires exact hosts: " + ",".join(sorted(required))
+        )
+    if dataset and dataset != "tw_price_1m":
+        raise SystemExit(f"FinMind KBar 1m refresh requires dataset tw_price_1m, got: {dataset}")
 elif sys.argv[2].startswith("collector-"):
     collector = (sys.argv[4] if len(sys.argv) > 4 else "").strip().lower()
     if not collector:
@@ -3691,7 +3699,7 @@ if action == "bounded":
     # an old or empty value, so the supplied secret overrides it for this window only.
     # Restore rebuilds env from the recorded pre-environment, so the old value returns.
     # One bounded runtime per run: the token is carried when the run has a FinMind profile.
-    if os.environ.get("PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN") == "true" or os.environ.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID") in ("tw-finmind-broker-daily-report", "tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation"):
+    if os.environ.get("PANTHEON_BOUNDED_RUNTIME_FINMIND_TOKEN") == "true" or os.environ.get("SOURCE_INGEST_BOUNDED_CONNECTOR_ID") in ("tw-finmind-broker-daily-report", "tw-finmind-monthly-revenue", "tw-finmind-quarterly-statements", "tw-finmind-valuation", "tw-finmind-kbar-1m"):
         finmind_token = os.environ.get("FINMIND_API_TOKEN") or ""
         if not finmind_token:
             raise SystemExit("FINMIND_API_TOKEN is required for the FinMind bounded refresh")
@@ -4557,6 +4565,151 @@ PREPARE_DATASET_PY
     | docker exec -i "${cid}" sh -c 'mkdir -p /data/source-ingest/bounded-refresh && cat > /data/source-ingest/bounded-refresh/desired_state.json && test -s /data/source-ingest/bounded-refresh/desired_state.json' >/dev/null 2>&1 \
     || error "failed to write bounded desired_state.json into source-ingest container ${cid}"
   info "prepared bounded source refresh dataset ${dataset} for ${connector_id} (symbols=${active_symbols_csv})"
+}
+
+# Post-close gate for tw-finmind-kbar-1m (FinMind publishes TaiwanStockKBar after 15:50 Asia/Taipei).
+# Pure clock/calendar check: no network and no provider call. A closed gate is a skip, never a failure.
+check_finmind_kbar_1m_preflight() {
+  PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" python3 - <<'KBAR_PREFLIGHT_PY'
+import json, os
+from datetime import datetime, time, timedelta, timezone
+
+from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+tz = timezone(timedelta(hours=8))
+pinned = os.environ.get("PANTHEON_REFRESH_PREFLIGHT_NOW", "").strip()
+now_u = datetime.fromisoformat(pinned.replace("Z", "+00:00")) if pinned else datetime.now(timezone.utc)
+now_t = now_u.astimezone(tz)
+base = {"connector_id": "tw-finmind-kbar-1m", "dataset": "tw_price_1m", "taipei_date": str(now_t.date()), "checked_at": now_u.isoformat()}
+
+
+def emit(status, **kw):
+    print(json.dumps({"status": status, **base, **kw}, sort_keys=True))
+    raise SystemExit(0)
+
+
+if now_t.weekday() >= 5:
+    emit("skipped", reason="weekend")
+evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=str(now_t.date()))
+if evidence and str(now_t.date()) in (evidence.get("holidays") or {}):
+    emit("skipped", reason="holiday")
+if now_t.time() < time(15, 50):
+    emit("skipped", reason="not_yet_published_before_1550_taipei")
+emit("proceed", session_date=str(now_t.date()))
+KBAR_PREFLIGHT_PY
+}
+
+# Runs the already merged post-close owner path for tw-finmind-kbar-1m inside the run's bounded runtime:
+# FinMindTaiwanKBarAdapter connector config upsert -> active-universe schedule -> run-scheduled (exclusive),
+# which executes K1-K4 (run_post_close_session). Never writes tw_price_daily and never adds a scheduler,
+# daemon or writer. Always leaves a JSON receipt in KBAR_1M_JSON; every provider/credential problem is a
+# receipt status, not a shell failure.
+run_finmind_kbar_1m_session() {
+  local cid="${1:-}" controller_token="${SOURCE_INGEST_CONTROLLER_TOKEN:-}" token_file="${SOURCE_INGEST_CONTROLLER_TOKEN_FILE:-}" out="" rc=0
+  KBAR_1M_JSON=""
+  if [[ -z "${controller_token}" && -n "${token_file}" && -r "${token_file}" ]]; then
+    controller_token="$(tr -d '\r\n' < "${token_file}")"
+  fi
+  if [[ -z "${controller_token}" && -n "${cid}" ]]; then
+    controller_token="$(docker exec "${cid}" sh -c 'cat /data/source-ingest/controller_token' 2>/dev/null | tr -d '\r\n' || true)"
+  fi
+  if [[ -z "${controller_token}" ]]; then
+    KBAR_1M_JSON='{"status":"failed","reason":"controller_token_unavailable","requests_made":0}'
+    return 0
+  fi
+  out="$(SOURCE_INGEST_API_URL="${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}" \
+    SOURCE_INGEST_CONTROLLER_TOKEN="${controller_token}" \
+    SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS="${SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS:-900}" \
+    SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" \
+    PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
+    python3 - 2>/dev/null <<'KBAR_RUN_PY'
+import json, os, urllib.error, urllib.request
+from dataclasses import replace as dataclass_replace
+from datetime import datetime, timedelta, timezone
+
+from services.source_ingestion.active_universe import (
+    DEFAULT_SOURCE_UPDATE_RULES,
+    INTRADAY_MINUTE_CONNECTOR_ID,
+    INTRADAY_MINUTE_DATASET,
+    INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION,
+)
+from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter
+
+api_url = os.environ["SOURCE_INGEST_API_URL"].rstrip("/")
+token = os.environ["SOURCE_INGEST_CONTROLLER_TOKEN"]
+timeout = float(os.environ.get("SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS") or "900")
+cid = INTRADAY_MINUTE_CONNECTOR_ID
+base = {"connector_id": cid, "dataset": INTRADAY_MINUTE_DATASET}
+
+
+def done(status, reason, **kw):
+    print(json.dumps({**base, "status": status, "reason": reason, **kw}, sort_keys=True))
+    raise SystemExit(0)
+
+
+def call(path, *, method="GET", payload=None, limit=30.0):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        api_url + path, data=data, method=method,
+        headers={"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=limit) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+
+symbols = list(dict.fromkeys(s.strip() for s in os.environ.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "").split(",") if s.strip()))
+if not symbols:
+    done("skipped", "no_active_taiwan_symbols", requests_made=0)
+symbols = symbols[:INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION]
+run_date = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))).date().isoformat()
+rule = next((r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == cid and r.dataset == INTRADAY_MINUTE_DATASET), None)
+if rule is None:
+    done("failed", "kbar_update_rule_missing")
+rule = dataclass_replace(rule, max_symbols_per_run=INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION)
+adapter = FinMindTaiwanKBarAdapter()
+conn = adapter.connector().to_dict()
+conn.pop("schema_version", None)
+raw_fetch = dict(adapter.fetch_config())
+fetch = {k: raw_fetch[k] for k in ("mode", "adapter", "max_records", "adapter_config", "request", "next_watermark") if k in raw_fetch}
+try:
+    call("/api/source-ingest/connectors", method="POST", payload={"connector": conn, "fetch": fetch})
+    call(f"/api/source-ingest/connectors/{cid}/schedule", method="PUT", payload={"interval_seconds": 86400, "enabled": True})
+    sched = call("/api/source-ingest/active-universe/schedule", method="POST", payload={
+        "members": [{"symbol": s, "tier": "core_universe", "market": "TW", "reason": "paper_active",
+                     "metadata": {"mode": "paper", "status": "active"}} for s in symbols],
+        "rules": [rule.to_dict()], "run_date": run_date, "enqueue": True,
+    })
+    enqueued = [i for i in (sched.get("enqueued") or sched.get("enqueued_items") or []) if isinstance(i, dict) and i.get("connector_id") == cid]
+    if not enqueued:
+        reasons = [str(s.get("reason")) for s in (sched.get("skipped") or []) if isinstance(s, dict) and s.get("connector_id") == cid]
+        done("skipped", ",".join(reasons) or "kbar_not_enqueued", requests_made=0, symbols=len(symbols))
+    ran = call("/api/source-ingest/run-scheduled", method="POST", limit=timeout, payload={
+        "max_concurrency": 1, "force_connector_ids": [cid], "exclusive_connector_ids": [cid]})
+except urllib.error.HTTPError as exc:
+    body = exc.read().decode("utf-8", errors="replace")[:300]
+    reason = "provider_402_quota_stop" if exc.code == 402 else f"http_{exc.code}"
+    done("failed", reason, detail=body)
+except Exception as exc:  # noqa: BLE001 - non-blocking: every error is a receipt
+    done("failed", f"kbar_run_error:{type(exc).__name__}")
+bad = [f for f in (ran.get("failed") or []) if isinstance(f, dict) and f.get("connector_id") in (None, cid)]
+bad += [r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("connector_id") == cid
+        and (r.get("error") or str(r.get("status") or r.get("outcome") or "").lower() in {"failed", "error", "dlq"})]
+if bad:
+    text = json.dumps(bad, default=str)
+    done("failed", "provider_402_quota_stop" if "402" in text or "FinMindQuotaError" in text else "kbar_run_failed",
+         detail=text[:300], symbols=len(symbols))
+done("completed", "refreshed", session_date=run_date, symbols=len(symbols), enqueued=len(enqueued),
+     ran=len([r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("connector_id") == cid]))
+KBAR_RUN_PY
+  )" || rc=$?
+  out="$(printf '%s\n' "${out}" | tail -n1)"
+  if [[ -z "${out}" ]] || ! python3 -c 'import json,sys; json.loads(sys.argv[1])' "${out}" >/dev/null 2>&1; then
+    KBAR_1M_JSON="{\"status\":\"failed\",\"reason\":\"kbar_1m_run_no_receipt_rc_${rc}\",\"requests_made\":0}"
+    return 0
+  fi
+  KBAR_1M_JSON="${out}"
+  return 0
 }
 
 # Records the call id of this invocation in an outcome file this call just wrote.
@@ -5494,6 +5647,9 @@ execute_bounded_source_refresh_entrypoint() {
   elif [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-broker-daily-report" ]]; then
     default_allowed_hosts="api.finmindtrade.com,storage.googleapis.com"
     default_bounded_dataset="tw_broker_top"
+  elif [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-kbar-1m" ]]; then
+    default_allowed_hosts="api.finmindtrade.com"
+    default_bounded_dataset="tw_price_1m"
   fi
   # Resolve active Taiwan paper symbols first so the preflight checks the same symbols as the refresh.
   PANTHEON_DEV_COMPOSE_PROFILES="root,source-ingest-scheduler" \
@@ -5569,7 +5725,7 @@ OUTCOME_PY
       # In a run steady_env is the recorded pre-environment of the run's bounded runtime: never delete it here.
       [[ "${BOUNDED_RUN_MODE:-false}" == "true" ]] || rm -f "${steady_env:-}"
       rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
-      if [[ "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ ]]; then
+      if [[ "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$ ]]; then
         info "non-blocking TAIFEX refresh failed before container mutation (rc=${rc}, reason=${fail_reason}); continuing without failing release"
         exit 0
       fi
@@ -5600,7 +5756,7 @@ OUTCOME_PY
     local validate_err
     validate_err="$(bounded_runtime_validate_profile 2>&1)" || error "bounded runtime profile rejected: ${validate_err##*$'\n'}"
   fi
-  if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation)$ && -z "${FINMIND_API_TOKEN:-}" ]]; then
+  if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation|tw-finmind-kbar-1m)$ && -z "${FINMIND_API_TOKEN:-}" ]]; then
     # No credential: record the reason and leave the stack untouched.
     write_bounded_refresh_outcome "skipped" "missing_credential" '{"status": "skipped", "reason": "missing_credential"}'
     info "FinMind broker refresh skipped: missing_credential (no container mutation)"
@@ -5632,6 +5788,8 @@ OUTCOME_PY
       return 0
     fi
     preflight_output='{"status":"proceed","reason":"whole_market_per_symbol_cursor"}'
+  elif [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-kbar-1m" ]]; then
+    preflight_output="$(check_finmind_kbar_1m_preflight)" || error "KBar preflight execution failed: ${preflight_output}"
   else
     preflight_output="$(check_taiwan_refresh_preflight "${force}")" || error "preflight execution failed: ${preflight_output}"
   fi
@@ -5650,7 +5808,7 @@ OUTCOME_PY
     error)
       local err_reason
       err_reason="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("detail") or d.get("reason") or "preflight_error")' "${preflight_output}")"
-      if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ || "${NON_BLOCKING_REFRESH:-false}" == "true" ]]; then
+      if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$ || "${NON_BLOCKING_REFRESH:-false}" == "true" ]]; then
         write_bounded_refresh_outcome "failed" "${err_reason}" "${preflight_output}"
       else
         if [[ -n "${output_path}" ]]; then printf '%s\n' "${preflight_output}" > "${output_path}"; stamp_refresh_call_id "${output_path}"; fi
@@ -5658,7 +5816,7 @@ OUTCOME_PY
       info "bounded source refresh preflight error: ${preflight_output}" >&2
       trap - EXIT INT TERM
       rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
-      if [[ "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ ]]; then
+      if [[ "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$ ]]; then
         info "non-blocking TAIFEX refresh preflight error (${err_reason}); continuing without failing release"
         return 0
       fi
@@ -5825,7 +5983,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
       if (( rc != 0 )); then
         write_bounded_refresh_outcome "failed" "${LAST_REMOTE_DEPLOY_ERROR:-bounded_refresh_failed}" || true
         rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
-        if (( restore_rc == 0 )) && [[ "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ ]]; then
+        if (( restore_rc == 0 )) && [[ "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$ ]]; then
           info "non-blocking TAIFEX refresh failed (rc=${rc}); continuing without failing release"
           [[ "${invoked_from_trap}" == "true" ]] && exit 0
           return 0
@@ -5862,7 +6020,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     rm -f "${steady_env:-}"
     if (( rc != 0 )); then
       rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
-      if (( restore_rc == 0 )) && [[ "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ ]]; then
+      if (( restore_rc == 0 )) && [[ "${NON_BLOCKING_REFRESH:-false}" == "true" && "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$ ]]; then
         info "non-blocking TAIFEX refresh failed (rc=${rc}); continuing without failing release"
         [[ "${invoked_from_trap}" == "true" ]] && exit 0
         return 0
@@ -5941,6 +6099,21 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     [[ "${wm_status}" != "failed" ]] || wm_outcome_status="failed"
     wm_reason="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("reason") or ("whole_market_" + str(d.get("status"))))' "${BROKER_WHOLE_MARKET_JSON}")"
     write_bounded_refresh_outcome "${wm_outcome_status}" "${wm_reason}" '{"path":"whole_market_per_symbol"}'
+    restore_bounded_source_refresh 0
+    trap - EXIT INT TERM HUP PIPE
+    rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"
+    return 0
+  fi
+
+  if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" == "tw-finmind-kbar-1m" ]]; then
+    # INTRADAY-EXISTING-OWNER-WRITER-20261204 owner path only: connector config upsert, active-universe
+    # schedule and run-scheduled on the already recreated source-ingest. No scheduler, daemon or writer is added.
+    local kbar_status="" kbar_reason=""
+    run_finmind_kbar_1m_session "${cid}" || true
+    [[ -n "${KBAR_1M_JSON:-}" ]] || KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt"}'
+    kbar_status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status") or "failed")' "${KBAR_1M_JSON}")"
+    kbar_reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason") or "")' "${KBAR_1M_JSON}")"
+    write_bounded_refresh_outcome "${kbar_status}" "${kbar_reason:-${kbar_status}}" "${KBAR_1M_JSON}"
     restore_bounded_source_refresh 0
     trap - EXIT INT TERM HUP PIPE
     rm -f "${BOUNDED_REFRESH_CAPTURED_LOG_FILE:-}"

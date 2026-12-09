@@ -2237,3 +2237,34 @@ def test_lease_step_uses_job_token_no_new_secret_and_isolates_token_from_pinned_
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert len(acquires) == 1
     assert details["acquire_envs"] == [{"has_github_token": False, "has_lease_token": True}]
+
+
+def test_kbar_1m_step_is_non_blocking_post_close_and_reuses_the_bounded_lane():
+    steps = _load_workflow()["jobs"]["refresh"]["steps"]
+    ids = [s.get("id") for s in steps]
+    step = next(s for s in steps if s.get("id") == "finmind_kbar_1m_refresh")
+    assert step["continue-on-error"] is True
+    env = step["env"]
+    assert env["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-finmind-kbar-1m"
+    assert env["SOURCE_INGEST_BOUNDED_DATASET"] == "tw_price_1m"
+    assert env["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "api.finmindtrade.com"
+    assert env["FINMIND_API_TOKEN"] == "${{ secrets.FINMIND_API_TOKEN }}"
+    run = step["run"]
+    assert "--non-blocking" in run and "--connector-id tw-finmind-kbar-1m" in run
+    assert "--allowed-hosts api.finmindtrade.com --dataset tw_price_1m" in run
+    assert "missing_credential" in run and run.rstrip().endswith("exit 0")
+    assert 'echo "${FINMIND_API_TOKEN}"' not in run
+    # post-close slots only: never the 07:00Z / 08:00Z morning crons or the dedicated broker window
+    cond = step["if"]
+    for slot in ("'0 7 * * 1-5'", "'0 8 * * 1-5'", "'broker_window'"):
+        assert f"env.REFRESH_SLOT != {slot}" in cond
+    # layout: after the official refresh and the fundamentals step, before re-arm and the steady restore
+    assert ids.index("refresh") < ids.index("finmind_fundamentals_refresh") < ids.index("finmind_kbar_1m_refresh")
+    assert ids.index("finmind_kbar_1m_refresh") < ids.index("steady_check")
+    # 0 new cron schedules, 0 new jobs
+    wf = _load_workflow()
+    assert len(wf[True]["schedule"]) == 4 and list(wf["jobs"]) == ["refresh"]
+    # the official close refresh and the lease release do not depend on the KBar outcome
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "steps.finmind_kbar_1m_refresh.outcome" not in text
+    assert "tw-finmind-kbar-1m-refresh-outcome.json" in text

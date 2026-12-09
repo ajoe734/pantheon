@@ -3269,7 +3269,7 @@ def test_finmind_prepare_and_missing_secret_paths_exist():
     assert "FinMindTaiwanBrokerDailyReportAdapter(connector_id=connector_id)" in script
     assert '=~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ ]]; then\n    extra_bounded_env_args' in script
     guard = script.index(
-        '=~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation)$ && -z "${FINMIND_API_TOKEN:-}"'
+        '=~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation|tw-finmind-kbar-1m)$ && -z "${FINMIND_API_TOKEN:-}"'
     )
     resolve = script.index("  resolve_bounded_source_refresh_active_symbols\n  local broker_whole_market=false")
     assert guard < resolve
@@ -5323,3 +5323,80 @@ def test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_cale
         for sym in active_paper:
             dates = [r.metadata["normalized_row"]["date"] for r in bound if r.metadata["symbol_canonical"] == sym]
             assert len(dates) == 32 and dates[-1] == session
+
+
+# --- TW-REFRESH-FINMIND-KBAR-1M-ENABLE-20261209 -------------------------------------------------
+def _kbar_deploy_script() -> str:
+    return (ROOT / "scripts/deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+
+
+def test_kbar_1m_profile_maps_dataset_and_exact_finmind_host():
+    script = _kbar_deploy_script()
+    assert 'elif sys.argv[2] == "tw-finmind-kbar-1m":\n    required = {"api.finmindtrade.com"}' in script
+    assert 'dataset != "tw_price_1m"' in script
+    assert 'default_allowed_hosts="api.finmindtrade.com"\n    default_bounded_dataset="tw_price_1m"' in script
+    # the dataset/connector pair is the registered owner definition, not a new one
+    from services.source_ingestion.active_universe import INTRADAY_MINUTE_CONNECTOR_ID, INTRADAY_MINUTE_DATASET
+    assert (INTRADAY_MINUTE_CONNECTOR_ID, INTRADAY_MINUTE_DATASET) == ("tw-finmind-kbar-1m", "tw_price_1m")
+
+
+def test_kbar_1m_is_non_blocking_in_every_failure_exit_and_reuses_owner_path():
+    script = _kbar_deploy_script()
+    nb = "tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$"
+    assert script.count(nb) >= 6
+    # missing token: skipped, stack untouched
+    assert "tw-finmind-valuation|tw-finmind-kbar-1m)$ && -z" in script
+    body = script[script.index("run_finmind_kbar_1m_session() {"):script.index("# Records the call id of this invocation")]
+    for needle in (
+        "FinMindTaiwanKBarAdapter()",
+        "/api/source-ingest/connectors",
+        "/api/source-ingest/active-universe/schedule",
+        "/api/source-ingest/run-scheduled",
+        '"exclusive_connector_ids": [cid]',
+        "INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION",
+        "provider_402_quota_stop",
+    ):
+        assert needle in body, needle
+    # no new schedules, daemons, tables or writers
+    for forbidden in ("crontab", "systemctl", "CREATE TABLE", "nohup", "tw_price_daily"):
+        assert forbidden not in body
+    assert "write_bounded_refresh_outcome" not in body  # receipt only; outcome written by the entrypoint
+
+
+def test_kbar_1m_runs_inside_bounded_runtime_before_generic_prepare_and_never_reaches_daily_readback():
+    script = _kbar_deploy_script()
+    entry = script[script.index("execute_bounded_source_refresh_entrypoint() {"):]
+    runtime = entry.index('manage_source_ingest_refresh_runtime "${steady_env}" "bounded"')
+    hook = entry.index('if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" == "tw-finmind-kbar-1m" ]]; then')
+    prepare = entry.index("  recover_bounded_source_refresh_dlq")
+    assert runtime < hook < prepare
+    assert "restore_bounded_source_refresh 0" in entry[hook:prepare]
+    assert "check_finmind_kbar_1m_preflight" in entry[:runtime]
+
+
+@pytest.mark.parametrize(
+    ("now", "status", "reason"),
+    [
+        ("2026-12-09T07:49:00Z", "skipped", "not_yet_published_before_1550_taipei"),  # 15:49 Taipei (Wed)
+        ("2026-12-09T07:50:00Z", "proceed", None),  # 15:50 Taipei
+        ("2026-12-09T12:30:00Z", "proceed", None),  # 20:30 Taipei
+        ("2026-12-12T08:00:00Z", "skipped", "weekend"),  # Saturday
+    ],
+)
+def test_kbar_1m_post_close_gate_is_1550_taipei(now, status, reason):
+    import json as _json
+    import subprocess as _sp
+    import sys as _sys
+
+    script = _kbar_deploy_script()
+    start = script.index("<<'KBAR_PREFLIGHT_PY'\n") + len("<<'KBAR_PREFLIGHT_PY'\n")
+    code = script[start:script.index("\nKBAR_PREFLIGHT_PY\n", start)]
+    proc = _sp.run(
+        [_sys.executable, "-c", code], capture_output=True, text=True, cwd=str(ROOT),
+        env={**os.environ, "PYTHONPATH": str(ROOT), "PANTHEON_REFRESH_PREFLIGHT_NOW": now},
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = _json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["status"] == status and out["connector_id"] == "tw-finmind-kbar-1m" and out["dataset"] == "tw_price_1m"
+    if reason:
+        assert out["reason"] == reason
