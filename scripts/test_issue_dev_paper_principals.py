@@ -384,6 +384,7 @@ def test_evolution_owner_read_principals_are_reader_only_and_file_delivered():
     expected = {
         "EVOLUTION_REGISTRY_SERVICE_TOKEN": ["registry-reader"],
         "EVOLUTION_PERSONA_SERVICE_TOKEN": ["viewer"],
+        "AUTO_CONSUMER_CAPITAL_TOKEN": ["capital-reader"],
     }
     for variable, roles in expected.items():
         claims = verify(values[variable])
@@ -426,8 +427,9 @@ def test_research_retrain_executor_principals_are_exact_and_mounted_read_only():
         "RESEARCH_PERSONA_SERVICE_TOKEN", "RESEARCH_CAPITAL_SERVICE_TOKEN",
         "RESEARCH_CASE_FILE_MEMORY_READ_TOKEN", "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN", "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN",
+        # Operator decision 2026-12-08 (RD-CASE-FILE-SEARCH-GRANT-20261208) replaces the earlier "no search reader".
+        "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
     )
-    assert "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" not in CONSUMER_FILES["research-orchestrator-svc"]
     values = issue_environment(configured(), now=NOW)
 
     registry = verify(values[registry_var])
@@ -504,6 +506,9 @@ def test_persona_cycle_owner_port_principals_are_dedicated_least_privilege_and_m
     assert search_claims["sub"] == "persona_cycle_controller"
     assert search_claims["roles"] == ["researcher", "persona_session"]
     assert search_claims["access_scopes"] == ["operator", "research", "public"]
+    assert search_claims["license_scopes"] == ["internal", "open", "collector_public_web"]
+    assert search_claims["entitlements"] == [
+        "news-research", "social-research", "macro-research", "paper-research", "collector-research"]
 
     memory_claims = verify(values["PERSONA_MEMORY_SERVICE_TOKEN"])
     assert memory_claims["sub"] == "persona_cycle_controller"
@@ -1048,6 +1053,7 @@ CASE_FILE_READERS = {
     "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN": ("pantheon-dev-research-case-file-telemetry-reader", ["viewer"]),
     "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN": ("pantheon-dev-research-case-file-registry-reader", ["registry-reader"]),
     "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN": ("pantheon-dev-research-case-file-persona-pool-reader", ["persona_pool_reader"]),
+    "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN": ("pantheon-dev-research-case-file-search-reader", ["case_file_search_reader"]),
 }
 CASE_FILE_FORBIDDEN_ROLES = {
     "service", "operator", "admin", "automated_gate", "approval_decider", "approval_proposer", "registry-writer",
@@ -1103,8 +1109,15 @@ def test_research_case_file_principals_are_read_only_file_delivered_and_mounted_
         assert issuer.revoked_environment({**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})[variable] == ""
         jtis.add(claims["jti"])
     assert len(jtis) == len(CASE_FILE_READERS)  # no credential shared between owners
-    # No search credential: every existing search read role can write, so none is issued, mounted or referenced.
-    assert "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" not in values and "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" not in READERS
+    # Search reader (operator decision 2026-12-08): dedicated read-only role, same grant as the persona reader.
+    search = verify(values["RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"], now=now + 1)
+    persona_search = verify(values["PERSONA_SEARCH_SERVICE_TOKEN"], now=now + 1)
+    assert search["license_scopes"] == ["internal", "open", "collector_public_web"]
+    assert search["entitlements"] == ["news-research", "social-research", "macro-research", "paper-research",
+                                      "collector-research"]
+    assert search["access_scopes"] == persona_search["access_scopes"]
+    assert search["sub"] != persona_search["sub"] and search["jti"] != persona_search["jti"]
+    assert issuer.SEARCH_SCOPED_VARIABLES == {"PERSONA_SEARCH_SERVICE_TOKEN", "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"}
     # Actor id equals the memory credential subject; roles are exactly the memory read role.
     memory = verify(values["RESEARCH_CASE_FILE_MEMORY_READ_TOKEN"], now=now + 1)
     assert values["RESEARCH_CASE_FILE_ACTOR_ID"] == memory["sub"]
@@ -1129,7 +1142,10 @@ def test_research_case_file_principals_are_read_only_file_delivered_and_mounted_
         assert "WRITE" not in env[owner_var] and "RESEARCH_REGISTRY_SERVICE_TOKEN" not in env[owner_var]
     for owner in ("REGISTRY", "PERSONA", "TELEMETRY", "MEMORY"):
         assert env[f"PANTHEON_{owner}_API_URL"].startswith("http://")
-    assert "PANTHEON_SEARCH_SERVICE_TOKEN_FILE" not in env and "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN_FILE" not in env
+    # Named file only: the default Search credential stays unset so the evolution executor sends none.
+    assert "PANTHEON_SEARCH_SERVICE_TOKEN_FILE" not in env and "PANTHEON_SEARCH_SERVICE_TOKEN" not in env
+    assert env["RESEARCH_CASE_FILE_SEARCH_READ_TOKEN_FILE"].endswith(
+        "/run/pantheon-principals/RESEARCH_CASE_FILE_SEARCH_READ_TOKEN}")
     assert env["RESEARCH_CASE_FILE_ACTOR_ID"] == "${RESEARCH_CASE_FILE_ACTOR_ID:-}"
     assert env["RESEARCH_CASE_FILE_ACTOR_ROLES"] == "${RESEARCH_CASE_FILE_ACTOR_ROLES:-}"
     assert "dev-paper-research-tokens:/run/pantheon-principals:ro" in compose["research-orchestrator-svc"]["volumes"]
@@ -1225,3 +1241,23 @@ def test_consultation_case_file_research_reader_is_admitted_by_owner_binding_and
     assert Owners.from_env(env).research.token == values["PERSONA_RESEARCH_SERVICE_TOKEN"]  # other callers unchanged
     assert issuer.revoked_environment(
         {**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})[variable] == ""
+
+
+def test_evolution_capital_reader_uses_own_mount_without_scheduler_authority(tmp_path):
+    import yaml
+
+    compose = yaml.safe_load(Path("docker-compose.yml").read_text())
+    evolution = compose["services"]["evolution"]
+    assert "dev-paper-evolution-tokens:/run/pantheon-principals:ro" in evolution["volumes"]
+    assert not any("scheduler-tokens" in mount for mount in evolution["volumes"])
+    assert evolution["environment"]["AUTO_CONSUMER_CAPITAL_TOKEN_FILE"] == (
+        "${AUTO_CONSUMER_CAPITAL_TOKEN_FILE:-/run/pantheon-principals/AUTO_CONSUMER_CAPITAL_TOKEN}")
+    scheduler_only = set(CONSUMER_FILES["evolution-daily-sweep-scheduler"]) - {"AUTO_CONSUMER_CAPITAL_TOKEN"}
+    assert scheduler_only.isdisjoint(CONSUMER_FILES["evolution"])
+    assert not any(key in evolution["environment"] for key in scheduler_only)
+    values = issue_environment(configured(), now=NOW)
+    claims = verify(values["AUTO_CONSUMER_CAPITAL_TOKEN"])
+    assert claims["sub"] == "runtime-manager"  # unchanged existing Capital reader identity
+    assert claims["roles"] == ["capital-reader"]
+    assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
+    assert claims["iss"] == "isolated-issuer" and claims["aud"] == "isolated-audience"

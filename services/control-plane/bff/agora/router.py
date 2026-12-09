@@ -11,8 +11,9 @@ Route ownership per capability_manifest.json (frozen AG-XR-001):
 from __future__ import annotations
 
 import json
+import logging
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Response
 from ..models import CommandResponse, DecisionJournalEntryDTO
@@ -55,6 +56,10 @@ from .candidate_decisions.adapters import (
 from .candidate_decisions.router import create_candidate_decision_router
 from .candidate_decisions.service import CandidateDecisionService
 from .candidate_decisions.store import CandidateDecisionStore
+from .trading_data.factor_providers import (
+    GovernedFactorDatasetProvider,
+    GovernedFactorRuleProvider,
+)
 from .trading_data.router import create_trading_data_router
 from .decision_projection.router import create_decision_projection_router
 from .operational_readiness import (
@@ -111,6 +116,24 @@ def _default_decision_lock_owner() -> Optional[Any]:
 _UNSET_DECISION_LOCK_OWNER = object()
 
 
+def make_fail_closed_entitlement_fn(
+    provider: Optional[Callable[[str, str], Any]],
+) -> Callable[[str, str], Set[str]]:
+    """Library data-source entitlement: no provider, None, or any provider error => empty allowlist (deny)."""
+
+    def entitlement_fn(tenant_id: str, user_id: str) -> Set[str]:
+        if provider is None:
+            return set()
+        try:
+            allowed = provider(tenant_id, user_id)
+        except Exception:
+            logging.getLogger(__name__).exception("library entitlement provider failed; denying")
+            return set()
+        return set(allowed) if allowed is not None else set()
+
+    return entitlement_fn
+
+
 def create_agora_router(
     *,
     extract_identity: Callable[..., Any],
@@ -147,6 +170,10 @@ def create_agora_router(
     journal_write_owner: Optional[Any] = None,
     get_journal_write_owner: Optional[Callable[[], Any]] = None,
     dataset_store: Optional[Any] = None,
+    library_entitlement_provider: Optional[Callable[[str, str], Any]] = None,
+    factor_rule_lookup: Optional[Callable[..., Any]] = None,
+    factor_dataset_reader: Optional[Callable[..., Any]] = None,
+    factor_entitlement_check: Optional[Callable[..., bool]] = None,
 ) -> APIRouter:
     """Return the Agora top-level APIRouter.
 
@@ -397,8 +424,11 @@ def create_agora_router(
         resolved_decision_lock_owner = decision_lock_owner()
     else:
         resolved_decision_lock_owner = decision_lock_owner
+    library_entitlement_fn = make_fail_closed_entitlement_fn(library_entitlement_provider)
+
     router.include_router(create_trading_room_router(
         **_kw,
+        library_entitlement_fn=library_entitlement_fn,
         require_write_role=require_write_role,
         trading_room_store=trading_room_store,
         workshop_store=workshop_store,
@@ -443,8 +473,20 @@ def create_agora_router(
         list_approval_decisions=lambda: get_read_store().list_approval_decisions(),
         store=proposal_store,
     ))
-    router.include_router(create_trading_data_router(**_kw))
-    router.include_router(create_decision_projection_router(**_kw, require_write_role=require_write_role))
+    router.include_router(create_trading_data_router(
+        **_kw,
+        trading_room_store=trading_room_store,
+        research_store=router.research_store,
+        # Governed live Factor providers; fail-closed (unavailable) unless all are wired.
+        factor_rule_provider=(
+            GovernedFactorRuleProvider(factor_rule_lookup) if factor_rule_lookup else None
+        ),
+        factor_dataset_provider=(
+            GovernedFactorDatasetProvider(factor_dataset_reader, factor_entitlement_check)
+            if factor_dataset_reader and factor_entitlement_check else None
+        ),
+    ))
+    router.include_router(create_decision_projection_router(**_kw, require_write_role=require_write_role, trading_room_store=trading_room_store))
     router.include_router(create_operational_readiness_router(
         **_kw,
         get_read_store=get_read_store,

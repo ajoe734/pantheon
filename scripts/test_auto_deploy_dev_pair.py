@@ -1,5 +1,6 @@
 from copy import deepcopy
 import ast
+import base64
 import fnmatch
 from functools import lru_cache
 from hashlib import sha256
@@ -7,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -24,6 +26,37 @@ from scripts.auto_deploy_dev_pair import (
 )
 
 B, F, OLD = "b" * 40, "f" * 40, "0" * 40
+DEFAULT_LEASE_PIN = "09955f592202d0896ccc982fd76862184ee16859"
+
+
+def _workflow_with_pins(*pins):
+    blocks = []
+    for idx, pin in enumerate(pins, 1):
+        blocks.append(
+            f"  job_{idx}:\n"
+            f"    steps:\n"
+            f"      - name: Checkout pinned lease controller\n"
+            f"        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5\n"
+            f"        with:\n"
+            f"          repository: ajoe734/pantheon\n"
+            f"          ref: {pin}\n"
+            f"          path: .lease-controller\n"
+        )
+    return "name: Nonprod Deploy\njobs:\n" + "\n".join(blocks)
+
+
+def _compensate_with_pin(pin):
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'PINNED_LEASE_CONTROLLER_SHA="{pin}"\n'
+    )
+
+
+def _contents_payload(text):
+    raw = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    wrapped = "\n".join(raw[i:i + 60] for i in range(0, len(raw), 60)) + "\n"
+    return {"type": "file", "encoding": "base64", "content": wrapped}
 
 
 class Client:
@@ -42,6 +75,18 @@ class Client:
         # dev push runs of pantheon-integration-gate.yml: (run_id, sha, status, conclusion)
         self.gate = []
         self.gate_reads = 0
+        # CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202: per-run Branch CI jobs and check-run
+        # annotations for reader-audit verification. Unspecified Branch CI run ids default to
+        # a matched Smoke acceptance job with empty annotations so existing tests keep their
+        # contract; tests may override with explicit payloads or Exceptions.
+        self.ci_jobs = {}
+        self.annotations = {}
+        # DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208: GitHub contents responses for lease
+        # controller pin checks. Unspecified (path, ref) entries default to matching pins so
+        # existing tests retain their contract; tests may override with text, dicts, or Exceptions.
+        self.contents = {}
+        self.contents_reads = []
+        self.default_lease_pin = DEFAULT_LEASE_PIN
 
     def get_ref(self, ref):
         self.reads += 1
@@ -49,13 +94,58 @@ class Client:
 
     def request(self, method, path):
         query = parse_qs(urlparse(path).query)
+        if "/contents/" in path:
+            parsed = urlparse(path)
+            file_path = parsed.path.split("/contents/", 1)[1]
+            ref = query.get("ref", [None])[0]
+            self.contents_reads.append((file_path, ref))
+            if (file_path, ref) in self.contents:
+                entry = self.contents[(file_path, ref)]
+            elif file_path in self.contents:
+                entry = self.contents[file_path]
+            elif file_path == ".github/workflows/nonprod-deploy.yml":
+                entry = _workflow_with_pins(self.default_lease_pin, self.default_lease_pin, self.default_lease_pin)
+            elif file_path == "scripts/compensate_cross_repo_release.sh":
+                entry = _compensate_with_pin(self.default_lease_pin)
+            else:
+                raise ControllerError(f"404 not found: {file_path}@{ref}")
+            if isinstance(entry, Exception):
+                raise entry
+            if isinstance(entry, dict):
+                return entry
+            return _contents_payload(entry)
         if "/compare/" in path:
             comparison = self.comparisons.get(path.rsplit("/", 1)[-1], {})
             if isinstance(comparison, Exception):
                 raise comparison
             return comparison
+        if "/check-runs/" in path and "/annotations" in path:
+            job_id = int(urlparse(path).path.split("/")[-2])
+            payload = self.annotations.get(job_id, [])
+            if isinstance(payload, Exception):
+                raise payload
+            return payload
         if "/jobs" in path:
             run_id = int(urlparse(path).path.split("/")[-2])
+            if run_id in self.ci_jobs:
+                payload = self.ci_jobs[run_id]
+                if isinstance(payload, Exception):
+                    raise payload
+                return payload
+            ci_run_shas = {1: self.sha, **{rid: sha for rid, sha, _ in self.extra_ci}}
+            deploy_ids = {run["id"] for run in self.deploys}
+            if run_id in ci_run_shas and run_id not in deploy_ids and run_id not in self.failed_steps:
+                return {"total_count": 1, "jobs": [{
+                    "id": 1000 + run_id,
+                    "run_id": run_id,
+                    "head_sha": ci_run_shas[run_id],
+                    "head_branch": "dev",
+                    "name": "Smoke acceptance",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [{"name": "Build-input reader inventory guard",
+                               "status": "completed", "conclusion": "success"}],
+                }]}
             step = self.failed_steps.get(run_id, "Deploy dev VM stack under lease")
             return {"jobs": [{"name": "Deploy dev under shared environment lease",
                 "steps": [{"name": step, "conclusion": "failure"}]}]}
@@ -198,7 +288,7 @@ def test_correlation_refuses_preexisting_or_other_pair_runs():
     backend.deploys = [{**deploy_run(10, "success", OLD, F), "status": "queued"}]
     other = backend.request
     backend.request = lambda m, path: ({"workflow_runs": backend.deploys}
-        if "nonprod-deploy" in path and "status" not in path else other(m, path))
+        if "/actions/workflows/" in path and "nonprod-deploy" in path and "status" not in path else other(m, path))
     backend.dispatch = lambda *a, **k: backend.dispatches.append(a)
     with pytest.raises(ControllerError, match="could not be correlated"):
         run(apply=True)
@@ -574,21 +664,256 @@ def _guard_source_paths(root):
             yield path
 
 
+_BLOCK_ITEMS = (ast.stmt, ast.excepthandler, ast.match_case)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _is_block(item):
+    return isinstance(item, _BLOCK_ITEMS)
+
+
+def _header_nodes(node):
+    """Child nodes of a statement that are not nested blocks: a ``for``/``if``/``with``/``def``
+    contributes its header only, a simple statement contributes everything."""
+    return [item for _, value in ast.iter_fields(node)
+            for item in (value if isinstance(value, list) else [value])
+            if isinstance(item, ast.AST) and not _is_block(item)]
+
+
+def _header_dump(node):
+    parts = [type(node).__name__]
+    for name, value in ast.iter_fields(node):
+        items = value if isinstance(value, list) else [value]
+        if any(_is_block(i) for i in items):
+            continue
+        parts.append(name + "=" + ",".join(
+            ast.dump(i, include_attributes=False) if isinstance(i, ast.AST) else repr(i) for i in items))
+    return ";".join(parts)
+
+
+def _uses(nodes):
+    """Free names read and ``self.attr`` reads in the given nodes. Names bound by a comprehension
+    target or lambda parameter are local to it and are not dependencies of the enclosing scope; the
+    outermost iterable and lambda defaults are evaluated outside and stay dependencies."""
+    names = set()
+
+    def targets(node):
+        return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+
+    def walk(n, bound):
+        if isinstance(n, ast.Name):
+            if isinstance(n.ctx, ast.Load) and n.id not in bound:
+                names.add(n.id)
+            return
+        if (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)
+                and isinstance(n.value, ast.Name) and n.value.id == "self" and "self" not in bound):
+            names.add("self." + n.attr)
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            inner = set(bound)
+            for index, gen in enumerate(n.generators):
+                walk(gen.iter, bound if index == 0 else inner)
+                inner |= targets(gen.target)
+                for cond in gen.ifs:
+                    walk(cond, inner)
+            for part in ([n.key, n.value] if isinstance(n, ast.DictComp) else [n.elt]):
+                walk(part, inner)
+            return
+        if isinstance(n, ast.Lambda):
+            a = n.args
+            params = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [y for y in (a.vararg, a.kwarg) if y]}
+            for default in [*a.defaults, *(d for d in a.kw_defaults if d is not None)]:
+                walk(default, bound)
+            walk(n.body, set(bound) | params)
+            return
+        for child in ast.iter_child_nodes(n):
+            walk(child, bound)
+
+    for top in nodes:
+        walk(top, frozenset())
+    return names
+
+
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)
+
+
+def _stores(node):
+    """Names bound in the enclosing scope by ``node``: comprehension and lambda targets are lexically
+    scoped to the comprehension and do not bind here (a walrus inside one does)."""
+    if isinstance(node, _COMPREHENSIONS):
+        for n in ast.walk(node):
+            if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+                yield n.target.id
+        return
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+        yield node.id
+    for child in ast.iter_child_nodes(node):
+        yield from _stores(child)
+
+
+def _arm_guards(node, parents):
+    """Control-flow edges from the enclosing scope down to ``node``: for every enclosing block
+    statement/handler/case its header plus the arm (body/orelse/handlers/finalbody/...) taken."""
+    chain = []
+    while node in parents:
+        parent = parents[node]
+        if isinstance(parent, _SCOPES) or isinstance(parent, ast.Module):
+            break
+        if _is_block(node) and _is_block(parent):
+            arm = next(f for f, v in ast.iter_fields(parent)
+                       if node is v or (isinstance(v, list) and any(node is i for i in v)))
+            chain.append((_header_dump(parent) + "@" + arm, _uses(_header_nodes(parent))))
+        node = parent
+    return tuple(reversed(chain))
+
+
+def _pos(node):
+    """Source order of a node: line and column, so statements sharing a line keep their order."""
+    return (node.lineno, node.col_offset)
+
+
+def _scope_definitions(scope, parents):
+    """name -> [(definition text, names it uses)] for every binding made directly in this scope:
+    parameters, assignment/for/with/walrus targets, imports (the alias binding the name only) and,
+    for a class, ``self.attr = ...`` stores in its methods."""
+    definitions = {}
+
+    def add(name, text, used, line=(0, 0), guards=(), outer=0, via=None):
+        # Control dependencies: the headers of enclosing if/for/while/with/try statements.
+        text = "\n".join([*(g[0] for g in guards), text])
+        used = set(used).union(*(g[1] for g in guards)) if guards else used
+        definitions.setdefault(name, []).append((line, text, used, outer, via))
+
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        args = scope.args
+        positional = args.posonlyargs + args.args
+        defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+        pairs = list(zip(positional, defaults)) + list(zip(args.kwonlyargs, args.kw_defaults))
+        pairs += [(a, None) for a in (args.vararg, args.kwarg) if a]
+        for arg, default in pairs:
+            parts = [n for n in (arg.annotation, default) if n is not None]
+            add(arg.arg, "param " + arg.arg + ":" + ",".join(ast.dump(n) for n in parts), _uses(parts), _pos(scope), outer=1)
+
+    def visit(node):
+        for child in ast.iter_child_nodes(node):
+            guards = _arm_guards(child, parents) if isinstance(child, ast.stmt) else ()
+            if isinstance(child, _SCOPES):
+                if isinstance(scope, ast.ClassDef):
+                    # Methods of the class assign self.attr; everything else is its own scope.
+                    for n in ast.walk(child):
+                        if isinstance(n, ast.stmt):
+                            for top in _header_nodes(n):
+                                for t in ast.walk(top):
+                                    if (isinstance(t, ast.Attribute) and isinstance(t.ctx, ast.Store)
+                                            and isinstance(t.value, ast.Name) and t.value.id == "self"):
+                                        add("self." + t.attr, _header_dump(n), _uses(_header_nodes(n)), _pos(n), outer=1, via=child)
+                continue
+            if isinstance(child, ast.stmt):
+                if isinstance(child, (ast.Import, ast.ImportFrom)):
+                    for alias in child.names:
+                        add(alias.asname or alias.name.split(".")[0],
+                            f"import {'.' * getattr(child, 'level', 0)}{getattr(child, 'module', None) or ''}"
+                            f":{alias.name} as {alias.asname}", set(), _pos(child), guards)
+                else:
+                    text, header = _header_dump(child), _header_nodes(child)
+                    stored = {name for top in header for name in _stores(top)}
+                    for name in stored:
+                        add(name, text, _uses(header), _pos(child), guards)
+                visit(child)
+            else:
+                visit(child)
+
+    visit(scope)
+    return definitions
+
+
+def _fingerprinter(tree, parents):
+    """fingerprint(node): the statement containing ``node`` plus the definitions of the names it
+    uses, closed over the names those definitions use. Names resolve innermost scope first
+    (function, enclosing functions/class, module); ``self.attr`` reads resolve to the
+    ``self.attr = ...`` stores in the enclosing class. Other statements of the function or
+    module, the rest of the file and line numbers are not part of the fingerprint."""
+    cache, definitions = {}, {}
+
+    def defs_of(scope):
+        if scope not in definitions:
+            definitions[scope] = _scope_definitions(scope, parents)
+        return definitions[scope]
+
+    def fingerprint(node):
+        statement = node
+        while statement in parents and not (isinstance(statement, _BLOCK_ITEMS)):
+            statement = parents[statement]
+        if statement in cache:
+            return cache[statement]
+        scopes, up = [], statement
+        while up in parents:
+            up = parents[up]
+            if isinstance(up, _SCOPES):
+                scopes.append(up)
+        scopes.append(tree)
+        texts, seen = set(), set()
+        queue = [(name, tuple(scopes), 0, _pos(statement)) for name in _uses(_header_nodes(statement))]
+        while queue:
+            name, chain, start, ref = queue.pop()
+            if (name, chain, start, ref) in seen:
+                continue
+            seen.add((name, chain, start, ref))
+            for index in range(start, len(chain)):
+                if index > start and isinstance(chain[index], ast.ClassDef) and not name.startswith("self."):
+                    continue  # class locals are not visible to nested function bodies
+                found = defs_of(chain[index]).get(name)
+                if found:
+                    for line, text, used, outer, via in found:
+                        # Same-scope definitions are tagged with their position relative to the reader.
+                        place = ("before " if line < ref else "after ") if index == 0 and line != (0, 0) else ""
+                        texts.add((chain[index].lineno if index < len(chain) - 1 else 0, line, place + text))
+                        if via is not None:
+                            # self.attr store: its right-hand names resolve in the defining method.
+                            sub = (via,) + chain[index:]
+                            queue.extend((n, sub, 0, line) for n in used)
+                        else:
+                            queue.extend((n, chain, min(index + outer, len(chain) - 1), ref) for n in used)
+                    break
+        own = "\n".join(g[0] for g in _arm_guards(statement, parents))
+        payload = own + "\n" + _header_dump(statement) + "\n--\n" + "\n".join(t[2] for t in sorted(texts, key=lambda t: (t[0], t[1], t[2])))
+        cache[statement] = sha256(payload.encode()).hexdigest()
+        return cache[statement]
+
+    return fingerprint
+
+
+def _line_fingerprint(text, lines, at):
+    """Configuration/shell site: the line plus the assignments of the variables it expands."""
+    pending, seen, picked = set(re.findall(r"\$\{?(\w+)", text)), set(), {}
+    while pending:
+        v = pending.pop()
+        seen.add(v)
+        for number, l in enumerate(lines):
+            if not l.lstrip().startswith("#") and re.match(rf"\s*(?:export\s+)?{re.escape(v)}\s*[=:]", l):
+                picked[number] = ("before " if number < at else "after ") + l.strip()
+                pending |= set(re.findall(r"\$\{?(\w+)", l)) - seen
+    definitions = [picked[n] for n in sorted(picked)]  # source order is part of the fingerprint
+    return sha256("\n".join([text.strip(), "--", *definitions]).encode()).hexdigest()
+
+
 def _reader_sites(path, source):
     """Find imports, candidate path expressions and *all* directory enumeration sites.
 
-    Unknown sites fail the guard. Reviewed non-readers and walks over external data
-    carry a scope fingerprint: changing the function or module path bindings requires
-    re-auditing it, including when an unchanged glob now points at a different root.
+    Unknown sites fail the guard. Every site carries a fingerprint of the statement that
+    contains it plus the definitions of the names that statement uses (assignments,
+    parameters and imports in the same function or module): retargeting the site, including
+    when an unchanged glob now points at a different root, requires re-auditing it, while an
+    unrelated edit in the same function or module does not.
     """
     if not path.endswith(".py"):
-        signature = sha256(source.encode()).hexdigest()
-        for line, text in enumerate(source.splitlines(), 1):
+        lines = source.splitlines()
+        for line, text in enumerate(lines, 1):
             if text.lstrip().startswith("#"):
                 continue
             if _CANDIDATE_REF.search(text) or re.search(r"\bfind\s+[^\n]*-(?:name|type)|\b(?:rglob|glob|walk|iterdir|listdir|scandir)\(", text):
                 yield {"file": path, "line": line, "kind": "configuration_or_shell",
-                       "expression": text.strip(), "scope_sha256": signature}
+                       "expression": text.strip(),
+                       "fingerprint": _line_fingerprint(text, lines, line - 1)}
         return
     tree = ast.parse(source, filename=path)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -600,19 +925,11 @@ def _reader_sites(path, source):
         alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "pathlib"
         for alias in node.names if alias.asname
     }
-    bindings = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign, ast.Import, ast.ImportFrom))]
-    binding_signature = "\n".join(ast.dump(n, include_attributes=False) for n in bindings)
-    signatures = {}
+    fingerprint = _fingerprinter(tree, parents)
 
     def site(node, kind, expression):
-        scope = node
-        while scope in parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            scope = parents[scope]
-        if scope not in signatures:
-            signature = ast.dump(scope, include_attributes=False) + "\n" + binding_signature
-            signatures[scope] = sha256(signature.encode()).hexdigest()
         return {"file": path, "line": node.lineno, "kind": kind,
-                "expression": expression, "scope_sha256": signatures[scope]}
+                "expression": expression, "fingerprint": fingerprint(node)}
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -683,12 +1000,13 @@ def _inventory_candidates(root):
 
 
 def _reader_site_key(site):
-    return tuple(site[k] for k in ("file", "kind", "expression", "scope_sha256"))
+    return tuple(site[k] for k in ("file", "kind", "expression", "fingerprint"))
 
 
 def _reader_audit_digest(sites):
-    # Hash the same scope-bound keys previously stored in the full hit list.
-    # Line shifts/order do not change authority; additions/removals/scope edits do.
+    # Legacy compact format (one count and one digest over every non-reader), still accepted by
+    # _reader_guard_errors when an inventory carries "non_reader_audit". The committed inventory
+    # stores one "non_reader_sites" row per site instead, so concurrent edits do not collide.
     keys = sorted(_reader_site_key(site) for site in sites)
     payload = json.dumps(keys, separators=(",", ":"), ensure_ascii=True).encode()
     return {"count": len(keys), "sha256": sha256(payload).hexdigest()}
@@ -697,12 +1015,16 @@ def _reader_audit_digest(sites):
 def _reader_guard_errors(sites, inventory, candidates):
     audited = {_reader_site_key(r): r
                for r in inventory["directory_walks_and_references"]}
+    # One reviewed non-reader row per site: a new or retargeted site has no row and is reported
+    # below as unaudited. A row whose site no longer exists is inert and never an error, so
+    # removing or moving code needs no inventory edit.
+    audited.update((_reader_site_key(r), r) for r in inventory.get("non_reader_sites", []))
     remaining = [s for s in sites if _reader_site_key(s) not in audited and not (
         s["file"] == "scripts/auto_deploy_dev_pair.py" and s["kind"] == "path_reference")]
     errors = []
     # Only the exact previously reviewed set may bypass candidate coverage.
     # Never accept a changed set or treat its new members as reviewed non-readers.
-    if _reader_audit_digest(remaining) == inventory.get("non_reader_audit"):
+    if "non_reader_audit" in inventory and _reader_audit_digest(remaining) == inventory["non_reader_audit"]:
         audited.update((_reader_site_key(s), {"disposition": "audited_non_reader"}) for s in remaining)
     elif "non_reader_audit" in inventory:
         errors.append("reviewed non-reader set changed; rerun and review the inventory audit")
@@ -755,13 +1077,15 @@ def test_repository_readers_are_covered_by_build_input_inventory():
     assert not errors, "Update reader inventory and explicit retained inputs:\n" + "\n".join(errors)
 
 
-# CI-READER-GUARD-ON-SCANNED-CHANGES-20261201: the guard scans every non-test source
-# file, so its trigger must not be narrower than its input.
+# CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202: the guard scans every non-test source
+# file and runs unconditionally on every pull request to dev and every dev push,
+# advisory (continue-on-error: true) on every event while still writing its error
+# annotation and step summary when the audit does not match.
 BRANCH_CI = ".github/workflows/branch-ci.yml"
 READER_GUARD_NODE = (
     "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory"
 )
-READER_GUARD_CONTINUE_ON_ERROR = "${{ github.event_name == 'push' }}"
+READER_GUARD_CONTINUE_ON_ERROR = True
 _SKIP_SIGNALS = ("steps.boundary", "delivery_touched", "product_touched", "tooling_only",
                  "development_tooling_touched", "component_boundary", "git diff", "exit 0",
                  "docs_only", "--name-only")
@@ -777,7 +1101,7 @@ def _runs_reader_guard(step):
 
 
 def _reader_guard_placement_errors(workflow):
-    """Errors unless the guard runs, blocking, in a required job on every pull request to dev."""
+    """Errors unless the guard runs, advisory, in Smoke acceptance on every PR to dev and every dev push."""
     errors = []
     triggers = workflow.get("on", workflow.get(True)) or {}
     pull_request = triggers.get("pull_request") if isinstance(triggers, dict) else None
@@ -785,6 +1109,11 @@ def _reader_guard_placement_errors(workflow):
         errors.append("workflow does not run on pull requests to dev")
     elif set(pull_request) - {"branches"}:
         errors.append(f"pull_request trigger is narrowed by {sorted(set(pull_request) - {'branches'})}")
+    push = triggers.get("push") if isinstance(triggers, dict) else None
+    if not isinstance(push, dict) or "dev" not in (push.get("branches") or []):
+        errors.append("workflow does not run on push to dev")
+    elif set(push) - {"branches"}:
+        errors.append(f"push trigger is narrowed by {sorted(set(push) - {'branches'})}")
     jobs = workflow.get("jobs") or {}
     placed = [(job_id, step) for job_id, job in jobs.items()
               for step in job.get("steps") or [] if _runs_reader_guard(step)]
@@ -796,15 +1125,16 @@ def _reader_guard_placement_errors(workflow):
         errors.append(f"reader guard moved to job {job_id!r}, not the required Smoke acceptance job")
     if "if" in step:
         errors.append(f"reader guard step has a condition: {step['if']}")
-    # Blocking on pull requests, never failing a push: the dev pair selector reads the run
-    # conclusion of dev push Branch CI runs (auto_deploy_dev_pair.ci_passed/_green).
-    if step.get("continue-on-error") != READER_GUARD_CONTINUE_ON_ERROR:
-        errors.append(f"reader guard must be blocking on pull requests and non-failing on push: "
+    # Advisory on every event (pull_request and push): never changes the job or run
+    # conclusion; writes ::error annotation and step summary, and the dev pair selector
+    # reads the Smoke acceptance check-run annotations to fail open when the audit fails.
+    if step.get("continue-on-error") is not READER_GUARD_CONTINUE_ON_ERROR:
+        errors.append(f"reader guard must be advisory on every event (pull_request and push): "
                       f"continue-on-error={step.get('continue-on-error')!r}")
     text = json.dumps({"run": step.get("run"), "env": step.get("env"), "with": step.get("with")})
     errors += [f"reader guard step reads {signal!r}" for signal in _SKIP_SIGNALS if signal in text]
     pending, seen = [job_id], set()
-    while pending:  # the job and every job it needs must start on every pull request
+    while pending:  # the job and every job it needs must start on every pull request and dev push
         current = pending.pop()
         if current in seen:
             continue
@@ -823,6 +1153,10 @@ def test_reader_guard_runs_unconditionally_on_every_pull_request():
     workflow = _load_branch_ci()
     assert _reader_guard_placement_errors(workflow) == []
     step = next(s for s in workflow["jobs"]["smoke"]["steps"] if _runs_reader_guard(s))
+    assert step.get("continue-on-error") is True
+    assert "::error title=Build-input reader inventory guard::" in step["run"]
+    assert "$GITHUB_STEP_SUMMARY" in step["run"]
+    assert 'exit "$status"' in step["run"]
     for node in ("test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
                  "test_reader_guard_runs_unconditionally_on_every_pull_request"):
         assert f"scripts/test_auto_deploy_dev_pair.py::{node}" in step["run"]
@@ -849,7 +1183,8 @@ def _guard(w):
     lambda w: _guard(w).update({"if": "steps.boundary.outputs.product_touched == 'true'"}),
     lambda w: _guard(w).update({"if": "github.event_name == 'push'"}),
     lambda w: _guard(w).update({"if": "${{ !cancelled() && needs.docs-only.outputs.docs_only != 'true' }}"}),
-    lambda w: _guard(w).update({"continue-on-error": True}),
+    lambda w: _guard(w).update({"continue-on-error": "${{ github.event_name == 'push' }}"}),
+    lambda w: _guard(w).update({"continue-on-error": False}),
     lambda w: _guard(w).pop("continue-on-error"),
     lambda w: _guard(w).update({"continue-on-error": "${{ github.event_name == 'pull_request' }}"}),
     lambda w: _guard(w).update({"run": "if [[ \"${{ steps.boundary.outputs.delivery_touched }}\" != true ]]; then exit 0; fi\n"
@@ -861,11 +1196,17 @@ def _guard(w):
     lambda w: w.get("on", w.get(True))["pull_request"].update({"paths": ["services/**"]}),
     lambda w: w.get("on", w.get(True))["pull_request"].update({"paths-ignore": ["docs/**"]}),
     lambda w: w.get("on", w.get(True))["pull_request"].update({"branches": ["master"]}),
+    lambda w: w.get("on", w.get(True))["push"].update({"paths": ["services/**"]}),
+    lambda w: w.get("on", w.get(True))["push"].update({"paths-ignore": ["docs/**"]}),
+    lambda w: w.get("on", w.get(True))["push"].update({"branches": ["master"]}),
     _move_guard_to_misc,
     lambda w: w["jobs"]["smoke"]["steps"].remove(_guard(w)),
 ], ids=["delivery_touched", "product_touched", "event_condition", "docs_only_step",
-        "never_blocks", "blocks_dev_push", "blocks_only_on_push", "shell_boundary_skip", "shell_path_skip", "docs_only_job", "needed_job_condition",
-        "pr_paths", "pr_paths_ignore", "pr_not_dev", "moved_to_other_job", "removed"])
+        "blocks_pull_requests", "explicit_false", "blocks_all_events", "blocks_only_on_push",
+        "shell_boundary_skip", "shell_path_skip", "docs_only_job", "needed_job_condition",
+        "pr_paths", "pr_paths_ignore", "pr_not_dev",
+        "push_paths", "push_paths_ignore", "push_not_dev",
+        "moved_to_other_job", "removed"])
 def test_reader_guard_placement_check_rejects_narrowed_trigger(mutate):
     workflow = _load_branch_ci()
     mutate(workflow)
@@ -887,7 +1228,10 @@ def _scope_edit(source, line):
 
 def test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201():
     """Replay of 2026-12-01 (#8157/#8158/#8161): enclosing-scope edits outside every delivery
-    path changed audited scope_sha256 values; the guard only ran on delivery diffs."""
+    path used to change the audited whole-function/module hash. Now such an edit leaves every
+    site fingerprint alone, while retargeting the site's own names still changes it.
+    (CI-READER-AUDIT-SITE-FINGERPRINT-20261202: the two ``replay(...)`` assertions that used to
+    expect an error for an unrelated scope edit now expect none; the retarget cases are added.)"""
     from scripts.component_boundary import classify_paths, load_manifest
 
     root = Path(__file__).resolve().parents[1]
@@ -897,15 +1241,16 @@ def test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201():
     capacity = "services/trade_journey/lifecycle_projector_capacity.py"
     managed_runs = "docs/deployment/evidence/lifecycle-projector/LIFECYCLE-PROJ-CAPACITY-001/managed-runs"
     status = "scripts/ai_status.py"
-    # The real audited rows: a retained_reader row and an ai_status.py site in non_reader_audit.
+    # The real audited rows: a retained_reader row and an ai_status.py non-reader site row.
     retained = [r for r in inventory["directory_walks_and_references"]
                 if r["file"] == capacity and r["expression"] == managed_runs]
     assert [(r["kind"], r["disposition"]) for r in retained] == [("path_reference", "retained_reader")]
+    assert all("line" not in r for r in inventory["directory_walks_and_references"] + inventory["non_reader_sites"])
     reader = next(s for s in live if _reader_site_key(s) == _reader_site_key(retained[0]))
-    audited = {_reader_site_key(r) for r in inventory["directory_walks_and_references"]}
     walk = next(s for s in live if s["file"] == status and s["kind"] == "walk"
                 and s["expression"] == "os.walk(directory)")
-    assert _reader_site_key(walk) not in audited  # covered only by the compact non_reader_audit
+    assert _reader_site_key(walk) in {_reader_site_key(r) for r in inventory["non_reader_sites"]}
+    assert "non_reader_audit" not in inventory
 
     # Selection: the diff touches no delivery path, and the guard step has no condition.
     classification = classify_paths(load_manifest(), [capacity, status])
@@ -914,18 +1259,284 @@ def test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201():
 
     def replay(*edits):
         sites = list(live)
-        for site in edits:
-            edited = _scope_edit((root / site["file"]).read_text(), site["line"])
+        for site, edit in edits:
+            edited = edit((root / site["file"]).read_text(), site["line"])
             sites = [s for s in sites if s["file"] != site["file"]] + list(_reader_sites(site["file"], edited))
         return _reader_guard_errors(sites, inventory, candidates)
 
+    def retarget_walk(source, line):  # the walked directory is now a repository tree
+        lines = source.splitlines(keepends=True)
+        lines.insert(line - 1, " " * (len(lines[line - 1]) - len(lines[line - 1].lstrip())) + "directory = Path('services')\n")
+        return "".join(lines)
+
+    def retarget_root(source, line):  # Path now resolves to another class
+        assert source.count("from pathlib import Path\n") == 1
+        return source.replace("from pathlib import Path\n", "from pathlib import PurePosixPath as Path\n")
+
     assert replay() == []
-    capacity_errors = replay(reader)
-    assert f"unaudited reader or changed reader scope: {capacity}:{retained[0]['line']}: {managed_runs}" in capacity_errors
-    assert replay(walk)[0] == "reviewed non-reader set changed; rerun and review the inventory audit"
-    both = replay(reader, walk)
-    assert "reviewed non-reader set changed; rerun and review the inventory audit" in both
+    assert replay((reader, _scope_edit), (walk, _scope_edit)) == []
+    assert any(e.startswith(f"unaudited reader or changed reader scope: {status}:")
+               for e in replay((walk, retarget_walk)))
+    assert any(e.startswith(f"unaudited reader or changed reader scope: {capacity}:")
+               for e in replay((reader, retarget_root)))
+    both = replay((reader, retarget_root), (walk, retarget_walk))
     assert any(e.startswith(f"unaudited reader or changed reader scope: {capacity}:") for e in both)
+    assert any(e.startswith(f"unaudited reader or changed reader scope: {status}:") for e in both)
+
+
+def _git_source(rev, path):
+    shown = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=Path(__file__).resolve().parents[1],
+                           capture_output=True, text=True)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+# Real 2026-12-01 merges that changed the audit under whole-scope hashing. Each edit left every
+# audited site's own statement and the definitions it uses alone, so no fingerprint changes.
+REPLAYED_MERGES = [
+    ("#8158", "8d01aaeb3", ["services/trade_journey/lifecycle_projector_capacity.py"]),
+    ("#8161", "2de60b769", ["services/control-plane/bff/personas/service.py"]),
+    ("#8157", "e2ea916a1", [".orchestrator/supervisor.py", "scripts/ai_status.py"]),
+    ("#8184", "6a7c1b22b", ["deploy/collector/collector_stack/bundle.py", "deploy/collector/collector_stack/pollers.py"]),
+    ("#8169 BFF-RISK-RUNTIME-CAPABILITY", "efd3bd5ee", ["services/control-plane/bff/personas/service.py"]),
+]
+
+
+@pytest.mark.parametrize("name,merge,files", REPLAYED_MERGES, ids=[m[0] for m in REPLAYED_MERGES])
+def test_real_20261201_merges_no_longer_change_site_fingerprints(name, merge, files):
+    before = [_git_source(merge + "^1", f) for f in files]
+    after = [_git_source(merge, f) for f in files]
+    if None in before + after:
+        pytest.skip(f"{merge} is not in this checkout's history")
+    assert before != after
+    for path, old, new in zip(files, before, after):
+        old_keys, new_keys = _site_keys_in_fresh_process(path, old), _site_keys_in_fresh_process(path, new)
+        assert old_keys, "the file carries audited sites"
+        assert new_keys - old_keys == set(), f"{name} added or retargeted a site in {path}"
+
+
+# Parsing an 800 KB module peaks at tens of MiB. Done in this pytest process the high-water
+# mark is inherited by every later forked child and breaks the memory bound that
+# test_dev_release_artifacts measures through resource.RUSAGE_CHILDREN, so each parse runs in
+# its own short-lived interpreter.
+_SITE_KEYS_CHILD = (
+    "import importlib.util, json, sys\n"
+    "spec = importlib.util.spec_from_file_location('_site_keys_child', sys.argv[1])\n"
+    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+    "src = sys.stdin.read()\n"
+    "print(json.dumps(sorted(m._reader_site_key(x) for x in m._reader_sites(sys.argv[2], src))))\n"
+)
+
+
+def _site_keys_in_fresh_process(path, source):
+    done = subprocess.run([sys.executable, "-c", _SITE_KEYS_CHILD, str(Path(__file__).resolve()), path],
+                          input=source, capture_output=True, text=True, check=True)
+    return {tuple(k) for k in json.loads(done.stdout.strip().splitlines()[-1])}
+
+
+def test_site_fingerprint_binds_statement_and_names_it_uses_only():
+    base = (
+        "from pathlib import Path\nimport os\nOTHER = Path('/srv')\n\n"
+        "def read(label, root: Path):\n    unrelated = 1\n    base = root / 'data'\n"
+        "    return [p for p in base.rglob('*.py')]\n\n"
+        "def elsewhere():\n    return 1\n"
+    )
+    def prints(source):
+        return {(s["expression"], s["fingerprint"]) for s in _reader_sites("services/example/runtime.py", source)}
+    reference = prints(base)
+    assert len(reference) == 1
+    # Unrelated edits: another statement in the function, another function, another module binding,
+    # line shifts and an unused import.
+    for unrelated in (
+        base.replace("unrelated = 1", "unrelated = 2\n    extra = []"),
+        base.replace("return 1", "return 2"),
+        base.replace("OTHER = Path('/srv')", "OTHER = Path('/opt')"),
+        "# header\n\n" + base,
+        base.replace("import os\n", "import os\nimport sys\n"),
+    ):
+        assert prints(unrelated) == reference
+    # Retargets: the root, the parameter's meaning, the import the walk's names come from.
+    for retargeted in (
+        base.replace("root / 'data'", "root / 'services'"),
+        base.replace("root: Path", "root: Path = Path('services')"),
+        base.replace("from pathlib import Path", "from pathlib import PurePath as Path"),
+        base.replace("rglob('*.py')", "rglob('*')"),
+    ):
+        assert prints(retargeted) != reference
+    # Module-level site: bound to its own names, not the whole module.
+    module = "from pathlib import Path\nROOT = Path('/data')\nUNRELATED = 1\nFILES = list(ROOT.glob('*.json'))\n"
+    original = {(s["expression"], s["fingerprint"]) for s in _reader_sites("services/example/m.py", module)}
+    edited = {(s["expression"], s["fingerprint"]) for s in _reader_sites("services/example/m.py", module.replace("UNRELATED = 1", "UNRELATED = 2\nMORE = 3"))}
+    moved = {(s["expression"], s["fingerprint"]) for s in _reader_sites("services/example/m.py", module.replace("/data", "services"))}
+    assert original == edited and original != moved
+    # self.attr reads are bound to the class's stores.
+    klass = "from pathlib import Path\nclass C:\n    def __init__(self):\n        self.root = Path('/data')\n    def run(self):\n        return self.root.glob('*.json')\n"
+    assert prints(klass) != prints(klass.replace("/data", "services"))
+    # Configuration/shell site: the line and the variables it expands.
+    shell = "DIR=/data\nfind $DIR -name '*.py'\n"
+    shell_prints = lambda src: {s["fingerprint"] for s in _reader_sites("deploy/x.sh", src)}
+    assert shell_prints(shell) == shell_prints(shell + "echo unrelated\n")
+    assert shell_prints(shell) != shell_prints(shell.replace("/data", "services"))
+
+
+def test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent():
+    root = Path(__file__).resolve().parents[1]
+    inventory = json.loads((root / BUILD_INPUT_INVENTORY).read_text())
+    rows = inventory["non_reader_sites"]
+    keys = [_reader_site_key(r) for r in rows]
+    assert keys == sorted(keys) and len(set(keys)) == len(keys)
+    assert all(set(r) == {"file", "kind", "expression", "fingerprint", "disposition"} for r in rows)
+    retained_keys = [_reader_site_key(r) for r in inventory["directory_walks_and_references"]]
+    assert retained_keys == sorted(retained_keys) and len(set(retained_keys)) == len(retained_keys)
+    # Apply removal, retention, and addition assertions to fixed independent fixture
+    # sites and rows (never _live_repository_reader_sites() or real catalog ordering)
+    # so unrelated advisory drift or catalog rows (including RETAINED_BUILD_INPUTS
+    # path references sorted last) cannot fail this required regression.
+    alpha_sites = list(_reader_sites(
+        "services/alpha/runtime.py",
+        "from pathlib import Path\ndef load():\n    return list(Path('/data/alpha').glob('*.json'))\n",
+    ))
+    beta_sites = list(_reader_sites(
+        "tools/beta_collector.py",
+        "from pathlib import Path\ndef collect():\n    return list(Path('/data/beta').rglob('*.json'))\n",
+    ))
+    assert len(alpha_sites) == 1 and len(beta_sites) == 1
+    fixture_sites = alpha_sites + beta_sites
+    row_a = {
+        "file": alpha_sites[0]["file"],
+        "kind": alpha_sites[0]["kind"],
+        "expression": alpha_sites[0]["expression"],
+        "fingerprint": alpha_sites[0]["fingerprint"],
+        "disposition": "audited_non_reader",
+    }
+    row_b = {
+        "file": beta_sites[0]["file"],
+        "kind": beta_sites[0]["kind"],
+        "expression": beta_sites[0]["expression"],
+        "fingerprint": beta_sites[0]["fingerprint"],
+        "disposition": "audited_non_reader",
+    }
+    fixture_rows = sorted([row_a, row_b], key=_reader_site_key)
+    fixture_inventory = {"directory_walks_and_references": [], "non_reader_sites": fixture_rows}
+    assert _reader_guard_errors(fixture_sites, fixture_inventory, []) == []
+    # Two pull requests changing different sites add rows in different files, each independently
+    # accepted; dropping one exact reviewed row reports only that site's violation.
+    expected_a = (
+        f"unaudited reader or changed reader scope: "
+        f"{alpha_sites[0]['file']}:{alpha_sites[0]['line']}: {alpha_sites[0]['expression']}"
+    )
+    expected_b = (
+        f"unaudited reader or changed reader scope: "
+        f"{beta_sites[0]['file']}:{beta_sites[0]['line']}: {beta_sites[0]['expression']}"
+    )
+    assert _reader_guard_errors(fixture_sites, dict(fixture_inventory, non_reader_sites=[row_a]), []) == [expected_b]
+    assert _reader_guard_errors(fixture_sites, dict(fixture_inventory, non_reader_sites=[row_b]), []) == [expected_a]
+    # Retaining or adding an unrelated/inert row is accepted when all sites are covered,
+    # and never hides a removed reviewed row's violation (even if sorted last or covered
+    # by RETAINED_BUILD_INPUTS).
+    unrelated_row = dict(row_a, file="services/gone/runtime.py", expression="gone.glob('*.json')")
+    retained_ref_sites = list(_reader_sites(
+        "tools/zz_readiness_example.py",
+        "p = 'services/source_ingestion/test_example.py'\n",
+    ))
+    assert len(retained_ref_sites) == 1
+    retained_ref_row = {
+        "file": retained_ref_sites[0]["file"],
+        "kind": retained_ref_sites[0]["kind"],
+        "expression": retained_ref_sites[0]["expression"],
+        "fingerprint": retained_ref_sites[0]["fingerprint"],
+        "disposition": "audited_non_reader",
+    }
+    with_unrelated = dict(
+        fixture_inventory,
+        non_reader_sites=sorted([row_a, row_b, unrelated_row, retained_ref_row], key=_reader_site_key),
+    )
+    assert _reader_guard_errors(fixture_sites, with_unrelated, []) == []
+    without_b_with_unrelated = dict(
+        fixture_inventory,
+        non_reader_sites=sorted([row_a, unrelated_row, retained_ref_row], key=_reader_site_key),
+    )
+    assert _reader_guard_errors(fixture_sites, without_b_with_unrelated, []) == [expected_b]
+
+
+def test_per_site_isolation_with_unrelated_advisory_drift_replay_8274():
+    """Replay of PR #8274 (11f585899a45ec38dfecac840353451afe1bc627, CI 46957742506 /
+    job 143737428870): changing one audited site's scope produces its own real audit error
+    (1 as-is candidate, 2 with an unrelated row removed, vs 0 as-is base and 1 removed base),
+    while the incremental effect of removing one reviewed row stays isolated and retaining or
+    adding unrelated rows cannot hide either violation."""
+    paper_path = "services/execution/lean_runtime/paper_runtime.py"
+    tool_path = "tools/final_go_no_go_assembler.py"
+    paper_base_src = (
+        "from pathlib import Path\n"
+        "def load_books():\n"
+        "    books_dir = Path('/data/paper-books')\n"
+        "    return list(books_dir.glob('*.member-books.json'))\n"
+    )
+    paper_cand_src = paper_base_src.replace("/data/paper-books", "/data/paper-accounts")
+    tool_src = (
+        "from pathlib import Path\n"
+        "def assemble():\n"
+        "    evidence_root = Path('/data/evidence')\n"
+        "    return list(evidence_root.rglob('*.json'))\n"
+    )
+    paper_base_sites = list(_reader_sites(paper_path, paper_base_src))
+    paper_cand_sites = list(_reader_sites(paper_path, paper_cand_src))
+    tool_sites = list(_reader_sites(tool_path, tool_src))
+    assert len(paper_base_sites) == 1 and len(paper_cand_sites) == 1 and len(tool_sites) == 1
+    assert _reader_site_key(paper_cand_sites[0]) != _reader_site_key(paper_base_sites[0])
+
+    def _row(site):
+        return {
+            "file": site["file"],
+            "kind": site["kind"],
+            "expression": site["expression"],
+            "fingerprint": site["fingerprint"],
+            "disposition": "audited_non_reader",
+        }
+
+    paper_base_row, tool_row = _row(paper_base_sites[0]), _row(tool_sites[0])
+    extra_row = dict(paper_base_row, file="services/gone/runtime.py", expression="gone.glob('*.json')")
+    base_inventory = {
+        "directory_walks_and_references": [],
+        "non_reader_sites": sorted([paper_base_row, tool_row], key=_reader_site_key),
+    }
+    without_tool = dict(base_inventory, non_reader_sites=[paper_base_row])
+    without_tool_plus_extra = dict(
+        base_inventory,
+        non_reader_sites=sorted([paper_base_row, extra_row], key=_reader_site_key),
+    )
+    with_extra = dict(
+        base_inventory,
+        non_reader_sites=sorted([paper_base_row, tool_row, extra_row], key=_reader_site_key),
+    )
+
+    base_sites = paper_base_sites + tool_sites
+    cand_sites = paper_cand_sites + tool_sites
+
+    as_is_base = _reader_guard_errors(base_sites, base_inventory, [])
+    removed_base = _reader_guard_errors(base_sites, without_tool, [])
+    as_is_cand = _reader_guard_errors(cand_sites, base_inventory, [])
+    removed_cand = _reader_guard_errors(cand_sites, without_tool, [])
+
+    expected_tool = (
+        f"unaudited reader or changed reader scope: "
+        f"{tool_path}:{tool_sites[0]['line']}: {tool_sites[0]['expression']}"
+    )
+    expected_paper = (
+        f"unaudited reader or changed reader scope: "
+        f"{paper_path}:{paper_cand_sites[0]['line']}: {paper_cand_sites[0]['expression']}"
+    )
+    # Exact 0 / 1 / 1 / 2 split reproducing PR #8274 on job 143737428870.
+    assert as_is_base == []
+    assert removed_base == [expected_tool]
+    assert as_is_cand == [expected_paper]
+    assert removed_cand == [expected_paper, expected_tool]
+    # Incremental effect of removing the exact reviewed tool row is identical with or without drift.
+    assert [e for e in removed_cand if e not in as_is_cand] == removed_base
+    # Retaining or adding an unrelated row cannot hide either the removed row or the unaudited candidate.
+    assert _reader_guard_errors(base_sites, without_tool_plus_extra, []) == [expected_tool]
+    assert _reader_guard_errors(cand_sites, without_tool_plus_extra, []) == [expected_paper, expected_tool]
+    assert _reader_guard_errors(cand_sites, with_extra, []) == [expected_paper]
 
 
 @pytest.mark.parametrize("source", [
@@ -1552,3 +2163,964 @@ def test_backend_branch_ci_selection_is_unchanged_by_the_frontend_newest_run_rul
     backend.extra_ci = [(2, B, "failure")]
     result = run(apply=True)
     assert result["state"] == "dispatched" and backend.dispatches[0][1]["ref"] == B
+
+
+# ---- advisory reader guard fail-open skip (CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202) ----
+from scripts.auto_deploy_dev_pair import (
+    MAX_CHECK_RUN_ANNOTATIONS,
+    READER_GUARD_JOB,
+    READER_GUARD_STEP,
+    candidate_reader_audit,
+)
+
+# Real 2026-12-01 / 2026-12-02 dev push Branch CI rows from ajoe734/pantheon:
+# - 2b8a2d249 (#8199): Smoke acceptance job 142877870852 (run 46700524089 attempt 1)
+#   reported job=success and guard step=success under continue-on-error, while its
+#   check-run annotations carried the two failure annotations below.
+# - 3c769d958: run 46719397382 (conclusion=success), Smoke acceptance job 142953611796
+#   (job=success, guard step=success) with the exact same two failure annotations.
+# - e5cdd3421 (#8197): run 46731994933 (conclusion=success), Smoke acceptance job
+#   143004025547 (job=success, guard step=success) with annotations=[].
+# - ead5e9ca3: run 46790382883 (conclusion=success), Smoke acceptance job 143154990236
+#   with benign notice/warning annotations (apt mirror fallback) and no failure annotation.
+SHA_8199 = "2b8a2d249f10ccd176b664873ee0696d4c558986"
+RUN_8199 = 46700524089
+JOB_8199 = 142877870852
+
+SHA_3C76 = "3c769d958718d5a1fdd1bed1535aa5d251840a2a"
+RUN_3C76 = 46719397382
+JOB_3C76 = 142953611796
+
+SHA_8197 = "e5cdd342124bcc2928c28eba8b0b8d94007c5204"
+RUN_8197 = 46731994933
+JOB_8197 = 143004025547
+
+SHA_APT_WARN = "ead5e9ca3e71ea4c39a6c278b035789bd7cd3092"
+RUN_APT_WARN = 46790382883
+JOB_APT_WARN = 143154990236
+
+
+def _smoke_jobs_payload(run_id, job_id, sha, *, job_status="completed", job_conclusion="success",
+                        step_status="completed", step_conclusion="success",
+                        include_guard_step=True, total_count=23, head_branch="dev"):
+    steps = []
+    if include_guard_step:
+        steps.append({
+            "name": READER_GUARD_STEP,
+            "status": step_status,
+            "conclusion": step_conclusion,
+            "number": 11,
+        })
+    return {
+        "total_count": total_count,
+        "jobs": [
+            {
+                "id": job_id,
+                "run_id": run_id,
+                "head_sha": sha,
+                "head_branch": head_branch,
+                "name": READER_GUARD_JOB,
+                "status": job_status,
+                "conclusion": job_conclusion,
+                "steps": steps,
+            }
+        ],
+    }
+
+
+def _real_failed_guard_annotations(sha):
+    return [
+        {
+            "path": ".github",
+            "blob_href": f"https://github.com/ajoe734/pantheon/blob/{sha}/.github",
+            "start_line": 2269,
+            "end_line": 2269,
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Process completed with exit code 1.",
+            "raw_details": "",
+        },
+        {
+            "path": ".github",
+            "blob_href": f"https://github.com/ajoe734/pantheon/blob/{sha}/.github",
+            "start_line": 2268,
+            "end_line": 2268,
+            "annotation_level": "failure",
+            "title": READER_GUARD_STEP,
+            "message": (
+                "Build-input reader inventory guard failed on push; "
+                "refresh docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/"
+                "build-input-inventory.json"
+            ),
+            "raw_details": "",
+        },
+    ]
+
+
+def _setup_audit_case(sha, run_id, job_id, annotations, files=None, *, run_conclusion="success"):
+    backend, frontend, manifest, version, run = setup_pair(OLD, F)
+    backend.sha = sha
+    backend.ci = "cancelled"  # ignore synthetic id=1 run; use the exact real run_id below
+    backend.extra_ci = [(run_id, sha, run_conclusion)]
+    backend.ci_jobs[run_id] = _smoke_jobs_payload(run_id, job_id, sha, total_count=1)
+    backend.annotations[job_id] = annotations
+    if files is None:
+        files = [{"filename": "services/foo/tests/test_register.py", "status": "modified"}]
+    backend.comparisons[f"{OLD}...{sha}"] = report_compare(files=files, commits=[{"sha": sha}])
+    return backend, frontend, run
+
+
+def test_real_20261201_e5cdd3421_matched_audit_skips_non_build_input_only_change():
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [])
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    assert result["changed_file_count"] == 1
+    assert result["reader_audit"] == {
+        "matched": True,
+        "reason": "matched",
+        "commit_sha": SHA_8197,
+        "run_id": RUN_8197,
+        "job_id": JOB_8197,
+        "detail": None,
+    }
+    assert not backend.dispatches
+    text = summary_lines(result)
+    assert "skipped" in text and "reader audit matched" in text
+    assert str(RUN_8197) in text and str(JOB_8197) in text
+
+
+def test_real_20261201_2b8a2d249_failed_audit_never_skips_even_when_run_and_step_report_success():
+    # Replay the real Smoke acceptance job 142877870852 and its two failure annotations:
+    # GitHub reports job conclusion=success and guard step conclusion=success under
+    # continue-on-error: true; only the check-run annotations expose the guard failure.
+    backend, _, run = _setup_audit_case(
+        SHA_8199, RUN_8199, JOB_8199, _real_failed_guard_annotations(SHA_8199)
+    )
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_8199
+    audit = result["reader_audit"]
+    assert audit["matched"] is False and audit["reason"] == "guard_failed"
+    assert audit["commit_sha"] == SHA_8199
+    assert audit["run_id"] == RUN_8199 and audit["job_id"] == JOB_8199
+    assert "Build-input reader inventory guard failed on push" in audit["detail"]
+    assert result["non_build_input_changed_file_count"] == 1
+    text = summary_lines(result)
+    assert "reader audit did not match" in text and "guard_failed" in text
+    assert str(RUN_8199) in text and str(JOB_8199) in text and "- deployed: pending" in text
+
+
+def test_real_20261201_2b8a2d249_cancelled_attempt_fails_open_in_candidate_reader_audit():
+    # Actual latest state of run 46700524089 (attempt 2 cancelled): candidate_reader_audit
+    # refuses any non-green newest run for the commit.
+    backend = Client(BACKEND, SHA_8199)
+    backend.ci = "cancelled"
+    backend.extra_ci = [(RUN_8199, SHA_8199, "cancelled")]
+    audit = candidate_reader_audit(backend, SHA_8199)
+    assert audit["matched"] is False and audit["reason"] == "branch_ci_run_not_green"
+    assert audit["run_id"] == RUN_8199
+
+
+def test_real_20261201_3c769d958_green_run_with_failed_guard_annotation_dispatches():
+    # Real 2026-12-01 18:50Z dev push run 46719397382 actually finished conclusion=success
+    # with Smoke acceptance job 142953611796 and guard step conclusion=success, while the
+    # check-run annotations carried the two failure annotations.
+    backend, _, run = _setup_audit_case(
+        SHA_3C76, RUN_3C76, JOB_3C76, _real_failed_guard_annotations(SHA_3C76)
+    )
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_3C76
+    assert result["reader_audit"]["matched"] is False
+    assert result["reader_audit"]["reason"] == "guard_failed"
+    assert result["reader_audit"]["run_id"] == RUN_3C76 and result["reader_audit"]["job_id"] == JOB_3C76
+
+
+def test_real_20261202_benign_notice_and_warning_annotations_still_skip():
+    # Real run 46790382883 job 143154990236: apt mirror fallback emitted notice+warning
+    # annotations on a passing Smoke acceptance run; those are not failure annotations.
+    benign = [
+        {
+            "annotation_level": "notice",
+            "title": "",
+            "message": "falling back to registered Ubuntu mirror mirrors.mit.edu (noble), signed-by /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+        },
+        {
+            "annotation_level": "warning",
+            "title": "",
+            "message": "primary apt update failed (exit 124)",
+        },
+    ]
+    backend, _, run = _setup_audit_case(SHA_APT_WARN, RUN_APT_WARN, JOB_APT_WARN, benign)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    assert result["reader_audit"]["matched"] is True
+    assert not backend.dispatches
+
+
+def test_real_20261202_8274_unaudited_candidate_cannot_receive_audit_deploy_skip():
+    # Replay of PR #8274 (11f585899a45ec38dfecac840353451afe1bc627, run 46957742506,
+    # Smoke acceptance job 143737428870): even after decoupling the required per-site
+    # regression from live drift, an unaudited candidate's Smoke acceptance job still
+    # carries the advisory Build-input reader inventory guard failure annotation, so
+    # candidate_reader_audit fails open and never grants an audit-based deploy skip.
+    sha_8274 = "11f585899a45ec38dfecac840353451afe1bc627"
+    run_8274 = 46957742506
+    job_8274 = 143737428870
+    backend, _, run = _setup_audit_case(
+        sha_8274, run_8274, job_8274, _real_failed_guard_annotations(sha_8274)
+    )
+    audit = candidate_reader_audit(backend, sha_8274)
+    assert audit["matched"] is False and audit["reason"] == "guard_failed"
+    assert audit["commit_sha"] == sha_8274
+    assert audit["run_id"] == run_8274 and audit["job_id"] == job_8274
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == sha_8274
+    assert result["reader_audit"]["matched"] is False
+    assert result["reader_audit"]["reason"] == "guard_failed"
+    assert "reader audit did not match" in summary_lines(result)
+
+
+def test_build_input_change_never_skips_and_makes_zero_reader_audit_reads():
+    files = [
+        {"filename": "docs/operations/problem-register.md", "status": "modified"},
+        {"filename": "services/control-plane/bff/main.py", "status": "modified"},
+    ]
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [], files=files)
+    paths, original = [], backend.request
+    backend.request = lambda method, path: paths.append(path) or original(method, path)
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert "reader_audit" not in result
+    assert not any("/check-runs/" in p or f"/actions/runs/{RUN_8197}/jobs" in p for p in paths)
+
+
+def test_reader_audit_checks_exact_selected_ancestor_not_dev_tip():
+    # Dev tip B has cancelled CI; older green ancestor SHA_8197 is selected.
+    # Its audit (not tip B's) decides whether the non-build-input-only release skips.
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.ci = "cancelled"
+    backend.extra_ci = [(RUN_8197, SHA_8197, "success")]
+    backend.ci_jobs[1] = _smoke_jobs_payload(1, 1001, B, total_count=1)
+    backend.annotations[1001] = _real_failed_guard_annotations(B)  # tip would fail
+    backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(RUN_8197, JOB_8197, SHA_8197, total_count=1)
+    backend.annotations[JOB_8197] = []  # selected ancestor matched
+    backend.comparisons[f"{SHA_8197}...{B}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_8197}"] = report_compare(
+        files=[{"filename": "services/foo/tests/test_register.py", "status": "modified"}],
+        commits=[{"sha": SHA_8197}],
+    )
+    skipped = run(apply=True)
+    assert skipped["state"] == "report_only_no_deploy"
+    assert skipped["reader_audit"]["commit_sha"] == SHA_8197 and skipped["reader_audit"]["matched"] is True
+    assert not backend.dispatches
+
+    # Flip: selected ancestor's audit failed while tip's matched -> must dispatch ancestor, never skip.
+    backend.annotations[1001] = []
+    backend.annotations[JOB_8197] = _real_failed_guard_annotations(SHA_8197)
+    dispatched = run(apply=True)
+    assert dispatched["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_8197
+    assert dispatched["reader_audit"]["commit_sha"] == SHA_8197
+    assert dispatched["reader_audit"]["matched"] is False
+
+
+def test_reader_audit_rejects_smoke_job_bound_to_different_commit():
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [])
+    backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(RUN_8197, JOB_8197, SHA_8199, total_count=1)
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert result["reader_audit"]["matched"] is False
+    assert result["reader_audit"]["reason"] == "smoke_job_commit_mismatch"
+
+
+@pytest.mark.parametrize("failure_mode,expected_reason", [
+    ("runs_api_error", "unreadable_runs"),
+    ("jobs_api_error", "unreadable_jobs"),
+    ("annotations_api_error", "unreadable_annotations"),
+    ("missing_smoke_job", "smoke_job_missing"),
+    ("missing_guard_step", "guard_step_missing"),
+    ("guard_step_skipped", "guard_step_not_success"),
+    ("guard_step_failure", "guard_step_not_success"),
+    ("untitled_failure_annotation", "smoke_job_failure_annotation"),
+    ("annotations_truncated", "annotations_possibly_truncated"),
+    ("jobs_truncated", "jobs_list_truncated"),
+    ("malformed_annotations", "unreadable_annotations"),
+    ("newer_non_green_run", "branch_ci_run_not_green"),
+])
+def test_missing_failed_unknown_or_unreadable_reader_audit_never_skips(failure_mode, expected_reason):
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [])
+    if failure_mode == "runs_api_error":
+        original = backend.request
+        def fail_head_sha(method, path):
+            if "branch-ci.yml" in path and f"head_sha={SHA_8197}" in path:
+                raise ControllerError("GitHub 503")
+            return original(method, path)
+        backend.request = fail_head_sha
+    elif failure_mode == "jobs_api_error":
+        backend.ci_jobs[RUN_8197] = ControllerError("GitHub 502")
+    elif failure_mode == "annotations_api_error":
+        backend.annotations[JOB_8197] = ControllerError("GitHub 403 checks:read missing")
+    elif failure_mode == "missing_smoke_job":
+        backend.ci_jobs[RUN_8197] = {"total_count": 1, "jobs": [{"id": 1, "name": "Commit trailers"}]}
+    elif failure_mode == "missing_guard_step":
+        backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(
+            RUN_8197, JOB_8197, SHA_8197, include_guard_step=False, total_count=1
+        )
+    elif failure_mode == "guard_step_skipped":
+        backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(
+            RUN_8197, JOB_8197, SHA_8197, step_conclusion="skipped", total_count=1
+        )
+    elif failure_mode == "guard_step_failure":
+        backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(
+            RUN_8197, JOB_8197, SHA_8197, step_conclusion="failure", total_count=1
+        )
+    elif failure_mode == "untitled_failure_annotation":
+        backend.annotations[JOB_8197] = [{
+            "annotation_level": "failure", "title": "", "message": "Process completed with exit code 137.",
+        }]
+    elif failure_mode == "annotations_truncated":
+        backend.annotations[JOB_8197] = [
+            {"annotation_level": "notice", "title": "", "message": f"note {i}"}
+            for i in range(MAX_CHECK_RUN_ANNOTATIONS)
+        ]
+    elif failure_mode == "jobs_truncated":
+        backend.ci_jobs[RUN_8197] = _smoke_jobs_payload(RUN_8197, JOB_8197, SHA_8197, total_count=200)
+    elif failure_mode == "malformed_annotations":
+        backend.annotations[JOB_8197] = {"not": "a list"}
+    elif failure_mode == "newer_non_green_run":
+        backend.extra_ci.append((RUN_8197 + 1, SHA_8197, "failure"))
+
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_8197
+    assert result["reader_audit"]["matched"] is False
+    assert result["reader_audit"]["reason"] == expected_reason
+    assert "reader audit did not match" in summary_lines(result)
+
+
+def test_reader_audit_adds_at_most_three_reads_on_non_build_input_only_candidate():
+    backend, _, run = _setup_audit_case(SHA_8197, RUN_8197, JOB_8197, [])
+    paths, original = [], backend.request
+    backend.request = lambda method, path: paths.append(path) or original(method, path)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    audit_paths = [
+        p for p in paths
+        if f"head_sha={SHA_8197}" in p
+        or f"/actions/runs/{RUN_8197}/jobs" in p
+        or f"/check-runs/{JOB_8197}/annotations" in p
+    ]
+    assert len(audit_paths) == 3
+
+
+def test_site_fingerprint_preserves_binding_order_and_control_dependencies():
+    def prints(path, source):
+        return {s["fingerprint"] for s in _reader_sites(path, source)}
+    swapped_a = "from pathlib import Path\ndef read():\n    root = Path('services')\n    root = Path('/data')\n    return list(root.glob('*.py'))\n"
+    swapped_b = "from pathlib import Path\ndef read():\n    root = Path('/data')\n    root = Path('services')\n    return list(root.glob('*.py'))\n"
+    assert prints("services/x/r.py", swapped_a) != prints("services/x/r.py", swapped_b)
+    guard_false = "from pathlib import Path\ndef read():\n    root = Path('/data')\n    if False:\n        root = Path('services')\n    return list(root.glob('*.py'))\n"
+    assert prints("services/x/r.py", guard_false) != prints("services/x/r.py", guard_false.replace("if False", "if True"))
+    shell_a = "BASE=/data\nDIR=$BASE\nfind $DIR -name '*.py'\n"
+    shell_b = shell_a.replace("/data", "services")
+    assert prints("scripts/x.sh", shell_a) != prints("scripts/x.sh", shell_b)
+    shell_c = "DIR=$BASE\nBASE=/data\nfind $DIR -name '*.py'\n"
+    assert prints("scripts/x.sh", shell_a) != prints("scripts/x.sh", shell_c)
+
+
+def test_site_fingerprint_binds_reader_position_arm_and_comprehension_scope():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    # R1: the walk's root is reassigned after the reader instead of before it.
+    before = head + "def f():\n    root = Path('/data')\n    files = list(root.glob('*.py'))\n    root = Path('/app/services')\n    return files\n"
+    after = head + "def f():\n    root = Path('/data')\n    root = Path('/app/services')\n    files = list(root.glob('*.py'))\n    return files\n"
+    assert prints(before) != prints(after)
+    # R2: the retargeting assignment moves from the taken arm to the other arm.
+    body = head + "def f():\n    root = Path('/data')\n    if True:\n        root = Path('/app/services')\n    else:\n        pass\n    return list(root.glob('*.py'))\n"
+    orelse = head + "def f():\n    root = Path('/data')\n    if True:\n        pass\n    else:\n        root = Path('/app/services')\n    return list(root.glob('*.py'))\n"
+    assert prints(body) != prints(orelse)
+    # R3: a comprehension target does not shadow the module binding.
+    module = head + "root = Path('/data')\ndef read():\n    unused = [root for root in []]\n    return list(root.glob('*.py'))\n"
+    assert prints(module) != prints(module.replace("/data", "/app/services"))
+
+
+def test_comprehension_and_lambda_locals_are_not_enclosing_dependencies():
+    def keys(source):
+        return {_reader_site_key(s) for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    comp = head + "def f():\n    root = Path('/data')\n    roots = [Path('/data')]\n    return [list(root.glob('*.py')) for root in roots]\n"
+    # the outer ``root`` is shadowed by the comprehension target: editing it is unrelated
+    assert keys(comp) == keys(comp.replace("root = Path('/data')", "root = Path('/unrelated')"))
+    # the outermost iterable is evaluated in the enclosing scope: retargeting it still changes the key
+    assert keys(comp) != keys(comp.replace("roots = [Path('/data')]", "roots = [Path('/app/services')]"))
+    lam = head + "def f():\n    root = Path('/data')\n    return (lambda root: list(root.glob('*.py')))(Path('/x'))\n"
+    assert keys(lam) == keys(lam.replace("root = Path('/data')", "root = Path('/unrelated')"))
+    # a free name inside the comprehension body still binds to the enclosing definition
+    free = head + "def f():\n    base = Path('/data')\n    return [list(base.glob('*.py')) for _ in range(2)]\n"
+    assert keys(free) != keys(free.replace("/data", "/app/services"))
+
+
+def test_site_fingerprint_keeps_statement_order_on_one_line():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/x/r.py", source)}
+    head = "from pathlib import Path\n"
+    external = head + "def f():\n    root = Path('/data')\n    files = list(root.glob('*.py')); root = Path('/app/services')\n    return files\n"
+    retarget = head + "def f():\n    root = Path('/data')\n    root = Path('/app/services'); files = list(root.glob('*.py'))\n    return files\n"
+    assert prints(external) != prints(retarget)
+    ab = head + "def f():\n    root = Path('/a'); root = Path('/b'); return list(root.glob('*.py'))\n"
+    ba = head + "def f():\n    root = Path('/b'); root = Path('/a'); return list(root.glob('*.py'))\n"
+    assert prints(ab) != prints(ba)
+    # absolute source locations are not part of the fingerprint
+    assert prints(ab) == prints(head + "\n\n" + ab[len(head):])
+
+
+def _keys(path, source):
+    return {_reader_site_key(s) for s in _reader_sites(path, source)}
+
+
+@pytest.mark.parametrize("before, after", [
+    # R1: an assignment moving across an unchanged shell reader changes the root it reads.
+    ("DIR=/data\nfind $DIR -name '*.py'\nDIR=/app/services\n",
+     "DIR=/data\nDIR=/app/services\nfind $DIR -name '*.py'\n"),
+])
+def test_shell_assignment_crossing_unchanged_reader_changes_fingerprint(before, after):
+    assert _keys("scripts/example.sh", before) != _keys("scripts/example.sh", after)
+
+
+def test_shell_unrelated_line_shift_keeps_fingerprint():
+    base = "DIR=/data\nfind $DIR -name '*.py'\n"
+    assert _keys("scripts/example.sh", base) == _keys("scripts/example.sh", "# x\necho hi\n" + base + "echo bye\n")
+
+
+@pytest.mark.parametrize("old, new", [
+    # R2: parameter defaults evaluate outside the function's own locals.
+    ("from pathlib import Path\nROOT=Path('/data')\ndef read(root=ROOT):\n    ROOT='unused'\n    return list(root.glob('*.py'))\n",
+     "from pathlib import Path\nROOT=Path('/app/services')\ndef read(root=ROOT):\n    ROOT='unused'\n    return list(root.glob('*.py'))\n"),
+    # R2: a bare name in a method skips class locals and reads the module global.
+    ("from pathlib import Path\nROOT=Path('/data')\nclass C:\n    ROOT='unused'\n    def read(self):\n        return list(ROOT.glob('*.py'))\n",
+     "from pathlib import Path\nROOT=Path('/app/services')\nclass C:\n    ROOT='unused'\n    def read(self):\n        return list(ROOT.glob('*.py'))\n"),
+])
+def test_definition_dependencies_resolve_in_python_lexical_environment(old, new):
+    assert _keys("scripts/example.py", old) != _keys("scripts/example.py", new)
+
+
+def test_self_attr_store_rhs_names_resolve_in_defining_method():
+    def prints(source):
+        return {s["fingerprint"] for s in _reader_sites("services/example/m.py", source)}
+    base = (
+        "from pathlib import Path\nclass C:\n    def read(self):\n        root = Path('/data')\n"
+        "        self.root = root\n        return list(self.root.glob('*.py'))\n"
+    )
+    # Same-method retarget of the root changes the fingerprint.
+    assert prints(base) != prints(base.replace("/data", "/app/services"))
+    # An unrelated local edit in the method keeps it stable.
+    assert prints(base) == prints(base.replace("self.root = root\n", "self.root = root\n        unrelated = 1\n"))
+
+
+# DEV-DEPLOY-SKIP-DOCS-TOOLING-WITHOUT-READER-AUDIT-20261205
+from scripts import auto_deploy_dev_pair as _selector
+from scripts.auto_deploy_dev_pair import is_audit_free_input
+
+
+def _no_audit(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("candidate_reader_audit must not be called")
+    monkeypatch.setattr(_selector, "candidate_reader_audit", boom)
+
+
+@pytest.mark.parametrize("paths", [
+    [".orchestrator/state/x.json"],
+    ["ai-task-archive/2026/t.md", ".orchestrator/skills/a.md"],
+    ["docs/operations/problem-register.md"],
+    ["docs/reviews/r.md", "docs/operations/sub/x.md", "ai-task-archive/a.json"],
+])
+def test_audit_free_changes_skip_without_calling_reader_audit(monkeypatch, paths):
+    _no_audit(monkeypatch)
+    backend, _, _, _, run = setup_pair(OLD, F)
+    files = [{"filename": p, "status": "modified"} for p in paths]
+    backend.comparisons[f"{OLD}...{B}"] = report_compare(files=files)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    assert result["skip_basis"] == "audit_free_tooling_or_operations_markdown"
+    assert "reader_audit" not in result
+    assert not backend.dispatches
+    assert "audit_free_tooling_or_operations_markdown" in summary_lines(result)
+
+
+@pytest.mark.parametrize("extra", [
+    "README.md",
+    "docs/deployment/evidence/X/evidence.json",
+    "services/foo/tests/test_a.py",
+    "acceptance/test_a.py",
+])
+def test_mixed_change_keeps_reader_audit_rule(monkeypatch, extra):
+    calls = []
+    def audit(backend, sha):
+        calls.append(sha)
+        return {"matched": False, "reason": "guard_failed", "commit_sha": sha,
+                "run_id": None, "job_id": None, "detail": None}
+    monkeypatch.setattr(_selector, "candidate_reader_audit", audit)
+    backend, _, _, _, run = setup_pair(OLD, F)
+    files = [{"filename": "docs/operations/problem-register.md", "status": "modified"},
+             {"filename": extra, "status": "modified"}]
+    backend.comparisons[f"{OLD}...{B}"] = report_compare(files=files)
+    assert run(apply=True)["state"] == "dispatched"
+    assert calls == [B]
+
+
+def test_mixed_change_with_matching_audit_records_audit_basis(monkeypatch):
+    monkeypatch.setattr(_selector, "candidate_reader_audit", lambda b, sha: {
+        "matched": True, "reason": "matched", "commit_sha": sha, "run_id": 1, "job_id": 2, "detail": None})
+    backend, _, _, _, run = setup_pair(OLD, F)
+    files = [{"filename": "services/foo/tests/test_a.py", "status": "modified"}]
+    backend.comparisons[f"{OLD}...{B}"] = report_compare(files=files)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    assert result["skip_basis"] == "reader_audit_matched"
+
+
+def test_renames_across_the_audit_free_boundary_need_the_audit():
+    assert is_audit_free_input("docs/operations/a.md")
+    assert not is_audit_free_input("docs/deployment/latest-dev-six-area-closure.md")
+    assert not is_audit_free_input("docs/operations/a.json")
+    assert not is_audit_free_input("docs/operations/../x.md")
+    assert not is_audit_free_input("README.md")
+
+
+def test_retained_build_inputs_never_reach_audit_free_path():
+    from scripts.auto_deploy_dev_pair import RETAINED_BUILD_INPUTS
+    for item in RETAINED_BUILD_INPUTS:
+        sample = item + ("x.md" if item.endswith("/") else "")
+        assert not is_audit_free_input(sample)
+    for prefix in (".orchestrator/", "ai-task-archive/", "docs/operations/", "docs/reviews/"):
+        for item in RETAINED_BUILD_INPUTS:
+            assert not item.startswith(prefix) and not prefix.startswith(item)
+
+
+def test_audit_free_tooling_dirs_stay_dockerignored():
+    root = Path(__file__).resolve().parents[1]
+    lines = [s.strip() for s in (root / ".dockerignore").read_text().splitlines()]
+    assert ".orchestrator/*" in lines or ".orchestrator" in lines or ".orchestrator/" in lines
+    assert "ai-task-archive" in lines or "ai-task-archive/" in lines
+
+
+def test_no_inventoried_reader_reads_operations_or_reviews_docs():
+    root = Path(__file__).resolve().parents[1]
+    inventory = json.loads((root / BUILD_INPUT_INVENTORY).read_text())
+    targets = ("docs/operations/", "docs/reviews/")
+
+    def covers(entry):
+        entry = entry if entry.endswith("/") else entry + "/"
+        return any(t.startswith(entry) or entry.startswith(t) for t in targets)
+
+    for row in inventory["retained_prefix_readers"]:
+        assert not covers(row["path"]), row
+    for row in inventory["directory_walks_and_references"]:
+        if row.get("disposition") == "retained_reader":
+            assert not any(covers(r) for r in row.get("candidate_roots", [])), row
+
+
+# ---- lease controller pin mismatch hold (DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208) ----
+from scripts.auto_deploy_dev_pair import (
+    COMPENSATE_SCRIPT_PATH,
+    DEPLOY_WORKFLOW_PATH,
+    LEASE_CONTROLLER_CHECKOUT_STEP,
+    lease_controller_pin_hold,
+    parse_compensate_lease_controller_pin,
+    parse_workflow_lease_controller_pins,
+)
+
+# Real 2026-12-08 commits from Root 48039381445 (mismatch) and Root 48064342422 (match):
+SHA_4682 = "468294c346e43efaa19beb8d00b2954da4873487"
+SHA_BCD1 = "bcd14adef4c5f5e75ae6ebd8bc66266642af17e8"
+SHA_8C4E = "8c4e02f690000000000000000000000000000000"
+SHA_CD5E = "cd5e5a44dc97501fe388bbf7eb134012a356a8e4"
+SHA_AA9D = "aa9d88d2858fa1d063f2ff24e04d9f0cf9b9bf4a"
+PIN_A4B0 = "a4b0cdca261b714c386341534b07fc43badd1a7e"
+PIN_0995 = "09955f592202d0896ccc982fd76862184ee16859"
+
+
+def test_root_48039381445_replay_holds_when_candidate_pin_differs_from_workflow_pin():
+    # Root 48039381445: dev tip bcd14adef workflow checks out 09955f592 while newest green
+    # backend 468294c34 still pins a4b0cdca2 in scripts/compensate_cross_repo_release.sh.
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.sha = SHA_BCD1
+    backend.ci = "cancelled"
+    backend.extra_ci = [(10, SHA_4682, "success")]
+    backend.comparisons[f"{SHA_4682}...{SHA_BCD1}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_4682}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_4682)] = _compensate_with_pin(PIN_A4B0)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_BCD1)] = _compensate_with_pin(PIN_0995)
+
+    result = run(apply=True)
+    assert result["state"] == "held_lease_controller_pin_mismatch"
+    assert result["reason"] == "candidate_workflow_pin_mismatch"
+    assert result["backend_sha"] == SHA_4682
+    assert result["candidate_pin"] == PIN_A4B0
+    assert result["workflow_pin"] == PIN_0995
+    assert result["workflow_pins"] == [PIN_0995, PIN_0995, PIN_0995]
+    assert result["dev_tip_compensate_pin"] == PIN_0995
+    assert result["dev_tip_sha"] == SHA_BCD1
+    assert not backend.dispatches
+    assert backend.contents_reads == [
+        (DEPLOY_WORKFLOW_PATH, SHA_BCD1),
+        (COMPENSATE_SCRIPT_PATH, SHA_4682),
+        (COMPENSATE_SCRIPT_PATH, SHA_BCD1),
+    ]
+
+    summary = summary_lines(result)
+    lines = summary.splitlines()
+    assert len(lines) == 1
+    assert PIN_A4B0 in lines[0] and PIN_0995 in lines[0] and SHA_BCD1 in lines[0]
+    assert "release is held until a green backend carries the workflow pin" in lines[0]
+    assert "this is not a broken trigger" in lines[0]
+
+
+def test_root_48064342422_replay_dispatches_when_candidate_and_dev_tip_pins_match():
+    # Root 48064342422: backend cd5e5a44d under dev tip aa9d88d28 where both pin 09955f592
+    # dispatches unchanged with exact inputs.
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.sha = SHA_AA9D
+    backend.ci = "cancelled"
+    backend.extra_ci = [(20, SHA_CD5E, "success")]
+    backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin(PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = _compensate_with_pin(PIN_0995)
+
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert len(backend.dispatches) == 1
+    workflow, inputs, ref = backend.dispatches[0]
+    assert workflow == "nonprod-deploy.yml" and ref == "dev"
+    assert inputs == {
+        "environment": "dev", "component": "root", "ref": SHA_CD5E, "frontend_sha": F,
+        "frontend_ref": "dev", "frontend_profile": "operator-live",
+        "dev_auth_profile": "strict", "allow_dirty": "false",
+    }
+    assert len(backend.contents_reads) == 3
+
+
+def test_pin_hold_releases_itself_when_green_backend_carries_workflow_pin_while_cancelled_pushes_stay_held():
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.sha = SHA_BCD1
+    backend.ci = "cancelled"
+    backend.extra_ci = [(10, SHA_4682, "success")]
+    backend.comparisons[f"{SHA_4682}...{SHA_BCD1}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_4682}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_4682)] = _compensate_with_pin(PIN_A4B0)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_BCD1)] = _compensate_with_pin(PIN_0995)
+
+    first = run(apply=True)
+    assert first["state"] == "held_lease_controller_pin_mismatch"
+    assert first["dev_tip_sha"] == SHA_BCD1
+    assert "release is held until a green backend carries the workflow pin" in summary_lines(first)
+    assert not backend.dispatches
+
+    # Newer push cancels Branch CI again; 468294c34 stays newest green and remains held & visible.
+    backend.sha = SHA_8C4E
+    backend.ci = "cancelled"
+    backend.comparisons[f"{SHA_4682}...{SHA_8C4E}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_8C4E)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_8C4E)] = _compensate_with_pin(PIN_0995)
+    second = run(apply=True)
+    assert second["state"] == "held_lease_controller_pin_mismatch"
+    assert second["dev_tip_sha"] == SHA_8C4E and second["backend_sha"] == SHA_4682
+    assert SHA_8C4E in summary_lines(second)
+    assert not backend.dispatches
+
+    # Later trigger / hourly fallback: cd5e5a44d turns green with PIN_0995 under tip aa9d88d28.
+    backend.sha = SHA_AA9D
+    backend.ci = "cancelled"
+    backend.extra_ci.append((20, SHA_CD5E, "success"))
+    backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin(PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = _compensate_with_pin(PIN_0995)
+    third = run(apply=True)
+    assert third["state"] == "dispatched"
+    assert backend.dispatches[0][1]["ref"] == SHA_CD5E
+
+
+def test_pin_check_compares_pre_dispatch_reselection_dev_tip_when_tip_advances_past_candidate():
+    # At inspection dev tip is SHA_4682 (green, PIN_A4B0). Before dispatch dev advances to
+    # SHA_BCD1 (cancelled CI, PIN_0995), leaving SHA_4682 as the selected candidate; the pin
+    # check must compare against SHA_BCD1 (the pre-dispatch re-selection tip), not SHA_4682.
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.sha = SHA_4682
+    backend.ci = "cancelled"
+    backend.extra_ci = [(10, SHA_4682, "success")]
+    backend.comparisons[f"{SHA_4682}...{SHA_BCD1}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_4682}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_4682)] = _workflow_with_pins(PIN_A4B0, PIN_A4B0, PIN_A4B0)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_4682)] = _compensate_with_pin(PIN_A4B0)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_BCD1)] = _compensate_with_pin(PIN_0995)
+
+    tips = iter([SHA_4682, SHA_BCD1])
+    backend.get_ref = lambda ref: next(tips)
+
+    result = run(apply=True)
+    assert result["state"] == "held_lease_controller_pin_mismatch"
+    assert result["tip_backend_sha"] == SHA_4682
+    assert result["dev_tip_sha"] == SHA_BCD1
+    assert result["candidate_pin"] == PIN_A4B0
+    assert result["workflow_pin"] == PIN_0995
+    assert not backend.dispatches
+
+
+def test_pin_hold_on_disagreeing_workflow_refs():
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, B)] = _workflow_with_pins(PIN_0995, PIN_A4B0, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, B)] = _compensate_with_pin(PIN_0995)
+
+    result = run(apply=True)
+    assert result["state"] == "held_lease_controller_pin_mismatch"
+    assert result["reason"] == "disagreeing_workflow_refs"
+    assert result["workflow_pin"] is None
+    assert result["workflow_pins"] == [PIN_0995, PIN_A4B0, PIN_0995]
+    assert result["candidate_pin"] == PIN_0995
+    assert result["dev_tip_sha"] == B
+    assert "disagree" in result["pin_check_error"]
+    assert not backend.dispatches
+    summary = summary_lines(result)
+    assert len(summary.splitlines()) == 1
+    assert "disagreeing" in summary and PIN_0995 in summary and PIN_A4B0 in summary
+    assert "this is not a broken trigger" in summary
+
+
+def test_pin_hold_on_dev_tip_compensate_pin_mismatch():
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.sha = SHA_AA9D
+    backend.ci = "cancelled"
+    backend.extra_ci = [(20, SHA_CD5E, "success")]
+    backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin(PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = _compensate_with_pin(PIN_A4B0)
+
+    result = run(apply=True)
+    assert result["state"] == "held_lease_controller_pin_mismatch"
+    assert result["reason"] == "dev_tip_compensate_pin_mismatch"
+    assert result["candidate_pin"] == PIN_0995
+    assert result["workflow_pin"] == PIN_0995
+    assert result["dev_tip_compensate_pin"] == PIN_A4B0
+    assert result["dev_tip_sha"] == SHA_AA9D
+    assert not backend.dispatches
+    summary = summary_lines(result)
+    assert len(summary.splitlines()) == 1
+    assert PIN_A4B0 in summary and "this is not a broken trigger" in summary
+
+
+@pytest.mark.parametrize("mode", [
+    "workflow_api_error",
+    "candidate_compensate_api_error",
+    "tip_compensate_api_error",
+    "workflow_missing_step",
+    "workflow_non_sha_ref",
+    "workflow_missing_ref",
+    "workflow_non_base64",
+    "workflow_corrupt_base64",
+    "compensate_missing_var",
+    "compensate_non_sha_var",
+    "compensate_duplicate_var",
+])
+def test_pin_hold_on_unreadable_pins(mode):
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.sha = SHA_AA9D
+    backend.ci = "cancelled"
+    backend.extra_ci = [(20, SHA_CD5E, "success")]
+    backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin(PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = _compensate_with_pin(PIN_0995)
+
+    if mode == "workflow_api_error":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = ControllerError("GitHub 502")
+    elif mode == "candidate_compensate_api_error":
+        backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = ControllerError("GitHub 404")
+    elif mode == "tip_compensate_api_error":
+        backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = ControllerError("GitHub 503")
+    elif mode == "workflow_missing_step":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = "name: Nonprod Deploy\njobs:\n  j:\n    steps:\n      - name: Other\n        run: echo hi\n"
+    elif mode == "workflow_non_sha_ref":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins("dev", PIN_0995, PIN_0995)
+    elif mode == "workflow_missing_ref":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = (
+            "name: Nonprod Deploy\njobs:\n  j:\n    steps:\n"
+            f"      - name: {LEASE_CONTROLLER_CHECKOUT_STEP}\n"
+            "        with:\n          path: .lease-controller\n"
+        )
+    elif mode == "workflow_non_base64":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = {"type": "file", "encoding": "none", "content": ""}
+    elif mode == "workflow_corrupt_base64":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = {"type": "file", "encoding": "base64", "content": "!!!not-base64!!!"}
+    elif mode == "compensate_missing_var":
+        backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = "#!/usr/bin/env bash\nset -euo pipefail\n"
+    elif mode == "compensate_non_sha_var":
+        backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin("not-a-40-char-sha")
+    elif mode == "compensate_duplicate_var":
+        backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = (
+            f'PINNED_LEASE_CONTROLLER_SHA="{PIN_0995}"\nPINNED_LEASE_CONTROLLER_SHA="{PIN_A4B0}"\n'
+        )
+
+    result = run(apply=True)
+    assert result["state"] == "held_lease_controller_pin_mismatch"
+    assert result["reason"] == "unreadable_lease_controller_pin"
+    assert result["dev_tip_sha"] == SHA_AA9D
+    assert result.get("pin_check_error")
+    assert not backend.dispatches
+    summary = summary_lines(result)
+    lines = summary.splitlines()
+    assert len(lines) == 1
+    assert "release is held until a green backend carries the workflow pin" in lines[0]
+    assert "this is not a broken trigger" in lines[0]
+
+
+def test_pin_check_runtime_budget_read_counts_and_non_dispatch_ticks():
+    # Candidate == dev tip -> 2 contents reads (compensate script deduplicated).
+    backend, _, _, _, run = setup_pair(OLD, F)
+    assert run(apply=True)["state"] == "dispatched"
+    assert len(backend.contents_reads) == 2
+
+    # Candidate != dev tip -> 3 contents reads (at most three per tick).
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.sha = SHA_AA9D
+    backend.ci = "cancelled"
+    backend.extra_ci = [(20, SHA_CD5E, "success")]
+    backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
+    assert run(apply=True)["state"] == "dispatched"
+    assert len(backend.contents_reads) == 3
+
+    # Non-pre-dispatch exits make 0 contents reads.
+    b_up, _, _, _, r_up = setup_pair(B, F)
+    assert r_up(apply=True)["state"] == "up_to_date"
+    assert b_up.contents_reads == []
+
+    for label, configure in [
+        ("inspect_only", lambda b, f, r: r(apply=False)),
+        ("waiting_for_ci", lambda b, f, r: (setattr(b, "ci", "cancelled"), r(apply=True))[-1]),
+        ("busy_initial", lambda b, f, r: (setattr(b, "active", True), r(apply=True))[-1]),
+        ("quiet_window", lambda b, f, r: r(apply=True, quiet_windows=DEFAULTS, now=utc(18, 3, 0))),
+        ("superseded", lambda b, f, r: (setattr(b, "move_on_read", True), r(apply=True))[-1]),
+        ("failed_pair", lambda b, f, r: (setattr(b, "deploys", [deploy_run(10, "failure")]), r(apply=True))[-1]),
+    ]:
+        b, fe, _, _, r = setup_pair(OLD, F)
+        res = configure(b, fe, r)
+        assert res["state"] != "dispatched", label
+        assert b.contents_reads == [], label
+
+    # Pre-dispatch busy (becomes active after inspection) also runs before pin check -> 0 contents reads.
+    b_busy, _, _, _, r_busy = setup_pair(OLD, F)
+    orig_get_ref = b_busy.get_ref
+    def flip_active_on_reselect(ref):
+        sha = orig_get_ref(ref)
+        if b_busy.reads == 2:
+            b_busy.active = True
+        return sha
+    b_busy.get_ref = flip_active_on_reselect
+    assert r_busy(apply=True)["state"] == "deployment_in_progress"
+    assert b_busy.contents_reads == []
+
+    # Report-only skip makes 0 contents reads.
+    b, _, _, _, r = setup_pair(OLD, F)
+    b.comparisons[f"{OLD}...{B}"] = report_compare(
+        files=[{"filename": "docs/operations/problem-register.md", "status": "modified"}]
+    )
+    assert r(apply=True)["state"] == "report_only_no_deploy"
+    assert b.contents_reads == []
+
+
+def test_pin_parsers_match_live_workflow_and_compensate_script_and_ignore_block_scalars():
+    root = Path(__file__).resolve().parents[1]
+    workflow_text = (root / DEPLOY_WORKFLOW_PATH).read_text(encoding="utf-8")
+    compensate_text = (root / COMPENSATE_SCRIPT_PATH).read_text(encoding="utf-8")
+
+    workflow_pins = parse_workflow_lease_controller_pins(workflow_text)
+    compensate_pin = parse_compensate_lease_controller_pin(compensate_text)
+
+    # Cross-check against full YAML parse of the live workflow.
+    parsed = yaml.safe_load(workflow_text)
+    yaml_pins = [
+        step["with"]["ref"]
+        for job in parsed["jobs"].values()
+        for step in (job.get("steps") or [])
+        if isinstance(step, dict) and step.get("name") == LEASE_CONTROLLER_CHECKOUT_STEP
+    ]
+    assert len(workflow_pins) == 3
+    assert workflow_pins == yaml_pins
+    assert set(workflow_pins) == {compensate_pin}
+
+    # Block scalars (`run: |`) cannot spoof a Checkout pinned lease controller step, and
+    # quoted/commented refs and shell assignments parse cleanly.
+    tricky_workflow = (
+        "jobs:\n"
+        "  a:\n"
+        "    steps:\n"
+        "      - name: Script containing decoy\n"
+        "        run: |\n"
+        "          cat <<'EOF'\n"
+        "          - name: Checkout pinned lease controller\n"
+        "            with:\n"
+        f"              ref: {PIN_A4B0}\n"
+        "          EOF\n"
+        "      - name: \"Checkout pinned lease controller\" # real step\n"
+        "        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5\n"
+        "        with:\n"
+        f"          ref: '{PIN_0995}' # pinned trust root\n"
+    )
+    assert parse_workflow_lease_controller_pins(tricky_workflow) == [PIN_0995]
+    tricky_compensate = (
+        "#!/usr/bin/env bash\n"
+        f"# PINNED_LEASE_CONTROLLER_SHA=\"{PIN_A4B0}\"\n"
+        f"PINNED_LEASE_CONTROLLER_SHA='{PIN_0995}' # trust root\n"
+    )
+    assert parse_compensate_lease_controller_pin(tricky_compensate) == PIN_0995
+
+
+def test_pin_hold_preserves_frontend_gate_skips(tmp_path, monkeypatch):
+    # A skipped frontend commit plus a backend pin mismatch keeps the skip line alongside
+    # the pin hold line and dispatches nothing.
+    backend, frontend, _, _, run = setup_pair(OLD, OLD)
+    f_bad, f_good = "e" * 40, "d" * 40
+    frontend.sha = f_bad
+    frontend.extra_ci = [(0, f_good, "success")]  # older than tip f_bad (id=1)
+    frontend.gate = [(10, f_bad, "completed", "failure"), (9, f_good, "completed", "success")]
+    frontend.comparisons[f"{f_good}...{f_bad}"] = ahead()
+    frontend.comparisons[f"{OLD}...{f_good}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, B)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, B)] = _compensate_with_pin(PIN_A4B0)
+
+    result = run(apply=True)
+    assert result["state"] == "held_lease_controller_pin_mismatch"
+    assert result["frontend_sha"] == f_good
+    assert result["frontend_gate_skips"][0]["frontend_sha"] == f_bad
+    assert not backend.dispatches
+    text = summary_lines(result)
+    assert "frontend gate skip" in text
+    assert "lease controller pin mismatch" in text
+    assert "this is not a broken trigger" in text
+
+    # main() writes the held state + one-line summary and exits 0 (not a broken trigger).
+    summary_file = tmp_path / "step-summary.md"
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+    monkeypatch.delenv("DEV_DEPLOY_QUIET_WINDOWS", raising=False)
+    monkeypatch.setattr(_selector, "reconcile", lambda *a, **kw: dict(result))
+    monkeypatch.setattr(sys, "argv", ["auto_deploy_dev_pair.py", "--fe-url", "https://fe.test",
+                                      "--bff-url", "https://bff.test", "--apply"])
+    assert _selector.main() == 0
+    written = summary_file.read_text(encoding="utf-8")
+    assert "- state: held_lease_controller_pin_mismatch\n" in written
+    assert "release is held until a green backend carries the workflow pin" in written
+    assert "this is not a broken trigger" in written

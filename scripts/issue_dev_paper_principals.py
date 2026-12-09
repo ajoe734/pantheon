@@ -45,6 +45,11 @@ GOVERNANCE_RUNTIME_READER_SUBJECT = "pantheon-dev-governance-runtime-binding-rea
 TTL_SECONDS = 24 * 60 * 60
 CASE_FILE_MEMORY_SUBJECT = "pantheon-dev-research-case-file-memory-reader"
 CASE_FILE_ACTOR_ROLES = "consultation_session"
+# Operator decision 2026-12-08 (chat e181450a, "同意"): the research demand case file (case-file-rd-*) gets the
+# same dev collector research grant as the persona case file. Dedicated Search-only read role: it is admitted by
+# the Search read routes alone and by no memory/Agora/other owner write route, and no Search admin route.
+CASE_FILE_SEARCH_SUBJECT = "pantheon-dev-research-case-file-search-reader"
+CASE_FILE_SEARCH_ROLE = "case_file_search_reader"
 READERS = {
     # Paper runtimes (via the fleet reconciler) -> registry owner entry GET ONLY, for the report-only
     # member baseline comparison. registry-reader is the existing read-only role; dev tenant only.
@@ -109,9 +114,10 @@ READERS = {
     "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN": ("pantheon-dev-research-case-file-telemetry-reader", "viewer"),
     "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN": ("pantheon-dev-research-case-file-registry-reader", "registry-reader"),
     "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN": ("pantheon-dev-research-case-file-persona-pool-reader", "persona_pool_reader"),
-    # No search reader is issued: every existing search read role can write (researcher is a memory write role;
-    # analyst writes Agora notes/signals), so the search owner stays unset and the case file records its own
-    # unavailable reason for search.
+    # Search reader for the research demand case file only (never the evolution executor case file), issued by
+    # operator decision 2026-12-08. It carries the dedicated Search-only read role, because every pre-existing
+    # search read role can write (researcher is a memory write role; analyst writes Agora notes/signals).
+    "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN": (CASE_FILE_SEARCH_SUBJECT, CASE_FILE_SEARCH_ROLE),
     # Meeting roster resolution -> persona owner directory (GET /api/personas) ONLY. viewer is the existing
     # read-only persona role (no write/admin/decide role); a file, never an env value.
     "CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN": ("pantheon-dev-consultation-persona-directory-reader", "viewer"),
@@ -255,7 +261,13 @@ TELEMETRY_PRODUCERS = {
         "control-plane-bff-health-monitor", "service", ["control-plane-bff"]),
 }
 SEARCH_ACCESS_SCOPES = ["operator", "research", "public"]
-SEARCH_SCOPED_VARIABLES = frozenset({"PERSONA_SEARCH_SERVICE_TOKEN"})
+SEARCH_SCOPED_VARIABLES = frozenset({"PERSONA_SEARCH_SERVICE_TOKEN", "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"})
+# Operator-approved dev-only grant (2026-12-07): the persona-internal case-file Search reader may read
+# collector_public_web research rows for decision_case_file. Only SEARCH_SCOPED_VARIABLES carry these.
+SEARCH_LICENSE_SCOPES = ["internal", "open", "collector_public_web"]
+SEARCH_ENTITLEMENTS = [
+    "news-research", "social-research", "macro-research", "paper-research", "collector-research",
+]
 CONSUMER_FILES = {
     "deployment": (
         "DEPLOYMENT_REGISTRY_SERVICE_TOKEN",
@@ -286,6 +298,8 @@ CONSUMER_FILES = {
         "EVOLUTION_REGISTRY_SERVICE_TOKEN",
         "EVOLUTION_PERSONA_SERVICE_TOKEN",
         "EVOLUTION_EXECUTE_PROPOSER_TOKEN",
+        # Existing Capital GET reader only; no scheduler proposer/gate credentials.
+        "AUTO_CONSUMER_CAPITAL_TOKEN",
     ),
     "evolution-daily-sweep-scheduler": (
         "AUTO_CONSUMER_PERSONA_TOKEN",
@@ -321,6 +335,7 @@ CONSUMER_FILES = {
         "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN",
+        "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
     ),
     "persona-evaluator-agent": (
         "PERSONA_EVALUATOR_BFF_TOKEN",
@@ -335,7 +350,10 @@ CONSUMER_FILES = {
                          "CONSULTATION_MEMORY_READ_TOKEN", "CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN",
                          "CONSULTATION_TELEMETRY_READ_TOKEN",
                          "CONSULTATION_RESEARCH_SERVICE_TOKEN",
-                         "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN"),
+                         "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN",
+                         # Same principal as the persona daily-cycle reader: meeting case files read Search
+                         # through PANTHEON_SEARCH_SERVICE_TOKEN_FILE so reissued claims rotate in place.
+                         "PERSONA_SEARCH_SERVICE_TOKEN"),
     "training-session-svc": ("TRAINING_SESSION_SOURCE_READ_TOKEN", "TRAINING_SESSION_PERSONA_AUTHORITY_TOKEN"),
     "source-ingest-agora-projector": ("AGORA_PROJECTOR_SERVICE_JWT",),
     "openclaw-gateway-adapter": ("OPENCLAW_ADAPTER_MEMORY_TOKEN",),
@@ -379,6 +397,8 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
         scope: str,
         producers: list[str] | None = None,
         access_scopes: list[str] | None = None,
+        license_scopes: list[str] | None = None,
+        entitlements: list[str] | None = None,
         azp: str | None = None,
     ) -> str:
         claims = {
@@ -391,6 +411,10 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
             claims["allowed_producers"] = list(producers)
         if access_scopes:
             claims["access_scopes"] = list(access_scopes)
+        if license_scopes:
+            claims["license_scopes"] = list(license_scopes)
+        if entitlements:
+            claims["entitlements"] = list(entitlements)
         if azp:
             claims["azp"] = azp
         encode = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=")
@@ -418,6 +442,8 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
             role,
             "pantheon:dev-owner-read",
             access_scopes=SEARCH_ACCESS_SCOPES if variable in SEARCH_SCOPED_VARIABLES else None,
+            license_scopes=SEARCH_LICENSE_SCOPES if variable in SEARCH_SCOPED_VARIABLES else None,
+            entitlements=SEARCH_ENTITLEMENTS if variable in SEARCH_SCOPED_VARIABLES else None,
         )
         for variable, (subject, role) in READERS.items()
     }
@@ -578,6 +604,8 @@ def healthy_files(root: Path, env: Mapping[str, str], *, now: int | None = None)
                 expected["allowed_producers"] = producers
             if variable in SEARCH_SCOPED_VARIABLES:
                 expected["access_scopes"] = SEARCH_ACCESS_SCOPES
+                expected["license_scopes"] = SEARCH_LICENSE_SCOPES
+                expected["entitlements"] = SEARCH_ENTITLEMENTS
             if variable == "PERSONA_ALLOCATION_TOKEN":
                 expected["azp"] = "control-plane-bff"
             if any(claims.get(key) != value for key, value in expected.items()):

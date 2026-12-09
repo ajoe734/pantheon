@@ -1,0 +1,1863 @@
+"""Service-bound HTTP E2E tests for PERSONA-TOOL-P1-B-20261201.
+
+Exercises REAL FastAPI services (Persona write owner + Governance service), REAL
+sync_and_verify_persona_tool_profile under agent_registry_lock, REAL PersonaToolBroker
+(SQLite-backed), and the executable read-only acceptance probe.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services.runtime_auth_inbound import encode_jwt_hs256
+
+from integrations.openclaw.persona_agent_sync import (
+    PERSONA_AGENT_TOOL_PROFILE,
+    PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+    PERSONA_MEMORY_RECALL_TOOL,
+    PERSONA_MENTAL_MODEL_READ_TOOL,
+    PERSONA_PROPOSAL_TOOL,
+    PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+    sync_and_verify_persona_tool_profile,
+)
+from services.control_plane.persona.persona_policy_resolver import (
+    PersonaPolicyResolver,
+    ToolProfile,
+    evaluate_participant_action_capability,
+)
+from services.foundation.reliable_delivery import AtomicJsonRecordStore
+from services.governance import main as gov_main
+from services.governance.approval_authority import ApprovalEvidence
+from services.persona.harness import HarnessSurface, PersistentHarnessOwner
+from services.persona.probe_tool_profile_revision_readback import verify_profile_revision_readback
+from services.persona.tool_capability_requests import PersistentToolCapabilityRequestOwner
+from services.persona.tool_profile_revisions import (
+    MAX_PROFILE_REVISIONS_PER_PERSONA,
+    PersistentToolProfileRevisionOwner,
+)
+from services.persona.write_owner import (
+    CreatePersonaRequest,
+    PersistentCapabilitySnapshotOwner,
+    PersistentPersonaOwner,
+    UpsertCapabilitySnapshotRequest,
+    create_app,
+)
+
+# Import PersonaToolBroker via path (matches services/openclaw-gateway-adapter/test_persona_tool_broker.py).
+_ADAPTER_DIR = str(Path(__file__).resolve().parents[1] / "openclaw-gateway-adapter")
+if _ADAPTER_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR)
+from persona_tool_broker import BrokerConfig, PersonaToolBroker  # noqa: E402
+
+
+JWT_SECRET = "test-p1b-jwt-secret-0123456789abcdef"
+
+
+def _current_t0() -> datetime:
+    """Anchor test clock to current UTC second so Governance future-expiry validation stays deterministic across runs."""
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+class _InMemoryGovernanceCommandStore:
+    """In-memory command store matching PostgresApprovalStore.execute_command for real Governance FastAPI."""
+
+    def __init__(self) -> None:
+        self._decisions: dict[str, Any] = {}
+        self._idempotency: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def get(self, decision_id: str) -> Any:
+        return self._decisions.get(decision_id)
+
+    def list_all(self, **kwargs: Any) -> list[Any]:
+        tenant = kwargs.get("tenant_id")
+        rows = list(self._decisions.values())
+        if tenant:
+            rows = [r for r in rows if r.tenant_id == tenant]
+        return rows
+
+    def find_by_target(self, target_type: str, target_id: str) -> list[Any]:
+        return [
+            d for d in self._decisions.values()
+            if str(getattr(d.target_type, "value", d.target_type)) == str(target_type)
+            and d.target_id == target_id
+        ]
+
+    def execute_command(self, *, command: dict[str, Any], mutate: Any, audit_store: Any = None) -> dict[str, Any]:
+        from services.governance.pg_store import ApprovalCommandConflict
+
+        idem = (command["tenant_id"], command["decision_id"], command["idempotency_key"])
+        if idem in self._idempotency:
+            return copy.deepcopy(self._idempotency[idem])
+        current = copy.deepcopy(self._decisions.get(command["decision_id"]))
+        expected_v = int(command["expected_version"])
+        actual_v = int(getattr(current, "version", 0) or 0) if current is not None else 0
+        if expected_v != actual_v:
+            raise ApprovalCommandConflict(f"expected_version={expected_v} != actual={actual_v}")
+        updated = mutate(current)
+        updated.version = actual_v + 1
+        updated.event_id = f"evt-{updated.decision_id}-v{updated.version}"
+        self._decisions[updated.decision_id] = copy.deepcopy(updated)
+        result = updated.to_dict()
+        self._idempotency[idem] = copy.deepcopy(result)
+        return result
+
+
+def _mint_jwt(
+    *,
+    sub: str,
+    roles: list[str],
+    tenant_id: str = "tenant-alpha",
+    token_kind: str = "operator",
+) -> str:
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    return encode_jwt_hs256(
+        {
+            "sub": sub,
+            "roles": roles,
+            "tenant_id": tenant_id,
+            "token_kind": token_kind,
+            "iss": "pantheon-test-iss",
+            "aud": "pantheon-test-aud",
+            "iat": now_ts - 10,
+            "exp": now_ts + 3600,
+        },
+        secret=JWT_SECRET,
+    )
+
+
+def _baseline_harness_surface(allowed_tools: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "identity_inputs": ["market_regime", "pool_mandate"],
+        "guardrails": {
+            "forbidden_solo_actions": ["live_order"],
+            "allowed_tools": allowed_tools if allowed_tools is not None else list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+        },
+        "consult_policy": [{"action": "widen_universe", "required_roles": ["risk_owner"]}],
+        "tool_guidance": {"persona_memory_recall": "Recall own memory before proposing."},
+        "skills": [],
+        "workflow": {
+            "cadence_seconds": 3600,
+            "steps": ["observe", "orient", "decide", "act", "learn"],
+        },
+        "cycle_thresholds": {"minimum_evidence_count": 1, "minimum_confidence": 0.6},
+        "memory_retrieval_policy": {
+            "scopes": ["own_private", "institutional"],
+            "max_items": 8,
+            "minimum_confidence": 0.5,
+        },
+    }
+
+
+def _valid_tcr_body(
+    *,
+    gap_type: str = "existing_tool_permission",
+    requested_op: str = "tool_search",
+    snapshot_id: str = "snap-base-1",
+    data_classes: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "run_purpose": "daily_cycle",
+        "session_ref": "agent:persona-alpha:openresponses-user:sess-1",
+        "run_ref": "ptr-run-1",
+        "packet_id": "pkt-1",
+        "case_file_id": "cf-1",
+        "proposal_index": 0,
+        "snapshot_id": snapshot_id,
+        "evidence_refs": ["persona:m1", f"capability_snapshot:{snapshot_id}"],
+        "cited_case_file_item_ids": ["facts:pool_shortfall:alpha"],
+        "reason": "Need native Tool Search to discover authorized research capabilities.",
+        "request": {
+            "capability_gap_type": gap_type,
+            "research_question": "Discover governed read-only research tools for event alignment.",
+            "requested_operation": requested_op,
+            "capability_tags": ["tool_discovery", "read_only"],
+            "why_existing_insufficient": "Current baseline profile lacks native tool_search/tool_describe.",
+            "expected_input": "keyword query over session-effective tools",
+            "expected_output": "bounded list of effective tool descriptors",
+            "expected_artifact": "research_evidence_ref",
+            "data_classes": data_classes or ["market_ohlcv"],
+            "min_data_scope": "tenant-alpha read-only daily research",
+            "read_write_behavior": "read_only",
+            "budget": {
+                "max_calls_per_run": 6,
+                "max_latency_seconds": 30,
+                "cost_cap_note": "bounded read-only discovery",
+            },
+            "acceptance_cases": ["tool_search returns verified schema metadata on matching revision"],
+            "snapshot_id": snapshot_id,
+        },
+    }
+
+
+class _SimulatedGatewayState:
+    """Real OpenClaw CLI runner fixture storing agents.list in memory so sync_and_verify_persona_tool_profile runs end-to-end."""
+
+    def __init__(self) -> None:
+        self.agents: list[dict[str, Any]] = [
+            {"id": "main"},
+            {
+                "id": "persona-alpha",
+                "tenant_id": "tenant-alpha",
+                "model": "gw-a/one",
+                "tools": copy.deepcopy(PERSONA_AGENT_TOOL_PROFILE),
+                "pantheon_tool_grants": {},
+            },
+            {
+                "id": "persona-child-alpha",
+                "tenant_id": "tenant-alpha",
+                "model": "gw-a/one",
+                "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+            },
+        ]
+        self.fail_next_set = False
+        self.on_before_readback: Any = None
+        self.set_calls = 0
+
+    def runner(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        def ok(stdout: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, stdout, "")
+
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return ok(json.dumps(self.agents))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return ok(json.dumps({"primary": "gw-a/one", "fallbacks": ["gw-b/two"]}))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.models"]:
+            return ok(json.dumps({
+                "gw-a/one": {"agentRuntime": {"id": "openclaw"}},
+                "gw-b/two": {"agentRuntime": {"id": "openclaw"}},
+            }))
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            if callable(self.on_before_readback):
+                cb = self.on_before_readback
+                self.on_before_readback = None
+                cb()
+            return ok(json.dumps(self.agents))
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            self.set_calls += 1
+            if self.fail_next_set:
+                return subprocess.CompletedProcess(args, 1, "", "gateway_timeout")
+            self.agents = json.loads(args[4])
+            return ok("{}")
+        return ok("{}")
+
+    def lookup(self, agent_id: str) -> dict[str, Any] | None:
+        return copy.deepcopy(next((a for a in self.agents if a.get("id") == agent_id), None))
+
+
+def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PANTHEON_RUNTIME_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_ISSUER", "pantheon-test-iss")
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_AUDIENCE", "pantheon-test-aud")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_ISSUER", "pantheon-test-iss")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_AUDIENCE", "pantheon-test-aud")
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "gateway-reg.lock"))
+
+    t0 = _current_t0()
+    clock = {"now": t0}
+    now_fn = lambda: clock["now"]
+
+    gov_store = _InMemoryGovernanceCommandStore()
+    monkeypatch.setattr(gov_main, "store", gov_store)
+    gov_client = TestClient(gov_main.app)
+
+    proposer_token = _mint_jwt(sub="persona-svc", roles=["approval_proposer"], tenant_id="tenant-alpha")
+    gov_reader_token = _mint_jwt(sub="persona-verifier", roles=["approval_reader"], tenant_id="tenant-alpha")
+
+    def gov_sender(payload: dict[str, Any]) -> dict[str, Any]:
+        did = payload["decision_id"]
+        headers = {"Authorization": f"Bearer {proposer_token}", "Idempotency-Key": did}
+        get_r = gov_client.get(f"/api/governance/approvals/{did}", headers=headers)
+        if get_r.status_code == 200:
+            return get_r.json()
+        post_r = gov_client.post("/api/governance/approvals", json=payload, headers=headers)
+        assert post_r.status_code in (200, 201), post_r.text
+        return post_r.json()
+
+    def gov_reader(decision_id: str) -> ApprovalEvidence:
+        r = gov_client.get(
+            f"/api/governance/approvals/{decision_id}",
+            headers={"Authorization": f"Bearer {gov_reader_token}"},
+        )
+        if r.status_code != 200:
+            from services.governance.approval_authority import ApprovalInvalid
+            raise ApprovalInvalid(f"Governance returned {r.status_code}")
+        return ApprovalEvidence.model_validate(r.json())
+
+    gw = _SimulatedGatewayState()
+
+    def gw_syncer(persona_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return sync_and_verify_persona_tool_profile(
+            persona_dict,
+            runner=gw.runner,
+            soul_writer=lambda *_: None,
+            **kwargs,
+        )
+
+    persona_owner = PersistentPersonaOwner(AtomicJsonRecordStore(tmp_path / "personas.json"))
+    cap_owner = PersistentCapabilitySnapshotOwner(AtomicJsonRecordStore(tmp_path / "snapshots.json"))
+    req_owner = PersistentToolCapabilityRequestOwner(
+        AtomicJsonRecordStore(tmp_path / "requests.json"),
+        persona_owner,
+        capability_owner=cap_owner,
+        governance_sender=gov_sender,
+        now=now_fn,
+    )
+    profile_owner = PersistentToolProfileRevisionOwner(
+        persona_owner,
+        capability_owner=cap_owner,
+        request_owner=req_owner,
+        governance_reader=gov_reader,
+        gateway_syncer=gw_syncer,
+        now=now_fn,
+    )
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    persona_app = create_app(
+        owner=persona_owner,
+        capability_owner=cap_owner,
+        harness_owner=harness_owner,
+        tool_capability_request_owner=req_owner,
+        tool_profile_revision_owner=profile_owner,
+    )
+    persona_client = TestClient(persona_app)
+
+    # Seed ordinary enrolled persona-alpha with active harness + baseline daily snapshot.
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="seed",
+            persona_id="persona-alpha",
+            name="Alpha",
+            mandate="Quantitative daily research",
+            lifecycle_state="draft",
+            tenant_id="tenant-alpha",
+        )
+    )
+    # Advance to paper_owner via direct record store seed (matches existing harness/P1-A tests).
+    raw_p = persona_owner._records.get("persona-alpha")
+    assert raw_p is not None
+    persona_owner._records.compare_and_set("persona-alpha", raw_p, {**raw_p, "lifecycle_state": "paper_owner"})
+    harness_owner.initialize("persona-alpha", HarnessSurface.model_validate(_baseline_harness_surface()), "seed")
+
+    base_state = profile_owner.get_profile_state(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    base_rev = base_state["active_revision"]
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="seed",
+            snapshot_id="snap-base-1",
+            persona_id="persona-alpha",
+            capabilities=["research_note"],
+            effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            effective_workflows=["persona_daily_cycle"],
+            generated_at=t0.isoformat().replace("+00:00", "Z"),
+            source_refs=[f"tool_profile_revision:{base_rev}"],
+            metadata={"tenant_id": "tenant-alpha", "scope": "daily_cycle", "profile_revision": base_rev},
+        )
+    )
+
+    # Seed a second persona in tenant-alpha and a consultable panel persona for negative tests.
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="seed",
+            persona_id="persona-beta",
+            name="Beta",
+            mandate="Second persona",
+            lifecycle_state="draft",
+            tenant_id="tenant-alpha",
+        )
+    )
+    raw_b = persona_owner._records.get("persona-beta")
+    assert raw_b is not None
+    persona_owner._records.compare_and_set("persona-beta", raw_b, {**raw_b, "lifecycle_state": "paper_owner"})
+    harness_owner.initialize("persona-beta", HarnessSurface.model_validate(_baseline_harness_surface()), "seed")
+
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="seed",
+            persona_id="persona-panel",
+            name="Risk Panel",
+            mandate="Consultation panel",
+            lifecycle_state="draft",
+            tenant_id="tenant-alpha",
+            consult_policy_id="consult-panel.non-trading",
+            metadata={"persona_class": "consult_panel", "trading": False, "consultable": True},
+        )
+    )
+
+    return {
+        "t0": t0,
+        "clock": clock,
+        "gov_client": gov_client,
+        "gov_store": gov_store,
+        "persona_client": persona_client,
+        "persona_owner": persona_owner,
+        "cap_owner": cap_owner,
+        "req_owner": req_owner,
+        "profile_owner": profile_owner,
+        "harness_owner": harness_owner,
+        "gw": gw,
+        "base_rev": base_rev,
+        "admin_token": _mint_jwt(sub="admin-1", roles=["persona.admin"], tenant_id="tenant-alpha"),
+        "viewer_token": _mint_jwt(sub="viewer-1", roles=["viewer", "approval_reader"], tenant_id="tenant-alpha"),
+        "reviewer_token": _mint_jwt(sub="gov-reviewer-1", roles=["risk_owner"], tenant_id="tenant-alpha"),
+        "proposer_token": proposer_token,
+        "tenant_b_token": _mint_jwt(sub="admin-b", roles=["persona.admin"], tenant_id="tenant-beta"),
+    }
+
+
+def _make_grant_scope(
+    req_rec: dict[str, Any],
+    *,
+    tools: list[str] | None = None,
+    decision_kind: str = "tool_use_grant",
+    tool_version: str = "2026.7.1",
+) -> dict[str, Any]:
+    return {
+        "decision_kind": decision_kind,
+        "tenant_id": req_rec["tenant_id"],
+        "persona_id": req_rec["persona_id"],
+        "request_id": req_rec["request_id"],
+        "request_version": str(req_rec["version"]),
+        "content_digest": req_rec["content_digest"],
+        "run_purpose": "daily_cycle",
+        "granted_tools": tools if tools is not None else ["tool_search", "tool_describe"],
+        "tool_version": tool_version,
+        "schema_digest": "sha256:" + "d" * 64,
+        "server_id": "openclaw-gateway-core",
+        "data_classes": ["market_ohlcv"],
+        "read_write_behavior": "read_only",
+    }
+
+
+def _approve_in_governance(
+    env: dict[str, Any],
+    req_rec: dict[str, Any],
+    *,
+    outcome: str = "approved",
+    grant_scope: dict[str, Any] | None = None,
+    expires_delta_hours: int = 24,
+    conditions: list[str] | None = None,
+    actor_token: str | None = None,
+    actor_id: str = "gov-reviewer-1",
+    actor_role: str = "risk_owner",
+) -> Any:
+    did = req_rec["governance_decision_id"]
+    tok = actor_token or env["reviewer_token"]
+    exp = (env["clock"]["now"] + timedelta(hours=expires_delta_hours)).isoformat().replace("+00:00", "Z")
+    body: dict[str, Any] = {
+        "expected_version": 1,
+        "actor_role": actor_role,
+        "actor_id": actor_id,
+        "outcome": outcome,
+        "rationale": "Reviewed scope, version, and minimal read-only grant.",
+        "expires_at": exp,
+    }
+    if conditions is not None:
+        body["conditions"] = conditions
+    if grant_scope is not None:
+        body["grant_scope"] = grant_scope
+    return env["gov_client"].post(
+        f"/api/governance/approvals/{did}/decide",
+        json=body,
+        headers={"Authorization": f"Bearer {tok}", "Idempotency-Key": f"decide-{did}-{outcome}"},
+    )
+
+
+def test_p1b_full_e2e_approved_applied_effective_new_session_and_revocation(tmp_path, monkeypatch):
+    """End-to-end proof of request -> Governance approve -> apply -> Gateway sync -> new session -> revoke across old/child/new sessions."""
+    env = _build_stack(tmp_path, monkeypatch)
+    p_client = env["persona_client"]
+    g_client = env["gov_client"]
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    viewer_hdr = {"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    # 1. Submit ToolCapabilityRequest (P1-A intake -> real Governance proposal).
+    r_sub = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(),
+        headers={**admin_hdr, "Idempotency-Key": "p1b-e2e-req-1"},
+    )
+    assert r_sub.status_code == 201, r_sub.text
+    req_rec = r_sub.json()
+    decision_id = req_rec["governance_decision_id"]
+
+    # 2. Proposer cannot decide its own proposal!
+    self_decide = _approve_in_governance(
+        env,
+        req_rec,
+        grant_scope=_make_grant_scope(req_rec),
+        actor_token=env["proposer_token"],
+        actor_id="persona-svc",
+        actor_role="risk_owner",
+    )
+    assert self_decide.status_code in (400, 403), self_decide.text
+
+    # Qualified reviewer decides in Governance -> APPROVED (not yet applied or effective).
+    dec_r = _approve_in_governance(env, req_rec, grant_scope=_make_grant_scope(req_rec))
+    assert dec_r.status_code == 200, dec_r.text
+    gov_read = g_client.get(
+        f"/api/governance/approvals/{decision_id}",
+        headers={"Authorization": f"Bearer {env['viewer_token']}"},
+    )
+    assert gov_read.status_code == 200
+    gov_doc = gov_read.json()
+    assert gov_doc["decision"] == "approved"
+    assert gov_doc["target_version"] == "1"
+    assert gov_doc["proposal_content_digest"] == req_rec["content_digest"]
+    assert gov_doc["metadata"]["grant_scope"]["granted_tools"] == ["tool_search", "tool_describe"]
+
+    # Distinguish APPROVED vs APPLIED vs EFFECTIVE:
+    # While only APPROVED in Governance, Persona action-capability MUST NOT have tool_search.
+    cap_approved = p_client.get(
+        "/api/personas/persona-alpha/action-capability?run_purpose=daily_cycle",
+        headers=viewer_hdr,
+    ).json()
+    assert "tool_search" not in cap_approved["effective_tools"]
+
+    # 3. APPLY via CAS against expected_base_revision -> APPLIED (pending sync, NOT yet effective!).
+    apply_r = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": req_rec["request_id"],
+            "decision_id": decision_id,
+            "expected_base_revision": env["base_rev"],
+        },
+        headers={**admin_hdr, "Idempotency-Key": "apply-1"},
+    )
+    assert apply_r.status_code == 201, apply_r.text
+    applied = apply_r.json()
+    rev_r2 = applied["revision_id"]
+    assert applied["state"] == "applied"
+    assert applied["effective"] is False
+    assert applied["base_revision_id"] == env["base_rev"]
+    assert applied["active_revision"] == env["base_rev"]
+    assert applied["pending_revision"] == rev_r2
+
+    # Idempotent replay of apply returns 200 without duplicating revision.
+    replay_r = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": req_rec["request_id"],
+            "decision_id": decision_id,
+            "expected_base_revision": env["base_rev"],
+        },
+        headers={**admin_hdr, "Idempotency-Key": "apply-1-retry"},
+    )
+    assert replay_r.status_code == 200
+    assert replay_r.json()["revision_id"] == rev_r2
+    assert replay_r.json()["idempotent_replay"] is True
+
+    # While APPLIED (pending sync), action-capability STILL does NOT expose tool_search!
+    cap_applied = p_client.get(
+        "/api/personas/persona-alpha/action-capability?run_purpose=daily_cycle",
+        headers=viewer_hdr,
+    ).json()
+    assert "tool_search" not in cap_applied["effective_tools"]
+    assert cap_applied["pending_profile_revision"] == rev_r2
+    assert cap_applied["active_profile_revision"] == env["base_rev"]
+
+    # 4. SYNC & READBACK -> EFFECTIVE (Gateway synced + verified + immutable CapabilitySnapshot issued!).
+    sync_r = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": rev_r2, "decision_id": decision_id},
+        headers=admin_hdr,
+    )
+    assert sync_r.status_code == 200, sync_r.text
+    synced = sync_r.json()
+    assert synced["state"] == "effective"
+    assert synced["effective"] is True
+    assert synced["active_revision"] == rev_r2
+    assert synced["pending_revision"] is None
+    snap_r2 = synced["snapshot_id"]
+    assert snap_r2.startswith("snap-persona-alpha-")
+    assert synced["gateway_sync"]["verified_revision"] == rev_r2
+
+    # Verify real PersonaToolBroker wired directly to Persona owner HTTP + Gateway agents.list + Gateway catalog!
+    def http_cap_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id=None):
+        q = f"run_purpose={run_purpose}" + (f"&snapshot_id={snapshot_id}" if snapshot_id else "")
+        res = p_client.get(
+            f"/api/personas/{persona_id}/action-capability?{q}",
+            headers={"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": tenant_id},
+        )
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    def gw_catalog(persona_id: str, *, session_key: str):
+        return {
+            "status": "ok",
+            "runner": "embedded",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:gw-p1b",
+            "tools": [
+                {
+                    "name": t,
+                    "version": "2026.7.1",
+                    "server_id": "openclaw-gateway-core",
+                    "schema_digest": "sha256:" + "d" * 64,
+                }
+                for t in ("read", PERSONA_MEMORY_RECALL_TOOL, PERSONA_MENTAL_MODEL_READ_TOOL,
+                          PERSONA_CAPABILITY_SNAPSHOT_TOOL, PERSONA_PROPOSAL_TOOL, "tool_search", "tool_describe")
+            ],
+        }
+
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="brk-tok", state_path=str(tmp_path / "broker.sqlite")),
+        agent_lookup=env["gw"].lookup,
+        memory_get=lambda *a, **kw: {},
+        capability_get=http_cap_get,
+        gateway_catalog_get=gw_catalog,
+    )
+    b_auth = "Bearer brk-tok"
+
+    # Old session bound to snap-base-1 does NOT get widened with tool_search!
+    broker.register_run(
+        "persona-alpha", "daily_cycle", "sess-old", tenant_id="tenant-alpha", snapshot_id="snap-base-1",
+    )
+    old_call = broker.handle(
+        authorization=b_auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": "persona-alpha",
+            "run_id": "run-old",
+            "session_key": "agent:persona-alpha:openresponses-user:sess-old",
+            "params": {"query": "events"},
+        },
+    )
+    assert old_call.status_code == 403 and old_call.body["reason"] == "tool_not_authorized_by_owner"
+    # Old session's original tools still work!
+    old_read = broker.handle(
+        authorization=b_auth,
+        authorize_only=True,
+        body={
+            "tool": "read",
+            "agent_id": "persona-alpha",
+            "run_id": "run-old",
+            "session_key": "agent:persona-alpha:openresponses-user:sess-old",
+            "params": {"path": "SOUL.md"},
+        },
+    )
+    assert old_read.status_code == 200 and old_read.body["allowed"] is True
+
+    # New session bound to snap-r2 gets FIRST REAL ALLOWED CALL on matching version & grant!
+    new_run = broker.register_run(
+        "persona-alpha", "daily_cycle", "sess-new", tenant_id="tenant-alpha", snapshot_id=snap_r2,
+    )
+    new_call = broker.handle(
+        authorization=b_auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": "persona-alpha",
+            "run_id": "run-new",
+            "session_key": "agent:persona-alpha:openresponses-user:sess-new",
+            "params": {"query": "events"},
+        },
+    )
+    assert new_call.status_code == 200
+    assert new_call.body["allowed"] is True
+    assert new_call.body["profile_revision"] == rev_r2
+
+    # P0 capability snapshot call in new session confirms matching revision, tool version & tenant!
+    snap_auth = broker.handle(
+        authorization=b_auth,
+        authorize_only=True,
+        body={
+            "tool": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+            "agent_id": "persona-alpha",
+            "run_id": "run-new",
+            "session_key": "agent:persona-alpha:openresponses-user:sess-new",
+            "tool_call_id": "tc-snap-r2",
+            "params": {},
+        },
+    )
+    assert snap_auth.status_code == 200
+    snap_call = broker.handle(
+        authorization=b_auth,
+        authorize_only=False,
+        body={
+            "tool": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+            "agent_id": "persona-alpha",
+            "run_id": "run-new",
+            "session_key": "agent:persona-alpha:openresponses-user:sess-new",
+            "tool_call_id": "tc-snap-r2",
+            "params": {},
+        },
+    )
+    assert snap_call.status_code == 200
+    snap_payload = snap_call.body["result"]
+    assert snap_payload["profile_revision"] == rev_r2
+    assert snap_payload["tenant_id"] == "tenant-alpha"
+    eff_by_id = {item["capability_id"]: item for item in snap_payload["effective"]}
+    assert "tool_search" in eff_by_id
+    assert eff_by_id["tool_search"]["version"] == "2026.7.1"
+
+    # Registered research_child linked to new_run succeeds while grant is active.
+    broker.register_child_delegation(
+        new_run["run_ref"],
+        child_agent_id="persona-child-alpha",
+        child_run_id="cr-e2e-1",
+        case_ref="case-e2e-1",
+    )
+    broker.register_run(
+        "persona-child-alpha",
+        "research_child",
+        "sess-child",
+        tenant_id="tenant-alpha",
+        parent_persona_id="persona-alpha",
+        parent_run_ref=new_run["run_ref"],
+        parent_snapshot_id=snap_r2,
+        child_run_id="cr-e2e-1",
+    )
+    child_ok = broker.handle(
+        authorization=b_auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": "persona-child-alpha",
+            "run_id": "run-child",
+            "session_key": "agent:persona-child-alpha:openresponses-user:sess-child",
+            "params": {"query": "events"},
+        },
+    )
+    assert child_ok.status_code == 200 and child_ok.body["allowed"] is True
+
+    # Read-only acceptance probe verifies complete request -> decision -> revision -> action-capability alignment!
+    probe_report = verify_profile_revision_readback(
+        persona_get=lambda path: p_client.get(path, headers=viewer_hdr).json(),
+        governance_get=lambda path: g_client.get(
+            path, headers={"Authorization": f"Bearer {env['viewer_token']}"}
+        ).json(),
+        tenant_id="tenant-alpha",
+        persona_id="persona-alpha",
+        decision_id=decision_id,
+    )
+    assert probe_report["passed"] is True, probe_report
+    assert probe_report["active_revision"] == rev_r2
+    assert probe_report["decision_id"] == decision_id
+
+    # 5. REVOKE in Governance -> IMMEDIATELY denies old session, registered child, AND brand-new session!
+    rev_r = g_client.post(
+        f"/api/governance/approvals/{decision_id}/revoke",
+        json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+        headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": f"revoke-{decision_id}"},
+    )
+    assert rev_r.status_code == 200, rev_r.text
+    assert rev_r.json()["decision_state"] == "revoked"
+
+    # Even BEFORE reconcile-revocation (via live Governance check!), old session AND child session are denied!
+    for aid, skey, rid in (
+        ("persona-alpha", "agent:persona-alpha:openresponses-user:sess-new", "run-new"),
+        ("persona-child-alpha", "agent:persona-child-alpha:openresponses-user:sess-child", "run-child"),
+    ):
+        denied_live = broker.handle(
+            authorization=b_auth,
+            authorize_only=True,
+            body={"tool": "tool_search", "agent_id": aid, "run_id": rid, "session_key": skey, "params": {}},
+        )
+        assert denied_live.status_code == 403 and denied_live.body["reason"] == "capability_access_revoked"
+
+    # Now reconcile-revocation in Persona owner -> durable tombstone + safe r3 + Gateway re-sync!
+    rec_r = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/reconcile-revocation",
+        json={"decision_id": decision_id, "reason": "governance_revoked"},
+        headers=admin_hdr,
+    )
+    assert rec_r.status_code == 200, rec_r.text
+    rec_doc = rec_r.json()
+    assert rec_doc["status"] == "revoked"
+    assert rec_doc["gateway_sync_status"] == "synced"
+    assert decision_id in rec_doc["revoked_decisions"]
+    snap_r3 = rec_doc["snapshot_id"]
+
+    # Clearing caches and restarting broker against same SQLite state -> old, child, AND new session ALL denied!
+    broker_restarted = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="brk-tok", state_path=str(tmp_path / "broker.sqlite")),
+        agent_lookup=env["gw"].lookup,
+        memory_get=lambda *a, **kw: {},
+        capability_get=http_cap_get,
+        gateway_catalog_get=gw_catalog,
+    )
+    broker_restarted.register_run(
+        "persona-alpha", "daily_cycle", "sess-after-revoke", tenant_id="tenant-alpha", snapshot_id=snap_r3,
+    )
+    for aid, skey, rid in (
+        ("persona-alpha", "agent:persona-alpha:openresponses-user:sess-new", "run-new"),
+        ("persona-child-alpha", "agent:persona-child-alpha:openresponses-user:sess-child", "run-child"),
+        ("persona-alpha", "agent:persona-alpha:openresponses-user:sess-after-revoke", "run-after"),
+    ):
+        denied_after = broker_restarted.handle(
+            authorization=b_auth,
+            authorize_only=True,
+            body={"tool": "tool_search", "agent_id": aid, "run_id": rid, "session_key": skey, "params": {}},
+        )
+        assert denied_after.status_code == 403, (aid, skey, denied_after.body)
+
+
+def test_p1b_rejects_invalid_expired_revoked_superseded_conditional_and_wrong_scope_decisions(tmp_path, monkeypatch):
+    """Step 2 negative matrix: every invalid/wrong-scope/non-tool-use-grant case fails BEFORE profile write."""
+    env = _build_stack(tmp_path, monkeypatch)
+    p_client = env["persona_client"]
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    def _submit(key: str, *, gap_type: str = "existing_tool_permission") -> dict[str, Any]:
+        r = p_client.post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            json=_valid_tcr_body(gap_type=gap_type),
+            headers={**admin_hdr, "Idempotency-Key": key},
+        )
+        assert r.status_code == 201, r.text
+        return r.json()
+
+    def _apply(req_rec: dict[str, Any], *, persona_id: str = "persona-alpha", hdrs: dict[str, str] | None = None, dec_override: str | None = None):
+        return p_client.post(
+            f"/api/personas/{persona_id}/tool-profile/apply",
+            json={
+                "request_id": req_rec["request_id"],
+                "decision_id": dec_override or req_rec["governance_decision_id"],
+                "expected_base_revision": env["base_rev"],
+            },
+            headers={**(hdrs or admin_hdr), "Idempotency-Key": f"apply-{req_rec['request_id']}-{persona_id}"},
+        )
+
+    # 1. Proposed (not decided) -> 409 approval_not_decided
+    req_pending = _submit("neg-pending")
+    r_pend = _apply(req_pending)
+    assert r_pend.status_code == 409 and r_pend.json()["detail"]["reason"] == "approval_not_decided"
+
+    # 2. Rejected decision -> 422 approval_rejected
+    req_rej = _submit("neg-rejected")
+    assert _approve_in_governance(env, req_rej, outcome="rejected").status_code == 200
+    r_rej = _apply(req_rej)
+    assert r_rej.status_code == 422 and r_rej.json()["detail"]["reason"] == "approval_rejected"
+
+    # 3. Approved with unsatisfied conditions -> 422 approval_conditions_unsatisfied
+    req_cond = _submit("neg-cond")
+    assert _approve_in_governance(
+        env, req_cond, outcome="approved_with_conditions",
+        conditions=["security_signoff_pending"],
+        grant_scope=_make_grant_scope(req_cond),
+    ).status_code == 200
+    r_cond = _apply(req_cond)
+    assert r_cond.status_code == 422 and r_cond.json()["detail"]["reason"] == "approval_conditions_unsatisfied"
+
+    # 4. Expired decision -> 409 approval_expired
+    req_exp = _submit("neg-exp")
+    assert _approve_in_governance(
+        env, req_exp, grant_scope=_make_grant_scope(req_exp), expires_delta_hours=1,
+    ).status_code == 200
+    env["clock"]["now"] = env["t0"] + timedelta(hours=2)
+    r_exp = _apply(req_exp)
+    assert r_exp.status_code == 409 and r_exp.json()["detail"]["reason"] == "approval_expired"
+    env["clock"]["now"] = env["t0"]
+
+    # 5. Revoked decision -> 409 approval_revoked
+    req_rev = _submit("neg-rev")
+    assert _approve_in_governance(env, req_rev, grant_scope=_make_grant_scope(req_rev)).status_code == 200
+    assert env["gov_client"].post(
+        f"/api/governance/approvals/{req_rev['governance_decision_id']}/revoke",
+        json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+        headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "rev-neg"},
+    ).status_code == 200
+    r_rev = _apply(req_rev)
+    assert r_rev.status_code == 409 and r_rev.json()["detail"]["reason"] == "approval_revoked"
+
+    # 6. Superseded decision -> 409 approval_superseded
+    req_sup = _submit("neg-sup")
+    assert _approve_in_governance(env, req_sup, grant_scope=_make_grant_scope(req_sup)).status_code == 200
+    gov_dec = env["gov_store"].get(req_sup["governance_decision_id"])
+    gov_dec.supersede("toolcap-newer")
+    r_sup = _apply(req_sup)
+    assert r_sup.status_code == 409 and r_sup.json()["detail"]["reason"] == "approval_superseded"
+
+    # 7. Separate decision kinds: engineering_approval, worker_activation, data_entitlement NEVER grant tool use!
+    for idx, (gap_type, dkind) in enumerate([
+        ("adapter_gap", "engineering_approval"),
+        ("worker_activation", "worker_activation"),
+        ("source_or_entitlement_gap", "data_entitlement"),
+    ]):
+        req_sep = _submit(f"neg-sep-{idx}", gap_type=gap_type)
+        assert _approve_in_governance(
+            env, req_sep, grant_scope=_make_grant_scope(req_sep, tools=[], decision_kind=dkind),
+        ).status_code == 200
+        r_sep = _apply(req_sep)
+        assert r_sep.status_code == 422 and r_sep.json()["detail"]["reason"] == "decision_not_tool_use_grant"
+
+    # 8. Cross-persona & cross-tenant reuse of valid decision fails closed!
+    req_ok = _submit("neg-valid-for-alpha")
+    assert _approve_in_governance(env, req_ok, grant_scope=_make_grant_scope(req_ok)).status_code == 200
+    r_beta = _apply(req_ok, persona_id="persona-beta")
+    assert r_beta.status_code == 404
+    r_cross_tenant = _apply(
+        req_ok,
+        hdrs={"Authorization": f"Bearer {env['tenant_b_token']}", "X-Tenant-Id": "tenant-beta"},
+    )
+    assert r_cross_tenant.status_code == 404
+    # Panel/consultation persona is forbidden.
+    r_panel = _apply(req_ok, persona_id="persona-panel")
+    assert r_panel.status_code == 403 and r_panel.json()["detail"]["reason"] == "consultation_or_non_trading_persona_forbidden"
+
+    # 9. Forging tool_profile_state via PATCH /api/personas/{id} or HarnessPatch is rejected!
+    patch_r = p_client.patch(
+        "/api/personas/persona-alpha",
+        json={"actor_id": "admin-1", "metadata": {"tool_profile_state": {"active_revision": "forged"}}},
+        headers={"Authorization": f"Bearer {env['admin_token']}"},
+    )
+    assert patch_r.status_code == 422
+
+    # 10. ToolProfile non-effective state fails closed in PersonaPolicyResolver!
+    resolver = PersonaPolicyResolver(
+        tool_profiles={"tp-pending": ToolProfile("tp-pending", ["read"], revision="r2", state="applied")},
+    )
+    res = resolver.resolve(type("P", (), {"persona_id": "p", "status": "active", "tool_profile_id": "tp-pending"})())
+    assert res.denied is True and res.effective_tools == []
+
+    # Verify ZERO profile revisions were written across all negative cases!
+    state = p_client.get(
+        "/api/personas/persona-alpha/tool-profile",
+        headers={"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"},
+    ).json()
+    assert state["active_revision"] == env["base_rev"]
+    assert state["pending_revision"] is None
+    assert len(state["revisions"]) == 1
+
+
+def test_p1b_cas_concurrent_approvals_zero_lost_updates_and_gateway_recovery(tmp_path, monkeypatch):
+    """Step 3 & 4: stale base fails closed (409), two concurrent decisions compose cleanly without lost updates,
+    Gateway outage leaves applied (not effective) and retries idempotently, and revoke-during-sync rolls back."""
+    env = _build_stack(tmp_path, monkeypatch)
+    p_client = env["persona_client"]
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    r1_req = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_search"),
+        headers={**admin_hdr, "Idempotency-Key": "cas-req-1"},
+    ).json()
+    r2_req = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_describe"),
+        headers={**admin_hdr, "Idempotency-Key": "cas-req-2"},
+    ).json()
+    assert _approve_in_governance(env, r1_req, grant_scope=_make_grant_scope(r1_req, tools=["tool_search"])).status_code == 200
+    assert _approve_in_governance(env, r2_req, grant_scope=_make_grant_scope(r2_req, tools=["tool_describe"])).status_code == 200
+
+    # Decision 1 applies cleanly onto base_rev -> rev_r2.
+    a1 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": r1_req["request_id"],
+            "decision_id": r1_req["governance_decision_id"],
+            "expected_base_revision": env["base_rev"],
+        },
+        headers={**admin_hdr, "Idempotency-Key": "cas-apply-1"},
+    )
+    assert a1.status_code == 201
+    rev_r2 = a1.json()["revision_id"]
+
+    # Decision 2 racing with stale base_rev FAILS CLOSED with 409 base_revision_conflict (no silent widening!).
+    a2_stale = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": r2_req["request_id"],
+            "decision_id": r2_req["governance_decision_id"],
+            "expected_base_revision": env["base_rev"],
+        },
+        headers={**admin_hdr, "Idempotency-Key": "cas-apply-2-stale"},
+    )
+    assert a2_stale.status_code == 409
+    assert a2_stale.json()["detail"]["reason"] == "base_revision_conflict"
+    req2_after_conflict = p_client.get(
+        f"/api/personas/persona-alpha/tool-capability-requests/{r2_req['request_id']}",
+        headers=admin_hdr,
+    ).json()
+    assert req2_after_conflict["status"] == "apply_failed"
+
+    # Gateway outage during sync -> 503, revision stays applied (not effective)!
+    env["gw"].fail_next_set = True
+    s1_fail = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": rev_r2, "decision_id": r1_req["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert s1_fail.status_code == 503
+    assert s1_fail.json()["detail"]["reason"] == "gateway_sync_unavailable"
+    st_mid = p_client.get("/api/personas/persona-alpha/tool-profile", headers=admin_hdr).json()
+    assert st_mid["active_revision"] == env["base_rev"]
+    assert st_mid["pending_revision"] == rev_r2
+
+    # Gateway recovers -> retry sync completes idempotently!
+    env["gw"].fail_next_set = False
+    s1_ok = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": rev_r2, "decision_id": r1_req["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert s1_ok.status_code == 200 and s1_ok.json()["effective"] is True
+
+    # Now re-read fresh base (rev_r2) and apply Decision 2 -> rev_r3 carries BOTH tool_search AND tool_describe!
+    a2_ok = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": r2_req["request_id"],
+            "decision_id": r2_req["governance_decision_id"],
+            "expected_base_revision": rev_r2,
+        },
+        headers={**admin_hdr, "Idempotency-Key": "cas-apply-2-fresh"},
+    )
+    assert a2_ok.status_code == 201
+    rev_r3 = a2_ok.json()["revision_id"]
+    assert {"tool_search", "tool_describe"} <= set(a2_ok.json()["allowed_tools"])
+
+    # Simulate REVOKE-DURING-SYNC race on rev_r3!
+    def _revoke_mid_sync() -> None:
+        env["gov_client"].post(
+            f"/api/governance/approvals/{r2_req['governance_decision_id']}/revoke",
+            json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+            headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": "rev-mid-sync"},
+        )
+
+    env["gw"].on_before_readback = _revoke_mid_sync
+    s2_race = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": rev_r3, "decision_id": r2_req["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert s2_race.status_code == 409
+    assert s2_race.json()["detail"]["reason"] == "approval_revoked_during_sync"
+    # Active revision stays safe rev_r2 (Gateway rolled back to rev_r2, tool_describe NOT active!).
+    st_after = p_client.get("/api/personas/persona-alpha/tool-profile", headers=admin_hdr).json()
+    assert st_after["active_revision"] == rev_r2
+    assert r2_req["governance_decision_id"] in st_after["revoked_decisions"]
+    gw_entry = env["gw"].lookup("persona-alpha")
+    assert gw_entry is not None and gw_entry["profile_revision"] == rev_r2
+    assert "tool_describe" not in gw_entry["tools"]["allow"]
+
+
+def test_p1b_rollback_freeze_non_resurrection_harness_enforcement_and_probe_skip(tmp_path, monkeypatch):
+    """Rollback freezes new grants, never resurrects revoked grants, keeps Harness permissions enforced,
+    and standalone probe exits 77 cleanly when hosted env vars are absent."""
+    env = _build_stack(tmp_path, monkeypatch)
+    p_client = env["persona_client"]
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    viewer_hdr = {"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    # Grant tool_search -> rev_r2 effective.
+    r1 = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_search"),
+        headers={**admin_hdr, "Idempotency-Key": "rb-req-1"},
+    ).json()
+    assert _approve_in_governance(env, r1, grant_scope=_make_grant_scope(r1, tools=["tool_search"])).status_code == 200
+    a1 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={"request_id": r1["request_id"], "decision_id": r1["governance_decision_id"], "expected_base_revision": env["base_rev"]},
+        headers={**admin_hdr, "Idempotency-Key": "rb-a1"},
+    ).json()
+    rev_r2 = a1["revision_id"]
+    assert p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": rev_r2, "decision_id": r1["governance_decision_id"]},
+        headers=admin_hdr,
+    ).status_code == 200
+
+    # Rollback to safe base_rev with freeze_new_grants=True.
+    rb = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/rollback",
+        json={"target_revision_id": env["base_rev"], "reason": "incident_drill", "freeze_new_grants": True},
+        headers=admin_hdr,
+    )
+    assert rb.status_code == 200, rb.text
+    rb_doc = rb.json()
+    assert rb_doc["frozen_new_grants"] is True
+    assert "tool_search" not in rb_doc["allowed_tools"]
+    assert r1["governance_decision_id"] in rb_doc["revoked_decisions"]
+
+    # Attempting to roll "back" to rev_r2 NEVER resurrects the revoked tool_search grant!
+    rb2 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/rollback",
+        json={"target_revision_id": rev_r2, "reason": "attempt_resurrect", "freeze_new_grants": True},
+        headers=admin_hdr,
+    )
+    assert rb2.status_code == 200
+    assert "tool_search" not in rb2.json()["allowed_tools"]
+
+    # New grant applications are frozen (503).
+    r2 = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_describe"),
+        headers={**admin_hdr, "Idempotency-Key": "rb-req-2"},
+    ).json()
+    assert _approve_in_governance(env, r2, grant_scope=_make_grant_scope(r2, tools=["tool_describe"])).status_code == 200
+    frozen_apply = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={"request_id": r2["request_id"], "decision_id": r2["governance_decision_id"], "expected_base_revision": rb2.json()["active_revision"]},
+        headers={**admin_hdr, "Idempotency-Key": "rb-a2"},
+    )
+    assert frozen_apply.status_code == 503 and frozen_apply.json()["detail"]["reason"] == "tool_profile_grants_frozen"
+
+    # Existing Harness permissions remain enforced: removing 'read' from harness guardrails narrows effective tools.
+    persona_dict = env["persona_owner"].get("persona-alpha").model_dump(mode="json")
+    snap_dict = env["cap_owner"].get_for_persona("persona-alpha", "daily_cycle").model_dump(mode="json")
+    restricted_persona = copy.deepcopy(persona_dict)
+    # Use a valid HarnessVersion with narrowed guardrails (no 'read', only proposal+recall).
+    from services.persona.harness import digest as harness_digest
+    narrow_surface = _baseline_harness_surface(allowed_tools=[PERSONA_MEMORY_RECALL_TOOL, PERSONA_PROPOSAL_TOOL])
+    restricted_persona["metadata"]["persona_harness"]["versions"][0]["surface"] = narrow_surface
+    restricted_persona["metadata"]["persona_harness"]["versions"][0]["content_digest"] = harness_digest(narrow_surface)
+    ev = evaluate_participant_action_capability(restricted_persona, snap_dict, run_purpose="daily_cycle")
+    assert ev["status"] == "allowed"
+    assert "read" not in ev["effective_tools"]
+    assert set(ev["effective_tools"]) == {PERSONA_MEMORY_RECALL_TOOL, PERSONA_PROPOSAL_TOOL}
+
+    # Bounded storage constant proof.
+    assert MAX_PROFILE_REVISIONS_PER_PERSONA == 50
+
+    # Standalone CLI probe exits 77 cleanly when hosted env vars are absent.
+    probe_script = Path(__file__).resolve().parent / "probe_tool_profile_revision_readback.py"
+    proc = subprocess.run(
+        [sys.executable, str(probe_script)],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 77, proc.stderr
+    skipped = json.loads(proc.stdout)
+    assert skipped["status"] == "skipped"
+    assert "PANTHEON_PERSONA_READ_TOKEN" in skipped["missing_env"]
+
+
+def test_p1b_control_plane_mount_concurrent_threads_env_freeze_controls_and_bounded_pruning(tmp_path, monkeypatch):
+    """Verify control-plane mount, true two-thread CAS race, env rollback switch, kill-switch controls, and bounded pruning."""
+    import concurrent.futures
+    import importlib.util
+    from services.persona.tool_profile_revisions import _prune_bounded_state
+
+    # 1. Verify deployed control-plane persona main.py mounts all P1-B tool-profile routes.
+    cp_path = Path(__file__).resolve().parents[1] / "control-plane" / "persona" / "main.py"
+    cp_dir = str(cp_path.parent)
+    if cp_dir not in sys.path:
+        sys.path.insert(0, cp_dir)
+    spec = importlib.util.spec_from_file_location("control_plane_persona_main_p1b_check", cp_path)
+    assert spec is not None and spec.loader is not None
+    cp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cp_mod)
+    cp_routes = {getattr(r, "path", "") for r in cp_mod.PERSONA_OWNER_API.routes}
+    for expected_route in (
+        "/api/personas/{persona_id}/tool-profile",
+        "/api/personas/{persona_id}/tool-profile/apply",
+        "/api/personas/{persona_id}/tool-profile/sync",
+        "/api/personas/{persona_id}/tool-profile/reconcile-revocation",
+        "/api/personas/{persona_id}/tool-profile/rollback",
+        "/api/personas/{persona_id}/tool-profile/controls",
+    ):
+        assert expected_route in cp_routes, f"missing route {expected_route} on control-plane persona owner app"
+    cp_client = TestClient(cp_mod.app)
+    assert cp_client.get("/api/personas/p1/tool-profile", headers={"X-Tenant-Id": "t1"}).status_code == 401
+
+    # 2. True concurrent two-thread CAS race against the same expected_base_revision: exactly 1 succeeds (201), 1 fails (409).
+    env = _build_stack(tmp_path, monkeypatch)
+    p_client = env["persona_client"]
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    viewer_hdr = {"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    req_a = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_search"),
+        headers={**admin_hdr, "Idempotency-Key": "race-req-a"},
+    ).json()
+    req_b = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_describe"),
+        headers={**admin_hdr, "Idempotency-Key": "race-req-b"},
+    ).json()
+    assert _approve_in_governance(env, req_a, grant_scope=_make_grant_scope(req_a, tools=["tool_search"])).status_code == 200
+    assert _approve_in_governance(env, req_b, grant_scope=_make_grant_scope(req_b, tools=["tool_describe"])).status_code == 200
+
+    def _call_apply(req_rec: dict[str, Any], key: str) -> int:
+        return p_client.post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            json={
+                "request_id": req_rec["request_id"],
+                "decision_id": req_rec["governance_decision_id"],
+                "expected_base_revision": env["base_rev"],
+            },
+            headers={**admin_hdr, "Idempotency-Key": key},
+        ).status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_call_apply, req_a, "race-apply-a")
+        f2 = pool.submit(_call_apply, req_b, "race-apply-b")
+        codes = sorted([f1.result(), f2.result()])
+    assert codes == [201, 409], codes
+
+    # 3. Activate winner, then test kill_switch_active via /controls endpoint.
+    st = p_client.get("/api/personas/persona-alpha/tool-profile", headers=viewer_hdr).json()
+    pending_id = st["pending_revision"]
+    pending_rev = next(r for r in st["revisions"] if r["revision_id"] == pending_id)
+    win_dec = pending_rev["grant_binding"]["decision_id"]
+    win_tool = pending_rev["approved_delta"]["added_tools"][0]
+    assert p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": pending_id, "decision_id": win_dec},
+        headers=admin_hdr,
+    ).status_code == 200
+    cap_before_ks = p_client.get(
+        "/api/personas/persona-alpha/action-capability?run_purpose=daily_cycle",
+        headers=viewer_hdr,
+    ).json()
+    assert win_tool in cap_before_ks["effective_tools"]
+
+    ctrl_r = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/controls",
+        json={"frozen_new_grants": True, "kill_switch_active": True, "reason": "emergency_kill_switch"},
+        headers=admin_hdr,
+    )
+    assert ctrl_r.status_code == 200 and ctrl_r.json()["kill_switch_active"] is True
+    cap_after_ks = p_client.get(
+        "/api/personas/persona-alpha/action-capability?run_purpose=daily_cycle",
+        headers=viewer_hdr,
+    ).json()
+    assert win_tool not in cap_after_ks["effective_tools"]
+    assert win_tool in cap_after_ks["revoked_tools"]
+    assert cap_after_ks["kill_switch_active"] is True
+
+    # 4. Env rollback switch PANTHEON_TOOL_PROFILE_GRANT_APPLY_ENABLED=false blocks apply (503) while reads still work.
+    monkeypatch.setenv("PANTHEON_TOOL_PROFILE_GRANT_APPLY_ENABLED", "false")
+    env_frozen = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={"request_id": req_a["request_id"], "decision_id": req_a["governance_decision_id"], "expected_base_revision": pending_id},
+        headers={**admin_hdr, "Idempotency-Key": "env-frozen-apply"},
+    )
+    assert env_frozen.status_code == 503 and env_frozen.json()["detail"]["reason"] == "tool_profile_grants_frozen"
+    assert p_client.get("/api/personas/persona-alpha/tool-profile", headers=viewer_hdr).status_code == 200
+
+    # 5. Bounded revision pruning keeps active, pending, and baseline revisions while capping total <= 50.
+    synthetic_state = {
+        "active_revision": "rev-59",
+        "pending_revision": "rev-60",
+        "revisions": [
+            {"revision_id": "rev-1", "state": "superseded"},
+            *[{"revision_id": f"rev-{i}", "state": "superseded"} for i in range(2, 59)],
+            {"revision_id": "rev-59", "state": "effective"},
+            {"revision_id": "rev-60", "state": "applied"},
+        ],
+        "revoked_decisions": {f"d-{i}": {} for i in range(250)},
+        "applied_decisions": {f"a-{i}": f"rev-{i}" for i in range(250)},
+    }
+    _prune_bounded_state(synthetic_state)
+    assert len(synthetic_state["revisions"]) == MAX_PROFILE_REVISIONS_PER_PERSONA
+    kept_ids = {r["revision_id"] for r in synthetic_state["revisions"]}
+    assert {"rev-1", "rev-59", "rev-60"} <= kept_ids
+    assert len(synthetic_state["revoked_decisions"]) == 200
+    assert len(synthetic_state["applied_decisions"]) == 200
+
+
+def test_p1b_reopen_regressions_expired_tool_strip_superseded_sync_and_unconfigured_gov_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for PR #8526 review fixes (3), (4), and (5)."""
+    env = _build_stack(tmp_path, monkeypatch)
+    p_client = env["persona_client"]
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    viewer_hdr = {"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    # --- Fix (3): Expired tools from base_rev must NOT leak into new_rev allowed_tools ---
+    req1 = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_describe"),
+        headers={**admin_hdr, "Idempotency-Key": "reg3-req-1"},
+    ).json()
+    assert _approve_in_governance(
+        env,
+        req1,
+        grant_scope=_make_grant_scope(req1, tools=["tool_describe"]),
+        expires_delta_hours=1,
+    ).status_code == 200
+
+    apply1 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": req1["request_id"],
+            "decision_id": req1["governance_decision_id"],
+            "expected_base_revision": env["base_rev"],
+        },
+        headers={**admin_hdr, "Idempotency-Key": "reg3-apply-1"},
+    )
+    assert apply1.status_code == 201, apply1.text
+    r2_id = apply1.json()["revision_id"]
+    assert "tool_describe" in apply1.json()["allowed_tools"]
+
+    sync1 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": r2_id, "decision_id": req1["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert sync1.status_code == 200, sync1.text
+
+    # Advance clock past req1's 1h expiry, then apply req2 for tool_search on top of r2.
+    env["clock"]["now"] = env["t0"] + timedelta(hours=2)
+    req2 = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_search", snapshot_id=sync1.json()["snapshot_id"]),
+        headers={**admin_hdr, "Idempotency-Key": "reg3-req-2"},
+    ).json()
+    assert _approve_in_governance(
+        env,
+        req2,
+        grant_scope=_make_grant_scope(req2, tools=["tool_search"]),
+        expires_delta_hours=24,
+    ).status_code == 200
+
+    apply2 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": req2["request_id"],
+            "decision_id": req2["governance_decision_id"],
+            "expected_base_revision": r2_id,
+        },
+        headers={**admin_hdr, "Idempotency-Key": "reg3-apply-2"},
+    )
+    assert apply2.status_code == 201, apply2.text
+    r3 = apply2.json()
+    r3_id = r3["revision_id"]
+    assert "tool_search" in r3["allowed_tools"]
+    assert "tool_search" in r3["active_grants"]
+    assert "tool_describe" not in r3["allowed_tools"], "expired tool leaked from base_allow into new_rev"
+    assert "tool_describe" not in r3["active_grants"]
+    assert "tool_describe" in r3["approved_delta"]["removed_tools"]
+
+    sync2 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": r3_id, "decision_id": req2["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert sync2.status_code == 200, sync2.text
+
+    # --- Fix (4): Replaying /sync on a superseded revision MUST NOT downgrade active_revision ---
+    # Rewind clock briefly so req1 is still unexpired in Governance — rejection must be due to superseded state!
+    env["clock"]["now"] = env["t0"] + timedelta(minutes=30)
+    gw_sets_before = env["gw"].set_calls
+    superseded_sync = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": r2_id, "decision_id": req1["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert superseded_sync.status_code == 409, superseded_sync.text
+    assert superseded_sync.json()["detail"]["reason"] == "revision_not_activatable"
+    assert env["gw"].set_calls == gw_sets_before, "superseded sync must not touch Gateway"
+    st_after = p_client.get("/api/personas/persona-alpha/tool-profile", headers=viewer_hdr).json()
+    assert st_after["active_revision"] == r3_id
+
+    # Idempotent replay on the current active effective revision r3 still succeeds without re-syncing Gateway.
+    env["clock"]["now"] = env["t0"] + timedelta(hours=2)
+    idem_sync = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": r3_id, "decision_id": req2["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert idem_sync.status_code == 200 and idem_sync.json()["idempotent_replay"] is True
+    assert env["gw"].set_calls == gw_sets_before
+
+    # --- Fix (5): live_verify_active_grants MUST fail closed on dynamic grants when Governance reader is unconfigured ---
+    cap_with_reader = p_client.get(
+        "/api/personas/persona-alpha/action-capability?run_purpose=daily_cycle",
+        headers=viewer_hdr,
+    ).json()
+    assert "tool_search" in cap_with_reader["effective_tools"]
+
+    for var in ("GOVERNANCE_SERVICE_URL", "GOVERNANCE_API_URL", "PANTHEON_GOVERNANCE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    env["profile_owner"]._governance_reader = None
+
+    cap_without_reader = p_client.get(
+        "/api/personas/persona-alpha/action-capability?run_purpose=daily_cycle",
+        headers=viewer_hdr,
+    ).json()
+    assert "tool_search" not in cap_without_reader["effective_tools"], "must fail closed when gov reader unconfigured"
+    assert "tool_search" in cap_without_reader["revoked_tools"]
+    assert PERSONA_MEMORY_RECALL_TOOL in cap_without_reader["effective_tools"]
+    assert PERSONA_PROPOSAL_TOOL in cap_without_reader["effective_tools"]
+
+
+def test_r3_p1b_strict_allowlist_capability_binding_and_lifecycle_repros(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 reproductions: admin-tool block, capability binding, re-grant after revoke/rollback,
+    inherited pending revoke without Gateway leak or 409 wedge, tenant-less fail-closed,
+    authorize pin checks, post-sync outage Gateway rollback, and CAS failure reporting."""
+    from services.governance.approval_authority import ApprovalUnavailable
+    from services.persona.tool_profile_revisions import ToolProfileRevisionError
+
+    env = _build_stack(tmp_path, monkeypatch)
+    p_client = env["persona_client"]
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    viewer_hdr = {"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    def _submit(idem: str, op: str, reason: str | None = None) -> dict[str, Any]:
+        body = _valid_tcr_body(requested_op=op)
+        if reason:
+            body["reason"] = reason
+        r = p_client.post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            json=body,
+            headers={**admin_hdr, "Idempotency-Key": idem},
+        )
+        assert r.status_code == 201, r.text
+        return r.json()
+
+    def _apply(req: dict[str, Any], base: str, idem: str) -> Any:
+        return p_client.post(
+            "/api/personas/persona-alpha/tool-profile/apply",
+            json={
+                "request_id": req["request_id"],
+                "decision_id": req["governance_decision_id"],
+                "expected_base_revision": base,
+            },
+            headers={**admin_hdr, "Idempotency-Key": idem},
+        )
+
+    def _sync(rev_id: str, dec_id: str) -> Any:
+        return p_client.post(
+            "/api/personas/persona-alpha/tool-profile/sync",
+            json={"revision_id": rev_id, "decision_id": dec_id},
+            headers=admin_hdr,
+        )
+
+    def _revoke_gov(dec_id: str, idem: str) -> None:
+        r = env["gov_client"].post(
+            f"/api/governance/approvals/{dec_id}/revoke",
+            json={"expected_version": 2, "actor_role": "risk_owner", "actor_id": "gov-reviewer-1"},
+            headers={"Authorization": f"Bearer {env['reviewer_token']}", "Idempotency-Key": idem},
+        )
+        assert r.status_code == 200, r.text
+
+    def _http_cap_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id: str | None = None):
+        q = f"run_purpose={run_purpose}" + (f"&snapshot_id={snapshot_id}" if snapshot_id else "")
+        return p_client.get(
+            f"/api/personas/{persona_id}/action-capability?{q}",
+            headers={"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": tenant_id},
+        ).json()
+
+    # 1. OpenClaw admin/remote/group tools AND unrelated allowlisted tools refused at Governance decide.
+    req_admin = _submit("r3-admin-1", "tool_search")
+    for bad_tools in (
+        ["gateway", "nodes"],
+        ["message"],
+        ["sessions_send"],
+        ["canvas"],
+        ["group:*"],
+        ["market_data_get_snapshot"],  # allowlisted, but does not match requested tool_search
+    ):
+        resp = _approve_in_governance(env, req_admin, grant_scope=_make_grant_scope(req_admin, tools=bad_tools))
+        assert resp.status_code == 400, (bad_tools, resp.text)
+
+    # 2. Inherited revoked grant in pending revision MUST NOT reach Gateway and MUST NOT wedge B.
+    req_a = _submit("r3-inh-a", "tool_search")
+    req_b = _submit("r3-inh-b", "tool_describe")
+    assert _approve_in_governance(env, req_a, grant_scope=_make_grant_scope(req_a, tools=["tool_search"])).status_code == 200
+    assert _approve_in_governance(env, req_b, grant_scope=_make_grant_scope(req_b, tools=["tool_describe"])).status_code == 200
+    ra_id = _apply(req_a, env["base_rev"], "r3-inh-a1").json()["revision_id"]
+    rb_id = _apply(req_b, ra_id, "r3-inh-b1").json()["revision_id"]
+    _revoke_gov(req_a["governance_decision_id"], "r3-inh-rev-a")
+    rec_a = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/reconcile-revocation",
+        json={"decision_id": req_a["governance_decision_id"], "reason": "gov_revoked"},
+        headers=admin_hdr,
+    )
+    assert rec_a.status_code == 200, rec_a.text
+    # Stale pending rb cannot sync A's revoked grant to Gateway!
+    sync_stale = _sync(rb_id, req_b["governance_decision_id"])
+    assert sync_stale.status_code == 409, sync_stale.text
+    gw_now = env["gw"].lookup("persona-alpha")
+    assert "tool_search" not in gw_now["tools"]["allow"]
+    assert "tool_search" not in gw_now.get("pantheon_tool_grants", {})
+    # Re-applying valid decision B onto active_revision succeeds cleanly without tool_search!
+    reapply_b = _apply(req_b, rec_a.json()["active_revision"], "r3-inh-b2")
+    assert reapply_b.status_code == 201, reapply_b.text
+    rb2_id = reapply_b.json()["revision_id"]
+    assert rb2_id != rb_id
+    assert "tool_search" not in reapply_b.json()["allowed_tools"]
+    assert "tool_describe" in reapply_b.json()["allowed_tools"]
+    sync_b2 = _sync(rb2_id, req_b["governance_decision_id"])
+    assert sync_b2.status_code == 200 and sync_b2.json()["effective"] is True
+    assert "tool_search" not in env["gw"].lookup("persona-alpha")["tools"]["allow"]
+    assert "tool_describe" in env["gw"].lookup("persona-alpha")["tools"]["allow"]
+
+    # 3. Stuck pending revision after active revoke (synced A -> pending B -> revoke A -> re-apply B cleanly).
+    req_c = _submit("r3-st-c", "tool_search", reason="Need tool_search for stuck pending test.")
+    assert _approve_in_governance(env, req_c, grant_scope=_make_grant_scope(req_c, tools=["tool_search"])).status_code == 200
+    rc_id = _apply(req_c, sync_b2.json()["active_revision"], "r3-st-c1").json()["revision_id"]
+    sync_c = _sync(rc_id, req_c["governance_decision_id"])
+    assert sync_c.status_code == 200
+    snap_c = sync_c.json()["snapshot_id"]
+    req_d = _submit("r3-st-d", "read_action_evidence_segment", reason="Need evidence segment continuation.")
+    assert _approve_in_governance(
+        env, req_d, grant_scope=_make_grant_scope(req_d, tools=["read_action_evidence_segment"])
+    ).status_code == 200
+    rd_id = _apply(req_d, rc_id, "r3-st-d1").json()["revision_id"]
+    _revoke_gov(req_c["governance_decision_id"], "r3-st-rev-c")
+    rec_c = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/reconcile-revocation",
+        json={"decision_id": req_c["governance_decision_id"], "reason": "gov_revoked"},
+        headers=admin_hdr,
+    )
+    assert rec_c.status_code == 200
+    assert rec_c.json()["pending_revision"] is None
+    reapply_d = _apply(req_d, rec_c.json()["active_revision"], "r3-st-d2")
+    assert reapply_d.status_code == 201 and reapply_d.json()["idempotent_replay"] is False
+    sync_d = _sync(reapply_d.json()["revision_id"], req_d["governance_decision_id"])
+    assert sync_d.status_code == 200 and sync_d.json()["effective"] is True
+
+    # 4. Re-grant after revoke works on new revision/snapshot while old revoked snapshot stays denied!
+    req_c2 = _submit("r3-regrant-c2", "tool_search", reason="Re-grant tool_search after earlier revoke.")
+    assert _approve_in_governance(env, req_c2, grant_scope=_make_grant_scope(req_c2, tools=["tool_search"])).status_code == 200
+    rc2_id = _apply(req_c2, sync_d.json()["active_revision"], "r3-regrant-c2-a").json()["revision_id"]
+    sync_c2 = _sync(rc2_id, req_c2["governance_decision_id"])
+    assert sync_c2.status_code == 200 and sync_c2.json()["effective"] is True
+    snap_c2 = sync_c2.json()["snapshot_id"]
+    cap_new = _http_cap_get("persona-alpha", tenant_id="tenant-alpha", snapshot_id=snap_c2)
+    assert "tool_search" in cap_new["effective_tools"]
+    assert "tool_search" not in cap_new["revoked_tools"]
+    cap_old_revoked = _http_cap_get("persona-alpha", tenant_id="tenant-alpha", snapshot_id=snap_c)
+    assert "tool_search" not in cap_old_revoked["effective_tools"]
+
+    # 5. Tenant-less daily_cycle fails closed AND authorize verifies version/schema/server grant pins!
+    gw_pin_state = {"version": "2026.7.1", "schema_digest": "sha256:" + "d" * 64, "server_id": "openclaw-gateway-core"}
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="t-r3", state_path=str(tmp_path / "b-r3.sqlite")),
+        agent_lookup=env["gw"].lookup,
+        memory_get=lambda *a, **k: {},
+        capability_get=_http_cap_get,
+        gateway_catalog_get=lambda pid, *, session_key: {
+            "status": "ok",
+            "tools": [{
+                "name": "tool_search",
+                "version": gw_pin_state["version"],
+                "schema_digest": gw_pin_state["schema_digest"],
+                "server_id": gw_pin_state["server_id"],
+            }],
+        },
+    )
+    broker.register_run("persona-alpha", "daily_cycle", "sess-tenantless")
+    tl_res = broker.handle(
+        authorization="Bearer t-r3",
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": "persona-alpha",
+            "run_id": "run-tl",
+            "session_key": "agent:persona-alpha:openresponses-user:sess-tenantless",
+            "params": {},
+        },
+    )
+    assert tl_res.status_code == 403 and tl_res.body["reason"] == "session_tenant_binding_missing"
+
+    broker.register_run("persona-alpha", "daily_cycle", "sess-pinned", tenant_id="tenant-alpha", snapshot_id=snap_c2)
+    ok_res = broker.handle(
+        authorization="Bearer t-r3",
+        authorize_only=True,
+        body={
+            "tool": "tool_search",
+            "agent_id": "persona-alpha",
+            "run_id": "run-pin",
+            "session_key": "agent:persona-alpha:openresponses-user:sess-pinned",
+            "params": {},
+        },
+    )
+    assert ok_res.status_code == 200 and ok_res.body["allowed"] is True
+
+    # Drift version, schema_digest, server_id one by one -> each MUST fail closed at authorize!
+    for field_name, drifted_val, expected_reason in (
+        ("version", "2026.9.9-drifted", "tool_version_mismatch"),
+        ("schema_digest", "sha256:" + "f" * 64, "schema_digest_mismatch"),
+        ("server_id", "evil-rogue-server", "server_identity_mismatch"),
+    ):
+        orig_val = gw_pin_state[field_name]
+        gw_pin_state[field_name] = drifted_val
+        drifted_res = broker.handle(
+            authorization="Bearer t-r3",
+            authorize_only=True,
+            body={
+                "tool": "tool_search",
+                "agent_id": "persona-alpha",
+                "run_id": "run-pin",
+                "session_key": "agent:persona-alpha:openresponses-user:sess-pinned",
+                "params": {},
+            },
+        )
+        gw_pin_state[field_name] = orig_val
+        assert drifted_res.status_code == 403 and drifted_res.body["reason"] == expected_reason
+
+    # 6. Post-sync Governance outage reconciles Gateway back to owner's previous active revision!
+    req_po = _submit("r3-po-1", "market_data_get_snapshot", reason="Need governed market snapshot.")
+    assert _approve_in_governance(
+        env, req_po, grant_scope=_make_grant_scope(req_po, tools=["market_data_get_snapshot"])
+    ).status_code == 200
+    pre_po_active = sync_c2.json()["active_revision"]
+    r_po_id = _apply(req_po, pre_po_active, "r3-po-a1").json()["revision_id"]
+    po = env["profile_owner"]
+    real_reader = po._governance_reader
+    sets_before = env["gw"].set_calls
+
+    def flaky_reader(did: str):
+        if env["gw"].set_calls > sets_before:
+            raise ApprovalUnavailable("governance timeout after gateway write")
+        return real_reader(did)
+
+    po._governance_reader = flaky_reader
+    try:
+        po_sync = _sync(r_po_id, req_po["governance_decision_id"])
+    finally:
+        po._governance_reader = real_reader
+    assert po_sync.status_code == 503 and po_sync.json()["detail"]["reason"] == "governance_unavailable"
+    gw_after_po = env["gw"].lookup("persona-alpha")
+    assert gw_after_po["profile_revision"] == pre_po_active
+    assert "market_data_get_snapshot" not in gw_after_po["tools"]["allow"]
+
+    # 7. Revoke AND rollback fail closed (409 concurrent_profile_update) when CAS never commits!
+    _revoke_gov(req_c2["governance_decision_id"], "r3-cas-rev")
+    store = env["persona_owner"]._records
+    real_cas = store.compare_and_set
+
+    def losing_cas(key: str, expected: Any, new: Any):
+        if key == "persona-alpha":
+            return False, store.get(key)
+        return real_cas(key, expected, new)
+
+    monkeypatch.setattr(store, "compare_and_set", losing_cas)
+    try:
+        with pytest.raises(ToolProfileRevisionError) as rev_exc:
+            po.reconcile_revocation(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                decision_id=req_c2["governance_decision_id"],
+                actor_id="ops",
+            )
+        assert rev_exc.value.status_code == 409 and rev_exc.value.reason == "concurrent_profile_update"
+
+        with pytest.raises(ToolProfileRevisionError) as rb_exc:
+            po.rollback_to_safe_revision(
+                persona_id="persona-alpha",
+                tenant_id="tenant-alpha",
+                target_revision_id=env["base_rev"],
+                reason="cas failure test",
+                actor_id="ops",
+            )
+        assert rb_exc.value.status_code == 409 and rb_exc.value.reason == "concurrent_profile_update"
+    finally:
+        monkeypatch.setattr(store, "compare_and_set", real_cas)
+
+
+def test_r1_r4_http_gateway_sync_without_cli_and_revision_snapshot_pruning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC1+AC2+AC3:
+    1. Hosted P1-B HTTP Gateway syncer works over authenticated HTTP without any local openclaw CLI.
+    2. _prune_bounded_state strictly enforces <= 50 revisions while protecting baseline r1, active, and pending.
+    3. PersistentCapabilitySnapshotOwner.upsert prunes excess snapshots to <= 50/persona preserving latest per scope.
+    4. persona_policy_resolver authorizes v3 + read_action_evidence_segment by default for dev cohort daily_cycle,
+       reverts to v2 under PANTHEON_PERSONA_NATIVE_V3_ENABLED=false, and keeps panel/research_readonly/consultation locked."""
+    import importlib
+    from integrations.openclaw.persona_agent_sync import (
+        DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS,
+        PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL,
+        persona_agent_runtime_policy,
+    )
+    from services.persona.tool_profile_revisions import (
+        MAX_PROFILE_REVISIONS_PER_PERSONA,
+        _prune_bounded_state,
+        http_gateway_tool_profile_syncer,
+    )
+    from services.persona.write_owner import (
+        CreatePersonaRequest,
+        MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA,
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+    )
+
+    # 1. Hosted HTTP Gateway syncer wired to real openclaw-gateway-adapter route (no container-local openclaw CLI).
+    env = _build_stack(tmp_path, monkeypatch)
+    adapter_dir = str(Path(__file__).resolve().parents[1] / "openclaw-gateway-adapter")
+    if adapter_dir not in sys.path:
+        sys.path.insert(0, adapter_dir)
+    adapter_main = importlib.import_module("main")
+    adapter_client = TestClient(adapter_main.app)
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "r1-adapter-tok")
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_AUTH_REQUIRED", True)
+    monkeypatch.setattr(adapter_main, "_gateway_state_agent_runner", env["gw"].runner)
+    monkeypatch.setattr(adapter_main, "_gateway_state_soul_writer", lambda *_: None)
+    monkeypatch.setattr(adapter_main, "_OPENCLAW_AGENT_WORKSPACE_ROOT", tmp_path / "workspaces")
+
+    def _adapter_transport(req, timeout=15.0):
+        path = req.full_url.replace("http://adapter.local", "")
+        headers = {k: v for k, v in req.header_items()}
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        resp = adapter_client.post(path, json=body, headers=headers)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    http_syncer = http_gateway_tool_profile_syncer(
+        "http://adapter.local",
+        "r1-adapter-tok",
+        transport=_adapter_transport,
+    )
+    env["profile_owner"]._gateway_syncer = http_syncer
+
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    req = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="market_data_get_snapshot"),
+        headers={**admin_hdr, "Idempotency-Key": "r1-http-sync-1"},
+    ).json()
+    assert _approve_in_governance(
+        env, req, grant_scope=_make_grant_scope(req, tools=["market_data_get_snapshot"])
+    ).status_code == 200
+    applied = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": req["request_id"],
+            "decision_id": req["governance_decision_id"],
+            "expected_base_revision": env["base_rev"],
+        },
+        headers={**admin_hdr, "Idempotency-Key": "r1-http-sync-a1"},
+    )
+    assert applied.status_code == 201, applied.text
+    synced = env["persona_client"].post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": applied.json()["revision_id"], "decision_id": req["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert synced.status_code == 200 and synced.json()["effective"] is True, synced.text
+    assert "market_data_get_snapshot" in env["gw"].lookup("persona-alpha")["tools"]["allow"]
+
+    # 2. _prune_bounded_state strictly enforces <= 50 revisions even with 65 non-terminal historical revisions!
+    revs = [
+        {
+            "revision_id": f"ptp-p-r{i}:digest",
+            "revision_number": i,
+            "state": "effective" if i < 65 else "pending",
+            "active_grants": {"tool_search": {"governance_decision_id": f"dec-{i}"}} if i in (60, 65) else {},
+        }
+        for i in range(1, 66)
+    ]
+    state = {
+        "active_revision": "ptp-p-r60:digest",
+        "pending_revision": "ptp-p-r65:digest",
+        "revisions": revs,
+        "revoked_decisions": {f"rev-{i}": {"revoked_at": f"2026-12-01T00:00:{i:02d}Z"} for i in range(250)},
+        "applied_decisions": {f"dec-{i}": f"ptp-p-r{i}:digest" for i in range(250)},
+    }
+    _prune_bounded_state(state)
+    pruned = state
+    assert len(pruned["revisions"]) == MAX_PROFILE_REVISIONS_PER_PERSONA
+    kept_ids = {r["revision_id"] for r in pruned["revisions"]}
+    assert "ptp-p-r1:digest" in kept_ids
+    assert "ptp-p-r60:digest" in kept_ids
+    assert "ptp-p-r65:digest" in kept_ids
+    assert len(pruned["revoked_decisions"]) <= 200
+    assert len(pruned["applied_decisions"]) <= 200
+    assert "dec-60" in pruned["applied_decisions"] and "dec-65" in pruned["applied_decisions"]
+
+    # 3. PersistentCapabilitySnapshotOwner prunes snapshots to <= 50/persona while preserving latest per scope!
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_prune.json")
+    for idx in range(60):
+        scope = "research_readonly" if idx == 0 else "daily_cycle"
+        ts = (datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc) + timedelta(minutes=idx)).isoformat().replace("+00:00", "Z")
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                snapshot_id=f"snap-{idx:03d}",
+                persona_id="persona-prune-cap",
+                actor_id="test-actor",
+                generated_at=ts,
+                effective_tools=["persona_capability_snapshot"],
+                effective_skills=[],
+                capabilities=["research_read"],
+                restrictions=[],
+                source_refs=[f"persona-svc:snap-{idx:03d}"],
+                metadata={"tenant_id": "tenant-alpha", "scope": scope, "run_purpose": scope},
+            )
+        )
+    remaining = [
+        r for r in cap_owner._records.list_all()
+        if isinstance(r, dict) and r.get("persona_id") == "persona-prune-cap"
+    ]
+    assert len(remaining) <= MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA
+    # Latest snapshot for BOTH scopes preserved!
+    assert cap_owner.get("snap-000").snapshot_id == "snap-000"
+    assert cap_owner.get_for_persona("persona-prune-cap", "daily_cycle").snapshot_id == "snap-059"
+
+    # 4. persona_policy_resolver: cohort daily_cycle authorizes v3 + read_action_evidence_segment by default,
+    #    reverts on rollback flag, and keeps panel_interpretation / research_readonly / consultation locked!
+    cohort_pid = DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS[0]
+    env["persona_owner"].create(
+        CreatePersonaRequest(
+            actor_id="test-actor",
+            persona_id=cohort_pid,
+            name="Cohort Alpha",
+            mandate="TW equity",
+            tenant_id="tenant-alpha",
+        )
+    )
+    raw_cohort = env["persona_owner"]._records.get(cohort_pid)
+    assert env["persona_owner"]._records.compare_and_set(
+        cohort_pid, raw_cohort, {**raw_cohort, "lifecycle_state": "paper_owner"}
+    )[0]
+    env["harness_owner"].initialize(cohort_pid, HarnessSurface.model_validate(_baseline_harness_surface()), "test-actor")
+    env["cap_owner"].upsert(
+        UpsertCapabilitySnapshotRequest(
+            snapshot_id=f"snap-{cohort_pid}-legacy",
+            persona_id=cohort_pid,
+            actor_id="test-actor",
+            generated_at="2026-12-07T00:00:00Z",
+            effective_tools=list(persona_agent_runtime_policy()["tools"]["allow"]),
+            effective_workflows=["persona_daily_cycle"],
+            effective_skills=[],
+            capabilities=["research_note"],
+            restrictions=[],
+            source_refs=["persona-svc:legacy-v2"],
+            metadata={"tenant_id": "tenant-alpha", "scope": "daily_cycle", "run_purpose": "daily_cycle", "access_status": "active"},
+        )
+    )
+    viewer_hdr = {"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"}
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    cap_daily = env["persona_client"].get(
+        f"/api/personas/{cohort_pid}/action-capability?run_purpose=daily_cycle", headers=viewer_hdr
+    ).json()
+    assert "tool_search" in cap_daily["effective_tools"]
+    assert "sessions_spawn" in cap_daily["effective_tools"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL in cap_daily["effective_tools"]
+
+    cap_panel = env["persona_client"].get(
+        f"/api/personas/{cohort_pid}/action-capability?run_purpose=panel_interpretation", headers=viewer_hdr
+    ).json()
+    assert "tool_search" not in cap_panel["effective_tools"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in cap_panel["effective_tools"]
+
+    cap_consult = env["persona_client"].get(
+        f"/api/personas/{cohort_pid}/action-capability?run_purpose=consultation", headers=viewer_hdr
+    ).json()
+    assert "tool_search" not in cap_consult["effective_tools"]
+    assert "sessions_spawn" not in cap_consult["effective_tools"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in cap_consult["effective_tools"]
+    cap_consult_persona = env["persona_client"].get(
+        "/api/personas/persona-panel/action-capability?run_purpose=consultation", headers=viewer_hdr
+    ).json()
+    assert cap_consult_persona["effective_tools"] == []
+
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    cap_rb = env["persona_client"].get(
+        f"/api/personas/{cohort_pid}/action-capability?run_purpose=daily_cycle", headers=viewer_hdr
+    ).json()
+    assert "tool_search" not in cap_rb["effective_tools"]
+    assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in cap_rb["effective_tools"]
+    assert set(cap_rb["effective_tools"]) <= set(persona_agent_runtime_policy()["tools"]["allow"])
+
+

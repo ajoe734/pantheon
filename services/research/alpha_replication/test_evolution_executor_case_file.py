@@ -292,7 +292,9 @@ def issued_identity(monkeypatch, tmp_path, owners):
         "PANTHEON_DEV_BFF_JWT_SECRET": secret, "PANTHEON_DEV_BFF_JWT_ISSUER": issuer, "PANTHEON_DEV_BFF_JWT_AUDIENCE": audience})
     files = {"REGISTRY": "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN", "PERSONA": "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN",
              "MEMORY": "RESEARCH_CASE_FILE_MEMORY_READ_TOKEN"}
-    assert "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" not in issued  # no write-free search role exists
+    # RD-CASE-FILE-SEARCH-GRANT-20261208: the research demand Search reader is now issued, but it is mounted to the
+    # research demand composition only; the evolution executor keeps no default Search credential.
+    assert "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" in issued
     monkeypatch.delenv("PANTHEON_SEARCH_SERVICE_TOKEN", raising=False)
     monkeypatch.delenv("PANTHEON_SEARCH_SERVICE_TOKEN_FILE", raising=False)
     for owner, variable in files.items():

@@ -623,7 +623,8 @@ class HypothesisCompiler:
     ) -> None:
         self._proposer = proposer
         self._store = store
-        self._ledger = ledger if ledger is not None else getattr(proposer, "ledger", None)
+        self._ledger: Any | None = None
+        self.bind_ledger(ledger if ledger is not None else getattr(proposer, "ledger", None))
 
     @property
     def store(self) -> CompilerStore:
@@ -635,6 +636,8 @@ class HypothesisCompiler:
 
     def bind_ledger(self, ledger: Any | None) -> None:
         self._ledger = ledger
+        if ledger is not None and hasattr(ledger, "enable_compile_reserve"):
+            ledger.enable_compile_reserve()
 
     def compile(
         self,

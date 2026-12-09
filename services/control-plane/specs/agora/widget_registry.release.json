@@ -1,0 +1,18 @@
+{
+  "releases": [
+    {
+      "registry_version": "widget_registry.v1",
+      "file": "widget_registry.v1.json",
+      "sha256": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+      "state": "active",
+      "created_at": "2026-06-20T00:00:00Z"
+    },
+    {
+      "registry_version": "widget_registry.v2",
+      "file": "widget_registry.v2.json",
+      "sha256": "sha256:a58865fa5718983e180de851840f375cb5ea91c3a9418807964157155b3ccd28",
+      "state": "active",
+      "created_at": "2026-12-07T00:00:00Z"
+    }
+  ]
+}

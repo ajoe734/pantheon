@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrllibRequest, urlopen
 
@@ -30,7 +30,10 @@ from services.foundation.reliable_delivery import (
 )
 from services.runtime_auth_inbound import AuthContext, AuthError, validate_request_auth
 from services.persona.harness import PersistentHarnessOwner, register_harness_routes
-from services.control_plane.persona.persona_policy_resolver import evaluate_participant_action_capability
+from services.control_plane.persona.persona_policy_resolver import (
+    evaluate_participant_action_capability,
+    non_trading_identity_source,
+)
 
 
 def _utc_now() -> str:
@@ -789,6 +792,236 @@ def _persona_record_to_json(record: Mapping[str, Any]) -> dict[str, Any]:
     return PersonaBody.model_validate(record).model_dump(mode="json")
 
 
+_FORBIDDEN_CAPABILITY_SURFACE_MARKERS = (
+    "shell", "exec", "bash", "secret", "token", "credential", "admin",
+    "order", "trade", "trading", "broker", "capital", "runtime_binding",
+    "runtimebinding", "lifecycle_promote", "deploy", "live_execute",
+)
+
+
+def _is_forbidden_persona_capability(entry: Mapping[str, Any]) -> bool:
+    fields = (
+        str(entry.get("capability_id") or ""),
+        str(entry.get("name") or ""),
+        str(entry.get("tool_name") or ""),
+        str(entry.get("category") or ""),
+        str(entry.get("side_effects") or ""),
+    )
+    joined = " ".join(fields).lower()
+    return any(marker in joined for marker in _FORBIDDEN_CAPABILITY_SURFACE_MARKERS)
+
+
+def _filter_disclosable_requestable_capabilities(
+    raw_items: Any,
+    admitted_tenant: str,
+) -> list[dict[str, Any]]:
+    """Return only governance-approved disclosable requestable capabilities for admitted_tenant.
+
+    Non-disclosable, cross-tenant, and forbidden-surface entries are silently omitted
+    with zero leaked names or counts.
+    """
+    if not isinstance(raw_items, list):
+        return []
+    visible: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("disclosable") is not True:
+            continue
+        item_tenant = str(item.get("tenant_id") or "").strip()
+        if item_tenant and item_tenant != admitted_tenant:
+            continue
+        allowed_tenants = item.get("allowed_tenants")
+        if isinstance(allowed_tenants, list):
+            normalized_allowed = {str(t).strip() for t in allowed_tenants if str(t).strip()}
+            if admitted_tenant not in normalized_allowed:
+                continue
+        if _is_forbidden_persona_capability(item):
+            continue
+        cap_id = str(item.get("capability_id") or item.get("name") or "").strip()
+        if not cap_id:
+            continue
+        visible.append(
+            {
+                "capability_id": cap_id,
+                "name": str(item.get("name") or cap_id).strip()[:120],
+                "applicable_questions": str(
+                    item.get("applicable_questions") or item.get("description") or ""
+                ).strip()[:300],
+                "input_type": str(item.get("input_type") or "unknown").strip()[:120],
+                "output_type": str(item.get("output_type") or "unknown").strip()[:120],
+                "data_scope": str(item.get("data_scope") or "unknown").strip()[:120],
+                "side_effects": str(item.get("side_effects") or "read_only").strip()[:80],
+                "version": str(item.get("version") or "unknown").strip()[:80],
+                "cost": str(item.get("cost") or "unknown").strip()[:120],
+                "quota": str(item.get("quota") or "unknown").strip()[:120],
+                "schema_ref": str(item.get("schema_ref") or f"schema:requestable:{cap_id}").strip()[:200],
+                "server_id": str(item.get("server_id") or "unknown").strip()[:120],
+                "schema_digest": str(item.get("schema_digest") or "unknown").strip()[:128],
+            }
+        )
+    return visible
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _snapshot_recency_key(item: CapabilitySnapshotBody) -> tuple[int, float, str, str]:
+    parsed = _parse_iso_utc(item.generated_at)
+    if parsed is not None:
+        return (1, parsed.timestamp(), item.generated_at, item.snapshot_id)
+    return (0, 0.0, str(item.generated_at or ""), item.snapshot_id)
+
+
+def _earlier_expiry(bound_expires: Any, current_expires: Any) -> Any:
+    b_str = str(bound_expires).strip() if bound_expires is not None else ""
+    c_str = str(current_expires).strip() if current_expires is not None else ""
+    if not b_str:
+        return current_expires
+    if not c_str:
+        return bound_expires
+    b_dt = _parse_iso_utc(b_str)
+    c_dt = _parse_iso_utc(c_str)
+    if b_dt is None:
+        return bound_expires
+    if c_dt is None:
+        return current_expires
+    return bound_expires if b_dt <= c_dt else current_expires
+
+
+_ACCESS_STATUS_SEVERITY = {"revoked": 3, "expired": 2, "downgraded": 1}
+
+
+def _effective_access_status(bound_status: Any, current_status: Any) -> Any:
+    b_norm = str(bound_status or "").strip().lower()
+    c_norm = str(current_status or "").strip().lower()
+    b_rank = _ACCESS_STATUS_SEVERITY.get(b_norm, 0)
+    c_rank = _ACCESS_STATUS_SEVERITY.get(c_norm, 0)
+    if c_rank > b_rank:
+        return current_status
+    if b_rank > 0:
+        return bound_status
+    return bound_status if bound_status is not None else current_status
+
+
+def _merge_tool_pins(bound_pins: Any, current_pins: Any) -> dict[str, dict[str, Any]]:
+    b_map = (
+        {str(k): dict(v) for k, v in bound_pins.items() if isinstance(v, Mapping)}
+        if isinstance(bound_pins, Mapping)
+        else {}
+    )
+    c_map = (
+        {str(k): dict(v) for k, v in current_pins.items() if isinstance(v, Mapping)}
+        if isinstance(current_pins, Mapping)
+        else {}
+    )
+    merged: dict[str, dict[str, Any]] = {}
+    for tool_name in sorted(set(b_map) | set(c_map)):
+        b_pin = b_map.get(tool_name)
+        c_pin = c_map.get(tool_name)
+        if b_pin is None:
+            merged[tool_name] = dict(c_pin or {})
+        elif c_pin is None:
+            merged[tool_name] = dict(b_pin)
+        else:
+            combined = {**b_pin, **{k: v for k, v in c_pin.items() if v not in (None, "")}}
+            b_dig = str(b_pin.get("schema_digest") or "").strip()
+            c_dig = str(c_pin.get("schema_digest") or "").strip()
+            b_srv = str(b_pin.get("server_id") or "").strip()
+            c_srv = str(c_pin.get("server_id") or "").strip()
+            if b_dig and c_dig and b_dig != c_dig:
+                combined["pin_conflict"] = "schema_digest_mismatch"
+            elif b_srv and c_srv and b_srv != c_srv:
+                combined["pin_conflict"] = "server_identity_mismatch"
+            merged[tool_name] = combined
+    return merged
+
+
+_RESEARCH_READONLY_PURPOSE = "research_readonly"
+_RESEARCH_READONLY_LIFECYCLE_STATES = frozenset({"draft", "research_only", "frozen", "retired"})
+_RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({"persona_capability_snapshot"})
+
+
+def _validate_research_readonly_persona(
+    record: Mapping[str, Any],
+    *,
+    current: Mapping[str, Any] | None = None,
+) -> None:
+    meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    current_meta = (
+        current.get("metadata")
+        if isinstance(current, Mapping) and isinstance(current.get("metadata"), Mapping)
+        else {}
+    )
+    enabled = meta.get("research_readonly_enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise PersonaOwnerError("metadata.research_readonly_enabled must be a boolean")
+    state = str(record.get("lifecycle_state") or "")
+    if current_meta.get("research_readonly_enabled") is True and state not in _RESEARCH_READONLY_LIFECYCLE_STATES:
+        raise PersonaOwnerError("research_readonly personas cannot advance to consultable or trading states")
+    if enabled is True:
+        if not str(record.get("tenant_id") or "").strip():
+            raise PersonaOwnerError("research_readonly persona requires an explicit tenant_id")
+        if str(meta.get("execution_authority") or "").strip() != "none":
+            raise PersonaOwnerError("research_readonly persona requires metadata.execution_authority='none'")
+        if state not in _RESEARCH_READONLY_LIFECYCLE_STATES:
+            raise PersonaOwnerError(
+                "research_readonly persona must remain in draft, research_only, frozen, or retired state"
+            )
+        if non_trading_identity_source(record) is not None:
+            raise PersonaOwnerError(
+                "research_readonly persona cannot combine with consult_panel or agora_servant identity"
+            )
+
+
+def _validate_research_readonly_snapshot_write(
+    persona: PersonaBody,
+    body: UpsertCapabilitySnapshotRequest,
+) -> None:
+    snap_meta = body.metadata if isinstance(body.metadata, Mapping) else {}
+    if snap_meta.get("scope") != _RESEARCH_READONLY_PURPOSE:
+        return
+    persona_meta = persona.metadata if isinstance(persona.metadata, Mapping) else {}
+    persona_tenant = str(persona.tenant_id or "").strip()
+    snap_tenant = str(snap_meta.get("tenant_id") or "").strip()
+    if not persona_tenant or snap_tenant != persona_tenant:
+        raise PersonaOwnerError(
+            "research_readonly capability snapshot requires metadata.tenant_id matching persona tenant_id"
+        )
+    if (
+        persona_meta.get("research_readonly_enabled") is not True
+        or str(persona_meta.get("execution_authority") or "").strip() != "none"
+    ):
+        raise PersonaOwnerError(
+            "research_readonly capability snapshot requires an explicitly opted-in research_readonly persona"
+        )
+    if (
+        persona.lifecycle_state not in {"draft", "research_only"}
+        or non_trading_identity_source(persona.model_dump(mode="json")) is not None
+    ):
+        raise PersonaOwnerError(
+            "research_readonly capability snapshot requires a draft or research_only persona outside trading/panel cohorts"
+        )
+    if _RESEARCH_READONLY_PURPOSE not in set(body.capabilities):
+        raise PersonaOwnerError(
+            "research_readonly capability snapshot must declare 'research_readonly' in capabilities"
+        )
+    extra_tools = sorted(set(body.effective_tools) - _RESEARCH_READONLY_ALLOWED_TOOLS)
+    if extra_tools:
+        raise PersonaOwnerError(
+            f"research_readonly capability snapshot exceeds read-only tool ceiling: {','.join(extra_tools)}"
+        )
+
+
 def _is_private_persona(record: Any) -> bool:
     tenant = record.tenant_id if isinstance(record, PersonaBody) else (record.get("tenant_id") if isinstance(record, dict) else None)
     if bool(tenant and str(tenant).strip()):
@@ -815,6 +1048,10 @@ class PersistentPersonaOwner:
         persona_id = str(request.persona_id or f"persona-{uuid.uuid4().hex[:12]}")
         if "persona_harness" in request.metadata:
             raise PersonaOwnerError("persona_harness metadata is owned by harness routes")
+        if "tool_profile_state" in request.metadata:
+            raise PersonaOwnerError("tool_profile_state metadata is owned by governed tool-profile routes")
+        if "tool_usage_measurements" in request.metadata:
+            raise PersonaOwnerError("tool_usage_measurements metadata is owned by governed tool-measurement routes")
         created_at = _utc_now()
         record = PersonaBody(
             persona_id=persona_id,
@@ -839,6 +1076,7 @@ class PersistentPersonaOwner:
             validate_panel_persona(record)
         except ValueError as exc:
             raise PersonaOwnerError(str(exc)) from exc
+        _validate_research_readonly_persona(record)
         inserted, existing = self._records.compare_and_set(persona_id, None, record)
         if not inserted:
             raise PersonaAlreadyExists(
@@ -1016,6 +1254,10 @@ class PersistentPersonaOwner:
     ) -> dict[str, Any]:
         if request.metadata and "persona_harness" in request.metadata:
             raise PersonaOwnerError("persona_harness metadata is owned by harness routes")
+        if request.metadata and "tool_profile_state" in request.metadata:
+            raise PersonaOwnerError("tool_profile_state metadata is owned by governed tool-profile routes")
+        if request.metadata and "tool_usage_measurements" in request.metadata:
+            raise PersonaOwnerError("tool_usage_measurements metadata is owned by governed tool-measurement routes")
         record = dict(current)
         patch_fields = request.model_fields_set - {"actor_id"}
         if "lifecycle_state" in patch_fields:
@@ -1056,16 +1298,29 @@ class PersistentPersonaOwner:
             validate_panel_persona(record)
         except ValueError as exc:
             raise PersonaOwnerError(str(exc)) from exc
+        _validate_research_readonly_persona(record, current=current)
         record["updated_at"] = _utc_now()
         record["updated_by"] = request.actor_id
         return PersonaBody.model_validate(record).model_dump(mode="json")
 
 
+MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA = 50
+MAX_TOTAL_CAPABILITY_SNAPSHOTS = 2000
+
+
 class PersistentCapabilitySnapshotOwner:
     """Persona-service owner for immutable capability snapshot receipts."""
 
-    def __init__(self, records: _OwnerRecordStore) -> None:
+    def __init__(
+        self,
+        records: _OwnerRecordStore,
+        *,
+        max_per_persona: int = MAX_CAPABILITY_SNAPSHOTS_PER_PERSONA,
+        max_total: int = MAX_TOTAL_CAPABILITY_SNAPSHOTS,
+    ) -> None:
         self._records = records
+        self._max_per_persona = max(1, int(max_per_persona))
+        self._max_total = max(1, int(max_total))
 
     @classmethod
     def from_json_path(cls, path: str | Path) -> "PersistentCapabilitySnapshotOwner":
@@ -1078,6 +1333,72 @@ class PersistentCapabilitySnapshotOwner:
             for key, value in dict(record).items()
             if key != "generated_at"
         }
+
+    def _prune_snapshots_if_needed(self, persona_id: str, keep_snapshot_id: str) -> None:
+        """Synchronous write-time compaction keeping latest snapshot per (persona, scope) within caps."""
+        delete_cas = getattr(self._records, "delete_if_matches", None)
+        delete_fn = getattr(self._records, "delete", None)
+        if not callable(delete_cas) and not callable(delete_fn):
+            return
+        all_rows = [r for r in self._records.list_all() if isinstance(r, Mapping) and r.get("snapshot_id")]
+        persona_rows = [r for r in all_rows if str(r.get("persona_id") or "") == persona_id]
+        if len(persona_rows) <= self._max_per_persona and len(all_rows) <= self._max_total:
+            return
+
+        def _row_key(row: Mapping[str, Any]) -> tuple[str, str]:
+            return (str(row.get("generated_at") or ""), str(row.get("snapshot_id") or ""))
+
+        def _protected_ids(rows: list[Mapping[str, Any]]) -> set[str]:
+            protected: set[str] = {keep_snapshot_id}
+            latest_by_scope: dict[tuple[str, str], Mapping[str, Any]] = {}
+            for r in rows:
+                pid = str(r.get("persona_id") or "")
+                meta = r.get("metadata") if isinstance(r.get("metadata"), Mapping) else {}
+                scope = str(meta.get("scope") or "daily_cycle")
+                k = (pid, scope)
+                prev = latest_by_scope.get(k)
+                if prev is None or _row_key(r) > _row_key(prev):
+                    latest_by_scope[k] = r
+            for r in latest_by_scope.values():
+                protected.add(str(r.get("snapshot_id") or ""))
+            return protected
+
+        def _delete_row(row: Mapping[str, Any]) -> None:
+            sid = str(row.get("snapshot_id") or "")
+            if not sid:
+                return
+            try:
+                if callable(delete_cas):
+                    delete_cas(sid, dict(row))
+                elif callable(delete_fn):
+                    delete_fn(sid)
+            except Exception:
+                pass
+
+        if len(persona_rows) > self._max_per_persona:
+            protected = _protected_ids(persona_rows)
+            ordered = sorted(persona_rows, key=_row_key)
+            to_drop = len(persona_rows) - self._max_per_persona
+            for row in ordered:
+                if to_drop <= 0:
+                    break
+                if str(row.get("snapshot_id") or "") in protected:
+                    continue
+                _delete_row(row)
+                to_drop -= 1
+
+        remaining = [r for r in self._records.list_all() if isinstance(r, Mapping) and r.get("snapshot_id")]
+        if len(remaining) > self._max_total:
+            protected_all = _protected_ids(remaining)
+            ordered_all = sorted(remaining, key=_row_key)
+            to_drop_all = len(remaining) - self._max_total
+            for row in ordered_all:
+                if to_drop_all <= 0:
+                    break
+                if str(row.get("snapshot_id") or "") in protected_all:
+                    continue
+                _delete_row(row)
+                to_drop_all -= 1
 
     def upsert(
         self,
@@ -1114,6 +1435,7 @@ class PersistentCapabilitySnapshotOwner:
                 record,
             )
             if committed:
+                self._prune_snapshots_if_needed(request.persona_id, request.snapshot_id)
                 return CapabilitySnapshotBody.model_validate(canonical or record)
         raise PersonaConcurrentUpdate(
             f"Capability snapshot {request.snapshot_id!r} changed concurrently"
@@ -1134,17 +1456,25 @@ class PersistentCapabilitySnapshotOwner:
             if str(record.get("persona_id") or "") == persona_id
         ]
         if run_purpose == "daily_cycle":
-            # A later paper_advisory receipt must not shadow an explicit daily
-            # grant, denial or expiry; it is only the fallback when none exists.
-            explicit = [m for m in matches if (m.metadata or {}).get("scope") != "paper_advisory"]
-            matches = explicit or matches
+            # A later paper_advisory or research_readonly receipt must not shadow an
+            # explicit daily grant, denial or expiry; paper_advisory stays the fallback
+            # only when no explicit daily receipt exists.
+            non_readonly = [
+                m for m in matches if (m.metadata or {}).get("scope") != _RESEARCH_READONLY_PURPOSE
+            ]
+            explicit = [m for m in non_readonly if (m.metadata or {}).get("scope") != "paper_advisory"]
+            matches = explicit or non_readonly
+        elif run_purpose == _RESEARCH_READONLY_PURPOSE:
+            matches = [
+                m for m in matches if (m.metadata or {}).get("scope") == _RESEARCH_READONLY_PURPOSE
+            ]
         if not matches:
             raise CapabilitySnapshotNotFound(
                 f"Capability snapshot for Persona {persona_id!r} not found"
             )
         return sorted(
             matches,
-            key=lambda item: (item.generated_at, item.snapshot_id),
+            key=_snapshot_recency_key,
             reverse=True,
         )[0]
 
@@ -1160,6 +1490,18 @@ _TRAINING_TARGET_BINDING_FIELDS = (
     "approval_digest",
     "generation",
 )
+
+
+class ReadActionEvidenceSegmentBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ticket_id: str = Field(min_length=1, max_length=160)
+    kind: Literal["research_note", "research_artifact"] = "research_note"
+    artifact_id: str = Field(min_length=1, max_length=200)
+    checksum: str | None = Field(default=None, max_length=128)
+    expected_revision: int | None = Field(default=None, ge=0)
+    offset_bytes: int = Field(default=0, ge=0, le=10_000_000)
+    max_bytes: int = Field(default=1200, ge=1, le=1200)
 
 
 class CommitPersonaTrainingTargetRequest(BaseModel):
@@ -1836,6 +2178,12 @@ def create_app(
     lesson_registrar: MemoryLessonRegistrar | None = None,
     lesson_rule_converter: Any | None = None,
     action_policy_resolver: Any | None = None,
+    tool_capability_request_owner: Any | None = None,
+    tool_profile_revision_owner: Any | None = None,
+    tool_measurement_owner: Any | None = None,
+    tool_experience_owner: Any | None = None,
+    tool_lifecycle_owner: Any | None = None,
+    action_evidence_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> FastAPI:
     persistent_owner = owner or build_persona_owner()
     governance_decision_verifier = (
@@ -1869,10 +2217,85 @@ def create_app(
     register_harness_routes(app, persistent_owner, active_harness)
     from services.persona.lesson_rule_proposals import build_lesson_rule_converter, register_lesson_rule_routes
     register_lesson_rule_routes(app, persistent_owner, lesson_rule_converter or build_lesson_rule_converter(active_harness))
+    from services.persona.tool_capability_requests import (
+        build_tool_capability_request_owner,
+        register_tool_capability_request_routes,
+    )
+    active_tool_capability_owner = (
+        tool_capability_request_owner
+        or build_tool_capability_request_owner(
+            persistent_owner,
+            capability_owner=persistent_capability_owner,
+        )
+    )
+    app.state.tool_capability_request_owner = active_tool_capability_owner
+    register_tool_capability_request_routes(app, active_tool_capability_owner)
+    from services.persona.tool_profile_revisions import (
+        build_tool_profile_revision_owner,
+        register_tool_profile_revision_routes,
+    )
+    active_tool_profile_owner = (
+        tool_profile_revision_owner
+        or build_tool_profile_revision_owner(
+            persistent_owner,
+            capability_owner=persistent_capability_owner,
+            request_owner=active_tool_capability_owner,
+        )
+    )
+    app.state.tool_profile_revision_owner = active_tool_profile_owner
+    register_tool_profile_revision_routes(app, active_tool_profile_owner)
+    from services.persona.tool_usage_measurements import (
+        build_tool_measurement_owner,
+        register_tool_measurement_routes,
+    )
+    active_tool_measurement_owner = (
+        tool_measurement_owner
+        or build_tool_measurement_owner(persistent_owner)
+    )
+    app.state.tool_measurement_owner = active_tool_measurement_owner
+    register_tool_measurement_routes(app, active_tool_measurement_owner)
+    from services.persona.tool_experience import (
+        PersistentToolExperienceOwner,
+        register_tool_experience_routes,
+    )
+    active_tool_experience_owner = (
+        tool_experience_owner
+        or PersistentToolExperienceOwner(
+            persistent_owner,
+            active_harness,
+            active_tool_measurement_owner,
+        )
+    )
+    app.state.tool_experience_owner = active_tool_experience_owner
+    register_tool_experience_routes(
+        app,
+        persistent_owner,
+        active_harness,
+        active_tool_measurement_owner,
+        experience_owner=active_tool_experience_owner,
+    )
+    from services.persona.tool_lifecycle_governance import (
+        PersistentToolLifecycleOwner,
+        register_tool_lifecycle_routes,
+    )
+    active_tool_lifecycle_owner = (
+        tool_lifecycle_owner
+        or PersistentToolLifecycleOwner(
+            persistent_owner,
+            profile_owner=active_tool_profile_owner,
+            request_owner=active_tool_capability_owner,
+            measurement_owner=active_tool_measurement_owner,
+            harness_owner=active_harness,
+        )
+    )
+    app.state.tool_lifecycle_owner = active_tool_lifecycle_owner
+    register_tool_lifecycle_routes(app, active_tool_lifecycle_owner)
 
     @app.get("/api/personas/{persona_id}/action-capability")
     def action_capability(
-        persona_id: str, run_purpose: str = "daily_cycle",
+        persona_id: str,
+        run_purpose: str = "daily_cycle",
+        snapshot_id: str | None = Query(default=None),
         required_data: list[str] = Query(default=[]),
         authorization: str | None = Header(default=None),
         tenant_id: str = Header(alias="X-Tenant-Id"),
@@ -1882,19 +2305,202 @@ def create_app(
             persona = persistent_owner.get(persona_id).model_dump(mode="json")
             if persona.get("tenant_id") != admitted:
                 raise HTTPException(status_code=404, detail="Persona not found")
+            persona = active_tool_profile_owner.live_verify_active_grants(persona)
+            explicit_snapshot_id = str(snapshot_id or "").strip() or None
+            current_snapshot: dict[str, Any] | None = None
             try:
-                snapshot = persistent_capability_owner.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
+                if explicit_snapshot_id is not None:
+                    raw_snapshot = persistent_capability_owner.get(explicit_snapshot_id).model_dump(mode="json")
+                    snap_meta = raw_snapshot.get("metadata") if isinstance(raw_snapshot.get("metadata"), Mapping) else {}
+                    snap_tenant = str(snap_meta.get("tenant_id") or "").strip()
+                    if raw_snapshot.get("persona_id") != persona_id or (snap_tenant and snap_tenant != admitted):
+                        raise HTTPException(status_code=404, detail="Capability snapshot not found")
+                    snapshot = raw_snapshot
+                    try:
+                        raw_current = persistent_capability_owner.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
+                        cur_meta = raw_current.get("metadata") if isinstance(raw_current.get("metadata"), Mapping) else {}
+                        cur_tenant = str(cur_meta.get("tenant_id") or "").strip()
+                        if raw_current.get("persona_id") == persona_id and (not cur_tenant or cur_tenant == admitted):
+                            current_snapshot = raw_current
+                        else:
+                            current_snapshot = None
+                    except CapabilitySnapshotNotFound:
+                        current_snapshot = None
+                else:
+                    raw_current = persistent_capability_owner.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
+                    cur_meta = raw_current.get("metadata") if isinstance(raw_current.get("metadata"), Mapping) else {}
+                    cur_tenant = str(cur_meta.get("tenant_id") or "").strip()
+                    if raw_current.get("persona_id") == persona_id and (not cur_tenant or cur_tenant == admitted):
+                        snapshot = raw_current
+                        current_snapshot = raw_current
+                    else:
+                        snapshot = None
+                        current_snapshot = None
             except CapabilitySnapshotNotFound:
+                if explicit_snapshot_id is not None:
+                    raise HTTPException(status_code=404, detail="Capability snapshot not found")
                 snapshot = None
+                current_snapshot = None
+            except HTTPException:
+                raise
             except Exception:
-                return evaluate_participant_action_capability(persona, None, owner_available=False)
-            return evaluate_participant_action_capability(
+                return evaluate_participant_action_capability(
+                    persona, None, run_purpose=run_purpose, owner_available=False
+                )
+            evaluated = evaluate_participant_action_capability(
                 persona, snapshot, run_purpose=run_purpose,
-                requirements={"required_data": required_data}, resolver=action_policy_resolver)
+                requirements={"required_data": required_data}, resolver=action_policy_resolver,
+                current_snapshot=current_snapshot)
+            if snapshot is not None:
+                snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+                cur_meta = (
+                    current_snapshot.get("metadata")
+                    if isinstance(current_snapshot, Mapping) and isinstance(current_snapshot.get("metadata"), Mapping)
+                    else {}
+                )
+                persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+                evaluated["snapshot_id"] = snapshot.get("snapshot_id")
+                evaluated["snapshot_binding"] = "explicit_snapshot_id" if explicit_snapshot_id else "latest_for_purpose"
+                evaluated["generated_at"] = snapshot.get("generated_at")
+                bound_restrictions = [str(r) for r in (snapshot.get("restrictions") or []) if str(r)]
+                cur_restrictions = (
+                    [str(r) for r in (current_snapshot.get("restrictions") or []) if str(r)]
+                    if isinstance(current_snapshot, Mapping)
+                    else []
+                )
+                evaluated["restrictions"] = list(dict.fromkeys([*bound_restrictions, *cur_restrictions]))
+                evaluated["source_refs"] = list(snapshot.get("source_refs") or [])
+                evaluated["effective_skills"] = list(snapshot.get("effective_skills") or [])
+                evaluated["snapshot_effective_tools"] = list(snapshot.get("effective_tools") or [])
+                evaluated["capabilities"] = list(snapshot.get("capabilities") or [])
+                evaluated["allowed_capabilities"] = list(snapshot.get("allowed_capabilities") or [])
+                evaluated["profile_revision"] = (
+                    str(snap_meta.get("profile_revision") or persona_meta.get("profile_revision") or "").strip() or None
+                )
+                evaluated["expires_at"] = _earlier_expiry(snap_meta.get("expires_at"), cur_meta.get("expires_at"))
+                evaluated["access_status"] = _effective_access_status(
+                    snap_meta.get("access_status"), cur_meta.get("access_status")
+                )
+                evaluated["tool_pins"] = _merge_tool_pins(snap_meta.get("tool_pins"), cur_meta.get("tool_pins"))
+                if isinstance(current_snapshot, Mapping):
+                    evaluated["current_snapshot_id"] = current_snapshot.get("snapshot_id")
+                    evaluated["current_profile_revision"] = (
+                        str(cur_meta.get("profile_revision") or persona_meta.get("profile_revision") or "").strip()
+                        or None
+                    )
+                    evaluated["current_generated_at"] = current_snapshot.get("generated_at")
+                    evaluated["current_source_refs"] = list(current_snapshot.get("source_refs") or [])
+                    evaluated["current_access_status"] = cur_meta.get("access_status")
+                    evaluated["current_expires_at"] = cur_meta.get("expires_at")
+                if evaluated.get("status") == "allowed" and evaluated.get("executable") is True:
+                    bound_req = _filter_disclosable_requestable_capabilities(
+                        snap_meta.get("requestable_capabilities"), admitted
+                    )
+                    if (
+                        isinstance(current_snapshot, Mapping)
+                        and current_snapshot is not snapshot
+                        and "requestable_capabilities" in cur_meta
+                    ):
+                        cur_req = _filter_disclosable_requestable_capabilities(
+                            cur_meta.get("requestable_capabilities"), admitted
+                        )
+                        cur_req_ids = {
+                            str(item.get("capability_id") or item.get("name") or "").strip()
+                            for item in cur_req
+                        }
+                        evaluated["requestable_capabilities"] = [
+                            item
+                            for item in bound_req
+                            if str(item.get("capability_id") or item.get("name") or "").strip() in cur_req_ids
+                        ]
+                    else:
+                        evaluated["requestable_capabilities"] = bound_req
+                else:
+                    evaluated["requestable_capabilities"] = []
+            return evaluated
         except PersonaAuthorityError as exc:
             raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc
         except PersonaNotFound as exc:
             raise HTTPException(status_code=404, detail="Persona not found") from exc
+
+    def _default_action_evidence_reader(
+        persona_dict: Mapping[str, Any],
+        ticket_id: str,
+        ref: Mapping[str, Any],
+        *,
+        expected_revision: int | None = None,
+        offset_bytes: int = 0,
+        max_bytes: int = 1200,
+    ) -> dict[str, Any]:
+        from services.persona.persona_cycle_controller import HttpOwners
+
+        owners = HttpOwners(os.environ)
+        return owners.read_action_evidence_segment(
+            persona_dict,
+            ticket_id,
+            ref,
+            expected_revision=expected_revision,
+            offset_bytes=offset_bytes,
+            max_bytes=max_bytes,
+        )
+
+    active_action_evidence_reader = action_evidence_reader or _default_action_evidence_reader
+
+    @app.post("/api/personas/{persona_id}/action-evidence-segment")
+    def read_persona_action_evidence_segment(
+        persona_id: str,
+        body: ReadActionEvidenceSegmentBody,
+        authorization: str | None = Header(default=None),
+        tenant_id: str = Header(alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        """Authorized read-only continuation slice of a Research ticket/note attached to this persona."""
+        try:
+            _, admitted = resolve_persona_tenant_scope(authorization, tenant_id, _AUTHENTICATED_READ_ROLES)
+            persona = persistent_owner.get(persona_id).model_dump(mode="json")
+            if persona.get("tenant_id") != admitted:
+                raise HTTPException(status_code=404, detail="Persona not found")
+            if persona.get("status") != "active" or persona.get("lifecycle_state") in {"consultable", "frozen", "retired"}:
+                raise HTTPException(status_code=403, detail={"reason": "persona_not_eligible_for_action_evidence"})
+            ref: dict[str, Any] = {
+                "kind": body.kind,
+                "artifact_id": body.artifact_id,
+            }
+            if body.checksum:
+                ref["checksum"] = body.checksum
+            return active_action_evidence_reader(
+                persona,
+                body.ticket_id,
+                ref,
+                expected_revision=body.expected_revision,
+                offset_bytes=body.offset_bytes,
+                max_bytes=body.max_bytes,
+            )
+        except PersonaAuthorityError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc
+        except PersonaNotFound as exc:
+            raise HTTPException(status_code=404, detail="Persona not found") from exc
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            reason = str(exc).strip() or "invalid_evidence_segment_request"
+            code = (
+                403
+                if reason in {
+                    "ticket_scope_mismatch",
+                    "evidence_tenant_mismatch",
+                    "evidence_ticket_scope_mismatch",
+                    "private_source_forbidden",
+                    "unproven_memory_sharing_scope",
+                    "evidence_not_attached_to_ticket",
+                }
+                else 422
+            )
+            raise HTTPException(status_code=code, detail={"reason": reason}) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"reason": f"action_evidence_unavailable:{type(exc).__name__}"},
+            ) from exc
 
     @app.post(
         "/api/personas",
@@ -2051,7 +2657,8 @@ def create_app(
                 raise PersonaOwnerError(
                     "Capability snapshot path identity must match the request body"
                 )
-            persistent_owner.get(persona_id)
+            persona = persistent_owner.get(persona_id)
+            _validate_research_readonly_snapshot_write(persona, body)
             return persistent_capability_owner.upsert(body)
         except PersonaAuthorityError as exc:
             raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc
@@ -2064,15 +2671,50 @@ def create_app(
         except PersonaOwnerError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    def _authorize_snapshot_read(
+        snapshot: CapabilitySnapshotBody,
+        raw_persona: Mapping[str, Any] | None,
+        authorization: str | None,
+        tenant_id: str | None,
+    ) -> None:
+        snap_meta = snapshot.metadata if isinstance(snapshot.metadata, Mapping) else {}
+        snap_tenant = str(snap_meta.get("tenant_id") or "").strip()
+        persona_tenant = str((raw_persona or {}).get("tenant_id") or "").strip()
+        has_private = bool(raw_persona and _is_private_persona(raw_persona)) or bool(snap_tenant)
+        if not authorization:
+            if tenant_id or has_private:
+                raise HTTPException(status_code=401, detail="UNAUTHORIZED: Missing authorization")
+            return
+        try:
+            authority = _authenticate_persona_read(authorization)
+            if tenant_id or (has_private and authority.token_kind != "service"):
+                _, admitted = resolve_persona_tenant_scope(authorization, tenant_id, authority=authority)
+                if (persona_tenant and persona_tenant != admitted) or (snap_tenant and snap_tenant != admitted):
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Capability snapshot {snapshot.snapshot_id!r} not found",
+                    )
+                if has_private and not persona_tenant and not snap_tenant:
+                    raise HTTPException(status_code=403, detail="FORBIDDEN: Snapshot has no tenant binding")
+        except PersonaAuthorityError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc
+
     @app.get(
         "/api/capability-snapshots/{snapshot_id}",
         response_model=CapabilitySnapshotBody,
     )
-    def get_capability_snapshot(snapshot_id: str) -> CapabilitySnapshotBody:
+    def get_capability_snapshot(
+        snapshot_id: str,
+        authorization: str | None = Header(default=None),
+        tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+    ) -> CapabilitySnapshotBody:
         try:
-            return persistent_capability_owner.get(snapshot_id)
+            snapshot = persistent_capability_owner.get(snapshot_id)
         except CapabilitySnapshotNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raw_persona = persistent_owner._records.get(snapshot.persona_id)
+        _authorize_snapshot_read(snapshot, raw_persona, authorization, tenant_id)
+        return snapshot
 
     @app.get(
         "/api/personas/{persona_id}/capability-snapshot",
@@ -2080,12 +2722,19 @@ def create_app(
     )
     def get_capability_snapshot_for_persona(
         persona_id: str,
+        run_purpose: str | None = Query(default=None),
+        authorization: str | None = Header(default=None),
+        tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
     ) -> CapabilitySnapshotBody:
         try:
-            persistent_owner.get(persona_id)
-            return persistent_capability_owner.get_for_persona(persona_id)
+            raw_persona = persistent_owner._records.get(persona_id)
+            if raw_persona is None:
+                raise PersonaNotFound(f"Persona {persona_id!r} not found")
+            snapshot = persistent_capability_owner.get_for_persona(persona_id, run_purpose)
         except (PersonaNotFound, CapabilitySnapshotNotFound) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        _authorize_snapshot_read(snapshot, raw_persona, authorization, tenant_id)
+        return snapshot
 
     @app.get("/api/personas/{persona_id}/training-target")
     def get_persona_training_target(

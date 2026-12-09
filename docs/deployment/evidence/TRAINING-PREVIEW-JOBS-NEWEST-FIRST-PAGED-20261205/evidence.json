@@ -1,0 +1,17 @@
+{
+  "task": "TRAINING-PREVIEW-JOBS-NEWEST-FIRST-PAGED-20261205",
+  "register_row": "RC6 WP6.3",
+  "local_verification": {
+    "owner_tests": "services/training-session/tests/test_http_service.py -k preview_jobs: 3 passed (newest-first keyset paging stable under inserts, filters before paging, 200 cap, legacy callers unchanged)",
+    "bff_tests": "services/control-plane/bff/tests (job_read bounded owner, shell_summary_jobs_read, jobs_source_owner_contract): all passed",
+    "known_preexisting_failure": "test_model_bound_preview_runs_real_backend_on_derived_candidate fails identically on dev without this change"
+  },
+  "design": {
+    "owner": "page_size/page_token select a bounded envelope {jobs, page_info{total,page_size,next_page_token}}; opaque base64 keyset cursor on (requested_at, job_id), newest first; no page_size/page_token keeps bare list oldest first",
+    "bff": "training_session JobSourceSpec bounded_list=True, owner_max_page_size=200; shell-summary active-status count path (statuses without limit) keeps legacy per-status reads; projection falls back to requested_at for created_at so merged sort works"
+  },
+  "hosted_acceptance": {
+    "status": "pending_post_deploy",
+    "needed": "read-only BFF jobs list on hosted: page 1 shows latest requested_at preview job, page 2 reachable; record reader identity, timestamps, both counts"
+  }
+}

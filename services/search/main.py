@@ -27,6 +27,7 @@ from services.source_ingestion.connectors import SourceRecord
 from services.source_search_posture import require_source_search_posture
 
 from .filters import (
+    CitationResolutionRequest,
     SearchAccessContext,
     SearchCapabilityUnavailableError,
     SearchFilters,
@@ -167,7 +168,9 @@ class AccessContextBody(BaseModel):
         )
 
 
-_SEARCH_READ_ROLES = ("researcher", "operator", "admin", "system", "analyst")
+# case_file_search_reader: read-only research demand case-file principal (dev, operator decision 2026-12-08);
+# deliberately absent from _SEARCH_ADMIN_ROLES and from every memory/Agora/owner write role list.
+_SEARCH_READ_ROLES = ("researcher", "operator", "admin", "system", "analyst", "case_file_search_reader")
 _SEARCH_ADMIN_ROLES = ("operator", "admin", "system", "ingest-writer")
 _REQUIRED_JWT_CLAIMS = ("sub", "exp")
 _TENANT_CLAIM_NAMES = ("tenant", "tenant_id")
@@ -273,11 +276,26 @@ def _authenticate_search_request(
 
 
 def _resolve_search_access_context(
-    body: SearchQueryBody | StructuredAlphaQueryBody,
+    body: SearchQueryBody | StructuredAlphaQueryBody | CitationResolveBody,
     auth_ctx: AuthContext | None,
 ) -> SearchAccessContext:
     if auth_ctx is None:
         context = body.access_context.to_domain()
+        if not context.persona_id and getattr(body, "persona_id", None):
+            context = SearchAccessContext(
+                actor_ref=context.actor_ref or getattr(body, "actor_ref", None),
+                persona_id=getattr(body, "persona_id", None),
+                workspace_id=context.workspace_id or getattr(body, "workspace_id", None),
+                role_refs=context.role_refs,
+                environment=context.environment,
+                access_scopes=context.access_scopes,
+                license_scopes=context.license_scopes,
+                sensitivity_scopes=context.sensitivity_scopes,
+                capital_pool_scopes=context.capital_pool_scopes,
+                entitlements=context.entitlements,
+                as_of=context.as_of,
+                tenant_id=context.tenant_id,
+            )
         context.require_persona_workspace()
         return context
 
@@ -338,19 +356,36 @@ def _resolve_search_access_context(
         effective_access = tuple(body.access_context.access_scopes)
 
     token_licenses = auth_ctx.claims.get("license_scopes")
-    if token_licenses:
+    if token_licenses is not None:
         if isinstance(token_licenses, str):
             token_licenses = [s.strip() for s in token_licenses.split(",") if s.strip()]
-        token_license_set = set(token_licenses)
-        req_license_set = set(body.access_context.license_scopes)
-        if not req_license_set.issubset(token_license_set):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Requested license scopes {sorted(req_license_set - token_license_set)} exceed verified token licenses",
-            )
-        effective_licenses = tuple(body.access_context.license_scopes)
+        token_license_set = {str(s).strip() for s in token_licenses if str(s).strip()}
     else:
-        effective_licenses = tuple(body.access_context.license_scopes)
+        # Verified tokens without an explicit license_scopes claim stay bounded
+        # to the baseline internal/open ceiling; caller bodies may never widen it.
+        token_license_set = {"internal", "open"}
+    req_license_set = {str(s).strip() for s in body.access_context.license_scopes if str(s).strip()}
+    if not req_license_set.issubset(token_license_set):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Requested license scopes {sorted(req_license_set - token_license_set)} exceed verified token licenses",
+        )
+    effective_licenses = tuple(body.access_context.license_scopes)
+
+    token_entitlements = auth_ctx.claims.get("entitlements")
+    if token_entitlements is not None:
+        if isinstance(token_entitlements, str):
+            token_entitlements = [s.strip() for s in token_entitlements.split(",") if s.strip()]
+        token_entitlement_set = {str(s).strip() for s in token_entitlements if str(s).strip()}
+    else:
+        token_entitlement_set = set()
+    req_entitlements = tuple(str(s).strip() for s in (body.access_context.entitlements or ()) if str(s).strip())
+    if req_entitlements and not set(req_entitlements).issubset(token_entitlement_set):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Requested entitlements {sorted(set(req_entitlements) - token_entitlement_set)} exceed verified token entitlements",
+        )
+    effective_entitlements = req_entitlements
 
     token_sens = auth_ctx.claims.get("sensitivity_scopes") or auth_ctx.claims.get("sensitivity")
     if token_sens:
@@ -400,7 +435,7 @@ def _resolve_search_access_context(
         license_scopes=effective_licenses,
         sensitivity_scopes=effective_sens,
         capital_pool_scopes=tuple(body.access_context.capital_pool_scopes),
-        entitlements=tuple(body.access_context.entitlements),
+        entitlements=effective_entitlements,
         as_of=body.access_context.as_of,
         tenant_id=effective_tenant,
     )
@@ -459,6 +494,25 @@ class StructuredAlphaQueryBody(KnowledgeSearchBody):
     limit: int = 50
     request_id: str = "alpha-service-query"
     trace_id: str = "trace-alpha-query"
+    access_context: AccessContextBody = Field(default_factory=AccessContextBody)
+
+
+class CitationResolveBody(KnowledgeSearchBody):
+    schema_version: str = "governed_search_citation_request.v1"
+    request_id: str = "search-citation-resolve"
+    trace_id: str = "trace-search-citation-resolve"
+    knowledge_object_id: str
+    evidence_bundle_id: str
+    actor_ref: str | None = None
+    role_refs: list[str] = Field(default_factory=lambda: ["researcher"])
+    purpose: str = "decision_case_file"
+    persona_id: str | None = None
+    workspace_id: str | None = None
+    source_types: list[str] = Field(default_factory=list)
+    environment: str = "paper"
+    filters: dict[str, Any] | None = None
+    require_citations: bool = True
+    shared_visibility_only: bool = True
     access_context: AccessContextBody = Field(default_factory=AccessContextBody)
 
 
@@ -609,14 +663,19 @@ class _CapturingBackend:
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self.candidates: list[Any] = []
+        self._candidates_by_id: dict[str, Any] = {}
+
+    @property
+    def candidates(self) -> list[Any]:
+        return list(self._candidates_by_id.values())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
     def search(self, *args: Any, **kwargs: Any) -> Any:
         hits = self._inner.search(*args, **kwargs)
-        self.candidates = list(hits)
+        for hit in hits:
+            self._candidates_by_id[hit.id] = hit
         return hits
 
 
@@ -648,10 +707,15 @@ def create_app(
     vector_embedding_backend: Any | None = None,
     alpha_engine: StructuredAlphaEngine | None = None,
     retrieval_backend: Any | None = None,
+    evidence_repository: InMemoryEvidenceRepository | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Pantheon Search Service", version="0.2.0")
     store = build_search_index_store(index_store_path or INDEX_STORE_PATH)
-    durable_repository = build_search_evidence_repository(evidence_store_path or EVIDENCE_STORE_PATH)
+    durable_repository = (
+        evidence_repository
+        if evidence_repository is not None
+        else build_search_evidence_repository(evidence_store_path or EVIDENCE_STORE_PATH)
+    )
     def _refresh_evidence() -> None:
         """Incremental, single-flight evidence load; never a whole-table re-read."""
         refresh = getattr(durable_repository, "refresh", None)
@@ -1101,6 +1165,46 @@ def create_app(
     ) -> dict[str, Any]:
         auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
         return _query_search(body, auth_ctx=auth_ctx)
+
+    @app.post("/api/search/v2/citations/resolve")
+    def resolve_citation(
+        body: CitationResolveBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Exact bounded per-tenant citation eligibility check without ranking or logging."""
+        auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
+        # Validate caller request/policy before touching the evidence repository so
+        # owner-read parsing errors can never be echoed as HTTP 400 details.
+        try:
+            context = _resolve_search_access_context(body, auth_ctx)
+            request = CitationResolutionRequest(
+                schema_version=body.schema_version,
+                request_id=body.request_id,
+                trace_id=body.trace_id,
+                knowledge_object_id=body.knowledge_object_id,
+                evidence_bundle_id=body.evidence_bundle_id,
+                actor_ref=context.actor_ref,
+                persona_id=context.persona_id,
+                workspace_id=context.workspace_id,
+                role_refs=context.role_refs,
+                environment=context.environment,
+                purpose=body.purpose,
+                source_types=body.source_types,
+                filters=body.filters,
+                require_citations=body.require_citations,
+                shared_visibility_only=body.shared_visibility_only,
+            )
+        except HTTPException:
+            raise
+        except (SearchPolicyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            _refresh_evidence()
+            gateway = _build_gateway(durable_repository)
+            return gateway.resolve_citation(request, context).to_dict()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="search_evidence_repository_unavailable") from exc
 
     @app.post("/api/search/v2/alpha-query")
     def query_structured_alpha(

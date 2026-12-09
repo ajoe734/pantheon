@@ -1,0 +1,357 @@
+{
+  "task_id": "PERSONA-TOOL-DEV-B-20261202",
+  "owner": "Antigravity2",
+  "reviewer": "Antigravity",
+  "review_independence_note": "Task owner=Antigravity2 and assigned reviewer=Antigravity belong to the same model family during current cross-family quota exhaustion (see RES-P1B-001 / RES-P2C-001). Recorded as open residual finding RES-TDB-001 for Human/Ops cross-family reassignment or canonical capacity exception per AGENTS.md Review Independence.",
+  "base_branch": "dev",
+  "base_dev_sha": "484c8e55c63be1d9f2d6c353258a67adb6ebccb2",
+  "source_head": "d21dd7ffa85b08e59df232b7457f39bfa32bd98f",
+  "manifest_note": "source_head records the verified code+test commit immediately preceding this evidence-manifest commit; PR handoff freezes the exact PR head containing this manifest.",
+  "design_prs": [8268],
+  "design_docs": [
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/TOOL_DELIVERY_AND_RESEARCH_ACCEPTANCE.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/tasks/TOOL_DEVELOPMENT_INTAKE.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/15_EXISTING_OSS_CAPABILITY_MAP.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/04_CAPABILITY_AND_TOOL_CONTRACTS.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/06_EXECUTION_TASKS.md",
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/07_TEST_AND_ACCEPTANCE_PLAN.md"
+  ],
+  "prerequisite_tasks": [
+    "PERSONA-OSS-MCP-INTEGRATION-20261202",
+    "PERSONA-TOOL-DEV-A-20261202",
+    "PERSONA-TOOL-P2-C-20261201"
+  ],
+  "requirements": [
+    "TDB-01",
+    "TDB-02",
+    "TDB-03",
+    "TDB-04",
+    "TDB-05",
+    "DEV-B-01",
+    "DEV-B-02",
+    "SEC-01",
+    "SEC-02",
+    "CLEAN-01",
+    "OSS-01"
+  ],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "request_and_registry_search": {
+    "searched_at": "2026-12-07T11:15:30Z",
+    "canonical_coordination_root": "/home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/coordination-root",
+    "bridge_inbox_counts": {
+      "pending": 0,
+      "processed": 342,
+      "failed": 59,
+      "receipts": 401
+    },
+    "hosted_persona_tool_gap_requests_found": 0,
+    "hosted_request_search_finding": "Zero live hosted Persona-submitted tool_capability_intake requests exist yet in canonical assistant-dev-packets/ or ai-status.json because PERSONA-TOOL-DEV-A-20261202 (PR #8530) and PERSONA-TOOL-P2-C-20261201 (PR #8533) merged to dev on 2026-12-07 and await hosted dev deploy and live Persona OODA cycles. Accordingly, no new OSS was adopted, no new engine/adapter/queue/store was created, and all deferred OSS workers remain unavailable.",
+    "repository_capability_gap_identified": {
+      "delivery_priority_tier": "priority_2_thin_owner_bound_mcp_wrapper",
+      "capability_gap_type": "missing_mcp_facade",
+      "bounded_gap_summary": "PERSONA-TOOL-P2-C-20261201 wired activated real vectorbt==1.1.1 (research_run_backtest / backtest.run) and QuantLib==1.43 (pricing_run_analytics / pricing.run_analytics) in PersonaToolBroker declaring server_id='pantheon-research-authority-mcp', but did not deliver the OpenClaw MCP JSON-RPC 2.0 server (initialize/ping/tools/list/tools/describe/tools/call + stdio + read-only probe) in integrations/openclaw/plugins/pantheon-persona-tools/. In addition, market_data_mcp.ts lacked tools/describe and index.ts before_tool_call lacked canonical dot-alias normalization and single-tool denial classification for P2-B/P2-C tools. Closing this thin owner-bound MCP facade gap reuses existing activated OSS adapters and owners with zero new computation, zero new stores, and zero new OSS dependencies.",
+      "explicitly_deferred_workers_kept_unavailable": [
+        "qlib",
+        "finrl",
+        "rllib",
+        "ray_tune",
+        "trl",
+        "wandb",
+        "openclaw"
+      ],
+      "stub_workers_kept_forbidden": [
+        "stub",
+        "stub_backtest",
+        "stub_vectorbt",
+        "stub_quantlib",
+        "stub_statsmodels",
+        "stub_qlib",
+        "handoff_only",
+        "manual",
+        "fixture",
+        "smoke"
+      ]
+    }
+  },
+  "tool_contracts_and_immutable_identifiers": {
+    "mcp_server": {
+      "server_id": "pantheon-research-authority-mcp",
+      "server_version": "1.0.0",
+      "mcp_protocol_version": "2025-03-26",
+      "mcp_sdk": "pantheon-zero-dep-mcp-jsonrpc-2.0",
+      "mcp_transport": "jsonrpc-2.0-stdio",
+      "openclaw_runner_pin": "openclaw-2026.7.1",
+      "openclaw_upstream_commit": "2d2ddc43d0dc",
+      "p0a_verified_gateway_image_digest": "sha256:fe74b4e37b9931d58b03721b3560a29e6f6152a32b7c32acd05679db29ba152c",
+      "p0a_verified_adapter_image_digest": "sha256:e6171466c40d1bd025335d8a090df554a0cfd60947651e1c9cfea84c857d9935",
+      "production_activation": "disabled",
+      "default_enabled": false
+    },
+    "research_run_backtest": {
+      "tool_name": "research_run_backtest",
+      "canonical_aliases": ["backtest.run", "research.run_backtest"],
+      "tool_version": "1.0.0",
+      "schema_digest": "sha256:2dad54a67622289ae9e0e0578e11a962ea48030b9ae372ffa793309841bd8c0c",
+      "underlying_oss": "vectorbt==1.1.1",
+      "oss_runtime_pins_verified": {
+        "vectorbt": "1.1.1",
+        "numpy": "2.4.6",
+        "numba": "0.68.1",
+        "node": "v22.23.2",
+        "typescript": "5.9.3"
+      },
+      "worker_entrypoint": "services/research/vectorbt/worker.py",
+      "activation_proof_ref": "services/research/vectorbt/ACTIVATION_CRITERIA.md",
+      "side_effects": "read_only",
+      "default_enabled": false,
+      "enable_env": "PERSONA_RESEARCH_BACKTEST_ENABLED"
+    },
+    "pricing_run_analytics": {
+      "tool_name": "pricing_run_analytics",
+      "canonical_aliases": ["pricing.run_analytics"],
+      "tool_version": "1.0.0",
+      "schema_digest": "sha256:677c377ee175b5a4dd8373512002f0c13d78aee6a5ff1a82e082bf46322ef48c",
+      "underlying_oss": "QuantLib==1.43",
+      "worker_entrypoint": "services/research/quantlib/adapter/quantlib_adapter.py",
+      "activation_proof_ref": "support/evidence/RES-ACT-QUANTLIB-001-V2/closeout.md",
+      "side_effects": "read_only",
+      "default_enabled": false,
+      "enable_env": "PERSONA_QUANTLIB_PRICING_ENABLED"
+    },
+    "oss_a_compatibility_reference": {
+      "evidence_ref": "docs/deployment/evidence/PERSONA-TOOL-OSS-A-20261201/README.md",
+      "candidate_ref": "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/evidence.json",
+      "verified_pins": "vectorbt==1.1.1 + numpy==2.4.6 + numba==0.68.1 + QuantLib==1.43 + statsmodels==0.15.0 (zero lock or pin bumps introduced by TOOL-DEV-B)"
+    }
+  },
+  "acceptance_tdb_01_to_05": {
+    "TDB-01": "Verified in pantheon-persona-tools npm test (36/36) and test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e + test_tdb_01_to_05_contract_schema_parity_and_negative_controls_ci_safe: real compiled Node.js pantheon-research-authority-mcp stdio server executes initialize, notifications/initialized, ping, tools/list, tools/describe, and tools/call plus read-only CLI --probe; exact cross-language SHA-256 schema_digest parity with Python persona_tool_broker.py (sha256:2dad54a6... for research_run_backtest, sha256:677c377e... for pricing_run_analytics), matching server_id, tool_version, protocolVersion, runner pin, SDK id, and OSS pins; market_data_mcp.ts also supports tools/describe.",
+    "TDB-02": "Verified in test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e: real Node.js MCP stdio -> real HTTP PersonaToolBroker (strict RFC-8259 JSON) -> real VectorbtBackend (vectorbt==1.1.1) -> real HTTP uvicorn research-orchestrator Experiment Authority (both exploratory Seed Review and formal approved StrategySpec) AND real QuantLibBackend (QuantLib==1.43); asserts real_backend=True, stub=False, draft-only, deployment_stage=none, direct_live_influence=False, zero approval/pool/binding/order mutation, verified activation_proof_ref, and explicit activation_deferred / stub_worker_forbidden refusals for deferred and stub workers.",
+    "TDB-03": "Verified in test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e: independent Research owner consumer (ResearchAuthorityHttpClient actor_id='independent-research-consumer') reads back Task, Run, and Artifact via real HTTP GET routes, confirms identical checksum/result_digest/code_digest/env_digest, verifies cross-tenant GET readback fails closed (ResearchAuthorityError), and executes verify_formal_experiment_replay with independent real vectorbt==1.1.1 achieving exact_digest_match=True and max_abs_diff=0.0 within abs_tol=1e-9 / rel_tol=1e-7.",
+    "TDB-04": "Verified in test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e: starts from real TOOL-DEV-A signed Ed25519 Development Bridge intake + real drain_task_packet_inbox + scoped receipt readback (profile_changed=False, cross-tenant readback=None); Original Persona Alpha resumes work_ref='research-case-tw2330-ma-crossover-20261207' through pantheon-research-authority-mcp, recalls own memory, and submits persona_proposal_submit recording explicit disposition (hypothesis_falsified/solved) with canonical work_ref/request_id/vectorbt_run/authority_task/authority_run/authority_artifact/result_digest evidence refs; failing tool invocation (draft StrategySpec) also records an auditable failure receipt in broker SQLite without corrupting succeeded receipts.",
+    "TDB-05": "Verified in test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e and test_tdb_01_to_05_contract_schema_parity_and_negative_controls_ci_safe: Second Persona Beta (separate tenant tenant-tdb-beta, separate Governance decision gov-use-tdb-beta-2, separate profile revision, separate independently authorized TW dataset 2454.TW/2308.TW, zero shared session/memory/grant) runs via its own real Node.js MCP stdio server at the exact same tool_version/schema_digest/server_id and passes independent replay (max_abs_diff=0.0); revoking Original Persona Alpha immediately denies Alpha's old active session (403 capability_access_revoked) while Beta continues unaffected; schema_digest/tool_version/server_id drift, Consultation (panel_interpretation), deferred/stub workers, and live/paper mutation parameters all fail closed."
+  },
+  "changed_files_and_symbols": {
+    "integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts": [
+      "RESEARCH_AUTHORITY_MCP_SERVER_ID, RESEARCH_AUTHORITY_MCP_SERVER_VERSION, RESEARCH_AUTHORITY_MCP_PROTOCOL_VERSION, RESEARCH_AUTHORITY_MCP_SDK_ID, RESEARCH_AUTHORITY_MCP_TRANSPORT",
+      "TOOL_RESEARCH_BACKTEST, RESEARCH_BACKTEST_PARAMETERS, RESEARCH_BACKTEST_SCHEMA_DIGEST, RESEARCH_BACKTEST_TOOL_SPEC",
+      "TOOL_PRICING_ANALYTICS, PRICING_ANALYTICS_PARAMETERS, PRICING_ANALYTICS_SCHEMA_DIGEST, PRICING_ANALYTICS_TOOL_SPEC",
+      "DEFERRED_RESEARCH_WORKERS, STUB_RESEARCH_WORKERS, FORBIDDEN_RESEARCH_CAPABILITY_MARKERS, FORBIDDEN_RESEARCH_MUTATION_KEYS, FORBIDDEN_RESEARCH_PARAM_KEYS",
+      "computeResearchAuthoritySchemaDigest, normalizeResearchAuthorityToolName, isForbiddenResearchCapabilityName, findForbiddenResearchParamKey, classifyResearchAuthorityToolTarget",
+      "createResearchAuthorityMcpServer (fail-closed defaults; initialize/notifications/ping/tools/list/tools/describe/tools/call; host-only identity forwarding via /authorize -> /call; explicit 502 broker_invalid_json; fail-closed receipt schema_digest/tool_version/server_id verification)",
+      "serveResearchAuthorityMcpStdio (newline-delimited JSON-RPC 2.0 stdio transport)",
+      "probeResearchAuthorityMcp & CLI --probe (strictly read-only executable acceptance probe mutating zero state)"
+    ],
+    "integrations/openclaw/plugins/pantheon-persona-tools/src/market_data_mcp.ts": [
+      "createMarketDataMcpServer (added additive tools/describe method for uniform MCP handshake/list/describe/call across Pantheon MCP servers)"
+    ],
+    "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts": [
+      "Re-exports research_authority_mcp.ts symbols and RESEARCH_AUTHORITY_CANONICAL_TOOLS without altering baseline PANTHEON_TOOLS or openclaw.plugin.json contracts.tools",
+      "normalizeDynamicToolName (normalizes P2-A market_data.get_snapshot, P2-B quant_research.run_diagnostics, and P2-C backtest.run / research.run_backtest / pricing.run_analytics in before_tool_call)",
+      "SINGLE_TOOL_DENIAL_REASONS & cache eviction (keeps P2-B/P2-C single-tool refusals scoped while preserving immediate session poisoning on revocation, expiry, kill switch, and outages)"
+    ],
+    "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts": [
+      "TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, schema-digest parity, drift fail-closed, stdio, probe, and hook alias/denial alignment"
+    ],
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": [
+      "_sanitize_rfc8259_json (recursively converts non-finite floats NaN/Inf/-Inf to None on projected _research_run_backtest and _pricing_run_analytics responses so strict RFC-8259 JSON HTTP/MCP clients never fail JSON.parse on upstream vectorbt float('inf') Sharpe metrics)"
+    ],
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
+      "test_tdb_01_to_05_contract_schema_parity_and_negative_controls_ci_safe (pure-Python CI-safe contract, parity, Node CLI --probe when dist present, dual-Persona isolation, old-session revocation, drift, Consultation, deferred/stub/mutation denials, and failure receipt)",
+      "test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e (full TOOL-DEV-A Ed25519 bridge + supervisor drain + real compiled Node.js MCP stdio + real HTTP PersonaToolBroker with strict allow_nan=False + real vectorbt==1.1.1 & QuantLib==1.43 + real HTTP uvicorn research-orchestrator + independent GET readback & deterministic replay + Original Persona disposition + Second Persona independent rerun + revocation/drift/Consultation/mutation checks)"
+    ]
+  },
+  "existing_implementation_inventory_and_reuse_matrix": {
+    "baseline_sha": "484c8e55c63be1d9f2d6c353258a67adb6ebccb2",
+    "search_scope": [
+      "PANTHEON_STATUS_ROOT/.orchestrator/assistant-dev-packets/",
+      "PANTHEON_STATUS_ROOT/ai-status.json",
+      "services/research-worker-gateway/",
+      "services/research/adapters/",
+      "services/research/governed_market_dataset.py",
+      "services/research/experiment_orchestrator/persona_research_workflow.py",
+      "services/openclaw-gateway-adapter/persona_tool_broker.py",
+      "integrations/openclaw/plugins/pantheon-persona-tools/",
+      "services/control-plane/bff/data/mcp_servers.json",
+      "services/control-plane/bff/data/mcp_tools.json"
+    ],
+    "matrix": [
+      {
+        "surface": "integrations/openclaw/plugins/pantheon-persona-tools/",
+        "disposition": "reuse_and_extend_thin_mcp_wrapper",
+        "single_writer": "pantheon-persona-tools plugin",
+        "notes": "Added thin zero-dependency research_authority_mcp.ts for pantheon-research-authority-mcp, additive tools/describe on market_data_mcp.ts, and P2-B/P2-C alias/single-tool-denial alignment in index.ts; baseline openclaw.plugin.json contracts.tools unchanged."
+      },
+      {
+        "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "disposition": "reuse_with_minimal_rfc8259_sanitization_fix",
+        "single_writer": "PersonaToolBroker SQLite store",
+        "notes": "Reused existing P2-C grant/pin/revocation/kill-switch/quota/audit logic intact; added 15-line _sanitize_rfc8259_json helper so real vectorbt float('inf') metrics serialize cleanly to strict RFC-8259 JSON over HTTP to Node.js MCP."
+      },
+      {
+        "surface": "services/research-worker-gateway/ (main.py, mcp_facade.py, sandbox.py, store.py)",
+        "disposition": "reused_unchanged",
+        "single_writer": "research-worker-gateway",
+        "notes": "Already provides same-owner MCP JSON-RPC 2.0 facade (/mcp + stdio + --probe) for activated statsmodels; regression-verified unchanged (all P2-B tests pass)."
+      },
+      {
+        "surface": "services/research/governed_market_dataset.py",
+        "disposition": "reused_unchanged",
+        "single_writer": "read-only consumer of DailyBarsReader",
+        "notes": "Reused unchanged to build both Persona Alpha and Persona Beta independent point-in-time Taiwan daily snapshots."
+      },
+      {
+        "surface": "services/research/adapters/ (openalex_client.py, github_client.py, coingecko_client.py, taiwan_market_client.py, handoff_schema.py)",
+        "disposition": "inventoried_retained_unchanged",
+        "single_writer": "research ingestion adapters",
+        "notes": "No approved Persona ToolCapabilityRequest targets these ingestion adapters; left untouched so Persona never bypasses Source/Research owners to call external vendors directly."
+      },
+      {
+        "surface": "services/research/experiment_orchestrator/persona_research_workflow.py + authority.py + services/research/main.py",
+        "disposition": "reused_unchanged",
+        "single_writer": "research-orchestrator",
+        "notes": "Sole writer of ExperimentTask, ExperimentRun, and ResearchArtifact; exercised live over uvicorn HTTP with independent GET readback and replay."
+      },
+      {
+        "surface": ".orchestrator/development_bridge/persona_tool_gap_intake.py + dev_bridge_inbox.py",
+        "disposition": "reused_unchanged",
+        "single_writer": "local_development_bridge + supervisor",
+        "notes": "Reused unchanged for signed Ed25519 intake, inbox drain, and restricted tenant/persona-scoped receipt verification."
+      }
+    ]
+  },
+  "legacy_removal_report": {
+    "deleted_or_replaced_legacy_paths": [
+      "None deleted in this PR: full repository search confirmed zero prior pantheon-research-authority-mcp server or duplicate wrapper existed on dev; zero duplicate job store, queue, scheduler, research engine, or capability catalog was introduced."
+    ],
+    "retained_consumers_with_retirement_conditions": [
+      {
+        "surface": "services/control-plane/bff/data/mcp_servers.json & mcp_tools.json",
+        "named_consumers": [
+          "services/control-plane/bff/ (management MCP catalog UI and contract tests)"
+        ],
+        "owner": "BFF / Research Worker Gateway owner",
+        "retirement_condition": "Management metadata only (outside TOOL-DEV-B scope); reconcile against live runtime MCP facades in follow-up BFF catalog task (RES-P2B-004); never treated as OpenClaw runtime authority."
+      },
+      {
+        "surface": "services/research/adapters/ (openalex/github/coingecko/taiwan_market clients)",
+        "named_consumers": [
+          "services/research/adapters/test_adapters.py",
+          "services/research/adapters/smoke_test.py"
+        ],
+        "owner": "Research ingestion adapter owner",
+        "retirement_condition": "Retained for governed ingestion pipelines; not exposed directly to Personas."
+      }
+    ],
+    "duplicate_service_audit": "Verified zero second queue, zero second job store, zero second scheduler, zero new OSS engine, zero parallel capability catalog, and zero external npm runtime dependencies."
+  },
+  "verification": {
+    "service_integration_and_e2e_tests": [
+      {
+        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test && node dist/src/research_authority_mcp.js --probe",
+        "result": "36 passed, 0 failed (exit 0; typecheck clean; CLI --probe passed=true, read_only=true, failures=[])",
+        "proves": "Compiled TypeScript pantheon-research-authority-mcp handshake/list/describe/call, exact cross-language schema_digest parity, individual tool enable fail-closed gating, deferred/stub/forbidden/forged/mutation refusals, receipt drift fail-closed, stdio transport, read-only CLI probe, market_data_mcp tools/describe, and index.ts P2-B/P2-C alias normalization & single-tool denial scoping."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/control-plane/bff/tests/test_risk_runtime_capability.py",
+        "result": "78 passed, 4 skipped, 0 failed (exit 0)",
+        "proves": "Full TDB-01..05 E2E (TOOL-DEV-A Ed25519 bridge + supervisor drain + compiled Node.js pantheon-research-authority-mcp stdio + real HTTP PersonaToolBroker with strict allow_nan=False RFC-8259 JSON + real vectorbt==1.1.1 & QuantLib==1.43 + real HTTP uvicorn research-orchestrator + independent GET readback & deterministic replay max_abs_diff=0.0 + Original Persona disposition + failure SQLite receipt + Second Persona independent rerun + revoked old session + schema drift + Consultation deny-all + live/paper mutation denials) plus pure-Python TDB-01..05 contract suite, P2-A/P2-B/P2-C broker E2E, and test_gateway_plugin_tools_cannot_drift_from_profile."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py services/research/tests/test_p2c_backtest_experiment_workflow.py",
+        "result": "15 passed, 0 failed (exit 0)",
+        "proves": "Zero regressions across P2-B Research Worker Gateway MCP/sandbox and P2-C vectorbt/QuantLib/Experiment Authority workflows."
+      }
+    ],
+    "ci_environment_simulation": [
+      {
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, QuantLib, statsmodels, pyarrow>; pytest.main([\"-v\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"tdb_01_to_05 or p2c or p2a_regressions\"])'",
+        "result": "3 passed, 3 skipped, 63 deselected, 0 failed (exit 0)",
+        "proves": "Simulates pure-Python CI jobs without vectorbt/QuantLib/statsmodels/pyarrow installed: test_tdb_01_to_05_contract_schema_parity_and_negative_controls_ci_safe, P2-C contract suite, and P2-A regression suite all execute and pass while real-OSS E2E tests skip cleanly via pytest.importorskip."
+      }
+    ],
+    "governance_and_static_checks": [
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m py_compile services/openclaw-gateway-adapter/persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_tool_broker.py && git diff --check origin/dev",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; ci_stage0 validate passed)"
+      }
+    ],
+    "executable_readonly_acceptance_probe": {
+      "command": "node integrations/openclaw/plugins/pantheon-persona-tools/dist/src/research_authority_mcp.js --probe",
+      "verified_in": "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_tdb_01_to_05_contract_schema_parity_and_negative_controls_ci_safe and test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e"
+    }
+  },
+  "negative_samples": [
+    "Default fail-closed pantheon-research-authority-mcp (backtestEnabled=false, pricingEnabled=false, ownerApproved=false) -> tools/list returns [] and tools/call refuses with owner_approval_required / research_backtest_connector_disabled / quantlib_pricing_connector_disabled.",
+    "Deferred OSS workers (qlib, finrl, rllib, ray_tune, trl, wandb, openclaw) via tools/describe, tools/call, or worker parameter -> 403 activation_deferred with recommended_capability_gap_type='worker_activation'.",
+    "Stub/fixture/manual workers (stub, stub_vectorbt, stub_quantlib, handoff_only, manual, fixture, smoke) -> 403 stub_worker_forbidden.",
+    "Forbidden capabilities and live/paper mutation parameters (place_order, promote_to_paper, promote_to_live, mutate_strategy_approval, broker_route, capital_allocation, shell_exec, runtime_binding_write) -> 403 forbidden_capability rejected before reaching broker and enforced again in broker.",
+    "Model-supplied forged host identity parameters (tenant_id, persona_id, governance_decision_id, allow_stub) -> 403 forged_identity_parameter rejected before reaching broker.",
+    "Original Persona Alpha's old active session after Governance grant revocation -> immediate 403 capability_access_revoked while independent Second Persona Beta continues unaffected.",
+    "Schema digest drift, tool version drift, server identity drift, and missing owner receipt -> 403 schema_digest_mismatch / tool_version_mismatch / server_identity_mismatch and 502 missing_owner_receipt (fail closed at both broker and MCP client).",
+    "Consultation (panel_interpretation) calling backtest.run through real Node.js MCP stdio -> 403 tool_not_allowed_for_purpose.",
+    "Unapproved draft StrategySpec entering formal_experiment -> 403 strategy_spec_not_approved / strategy_spec_checksum_mismatch AND leaves an auditable failure receipt in broker SQLite.",
+    "Cross-tenant Research Authority GET readback (tenant-tdb-beta reading tenant-tdb-alpha run) and cross-tenant TOOL-DEV-A bridge receipt readback -> denied fail closed.",
+    "Non-RFC-8259 float('inf') returned by upstream vectorbt==1.1.1 -> sanitized to JSON null by PersonaToolBroker._sanitize_rfc8259_json (verified under json.dumps(..., allow_nan=False)); explicit 502 broker_invalid_json if any HTTP 200 payload still fails JSON.parse."
+  ],
+  "compatibility_and_rollback": {
+    "compatibility": [
+      "100% backward-compatible with P2-A, P2-B, P2-C, and P0/P1 plugins and broker contracts; baseline openclaw.plugin.json contracts.tools and PANTHEON_TOOLS are unchanged.",
+      "Exact cross-language SHA-256 schema_digest parity preserved with frozen P2-C manifests (sha256:2dad54a6... and sha256:677c377e...).",
+      "Zero Python lock or package pin changes; compatible with OSS-A verified vectorbt==1.1.1, QuantLib==1.43, statsmodels==0.15.0, numpy==2.4.6, numba==0.68.1."
+    ],
+    "rollback": [
+      "Keep or set PERSONA_RESEARCH_BACKTEST_ENABLED=false and PERSONA_QUANTLIB_PRICING_ENABLED=false (both default false) to hide tools from tools/list and refuse tools/call immediately while preserving all underlying OSS engines and historical Research Authority artifacts.",
+      "Set PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH=true or revoke the Governance tool_use_grant decision (revoked grants never resurrect on rollback).",
+      "Revert this PR cleanly with zero schema migrations or storage rollbacks required."
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "storage_manifest_checked": true,
+    "storage_manifest_check_result": "passed (entries=390, bounded=40, failures=[])",
+    "new_recurring_jobs": 0,
+    "new_storage_tables": 0,
+    "new_queues": 0,
+    "new_persistent_writers": 0,
+    "changed_existing_writers": [],
+    "notes": "Strictly thin stateless MCP JSON-RPC 2.0 facade + pure in-memory JSON sanitization helper. Zero new files, tables, queues, caches, or recurring jobs. Reuses existing bounded PersonaToolBroker SQLite store (MAX_RUNS=500, MAX_CALLS=10000, MAX_AUTHORIZATIONS=2000, default 4 calls/run for backtest/pricing), existing ResearchOrchestratorStore, and existing StrategySpecSeedStore."
+  },
+  "residual_findings": [
+    {
+      "id": "RES-TDB-001",
+      "category": "review_independence",
+      "severity": "governance_policy",
+      "status": "open_requires_human_ops_or_capacity_exception",
+      "summary": "Task owner=Antigravity2 and assigned reviewer=Antigravity belong to the same model family under AGENTS.md Review Independence during current cross-family quota exhaustion (see RES-P1B-001 / RES-P2C-001). Human/Ops should reassign to a cross-family reviewer when capacity returns or record the canonical capacity exception on PERSONA-TOOL-DEV-B-20261202.",
+      "recommended_owner": "Human/Ops"
+    },
+    {
+      "id": "RES-TDB-002",
+      "category": "hosted_deployment_and_acceptance",
+      "severity": "delivery_state",
+      "status": "open_post_merge",
+      "summary": "This PR delivers the thin pantheon-research-authority-mcp facade, RFC-8259 JSON broker sanitization, executable read-only CLI probe, and full service-bound TDB-01..05 E2E validation (with real Ed25519 bridge, compiled Node.js MCP stdio, HTTP broker, vectorbt==1.1.1, QuantLib==1.43, and uvicorn research-orchestrator). Hosted dev deployment, live hosted Persona TOOL-DEV-A -> TOOL-DEV-B execution against live hosted services, and hosted acceptance recording follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false.",
+      "recommended_owner": "Deployment coordinator / Research & OpenClaw owners"
+    },
+    {
+      "id": "RES-TDB-003",
+      "category": "upstream_nonfinite_json_outside_scope",
+      "severity": "medium",
+      "status": "open_outside_scope_mitigated_at_broker",
+      "summary": "During real Node.js MCP <-> HTTP broker E2E testing with real vectorbt==1.1.1 on whipsaw Taiwan daily data, services/research/vectorbt/adapter/vectorbt_adapter.py::run_governed_persona_backtest emitted raw Python float('inf') inside artifact_bundle.per_instrument_metrics.*.sharpe_ratio, aggregate_metrics.mean_sharpe_ratio, and registry_entry.aggregate_metrics.mean_sharpe_ratio (only full/in_sample/out_of_sample passed through _sanitize_json_numbers), which breaks strict RFC-8259 JSON.parse() consumers. Mitigated at the PersonaToolBroker HTTP boundary via _sanitize_rfc8259_json, and recorded here per AGENTS.md Findings Outside Scope so the Research/vectorbt owner (services/research/vectorbt/ is outside TOOL-DEV-B's artifact contract) can sanitize artifact_bundle and registry_entry at the source.",
+      "recommended_owner": "Research / vectorbt adapter owner"
+    },
+    {
+      "id": "RES-TDB-004",
+      "category": "hosted_compose_wiring_and_deferred_workers",
+      "severity": "informational",
+      "status": "by_design_fail_closed",
+      "summary": "Hosted compose wiring for PERSONA_RESEARCH_BACKTEST_ENABLED, PERSONA_QUANTLIB_PRICING_ENABLED, PANTHEON_VECTORBT_BACKEND=real, PANTHEON_QUANTLIB_BACKEND=real, and PERSONA_TOOL_BROKER_RESEARCH_ORCHESTRATOR_URL remains fail-closed by default until explicitly enabled (see RES-P2C-004); deferred OSS workers (qlib, finrl, rllib, ray_tune, trl, wandb, openclaw) remain activation_deferred; upstream mcp Python SDK pin evaluation remains tracked under OSS-A (RES-P2B-003).",
+      "recommended_owner": "DevOps / OSS-A / Respective OSS owners"
+    }
+  ]
+}

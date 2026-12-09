@@ -51,8 +51,29 @@ compose() {
     docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" "$@" </dev/null
 }
 
+# Every configuration CLI process runs in ONE one-off container of the same
+# compose service (same image, environment and openclaw-data volume) so none of
+# them shares the serving gateway's memory cgroup (a 12/5 deploy lost the
+# gateway and the CLI to one CONSTRAINT_MEMCG kill). The entrypoint is replaced
+# by sleep so the one-off never starts a second gateway; --rm removes it, and the
+# EXIT trap removes it on failure. Only live-state reads (readyz, cgroup
+# counters) still use compose exec into the serving gateway.
+CFG_CTR="pantheon-openclaw-configure-$$"
+cfg_cleanup() { docker rm -f "$CFG_CTR" >/dev/null 2>&1 || true; }
+trap cfg_cleanup EXIT
+gateway_cgroup_line() {
+  local peak events
+  peak="$(compose exec -T openclaw-gateway cat /sys/fs/cgroup/memory.peak 2>/dev/null || true)"
+  events="$(compose exec -T openclaw-gateway cat /sys/fs/cgroup/memory.events 2>/dev/null | awk '$1=="oom_kill"{print $2}' || true)"
+  printf 'openclaw-gateway cgroup %s: memory.peak=%s oom_kill=%s\n' "$1" "${peak:-unknown}" "${events:-unknown}"
+}
+gateway_cgroup_line "before configure"
+compose run -d --rm --no-deps -T --name "$CFG_CTR" --entrypoint sleep openclaw-gateway 3600 >/dev/null
+cfg_node() {
+  docker exec -u node "$CFG_CTR" node "$@" </dev/null
+}
 openclaw() {
-  compose exec -T -u node openclaw-gateway node dist/index.js "$@"
+  cfg_node dist/index.js "$@"
 }
 
 parse_chain() {
@@ -80,7 +101,7 @@ present_routes='[]'
 while IFS= read -r route; do
   route_provider="$(jq -r '.provider' <<<"$route")"
   route_env="$(jq -r '.env' <<<"$route")"
-  if compose exec -T -u node openclaw-gateway node -e \
+  if cfg_node -e \
     'process.exit(process.env[process.argv[1]]?.trim() ? 0 : 1)' "$route_env"; then
     present_routes="$(jq -c --arg p "$route_provider" '. + [$p]' <<<"$present_routes")"
     route_models="$( (printf '%s\n' "$requested_chain" "$default_chain") | jq -s -c --arg p "$route_provider" \
@@ -169,7 +190,7 @@ openclaw config set --batch-json "$CLAUDE_TOOLSEARCH_BATCH" >/dev/null
 # valid if rolled back to an incumbent compose definition that does not export
 # ANTHROPIC_WORKSPACE_ID. When the env var is absent, preserve any existing
 # persisted literal header untouched.
-compose exec -T -u node openclaw-gateway node -e '
+cfg_node -e '
   const { execFileSync } = require("child_process");
   const ws = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
   if (!ws) process.exit(0);
@@ -192,7 +213,7 @@ compose exec -T -u node openclaw-gateway node -e '
     { env, stdio: ["ignore", "ignore", "inherit"] },
   );
 '
-if compose exec -T -u node openclaw-gateway node -e \
+if cfg_node -e \
   'process.exit(process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() ? 0 : 1)'; then
   # The argv contains only the literal reference, never the credential value.
   openclaw config set --batch-json "$CLAUDE_TOKEN_BATCH" >/dev/null
@@ -233,7 +254,7 @@ openclaw config validate
 # files are never touched, and a second run moves nothing.
 structured_agents_b64="$(base64 < "$REPO_ROOT/integrations/openclaw/service_agents/structured-extraction/AGENTS.md" | tr -d '\r\n')"
 memory_agents_b64="$(base64 < "$REPO_ROOT/integrations/openclaw/service_agents/memory-index/AGENTS.md" | tr -d '\r\n')"
-compose exec -T -u node openclaw-gateway node -e '
+cfg_node -e '
   // RETIRE_STOCK_FIRST_RUN
   const crypto = require("crypto");
   const fs = require("fs");
@@ -448,6 +469,7 @@ if [[ "$write_chain" == true ]]; then
 fi
 
 openclaw --version
+gateway_cgroup_line "after configure"
 printf 'Configured OpenClaw model chain (%s): %s\n' "$chain_source" "$effective_chain"
 printf 'Configured OpenClaw shared model pool and enabled the OpenResponses HTTP endpoint.\n'
 if [[ "$chain_refused" == true ]]; then

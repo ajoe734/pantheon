@@ -1,0 +1,4 @@
+{"task_id":"PROBE-MEMBER-BOOK-SETTLEMENT-LEGACY-JOURNEY-20261208","status":"pr_open_not_deployed_not_accepted",
+ "change":"persona-member-book-official-open: SETTLEMENT_ATTRIBUTION_START=2026-11-27 fixed constant; legacy fills/journeys before it are not settlement-judged and are counted per persona",
+ "tests":{"official_open_subset":"36 passed","full_scripts/test_dev_acceptance_stage.py":"110 passed"},
+ "not_changed":["member_virtual_book.py","producer","journey projection"]}
