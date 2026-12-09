@@ -4,24 +4,12 @@
  "rule": "docs/operations/test-wall-clock-baseline/README.md",
  "entries": [
   {
-   "path": "services/consultation/test_workflow_executor.py",
-   "function": "test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease",
-   "count": 2,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
    "path": "services/consultation/tests/test_persona_meeting_action_loop.py",
    "function": "test_wait_deadline_is_capped_and_unchanged_poll_is_noop_write",
    "count": 1,
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209",
    "allowed": true,
    "reason": "asserts a computed wait-deadline timestamp is not later than now plus the configured maximum; it compares a stored timestamp, not a measured duration"
-  },
-  {
-   "path": "services/consultation/tests/test_persona_meetings.py",
-   "function": "test_preread_runs_concurrently_with_one_slow_participant_and_unchanged_refusals",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
   },
   {
    "path": "services/control-plane/cron/test_exact_run_wait.py",
