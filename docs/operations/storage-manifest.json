@@ -7515,6 +7515,29 @@
    }
   },
   {
+   "name": "BFF cockpit tenant read model (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF read path",
+   "task": "BFF-COCKPIT-TENANT-READ-MODEL-20261209",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "cadence": "Written only by a rebuild that a GET /bff/management/cockpit?view=overview read starts: at most one rebuild per key per refresh interval (PANTHEON_BFF_COCKPIT_READ_MODEL_REFRESH_SECONDS, default 30 s, bounded 10 to 300), at most 2 process-wide, on the existing cockpit section executor; zero rebuilds when nobody reads; no timer thread, recurring job, emitter, workflow input or persistent writer. Replaces the per-credential section last-good store and the late-completion continuations of BFF-COCKPIT-SECTION-LAST-GOOD-20261207 and BFF-COCKPIT-LATE-SECTION-COMPLETION-20261208.",
+   "count_at_hosted_scale": "1 stored overview per (verified tenant id, exact sorted role set, view): 1 tenant and 1 to 3 role sets today, so 1 to 3 entries.",
+   "size": "Measured 29,317 B of serialized JSON per stored overview on the calibrated hosted fixture (3 trading runtimes, 8 open incidents, 175 personas in the directory of which 4 to 8 are read); 32 keys cannot retain more than about 1 MiB at that size.",
+   "growth_driver": "Number of distinct tenant and role-set combinations that read the overview; independent of request count and of the number of logins.",
+   "growth_per_day": "0 persistent bytes and records/day; retained memory cannot exceed 32 keys.",
+   "cap": "32 keys with least-recently-read eviction; one rebuild per key and 2 process-wide; each rebuild bounded by a 30 s build deadline; cold first read waits at most PANTHEON_BFF_COCKPIT_READ_MODEL_COLD_WAIT_SECONDS (default 20 s, at most 60 s).",
+   "cleanup": "Least-recently-read eviction past 32 keys; a failed section keeps its previous value with last_refresh_error and is replaced by the next successful rebuild; process restart releases all memory. No disk, table, queue, image or temp-directory state.",
+   "readers": [
+    "services/control-plane/bff/management_read_models/cockpit_read_model.py",
+    "services/control-plane/bff/management_read_models/service.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/management_read_models/cockpit_read_model.py",
+    "contains": "MAX_KEYS = 32"
+   }
+  },
+  {
    "name": "Paper account performance ledger across forward bindings",
    "task": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
    "register_class": "RC2 / RC3",

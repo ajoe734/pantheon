@@ -1526,67 +1526,65 @@ and retain full-read fallback for older served BFF versions.
   yields `unavailable`, null scalars, an empty breakdown, and a reason in
   `unavailable_reasons.capital_snapshot`; no synthetic zero balances are used.
 
-- `GET /bff/management/cockpit?view=overview` section last-good
-  (BFF-COCKPIT-SECTION-LAST-GOOD-20261207): when `trading_pulse`, `today`,
-  `attention` or `capital_snapshot` is missing because the read budget ran out
-  or its read timed out, and a last complete value of that section exists for
-  the same caller (credential digest), tenant and view no older than the maximum
-  age, the response carries that value. Its surface in `meta.surfaces` has
-  `status: degraded` and `staleness: {served_from: "cache", last_known_at}`
-  where `last_known_at` is when that value was computed; the section is absent
-  from `incomplete_sections` and listed in `meta.last_good_sections` (always
-  present in overview, empty when nothing was served from cache). Without such
-  a value the section stays unavailable with `reason: read_timeout`.
-  `runtime_health`, `system_health` and `health_status` are never served from
-  the store. Only completed values whose own surface is not `unavailable` and
-  whose reason is not `read_timeout`, `section_error` or `capital_read_error`
-  are remembered (a real data state such as `no_current_session_valuation` is
-  remembered unchanged); a computation finishing after the request deadline is
-  remembered when it finishes. Maximum age:
-  `PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS`, default **300**,
-  capped at **600**; `0` disables serving. The store is in-process
-  (`ReadSnapshots`, 256 entries, 16 MiB, oldest-write eviction), keyed by a
-  digest of the credential, tenant, view and section; served values are private
-  copies. No file, table, queue or recurring job is added. The default cockpit
-  (no `view`) is unchanged.
+**Tenant read model for the overview (BFF-COCKPIT-TENANT-READ-MODEL-20261209).**
+`GET /bff/management/cockpit?view=overview` never composes sections on the
+request path. It checks the caller with the existing read role and tenant
+verification, then returns the stored overview for its key: the verified tenant
+id, the caller's exact sorted role set and the view. Callers with the same
+tenant and role set share one copy whatever their credential; another tenant or
+another role set never receives it. The default cockpit (no `view`) is
+unchanged: per-request composition, its existing read deadline, nothing
+remembered.
 
-**Background completion after a cut overview read
-(BFF-COCKPIT-LATE-SECTION-COMPLETION-20261208).** The response deadline
-(`PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS`) is unchanged. When it passes
-while `trading_pulse`, `today`, `attention` or `capital_snapshot` is unfinished
-or not yet submitted, the response is returned at that deadline and those
-sections continue on the existing cockpit section executor until a grace
-deadline: `PANTHEON_BFF_COCKPIT_LATE_COMPLETION_GRACE_SECONDS`, default **20**,
-capped at **30**, `0` disables continuation. `today` is computed as soon as the
-trading pulse value exists and `attention` as soon as the trading pulse and
-`runtime_health` values exist, including after the response. Owner reads made
-by these sections after the response deadline use the grace deadline and are
-not skipped. Every value that completes before the grace deadline is stored
-through the same last-good store with its own `last_known_at`; a value finishing
-after the grace deadline and any failure is never stored. A re-read serves them
-with the labels above. At most one continuation runs per caller digest, tenant
-and view, and at most **4** run process-wide; a cut read that finds the key
-running or the cap reached starts none and keeps today's behaviour. No thread
-pool, recurring job or writer is added. `runtime_health` and `system_health`
-keep the response deadline and are never served from the store.
+- *Contents.* Every overview section (`trading_pulse`, `today`, `attention`,
+  `portfolio_book_summary`, `system_health`, `runtime_health`) and
+  `meta.read_model`: `built_at`, `age_seconds`, `status` (`current`,
+  `refreshing` or `building`), `refresh_after_seconds`, `key` and, after a
+  failed refresh, `section_errors`. `meta.snapshot_at` and `data.snapshot_at`
+  equal `meta.read_model.built_at`. Each section surface in `meta.surfaces`
+  carries `built_at`, the time that section's value was computed.
+- *Refresh.* A read that finds the copy older than
+  `PANTHEON_BFF_COCKPIT_READ_MODEL_REFRESH_SECONDS` (default **30**, bounded
+  **10** to **300**) returns it at once with `status: refreshing` and starts one
+  background rebuild with a copy of that caller's credential and tenant
+  context. At most one rebuild runs per key and at most **2** process-wide; a
+  rebuild runs on the existing cockpit section executor. Nobody reading means
+  no rebuild.
+- *Cold start.* With no stored copy the read waits for the first build up to
+  `PANTHEON_BFF_COCKPIT_READ_MODEL_COLD_WAIT_SECONDS` (default **20**, at most
+  **60**). If it has not finished the answer is HTTP 200 with
+  `meta.read_model.status: building` and every section `unavailable` with
+  `reason: read_model_building`; the build continues. No overview answer
+  carries `reason: read_timeout`: the overview has no response deadline.
+- *Section failure.* A rebuild runs the existing section builders under its own
+  build deadline of **30** s (not a response deadline). A section that fails or
+  misses the deadline keeps its previous value and `built_at` and gains
+  `last_refresh_error: {at, reason}` on its surface (reason
+  `build_deadline_exceeded`, `dependency_unavailable`, `section_error`,
+  `capital_read_error` or the section's own reason). A section never built is
+  `unavailable` with its reason. A rebuild whose credential an owner rejects
+  keeps the previous values and records the reason.
+- *Persona reads.* A rebuild reads persona records only for the personas that
+  the tenant's trading runtime bindings reference (and the bindings that open
+  incidents name); it never lists the persona directory.
+- *`last_fill_at`.* Each `trading_pulse.rankings` row and
+  `portfolio_book_summary` carry `last_fill_at` from the ledger performance
+  context (the latest over rows for the summary), apart from `as_of`, which is
+  the valuation time. `as_of` and every other existing field keep their shape.
+- *Removed.* The section last-good store, late completion with its grace
+  deadline and continuation cap, the overview response deadline path,
+  `meta.last_good_sections`, and the variables
+  `PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS` and
+  `PANTHEON_BFF_COCKPIT_LATE_COMPLETION_GRACE_SECONDS`. A remembered section is
+  never labelled with `staleness.served_from: cache` any more; staleness is the
+  section's `built_at`.
+- *Bounds.* In-process memory only; at most **32** keys with
+  least-recently-read eviction; no file, table, queue or timer thread.
 
 These views add no writers, recurring jobs or persistent caches. They reuse
 existing bounded owner snapshots; no additional snapshot keys are retained.
 Hosted performance acceptance belongs to the coordinated round-7 release,
 including its frontend consumer and the other two BFF optimizations.
-
-**Remembered section newer than the response snapshot
-(BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208).** When an overview section is
-missing at composition and its remembered value has `last_known_at` later than
-the response `meta.snapshot_at` (compared as parsed UTC datetimes; `snapshot_at`
-has second precision), the value was completed after the snapshot by this
-request's own late section, a concurrent same-credential read or the background
-continuation. It is served as that section's completed value: no `staleness`
-cache marker, not listed in `meta.last_good_sections` and not in
-`incomplete_sections`. A remembered value at or before `snapshot_at` keeps the
-labelling above. No overview response carries a section `staleness.last_known_at`
-later than its `snapshot_at`. Cost: one timestamp comparison per served
-last-good section; no new store, writer, job or thread.
 
 ## Portfolio book flat exposure (BFF-PORTFOLIO-BOOK-FLAT-EXPOSURE-20261208)
 

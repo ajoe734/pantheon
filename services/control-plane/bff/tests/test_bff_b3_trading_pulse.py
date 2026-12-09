@@ -1490,10 +1490,13 @@ def test_crawl_reads_match_frozen_before_payload_and_do_not_scale_with_history(s
     # AC 2 & AC 7 (BFF-COCKPIT-TRADING-OVERVIEW-20261201) add binding-owned
     # return/ledger fields and outcome detail fields without changing any
     # existing baseline field value.
+    # BFF-COCKPIT-TENANT-READ-MODEL-20261209 AC 8 adds last_fill_at (the ledger's
+    # last fill, kept apart from as_of) to every row without changing a baseline value.
     additive_row_keys = {
         "as_of", "cash", "currency", "fill_count", "initial_cash",
         "pnl_return", "portfolio_value", "return", "return_on_capital",
     }
+    rankings_only_keys = {"last_fill_at"}
     additive_perf_ctx_keys = {
         "as_of", "cash", "initial_cash", "portfolio_value",
         "return_on_capital", "valuation_failure_reason", "valuation_status",
@@ -1501,7 +1504,7 @@ def test_crawl_reads_match_frozen_before_payload_and_do_not_scale_with_history(s
     additive_outcome_keys = {"action", "quantity", "decision_status", "reason"}
 
     def _strip_additive_row(row: dict) -> dict:
-        out = {k: v for k, v in row.items() if k not in additive_row_keys}
+        out = {k: v for k, v in row.items() if k not in additive_row_keys | rankings_only_keys}
         if isinstance(out.get("performance_context"), dict):
             out["performance_context"] = {
                 k: v for k, v in out["performance_context"].items() if k not in additive_perf_ctx_keys
@@ -1544,7 +1547,7 @@ def test_crawl_reads_match_frozen_before_payload_and_do_not_scale_with_history(s
         else:
             for blk in body["data"]["items"]:
                 for row in blk.get("items") or []:
-                    assert additive_row_keys <= set(row.keys())
+                    assert (additive_row_keys | rankings_only_keys) <= set(row.keys())
         scope = body["data"]["summary"]["operator_scope"]
         assert scope["persona_count"] == scope["runtime_count"] == 3
         assert scope["excluded_non_trading_runtime_count"] == 1

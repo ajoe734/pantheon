@@ -139,6 +139,14 @@ READERS = {
         "pantheon-dev-consultation-case-file-research-reader",
         "service",
     ),
+    # Consultation panel case file (empty-pool envelope publication) -> BFF GET
+    # /bff/personas/{id}/strategy-pool/publish-history ONLY. That route admits persona_pool_publisher (the
+    # publish write role) or any BFF read role; viewer is the read-only one, so no publish/operator/admin
+    # authority is issued. Distinct read subject; file-delivered only.
+    "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN": (
+        "pantheon-dev-consultation-case-file-publish-history-reader",
+        "viewer",
+    ),
     # Consultation executor -> memory learn-feedback writeback ONLY as write_authority consultation-svc.
     # Role consultation-svc is in the memory write set and satisfies the authority check; no
     # operator/admin/system/memory-writer role, so it cannot represent any other memory writer.
@@ -366,6 +374,7 @@ CONSUMER_FILES = {
                          "CONSULTATION_TELEMETRY_READ_TOKEN",
                          "CONSULTATION_RESEARCH_SERVICE_TOKEN",
                          "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN",
+                         "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN",
                          # Same principal as the persona daily-cycle reader: meeting case files read Search
                          # through PANTHEON_SEARCH_SERVICE_TOKEN_FILE so reissued claims rotate in place.
                          "PERSONA_SEARCH_SERVICE_TOKEN"),
@@ -631,8 +640,77 @@ def healthy_files(root: Path, env: Mapping[str, str], *, now: int | None = None)
     return True
 
 
+SECRETS_DIR_ENV = "PANTHEON_SECRETS_DIR"
 BROKER_TOKEN_FILE_ENV = "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE"
 BROKER_TOKEN_FILE_DEFAULT = "~/.pantheon-secrets/persona-tool-broker.token"
+MARKET_DATA_TOKEN_FILE_ENV = "PANTHEON_PERSONA_MARKET_DATA_SERVICE_TOKEN_FILE"
+MARKET_DATA_TOKEN_FILE_DEFAULT = "~/.pantheon-secrets/persona-market-data-service.token"
+RESEARCH_COMPUTE_TOKEN_FILE_ENV = "PANTHEON_PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN_FILE"
+RESEARCH_COMPUTE_TOKEN_FILE_DEFAULT = "~/.pantheon-secrets/persona-research-compute-service.token"
+RESEARCH_WORKER_GATEWAY_TOKEN_FILE_ENV = "PANTHEON_RESEARCH_WORKER_GATEWAY_AUTH_TOKEN_FILE"
+RESEARCH_WORKER_GATEWAY_TOKEN_FILE_DEFAULT = "~/.pantheon-secrets/research-worker-gateway-auth.token"
+
+DEV_P2_MCP_SECRET_SPECS: tuple[tuple[str, str, str], ...] = (
+    (
+        "PERSONA_MARKET_DATA_SERVICE_TOKEN",
+        MARKET_DATA_TOKEN_FILE_ENV,
+        MARKET_DATA_TOKEN_FILE_DEFAULT,
+    ),
+    (
+        "PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN",
+        RESEARCH_COMPUTE_TOKEN_FILE_ENV,
+        RESEARCH_COMPUTE_TOKEN_FILE_DEFAULT,
+    ),
+    (
+        "RESEARCH_WORKER_GATEWAY_AUTH_TOKEN",
+        RESEARCH_WORKER_GATEWAY_TOKEN_FILE_ENV,
+        RESEARCH_WORKER_GATEWAY_TOKEN_FILE_DEFAULT,
+    ),
+)
+
+DEV_P2_MCP_ACTIVATION_FLAGS: dict[str, str] = {
+    "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED": "true",
+    "PERSONA_MARKET_DATA_MCP_ENABLED": "true",
+    "PERSONA_MARKET_DATA_OWNER_APPROVED": "true",
+    "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true",
+    "PERSONA_RESEARCH_BACKTEST_ENABLED": "true",
+    "PERSONA_QUANTLIB_PRICING_ENABLED": "true",
+    "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true",
+    "RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED": "true",
+    "PANTHEON_STATSMODELS_BACKEND": "real",
+}
+
+
+def _persistent_secret_file(path: Path, *, label: str) -> str:
+    """Load or create a mode-0600 host-persistent secret file without ever logging it."""
+    resolved = path.expanduser()
+    if resolved.is_symlink():
+        raise ValueError(f"Unsafe {label} token file")
+    if resolved.parent.exists() and resolved.parent.is_symlink():
+        raise ValueError(f"Unsafe {label} secret directory")
+    token = ""
+    if resolved.exists():
+        if resolved.stat().st_mode & 0o077:
+            raise ValueError(f"{label} token file must be private")
+        token = resolved.read_text(encoding="utf-8").strip()
+    if len(token) < 32:
+        created_parent = not resolved.parent.exists()
+        resolved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if created_parent:
+            os.chmod(resolved.parent, 0o700)
+        token = secrets.token_urlsafe(48)
+        descriptor, temporary = tempfile.mkstemp(prefix=".secret-", dir=resolved.parent)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                output.write(token)
+                output.flush()
+                os.fsync(output.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, resolved)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return token
 
 
 def broker_environment(env: Mapping[str, str]) -> dict[str, str]:
@@ -643,28 +721,31 @@ def broker_environment(env: Mapping[str, str]) -> dict[str, str]:
     """
     if env.get("PANTHEON_ENV") != "dev":
         raise ValueError("Broker secret is dev-only")
-    path = Path(env.get(BROKER_TOKEN_FILE_ENV) or BROKER_TOKEN_FILE_DEFAULT).expanduser()
-    if path.is_symlink():
-        raise ValueError("Unsafe broker token file")
-    token = ""
-    if path.exists():
-        if path.stat().st_mode & 0o077:
-            raise ValueError("Broker token file must be private")
-        token = path.read_text(encoding="utf-8").strip()
-    if len(token) < 32:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        token = secrets.token_urlsafe(48)
-        descriptor, temporary = tempfile.mkstemp(prefix=".broker-", dir=path.parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                output.write(token)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+    path = Path(env.get(BROKER_TOKEN_FILE_ENV) or BROKER_TOKEN_FILE_DEFAULT)
+    token = _persistent_secret_file(path, label="broker")
     return {"PERSONA_TOOL_BROKER_ENABLED": "true", "PERSONA_TOOL_BROKER_TOKEN": token}
+
+
+def persona_mcp_environment(env: Mapping[str, str]) -> dict[str, str]:
+    """Dev-only P2 MCP service secrets (persistent 0600 files) and activation flags.
+
+    Strictly gated on PANTHEON_ENV == 'dev' so staging and production compose defaults
+    remain fail-closed. Secret values are never logged.
+    """
+    if env.get("PANTHEON_ENV") != "dev":
+        raise ValueError("Persona MCP secrets and activation flags are dev-only")
+    secrets_dir = (env.get(SECRETS_DIR_ENV) or "").strip()
+    result = dict(DEV_P2_MCP_ACTIVATION_FLAGS)
+    for variable, file_env, default_path in DEV_P2_MCP_SECRET_SPECS:
+        override = (env.get(file_env) or "").strip()
+        if override:
+            path = Path(override)
+        elif secrets_dir:
+            path = Path(secrets_dir) / Path(default_path).name
+        else:
+            path = Path(default_path)
+        result[variable] = _persistent_secret_file(path, label=variable)
+    return result
 
 
 def write_environment(path: Path, values: Mapping[str, str]) -> None:
@@ -700,7 +781,10 @@ def main() -> int:
         values = (revoked_environment(os.environ)
                   if os.environ.get("PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED") == "false"
                   else issue_environment(os.environ))
-        write_environment(args.output_env, {**values, **broker_environment(os.environ)})
+        write_environment(
+            args.output_env,
+            {**values, **broker_environment(os.environ), **persona_mcp_environment(os.environ)},
+        )
     except (ValueError, OSError, KeyError, TypeError):
         # Do not echo paths, environment, key material or a token on failures.
         parser.exit(1, "Dev product principal issuance failed closed\n")
