@@ -285,7 +285,7 @@ Anthropic API routes `anthropic-api` / `anthropic-api-2` mirror the OpenAI ones:
 (env SecretRef; deploy secrets `DEV_OPENCLAW_ANTHROPIC_API_KEY` / `_2`). Each route may carry a literal
 `anthropic-workspace-id` header from its own non-secret `ANTHROPIC_WORKSPACE_ID` / `ANTHROPIC_WORKSPACE_ID_2`
 (`DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID` / `_2`); an empty value writes no header and Account 1's workspace is never applied
-to Account 2. Catalog entries declare `input: [text, image]`, `reasoning: true`. The legacy `ANTHROPIC_API_KEY` /
+to Account 2. Catalog entries declare `input: [text, image]`; anthropic-messages entries set `reasoning: false`, `contextWindow: 1000000`, `maxTokens: 64000` because pinned Gateway 2026.7.1 sends `thinking.type.disabled` when `reasoning: true` (rejected 400 by claude-opus-5-5) and fails when `maxTokens` is omitted; openai-responses entries keep `reasoning: true`. Runtime budget: 0 new jobs/daemons/tables/writers, 0 credentials on disk. The legacy `ANTHROPIC_API_KEY` /
 `ANTHROPIC_WORKSPACE_ID` stay wired for rollback safety. An absent key drops its provider and refs (`drop_absent_api_routes`).
 The default agent chain, `structured-extraction` and `memory-index` all carry it.
 

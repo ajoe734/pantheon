@@ -92,7 +92,8 @@ def test_api_route_registers_one_provider_per_key_with_env_secretref(tmp_path) -
             "baseUrl": "https://api.anthropic.com", "api": "anthropic-messages",
             "apiKey": {"source": "env", "provider": "default", "id": env_name},
             "models": [{"id": "claude-opus-5-5", "name": "claude-opus-5-5",
-                        "input": ["text", "image"], "reasoning": True}],
+                        "input": ["text", "image"], "reasoning": False,
+                        "contextWindow": 1000000, "maxTokens": 64000}],
         }
     for pid, env_name in (("openai-api", "OPENCLAW_API_ROUTE_KEY_1"), ("openai-api-2", "OPENCLAW_API_ROUTE_KEY_2")):
         assert providers[pid] == {
