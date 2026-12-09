@@ -158,20 +158,6 @@ def _source_profile_budget(*, outer=1800, bounded=True, override=None):
     return subprocess.run(["bash", "-c", command], cwd=ROOT, env=env, capture_output=True, text=True, timeout=20)
 
 
-VALID_NEUTRAL_STAGING_ENV = {
-    "PROJECT_ID": "neutral-staging-project",
-    "REMOTE_USER": "deployer",
-    "STAGING_CONTROL_VM": "neutral-staging-control",
-    "STAGING_CONTROL_ZONE": "asia-east1-b",
-    "STAGING_CONTROL_REMOTE_DIR": "/home/deployer/pantheon",
-    "STAGING_EXEC_VM": "neutral-staging-exec",
-    "STAGING_EXEC_ZONE": "asia-east1-b",
-    "STAGING_EXEC_REMOTE_DIR": "/home/deployer/pantheon",
-    "STAGING_EXEC_HEALTH_URL": "http://10.0.0.1:28081",
-    "STAGING_BFF_CANONICAL_CORS_ORIGIN": "https://neutral-staging-fe.example.com",
-    "STAGING_BFF_CORS_ORIGINS": "https://neutral-staging-fe.example.com",
-}
-
 VALID_NEUTRAL_DEV_ENV = {
     "PROJECT_ID": "synthetic-dev-project",
     "REMOTE_USER": "synthetic-user",
@@ -205,15 +191,15 @@ def _extract_job(workflow: str, start_job: str, next_job: str | None = None) -> 
     return workflow[start:]
 
 
-def test_deploy_script_allows_only_explicit_bootstrap_lease_identity_override() -> None:
+def test_deploy_script_allows_lease_identity_override_only_for_sealed_artifact_restore() -> None:
     script = (ROOT / "scripts" / "deploy_nonprod_vm.sh").read_text(encoding="utf-8")
     contract = script[
         script.index("verify_dev_environment_lease_contract()") :
         script.index("usage()", script.index("verify_dev_environment_lease_contract()"))
     ]
     assert 'PANTHEON_DEV_LEASE_EXPECTED_BACKEND_SHA:-${DEPLOY_SHA}' in contract
-    assert 'PANTHEON_DEV_BOOTSTRAP_PREDECESSOR:-false' in contract
-    assert "dev lease expected backend override is only permitted for an explicit bootstrap predecessor" in contract
+    assert "PANTHEON_DEV_BOOTSTRAP_PREDECESSOR" not in script
+    assert "dev lease expected backend override is only permitted for sealed artifact restore or verify" in contract
 
 
 def test_workflow_coordinate_release_passes_predecessor_pair_shas() -> None:
@@ -234,80 +220,6 @@ def test_deploy_script_contains_no_retired_fallbacks_in_source() -> None:
     assert "pantheon-lupin-staging-fe.104.155.223.192.sslip.io" not in script_text
     assert "pantheon-lupin-dev-bff.35.201.204.12.sslip.io" not in script_text
     assert "pantheon-lupin-dev-fe.35.201.204.12.sslip.io" not in script_text
-
-
-def test_deploy_script_staging_live_rejects_missing_target_identity() -> None:
-    proc = subprocess.run(
-        [str(DEPLOY_SCRIPT), "--environment", "staging-live", "--sha", DUMMY_SHA, "--dry-run"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 1
-    assert "staging-live deployment requires --project-id or PROJECT_ID to be set" in proc.stderr
-
-
-def test_deploy_script_staging_live_rejects_missing_remote_user() -> None:
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment",
-            "staging-live",
-            "--project-id",
-            "neutral-project",
-            "--sha",
-            DUMMY_SHA,
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 1
-    assert "staging-live deployment requires REMOTE_USER to be set" in proc.stderr
-
-
-@pytest.mark.parametrize(
-    "missing_var",
-    [
-        "STAGING_CONTROL_VM",
-        "STAGING_CONTROL_ZONE",
-        "STAGING_CONTROL_REMOTE_DIR",
-        "STAGING_EXEC_VM",
-        "STAGING_EXEC_ZONE",
-        "STAGING_EXEC_REMOTE_DIR",
-        "STAGING_EXEC_HEALTH_URL",
-        "STAGING_BFF_CORS_ORIGINS",
-    ],
-)
-def test_deploy_script_staging_live_rejects_missing_required_variable(missing_var: str) -> None:
-    env = dict(VALID_NEUTRAL_STAGING_ENV)
-    del env[missing_var]
-    if missing_var == "STAGING_BFF_CORS_ORIGINS":
-        env.pop("STAGING_BFF_CANONICAL_CORS_ORIGIN", None)
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment",
-            "staging-live",
-            "--component",
-            "all",
-            "--sha",
-            DUMMY_SHA,
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(env),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 1
-    assert f"staging-live deployment requires {missing_var} to be set; refusing to deploy with missing target identity" in proc.stderr
 
 
 @pytest.mark.parametrize(
@@ -337,46 +249,6 @@ def test_deploy_script_rejects_retired_project(retired_project: str) -> None:
     )
     assert proc.returncode == 1
     assert f"GCP project {retired_project} is retired; refusing to deploy" in proc.stderr
-
-
-@pytest.mark.parametrize(
-    ("var_name", "retired_value"),
-    [
-        ("DEV_BFF_PUBLIC_HOST", "pantheon-lupin-dev-bff.35.201.204.12.sslip.io"),
-        ("DEV_DEPLOY_SSH_HOST", "35.201.204.12"),
-        ("DEV_DEPLOY_SSH_HOST", "35.201.239.38"),
-        ("DEV_DEPLOY_SSH_HOST", "34.81.75.241"),
-        ("DEV_DEPLOY_SSH_HOST", "35.236.178.81"),
-        ("STAGING_CONTROL_VM", "pantheon-benjamin-20260528-control"),
-        ("STAGING_CONTROL_VM", "pantheon-lupin-dev"),
-        ("STAGING_BFF_CORS_ORIGINS", "https://pantheon-lupin-staging-fe.104.155.223.192.sslip.io"),
-        ("STAGING_CONTROL_REMOTE_DIR", "/home/lupin/code/pantheon"),
-        ("STAGING_EXEC_REMOTE_DIR", "/home/lupin/pantheon"),
-        ("REMOTE_USER", "lupin"),
-    ],
-)
-def test_deploy_script_rejects_retired_target_identity(var_name: str, retired_value: str) -> None:
-    env = dict(VALID_NEUTRAL_STAGING_ENV)
-    env[var_name] = retired_value
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment",
-            "staging-live",
-            "--component",
-            "all",
-            "--sha",
-            DUMMY_SHA,
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(env),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 1
-    assert f"{var_name} contains retired target identity" in proc.stderr
 
 
 @pytest.mark.parametrize(
@@ -417,46 +289,6 @@ def test_deploy_script_dev_rejects_retired_target_identity(var_name: str, retire
     )
     assert proc.returncode == 1
     assert f"{var_name} contains retired target identity" in proc.stderr
-
-
-def test_deploy_script_staging_live_accepts_valid_neutral_fixtures() -> None:
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment",
-            "staging-live",
-            "--component",
-            "all",
-            "--sha",
-            DUMMY_SHA,
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_env(VALID_NEUTRAL_STAGING_ENV),
-        cwd=ROOT,
-    )
-    assert proc.returncode == 0, f"Staging dry run failed: {proc.stderr}"
-    assert "environment=staging-live" in proc.stdout
-    assert "component=all" in proc.stdout
-    assert "staging_exec_health_url=http://10.0.0.1:28081" in proc.stdout
-    assert "staging_bff_cors_origins=https://neutral-staging-fe.example.com" in proc.stdout
-
-    for retired in [
-        "sslip.io",
-        "104.155.223.192",
-        "35.201.204.12",
-        "35.201.239.38",
-        "34.81.75.241",
-        "35.236.178.81",
-        "pantheon-benjamin-20260528",
-        "pantheon-lupin-dev-20260719",
-        "pantheon-lupin-dev",
-        "/home/lupin",
-    ]:
-        assert retired not in proc.stdout
-        assert retired not in proc.stderr
 
 
 def test_deploy_script_dev_dry_run_accepts_valid_neutral_fixtures() -> None:
@@ -700,49 +532,6 @@ exit 0
     assert "guarded artifact transport requires the explicit current dev target" in proc.stderr
     assert "deployment complete:" not in proc.stdout
     assert not args_file.exists(), "invalid target reached SSH"
-
-
-def test_deploy_script_staging_live_executes_beyond_dry_run_with_stubbed_gcloud_and_no_dev_vars(tmp_path: Path) -> None:
-    """Staging-live deployment beyond dry-run executes cleanly with stubbed gcloud without requiring dev variables."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    stub_gcloud = bin_dir / "gcloud"
-    cmd_file = tmp_path / "gcloud_cmd.txt"
-    stub_gcloud.write_text(
-        f"""#!/bin/sh
-printf '%s\\n' "$@" > '{cmd_file}'
-exit 0
-""",
-        encoding="utf-8",
-    )
-    stub_gcloud.chmod(0o755)
-
-    env = dict(VALID_NEUTRAL_STAGING_ENV)
-    env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
-    # Ensure no DEV variables are in the environment
-    for k in list(env.keys()):
-        if k.startswith("DEV_"):
-            del env[k]
-
-    proc = subprocess.run(
-        [
-            str(DEPLOY_SCRIPT),
-            "--environment", "staging-live",
-            "--component", "control",
-            "--sha", DUMMY_SHA,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-        cwd=ROOT,
-    )
-    assert proc.returncode == 0, f"deploy_nonprod_vm.sh staging-live failed: {proc.stderr}"
-    assert f"deployment complete: staging-live/control {DUMMY_SHA}" in proc.stdout
-    assert cmd_file.exists()
-    gcloud_args = cmd_file.read_text(encoding="utf-8")
-    assert "--project=neutral-staging-project" in gcloud_args
-    assert "deployer@neutral-staging-control" in gcloud_args
 
 
 def _run_validate_source_refresh_profile(

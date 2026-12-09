@@ -4268,7 +4268,7 @@ def _advisory_helper_source() -> str:
     return text[start:text.index("\nrollback_dev_bff_on_failure() {", start)]
 
 
-def _run_advisory(strict: str, command: str):
+def _run_advisory(command: str):
     import subprocess
 
     script = (
@@ -4280,13 +4280,13 @@ def _run_advisory(strict: str, command: str):
     )
     return subprocess.run(
         ["bash", "-c", script],
-        env={**os.environ, "PANTHEON_DEV_STRICT_FUNCTIONAL_CHECKS": strict},
+        env=dict(os.environ),
         text=True, capture_output=True, timeout=30,
     )
 
 
 def test_advisory_script_check_failure_is_recorded_and_does_not_roll_back():
-    result = _run_advisory("false", "false")
+    result = _run_advisory("false")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "ROLLBACK" not in result.stdout and "after-check" in result.stdout
     line = next(l for l in result.stdout.splitlines() if l.startswith("ADVISORY_CHECK_RESULT "))
@@ -4295,23 +4295,21 @@ def test_advisory_script_check_failure_is_recorded_and_does_not_roll_back():
     assert record["mode"] == "advisory" and record["reason"] == "exit_1"
 
 
+def test_removed_dead_paths_stay_removed_from_the_deploy_script():
+    """DEV-DEPLOY-SCRIPT-DEAD-PATH-DELETION-20261209: no caller reaches these."""
+    text = Path(__file__).resolve().parent.joinpath("deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+    for removed in (
+        "STRICT_FUNCTIONAL_CHECKS", "strict-functional-checks", "PANTHEON_DEV_BOOTSTRAP_PREDECESSOR",
+        "staging-live", "STAGING_", "deploy_staging_", "ensure_dev_management_ai_bucket",
+        "ensure_management_ai_bucket", "declare -F",
+    ):
+        assert removed not in text, removed
+
+
 def test_advisory_script_check_success_is_recorded_as_passed():
-    result = _run_advisory("false", "true")
+    result = _run_advisory("true")
     record = json.loads(next(l for l in result.stdout.splitlines() if l.startswith("ADVISORY_CHECK_RESULT ")).split(" ", 1)[1])
     assert result.returncode == 0 and record["status"] == "passed" and record["reason"] == ""
-
-
-def test_strict_script_check_failure_still_rolls_back():
-    result = _run_advisory("true", "false")
-    assert result.returncode == 1
-    assert "ROLLBACK:sample_stage" in result.stdout and "after-check" not in result.stdout
-    assert '"mode": "strict"' in result.stdout
-
-
-def test_strict_flag_is_parsed_and_forwarded_to_the_remote_payload():
-    text = Path(__file__).resolve().parent.joinpath("deploy_nonprod_vm.sh").read_text(encoding="utf-8")
-    assert "--strict-functional-checks) STRICT_FUNCTIONAL_CHECKS=true" in text
-    assert 'PANTHEON_DEV_STRICT_FUNCTIONAL_CHECKS=$(shell_quote "${STRICT_FUNCTIONAL_CHECKS:-false}")' in text
 
 
 # --- DEV-DEPLOY-DOCKER-MAINTENANCE-BOUNDS-20261117 ---------------------------
@@ -4419,7 +4417,8 @@ def test_build_cache_cap_reports_unsupported_flag(tmp_path: Path) -> None:
 
 def test_build_cache_cap_runs_after_build_on_root_and_bff_and_timeout_forwarded() -> None:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
-    assert source.count('then cap_dev_docker_builder_cache_after_build "after_build"; fi') == 2
+    assert source.count('\n    cap_dev_docker_builder_cache_after_build "after_build"\n') == 2
+    assert "declare -F" not in source
     root = source[source.index("seal_dev_candidate_images ||") :]
     assert root.index("cap_dev_docker_builder_cache_after_build") - root.index("seal_dev_candidate_images ||") < 200
     assert 'PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=$(shell_quote' in source

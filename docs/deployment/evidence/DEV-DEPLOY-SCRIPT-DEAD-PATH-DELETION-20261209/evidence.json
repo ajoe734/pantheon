@@ -1,0 +1,649 @@
+{
+ "task": "DEV-DEPLOY-SCRIPT-DEAD-PATH-DELETION-20261209",
+ "generated_by": "Claude2",
+ "generated_at": "2026-12-09",
+ "base": "origin/dev 070340fd4 (includes step 1a f9536ea70)",
+ "criterion_1_strict_mode_removed": {
+  "deploy_script": "--strict-functional-checks option and usage text, STRICT_FUNCTIONAL_CHECKS default, remote command_prefix PANTHEON_DEV_STRICT_FUNCTIONAL_CHECKS, and the strict branch of run_dev_advisory_check (rollback_dev_bff_on_failure on failure) deleted. run_dev_advisory_check still prints ADVISORY_CHECK_RESULT with the same fields and mode \"advisory\".",
+  "workflow": "FUNCTIONAL_CHECKS_STRICT env constant and every branch on it deleted: the --strict-functional-checks argument, the strict arm of guarded_advisory, the mode field of write_advisory_result (always advisory), the strict branch of the agora step exit, the strict-failed marker file in the advisory summary, and expected_gate in lease_cleanup (the completion string now compares the functional gate outcome with the literal skipped, which is what expected_gate was with the constant false).",
+  "advisory_result_files": "fields check status reason mode scope unchanged; mode is advisory"
+ },
+ "criterion_2_bootstrap_predecessor_removed": {
+  "deploy_script": "PANTHEON_DEV_BOOTSTRAP_PREDECESSOR branch removed from the lease check; a lease expected-backend override other than the sealed artifact restore/verify exception now fails with: dev lease expected backend override is only permitted for sealed artifact restore or verify",
+  "controller": "scripts/cross_repo_release_controller.py: the PANTHEON_DEV_BOOTSTRAP_PREDECESSOR env read that added deploy input bootstrap_predecessor, and the functions validate_bootstrap_identity check_ancestor_commits check_empty_host_prerequisite verify_bootstrap_served_identity admit_bootstrap_predecessor (callers: only each other and their tests; git grep over scripts services .github before deleting).",
+  "workflow_input": "bootstrap_predecessor is not an input of nonprod-deploy.yml since step 1a"
+ },
+ "criterion_3_staging_live_removed": {
+  "deploy_script": "staging-live case in validate_target_selection and in argument normalisation, the control and exec remote components, deploy_staging_exec and deploy_staging_control and the staging-live:* dispatch arms, all STAGING_* variables (retired-identity list, usage, dry-run info lines, remote command prefix), the staging worktree root layout in prepare_deploy_worktree, and real_env_or_example (its only callers were exec and control). --environment now accepts only dev.",
+  "docker_compose_residual": "docker-compose.control.yml and docker-compose.exec.yml (and scripts/validate_split_topology.sh) still name staging-live; not edited (brief). Residual finding."
+ },
+ "criterion_4_management_ai_bucket": {
+  "decision": "removed",
+  "reason": "The repository and dev environment variable DEV_MANAGEMENT_AI_ATTACH_BUCKET is not set (gh variable list and gh variable list --env dev: no such variable). Of the 60 nonprod-deploy runs created since 2026-12-01, every run whose deploy job reached the deploy script step logged the line: dev Management AI attachment bucket not configured; using local attachment store. No run logged the preflight or ensure line for a configured bucket. The 4 runs without that line failed in a step before the deploy script ran (Resolve and validate dev payload x2, Generate immutable exact-pair admission, Capture actual prior artifacts) so they could not log it either way.",
+  "log_query": "gh api repos/ajoe734/pantheon/actions/jobs/<deploy job id>/logs, grep -c 'attachment bucket not configured' and grep -c 'ensuring Management AI attachment bucket|preflight Management AI attachment bucket'",
+  "runs_checked": 60,
+  "runs_with_not_configured_line": 56,
+  "runs_configured": 0,
+  "runs_without_the_line": [
+   {
+    "run_id": 48095284903,
+    "created_at": "2026-12-08T15:34:47Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147579616977,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47971359181,
+    "created_at": "2026-12-08T02:30:25Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147157986005,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47494172638,
+    "created_at": "2026-12-05T07:27:51Z",
+    "conclusion": "failure",
+    "deploy_job_id": 145593424248,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47086145871,
+    "created_at": "2026-12-03T10:26:58Z",
+    "conclusion": "failure",
+    "deploy_job_id": 144182622796,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   }
+  ],
+  "per_run": [
+   {
+    "run_id": 48203338889,
+    "created_at": "2026-12-09T01:16:03Z",
+    "conclusion": "success",
+    "deploy_job_id": 147960950312,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 48149274124,
+    "created_at": "2026-12-08T20:03:20Z",
+    "conclusion": "success",
+    "deploy_job_id": 147771677734,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 48108108342,
+    "created_at": "2026-12-08T16:36:51Z",
+    "conclusion": "success",
+    "deploy_job_id": 147625330549,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 48095284903,
+    "created_at": "2026-12-08T15:34:47Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147579616977,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 48064342422,
+    "created_at": "2026-12-08T12:53:44Z",
+    "conclusion": "success",
+    "deploy_job_id": 147470319033,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 48039381445,
+    "created_at": "2026-12-08T10:24:32Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147384380380,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 48001486312,
+    "created_at": "2026-12-08T06:20:59Z",
+    "conclusion": "success",
+    "deploy_job_id": 147257419659,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47976187670,
+    "created_at": "2026-12-08T03:06:37Z",
+    "conclusion": "success",
+    "deploy_job_id": 147174016320,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47971359181,
+    "created_at": "2026-12-08T02:30:25Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147157986005,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47966298796,
+    "created_at": "2026-12-08T01:53:16Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147140874040,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47959867093,
+    "created_at": "2026-12-08T01:07:41Z",
+    "conclusion": "failure",
+    "deploy_job_id": 147119160395,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47910775340,
+    "created_at": "2026-12-07T20:23:14Z",
+    "conclusion": "success",
+    "deploy_job_id": 146947339856,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47880246529,
+    "created_at": "2026-12-07T17:33:43Z",
+    "conclusion": "success",
+    "deploy_job_id": 146842733898,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47852469792,
+    "created_at": "2026-12-07T15:18:38Z",
+    "conclusion": "success",
+    "deploy_job_id": 146744503585,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47786749291,
+    "created_at": "2026-12-07T09:07:15Z",
+    "conclusion": "success",
+    "deploy_job_id": 146518745069,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47773056556,
+    "created_at": "2026-12-07T07:35:32Z",
+    "conclusion": "failure",
+    "deploy_job_id": 146473794934,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47745440312,
+    "created_at": "2026-12-07T03:53:30Z",
+    "conclusion": "success",
+    "deploy_job_id": 146386061895,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47676776949,
+    "created_at": "2026-12-06T17:03:33Z",
+    "conclusion": "success",
+    "deploy_job_id": 146168291699,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47663256231,
+    "created_at": "2026-12-06T14:50:35Z",
+    "conclusion": "success",
+    "deploy_job_id": 146125373359,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47638982241,
+    "created_at": "2026-12-06T10:32:26Z",
+    "conclusion": "success",
+    "deploy_job_id": 146048739241,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47621523307,
+    "created_at": "2026-12-06T07:10:25Z",
+    "conclusion": "success",
+    "deploy_job_id": 145993463320,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47608468837,
+    "created_at": "2026-12-06T04:29:33Z",
+    "conclusion": "success",
+    "deploy_job_id": 145952455590,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47571395913,
+    "created_at": "2026-12-05T21:28:43Z",
+    "conclusion": "success",
+    "deploy_job_id": 145834843489,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47540267709,
+    "created_at": "2026-12-05T16:08:41Z",
+    "conclusion": "success",
+    "deploy_job_id": 145736742880,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47504720489,
+    "created_at": "2026-12-05T09:31:52Z",
+    "conclusion": "success",
+    "deploy_job_id": 145626301774,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47497196519,
+    "created_at": "2026-12-05T08:04:17Z",
+    "conclusion": "failure",
+    "deploy_job_id": 145602853411,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47494172638,
+    "created_at": "2026-12-05T07:27:51Z",
+    "conclusion": "failure",
+    "deploy_job_id": 145593424248,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47478210485,
+    "created_at": "2026-12-05T04:21:27Z",
+    "conclusion": "success",
+    "deploy_job_id": 145542614237,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47448033942,
+    "created_at": "2026-12-04T23:36:00Z",
+    "conclusion": "success",
+    "deploy_job_id": 145442390287,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47428648857,
+    "created_at": "2026-12-04T21:26:33Z",
+    "conclusion": "success",
+    "deploy_job_id": 145375765710,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47410287609,
+    "created_at": "2026-12-04T19:37:48Z",
+    "conclusion": "failure",
+    "deploy_job_id": 145311670597,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47387184963,
+    "created_at": "2026-12-04T17:27:23Z",
+    "conclusion": "success",
+    "deploy_job_id": 145230556418,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47352408894,
+    "created_at": "2026-12-04T14:17:44Z",
+    "conclusion": "success",
+    "deploy_job_id": 145108003592,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47297470715,
+    "created_at": "2026-12-04T08:25:54Z",
+    "conclusion": "success",
+    "deploy_job_id": 144920467933,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47274656383,
+    "created_at": "2026-12-04T05:32:49Z",
+    "conclusion": "success",
+    "deploy_job_id": 144845381902,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47265604800,
+    "created_at": "2026-12-04T04:18:32Z",
+    "conclusion": "failure",
+    "deploy_job_id": 144815345015,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47248920073,
+    "created_at": "2026-12-04T02:05:52Z",
+    "conclusion": "success",
+    "deploy_job_id": 144759272918,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47239745390,
+    "created_at": "2026-12-04T00:58:10Z",
+    "conclusion": "failure",
+    "deploy_job_id": 144728001144,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47182018543,
+    "created_at": "2026-12-03T19:10:22Z",
+    "conclusion": "success",
+    "deploy_job_id": 144523612675,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47152006976,
+    "created_at": "2026-12-03T16:33:34Z",
+    "conclusion": "success",
+    "deploy_job_id": 144415729593,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47120806065,
+    "created_at": "2026-12-03T13:55:06Z",
+    "conclusion": "success",
+    "deploy_job_id": 144304020898,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47099036020,
+    "created_at": "2026-12-03T11:45:44Z",
+    "conclusion": "success",
+    "deploy_job_id": 144227605140,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47086145871,
+    "created_at": "2026-12-03T10:26:58Z",
+    "conclusion": "failure",
+    "deploy_job_id": 144182622796,
+    "bucket_not_configured_lines": 0,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47058752143,
+    "created_at": "2026-12-03T07:32:24Z",
+    "conclusion": "success",
+    "deploy_job_id": 144088635869,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47041991691,
+    "created_at": "2026-12-03T05:21:31Z",
+    "conclusion": "success",
+    "deploy_job_id": 144032368158,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47025250067,
+    "created_at": "2026-12-03T03:07:55Z",
+    "conclusion": "success",
+    "deploy_job_id": 143976440281,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 47007488353,
+    "created_at": "2026-12-03T00:57:21Z",
+    "conclusion": "success",
+    "deploy_job_id": 143916417519,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46939789344,
+    "created_at": "2026-12-02T18:25:02Z",
+    "conclusion": "success",
+    "deploy_job_id": 143670978196,
+    "bucket_not_configured_lines": 1,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46926072829,
+    "created_at": "2026-12-02T16:30:16Z",
+    "conclusion": "failure",
+    "deploy_job_id": 143621193676,
+    "bucket_not_configured_lines": 1,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46909052285,
+    "created_at": "2026-12-02T14:59:12Z",
+    "conclusion": "failure",
+    "deploy_job_id": 143607224143,
+    "bucket_not_configured_lines": 1,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46898535632,
+    "created_at": "2026-12-02T14:05:05Z",
+    "conclusion": "success",
+    "deploy_job_id": 143521460936,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46843069435,
+    "created_at": "2026-12-02T08:37:54Z",
+    "conclusion": "success",
+    "deploy_job_id": 143328339007,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46820973472,
+    "created_at": "2026-12-02T05:57:53Z",
+    "conclusion": "success",
+    "deploy_job_id": 143254323730,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46802724535,
+    "created_at": "2026-12-02T03:27:50Z",
+    "conclusion": "success",
+    "deploy_job_id": 143192981175,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46783411267,
+    "created_at": "2026-12-02T00:58:37Z",
+    "conclusion": "success",
+    "deploy_job_id": 143127152105,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46706110527,
+    "created_at": "2026-12-01T17:41:36Z",
+    "conclusion": "failure",
+    "deploy_job_id": 142852621479,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46645600037,
+    "created_at": "2026-12-01T12:23:11Z",
+    "conclusion": "success",
+    "deploy_job_id": 142635897309,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46602999841,
+    "created_at": "2026-12-01T07:59:50Z",
+    "conclusion": "success",
+    "deploy_job_id": 142488678889,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46580225350,
+    "created_at": "2026-12-01T05:03:50Z",
+    "conclusion": "success",
+    "deploy_job_id": 142412619200,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   },
+   {
+    "run_id": 46559577049,
+    "created_at": "2026-12-01T02:14:43Z",
+    "conclusion": "success",
+    "deploy_job_id": 142343297343,
+    "bucket_not_configured_lines": 2,
+    "bucket_configured_lines": 0
+   }
+  ],
+  "removed": "ensure_management_ai_bucket (runner preflight and its call), use_local_management_ai_attachment_store, ensure_dev_management_ai_bucket (VM-side create/probe) and its call in the root case. PANTHEON_MGMT_AI_ATTACH_BUCKET/LOCATION forwarding to compose is kept (an empty value selects the local store, unchanged).",
+  "note_for_reviewer": "Strictly reading acceptance 4 ('every run logged not configured'), 4 runs have no line because they died earlier. If the reviewer reads it that way the removal in scripts/deploy_nonprod_vm.sh (two function groups and one call) can be reverted without affecting the rest."
+ },
+ "criterion_5_declare_F": {
+  "removed_guards": [
+   "retire_unselected_one_shot_service_containers (2)",
+   "remove_dev_untagged_unreferenced_images_for_build",
+   "cap_dev_docker_builder_cache_after_build (2)"
+  ],
+  "all_defined_in_same_script": true,
+  "tests_adjusted": "harnesses that extract only part of the script now define the functions they need: test_dev_environment_lease_deploy_contract.py, test_deploy_nonprod_env_parity.py (3 harness preludes), test_compensation_restores_steady_services.py, test_dev_release_artifact_retention.py (3 harnesses)"
+ },
+ "criterion_6_callers": [
+  {
+   "caller": ".github/workflows/nonprod-deploy.yml deploy step",
+   "args": "--environment dev --component ${TARGET_COMPONENT} (auto|root|bff) --sha --project-id --deadline-seconds --rollback-sha [--allow-dirty]",
+   "removed_option_passed": false
+  },
+  {
+   "caller": ".github/workflows/nonprod-deploy.yml compensation step",
+   "args": "--environment dev --component bff --sha --rollback-sha --artifact-<op> --artifact-readback-out --project-id --deadline-seconds",
+   "removed_option_passed": false
+  },
+  {
+   "caller": "scripts/compensate_cross_repo_release.sh",
+   "args": "--environment dev --component bff --sha --project-id --artifact-<op> --artifact-readback-out --deadline-seconds [--artifact-target]",
+   "removed_option_passed": false
+  },
+  {
+   "caller": ".github/workflows/dev-tw-market-refresh.yml",
+   "args": "--refresh-only [--force] [--non-blocking] [--output] [--connector-...] and --refresh-only --steady-check",
+   "removed_option_passed": false
+  },
+  {
+   "caller": ".github/workflows/dev-finmind-broker-backfill.yml",
+   "args": "--bounded-runtime-run ... --broker-backfill / --broker-backfill-verify and --refresh-only --steady-check",
+   "removed_option_passed": false
+  },
+  {
+   "caller": ".github/workflows/persona-owner-contract.yml",
+   "args": "path filter only (scripts/deploy_nonprod_vm.sh); it does not execute the script",
+   "removed_option_passed": false
+  }
+ ],
+ "criterion_6_search": "git grep -n -e strict-functional -e STRICT_FUNCTIONAL -e BOOTSTRAP_PREDECESSOR -e 'staging-live' -e '--environment staging' over .github and scripts excluding scripts/test_* returns only scripts/validate_split_topology.sh and scripts/verify_bff_live_evidence_artifact.py (neither calls the deploy script).",
+ "criterion_7_residual_findings_not_touched": [
+  "--component bff is live in compensation (nonprod-deploy.yml compensation step, compensate_cross_repo_release.sh) and kept",
+  "the || rollback_dev_bff_on_failure edges that cannot run (step 5 picks the one rollback path); the rollback_stage argument of run_dev_advisory_check is now unused",
+  "PPL-ALLOC-009 flag (operator decision)",
+  "refresh-only subsystem (step 8)",
+  "disk cleanup mechanisms (step 6)",
+  "repeated health checks",
+  "--allow-example-env is still parsed and forwarded but nothing reads it now that exec and control are gone",
+  "docker-compose.control.yml / docker-compose.exec.yml / scripts/validate_split_topology.sh still name staging-live",
+  "the retired-identity regex in validate_target_selection still mentions staging identities (kept: it guards DEV variables too)"
+ ],
+ "criterion_8_tests": {
+  "deleted": [
+   "test_cross_repo_release_controller.py: 4 bootstrap identity/ancestor tests + 7 empty-host tests + 4 served-identity tests + admit test (removed with their functions)",
+   "test_deploy_nonprod_bootstrap_contract.py: 6 staging-live tests (target identity, remote user, missing variable x8, retired identity x11, neutral fixtures, stubbed gcloud) and VALID_NEUTRAL_STAGING_ENV; the dev equivalents (test_deploy_script_dev_rejects_retired_target_identity etc.) are untouched",
+   "test_deploy_nonprod_vm.py: test_strict_script_check_failure_still_rolls_back, test_strict_flag_is_parsed_and_forwarded_to_the_remote_payload",
+   "test_dev_environment_lease_deploy_contract.py: test_staging_dry_run_does_not_require_dev_lease"
+  ],
+  "updated": [
+   "bootstrap lease override test now asserts the bootstrap flag is absent and the new error text",
+   "test_deploy_nonprod_vm.py: _run_advisory drops the strict argument; new test_removed_dead_paths_stay_removed_from_the_deploy_script; build-cache cap count assertion matches plain calls",
+   "test_nonprod_dev_artifact_workflow.py and test_dev_environment_lease_deploy_contract.py: strict parametrisation and FUNCTIONAL_CHECKS_STRICT removed; completion string asserts skipped",
+   "deadline tests in test_dev_environment_lease_deploy_contract.py now dry-run --environment dev --component root",
+   "component-block slicing (bff to refresh-only) in artifact_restore, bff_strict_auth, env_parity, lease contract tests",
+   "test_deploy_nonprod_env_parity.py: dropped the control-case assertion"
+  ],
+  "weakened_assertions_on_kept_paths": "none",
+  "ci_test_inventory": "docs/operations/ci-test-inventory.json names no deleted test; unchanged. Its listed known-failing ids are all pre-existing failures and still fail identically."
+ },
+ "other_files_edited_outside_task_scope_list": {
+  "reason": "contract tests that sliced or sourced the deploy script around the deleted parts; same precedent as step 1a. Each change is in the git diff.",
+  "files": [
+   "scripts/test_compensation_restores_steady_services.py (inert stub list: two functions that are now called unguarded)",
+   "scripts/test_deploy_nonprod_bff_source_sha_contract.py (control-component assertion inverted)",
+   "scripts/test_wait_for_bff_lifecycle_readiness.py (component slicing, exec/control block test now checks refresh-only)",
+   "scripts/test_dev_release_artifact_retention.py (stub for remove_dev_untagged_unreferenced_images_for_build in 3 harnesses)",
+   "scripts/test_dev_deploy_worktree_isolation_contract.py (staging layout assertion inverted)"
+  ]
+ },
+ "docs": [
+  "docs/deployment/nonprod-ci-cd.md: script accepts only dev; staging example, staging worktree layout and rehearsal flag text removed; step 1b removals recorded",
+  "docs/deployment/dev-exact-artifact-rollback.md: no statement referenced a removed path; unchanged"
+ ],
+ "verification": {
+  "method": "each affected test file run on this branch; a failure counts as pre-existing only when the same test id fails with scripts/deploy_nonprod_vm.sh, nonprod-deploy.yml and the controller restored from origin/dev.",
+  "pre_existing_failures_same_on_base": [
+   "test_deploy_nonprod_bootstrap_contract.py::test_bounded_source_rpc_budget_is_exported_and_capped[1800-120] and [3600-120]",
+   "test_deploy_nonprod_artifact_restore.py: 6 tests (seal metadata ssh, 2 full_cli_restore_final, 3 original_chain)",
+   "test_deploy_nonprod_env_parity.py: test_deploy_script_syntax_and_shared_function_contract, two openclaw anthropic tests",
+   "test_ppl_alloc_009_deploy_proof_gate.py: 2 tests",
+   "test_source_ingest_deploy_diagnostics_contract.py: 2 taifex preflight tests",
+   "test_evolution_daily_sweep_deploy_contract.py::test_dev_root_deploy_proves_evolution_scheduler_tick",
+   "test_auto_deploy_dev_pair.py: 2 tests"
+  ],
+  "passing_after": "test_cross_repo_release_controller 102, test_deploy_nonprod_vm 302 (all), test_dev_environment_lease_deploy_contract all, test_nonprod_dev_artifact_workflow all, test_deploy_nonprod_bff_strict_auth_default_contract 33, test_bootstrap_dev_paper_baseline 31, test_check_bff_live_evidence_secret_inventory 4, test_dev_tw_market_refresh 223, test_dev_tw_market_refresh_workflow 92, plus every other test file that references the deploy script, workflow or controller",
+  "workflow_yaml": "parses; bash -n scripts/deploy_nonprod_vm.sh ok"
+ },
+ "criterion_9_delivery": {
+  "status": "pending",
+  "note": "merged then deployed then accepted. The comparison with the step 1a acceptance Root (stack build, steady-service check, BFF readiness, public smoke; no removed option on any deploy script command line) can only be made from the first Root after the merge; to be appended by the closeout after that Root runs."
+ }
+}
