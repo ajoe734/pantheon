@@ -187,55 +187,62 @@ enabled (`gh workflow list`) afterwards.
 
 Evidence: `docs/deployment/evidence/DEV-DEPLOY-QUIET-WINDOWS-20261118/evidence.json`.
 
-## Lease controller pin match: hold older backends across a pin bump
+## Lease controller pin: single workflow source and legacy payload transition
 
-Task: DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208 (register RC1 / WP1.4, instance Root 48039381445).
+Tasks: DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209 (extends DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208; register RC1 / WP1.4, instances Root 48039381445 and Root 48095284903).
 
-`nonprod-deploy.yml` runs from the moving `dev` tip and checks out its pinned lease controller
-trust root, while the dispatched backend payload runs its own `scripts/compensate_cross_repo_release.sh`
-and enforces its own `PINNED_LEASE_CONTROLLER_SHA`. When a lease controller pin change merges on
-`dev` before a green backend commit carries the new pin, dispatching an older green backend stops
-after the frontend switch in `Verify and seal admitted final candidate` and
-`Compensate rejected release to exact hosted baseline` (exit 75: `lease controller is not the pinned trust root`).
+`.github/workflows/nonprod-deploy.yml` runs from the moving `dev` tip and is the trust root for
+every dev environment lease operation (intentionally separate from the requested deployment
+payload under `.target/`). Historically, `scripts/compensate_cross_repo_release.sh` inside the
+payload also carried a hardcoded copy of `PINNED_LEASE_CONTROLLER_SHA`, `LEASE_CLI_SHA256`, and
+`LEASE_WRAPPER_SHA256` (from `OPS-CROSS-REPO-RELEASE-CONTROLLER-001`, when only the current dev
+tip could be deployed). Whenever the workflow bumped its lease controller pin, any older green
+backend payload stopped after the frontend switch in `Verify and seal admitted final candidate`
+and `Compensate rejected release to exact hosted baseline` with exit 75 (`lease controller is not
+the pinned trust root`, Root 48039381445). Holding only in `scripts/auto_deploy_dev_pair.py`
+(`DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208`) did not cover manual dispatches.
 
-Right before `backend.dispatch("nonprod-deploy.yml", ..., ref="dev")`, after pre-dispatch
-re-selection against `now_backend` (`backend.get_ref("dev")`) and the pre-dispatch busy check,
-`scripts/auto_deploy_dev_pair.py` reads:
+Single-source contract:
+- **One definition in `nonprod-deploy.yml`.** Top-level `env:` defines `DEV_LEASE_CONTROLLER_SHA`,
+  `DEV_LEASE_CLI_SHA256`, and `DEV_LEASE_WRAPPER_SHA256` once. Every `Checkout pinned lease
+  controller` step checks out `${{ env.DEV_LEASE_CONTROLLER_SHA }}`, every plain-git pinned
+  controller fetch and every lease verification step in `nonprod-deploy.yml` reads those three
+  workflow variables, and no step carries a second literal pin or file hash.
+- **Workflow-supplied verification in `scripts/compensate_cross_repo_release.sh`.** The payload
+  script carries no `PINNED_LEASE_CONTROLLER_SHA`, `LEASE_CLI_SHA256`, or `LEASE_WRAPPER_SHA256`
+  constant. Instead, all four steps that run it (`Verify and seal admitted final candidate`,
+  `Roundtrip baseline restore under shared dev lease`, `Roundtrip same-final return under shared
+  dev lease`, and `Compensate rejected release to exact hosted baseline`) pass
+  `PANTHEON_LEASE_CONTROLLER_SHA`, `PANTHEON_LEASE_CLI_SHA256`, and `PANTHEON_LEASE_WRAPPER_SHA256`
+  from the workflow's single definition. The script verifies the checked-out `.lease-controller`
+  HEAD and both file SHA-256 digests against those values and fails closed with exit 75 if any
+  value is missing, malformed, or differs. Once a payload carries this change, a later lease
+  controller pin bump on `dev` seals and compensates without exit 75.
+- **Pre-lease transition guard for legacy payloads.** Payloads merged before this change still
+  carry their own `PINNED_LEASE_CONTROLLER_SHA`. `Resolve and validate dev payload` (before the
+  lease, build, and switch) checks `.target/scripts/compensate_cross_repo_release.sh`: if it still
+  defines `PINNED_LEASE_CONTROLLER_SHA` and that commit differs from `DEV_LEASE_CONTROLLER_SHA`
+  (or is malformed), the step fails closed and names both commits. This is a consistency
+  precondition like the existing green Branch CI check and not a functional gate; it covers manual
+  dispatches as well as automated ones. Payloads without their own `PINNED_LEASE_CONTROLLER_SHA`
+  pass unconditionally.
+- **Early skip in `scripts/auto_deploy_dev_pair.py`.** Right before
+  `backend.dispatch("nonprod-deploy.yml", ..., ref="dev")`, the dispatcher reads the single
+  workflow pin at `now_backend` (resolving `${{ env.DEV_LEASE_CONTROLLER_SHA }}` and still
+  detecting disagreeing or unreadable workflow refs) and reads
+  `scripts/compensate_cross_repo_release.sh` at the selected backend commit. It holds with
+  `held_lease_controller_pin_mismatch` (exit 0, one summary line, self-releasing) only when a
+  legacy payload carries a differing/malformed `PINNED_LEASE_CONTROLLER_SHA` or when a pin is
+  unreadable/disagreeing. A payload without its own pin is never held for pin mismatch.
+- **Unchanged workflows and runtime budget.** Other workflows that check out the lease controller
+  (`dev-tw-market-refresh.yml`, `agora-hosted-acceptance.yml`, `dev-finmind-broker-backfill.yml`,
+  `persona-owner-contract.yml`) are unchanged. No new recurring job, persistent writer,
+  credential, or functional gate is added; the dispatcher makes at most two GitHub Contents API
+  reads per pre-dispatch tick (`nonprod-deploy.yml` at `dev` tip and
+  `compensate_cross_repo_release.sh` at the candidate commit; zero reads on non-dispatch ticks).
 
-- every `Checkout pinned lease controller` step `with.ref` in `.github/workflows/nonprod-deploy.yml`
-  at `now_backend`;
-- `PINNED_LEASE_CONTROLLER_SHA` in `scripts/compensate_cross_repo_release.sh` at the selected
-  backend commit; and
-- `PINNED_LEASE_CONTROLLER_SHA` in `scripts/compensate_cross_repo_release.sh` at `now_backend`
-  (deduplicated when the selected backend equals `now_backend`).
-
-Rules:
-- **Fail closed (`held_lease_controller_pin_mismatch`).** When any of those pins differ, the
-  workflow's `Checkout pinned lease controller` refs disagree with each other, or any file/pin
-  cannot be read or parsed as a 40-hex commit SHA, the dispatcher dispatches nothing and returns
-  state `held_lease_controller_pin_mismatch` (exit 0) carrying `candidate_pin`, `workflow_pin`,
-  `workflow_pins`, `dev_tip_compensate_pin`, and `dev_tip_sha` (the dev tip read for pre-dispatch
-  re-selection).
-- **Summary.** Next to `held_quiet_window`, the step summary prints `- state: held_lease_controller_pin_mismatch`
-  and one line naming the candidate pin, workflow pin, and dev tip, stating that the release is
-  held until a green backend carries the workflow pin and that this is not a broken trigger.
-- **Self-releasing.** Nothing is queued and no operator action is needed. While newer pushes keep
-  cancelling dev Branch CI, the older green backend stays held and visible in the summary; on a
-  later green-commit trigger or the `17 * * * *` hourly fallback, once a green backend carries
-  the workflow pin, the dispatcher dispatches it automatically.
-- **Unchanged behaviours and scope.** Existing busy (`deployment_in_progress`), quiet-window
-  (`held_quiet_window`), `superseded_before_dispatch`, `report_only_no_deploy`, and frontend
-  gate-skip behaviours are unchanged. `nonprod-deploy.yml`, `compensate_cross_repo_release.sh`,
-  and the lease controller do not change; no new gate is added to the deploy path.
-- **Runtime budget.** No new recurring job, writer, or persistent state. At most three extra
-  GitHub Contents API reads (`GET /repos/ajoe734/pantheon/contents/<path>?ref=<sha>`) per tick,
-  only on ticks that reach the pre-dispatch step (two when candidate equals dev tip; zero on
-  non-dispatch exits).
-- **Residuals.** (1) A narrow race remains if `dev` advances to a different lease controller pin
-  between this pre-dispatch read and GitHub resolving `ref="dev"` on `workflow_dispatch`;
-  (2) manual dispatches of `nonprod-deploy.yml` bypass the pair dispatcher.
-
-Evidence: `docs/deployment/evidence/DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208/evidence.json`.
+Evidence: `docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json`
+(previous dispatcher-only hold: `docs/deployment/evidence/DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208/evidence.json`).
 
 ## A frontend candidate also needs a green dev push integration gate
 
