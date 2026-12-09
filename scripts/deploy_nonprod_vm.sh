@@ -5818,7 +5818,7 @@ OUTCOME_PY
     local validate_err
     validate_err="$(bounded_runtime_validate_profile 2>&1)" || error "bounded runtime profile rejected: ${validate_err##*$'\n'}"
   fi
-  if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation|tw-finmind-kbar-1m)$ && -z "${FINMIND_API_TOKEN:-}" ]]; then
+  if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" =~ ^(tw-finmind-broker-daily-report|tw-finmind-kbar-1m|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation)$ && -z "${FINMIND_API_TOKEN:-}" ]]; then
     # No credential: record the reason and leave the stack untouched.
     write_bounded_refresh_outcome "skipped" "missing_credential" '{"status": "skipped", "reason": "missing_credential"}'
     info "FinMind broker refresh skipped: missing_credential (no container mutation)"

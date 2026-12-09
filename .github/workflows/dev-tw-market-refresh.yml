@@ -351,8 +351,8 @@ jobs:
           PANTHEON_DEV_ENVIRONMENT_LEASE_FAILURE_FILE: ${{ steps.lease.outputs.ld }}/heartbeat-failure.json
           PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_LOG: ${{ steps.lease.outputs.ld }}/heartbeat.log
           PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS: api.finmindtrade.com
-          SOURCE_INGEST_BOUNDED_CONNECTOR_ID: tw-finmind-kbar-1m
-          SOURCE_INGEST_BOUNDED_DATASET: tw_price_1m
+          PANTHEON_COLLECTOR_HOST: ${{ vars.PANTHEON_COLLECTOR_HOST }}
+          PANTHEON_COLLECTOR_BUNDLE_TOKEN: ${{ secrets.PANTHEON_COLLECTOR_BUNDLE_TOKEN }}
           FINMIND_API_TOKEN: ${{ secrets.FINMIND_API_TOKEN }}
           REFRESH_OUTPUT_PATH: ${{ runner.temp }}/tw-finmind-kbar-1m-refresh-outcome.json
           FORCE_REFRESH: ${{ inputs.force || false }}

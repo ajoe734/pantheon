@@ -42,7 +42,9 @@
     "scripts/test_dev_tw_market_refresh.py + scripts/test_dev_tw_market_refresh_workflow.py": "336 passed (full run, 480s)",
     "bash -n scripts/deploy_nonprod_vm.sh": "ok",
     "new_tests": "step order after taifex_refresh, pre-SSH clock skip, RC_FILE lease isolation, 10:56Z proceed vs 11:09Z broker_window_imminent skip, missing_credential-first order, schedule disabled after run/steady reconcile, >300-char frontier error truncation",
-    "live_hosted_run": "not performed; first live evidence comes from the next post-close dev run"
+    "live_hosted_run": "not performed; first live evidence comes from the next post-close dev run",
+    "reopen_2_fixes": "tw-finmind-kbar-1m moved before tw-finmind-valuation in FinMind token regex (deploy_nonprod_vm.sh); finmind_kbar_1m_refresh.env gains PANTHEON_COLLECTOR_HOST/PANTHEON_COLLECTOR_BUNDLE_TOKEN and drops SOURCE_INGEST_BOUNDED_CONNECTOR_ID/DATASET (passed via --connector-id/--dataset)",
+    "reopen_2_pytest": "test_dev_tw_market_refresh.py 240 passed; test_dev_tw_market_refresh_workflow.py + test_source_ingest_deploy_diagnostics_contract.py + test_bounded_refresh_entrypoint_resolves_active_symbols_before_preflight: 151 passed, 2 failed (test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale, test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session) - both fail identically on unmodified origin/dev (pre-existing, unrelated)"
   },
   "domain_owner_review_fixes": {
     "broker_window_guard": "preflight skips broker_window_imminent within 25 min before 11:30Z/13:30Z",
@@ -51,5 +53,8 @@
     "calendar_clock": "calendar_unavailable fail-closed; preflight session_date passed via KBAR_SESSION_DATE (no datetime.now in KBAR_RUN_PY)",
     "receipt_detail": "error strings / intraday reason precede JSON dump before 300-char truncation",
     "pytest": "336 passed; bash -n ok"
-  }
+  },
+  "residual_findings": [
+    "scripts/tw_refresh_outcome_summary.py STEP_PROFILES/PROFILE_HOSTS not synced for finmind_kbar_1m_refresh (out of scope)"
+  ]
 }

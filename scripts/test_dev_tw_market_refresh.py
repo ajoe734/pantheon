@@ -3269,7 +3269,7 @@ def test_finmind_prepare_and_missing_secret_paths_exist():
     assert "FinMindTaiwanBrokerDailyReportAdapter(connector_id=connector_id)" in script
     assert '=~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ ]]; then\n    extra_bounded_env_args' in script
     guard = script.index(
-        '=~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation|tw-finmind-kbar-1m)$ && -z "${FINMIND_API_TOKEN:-}"'
+        '=~ ^(tw-finmind-broker-daily-report|tw-finmind-kbar-1m|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation)$ && -z "${FINMIND_API_TOKEN:-}"'
     )
     resolve = script.index("  resolve_bounded_source_refresh_active_symbols\n  local broker_whole_market=false")
     assert guard < resolve
@@ -5345,7 +5345,7 @@ def test_kbar_1m_is_non_blocking_in_every_failure_exit_and_reuses_owner_path():
     nb = "tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$"
     assert script.count(nb) >= 6
     # missing token: skipped, stack untouched
-    assert "tw-finmind-valuation|tw-finmind-kbar-1m)$ && -z" in script
+    assert "tw-finmind-kbar-1m|tw-finmind-monthly-revenue" in script and "tw-finmind-valuation)$ && -z" in script
     body = script[script.index("run_finmind_kbar_1m_session() {"):script.index("# Records the call id of this invocation")]
     for needle in (
         "FinMindTaiwanKBarAdapter()",

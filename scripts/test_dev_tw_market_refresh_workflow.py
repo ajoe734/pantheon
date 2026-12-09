@@ -2246,8 +2246,11 @@ def test_kbar_1m_step_is_non_blocking_post_close_and_reuses_the_bounded_lane():
     step = next(s for s in steps if s.get("id") == "finmind_kbar_1m_refresh")
     assert step["continue-on-error"] is True
     env = step["env"]
-    assert env["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-finmind-kbar-1m"
-    assert env["SOURCE_INGEST_BOUNDED_DATASET"] == "tw_price_1m"
+    # connector id / dataset come from --connector-id / --dataset (deploy script exports them); the
+    # fixed-env contract only allows a closed set of SOURCE_INGEST_BOUNDED_CONNECTOR_ID values.
+    assert "SOURCE_INGEST_BOUNDED_CONNECTOR_ID" not in env
+    assert env["PANTHEON_COLLECTOR_HOST"] == "${{ vars.PANTHEON_COLLECTOR_HOST }}"
+    assert env["PANTHEON_COLLECTOR_BUNDLE_TOKEN"] == "${{ secrets.PANTHEON_COLLECTOR_BUNDLE_TOKEN }}"
     assert env["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "api.finmindtrade.com"
     assert env["FINMIND_API_TOKEN"] == "${{ secrets.FINMIND_API_TOKEN }}"
     run = step["run"]
