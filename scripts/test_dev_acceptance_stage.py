@@ -3279,3 +3279,155 @@ def test_official_open_probe_still_fails_an_unfilled_pre_boundary_fill_without_a
     fills = [_oo_fill("2026-11-24", None, False, symbol="0050.TWSE")]
     report = _oo_legacy_run(fills, {"tj_old": _OO_LEGACY, **_OO_NEW})
     assert any(f.startswith(f"open_not_completed:{_OO_REF}:0050.TWSE:2026-11-24") for f in report["failed"][_OO_PID])
+
+
+# --- release vs state probes (DEV-ACCEPTANCE-RELEASE-VS-STATE-PROBES-20261209) ---
+
+REPO = Path(__file__).resolve().parents[1]
+VERDICT_FIXTURES = ("48108108342", "48149274124")
+
+
+def _state():
+    return stage.load_state_probes(REPO / "acceptance" / "state_probes.json")
+
+
+def test_state_probe_ids_match_probe_files_with_owner():
+    state = _state()
+    probes = {p["id"].removeprefix("probe:"): p for p in stage.discover_probes_in(
+        [REPO / d for d in stage.DEFAULT_PROBE_DIRS])}
+    assert state and set(state) <= set(probes), sorted(set(state) - set(probes))
+    for key, entry in state.items():
+        assert entry["owner"] == probes[key]["owner"] and entry["reason"]
+
+
+def test_load_state_probes_rejects_bad_documents(tmp_path):
+    path = tmp_path / "s.json"
+    good = {"schemaVersion": stage.STATE_PROBES_SCHEMA, "probes": [{"id": "a", "owner": "OWN-1", "reason": "r"}]}
+    path.write_text(json.dumps(good))
+    assert list(stage.load_state_probes(path)) == ["a"]
+    for bad in ({**good, "schemaVersion": "x"},
+                {**good, "probes": [{"id": "a", "owner": "OWN-1", "reason": ""}]},
+                {**good, "probes": good["probes"] * 2}):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            stage.load_state_probes(path)
+    assert stage.load_state_probes(tmp_path / "missing.json") == {}
+
+
+def test_release_mode_does_not_execute_state_probes_and_names_them(tmp_path):
+    probes_dir = tmp_path / "probes"
+    probes_dir.mkdir()
+    probe(probes_dir, "rel", "#!/bin/sh\n# acceptance-owner: OWN-REL\nexit 0\n")
+    probe(probes_dir, "st", "#!/bin/sh\n# acceptance-owner: OWN-ST\nexit 1\n")
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"schemaVersion": stage.STATE_PROBES_SCHEMA,
+                                      "probes": [{"id": "st", "owner": "OWN-ST", "reason": "waits for the daily cycle"}]}))
+    verdict_file = tmp_path / "v.json"
+    cmd = [sys.executable, str(Path(stage.__file__)), "run", "--checks", str(tmp_path / "none.json"),
+           "--probes-dir", str(probes_dir), "--state-probes", str(state_file),
+           "--backend-sha", SHA_A, "--frontend-sha", SHA_B, "--fe-url", "http://127.0.0.1:9", "--bff-url", "http://127.0.0.1:9",
+           "--verdict-out", str(verdict_file)]
+    subprocess.run(cmd, check=True, capture_output=True, cwd=tmp_path)
+    verdict = json.loads(verdict_file.read_text())
+    ids = {c["id"] for c in verdict["checks"]}
+    assert "probe:rel" in ids and "probe:st" not in ids
+    assert [item["id"] for item in verdict["stateProbes"]] == ["st"]
+    assert verdict["stateProbes"][0]["owner"] == "OWN-ST"
+
+
+@pytest.mark.parametrize("run_id", VERDICT_FIXTURES)
+def test_recorded_release_verdicts_pass_once_state_probes_are_classified(run_id):
+    evidence = json.loads((REPO / "docs/deployment/evidence/DEV-ACCEPTANCE-RELEASE-VS-STATE-PROBES-20261209/evidence.json").read_text())
+    recorded = evidence["recordedVerdicts"][run_id]
+    assert recorded["acceptance"] == "failed"
+    state = _state()
+    failed_ids = {c["id"].removeprefix("probe:") for c in recorded["checks"] if c["status"] == "failed"}
+    assert failed_ids and failed_ids <= set(state)  # every failed probe waits for state, not for the release
+    release, moved = [], []
+    for item in recorded["checks"]:
+        (moved if item["id"].removeprefix("probe:") in state and item["kind"] == "probe" else release).append(item)
+    assert stage.verdict_status(release) == "passed"
+    assert {m["id"].removeprefix("probe:") for m in moved} >= failed_ids
+
+
+def _served(backend=SHA_A, frontend=SHA_B):
+    def fetch(url):
+        if url.endswith("/bff/version"):
+            return {"source_commit_sha": backend}
+        return {"frontendSha": frontend, "bffCommit": backend, "deploymentState": "accepted"}
+    return fetch
+
+
+def _state_run(tmp_path, fetch):
+    probe(tmp_path, "st", "#!/bin/sh\n# acceptance-owner: OWN-ST\n[ \"$ACCEPTANCE_BACKEND_SHA\" = " + SHA_A + " ]\n")
+    return stage.run_state(state_probes=stage.discover_probes(tmp_path), fe_url="https://fe", bff_url="https://bff",
+                           base_env=dict(os.environ), fetch=fetch)
+
+
+def test_state_mode_runs_listed_probes_against_served_pair(tmp_path):
+    outcome = _state_run(tmp_path, _served())
+    assert outcome["status"] == "passed" and outcome["served"]["backend_sha"] == SHA_A
+    document = stage.build_state_verdict(outcome, state={"st": {"id": "st", "owner": "OWN-ST", "reason": "r"}}, run={})
+    assert document["servedPair"] == {"backendSha": SHA_A, "frontendSha": SHA_B}
+    assert [(p["id"], p["owner"], p["status"]) for p in document["probes"]] == [("probe:st", "OWN-ST", "passed")]
+
+
+def test_state_mode_identity_drift_makes_run_pending(tmp_path):
+    calls = {"n": 0}
+
+    def drifting(url):
+        calls["n"] += 1
+        return _served(backend=SHA_A if calls["n"] <= 2 else "c" * 40)(url)
+
+    outcome = _state_run(tmp_path, drifting)
+    assert outcome["status"] == "pending" and outcome["reason"] == "identity_changed"
+
+
+def test_state_mode_unreadable_identity_is_pending_and_failed_probe_fails(tmp_path):
+    def broken(url):
+        raise OSError("down")
+
+    assert _state_run(tmp_path, broken)["status"] == "pending"
+    probe(tmp_path, "bad", "#!/bin/sh\n# acceptance-owner: OWN-B\nexit 3\n")
+    outcome = stage.run_state(state_probes=stage.discover_probes(tmp_path), fe_url="https://fe", bff_url="https://bff",
+                              base_env=dict(os.environ), fetch=_served())
+    assert outcome["status"] == "failed"
+
+
+def test_state_mode_manifest_and_bff_backend_mismatch_is_pending_without_running_probes(tmp_path):
+    def split(url):
+        if url.endswith("/bff/version"):
+            return {"source_commit_sha": SHA_A}
+        return {"frontendSha": SHA_B, "bffCommit": "c" * 40}
+
+    ran = tmp_path / "ran"
+    probe(tmp_path, "st", f"#!/bin/sh\n# acceptance-owner: OWN-ST\ntouch {ran}\n")
+    outcome = stage.run_state(state_probes=stage.discover_probes(tmp_path), fe_url="https://fe", bff_url="https://bff",
+                              base_env=dict(os.environ), fetch=split)
+    assert outcome["status"] == "pending" and outcome["reason"] == "identity_split"
+    assert outcome["results"] == [] and not ran.exists()
+
+
+def test_state_mode_identity_error_is_redacted():
+    def leaking(url):
+        raise OSError("boom TOPSECRETVALUE")
+
+    outcome = stage.run_state(state_probes=[], fe_url="https://fe", bff_url="https://bff",
+                              base_env={"ACCEPTANCE_VIEWER_CLIENT_SECRET": "TOPSECRETVALUE"}, fetch=leaking)
+    assert outcome["status"] == "pending"
+    assert "TOPSECRETVALUE" not in outcome["detail"] and "[redacted]" in outcome["detail"]
+
+
+def test_state_mode_compose_service_probe_uses_container_transport_with_redaction(tmp_path):
+    probe(tmp_path, "cs", "#!/usr/bin/env python3\n# acceptance-owner: OWN-CS\n# acceptance-compose-service: svc-x\nprint('x')\n")
+    seen = []
+
+    def transport(remote_command, *, stdin_text, env, timeout):
+        seen.append(remote_command)
+        return 0, "ok TOPSECRETVALUE", ""
+
+    env = dict(os.environ, ACCEPTANCE_VIEWER_CLIENT_SECRET="TOPSECRETVALUE")
+    outcome = stage.run_state(state_probes=stage.discover_probes(tmp_path), fe_url="https://fe", bff_url="https://bff",
+                              base_env=env, fetch=_served(), container_transport=transport)
+    assert seen and "com.docker.compose.service=svc-x" in seen[0]
+    assert "TOPSECRETVALUE" not in json.dumps(outcome["results"])

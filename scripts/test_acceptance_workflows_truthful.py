@@ -37,7 +37,8 @@ def test_persona_day_uses_existing_viewer_identity_only():
     assert "DEV_ACCEPTANCE_READ_TOKEN" not in text
     assert "secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET" in text
     secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", text))
-    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET"}
+    # the state job reuses the release stage's existing SSH transport secret; nothing new is added
+    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET", "DEV_DEPLOY_SSH_PRIVATE_KEY"}
     assert "cron:" in text and '"30 11 * * 1-5"' in text
 
 
@@ -91,3 +92,16 @@ def test_pre_switch_gate_and_release_probes_are_unchanged():
 def json_dump(value):
     import json
     return json.dumps(value, sort_keys=True)
+
+
+def test_persona_day_state_probe_job_is_read_only_same_stage_state_mode():
+    import yaml
+    text = (WORKFLOWS / "persona-day-acceptance.yml").read_text()
+    job = yaml.safe_load(text)["jobs"]["state-probes"]
+    run = next(s for s in job["steps"] if s.get("id") == "state")
+    assert "python3 scripts/dev_acceptance_stage.py state" in run["run"] and run["run"].rstrip().endswith("exit 0")
+    assert run["env"]["ACCEPTANCE_VIEWER_CLIENT_SECRET"] == "${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}"
+    assert job["environment"] == "dev" and job["timeout-minutes"] <= 60
+    upload = next(s for s in job["steps"] if "upload-artifact" in str(s.get("uses")))
+    assert upload["with"]["retention-days"] == 30
+    assert "--lease-held" not in text and "persist-credentials" not in text

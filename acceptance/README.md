@@ -19,6 +19,24 @@ their own daily workflow and report their verdict there. The persona-day probe
 (`acceptance/persona_day.py`, workflow `persona-day-acceptance.yml`) is a daily state probe;
 it is not discovered by the stage.
 
+### Release probe or state probe: one criterion
+
+A **release probe** is answered by the release itself right after the switch, from data that
+existed before it. A probe whose answer waits for or depends on the daily cycle, a daily
+ledger, a natural market or meeting event, data accumulated after the deploy, or an operator
+decision is a **state probe**.
+
+State probes are listed, by probe id with owner and a one-line reason, only in
+`acceptance/state_probes.json` (probe files are not moved or edited). The release stage
+(`dev_acceptance_stage.py run`, the default) does not execute them and names them in the
+`stateProbes` field of its verdict. The same stage in `state` mode runs only the listed probes
+once per weekday from `persona-day-acceptance.yml` against the pair hosted is serving: it
+reads `/bff/version` and the frontend `deployment.json` before and after the probes and a
+changed pair makes that run `pending`. Its verdict artifact (`acceptance-state-verdict-<run>`,
+30 days) names the served pair and each probe with its owner. A state probe that passes on a
+served pair whose backend contains a chain's merge is that chain's hosted acceptance evidence.
+Every listed id must match a probe file in `acceptance/probes` or `scripts/acceptance`.
+
 ### Accepted baseline of record
 
 A release becomes the accepted baseline of record only when its acceptance verdict is `passed`
