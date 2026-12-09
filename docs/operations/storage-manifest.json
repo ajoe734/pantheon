@@ -598,7 +598,7 @@
    "cap": "none",
    "cleanup": "none",
    "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name)",
-   "growth_per_day": "unmeasured; one record per refresh appended",
+   "growth_per_day": "unmeasured; one record per refresh appended. SOURCE-INGEST-COLLECTOR-OPEN-PROVISIONAL-20261209 adds one number per retained collector point (measured +5 B per symbol-day in compact JSON for an open like 90.4, up to ~9 B for 4-decimal opens; no new key or row column) until the official row replaces it; at most one collector point per symbol per session, so <= ~1.8 KiB/day at 200 symbols (hosted symbol count not re-measured here); window cap max_closes=60 per symbol; cleanup is the existing compaction, no new job, emitter or file",
    "kind": "jsonl",
    "measured": {
     "size": "502 MB",

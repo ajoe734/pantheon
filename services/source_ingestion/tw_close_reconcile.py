@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 COLLECTOR_CLOSE_KEY = "collector_close"
 COLLECTOR_CLOSE_MISMATCH = "collector_close_mismatch"
+COLLECTOR_OPEN_MISMATCH = "collector_open_mismatch"
 OUTCOME_AGREE = "agree"
 OUTCOME_MISMATCH = "mismatch"
 CLOSE_COMPARE_DECIMALS = 4
@@ -76,8 +77,10 @@ def compare_close(
     collector_close: float,
     official_close: float,
     lineage: Mapping[str, Any],
+    collector_open: float | None = None,
+    official_open: float | None = None,
 ) -> dict[str, Any]:
-    """Compare one symbol/date; the official close always wins."""
+    """Compare one symbol/date; the official close always wins. The open pair is added when both exist."""
     agree = round(float(collector_close), CLOSE_COMPARE_DECIMALS) == round(float(official_close), CLOSE_COMPARE_DECIMALS)
     entry: dict[str, Any] = {
         "symbol": symbol,
@@ -92,6 +95,13 @@ def compare_close(
     }
     if not agree:
         entry["reason_code"] = COLLECTOR_CLOSE_MISMATCH
+    if collector_open is not None and official_open is not None:
+        open_agree = round(float(collector_open), CLOSE_COMPARE_DECIMALS) == round(float(official_open), CLOSE_COMPARE_DECIMALS)
+        entry["collector_open"] = float(collector_open)
+        entry["official_open"] = float(official_open)
+        entry["open_outcome"] = OUTCOME_AGREE if open_agree else OUTCOME_MISMATCH
+        if not open_agree:
+            entry["open_reason_code"] = COLLECTOR_OPEN_MISMATCH
     return entry
 
 
@@ -109,12 +119,19 @@ def merge_reconciliation(
 
 def reconciliation_readback(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     mismatches = [dict(e) for e in entries if e.get("outcome") == OUTCOME_MISMATCH]
-    return {
+    readback = {
         "compared": len(entries),
         "agreed": sum(1 for e in entries if e.get("outcome") == OUTCOME_AGREE),
         "mismatched": len(mismatches),
         "mismatches": mismatches,
     }
+    open_entries = [e for e in entries if e.get("open_outcome") is not None]
+    if open_entries:
+        readback["open_compared"] = len(open_entries)
+        readback["open_agreed"] = sum(1 for e in open_entries if e["open_outcome"] == OUTCOME_AGREE)
+        readback["open_mismatched"] = sum(1 for e in open_entries if e["open_outcome"] == OUTCOME_MISMATCH)
+        readback["open_mismatches"] = [dict(e) for e in open_entries if e["open_outcome"] == OUTCOME_MISMATCH]
+    return readback
 
 
 def _utc(value: Any) -> datetime | None:
