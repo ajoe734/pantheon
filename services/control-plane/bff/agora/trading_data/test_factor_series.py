@@ -1488,5 +1488,5 @@ def test_create_agora_router_wires_live_factor_providers_end_to_end():
     entitled_flag["ok"] = False
     denied = client.post(url, headers={"Authorization": "Bearer x"}, json=body)
     assert denied.status_code == 200
-    assert denied.json()["data"]["status"] == "denied"
+    assert denied.json()["data"]["status"] == "unavailable"
     assert denied.json()["data"]["unavailable_reason"] == "DATASET_NOT_ENTITLED"
