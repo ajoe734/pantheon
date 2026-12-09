@@ -98,7 +98,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: acceptance-state-verdict-${{ github.run_id }}
+          name: acceptance-state-verdict-${{ github.run_id }}-${{ github.run_attempt }}
           path: acceptance-state-verdict.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Remove SSH credentials and trusted command path
+        if: always()
+        shell: /bin/bash --noprofile --norc -uo pipefail {0}
+        run: |
+          rm -rf "${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+                 "${RUNNER_TEMP}/pantheon-trusted-bin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

@@ -3392,3 +3392,42 @@ def test_state_mode_unreadable_identity_is_pending_and_failed_probe_fails(tmp_pa
     outcome = stage.run_state(state_probes=stage.discover_probes(tmp_path), fe_url="https://fe", bff_url="https://bff",
                               base_env=dict(os.environ), fetch=_served())
     assert outcome["status"] == "failed"
+
+
+def test_state_mode_manifest_and_bff_backend_mismatch_is_pending_without_running_probes(tmp_path):
+    def split(url):
+        if url.endswith("/bff/version"):
+            return {"source_commit_sha": SHA_A}
+        return {"frontendSha": SHA_B, "bffCommit": "c" * 40}
+
+    ran = tmp_path / "ran"
+    probe(tmp_path, "st", f"#!/bin/sh\n# acceptance-owner: OWN-ST\ntouch {ran}\n")
+    outcome = stage.run_state(state_probes=stage.discover_probes(tmp_path), fe_url="https://fe", bff_url="https://bff",
+                              base_env=dict(os.environ), fetch=split)
+    assert outcome["status"] == "pending" and outcome["reason"] == "identity_split"
+    assert outcome["results"] == [] and not ran.exists()
+
+
+def test_state_mode_identity_error_is_redacted():
+    def leaking(url):
+        raise OSError("boom TOPSECRETVALUE")
+
+    outcome = stage.run_state(state_probes=[], fe_url="https://fe", bff_url="https://bff",
+                              base_env={"ACCEPTANCE_VIEWER_CLIENT_SECRET": "TOPSECRETVALUE"}, fetch=leaking)
+    assert outcome["status"] == "pending"
+    assert "TOPSECRETVALUE" not in outcome["detail"] and "[redacted]" in outcome["detail"]
+
+
+def test_state_mode_compose_service_probe_uses_container_transport_with_redaction(tmp_path):
+    probe(tmp_path, "cs", "#!/usr/bin/env python3\n# acceptance-owner: OWN-CS\n# acceptance-compose-service: svc-x\nprint('x')\n")
+    seen = []
+
+    def transport(remote_command, *, stdin_text, env, timeout):
+        seen.append(remote_command)
+        return 0, "ok TOPSECRETVALUE", ""
+
+    env = dict(os.environ, ACCEPTANCE_VIEWER_CLIENT_SECRET="TOPSECRETVALUE")
+    outcome = stage.run_state(state_probes=stage.discover_probes(tmp_path), fe_url="https://fe", bff_url="https://bff",
+                              base_env=env, fetch=_served(), container_transport=transport)
+    assert seen and "com.docker.compose.service=svc-x" in seen[0]
+    assert "TOPSECRETVALUE" not in json.dumps(outcome["results"])

@@ -975,10 +975,14 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
     try:
         before = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
     except Exception as exc:
-        before, detail = None, f"served identity read failed: {exc}"
+        before, detail = None, f"served identity read failed: {redact(str(exc), base_env)}"
     if before is None or not (SHA_RE.match(before["backend_sha"]) and SHA_RE.match(before["frontend_sha"])):
         detail = detail or "served identity is not an exact backend/frontend pair"
         return {"status": "pending", "served": before, "reason": "identity_unreadable", "detail": detail, "results": []}
+    if before.get("manifest_backend_sha") != before["backend_sha"]:
+        # mid-switch split pair: /bff/version and deployment.json disagree, so no result can be attributed
+        return {"status": "pending", "served": before, "reason": "identity_split",
+                "detail": "bff/version backend and deployment.json bffCommit differ", "results": []}
     identity = {"backend_sha": before["backend_sha"], "frontend_sha": before["frontend_sha"],
                 "fe_url": fe_url, "bff_url": bff_url}
     results = run_stage(checks=[], probes=state_probes, identity=identity, base_env=base_env, lease_held=False,
@@ -988,7 +992,7 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
     try:
         after = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
     except Exception as exc:
-        after, detail = None, f"served identity re-read failed: {exc}"
+        after, detail = None, f"served identity re-read failed: {redact(str(exc), base_env)}"
     if after is None or after != before:
         return {"status": "pending", "served": before, "after": after, "reason": "identity_changed",
                 "detail": detail or "served pair changed while the state probes ran", "results": results}
@@ -1132,7 +1136,7 @@ def main(argv=None) -> int:
         except Exception as exc:
             outcome = {"status": "failed", "served": None, "reason": "", "detail": "",
                        "results": [_result({"id": "check:stage-internal", "kind": "check", "owner": SELF_OWNER},
-                                           "failed", detail=f"acceptance stage error: {exc}")]}
+                                           "failed", detail=f"acceptance stage error: {redact(str(exc), dict(os.environ))}")]}
         document = build_state_verdict(outcome, state=state, run=_run_info())
         _write(args.verdict_out, document)
         _output("acceptance", document["acceptance"])
