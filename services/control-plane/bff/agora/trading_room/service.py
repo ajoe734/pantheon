@@ -25,6 +25,7 @@ from .library_models import (
     AtomicCommitResult,
     IdempotencyContext,
     IdempotencyPayloadMismatchError,
+    LibraryError,
     WorkspaceCasConflictError,
     request_sha256,
 )
@@ -366,14 +367,18 @@ def idempotent_receipt_call(
                 except IdempotencyPayloadMismatchError as exc:
                     raise self._idempotency_mismatch_error(exc)
                 if replay is not None:
+                    self._recheck_receipt_replay_access(arguments, identity, scope)
                     _mstate().replayed = True
                     return decode(self, replay.response_body, arguments, identity)
                 result = func(self, *args, **kwargs)
                 body, ref = encode(self, result, arguments)
-                self.store.record_idempotency_receipt(
-                    scope["tenant_id"], scope["user_id"], ctx, status=200, etag=None, body=body, ref=ref,
-                    now=self.utc_now(),
-                )
+                try:
+                    self.store.record_idempotency_receipt(
+                        scope["tenant_id"], scope["user_id"], ctx, status=200, etag=None, body=body, ref=ref,
+                        now=self.utc_now(),
+                    )
+                except LibraryError as exc:
+                    raise self._library_receipt_error(exc)
                 return result
 
         return wrapper
@@ -733,6 +738,16 @@ class TradingRoomService:
             details_extra={"operation_id": exc.operation_id, "retryable": False},
         )
 
+    def _library_receipt_error(self, exc: LibraryError) -> Exception:
+        if exc.status not in (413, 429):
+            raise exc
+        ErrorCode = self._error_code_enum()
+        code = ErrorCode.__members__.get(exc.error_code, exc.error_code)
+        return self.bff_error(
+            exc.status, code, exc.message, exc.detail_type,
+            details_extra={"retryable": exc.retryable, **exc.details},
+        )
+
     def _cas_error(self, exc: WorkspaceCasConflictError) -> HTTPException:
         ErrorCode = self._error_code_enum()
         if exc.reason == "workspace_not_found":
@@ -801,6 +816,35 @@ class TradingRoomService:
             )
         raise ValueError(f"unknown replay shape {shape!r}")
 
+    def _recheck_receipt_replay_access(
+        self, arguments: Dict[str, Any], identity: Any, scope: Dict[str, str]
+    ) -> None:
+        """Re-check caller access on non-Workspace idempotent replay before serving immutable payload."""
+        if arguments.get("workspace_id"):
+            self.load_workspace_for_identity(workspace_id=str(arguments["workspace_id"]), identity=identity)
+        elif arguments.get("proposal_id") and arguments.get("strategy_id"):
+            self.load_proposal_for_identity(
+                strategy_id=str(arguments["strategy_id"]),
+                proposal_id=str(arguments["proposal_id"]),
+                identity=identity,
+            )
+        elif arguments.get("proposal_id"):
+            self.load_revision_proposal_for_identity(proposal_id=str(arguments["proposal_id"]), identity=identity)
+        elif arguments.get("intent_id"):
+            intent = self.store.get_intent(str(arguments["intent_id"]))
+            if intent is None or not _record_visible_to_scope(intent.get("metadata") or {}, scope):
+                ErrorCode = self._error_code_enum()
+                raise self.bff_error(
+                    404, ErrorCode.RESOURCE_NOT_FOUND, "Trading intent not found", "intent_not_found"
+                )
+        elif arguments.get("decision_event_id"):
+            event = self.store.get_decision_event(str(arguments["decision_event_id"]))
+            if event is None or not _record_visible_to_scope(event, scope):
+                ErrorCode = self._error_code_enum()
+                raise self.bff_error(
+                    404, ErrorCode.RESOURCE_NOT_FOUND, "Decision event not found", "decision_event_not_found"
+                )
+
     def _workspace_port(self) -> StoreWorkspaceRevisionPort:
         port = self.__dict__.get("_ws_port")
         if port is None or port._store is not self.store:
@@ -866,6 +910,8 @@ class TradingRoomService:
             raise self._cas_error(exc)
         except IdempotencyPayloadMismatchError as exc:
             raise self._idempotency_mismatch_error(exc)
+        except LibraryError as exc:  # receipt admission: 413 oversize replay payload / 429 receipt quota
+            raise self._library_receipt_error(exc)
         if result.replayed:
             raise _ReplayShortCircuit(result)
         return result.version

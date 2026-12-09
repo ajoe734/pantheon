@@ -1,40 +1,76 @@
-"""Normalized PostgreSQL persistence for Library state + shared idempotency receipts.
+"""Normalized PostgreSQL migrations, single-key SQL receipts, and one-time legacy backfill.
 
-SD_FREEZE_LIBRARY_PERSISTENCE v2.3 §2.2.  Replaces the single ``library-v1`` JSONB cell:
+SD_FREEZE_LIBRARY_PERSISTENCE v2.3 §1.6 / §2.2:
 
 * :func:`run_migrations` applies ``migrations/*.sql`` idempotently (digest ledger, advisory lock).
-* :class:`LibraryRelationalCodec` hydrates the mixin's ``_lib_*`` dicts from the normalized tables
-  (scoped to one tenant when the caller names it) and, after the mutator returns, writes back only
-  the rows that changed (row-level diff), inside the caller's transaction.
-
-Every JSONB column holds one bounded record; no all-tenant document exists anywhere.
+* Single-key SQL receipt helpers (:func:`get_receipt`, :func:`save_receipt`, :func:`load_receipt_payload`,
+  :func:`purge_expired_receipts`, :func:`count_user_receipts`) read/write only the targeted receipt row
+  and optional immutable >4 KiB payload artifact inside the caller's unit-of-work connection.
+* Per-table row mappers (:data:`TABLE_SPECS`, :func:`row_from_record`, :func:`upsert_row`) back
+  :class:`PostgresLibraryRepository` with row-selective SQL (no whole-tenant ``_lib_*`` dict codec).
+* :func:`backfill_legacy_jsonb` performs the one-time, restartable cutover from a retired ``library-v1``
+  JSONB cell directly into the normalized SQL tables.
 """
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .library_models import json_bytes
+from . import library_budgets as B
+from .library_models import (
+    AtomicCommitResult,
+    IdempotencyContext,
+    IdempotencyPayloadMismatchError,
+    LibraryError,
+    quota_error,
+)
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 LEDGER_TABLE = "trading_room_schema_migrations"
 INLINE_RECEIPT_BODY_BYTES = 3_500  # 4 KiB logical receipt budget minus envelope; larger bodies use one payload artifact
 RECEIPT_SHAPE_ID = "inline.v1"
 RECEIPT_SERIALIZER = "json.v1"
-_PK = "(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)"
-_RECEIPT_UPSERT = ""  # key rewrites delete-then-insert so the response_mode CHECK always holds
-_RECEIPT_UPSERT_REFS = ""
 _SCHEMA_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TS_FMT = 'YYYY-MM-DD"T"HH24:MI:SS"Z"'
 
 
 class MigrationDigestMismatch(RuntimeError):
     pass
+
+
+def validate_schema(schema: str) -> str:
+    if not _SCHEMA_RE.fullmatch(schema):
+        raise ValueError(f"Invalid Postgres schema name: {schema!r}")
+    return schema
+
+
+def qtable(schema: str, table: str) -> str:
+    return f'"{schema}"."{table}"'
+
+
+def canon_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def parse_ts(value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = str(value)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def norm_ts(value: str) -> str:
+    dt = parse_ts(value)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def migration_files() -> List[Path]:
@@ -47,8 +83,7 @@ def migration_digest(path: Path) -> str:
 
 def run_migrations(conn: Any, schema: str) -> List[str]:
     """Apply pending migrations; return the versions applied by this call. Idempotent and concurrency-safe."""
-    if not _SCHEMA_RE.fullmatch(schema):
-        raise ValueError(f"Invalid Postgres schema name: {schema!r}")
+    validate_schema(schema)
     applied: List[str] = []
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"agora.migrations:{schema}",))
     conn.execute(
@@ -77,13 +112,12 @@ def run_migrations(conn: Any, schema: str) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# table specs
+# Row-level normalized table specs (used by PostgresLibraryRepository + backfill)
 # ---------------------------------------------------------------------------
 
 class TableSpec:
     def __init__(
         self,
-        attr: str,
         table: str,
         pk: Sequence[str],
         columns: Sequence[str],
@@ -92,34 +126,51 @@ class TableSpec:
         arrays: Iterable[str] = (),
         jsonb: Iterable[str] = (),
         date: Iterable[str] = (),
-        tenant_col: str = "tenant_id",
         key_outside_row: bool = False,
     ) -> None:
-        self.key_outside_row = key_outside_row  # PK is the dict key; records do not carry it
-        self.attr, self.table, self.pk, self.columns = attr, table, tuple(pk), tuple(columns)
-        self.ts, self.arrays, self.jsonb, self.date = set(ts), set(arrays), set(jsonb), set(date)
-        self.tenant_col = tenant_col
+        self.table = table
+        self.pk = tuple(pk)
+        self.columns = tuple(columns)
+        self.ts = set(ts)
+        self.arrays = set(arrays)
+        self.jsonb = set(jsonb)
+        self.date = set(date)
+        self.key_outside_row = key_outside_row
+
+    def select_list(self, alias: str = "") -> str:
+        prefix = f"{alias}." if alias else ""
+        parts = []
+        for col in self.columns:
+            ref = f"{prefix}{col}"
+            if col in self.ts:
+                parts.append(f"to_char({ref} AT TIME ZONE 'UTC', '{_TS_FMT}') AS {col}")
+            elif col in self.date:
+                parts.append(f"to_char({ref}, 'YYYY-MM-DD') AS {col}")
+            else:
+                parts.append(ref)
+        parts.append(f"{prefix}extra")
+        return ", ".join(parts)
 
 
-LIBRARY_TABLES: Tuple[TableSpec, ...] = (
-    TableSpec(
-        "_lib_assets", "library_assets", ("asset_id",),
+TABLE_SPECS: Dict[str, TableSpec] = {
+    "library_assets": TableSpec(
+        "library_assets", ("asset_id",),
         ("asset_id", "tenant_id", "owner_user_id", "asset_kind", "visibility", "status", "title", "description",
          "categories", "tags", "current_draft_revision_id", "latest_release_id", "latest_release_number",
          "sensitivity", "can_export", "origin_type", "origin_ref", "attribution_verified", "metadata_bytes",
          "etag", "created_at", "updated_at", "deleted_at"),
         ts=("created_at", "updated_at", "deleted_at"), arrays=("categories", "tags"),
     ),
-    TableSpec(
-        "_lib_revisions", "library_asset_revisions", ("revision_id",),
+    "library_asset_revisions": TableSpec(
+        "library_asset_revisions", ("revision_id",),
         ("revision_id", "asset_id", "tenant_id", "owner_user_id", "revision_number", "revision_kind",
          "canonical_schema_id", "canonical_payload", "content_sha256", "dependency_lock", "parameter_slots",
          "required_sources", "sensitivity", "can_export", "payload_bytes", "created_at", "prunable_after"),
         ts=("created_at", "prunable_after"), arrays=("required_sources",),
         jsonb=("canonical_payload", "dependency_lock", "parameter_slots"),
     ),
-    TableSpec(
-        "_lib_releases", "library_releases", ("release_id",),
+    "library_releases": TableSpec(
+        "library_releases", ("release_id",),
         ("release_id", "asset_id", "tenant_id", "publisher_user_id", "release_number", "release_version",
          "compatibility_class", "revision_id", "content_sha256", "dependency_lock", "publication_state",
          "visibility", "listing_title", "listing_summary", "categories", "tags", "thumbnail_ref",
@@ -128,20 +179,20 @@ LIBRARY_TABLES: Tuple[TableSpec, ...] = (
         ts=("revoked_at", "unlisted_at", "published_at", "updated_at", "retired_prunable_after"),
         arrays=("categories", "tags"), jsonb=("dependency_lock",),
     ),
-    TableSpec(
-        "_lib_grants", "library_access_grants", ("grant_id",),
+    "library_access_grants": TableSpec(
+        "library_access_grants", ("grant_id",),
         ("grant_id", "asset_id", "tenant_id", "principal_type", "principal_id", "permission",
          "granted_by_user_id", "created_at", "revoked_at"),
         ts=("created_at", "revoked_at"),
     ),
-    TableSpec(
-        "_lib_collections", "library_collections", ("collection_entry_id",),
+    "library_collections": TableSpec(
+        "library_collections", ("collection_entry_id",),
         ("collection_entry_id", "tenant_id", "user_id", "asset_id", "pinned_release_id", "folder_name",
          "personal_tags", "follow_updates", "record_bytes", "created_at", "updated_at"),
         ts=("created_at", "updated_at"), arrays=("personal_tags",),
     ),
-    TableSpec(
-        "_lib_installations", "library_installations", ("installation_id",),
+    "library_installations": TableSpec(
+        "library_installations", ("installation_id",),
         ("installation_id", "tenant_id", "recipient_user_id", "workspace_id", "workspace_version_id", "asset_id",
          "release_id", "installed_revision_id", "asset_kind", "pinned_release_number", "pinned_release_version",
          "dependency_lock", "recipient_bindings", "installed_view_ids", "installed_widget_ids", "status",
@@ -150,21 +201,20 @@ LIBRARY_TABLES: Tuple[TableSpec, ...] = (
         ts=("installed_at", "updated_at", "uninstalled_at"),
         arrays=("installed_view_ids", "installed_widget_ids"), jsonb=("dependency_lock", "recipient_bindings"),
     ),
-    TableSpec(
-        "_lib_search", "library_search_index", ("search_row_id",),
+    "library_search_index": TableSpec(
+        "library_search_index", ("search_row_id",),
         ("search_row_id", "tenant_id", "entry_kind", "owner_scope_user_id", "asset_id", "release_id", "visibility",
          "asset_kind", "renderer_modes", "required_data_sources", "publisher_user_id", "categories", "tags",
          "compatibility_status", "projection_json", "updated_at"),
         ts=("updated_at",), arrays=("renderer_modes", "required_data_sources", "categories", "tags"),
         jsonb=("projection_json",),
     ),
-    TableSpec(
-        "_lib_quota", "library_quota_usage", ("scope_key",),
+    "library_quota_usage": TableSpec(
+        "library_quota_usage", ("scope_key",),
         ("scope_key", "tenant_id", "user_id", "utc_day", "daily_mutations_count", "daily_payload_writes_count"),
         date=("utc_day",), key_outside_row=True,
     ),
-)
-_SPEC_BY_ATTR = {s.attr: s for s in LIBRARY_TABLES}
+}
 
 AUDIT_COLUMNS = (
     "audit_id", "tenant_id", "actor_user_id", "correlation_id", "operation_id", "operation_type", "asset_id",
@@ -172,336 +222,428 @@ AUDIT_COLUMNS = (
     "error_category", "metadata_bytes_delta", "payload_bytes_delta", "summary_json", "created_at", "expires_at",
 )
 
-# Child -> parent delete order (children first); inserts/updates run parents first.
-_DELETE_ORDER = ("_lib_search", "_lib_installations", "_lib_collections", "_lib_grants", "_lib_releases",
-                 "_lib_revisions", "_lib_assets", "_lib_quota")
-_WRITE_ORDER = ("_lib_assets", "_lib_revisions", "_lib_releases", "_lib_grants", "_lib_collections",
-                "_lib_installations", "_lib_search", "_lib_quota")
+
+def row_from_record(spec: TableSpec, rec: Tuple[Any, ...]) -> Dict[str, Any]:
+    names = (*spec.columns, "extra")
+    raw = dict(zip(names, rec))
+    extra = raw.pop("extra") or {}
+    if isinstance(extra, str):
+        extra = json.loads(extra)
+    row: Dict[str, Any] = {}
+    for col in spec.columns:
+        val = raw[col]
+        if col in spec.arrays and val is not None:
+            val = list(val)
+        if col in spec.jsonb and isinstance(val, str):
+            val = json.loads(val)
+        row[col] = val
+    row.update(extra)
+    return row
 
 
-def _q(schema: str, table: str) -> str:
-    return f'"{schema}"."{table}"'
+def upsert_row(conn: Any, schema: str, spec: TableSpec, row: Dict[str, Any], *, pk_override: Optional[str] = None) -> None:
+    from psycopg.types.json import Jsonb  # type: ignore[import]
+
+    data = {**row, spec.pk[0]: pk_override} if pk_override is not None else row
+    cols = list(spec.columns)
+    vals: List[Any] = []
+    for col in cols:
+        val = data.get(col)
+        if col in spec.ts:
+            val = parse_ts(val)
+        elif col in spec.date:
+            val = str(val)[:10] if val else None
+        elif col in spec.jsonb and val is not None:
+            val = Jsonb(val)
+        elif col in spec.arrays and val is None:
+            val = []
+        elif val is None and col.endswith("_count"):
+            val = 0
+        vals.append(val)
+    extra = {k: v for k, v in data.items() if k not in spec.columns}
+    ph = ["%s"] * len(cols)
+    names = list(cols)
+    if spec.table == "library_search_index":
+        stext = str(data.get("search_text") or "")
+        names.append("search_vector")
+        ph.append("to_tsvector('simple', %s)")
+        vals.append(stext)
+        extra["search_text"] = stext
+    names.append("extra")
+    ph.append("%s")
+    vals.append(Jsonb(extra))
+    updates = ", ".join(f"{n} = EXCLUDED.{n}" for n in names if n not in spec.pk)
+    conn.execute(
+        f"INSERT INTO {qtable(schema, spec.table)} ({', '.join(names)}) VALUES ({', '.join(ph)}) "
+        f"ON CONFLICT ({', '.join(spec.pk)}) DO UPDATE SET {updates}",
+        vals,
+    )
 
 
-def _canon(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+def insert_audit_row(conn: Any, schema: str, row: Dict[str, Any]) -> None:
+    from psycopg.types.json import Jsonb  # type: ignore[import]
+
+    vals = []
+    for col in AUDIT_COLUMNS:
+        val = row.get(col)
+        if col in ("created_at", "expires_at"):
+            val = parse_ts(val)
+        elif col == "summary_json":
+            val = Jsonb(val or {})
+        vals.append(val)
+    conn.execute(
+        f"INSERT INTO {qtable(schema, 'library_audit_events')} ({', '.join(AUDIT_COLUMNS)}) "
+        f"VALUES ({', '.join(['%s'] * len(AUDIT_COLUMNS))}) ON CONFLICT (audit_id) DO NOTHING",
+        vals,
+    )
 
 
-def _parse_ts(value: Any) -> Any:
-    if value is None or value == "":
+# ---------------------------------------------------------------------------
+# Single-key SQL idempotency receipts (shared Workspace + Library relation)
+# ---------------------------------------------------------------------------
+
+def _delete_unreferenced_payloads(conn: Any, schema: str) -> None:
+    tbl = qtable(schema, "trading_room_idempotency")
+    ptbl = qtable(schema, "trading_room_idempotency_payloads")
+    conn.execute(
+        f"DELETE FROM {ptbl} p WHERE NOT EXISTS (SELECT 1 FROM {tbl} r WHERE "
+        "(r.tenant_id, r.user_id, r.replay_payload_sha256, r.replay_payload_shape_id, "
+        "r.replay_payload_serializer_version) = "
+        "(p.tenant_id, p.user_id, p.payload_sha256, p.response_shape_id, p.serializer_version))"
+    )
+
+
+def load_receipt_payload(
+    conn: Any,
+    schema: str,
+    tenant_id: str,
+    user_id: str,
+    operation_id: str,
+    resource_scope_id: str,
+    idempotency_key: str,
+) -> Dict[str, Any]:
+    """Resolve one receipt's immutable exact response; integrity failure never triggers re-execution."""
+    tbl = qtable(schema, "trading_room_idempotency")
+    ptbl = qtable(schema, "trading_room_idempotency_payloads")
+    row = conn.execute(
+        f"SELECT p.payload, p.payload_sha256, p.payload_bytes "
+        f"FROM {tbl} r JOIN {ptbl} p ON "
+        "(p.tenant_id, p.user_id, p.payload_sha256, p.response_shape_id, p.serializer_version) = "
+        "(r.tenant_id, r.user_id, r.replay_payload_sha256, r.replay_payload_shape_id, "
+        "r.replay_payload_serializer_version) "
+        "WHERE r.tenant_id=%s AND r.user_id=%s AND r.operation_id=%s AND r.resource_scope_id=%s "
+        "AND r.idempotency_key=%s",
+        (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(
+            f"immutable replay payload missing for receipt {(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)!r}"
+        )
+    raw = bytes(row[0])
+    if hashlib.sha256(raw).hexdigest() != str(row[1]).strip() or len(raw) != int(row[2]):
+        raise RuntimeError(
+            f"immutable replay payload integrity failure for receipt {(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)!r}"
+        )
+    return json.loads(raw.decode("utf-8"))
+
+
+def get_receipt(
+    conn: Any,
+    schema: str,
+    tenant_id: str,
+    user_id: str,
+    ctx: Optional[IdempotencyContext],
+    now: str,
+) -> Optional[AtomicCommitResult]:
+    """Single-key SQL lookup in trading_room_idempotency; resolves >4 KiB immutable payload lazily."""
+    if ctx is None:
         return None
-    text = str(value)
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    dt = datetime.fromisoformat(text)
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
-def _search_text(row: Dict[str, Any]) -> str:
-    return str(row.get("search_text") or "")
-
-
-class LibraryRelationalCodec:
-    """Hydrate/persist the mixin's ``_lib_*`` state from the normalized tables, row-diff on write."""
-
-    def __init__(self, schema: str) -> None:
-        if not _SCHEMA_RE.fullmatch(schema):
-            raise ValueError(f"Invalid Postgres schema name: {schema!r}")
-        self.schema = schema
-        self._loaded: Dict[str, Dict[Tuple, str]] = {}
-        self._loaded_audit: set = set()
-        self._loaded_receipts: Dict[str, str] = {}
-
-    # ---- locking --------------------------------------------------------
-
-    def lock_tenant(self, conn: Any, tenant_id: Optional[str]) -> None:
-        """Serialize Library writers of one tenant (global when tenant is unknown, e.g. cleanup)."""
-        if tenant_id is None:
-            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("agora.library:*",))
-            return
-        conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext(%s))", ("agora.library:*",))
-        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"agora.library:t:{tenant_id}",))
-
-    # ---- load -----------------------------------------------------------
-
-    def load(self, conn: Any, store: Any, tenant_id: Optional[str], *, receipts_user: Optional[str] = None,
-             with_library: bool = True, with_receipts: bool = False) -> None:
-        self._loaded = {}
-        self._loaded_audit = set()
-        self._loaded_receipts = {}
-        if with_library:
-            for spec in LIBRARY_TABLES:
-                rows = self._select(conn, spec, tenant_id)
-                data: Dict[str, Dict[str, Any]] = {}
-                snap: Dict[Tuple, str] = {}
-                for row in rows:
-                    key = row[spec.pk[0]]
-                    if spec.key_outside_row:
-                        del row[spec.pk[0]]
-                    data[key] = row
-                    snap[(key,)] = _canon(row)
-                setattr(store, spec.attr, data)
-                self._loaded[spec.attr] = snap
-            audit = self._select_audit(conn, tenant_id)
-            store._lib_audit = audit
-            self._loaded_audit = {a["audit_id"] for a in audit}
-        if with_receipts:
-            self._load_receipts(conn, store, tenant_id)
-
-    def _where(self, spec_tenant_col: str, tenant_id: Optional[str], extra_or: str = "") -> Tuple[str, List[Any]]:
-        if tenant_id is None:
-            return "", []
-        return f" WHERE {spec_tenant_col} = %s{extra_or}", [tenant_id]
-
-    def _select(self, conn: Any, spec: TableSpec, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
-        sel = []
-        for c in spec.columns:
-            if c in spec.ts:
-                sel.append(f"to_char({c} AT TIME ZONE 'UTC', '{_TS_FMT}') AS {c}")
-            elif c in spec.date:
-                sel.append(f"to_char({c}, 'YYYY-MM-DD') AS {c}")
-            else:
-                sel.append(c)
-        sel.append("extra")
-        where, params = self._where(spec.tenant_col, tenant_id)
-        cur = conn.execute(f"SELECT {', '.join(sel)} FROM {_q(self.schema, spec.table)}{where}", params)
-        names = [d.name for d in cur.description]
-        out: List[Dict[str, Any]] = []
-        for rec in cur.fetchall():
-            raw = dict(zip(names, rec))
-            extra = raw.pop("extra") or {}
-            if isinstance(extra, str):
-                extra = json.loads(extra)
-            row: Dict[str, Any] = {}
-            for c in spec.columns:
-                v = raw[c]
-                if c in spec.arrays and v is not None:
-                    v = list(v)
-                if c in spec.jsonb and isinstance(v, str):
-                    v = json.loads(v)
-                row[c] = v
-            row.update(extra)
-            out.append(row)
-        return out
-
-    def _select_audit(self, conn: Any, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
-        sel = []
-        for c in AUDIT_COLUMNS:
-            sel.append(f"to_char({c} AT TIME ZONE 'UTC', '{_TS_FMT}') AS {c}" if c in ("created_at", "expires_at") else c)
-        where, params = self._where("tenant_id", tenant_id)
-        cur = conn.execute(
-            f"SELECT {', '.join(sel)} FROM {_q(self.schema, 'library_audit_events')}{where} ORDER BY created_at, audit_id",
-            params,
+    now_iso = norm_ts(now)
+    tbl = qtable(schema, "trading_room_idempotency")
+    row = conn.execute(
+        "SELECT request_sha256, state, response_status, response_etag, response_mode, response_body, "
+        f"to_char(expires_at AT TIME ZONE 'UTC', '{_TS_FMT}') "
+        f"FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
+        "AND resource_scope_id=%s AND idempotency_key=%s",
+        (tenant_id, user_id, ctx.operation_id, ctx.resource_scope_id, ctx.idempotency_key),
+    ).fetchone()
+    if row is None:
+        return None
+    req_sha, state, status, etag, mode, body, expires_at = row
+    if state == "completed" and str(expires_at or "") <= now_iso:
+        conn.execute(
+            f"DELETE FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
+            "AND resource_scope_id=%s AND idempotency_key=%s",
+            (tenant_id, user_id, ctx.operation_id, ctx.resource_scope_id, ctx.idempotency_key),
         )
-        names = [d.name for d in cur.description]
-        out = []
-        for rec in cur.fetchall():
-            row = dict(zip(names, rec))
-            if isinstance(row.get("summary_json"), str):
-                row["summary_json"] = json.loads(row["summary_json"])
-            out.append(row)
-        return out
-
-    # ---- receipts (shared Workspace + Library idempotency table) --------
-
-    def _load_receipts(self, conn: Any, store: Any, tenant_id: Optional[str]) -> None:
-        where, params = self._where("tenant_id", tenant_id)
-        cur = conn.execute(
-            "SELECT tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, request_sha256, "
-            "response_status, response_etag, response_body, response_mode, response_bytes, "
-            f"to_char(created_at AT TIME ZONE 'UTC', '{_TS_FMT}'), to_char(expires_at AT TIME ZONE 'UTC', '{_TS_FMT}') "
-            f"FROM {_q(self.schema, 'trading_room_idempotency')}{where}",
-            params,
+        _delete_unreferenced_payloads(conn, schema)
+        return None
+    if str(req_sha).strip() != ctx.request_sha256:
+        raise IdempotencyPayloadMismatchError(
+            operation_id=ctx.operation_id, idempotency_key=ctx.idempotency_key
         )
-        receipts: Dict[str, Dict[str, Any]] = {}
-        for (t, u, op, scope, key, sha, status, etag, body, mode, nbytes, created, expires) in cur.fetchall():
-            if isinstance(body, str):
-                body = json.loads(body)
-            if mode == "immutable_refs":
-                # Exact immutable payload is resolved lazily on replay; hydration never pulls up to 256 KiB per receipt.
-                body = {"__lazy_receipt_payload__": True, "payload_bytes": int(nbytes)}
-            receipts["|".join((t, u, op, scope, key))] = {
-                "request_sha256": sha.strip(), "state": "completed", "response_status": status,
-                "response_etag": etag, "response_body": body, "created_at": created, "expires_at": expires,
+    if mode == "immutable_refs":
+        body = load_receipt_payload(
+            conn, schema, tenant_id, user_id, ctx.operation_id, ctx.resource_scope_id, ctx.idempotency_key
+        )
+    elif isinstance(body, str):
+        body = json.loads(body)
+    return AtomicCommitResult(
+        replayed=True,
+        status_code=int(status),
+        etag=etag,
+        response_body=body,
+    )
+
+
+def save_receipt(
+    conn: Any,
+    schema: str,
+    tenant_id: str,
+    user_id: str,
+    ctx: Optional[IdempotencyContext],
+    *,
+    status: int,
+    etag: Optional[str],
+    body: Dict[str, Any],
+    now: str,
+    created_at: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    check_quota: bool = True,
+) -> None:
+    """Persist one completed receipt row (and optional <=256 KiB immutable payload) inside the caller's TX."""
+    if ctx is None:
+        return
+    from psycopg.types.json import Jsonb  # type: ignore[import]
+
+    now_iso = norm_ts(now)
+    tbl = qtable(schema, "trading_room_idempotency")
+    ptbl = qtable(schema, "trading_room_idempotency_payloads")
+    if check_quota:
+        purge_expired_receipts(conn, schema, now_iso, tenant_id=tenant_id, user_id=user_id)
+        retained = count_user_receipts(conn, schema, tenant_id, user_id)
+        if retained >= B.IDEMPOTENCY_MAX_RETAINED_PER_USER:
+            raise quota_error("library_quota_reached", "Idempotency receipt quota reached")
+    raw = canon_json(body).encode("utf-8")
+    if len(raw) > B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES:
+        raise LibraryError(
+            413, "REQUEST_TOO_LARGE", "idempotency_response_too_large",
+            f"Response exceeds the {B.IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES}-byte immutable replay payload cap",
+        )
+    body_sha = hashlib.sha256(raw).hexdigest()
+    inline = len(raw) <= INLINE_RECEIPT_BODY_BYTES
+    c_at = parse_ts(created_at or now_iso)
+    e_at = parse_ts(expires_at) if expires_at else (parse_ts(now_iso) + timedelta(seconds=B.IDEMPOTENCY_TTL_SECONDS))
+    common = (
+        tenant_id, user_id, ctx.operation_id, ctx.resource_scope_id, ctx.idempotency_key,
+        ctx.request_sha256, int(status), etag,
+    )
+    conn.execute(
+        f"DELETE FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
+        "AND resource_scope_id=%s AND idempotency_key=%s",
+        (tenant_id, user_id, ctx.operation_id, ctx.resource_scope_id, ctx.idempotency_key),
+    )
+    if inline:
+        conn.execute(
+            f"INSERT INTO {tbl} (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, "
+            "request_sha256, state, response_status, response_etag, response_mode, response_body, "
+            "response_sha256, response_bytes, response_shape_id, serializer_version, receipt_bytes, "
+            "created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,'inline',%s,%s,%s,"
+            "'inline.v1','json.v1',%s,%s,%s)",
+            (*common, Jsonb(body), body_sha, len(raw), min(4096, len(raw) + 256), c_at, e_at),
+        )
+    else:
+        conn.execute(
+            f"INSERT INTO {ptbl} (tenant_id, user_id, payload_sha256, response_shape_id, "
+            "serializer_version, payload, payload_bytes) VALUES (%s,%s,%s,%s,%s,%s,%s) "
+            "ON CONFLICT DO NOTHING",
+            (tenant_id, user_id, body_sha, RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, raw, len(raw)),
+        )
+        descriptor = {
+            "descriptor_version": "agora.idempotency-replay.v1",
+            "response_shape_id": RECEIPT_SHAPE_ID,
+            "serializer_version": RECEIPT_SERIALIZER,
+            "body_sha256": body_sha,
+            "body_bytes": len(raw),
+            "refs": [{"kind": "receipt_payload", "sha256": body_sha, "payload_bytes": len(raw)}],
+        }
+        conn.execute(
+            f"INSERT INTO {tbl} (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, "
+            "request_sha256, state, response_status, response_etag, response_mode, replay_descriptor, "
+            "response_sha256, response_bytes, response_shape_id, serializer_version, "
+            "replay_payload_sha256, replay_payload_shape_id, replay_payload_serializer_version, "
+            "receipt_bytes, created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,"
+            "'immutable_refs',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (*common, Jsonb(descriptor), body_sha, len(raw), RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, body_sha,
+             RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, min(4096, len(canon_json(descriptor)) + 256), c_at, e_at),
+        )
+
+
+def count_user_receipts(conn: Any, schema: str, tenant_id: str, user_id: str) -> int:
+    tbl = qtable(schema, "trading_room_idempotency")
+    row = conn.execute(
+        f"SELECT count(*) FROM {tbl} WHERE tenant_id=%s AND user_id=%s",
+        (tenant_id, user_id),
+    ).fetchone()
+    return int(row[0] if row else 0)
+
+
+def purge_expired_receipts(
+    conn: Any,
+    schema: str,
+    now: str,
+    *,
+    tenant_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> int:
+    tbl = qtable(schema, "trading_room_idempotency")
+    clauses = ["state = 'completed'", "expires_at <= %s"]
+    params: List[Any] = [parse_ts(now)]
+    if tenant_id is not None:
+        clauses.append("tenant_id = %s")
+        params.append(tenant_id)
+    if user_id is not None:
+        clauses.append("user_id = %s")
+        params.append(user_id)
+    cur = conn.execute(f"DELETE FROM {tbl} WHERE {' AND '.join(clauses)}", params)
+    removed = int(cur.rowcount or 0)
+    if removed > 0:
+        _delete_unreferenced_payloads(conn, schema)
+    return removed
+
+
+def user_receipt_bytes(conn: Any, schema: str, tenant_id: str, user_id: str) -> int:
+    tbl = qtable(schema, "trading_room_idempotency")
+    ptbl = qtable(schema, "trading_room_idempotency_payloads")
+    r_bytes = int(
+        conn.execute(
+            f"SELECT COALESCE(SUM(receipt_bytes), 0) FROM {tbl} WHERE tenant_id=%s AND user_id=%s",
+            (tenant_id, user_id),
+        ).fetchone()[0]
+    )
+    p_bytes = int(
+        conn.execute(
+            f"SELECT COALESCE(SUM(payload_bytes), 0) FROM {ptbl} WHERE tenant_id=%s AND user_id=%s",
+            (tenant_id, user_id),
+        ).fetchone()[0]
+    )
+    return r_bytes + p_bytes
+
+
+def tenant_receipt_bytes(conn: Any, schema: str, tenant_id: str) -> int:
+    tbl = qtable(schema, "trading_room_idempotency")
+    ptbl = qtable(schema, "trading_room_idempotency_payloads")
+    r_bytes = int(
+        conn.execute(
+            f"SELECT COALESCE(SUM(receipt_bytes), 0) FROM {tbl} WHERE tenant_id=%s",
+            (tenant_id,),
+        ).fetchone()[0]
+    )
+    p_bytes = int(
+        conn.execute(
+            f"SELECT COALESCE(SUM(payload_bytes), 0) FROM {ptbl} WHERE tenant_id=%s",
+            (tenant_id,),
+        ).fetchone()[0]
+    )
+    return r_bytes + p_bytes
+
+
+# ---------------------------------------------------------------------------
+# One-time restartable legacy backfill (library-v1 JSONB -> normalized SQL)
+# ---------------------------------------------------------------------------
+
+_BACKFILL_TABLE_MAP: Tuple[Tuple[str, str], ...] = (
+    ("_lib_assets", "library_assets"),
+    ("_lib_revisions", "library_asset_revisions"),
+    ("_lib_releases", "library_releases"),
+    ("_lib_grants", "library_access_grants"),
+    ("_lib_collections", "library_collections"),
+    ("_lib_installations", "library_installations"),
+    ("_lib_search", "library_search_index"),
+    ("_lib_quota", "library_quota_usage"),
+)
+
+
+def backfill_legacy_jsonb(
+    conn: Any,
+    schema: str,
+    ws_payload: Dict[str, Any],
+    lib_payload: Dict[str, Any],
+    *,
+    build_preview_record: Any,
+) -> Dict[str, Any]:
+    """Direct SQL cutover of retired ``library-v1`` + legacy receipts without hydrating ``_lib_*`` dicts."""
+    validate_schema(schema)
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("agora.library:*",))
+    for attr, table_name in _BACKFILL_TABLE_MAP:
+        legacy_rows = lib_payload.get(attr) or {}
+        if not legacy_rows:
+            continue
+        spec = TABLE_SPECS[table_name]
+        for key, row in legacy_rows.items():
+            upsert_row(conn, schema, spec, row, pk_override=key if spec.key_outside_row else None)
+    for audit_row in lib_payload.get("_lib_audit") or []:
+        insert_audit_row(conn, schema, audit_row)
+
+    # Backfill both legacy receipt sets into shared trading_room_idempotency; fail closed on conflict.
+    tbl = qtable(schema, "trading_room_idempotency")
+    seen_incoming: Dict[str, Dict[str, Any]] = {}
+    for incoming in (lib_payload.get("_lib_receipts") or {}, ws_payload.get("_idempotency_receipts") or {}):
+        for rkey, rval in incoming.items():
+            prev = seen_incoming.get(rkey)
+            if prev is not None and canon_json(prev) != canon_json(rval):
+                raise RuntimeError(f"legacy receipt backfill conflict for {rkey!r}; refusing to overwrite")
+            seen_incoming[rkey] = rval
+
+    for rkey, rval in seen_incoming.items():
+        t, u, op, scope, idem = rkey.split("|", 4)
+        existing = conn.execute(
+            "SELECT request_sha256, response_status, response_etag, response_mode, response_body, "
+            f"to_char(created_at AT TIME ZONE 'UTC', '{_TS_FMT}'), "
+            f"to_char(expires_at AT TIME ZONE 'UTC', '{_TS_FMT}') "
+            f"FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
+            "AND resource_scope_id=%s AND idempotency_key=%s",
+            (t, u, op, scope, idem),
+        ).fetchone()
+        if existing is not None:
+            ex_sha, ex_status, ex_etag, ex_mode, ex_body, ex_created, ex_expires = existing
+            if ex_mode == "immutable_refs":
+                ex_body = load_receipt_payload(conn, schema, t, u, op, scope, idem)
+            elif isinstance(ex_body, str):
+                ex_body = json.loads(ex_body)
+            ex_dict = {
+                "request_sha256": str(ex_sha).strip(),
+                "state": "completed",
+                "response_status": int(ex_status),
+                "response_etag": ex_etag,
+                "response_body": ex_body,
+                "created_at": ex_created,
+                "expires_at": ex_expires,
             }
-        store._idempotency_receipts = receipts
-        store._lib_receipts = copy.deepcopy(receipts)
-        self._loaded_receipts = {k: _canon(v) for k, v in receipts.items()}
+            if canon_json(ex_dict) != canon_json(rval):
+                raise RuntimeError(f"legacy receipt backfill conflict for {rkey!r}; refusing to overwrite")
+            continue
+        ctx = IdempotencyContext(op, scope, idem, str(rval["request_sha256"]))
+        save_receipt(
+            conn, schema, t, u, ctx,
+            status=int(rval["response_status"]),
+            etag=rval.get("response_etag"),
+            body=rval["response_body"],
+            now=str(rval.get("created_at") or "2026-01-01T00:00:00Z"),
+            created_at=rval.get("created_at"),
+            expires_at=rval.get("expires_at"),
+            check_quota=False,
+        )
 
-    def load_receipt_payload(self, conn: Any, receipt_key: str) -> Dict[str, Any]:
-        """Resolve one receipt's immutable exact response; integrity failure is never a reason to re-execute."""
-        t, u, op, scope, idem = receipt_key.split("|", 4)
-        row = conn.execute(
-            "SELECT p.payload, p.payload_sha256, p.payload_bytes "
-            f"FROM {_q(self.schema, 'trading_room_idempotency')} r JOIN "
-            f"{_q(self.schema, 'trading_room_idempotency_payloads')} p ON "
-            "(p.tenant_id, p.user_id, p.payload_sha256, p.response_shape_id, p.serializer_version) = "
-            "(r.tenant_id, r.user_id, r.replay_payload_sha256, r.replay_payload_shape_id, "
-            "r.replay_payload_serializer_version) "
-            "WHERE r.tenant_id=%s AND r.user_id=%s AND r.operation_id=%s AND r.resource_scope_id=%s "
-            "AND r.idempotency_key=%s", (t, u, op, scope, idem)).fetchone()
-        if row is None:
-            raise RuntimeError(f"immutable replay payload missing for receipt {receipt_key!r}")
-        raw = bytes(row[0])
-        if hashlib.sha256(raw).hexdigest() != str(row[1]).strip() or len(raw) != int(row[2]):
-            raise RuntimeError(f"immutable replay payload integrity failure for receipt {receipt_key!r}")
-        return json.loads(raw.decode("utf-8"))
-
-    def _save_receipts(self, conn: Any, store: Any) -> None:
-        from psycopg.types.json import Jsonb  # type: ignore[import]
-
-        after: Dict[str, Dict[str, Any]] = {}
-        for key in set(store._lib_receipts) | set(store._idempotency_receipts):
-            a = store._lib_receipts.get(key)
-            b = store._idempotency_receipts.get(key)
-            base = self._loaded_receipts.get(key)
-            # The two tables mirror each other; whichever differs from the loaded snapshot is the fresh write.
-            if a is not None and (b is None or _canon(a) != base):
-                after[key] = a
-            else:
-                after[key] = b
-        new_keys = {k for k in after if self._loaded_receipts.get(k) != _canon(after[k])}
-        gone = set(self._loaded_receipts) - set(after)
-        tbl = _q(self.schema, "trading_room_idempotency")
-        ptbl = _q(self.schema, "trading_room_idempotency_payloads")
-        for key in gone:
-            t, u, op, scope, idem = key.split("|", 4)
-            conn.execute(
-                f"DELETE FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
-                "AND resource_scope_id=%s AND idempotency_key=%s", (t, u, op, scope, idem))
-        if gone:
-            # unreferenced immutable payloads go after their last receipt (bounded cleanup, never orphaned)
-            conn.execute(
-                f"DELETE FROM {ptbl} p WHERE NOT EXISTS (SELECT 1 FROM {tbl} r WHERE "
-                "(r.tenant_id, r.user_id, r.replay_payload_sha256, r.replay_payload_shape_id, "
-                "r.replay_payload_serializer_version) = "
-                "(p.tenant_id, p.user_id, p.payload_sha256, p.response_shape_id, p.serializer_version))")
-        for key in sorted(new_keys):
-            t, u, op, scope, idem = key.split("|", 4)
-            r = after[key]
-            body = r["response_body"]
-            if isinstance(body, dict) and body.get("__lazy_receipt_payload__"):
-                continue  # untouched immutable receipt re-saved verbatim is never rewritten
-            raw = _canon(body).encode("utf-8")
-            body_sha = hashlib.sha256(raw).hexdigest()
-            inline = len(raw) <= INLINE_RECEIPT_BODY_BYTES
-            common = (t, u, op, scope, idem, r["request_sha256"], r["response_status"], r.get("response_etag"))
-            conn.execute(
-                f"DELETE FROM {tbl} WHERE tenant_id=%s AND user_id=%s AND operation_id=%s "
-                "AND resource_scope_id=%s AND idempotency_key=%s", (t, u, op, scope, idem))
-            if inline:
-                conn.execute(
-                    f"INSERT INTO {tbl} (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, "
-                    "request_sha256, state, response_status, response_etag, response_mode, response_body, "
-                    "response_sha256, response_bytes, response_shape_id, serializer_version, receipt_bytes, "
-                    "created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,'inline',%s,%s,%s,"
-                    "'inline.v1','json.v1',%s,%s,%s) " + _RECEIPT_UPSERT,
-                    (*common, Jsonb(body), body_sha, len(raw), min(4096, len(raw) + 256),
-                     _parse_ts(r["created_at"]), _parse_ts(r["expires_at"])))
-            else:
-                # Exact immutable payload artifact (<= 256 KiB, same UoW). No truncation stub.
-                conn.execute(
-                    f"INSERT INTO {ptbl} (tenant_id, user_id, payload_sha256, response_shape_id, "
-                    "serializer_version, payload, payload_bytes) VALUES (%s,%s,%s,%s,%s,%s,%s) "
-                    "ON CONFLICT DO NOTHING", (t, u, body_sha, RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, raw, len(raw)))
-                descriptor = {
-                    "descriptor_version": "agora.idempotency-replay.v1", "response_shape_id": "inline.v1",
-                    "serializer_version": "json.v1", "body_sha256": body_sha, "body_bytes": len(raw),
-                    "refs": [{"kind": "receipt_payload", "sha256": body_sha, "payload_bytes": len(raw)}],
-                }
-                conn.execute(
-                    f"INSERT INTO {tbl} (tenant_id, user_id, operation_id, resource_scope_id, idempotency_key, "
-                    "request_sha256, state, response_status, response_etag, response_mode, replay_descriptor, "
-                    "response_sha256, response_bytes, response_shape_id, serializer_version, "
-                    "replay_payload_sha256, replay_payload_shape_id, replay_payload_serializer_version, "
-                    "receipt_bytes, created_at, expires_at) VALUES (%s,%s,%s,%s,%s,%s,'completed',%s,%s,"
-                    "'immutable_refs',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                    + _RECEIPT_UPSERT_REFS,
-                    (*common, Jsonb(descriptor), body_sha, len(raw), RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER, body_sha,
-                     RECEIPT_SHAPE_ID, RECEIPT_SERIALIZER,
-                     min(4096, len(_canon(descriptor)) + 256), _parse_ts(r["created_at"]),
-                     _parse_ts(r["expires_at"])))
-
-    # ---- save -----------------------------------------------------------
-
-    def _params(self, spec: TableSpec, row: Dict[str, Any], key: str) -> Tuple[List[Any], Dict[str, Any]]:
-        from psycopg.types.json import Jsonb  # type: ignore[import]
-
-        if spec.key_outside_row:
-            row = {**row, spec.pk[0]: key}
-        vals: List[Any] = []
-        for c in spec.columns:
-            v = row.get(c)
-            if c in spec.ts:
-                v = _parse_ts(v)
-            elif c in spec.date:
-                v = str(v)[:10] if v else None
-            elif c in spec.jsonb and v is not None:
-                v = Jsonb(v)
-            elif c in spec.arrays and v is None:
-                v = []
-            elif v is None and c.endswith("_count"):
-                v = 0
-            vals.append(v)
-        extra = {k: v for k, v in row.items() if k not in spec.columns}
-        return vals, extra
-
-    def save(self, conn: Any, store: Any, *, with_library: bool = True, with_receipts: bool = False) -> None:
-        from psycopg.types.json import Jsonb  # type: ignore[import]
-
-        if with_library:
-            order_del = [_SPEC_BY_ATTR[a] for a in _DELETE_ORDER]
-            order_wr = [_SPEC_BY_ATTR[a] for a in _WRITE_ORDER]
-            current: Dict[str, Dict[str, Dict[str, Any]]] = {s.attr: getattr(store, s.attr) for s in LIBRARY_TABLES}
-            for spec in order_del:
-                snap = self._loaded.get(spec.attr, {})
-                gone = [k for (k,) in snap if k not in current[spec.attr]]
-                for key in gone:
-                    where = " AND ".join(f"{c} = %s" for c in spec.pk)
-                    conn.execute(f"DELETE FROM {_q(self.schema, spec.table)} WHERE {where}", (key,))
-            for spec in order_wr:
-                snap = self._loaded.get(spec.attr, {})
-                cols = list(spec.columns)
-                for key, row in current[spec.attr].items():
-                    if snap.get((key,)) == _canon(row):
-                        continue
-                    vals, extra = self._params(spec, row, key)
-                    ph = ["%s"] * len(cols)
-                    names = list(cols)
-                    if spec.attr == "_lib_search":
-                        names.append("search_vector")
-                        ph.append("to_tsvector('simple', %s)")
-                        vals.append(_search_text(row))
-                        extra["search_text"] = _search_text(row)
-                    names.append("extra")
-                    ph.append("%s")
-                    vals.append(Jsonb(extra))
-                    updates = ", ".join(f"{n} = EXCLUDED.{n}" for n in names if n not in spec.pk)
-                    conn.execute(
-                        f"INSERT INTO {_q(self.schema, spec.table)} ({', '.join(names)}) VALUES ({', '.join(ph)}) "
-                        f"ON CONFLICT ({', '.join(spec.pk)}) DO UPDATE SET {updates}", vals)
-            self._save_audit(conn, store)
-        if with_receipts:
-            self._save_receipts(conn, store)
-
-    def _save_audit(self, conn: Any, store: Any) -> None:
-        from psycopg.types.json import Jsonb  # type: ignore[import]
-
-        tbl = _q(self.schema, "library_audit_events")
-        current = {a["audit_id"]: a for a in store._lib_audit}
-        for gone in self._loaded_audit - set(current):
-            conn.execute(f"DELETE FROM {tbl} WHERE audit_id = %s", (gone,))
-        for aid, row in current.items():
-            if aid in self._loaded_audit:
-                continue
-            vals = []
-            for c in AUDIT_COLUMNS:
-                v = row.get(c)
-                if c in ("created_at", "expires_at"):
-                    v = _parse_ts(v)
-                elif c == "summary_json":
-                    v = Jsonb(v or {})
-                vals.append(v)
-            conn.execute(
-                f"INSERT INTO {tbl} ({', '.join(AUDIT_COLUMNS)}) VALUES ({', '.join(['%s'] * len(AUDIT_COLUMNS))})",
-                vals)
+    # Convert legacy _lib_previews into canonical Workspace proposals in ws_payload["_workspace_proposals"].
+    proposals = dict(ws_payload.get("_workspace_proposals") or {})
+    workspaces = ws_payload.get("_workspaces") or {}
+    for row in (lib_payload.get("_lib_previews") or {}).values():
+        pid = row["preview_id"]
+        ws_rec = workspaces.get(row.get("workspace_id") or "")
+        ws = (ws_rec or {}).get("workspace") if isinstance(ws_rec, dict) else None
+        proposals[pid] = build_preview_record(pid, row, workspace=ws)
+    out = dict(ws_payload)
+    out["_workspace_proposals"] = proposals
+    out.pop("_idempotency_receipts", None)
+    return out
