@@ -413,7 +413,7 @@ def test_app_factory_defaults_are_real_governed_fail_closed_callbacks():
 
 
 def test_default_rule_lookup_maps_registry_alpha_template_entry():
-    from .factor_owner_wiring import make_default_factor_rule_lookup as mk
+    from ...core.app_factory import make_default_factor_rule_lookup as mk
     entry = {"registry_id": "r1", "version": "1.0.0",
              "metadata": {"alpha_template": {"expression": {"op": "x"}, "parameters": {"n": 3}}}}
     look = mk(lambda rid, tid: entry if rid == "r1" else {})
@@ -423,7 +423,7 @@ def test_default_rule_lookup_maps_registry_alpha_template_entry():
 
 
 def test_default_dataset_reader_never_synthesises_from_bare_closes():
-    from .factor_owner_wiring import make_default_factor_dataset_reader as mk
+    from ...core.app_factory import make_default_factor_dataset_reader as mk
     r = mk(lambda path: {"symbol": "2330", "closes": [1.0, 2.0, 3.0]})
     assert r(tenant_id="t", user_id="u", dataset_ref="d", instrument="2330", frequency="1d") is None
     full = {"timestamps": ["2026-11-02T00:00:00Z"], "inputs": {"close": [1.0]},

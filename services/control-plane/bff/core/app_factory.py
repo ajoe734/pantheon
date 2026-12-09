@@ -1680,11 +1680,6 @@ def mount_bff_routers(
             val = getattr(main_mod, name, None)
         return val if callable(val) else None
 
-    from ..agora.trading_data.factor_owner_wiring import (
-        make_default_factor_dataset_reader,
-        make_default_factor_entitlement,
-        make_default_factor_rule_lookup,
-    )
     _default_ent_check, _default_ent_scope = make_default_factor_entitlement()
     # Explicit injection (tests/overrides) wins; otherwise real governed owner callbacks
     # that fail closed. No synthetic fallback anywhere.
@@ -2018,3 +2013,103 @@ def assert_main_reexport_parity(
     assert found, (
         f"Symbol {symbol_name!r} not found as re-export from {expected_module!r} in main.py AST"
     )
+
+
+# ---- Default governed Factor owner callbacks (fail-closed, no synthetic fallback) ----
+# rule lookup -> Registry owner /api/registry/entries/{id} (alpha_template metadata) as the caller;
+# entitlement -> governed factor_rule feature catalogue; dataset reader -> source-ingest owner
+# snapshots/latest, returned only when the payload carries a complete dated PIT dataset.
+from typing import Any as _Any, Callable as _Callable, Dict as _Dict, Optional as _Optional
+from urllib.parse import urlencode as _urlencode
+
+
+def _owner_reads() -> _Any:
+    from . import owner_reads
+    return owner_reads
+
+
+def make_default_factor_rule_lookup(
+    read_entry: _Optional[_Callable[[str, str], _Any]] = None,
+) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+    def lookup(*, tenant_id: str, user_id: str, rule_ref: str) -> _Optional[_Dict[str, _Any]]:
+        if not tenant_id or not user_id or not rule_ref:
+            return None
+        reader = read_entry or _owner_reads().read_registry_entry
+        entry = reader(rule_ref, tenant_id)
+        if not isinstance(entry, dict) or not entry:
+            return None
+        tpl = (entry.get("metadata") or {}).get("alpha_template")
+        if not isinstance(tpl, dict) or "expression" not in tpl:
+            return None
+        version = entry.get("version")
+        if not isinstance(version, str) or not version.strip():
+            return None
+        return {
+            "rule_version": version,
+            "expression": tpl["expression"],
+            "parameters": dict(tpl.get("parameters") or {}),
+        }
+
+    return lookup
+
+
+def make_default_factor_entitlement(
+    governed_datasets: _Optional[_Callable[[], _Any]] = None,
+) -> tuple[_Callable[..., _Any], _Callable[..., _Any]]:
+    def _datasets() -> frozenset:
+        if governed_datasets is not None:
+            return frozenset(governed_datasets())
+        from services.registry import factor_rule as fr
+        return frozenset(d.dataset for d in fr.list_feature_definitions())
+
+    def check(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
+        if not tenant_id or not user_id or dataset_ref not in _datasets():
+            return False
+        return {"entitled": True, "scope": "governed_feature_catalogue:v1"}
+
+    def scope(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
+        import hashlib
+        fields = sorted(
+            f"{d.dataset}.{d.field}:{d.min_availability_lag}"
+            for d in __import__("services.registry.factor_rule", fromlist=["x"]).list_feature_definitions()
+            if d.dataset == dataset_ref
+        ) if governed_datasets is None else []
+        return {"catalogue_digest": hashlib.sha256("|".join(fields).encode()).hexdigest()}
+
+    return check, scope
+
+
+_REQUIRED_KEYS = ("timestamps", "inputs", "dataset_version", "unit", "adjustment")
+
+
+def make_default_factor_dataset_reader(
+    fetch_json: _Optional[_Callable[[str], _Any]] = None,
+) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+    def reader(*, tenant_id: str, user_id: str, dataset_ref: str, instrument: str,
+               frequency: str, limit: int = 504, **_kw: _Any) -> _Optional[_Dict[str, _Any]]:
+        if not tenant_id or not user_id or not instrument:
+            return None
+        if fetch_json is not None:
+            fetch = fetch_json
+        else:
+            orr = _owner_reads()
+            auth = orr.authorization.get()
+            if not auth:
+                return None
+            base = orr.get_base_url("PANTHEON_SOURCE_INGEST_API_URL", "PANTHEON_SOURCE_INGEST_URL")
+            token = auth.removeprefix("Bearer ")
+
+            def fetch(path: str) -> _Any:
+                return orr.http_request_json(base + path, auth_token=token, tenant_id=tenant_id)
+
+        qs = _urlencode({"symbol": instrument, "frequency": frequency,
+                        "min_closes": max(1, min(int(limit), 504))})
+        body = fetch(f"/api/source-ingest/snapshots/latest?{qs}")
+        # Only an owner payload that already carries a complete dated PIT dataset is usable;
+        # bare closes (no per-bar timestamps/PIT policy) are never reconstructed or guessed.
+        ds = body.get("factor_dataset") if isinstance(body, dict) else None
+        if not isinstance(ds, dict) or any(not ds.get(k) for k in _REQUIRED_KEYS):
+            return None
+        return ds
+
+    return reader
