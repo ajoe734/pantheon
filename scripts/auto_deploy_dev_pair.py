@@ -24,8 +24,10 @@ DEPLOY = "nonprod-deploy.yml"
 DEPLOY_WORKFLOW_PATH = ".github/workflows/nonprod-deploy.yml"
 COMPENSATE_SCRIPT_PATH = "scripts/compensate_cross_repo_release.sh"
 LEASE_CONTROLLER_CHECKOUT_STEP = "Checkout pinned lease controller"
+WORKFLOW_LEASE_CONTROLLER_ENV = "DEV_LEASE_CONTROLLER_SHA"
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _YAML_BLOCK_SCALAR = re.compile(r":\s*[|>][+-]?\d*(?:\s+#.*)?$")
+_WORKFLOW_ENV_EXPR = re.compile(r"^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 _COMPENSATE_PIN = re.compile(r"^\s*(?:export\s+)?PINNED_LEASE_CONTROLLER_SHA\s*=\s*(.+?)\s*$")
 # Frontend only (DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130): a frontend commit also needs its
 # newest dev push run of this workflow to be completed/success, read as GitHub reports it (the
@@ -787,11 +789,70 @@ def _unquote_scalar(raw):
     return text
 
 
-def parse_workflow_lease_controller_pins(text):
-    """Extract every 40-hex `with.ref` from every `Checkout pinned lease controller` step.
-    Raises ValueError if none are found or any matching step lacks a single valid 40-hex ref."""
+def parse_workflow_top_level_env(text):
+    """Extract top-level `env:` key/value mappings from a GitHub Actions workflow using stdlib only.
+    Raises ValueError if the top-level `env:` section defines duplicate keys or invalid quotes."""
     if not isinstance(text, str) or not text:
         raise ValueError("workflow content is empty")
+    lines = text.splitlines()
+    env = {}
+    i = 0
+    block_indent = None
+    in_env = False
+    env_item_indent = None
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if block_indent is not None:
+            if stripped and indent <= block_indent:
+                block_indent = None
+            else:
+                i += 1
+                continue
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if in_env:
+            if indent == 0:
+                in_env = False
+                env_item_indent = None
+            else:
+                if env_item_indent is None:
+                    env_item_indent = indent
+                if indent == env_item_indent:
+                    kv = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$", line)
+                    if kv:
+                        key, raw_val = kv.group(1), kv.group(2)
+                        if key in env:
+                            raise ValueError(f"duplicate top-level env key {key!r}")
+                        env[key] = _unquote_scalar(raw_val)
+                if _YAML_BLOCK_SCALAR.search(line):
+                    block_indent = indent
+                i += 1
+                continue
+        if indent == 0 and re.match(r"^env:\s*(?:#.*)?$", line):
+            in_env = True
+            env_item_indent = None
+            i += 1
+            continue
+        if _YAML_BLOCK_SCALAR.search(line):
+            block_indent = indent
+        i += 1
+    return env
+
+
+def parse_workflow_lease_controller_pins(text):
+    """Extract every resolved 40-hex `with.ref` from every `Checkout pinned lease controller` step.
+    Resolves `${{ env.DEV_LEASE_CONTROLLER_SHA }}` against the workflow's single top-level `env:`
+    definition (and still accepts literal 40-hex refs for legacy workflows). Raises ValueError if
+    none are found, the top-level pin is invalid, or any matching step lacks a single valid 40-hex ref."""
+    top_env = parse_workflow_top_level_env(text)
+    single_pin = top_env.get(WORKFLOW_LEASE_CONTROLLER_ENV)
+    if single_pin is not None and not _SHA40.match(single_pin):
+        raise ValueError(
+            f"workflow top-level env {WORKFLOW_LEASE_CONTROLLER_ENV} is not a 40-hex SHA: {single_pin!r}"
+        )
     lines = text.splitlines()
     pins = []
     i = 0
@@ -836,7 +897,18 @@ def parse_workflow_lease_controller_pins(text):
                         else:
                             ref_match = re.match(r"^\s*ref:\s*(.*)$", sub)
                             if ref_match:
-                                step_refs.append(_unquote_scalar(ref_match.group(1)))
+                                raw_ref = _unquote_scalar(ref_match.group(1))
+                                expr_match = _WORKFLOW_ENV_EXPR.match(raw_ref)
+                                if expr_match:
+                                    env_key = expr_match.group(1)
+                                    if env_key != WORKFLOW_LEASE_CONTROLLER_ENV or single_pin is None:
+                                        raise ValueError(
+                                            f"{LEASE_CONTROLLER_CHECKOUT_STEP!r} step references "
+                                            f"unresolved env {env_key!r}"
+                                        )
+                                    step_refs.append(single_pin)
+                                else:
+                                    step_refs.append(raw_ref)
                     if not in_with and re.match(r"^\s*with:\s*(?:#.*)?$", sub):
                         in_with = True
                         with_indent = sub_indent
@@ -856,8 +928,9 @@ def parse_workflow_lease_controller_pins(text):
 
 
 def parse_compensate_lease_controller_pin(text):
-    """Extract the single 40-hex PINNED_LEASE_CONTROLLER_SHA assignment from
-    scripts/compensate_cross_repo_release.sh. Raises ValueError if missing, duplicated,
+    """Extract the optional legacy 40-hex PINNED_LEASE_CONTROLLER_SHA assignment from
+    scripts/compensate_cross_repo_release.sh. Returns None when the payload carries no own
+    pin (modern single-source workflow-supplied pin). Raises ValueError if empty, duplicated,
     or not a 40-hex SHA."""
     if not isinstance(text, str) or not text:
         raise ValueError("compensate script content is empty")
@@ -869,6 +942,8 @@ def parse_compensate_lease_controller_pin(text):
         match = _COMPENSATE_PIN.match(line)
         if match:
             found.append(_unquote_scalar(match.group(1)))
+    if not found:
+        return None
     if len(found) != 1 or not _SHA40.match(found[0]):
         raise ValueError(f"invalid PINNED_LEASE_CONTROLLER_SHA assignment(s): {found!r}")
     return found[0]
@@ -894,11 +969,12 @@ def _read_repo_file(client, path, ref):
 
 
 def lease_controller_pin_hold(backend, candidate_sha, dev_tip_sha):
-    """None when every Checkout pinned lease controller ref in nonprod-deploy.yml at
-    dev_tip_sha and PINNED_LEASE_CONTROLLER_SHA in compensate_cross_repo_release.sh at
-    both candidate_sha and dev_tip_sha agree on the same 40-hex SHA; else the hold
-    record (fail closed on mismatch, disagreeing workflow refs, or unreadable pin).
-    Makes at most three GitHub contents reads (two when candidate_sha == dev_tip_sha)."""
+    """None when the workflow's Checkout pinned lease controller steps resolve to one 40-hex
+    SHA and the candidate payload either carries no own PINNED_LEASE_CONTROLLER_SHA (modern
+    single-source payload) or carries the same legacy pin; else the hold record (fail closed on
+    legacy mismatch, disagreeing workflow refs, or unreadable/malformed pin).
+    Makes two GitHub contents reads per dispatch tick (workflow at dev_tip_sha and compensate
+    script at candidate_sha)."""
     errors = []
     workflow_pins = []
     workflow_pin = None
@@ -918,44 +994,32 @@ def lease_controller_pin_hold(backend, candidate_sha, dev_tip_sha):
         errors.append(f"workflow pin unreadable at {dev_tip_sha}: {exc}")
 
     candidate_pin = None
+    candidate_pin_unreadable = False
     try:
         candidate_pin = parse_compensate_lease_controller_pin(
             _read_repo_file(backend, COMPENSATE_SCRIPT_PATH, candidate_sha)
         )
     except Exception as exc:
+        candidate_pin_unreadable = True
         errors.append(f"candidate compensate pin unreadable at {candidate_sha}: {exc}")
 
-    if dev_tip_sha == candidate_sha:
-        dev_tip_compensate_pin = candidate_pin
-    else:
-        dev_tip_compensate_pin = None
-        try:
-            dev_tip_compensate_pin = parse_compensate_lease_controller_pin(
-                _read_repo_file(backend, COMPENSATE_SCRIPT_PATH, dev_tip_sha)
-            )
-        except Exception as exc:
-            errors.append(f"dev tip compensate pin unreadable at {dev_tip_sha}: {exc}")
-
-    if (not errors and workflow_pin is not None and candidate_pin is not None
-            and dev_tip_compensate_pin is not None
-            and workflow_pin == candidate_pin == dev_tip_compensate_pin):
-        return None
+    if not errors and workflow_pin is not None and not candidate_pin_unreadable:
+        # Modern payloads carry no own pin and verify the workflow-supplied pin at runtime.
+        if candidate_pin is None or candidate_pin == workflow_pin:
+            return None
 
     if len(set(workflow_pins)) > 1:
         reason = "disagreeing_workflow_refs"
-    elif workflow_pin is None or candidate_pin is None or dev_tip_compensate_pin is None:
+    elif workflow_pin is None or candidate_pin_unreadable:
         reason = "unreadable_lease_controller_pin"
-    elif candidate_pin != workflow_pin:
-        reason = "candidate_workflow_pin_mismatch"
     else:
-        reason = "dev_tip_compensate_pin_mismatch"
+        reason = "candidate_workflow_pin_mismatch"
 
     hold = {
         "reason": reason,
         "candidate_pin": candidate_pin,
         "workflow_pin": workflow_pin,
         "workflow_pins": workflow_pins,
-        "dev_tip_compensate_pin": dev_tip_compensate_pin,
         "dev_tip_sha": dev_tip_sha,
     }
     if errors:
@@ -1099,12 +1163,15 @@ def _state_lines(result):
             workflow_desc = f"disagreeing ({', '.join(result['workflow_pins'])})"
         else:
             workflow_desc = workflow_pin or "unreadable"
-        candidate_desc = result.get("candidate_pin") or "unreadable"
+        candidate_pin = result.get("candidate_pin")
+        if candidate_pin:
+            candidate_desc = candidate_pin
+        elif "candidate compensate pin unreadable" in str(result.get("pin_check_error") or ""):
+            candidate_desc = "unreadable"
+        else:
+            candidate_desc = "none (workflow-supplied)"
         extra = ""
-        if (result.get("reason") == "dev_tip_compensate_pin_mismatch"
-                and result.get("dev_tip_compensate_pin")):
-            extra = f", dev tip compensate pin {result.get('dev_tip_compensate_pin')}"
-        elif result.get("pin_check_error"):
+        if result.get("pin_check_error"):
             extra = f" ({result.get('pin_check_error')})"
         return (
             f"- held: lease controller pin mismatch ({result.get('reason')}): "

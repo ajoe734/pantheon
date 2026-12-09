@@ -63,29 +63,37 @@ def _git_show_sha256(ref_path: str) -> str:
 
 
 def test_controller_checkout_is_an_exact_immutable_separate_trust_root() -> None:
-    workflow = _workflow()
-    dev = _job(workflow, "deploy-dev")
+    import yaml
 
-    assert f"ref: {CONTROLLER_SHA}" in dev
+    workflow = _workflow()
+    doc = yaml.safe_load(workflow)
+    top_env = doc["env"]
+    assert top_env["DEV_LEASE_CONTROLLER_SHA"] == CONTROLLER_SHA
+    assert top_env["DEV_LEASE_CLI_SHA256"] == CONTROLLER_SCRIPT_SHA256
+    assert top_env["DEV_LEASE_WRAPPER_SHA256"] == CONTROLLER_WRAPPER_SHA256
+    # Single source of truth: the commit and both SHA-256 digests appear literally once in the file.
+    assert workflow.count(CONTROLLER_SHA) == 1
+    assert workflow.count(CONTROLLER_SCRIPT_SHA256) == 1
+    assert workflow.count(CONTROLLER_WRAPPER_SHA256) == 1
+
+    dev = _job(workflow, "deploy-dev")
+    assert "ref: ${{ env.DEV_LEASE_CONTROLLER_SHA }}" in dev
     assert "path: .lease-controller" in dev
     assert dev.count("persist-credentials: false") >= 2
-    assert '[[ "$(git -C "${controller}" rev-parse HEAD)" == ' in dev
-    assert CONTROLLER_SHA in dev
+    assert '[[ "$(git -C "${controller}" rev-parse HEAD)" == "${DEV_LEASE_CONTROLLER_SHA}" ]]' in dev
     assert "path: .target" in dev
     assert 'python3 "${controller}/scripts/dev_environment_lease.py" acquire' in dev
     assert '"${GITHUB_WORKSPACE}/.lease-controller/scripts/run_with_dev_environment_lease.sh"' in dev
     assert "CONTROLLER_REF" not in dev
-    assert (
-        dev.count(
-            CONTROLLER_SCRIPT_SHA256
-        )
-        >= 7
-    )
-    assert dev.count(CONTROLLER_WRAPPER_SHA256) >= 7
+    assert dev.count('"${DEV_LEASE_CLI_SHA256}"') >= 7
+    assert dev.count('"${DEV_LEASE_WRAPPER_SHA256}"') >= 7
 
 
 def test_controller_checksums_match_pinned_controller_files() -> None:
+    import yaml
+
     workflow = _workflow()
+    doc = yaml.safe_load(workflow)
     dev = _job(workflow, "deploy-dev")
 
     assert (
@@ -96,8 +104,11 @@ def test_controller_checksums_match_pinned_controller_files() -> None:
         _git_show_sha256(f"{CONTROLLER_SHA}:scripts/run_with_dev_environment_lease.sh")
         == CONTROLLER_WRAPPER_SHA256
     )
-    assert dev.count(CONTROLLER_SCRIPT_SHA256) >= 7
-    assert dev.count(CONTROLLER_WRAPPER_SHA256) >= 7
+    assert doc["env"]["DEV_LEASE_CONTROLLER_SHA"] == CONTROLLER_SHA
+    assert doc["env"]["DEV_LEASE_CLI_SHA256"] == CONTROLLER_SCRIPT_SHA256
+    assert doc["env"]["DEV_LEASE_WRAPPER_SHA256"] == CONTROLLER_WRAPPER_SHA256
+    assert dev.count('"${DEV_LEASE_CLI_SHA256}"') >= 7
+    assert dev.count('"${DEV_LEASE_WRAPPER_SHA256}"') >= 7
     # A controller-only fix must reach the immutable workflow entry point.
     # This catches the historical case where local tests covered newer code
     # but deployments continued executing the older fail-on-first-500 blob.
@@ -121,12 +132,22 @@ def test_compensation_and_other_lease_callers_use_the_repaired_controller(tmp_pa
     for relative in (
         ".github/workflows/agora-hosted-acceptance.yml",
         ".github/workflows/dev-tw-market-refresh.yml",
-        "scripts/compensate_cross_repo_release.sh",
     ):
         text = (ROOT / relative).read_text(encoding="utf-8")
         assert CONTROLLER_SHA in text, relative
         assert CONTROLLER_SCRIPT_SHA256 in text, relative
         assert CONTROLLER_WRAPPER_SHA256 in text, relative
+    comp_text = (ROOT / "scripts/compensate_cross_repo_release.sh").read_text(encoding="utf-8")
+    assert "PINNED_LEASE_CONTROLLER_SHA" not in comp_text
+    assert CONTROLLER_SHA not in comp_text
+    assert CONTROLLER_SCRIPT_SHA256 not in comp_text
+    assert CONTROLLER_WRAPPER_SHA256 not in comp_text
+    for required_var in (
+        "PANTHEON_LEASE_CONTROLLER_SHA",
+        "PANTHEON_LEASE_CLI_SHA256",
+        "PANTHEON_LEASE_WRAPPER_SHA256",
+    ):
+        assert required_var in comp_text
     fixture_workflow = (ROOT / ".github/workflows/persona-owner-contract.yml").read_text()
     assert f"git fetch --no-tags --depth=1 origin {CONTROLLER_SHA}" in fixture_workflow
     _assert_compensation_startup_consumers(tmp_path)
@@ -2252,6 +2273,9 @@ def _setup_mock_compensation_environment(
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_REPOSITORY": "ajoe734/pantheon",
         "GITHUB_SERVER_URL": "https://github.com",
+        "DEV_LEASE_CONTROLLER_SHA": CONTROLLER_SHA,
+        "DEV_LEASE_CLI_SHA256": CONTROLLER_SCRIPT_SHA256,
+        "DEV_LEASE_WRAPPER_SHA256": CONTROLLER_WRAPPER_SHA256,
         "DEV_AUTH_PROFILE": "strict",
         "DEV_BFF_URL": "https://bff.contract.invalid",
         "DEV_FE_URL": "https://fe.contract.invalid",
@@ -3442,7 +3466,7 @@ def test_market_refresh_runs_under_held_lease_after_candidate_stack_deploy() -> 
     assert '--refresh-only --output "${outcome_dir}/refresh.json"' in text
     assert '--refresh-only --preflight-only --output "${outcome_dir}/preflight.json"' in text
     assert text.index("refresh.json") < text.index("preflight.json")
-    assert CONTROLLER_SCRIPT_SHA256 in text and CONTROLLER_WRAPPER_SHA256 in text
+    assert '"${DEV_LEASE_CLI_SHA256}"' in text and '"${DEV_LEASE_WRAPPER_SHA256}"' in text
     assert "dev_environment_lease.py acquire" not in text and " acquire " not in text
     assert "--force" not in text
     # Passing outcomes are exactly the proven-session ones; every other outcome fails by name.
@@ -3617,3 +3641,321 @@ def test_acceptance_stage_is_advisory_and_lease_scoped():
     # no other job depends on the acceptance verdict: it cannot gate or roll back a deploy
     for name, other in yaml.safe_load(workflow)["jobs"].items():
         assert "dev-acceptance-stage" not in (other.get("needs") or [])
+
+
+# --- Single-source lease controller pin contract (DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209) ---
+
+def _assert_single_source_lease_pin(workflow_text: str, compensate_text: str) -> None:
+    """Contract validator: fails if nonprod-deploy.yml defines the lease pin/hashes more than
+    once, if any Checkout pinned lease controller step or plain-git fetch carries a literal pin,
+    or if compensate_cross_repo_release.sh carries its own literal pin or hash constant."""
+    import yaml
+
+    doc = yaml.safe_load(workflow_text)
+    top_env = doc.get("env") or {}
+    pin = str(top_env.get("DEV_LEASE_CONTROLLER_SHA") or "")
+    cli_hash = str(top_env.get("DEV_LEASE_CLI_SHA256") or "")
+    wrapper_hash = str(top_env.get("DEV_LEASE_WRAPPER_SHA256") or "")
+    assert re.fullmatch(r"[0-9a-f]{40}", pin), f"invalid DEV_LEASE_CONTROLLER_SHA: {pin!r}"
+    assert re.fullmatch(r"[0-9a-f]{64}", cli_hash), f"invalid DEV_LEASE_CLI_SHA256: {cli_hash!r}"
+    assert re.fullmatch(r"[0-9a-f]{64}", wrapper_hash), f"invalid DEV_LEASE_WRAPPER_SHA256: {wrapper_hash!r}"
+
+    # Single definition: each value appears literally once in the entire workflow.
+    assert workflow_text.count(pin) == 1, f"lease controller SHA duplicated in workflow ({workflow_text.count(pin)}x)"
+    assert workflow_text.count(cli_hash) == 1, f"lease CLI hash duplicated in workflow ({workflow_text.count(cli_hash)}x)"
+    assert workflow_text.count(wrapper_hash) == 1, f"lease wrapper hash duplicated in workflow ({workflow_text.count(wrapper_hash)}x)"
+
+    checkout_steps = [
+        (job_name, step)
+        for job_name, job in (doc.get("jobs") or {}).items()
+        for step in (job.get("steps") or [])
+        if isinstance(step, dict) and step.get("name") == "Checkout pinned lease controller"
+    ]
+    assert len(checkout_steps) == 3
+    for job_name, step in checkout_steps:
+        assert (step.get("with") or {}).get("ref") == "${{ env.DEV_LEASE_CONTROLLER_SHA }}", (
+            f"{job_name}: Checkout pinned lease controller must read env.DEV_LEASE_CONTROLLER_SHA"
+        )
+
+    for job_name, job in (doc.get("jobs") or {}).items():
+        for step in job.get("steps") or []:
+            run = str(step.get("run") or "")
+            assert not re.search(r"\bcontroller_sha=[0-9a-f]{40}\b", run), (
+                f"{job_name}/{step.get('name')}: hardcoded controller_sha literal"
+            )
+
+    # Payload script carries no PINNED_LEASE_CONTROLLER_SHA and no literal CLI/wrapper hash constants.
+    assert not re.search(r"(?m)^\s*(?:export\s+)?PINNED_LEASE_CONTROLLER_SHA\s*=", compensate_text), (
+        "compensate_cross_repo_release.sh must not define PINNED_LEASE_CONTROLLER_SHA"
+    )
+    assert not re.search(r"(?m)^\s*(?:export\s+)?LEASE_(?:CLI|WRAPPER)_SHA256\s*=", compensate_text), (
+        "compensate_cross_repo_release.sh must not define LEASE_CLI_SHA256 or LEASE_WRAPPER_SHA256"
+    )
+    assert pin not in compensate_text, "compensate_cross_repo_release.sh must not embed lease controller SHA"
+    assert cli_hash not in compensate_text, "compensate_cross_repo_release.sh must not embed lease CLI hash"
+    assert wrapper_hash not in compensate_text, "compensate_cross_repo_release.sh must not embed lease wrapper hash"
+
+
+def test_nonprod_deploy_single_source_lease_pin_rejects_duplicate_literal_in_step_or_payload() -> None:
+    workflow_text = _workflow()
+    compensate_text = (SCRIPTS / "compensate_cross_repo_release.sh").read_text(encoding="utf-8")
+    _assert_single_source_lease_pin(workflow_text, compensate_text)
+
+    # Negative: a Checkout pinned lease controller step carrying a literal pin fails the contract.
+    mutated_wf = workflow_text.replace(
+        "ref: ${{ env.DEV_LEASE_CONTROLLER_SHA }}",
+        f"ref: {CONTROLLER_SHA}",
+        1,
+    )
+    with pytest.raises(AssertionError):
+        _assert_single_source_lease_pin(mutated_wf, compensate_text)
+
+    # Negative: compensate_cross_repo_release.sh carrying its own literal pin or hash fails.
+    with pytest.raises(AssertionError):
+        _assert_single_source_lease_pin(
+            workflow_text,
+            f'PINNED_LEASE_CONTROLLER_SHA="{CONTROLLER_SHA}"\n' + compensate_text,
+        )
+    with pytest.raises(AssertionError):
+        _assert_single_source_lease_pin(
+            workflow_text,
+            f'LEASE_CLI_SHA256="{CONTROLLER_SCRIPT_SHA256}"\n' + compensate_text,
+        )
+
+
+def test_root_48039381445_reproduction_and_pre_lease_rejection_in_resolve_and_validate_dev_payload(
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    legacy_pin = "a4b0cdca261b714c386341534b07fc43badd1a7e"
+    legacy_payload_sha = "468294c346e43efaa19beb8d00b2954da4873487"
+    bumped_pin = "f" * 40
+
+    # 1. Reproduce Root 48039381445: workflow checks out 09955f592 while legacy payload
+    #    468294c34's compensate_cross_repo_release.sh pins a4b0cdca2 -> exit 75.
+    legacy_script_bytes = subprocess.run(
+        ["git", "show", f"{legacy_payload_sha}:scripts/compensate_cross_repo_release.sh"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    ).stdout
+    if not legacy_script_bytes:
+        legacy_script_bytes = (
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f'PINNED_LEASE_CONTROLLER_SHA="{legacy_pin}"\n'
+            'die() { echo "[cross-repo-release-compensation] ERROR: $*" >&2; exit 75; }\n'
+            '[[ "$(git -C "${PANTHEON_LEASE_CONTROLLER_ROOT}" rev-parse HEAD)" == "${PINNED_LEASE_CONTROLLER_SHA}" ]] '
+            '|| die "lease controller is not the pinned trust root"\n'
+        ).encode("utf-8")
+
+    lease_ctrl = tmp_path / "lease-ctrl"
+    subprocess.run(["git", "init", "-q", str(lease_ctrl)], check=True)
+    for k, v in (("user.name", "t"), ("user.email", "t@t")):
+        subprocess.run(["git", "-C", str(lease_ctrl), "config", k, v], check=True)
+    (lease_ctrl / "f").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(lease_ctrl), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(lease_ctrl), "commit", "-qm", "controller"], check=True)
+    # The fixture commit SHA differs from legacy_pin a4b0cdca2, matching Root 48039381445.
+    assert subprocess.check_output(
+        ["git", "-C", str(lease_ctrl), "rev-parse", "HEAD"], text=True
+    ).strip() != legacy_pin
+
+    legacy_payload_root = tmp_path / "legacy-payload"
+    (legacy_payload_root / "scripts").mkdir(parents=True)
+    legacy_script_path = legacy_payload_root / "scripts" / "compensate_cross_repo_release.sh"
+    legacy_script_path.write_bytes(legacy_script_bytes)
+    legacy_script_path.chmod(0o755)
+
+    repro = subprocess.run(
+        ["bash", str(legacy_script_path)],
+        env={
+            **os.environ,
+            "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "dummy",
+            "PANTHEON_LEASE_CONTROLLER_ROOT": str(lease_ctrl),
+            "PANTHEON_RELEASE_REPO_ROOT": str(legacy_payload_root),
+            "PANTHEON_ROLLBACK_BACKEND_SHA": "a" * 40,
+            "PANTHEON_ROLLBACK_FRONTEND_SHA": "b" * 40,
+            "PANTHEON_FAILED_BACKEND_SHA": legacy_payload_sha,
+            "PANTHEON_FAILED_FRONTEND_SHA": "1" * 40,
+            "PANTHEON_RELEASE_CANDIDATE_ID": "c" * 64,
+            "PANTHEON_ROLLBACK_EVIDENCE_OUT": str(tmp_path / "out.json"),
+            "DEV_BFF_URL": "https://bff.invalid",
+            "DEV_FE_URL": "https://fe.invalid",
+            "REMOTE_USER": "runner",
+            "DEV_VM": "vm",
+            "DEV_ZONE": "zone",
+            "GCP_DEPLOY_PROJECT_ID": "proj",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_REPOSITORY": "ajoe734/pantheon",
+            "GITHUB_RUN_ID": "48039381445",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SERVER_URL": "https://github.com",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert repro.returncode == 75
+    assert "lease controller is not the pinned trust root" in repro.stderr
+
+    # 2. Verify Resolve and validate dev payload runs before Acquire shared dev environment lease,
+    #    build, and switch, and refuses the Root 48039381445 legacy payload naming both commits.
+    doc = yaml.safe_load(_workflow())
+    dev_steps = doc["jobs"]["deploy-dev"]["steps"]
+    names = [s.get("name") for s in dev_steps]
+    assert names.index("Resolve and validate dev payload") < names.index("Acquire shared dev environment lease")
+    assert names.index("Acquire shared dev environment lease") < names.index("Deploy dev VM stack under lease")
+
+    target_step = next(s for s in dev_steps if s.get("id") == "target")
+    run_body = target_step["run"]
+    start = run_body.index('python3 - "${sha}" "${DEV_LEASE_CONTROLLER_SHA}" scripts/compensate_cross_repo_release.sh')
+    end = run_body.index("\nPY\n", start) + len("\nPY\n")
+    precheck_snippet = run_body[start:end]
+
+    def run_precheck(cwd: Path, payload_sha: str, workflow_pin: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", precheck_snippet],
+            cwd=cwd,
+            env={**os.environ, "sha": payload_sha, "DEV_LEASE_CONTROLLER_SHA": workflow_pin},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    # Root 48039381445 pair is refused before the lease and names both commits.
+    refused = run_precheck(legacy_payload_root, legacy_payload_sha, CONTROLLER_SHA)
+    assert refused.returncode != 0
+    assert legacy_pin in refused.stderr
+    assert CONTROLLER_SHA in refused.stderr
+    assert legacy_payload_sha in refused.stderr
+
+    # Matching legacy payload passes.
+    assert run_precheck(legacy_payload_root, legacy_payload_sha, legacy_pin).returncode == 0
+
+    # Modern payload (no PINNED_LEASE_CONTROLLER_SHA) passes both under current pin and a bumped pin.
+    assert run_precheck(ROOT, "d" * 40, CONTROLLER_SHA).returncode == 0
+    assert run_precheck(ROOT, "d" * 40, bumped_pin).returncode == 0
+
+    # Malformed legacy pin fails closed.
+    bad_root = tmp_path / "bad-payload"
+    (bad_root / "scripts").mkdir(parents=True)
+    (bad_root / "scripts" / "compensate_cross_repo_release.sh").write_text(
+        '#!/usr/bin/env bash\nPINNED_LEASE_CONTROLLER_SHA="not-a-sha"\n',
+        encoding="utf-8",
+    )
+    bad = run_precheck(bad_root, "e" * 40, CONTROLLER_SHA)
+    assert bad.returncode != 0
+    assert CONTROLLER_SHA in bad.stderr
+
+
+def test_compensate_script_verifies_workflow_supplied_pin_and_hashes_and_seals_after_pin_bump(
+    tmp_path: Path,
+) -> None:
+    """A payload without its own pin seals cleanly under a bumped workflow lease controller pin,
+    while missing, malformed, or wrong workflow-supplied pin/hashes fail closed with exit 75."""
+    # Build a synthetic bumped lease controller commit distinct from CONTROLLER_SHA.
+    bumped_ctrl = tmp_path / "bumped-lease-controller"
+    (bumped_ctrl / "scripts").mkdir(parents=True)
+    cli_path = bumped_ctrl / "scripts" / "dev_environment_lease.py"
+    wrapper_path = bumped_ctrl / "scripts" / "run_with_dev_environment_lease.sh"
+    cli_path.write_text("# bumped lease cli fixture\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    wrapper_path.write_text("#!/usr/bin/env bash\nexec \"$@\"\n", encoding="utf-8")
+    wrapper_path.chmod(0o755)
+    subprocess.run(["git", "init", "-q", str(bumped_ctrl)], check=True)
+    for k, v in (("user.name", "t"), ("user.email", "t@t")):
+        subprocess.run(["git", "-C", str(bumped_ctrl), "config", k, v], check=True)
+    subprocess.run(["git", "-C", str(bumped_ctrl), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(bumped_ctrl), "commit", "-qm", "bumped lease controller"], check=True)
+    bumped_sha = subprocess.check_output(
+        ["git", "-C", str(bumped_ctrl), "rev-parse", "HEAD"], text=True
+    ).strip()
+    assert bumped_sha != CONTROLLER_SHA
+    bumped_cli_hash = hashlib.sha256(cli_path.read_bytes()).hexdigest()
+    bumped_wrapper_hash = hashlib.sha256(wrapper_path.read_bytes()).hexdigest()
+
+    # Minimal release root whose prepare helper exits 99 right after the trust-root check,
+    # proving the trust-root check itself passed (or failed with 75 before reaching prepare).
+    release_root = tmp_path / "release-root"
+    (release_root / "scripts").mkdir(parents=True)
+    (release_root / "scripts" / "deploy_nonprod_vm.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (release_root / "scripts" / "deploy_nonprod_vm.sh").chmod(0o755)
+    (release_root / "scripts" / "dev_artifact_compensation_evidence.py").write_text(
+        "import sys\nprint('REACHED_PREPARE_AFTER_TRUST_ROOT_CHECK')\nsys.exit(99)\n",
+        encoding="utf-8",
+    )
+
+    base_env = {
+        **os.environ,
+        "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "dummy",
+        "PANTHEON_LEASE_CONTROLLER_ROOT": str(bumped_ctrl),
+        "PANTHEON_LEASE_CONTROLLER_SHA": bumped_sha,
+        "PANTHEON_LEASE_CLI_SHA256": bumped_cli_hash,
+        "PANTHEON_LEASE_WRAPPER_SHA256": bumped_wrapper_hash,
+        "PANTHEON_RELEASE_REPO_ROOT": str(release_root),
+        "PANTHEON_ROLLBACK_BACKEND_SHA": "a" * 40,
+        "PANTHEON_ROLLBACK_FRONTEND_SHA": "b" * 40,
+        "PANTHEON_FAILED_BACKEND_SHA": "c" * 40,
+        "PANTHEON_FAILED_FRONTEND_SHA": "d" * 40,
+        "PANTHEON_RELEASE_CANDIDATE_ID": "e" * 64,
+        "PANTHEON_ROLLBACK_EVIDENCE_OUT": str(tmp_path / "out.json"),
+        "PANTHEON_DEV_ARTIFACT_OPERATION": "verify",
+        "PANTHEON_DEV_ARTIFACT_TARGET": "final",
+        "DEV_BFF_URL": "https://bff.invalid",
+        "DEV_FE_URL": "https://fe.invalid",
+        "REMOTE_USER": "runner",
+        "DEV_VM": "vm",
+        "DEV_ZONE": "zone",
+        "GCP_DEPLOY_PROJECT_ID": "proj",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_REPOSITORY": "ajoe734/pantheon",
+        "GITHUB_RUN_ID": "12345",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_SERVER_URL": "https://github.com",
+    }
+
+    def run_comp(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SCRIPTS / "compensate_cross_repo_release.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    # Positive: after a pin bump, the single-source script verifies the workflow-supplied pin
+    # and both hashes, logs the check, and reaches prepare without exit 75.
+    ok = run_comp(base_env)
+    assert ok.returncode == 99, ok.stderr
+    assert f"verified workflow-supplied lease controller trust root {bumped_sha}" in ok.stdout
+    assert "REACHED_PREPARE_AFTER_TRUST_ROOT_CHECK" in ok.stdout
+
+    # Negative: missing any of the three workflow-supplied vars fails closed with exit 75.
+    for key in ("PANTHEON_LEASE_CONTROLLER_SHA", "PANTHEON_LEASE_CLI_SHA256", "PANTHEON_LEASE_WRAPPER_SHA256"):
+        missing_env = {k: v for k, v in base_env.items() if k != key}
+        res = run_comp(missing_env)
+        assert res.returncode == 75, (key, res.returncode, res.stderr)
+        assert f"{key} is required" in res.stderr
+
+    # Negative: malformed format fails closed with exit 75.
+    for key, bad_val in (
+        ("PANTHEON_LEASE_CONTROLLER_SHA", "not-a-sha"),
+        ("PANTHEON_LEASE_CLI_SHA256", "not-a-digest"),
+        ("PANTHEON_LEASE_WRAPPER_SHA256", "not-a-digest"),
+    ):
+        res = run_comp({**base_env, key: bad_val})
+        assert res.returncode == 75, (key, res.returncode, res.stderr)
+
+    # Negative: wrong HEAD pin or wrong CLI/wrapper hash fails closed with exit 75.
+    wrong_head = run_comp({**base_env, "PANTHEON_LEASE_CONTROLLER_SHA": "0" * 40})
+    assert wrong_head.returncode == 75
+    assert "lease controller is not the pinned trust root" in wrong_head.stderr
+    assert bumped_sha in wrong_head.stderr and ("0" * 40) in wrong_head.stderr
+
+    wrong_cli = run_comp({**base_env, "PANTHEON_LEASE_CLI_SHA256": "0" * 64})
+    assert wrong_cli.returncode == 75
+    assert "file hashes do not match" in wrong_cli.stderr
+
+    wrong_wrapper = run_comp({**base_env, "PANTHEON_LEASE_WRAPPER_SHA256": "0" * 64})
+    assert wrong_wrapper.returncode == 75
+    assert "file hashes do not match" in wrong_wrapper.stderr

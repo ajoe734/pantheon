@@ -9,10 +9,6 @@
 set -euo pipefail
 umask 077
 
-PINNED_LEASE_CONTROLLER_SHA="09955f592202d0896ccc982fd76862184ee16859"
-LEASE_CLI_SHA256="997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
-LEASE_WRAPPER_SHA256="cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
-
 die() {
   echo "[cross-repo-release-compensation] ERROR: $*" >&2
   exit 75
@@ -26,6 +22,9 @@ required() {
 for name in \
   PANTHEON_ENVIRONMENT_LEASE_TOKEN \
   PANTHEON_LEASE_CONTROLLER_ROOT \
+  PANTHEON_LEASE_CONTROLLER_SHA \
+  PANTHEON_LEASE_CLI_SHA256 \
+  PANTHEON_LEASE_WRAPPER_SHA256 \
   PANTHEON_RELEASE_REPO_ROOT \
   PANTHEON_ROLLBACK_BACKEND_SHA \
   PANTHEON_ROLLBACK_FRONTEND_SHA \
@@ -49,6 +48,12 @@ done
 
 sha_pattern='^[0-9a-f]{40}$'
 digest_pattern='^[0-9a-f]{64}$'
+[[ "${PANTHEON_LEASE_CONTROLLER_SHA}" =~ ${sha_pattern} ]] \
+  || die "lease controller SHA is invalid"
+[[ "${PANTHEON_LEASE_CLI_SHA256}" =~ ${digest_pattern} ]] \
+  || die "lease CLI SHA-256 is invalid"
+[[ "${PANTHEON_LEASE_WRAPPER_SHA256}" =~ ${digest_pattern} ]] \
+  || die "lease wrapper SHA-256 is invalid"
 [[ "${PANTHEON_ROLLBACK_BACKEND_SHA}" =~ ${sha_pattern} ]] \
   || die "rollback backend SHA is invalid"
 [[ "${PANTHEON_ROLLBACK_FRONTEND_SHA}" =~ ${sha_pattern} ]] \
@@ -70,16 +75,20 @@ lease_cli="${lease_controller}/scripts/dev_environment_lease.py"
 lease_wrapper="${lease_controller}/scripts/run_with_dev_environment_lease.sh"
 deploy_script="${release_root}/scripts/deploy_nonprod_vm.sh"
 evidence_helper="${release_root}/scripts/dev_artifact_compensation_evidence.py"
-[[ "$(git -C "${lease_controller}" rev-parse HEAD)" == "${PINNED_LEASE_CONTROLLER_SHA}" ]] \
-  || die "lease controller is not the pinned trust root"
+actual_lease_controller_sha="$(git -C "${lease_controller}" rev-parse HEAD)" \
+  || die "lease controller HEAD could not be read"
+[[ "${actual_lease_controller_sha}" == "${PANTHEON_LEASE_CONTROLLER_SHA}" ]] \
+  || die "lease controller is not the pinned trust root (checked out ${actual_lease_controller_sha}, workflow pin ${PANTHEON_LEASE_CONTROLLER_SHA})"
 [[ -f "${lease_cli}" && ! -L "${lease_cli}" ]] || die "lease CLI is unsafe"
 [[ -f "${lease_wrapper}" && ! -L "${lease_wrapper}" ]] || die "lease wrapper is unsafe"
 [[ -f "${deploy_script}" && ! -L "${deploy_script}" ]] || die "deploy script is unsafe"
 [[ -f "${evidence_helper}" && ! -L "${evidence_helper}" ]] || die "artifact evidence helper is unsafe"
 printf '%s  %s\n' \
-  "${LEASE_CLI_SHA256}" "${lease_cli}" \
-  "${LEASE_WRAPPER_SHA256}" "${lease_wrapper}" \
-  | sha256sum --check --strict
+  "${PANTHEON_LEASE_CLI_SHA256}" "${lease_cli}" \
+  "${PANTHEON_LEASE_WRAPPER_SHA256}" "${lease_wrapper}" \
+  | sha256sum --check --strict \
+  || die "lease controller file hashes do not match the workflow-supplied trust root"
+echo "[cross-repo-release-compensation] verified workflow-supplied lease controller trust root ${PANTHEON_LEASE_CONTROLLER_SHA}"
 
 # Bounded GitHub rate-limit wait shared by the FE run lookup and the cleanup
 # lease verify/release. Hard ceiling 65 minutes; same semantics as the lease

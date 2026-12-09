@@ -52,8 +52,10 @@ def test_baseline_is_guarded_and_uploaded_before_candidate_mutation():
     assert sorted(required, key=order.index) == required
     capture = step(DEPLOY, "artifact_baseline")
     assert "run_with_dev_environment_lease.sh" in capture["run"]
-    assert "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1" in capture["run"]
-    assert "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9" in capture["run"]
+    assert '"${DEV_LEASE_CLI_SHA256}"' in capture["run"]
+    assert '"${DEV_LEASE_WRAPPER_SHA256}"' in capture["run"]
+    assert WORKFLOW["env"]["DEV_LEASE_CLI_SHA256"] == "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
+    assert WORKFLOW["env"]["DEV_LEASE_WRAPPER_SHA256"] == "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
     assert "capture_dev_artifact_baseline.py" in capture["run"]
     assert "acquire" not in capture["run"]  # no replacement lease authority
     assert "CLIENT_SECRET" not in step(DEPLOY, "artifact_baseline_upload")["with"]["path"]
@@ -470,6 +472,28 @@ def test_coordinate_dev_release_roundtrip_opt_in_steps():
     comp_step = step(COORDINATE, "compensation")
     assert "steps.roundtrip_baseline_restore.outcome != 'success'" in comp_step["if"]
     assert "steps.roundtrip_final_return.outcome != 'success'" in comp_step["if"]
+
+
+def test_all_four_compensate_script_callers_pass_workflow_lease_pin_and_hashes():
+    expected_env = {
+        "PANTHEON_LEASE_CONTROLLER_SHA": "${{ env.DEV_LEASE_CONTROLLER_SHA }}",
+        "PANTHEON_LEASE_CLI_SHA256": "${{ env.DEV_LEASE_CLI_SHA256 }}",
+        "PANTHEON_LEASE_WRAPPER_SHA256": "${{ env.DEV_LEASE_WRAPPER_SHA256 }}",
+    }
+    calling_steps = [
+        item for item in COORDINATE["steps"]
+        if "compensate_cross_repo_release.sh" in str(item.get("run") or "")
+    ]
+    assert [item["id"] for item in calling_steps] == [
+        "final_artifact_verify",
+        "roundtrip_baseline_restore",
+        "roundtrip_final_return",
+        "compensation",
+    ]
+    for item in calling_steps:
+        step_env = item.get("env") or {}
+        for key, value in expected_env.items():
+            assert step_env.get(key) == value, f"{item['id']} must pass {key}={value}"
 
 
 

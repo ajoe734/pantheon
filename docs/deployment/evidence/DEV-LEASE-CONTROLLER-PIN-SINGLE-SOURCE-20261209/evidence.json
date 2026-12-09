@@ -1,0 +1,135 @@
+{
+  "task_id": "DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "delivery_state": "in_progress_anchor_pending_artifact_contract",
+  "delivery_state_progression": "merged -> deployed -> accepted only after hosted check (first Root whose payload carries this change seals with the workflow-supplied pin and its log shows the check; later pin bump deploying an older payload without exit 75 recorded when it occurs)",
+  "register_row": "RC1 WP1.4 'the Root reads the Agora handoffs from the moving dev tips' lease controller pin row (docs/operations/problem-register.md line 701; Root 48039381445 and Root 48095284903)",
+  "trust_intent_verification_before_code_changes": {
+    "verdict": "proceed_single_source_in_workflow",
+    "requires_payload_own_pin": false,
+    "sources_checked": [
+      {
+        "commit": "9ea3f40086de50306c683a97bb68a0838c53a7ec",
+        "task_id": "OPS-DEV-ENV-LEASE-001",
+        "file": ".github/workflows/nonprod-deploy.yml",
+        "lines": "215-216",
+        "evidence": "Workflow comment establishes the trust model: '# This checkout is the immutable trust root for every lease operation. / # It is intentionally separate from the requested deployment payload.' The workflow itself (from protected refs/heads/dev) owns the lease controller trust root so a deployment payload cannot choose or weaken the lease controller."
+      },
+      {
+        "commit": "9c0b6fcd9c7cbf722584d96d1c495cd918b919d3",
+        "merged_pr": "#4268 (b854c2bdeba672d107314c51c7588455be96221e) and closeout PR #4272 (5a2fc69a3b432e0d1bc528981d66a2ee32defa71)",
+        "task_id": "OPS-CROSS-REPO-RELEASE-CONTROLLER-001",
+        "files_checked": [
+          "scripts/compensate_cross_repo_release.sh",
+          "scripts/test_cross_repo_release_controller.py",
+          "docs/deployment/evidence/release-platform/OPS-CROSS-REPO-RELEASE-CONTROLLER-001/README.md",
+          "docs/deployment/evidence/release-platform/OPS-CROSS-REPO-RELEASE-CONTROLLER-001/evidence.json",
+          ".orchestrator/task-briefs/ops_cross_repo_release_controller_001.md"
+        ],
+        "evidence": "When OPS-CROSS-REPO-RELEASE-CONTROLLER-001 added scripts/compensate_cross_repo_release.sh on 2026-07-27, nonprod-deploy.yml still required '\"${GITHUB_REF}\" == \"refs/heads/dev\" && \"${GITHUB_SHA}\" == \"${sha}\"' (exact current dev tip only; older green payloads were disallowed). Because workflow and payload were always the same commit, PINNED_LEASE_CONTROLLER_SHA, LEASE_CLI_SHA256, and LEASE_WRAPPER_SHA256 were copied from nonprod-deploy.yml into compensate_cross_repo_release.sh to self-check .lease-controller. Neither the task brief, README, evidence.json, nor tests required the payload to own an independent trust-root pin."
+      },
+      {
+        "file": ".github/workflows/nonprod-deploy.yml",
+        "lines": "287-290",
+        "evidence": "After DEV-AUTO-DEPLOY-NEWEST-GREEN-20261117 allowed deploying older green ancestors on dev, the workflow comment explicitly states: 'The workflow definition always comes from the dev tip (GITHUB_REF/GITHUB_SHA); the payload may be an older commit on dev that has a green dev push Branch CI run. Deploy scripts under .target/ come from that payload, the lease controller is the pinned checkout above, and this workflow file is the dev tip's.' Keeping a second literal pin inside .target/scripts/compensate_cross_repo_release.sh contradicts that trust-root separation and fails after the frontend switch on every pin bump."
+      }
+    ]
+  },
+  "reproduction_root_48039381445": {
+    "workflow_pin": "09955f592202d0896ccc982fd76862184ee16859",
+    "legacy_payload_commit": "468294c346e43efaa19beb8d00b2954da4873487",
+    "legacy_payload_pin": "a4b0cdca261b714c386341534b07fc43badd1a7e",
+    "observed_before_fix": "Running git show 468294c346e43efaa19beb8d00b2954da4873487:scripts/compensate_cross_repo_release.sh against a real git checkout of 09955f592202d0896ccc982fd76862184ee16859 exited 75 with '[cross-repo-release-compensation] ERROR: lease controller is not the pinned trust root'. Manual workflow_dispatch bypasses scripts/auto_deploy_dev_pair.py (DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208) and previously reached Verify and seal / Compensate after the frontend switch.",
+    "observed_after_fix": "Resolve and validate dev payload fails closed before Acquire shared dev environment lease, build, and switch, naming both legacy commit a4b0cdca261b714c386341534b07fc43badd1a7e and workflow pin 09955f592202d0896ccc982fd76862184ee16859. Payloads carrying this single-source change have no PINNED_LEASE_CONTROLLER_SHA and seal cleanly across future workflow pin bumps."
+  },
+  "implementation": {
+    "files_changed": [
+      ".github/workflows/nonprod-deploy.yml",
+      "scripts/compensate_cross_repo_release.sh",
+      "scripts/auto_deploy_dev_pair.py",
+      "scripts/test_auto_deploy_dev_pair.py",
+      "scripts/test_dev_environment_lease_deploy_contract.py",
+      "scripts/test_nonprod_dev_artifact_workflow.py",
+      "scripts/test_cross_repo_release_controller.py",
+      "docs/deployment/dev-release-trigger.md",
+      "docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json"
+    ],
+    "workflow_single_source": {
+      "top_level_env": {
+        "DEV_LEASE_CONTROLLER_SHA": "09955f592202d0896ccc982fd76862184ee16859",
+        "DEV_LEASE_CLI_SHA256": "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1",
+        "DEV_LEASE_WRAPPER_SHA256": "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
+      },
+      "checkout_steps_updated": 3,
+      "plain_git_fetch_steps_updated": 2,
+      "head_check_steps_updated": 4,
+      "sha256sum_blocks_updated": 19,
+      "compensate_calling_steps_forwarding_env": [
+        "final_artifact_verify",
+        "roundtrip_baseline_restore",
+        "roundtrip_final_return",
+        "compensation"
+      ],
+      "pre_lease_legacy_payload_check": "Resolve and validate dev payload (id: target) fails closed before Acquire shared dev environment lease when .target/scripts/compensate_cross_repo_release.sh still defines a legacy PINNED_LEASE_CONTROLLER_SHA that differs from DEV_LEASE_CONTROLLER_SHA (or is malformed), naming both commits."
+    },
+    "compensate_script": "Removed hardcoded PINNED_LEASE_CONTROLLER_SHA, LEASE_CLI_SHA256, and LEASE_WRAPPER_SHA256 constants; requires PANTHEON_LEASE_CONTROLLER_SHA (40-hex), PANTHEON_LEASE_CLI_SHA256 (64-hex), and PANTHEON_LEASE_WRAPPER_SHA256 (64-hex); verifies .lease-controller HEAD and both file SHA-256 digests against those workflow-supplied values, failing closed with exit 75 when missing, malformed, or differing, and logs '[cross-repo-release-compensation] verified workflow-supplied lease controller trust root <sha>' on success.",
+    "dispatcher": "scripts/auto_deploy_dev_pair.py parses top-level workflow env DEV_LEASE_CONTROLLER_SHA (resolving ${{ env.DEV_LEASE_CONTROLLER_SHA }} in every Checkout pinned lease controller step while staying stdlib-only and preserving legacy literal support and disagreeing/unreadable fail-closed checks); parse_compensate_lease_controller_pin returns None when a payload has no own PINNED_LEASE_CONTROLLER_SHA; lease_controller_pin_hold holds only legacy payloads whose own pin differs (never holding a payload without its own pin) in 2 GitHub contents reads per dispatch tick.",
+    "other_workflows_unchanged": [
+      ".github/workflows/dev-tw-market-refresh.yml",
+      ".github/workflows/agora-hosted-acceptance.yml",
+      ".github/workflows/dev-finmind-broker-backfill.yml",
+      ".github/workflows/persona-owner-contract.yml"
+    ]
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_credentials": 0,
+    "new_functional_gates": 0,
+    "storage_growth_per_day_bytes": 0,
+    "dispatcher_contents_reads_per_dispatch_tick": "2 (reduced from up to 3: workflow at dev tip + compensate script at candidate; 0 on non-dispatch ticks)"
+  },
+  "blocker_discovered": {
+    "path": "scripts/test_dev_paper_diagnostics_failure_path.py",
+    "reason": "Smoke acceptance (scripts/run-acceptance.sh smoke, required PR status check on dev) and .github/workflows/persona-owner-contract.yml run scripts/test_dev_paper_diagnostics_failure_path.py. Its helper execute_fresh_lease_compensation() (lines 1272-1360) invokes bash scripts/compensate_cross_repo_release.sh directly without setting PANTHEON_LEASE_CONTROLLER_SHA, PANTHEON_LEASE_CLI_SHA256, or PANTHEON_LEASE_WRAPPER_SHA256. Under Acceptance #4 (compensate_cross_repo_release.sh fails closed with exit 75 when workflow-supplied pin/hashes are missing), all 6 compensation tests in scripts/test_dev_paper_diagnostics_failure_path.py fail with '[cross-repo-release-compensation] ERROR: PANTHEON_LEASE_CONTROLLER_SHA is required' (exit 75). That test file is not in this task's declared artifacts contract.",
+    "required_action": "Human/Ops adds scripts/test_dev_paper_diagnostics_failure_path.py via governed artifact-contract add and reopens DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209 so execute_fresh_lease_compensation() can forward the three workflow-supplied env vars from the checked-out lease controller."
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-STALE-DEPLOY-BUILD-ASSERTION-IN-LEASE-CONTRACT-TEST",
+      "summary": "Pre-existing failure outside task scope: scripts/test_dev_environment_lease_deploy_contract.py::test_dev_root_phase_failure_prevents_release_admission_and_switch asserts the older build-failure line 'docker compose -p pantheon -f docker-compose.yml build \\ || { dump_dev_root_failure_diagnostics; exit 1; }' against untouched scripts/deploy_nonprod_vm.sh, which now reads '|| { dump_dev_root_failure_diagnostics; repoint_dev_compose_image_refs || true; exit 1; }' (line 9632). Not selected by branch-ci.yml; left untouched because scripts/deploy_nonprod_vm.sh is out of scope.",
+      "register_class": "RC1 WP1.3 / dev deploy contract test drift"
+    }
+  ],
+  "verification": {
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_input_defaults_false_and_is_rejected_with_incompatible_modes scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_refuses_the_served_pair_before_the_lease scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_step_runs_after_candidate_seal_and_before_paper_baseline scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_feeds_the_existing_compensation_step_only scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_has_its_own_run_name scripts/test_dev_environment_lease_deploy_contract.py::test_nonprod_deploy_single_source_lease_pin_rejects_duplicate_literal_in_step_or_payload scripts/test_dev_environment_lease_deploy_contract.py::test_root_48039381445_reproduction_and_pre_lease_rejection_in_resolve_and_validate_dev_payload scripts/test_dev_environment_lease_deploy_contract.py::test_compensate_script_verifies_workflow_supplied_pin_and_hashes_and_seals_after_pin_bump scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_cross_repo_release_controller.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_compensate_cross_repo_release_rate_limit.py",
+        "result": "686 passed, 2 deselected in 46.85s",
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_dev_environment_lease_deploy_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_cross_repo_release_controller.py scripts/test_compensate_cross_repo_release_rate_limit.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_dev_artifact_compensation_evidence.py",
+        "result": "1064 passed, 1 pre-existing out-of-scope failure (test_dev_root_phase_failure_prevents_release_admission_and_switch against untouched deploy_nonprod_vm.sh), 2 deselected in 142.98s",
+        "exit_code": 1
+      },
+      {
+        "command": "bash -n scripts/compensate_cross_repo_release.sh && /usr/bin/python3 -c 'import sys; sys.path.insert(0, \"scripts\"); import auto_deploy_dev_pair as m; print(m.WORKFLOW_LEASE_CONTROLLER_ENV)' && git diff --check",
+        "result": "bash syntax ok, stdlib-only import ok, git diff --check clean",
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_paper_diagnostics_failure_path.py",
+        "result": "6 failed, 22 passed in 29.85s — all 6 failures are execute_fresh_lease_compensation() invoking bash scripts/compensate_cross_repo_release.sh without PANTHEON_LEASE_CONTROLLER_SHA / PANTHEON_LEASE_CLI_SHA256 / PANTHEON_LEASE_WRAPPER_SHA256 (exiting 75 as required by Acceptance #4)",
+        "exit_code": 1
+      }
+    ]
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "criterion": "The first Root whose payload carries this change seals with the workflow-supplied pin and its log shows the check ('verified workflow-supplied lease controller trust root <sha>'); recorded by coordinator in problem register; a later pin bump deploying an older payload without exit 75 is recorded when it occurs.",
+    "first_root_run_id": null,
+    "later_pin_bump_root_run_id": null
+  }
+}
