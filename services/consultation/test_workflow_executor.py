@@ -1303,7 +1303,8 @@ def test_subject_field_contract_names_assertable_fields_per_cited_item():
 def test_panel_records_rejection_detail_on_memo_sends_contract_and_issued_research_reader(stack, monkeypatch, tmp_path):
     from services.consultation.client import ConsultationServiceClient
     from services.consultation.tests.test_persona_panel_integration import (
-        INITIATOR, SERVICE_TOKEN, TENANT, _bootstrap, _config, _get, _provider, _provider_fake, triggers)
+        INITIATOR, SERVICE_TOKEN, TENANT, _bootstrap, _config, _get, _provider, _provider_fake, trial_admission_panel,
+        triggers)
 
     # Hosted shape: the shared research token is the persona viewer; consultation has its own reader file.
     issued = "synthetic.case-file-research.reader"
@@ -1324,8 +1325,7 @@ def test_panel_records_rejection_detail_on_memo_sends_contract_and_issued_resear
 
     _bootstrap(stack)
     risk = triggers.RISK_PERSONA_ID
-    requirement = triggers.required_consultation(
-        "trial_admission", "reg-trial", initiator_persona_id=INITIATOR, target_version="1")
+    requirement, panel_kwargs = trial_admission_panel()
     answers = {p.persona_id: "approve" for p in requirement.participants}
     with _provider_fake(answers) as fake:
         config = _config(stack, f"http://127.0.0.1:{fake.server_address[1]}/contribute")
@@ -1342,7 +1342,7 @@ def test_panel_records_rejection_detail_on_memo_sends_contract_and_issued_resear
         monkeypatch.setattr(provider, "obtain", obtain)
         created = ConsultationServiceClient(
             base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT
-        ).open_persona_panel(requirement, persona_id=INITIATOR, trace_id="trace-subject")
+        ).open_persona_panel(requirement, trace_id="trace-subject", **panel_kwargs)
         state = WorkflowStateStore(config.state_path)
         result = wf.run_tick(config=config, state=state, provider=provider)
     assert result["completed"] == 1, result
