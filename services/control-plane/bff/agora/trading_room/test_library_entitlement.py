@@ -59,3 +59,28 @@ def test_user_retained_payload_bytes_counts_idempotency_receipts():
     after = store.user_retained_payload_bytes("t1", "u1")
     assert after - before >= 2000
     assert store.user_retained_payload_bytes("t1", "u2") == 0
+
+
+def test_dependency_lock_populates_plugins_vega_and_factor_rules():
+    import pytest
+    from .library_models import LibraryError
+    from .library_service import LibraryService
+
+    svc = LibraryService.__new__(LibraryService)
+    digest = "a" * 64
+    widgets = [
+        {"widgetType": "factor_series", "id": "w1", "query": {"rule_ref": "r1", "rule_digest": digest},
+         "rendererAdapter": "vega_lite",
+         "dependencyPins": {"vega": {"vega_lite": "5.21.0", "vega": "5.30.0", "vega_interpreter": "1.0.0"}}},
+        {"widgetType": "plug", "id": "w2", "query": {}, "plugin": {
+            "plugin_id": "p", "plugin_version": "1.2.3", "artifact_digest": "sha256:" + "b" * 64,
+            "host_api_version": "1.0.0"}},
+    ]
+    assert svc._factor_rule_pins(widgets)[0]["rule_digest"] == digest
+    assert svc._vega_runtime(widgets)["adapter_contract_version"] == "1.0.0"
+    assert svc._plugin_pins(widgets, {})[0]["plugin_version"] == "1.2.3"
+    assert svc._vega_runtime([{"widgetType": "x", "query": {}}]) is None
+    with pytest.raises(LibraryError):
+        svc._vega_runtime([{"rendererAdapter": "vega_lite"}])
+    with pytest.raises(LibraryError):
+        svc._factor_rule_pins([{"query": {"rule_ref": "r", "rule_digest": "latest"}}])

@@ -444,8 +444,9 @@ class LibraryService:
                 "revision_id": revision_id,
                 "content_sha256": content_sha,
             },
-            "plugins": [],
-            "factor_rules": [],
+            "plugins": self._plugin_pins(widgets, entries),
+            "vega_runtime": self._vega_runtime(widgets),
+            "factor_rules": self._factor_rule_pins(widgets),
             "data_requirements": [
                 {"data_source_id": str(w.get("dataSource") or ""), "required_fields": [],
                  "query_param_schema_digest": sha256_hex(w.get("query") or {}),
@@ -459,6 +460,75 @@ class LibraryService:
         }
         self._assert_pinned(lock)
         return lock
+
+    @staticmethod
+    def _pick(node: Any, *names: str) -> Any:
+        if isinstance(node, dict):
+            for n in names:
+                if node.get(n) not in (None, ""):
+                    return node[n]
+        return None
+
+    def _plugin_pins(self, widgets: List[Dict[str, Any]], entries: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Exact plugin pins from the widget's declared plugin, falling back to the registry release descriptor."""
+        pins: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for w in widgets:
+            wtype = str(w.get("widgetType") or "")
+            declared = w.get("plugin") if isinstance(w.get("plugin"), dict) else None
+            desc = (entries.get(wtype) or {}).get("plugin")
+            src = declared or (desc if isinstance(desc, dict) else None)
+            if not src:
+                continue
+            pin = {"widget_type": wtype, **{k: str(src.get(k) or "") for k in
+                   ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")}}
+            if not all(pin[k] for k in ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")):
+                raise validation("library_unpinned_dependency_rejected", "Plugin pin is incomplete")
+            pins[(wtype, pin["plugin_id"])] = pin
+        return [pins[k] for k in sorted(pins)]
+
+    def _vega_runtime(self, widgets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Vega runtime pin required (and exact) whenever any widget uses the vega_lite adapter."""
+        merged: Dict[str, str] = {}
+        needs = False
+        for w in widgets:
+            adapter = self._pick(w, "renderer_adapter", "rendererAdapter") or self._pick(w.get("chartSpec"), "adapter")
+            pins = self._pick(w, "dependency_pins", "dependencyPins") or {}
+            vega = pins.get("vega") if isinstance(pins, dict) else None
+            if adapter != "vega_lite" and not vega:
+                continue
+            needs = True
+            if not isinstance(vega, dict) or not all(vega.get(k) for k in ("vega_lite", "vega", "vega_interpreter")):
+                raise validation("library_unpinned_dependency_rejected", "vega_lite widget requires exact vega pins")
+            for k in ("vega_lite", "vega", "vega_interpreter"):
+                if merged.setdefault(k, str(vega[k])) != str(vega[k]):
+                    raise validation("library_unpinned_dependency_rejected", "Widgets pin conflicting Vega runtimes")
+        if not needs:
+            return None
+        return {
+            "chart_spec_version": "2.1",
+            "adapter_contract_version": merged["vega_interpreter"],
+            "release_build_manifest_ref": f"vega-lite@{merged['vega_lite']}+vega@{merged['vega']}",
+        }
+
+    def _factor_rule_pins(self, widgets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Factor-rule pins from FactorSeriesQueryV2-style widget queries (rule digest is the exact identity)."""
+        rules: Dict[str, Dict[str, Any]] = {}
+        for w in widgets:
+            q = w.get("query")
+            ref = self._pick(q, "rule_ref")
+            if not ref:
+                continue
+            digest = str(self._pick(q, "rule_digest") or "")
+            if not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise validation("library_unpinned_dependency_rejected", "Factor rule requires a 64-hex rule_digest")
+            rules[str(ref)] = {
+                "rule_ref": str(ref),
+                "rule_version": str(self._pick(q, "rule_version") or digest),
+                "rule_digest": digest,
+                "evaluator_semantics_version": str(self._pick(q, "evaluator_semantics_version") or "factor_rule_eval.v2"),
+                "parameter_schema_digest": sha256_hex(self._pick(q, "parameters") or {}),
+            }
+        return [rules[k] for k in sorted(rules)]
 
     @staticmethod
     def _assert_pinned(lock: Dict[str, Any]) -> None:
@@ -1494,7 +1564,8 @@ class LibraryService:
             asset["current_draft_revision_id"] = rev["revision_id"]
             asset["etag"] = self._asset_etag(asset)
             self._reindex_asset(tx, asset, now)
-            return LibraryOpResult(status=201, etag=asset["etag"], body={"assetId": asset_id}, ref={"assetId": asset_id},
+            view = self._asset_view(asset, tx, caller, owner_view=True)
+            return LibraryOpResult(status=201, etag=asset["etag"], body={"asset": view}, ref={"assetId": asset_id},
                                    audit={"asset_id": asset_id, "revision_id": rev["revision_id"],
                                           "payload_bytes_delta": rev["payload_bytes"], "summary": {"verified": verified}})
 
@@ -1502,28 +1573,8 @@ class LibraryService:
                             metadata_bytes=json_bytes(meta))
 
     def render_result(self, result: AtomicCommitResult, identity: Any) -> Dict[str, Any]:
-        """Response body for a fresh or replayed commit (truncated receipts are rebuilt from refs)."""
-        body = result.response_body
-        if not body.get("_truncated") and not (set(body) == {"assetId"}):
-            return body
-        ref = body.get("_ref") or body
-        caller = self._caller(identity)
-        if "exportOf" in ref:
-            def run(tx: Any) -> Dict[str, Any]:
-                return self._build_package(tx, caller, asset_id=ref["exportOf"].get("assetId"),
-                                           release_id=ref["exportOf"].get("releaseId"))
-            return self.store.library_read(run, tenant_id=caller["tenant_id"])
-        if ref.get("assetId") and not ref.get("releaseId"):
-            return {"asset": self.get_asset(ref["assetId"], identity)[0]}
-        if ref.get("releaseId"):
-            return {"release": self.get_release(ref["releaseId"], identity)}
-        if ref.get("installationId"):
-            return {"installation": self.get_installation(ref["installationId"], identity)}
-        if ref.get("entryId"):
-            def run2(tx: Any) -> Dict[str, Any]:
-                return {"entry": self._collection_view(tx, self._own_collection(tx, ref["entryId"], caller), caller)}
-            return self.store.library_read(run2, tenant_id=caller["tenant_id"])
-        return body
+        """Response body for a fresh or replayed commit: always the exact immutable stored response."""
+        return result.response_body
 
     # ------------------------------------------------------------------
     # installations: preview / apply / upgrade / rollback / uninstall
@@ -1897,11 +1948,13 @@ class LibraryService:
         )
 
     def workspace_for_receipt(self, body: Dict[str, Any], identity: Any) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-        workspace, scope = self.trs.load_workspace_for_identity(
-            workspace_id=str(body.get("workspaceId")), identity=identity)
-        version = self.store.get_workspace_version_record(
-            workspace["id"], str(body.get("versionId")), tenant_id=scope["tenant_id"], user_id=scope["user_id"])
-        return workspace, version
+        """Replay of a Workspace commit: exact immutable snapshot from the receipt, after re-checking the caller's access."""
+        self.trs.load_workspace_for_identity(workspace_id=str(body.get("workspaceId")), identity=identity)  # 404 if no access
+        workspace = body.get("workspace")
+        if not isinstance(workspace, dict):
+            raise LibraryError(409, "RESOURCE_CONFLICT", "library_replay_snapshot_missing",
+                               "Idempotent receipt has no immutable response snapshot")
+        return copy.deepcopy(workspace), copy.deepcopy(body.get("version"))
 
     def _preview_workspace(self, preview_id: str, caller: Dict[str, Any]) -> str:
         def run(tx: Any) -> Optional[str]:

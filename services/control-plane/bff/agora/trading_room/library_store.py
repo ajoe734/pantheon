@@ -971,6 +971,10 @@ class LibraryStoreMixin:
                 "dashboardVersion": workspace.get("dashboardVersion"),
                 "etag": etag,
                 **(built.get("body") or {}),
+                # immutable exact-response snapshot: replay never re-reads live Workspace/installation objects
+                "workspace": copy.deepcopy(workspace),
+                "version": copy.deepcopy(version),
+                "installation": copy.deepcopy(built.get("installation")),
             }
             self.previews.sync_status()
             self._record_receipt(

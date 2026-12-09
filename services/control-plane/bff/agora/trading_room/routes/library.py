@@ -58,9 +58,7 @@ def build_library_router(ctx: TradingRoomRouteContext) -> APIRouter:
         workspace, version = result.workspace, result.version
         if workspace is None:  # idempotent replay: rebuild from the committed receipt
             workspace, version = library.workspace_for_receipt(body, identity)
-        installation = result.installation
-        if installation is None and body.get("installationId"):
-            installation = guard(lambda: library.get_installation(str(body["installationId"]), identity))
+        installation = result.installation if result.installation is not None else body.get("installation")
         extra = {k: body[k] for k in ("mode", "draftAssetId") if body.get(k)}
         etag = result.etag or _workspace_etag(workspace)
         response.headers["ETag"] = etag
