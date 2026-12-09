@@ -212,3 +212,177 @@ def test_backfill_conflicting_legacy_library_receipt_fails_closed():
         store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
     row = _q(schema, "SELECT request_sha256 FROM {s}.trading_room_idempotency WHERE idempotency_key = %s", ("dup-key",))
     assert row and row[0][0] == "a" * 64
+
+
+# ---------------------------------------------------------------------------
+# AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208: atomic receipts, exact replay, SQL repository
+# ---------------------------------------------------------------------------
+
+from .library_repository import (  # noqa: E402
+    AuthenticatedScope, LibrarySearchQuery, MemoryLibraryRepository, PostgresLibraryRepository,
+)
+from .store import TradingRoomStore  # noqa: E402
+
+PROPOSALS = "/bff/agora/strategies/{}/trading-room/proposals"
+
+
+def _pg_app():
+    schema = _schema()
+    store = store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema)
+    return schema, store, make_app(store, Clock())
+
+
+def _proposals_in_state(schema: str) -> int:
+    return _q(schema, "SELECT count(*) FROM {s}.trading_room_store_state s, "
+                      "jsonb_object_keys(s.payload->'_workspace_proposals') WHERE s.state_id='trading-room-v1'")[0][0]
+
+
+def test_pre_receipt_fault_rolls_back_mutation_and_retry_creates_exactly_one_proposal():
+    schema, store, client = _pg_app()
+    key = idem()
+    real = store.record_idempotency_receipt
+    calls = {"n": 0}
+
+    def faulty(*a, **kw):
+        calls["n"] += 1
+        raise RuntimeError("injected fault before receipt")
+
+    store.record_idempotency_receipt = faulty
+    with pytest.raises(RuntimeError, match="injected fault"):
+        client.post(PROPOSALS.format("strat-new"), headers=h(**{"Idempotency-Key": key}),
+                    json={"strategyVersion": "V4"})
+    store.record_idempotency_receipt = real
+    assert calls["n"] == 1
+    assert _q(schema, "SELECT count(*) FROM {s}.trading_room_idempotency")[0][0] == 0
+    assert _proposals_in_state(schema) == 0  # mutation rolled back with the missing receipt
+    first = client.post(PROPOSALS.format("strat-new"), headers=h(**{"Idempotency-Key": key}),
+                        json={"strategyVersion": "V4"})
+    assert first.status_code == 201, first.text
+    again = client.post(PROPOSALS.format("strat-new"), headers=h(**{"Idempotency-Key": key}),
+                        json={"strategyVersion": "V4"})
+    assert again.status_code == 201 and again.json()["data"]["proposalId"] == first.json()["data"]["proposalId"]
+    assert _proposals_in_state(schema) == 1  # never a duplicate proposal
+
+
+def test_workspace_v2_replay_after_v3_returns_exact_v2_body_and_etag():
+    schema, store, client = _pg_app()
+    ws = make_workspace(client)
+    wid = ws["workspace"]["id"]
+    widget = ws["workspace"]["views"][0]["widgets"][0]
+
+    def move(etag, x, key):
+        return client.patch(f"/bff/agora/trading-room/workspaces/{wid}/layout",
+                            headers=h(**{"Idempotency-Key": key, "If-Match": etag}),
+                            json={"operations": [{"op": "move_widget", "widgetId": widget["id"],
+                                                  "placement": {**widget["placement"], "x": x}}]})
+
+    k2 = idem()
+    v2 = move(ws["etag"], 1, k2)
+    assert v2.status_code == 200, v2.text
+    v3 = move(v2.headers["etag"], 2, idem())
+    assert v3.status_code == 200 and v3.headers["etag"] != v2.headers["etag"]
+    replay = move(ws["etag"], 1, k2)  # identical retried request after the workspace advanced to v3
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.headers["etag"] == v2.headers["etag"]
+    assert replay.json() == v2.json()  # exact v2 body, not the live v3 workspace
+    assert replay.json()["data"]["dashboardVersion"] == 2
+
+
+def test_large_response_receipt_is_exact_immutable_payload_not_a_truncation_stub():
+    schema, store, client = _pg_app()
+    key = idem()
+    body = {"strategyVersion": "V4"}
+    first = client.post(PROPOSALS.format("strat-big"), headers=h(**{"Idempotency-Key": key}), json=body)
+    assert first.status_code == 201, first.text
+    mode, nbytes, shape = _q(schema, "SELECT response_mode, response_bytes, response_shape_id "
+                                     "FROM {s}.trading_room_idempotency WHERE idempotency_key = %s", (key,))[0]
+    assert nbytes > 4096 and mode == "immutable_refs"
+    assert _q(schema, "SELECT payload_bytes FROM {s}.trading_room_idempotency_payloads")[0][0] == nbytes
+    assert _q(schema, "SELECT count(*) FROM {s}.trading_room_idempotency WHERE response_body::text LIKE '%%_truncated%%'")[0][0] == 0
+    # mutate the stored proposal afterwards: replay must still return the ORIGINAL immutable bytes
+    pid = first.json()["data"]["proposalId"]
+    restarted = make_app(store_module.PostgresTradingRoomStore(dsn=_dsn(), schema=schema), Clock())
+    replay = restarted.post(PROPOSALS.format("strat-big"), headers=h(**{"Idempotency-Key": key}), json=body)
+    assert replay.status_code == 201 and replay.json() == first.json()
+    assert replay.json()["data"]["proposalId"] == pid
+    mismatch = restarted.post(PROPOSALS.format("strat-big"), headers=h(**{"Idempotency-Key": key}),
+                              json={"strategyVersion": "V9"})
+    assert mismatch.status_code == 409
+
+
+def _seed_library(client, ws):
+    mine, e1 = create_widget(client, ws, title="alpha private")
+    tenant_asset, _rel, _e = published(client, ws, title="alpha tenant")
+    for i in range(5):
+        published(client, ws, title=f"beta tenant {i}")
+    return mine, tenant_asset
+
+
+def _scope(user, tenant="t1"):
+    return AuthenticatedScope(tenant_id=tenant, user_id=user)
+
+
+def test_sql_repository_acl_filter_sort_and_keyset_pagination_match_memory_double():
+    schema, store, client = _pg_app()
+    ws = make_workspace(client)
+    ws_t2 = make_workspace(client, "u9", "t2", strategy="strat-t2")
+    _seed_library(client, ws)
+    create_widget(client, ws_t2, user="u9", tenant="t2", title="alpha foreign tenant")
+    repo = PostgresLibraryRepository(schema, connect=store._connect)
+    with store._connect() as conn:
+        mem = TradingRoomStore()
+        from .library_pg import LibraryRelationalCodec
+        LibraryRelationalCodec(schema).load(conn, mem, None, with_library=True)
+    twin = MemoryLibraryRepository(mem)
+
+    def walk(r, who, **kw):
+        seen, cursor, pages = [], None, 0
+        while True:
+            page = r.search(who, LibrarySearchQuery(limit=2, cursor=cursor, **kw))
+            assert len(page.items) <= 2
+            seen += [i["assetId"] if "assetId" in i else json.dumps(i, sort_keys=True) for i in page.items]
+            pages += 1
+            if not page.next_cursor:
+                return seen, page.total, pages
+            cursor = page.next_cursor
+
+    seen_u1, total_u1, pages = walk(repo, _scope("u1"), scope="all")
+    assert total_u1 == 13 and len(seen_u1) == 13 and pages == 7  # 1 private + 6 x (private + shared_release)
+    assert walk(twin, _scope("u1"), scope="all") == (seen_u1, total_u1, pages)  # memory double parity
+    # ACL is SQL-level: u2 never sees u1's private asset nor another tenant's rows; tenant-published are visible
+    seen_u2, total_u2, _ = walk(repo, _scope("u2"), scope="all")
+    assert total_u2 == 6 and walk(twin, _scope("u2"), scope="all")[:2] == (seen_u2, total_u2)
+    assert walk(repo, _scope("u9", "t2"), scope="all")[1] == 1
+    assert repo.search(_scope("nobody", "t3"), LibrarySearchQuery()).total == 0
+    # filter + free text tokens are conjunctive
+    filtered = repo.search(_scope("u2"), LibrarySearchQuery(q="beta tenant", scope="tenant"))
+    assert filtered.total == 5
+    assert twin.search(_scope("u2"), LibrarySearchQuery(q="beta tenant", scope="tenant")).total == 5
+    assert repo.search(_scope("u2"), LibrarySearchQuery(q="alpha", scope="mine")).total == 0
+    assert repo.search(_scope("u1"), LibrarySearchQuery(q="alpha", scope="mine")).total == 3
+    with pytest.raises(Exception):
+        repo.search(_scope("u1"), LibrarySearchQuery(cursor="not-a-cursor"))
+
+
+def test_sql_repository_pushes_acl_and_limit_into_the_query_not_python():
+    schema, store, client = _pg_app()
+    ws = make_workspace(client)
+    _seed_library(client, ws)
+    statements = []
+    real = store._connect
+
+    class Spy:
+        def __init__(self, conn): self._c = conn
+        def execute(self, sql, params=None):
+            statements.append(sql)
+            return self._c.execute(sql, params)
+        def __enter__(self): self._c.__enter__(); return self
+        def __exit__(self, *a): return self._c.__exit__(*a)
+
+    repo = PostgresLibraryRepository(schema, connect=lambda: Spy(real()))
+    page = repo.search(_scope("u2"), LibrarySearchQuery(limit=2))
+    assert len(page.items) == 2 and page.total == 6
+    page_sql = [s for s in statements if "projection_json" in s][0]
+    assert "tenant_id = %(tenant)s" in page_sql and "LIMIT" in page_sql and "ORDER BY" in page_sql
+    assert "library_access_grants" in page_sql  # grant ACL evaluated in SQL
+    assert not [s for s in statements if "FROM \"%s\".library_search_index" % schema in s and "WHERE" not in s]

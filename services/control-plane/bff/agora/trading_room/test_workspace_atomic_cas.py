@@ -285,3 +285,51 @@ def test_no_duplicate_mutation_wrapper_remains():
     assert "self.store.upsert_workspace(" not in src
     assert "def record_workspace_version(" not in src  # non-atomic wrapper retired
     assert src.count("commit_workspace_mutation(") == 1
+
+
+# ------------------------------------------------------------------ memory double parity (UoW rollback)
+
+def test_memory_pre_receipt_fault_rolls_back_and_retry_creates_exactly_one_proposal():
+    store = TradingRoomStore()
+    client = make_app(store, Clock())
+    key = idem()
+    real = store.record_idempotency_receipt
+
+    def boom(*_a, **_k):
+        raise RuntimeError("injected fault before receipt")
+
+    store.record_idempotency_receipt = boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        client.post("/bff/agora/strategies/s-x/trading-room/proposals", headers=h(**{"Idempotency-Key": key}),
+                    json={"strategyVersion": "V4"})
+    store.record_idempotency_receipt = real  # type: ignore[method-assign]
+    assert store._workspace_proposals == {} and store.idempotency_receipt_count("t1", "u1") == 0
+    first = client.post("/bff/agora/strategies/s-x/trading-room/proposals", headers=h(**{"Idempotency-Key": key}),
+                        json={"strategyVersion": "V4"})
+    replay = client.post("/bff/agora/strategies/s-x/trading-room/proposals", headers=h(**{"Idempotency-Key": key}),
+                         json={"strategyVersion": "V4"})
+    assert first.status_code == replay.status_code == 201 and replay.json() == first.json()
+    assert len(store._workspace_proposals) == 1
+
+
+def test_memory_large_receipt_is_exact_not_truncated_and_oversize_fails_pre_commit(monkeypatch):
+    from . import library_budgets as B
+    store = TradingRoomStore()
+    client = make_app(store, Clock())
+    key = idem()
+    first = client.post("/bff/agora/strategies/s-big/trading-room/proposals", headers=h(**{"Idempotency-Key": key}),
+                        json={"strategyVersion": "V4"})
+    assert first.status_code == 201
+    stored = next(iter(store._idempotency_receipts.values()))["response_body"]
+    assert "_truncated" not in stored and "proposal" in stored
+    monkeypatch.setattr(B, "IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES", 64)
+    from .library_models import LibraryError
+    with pytest.raises(LibraryError):
+        client.post("/bff/agora/strategies/s-big2/trading-room/proposals", headers=h(**{"Idempotency-Key": idem()}),
+                    json={"strategyVersion": "V4"})
+    assert "s-big2" not in json_dump(store._workspace_proposals)
+
+
+def json_dump(value: Any) -> str:
+    import json
+    return json.dumps(value, default=str)
