@@ -590,3 +590,32 @@ def test_acceptance_viewer_credentials_only_in_probe_step_env():
     assert "steps.plan.outputs.redacts_output == 'true'" in env["ACCEPTANCE_VIEWER_CLIENT_SECRET"]
     assert text.count("ACCEPTANCE_VIEWER_CLIENT_SECRET") == 1
     assert "ACCEPTANCE_VIEWER" not in "".join(WORKFLOW[True]["workflow_dispatch"]["inputs"])
+
+
+def test_rollback_baseline_consumer_split_between_served_bff_and_fe_manifest():
+    """Served backend feeds capture/seal/compensation/rollback; FE manifest backend
+    stays the predecessor identity for cross_repo_release_controller.py."""
+    assert DEPLOY["permissions"]["actions"] == "read"
+    assert DEPLOY["outputs"]["previous_backend_sha"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert DEPLOY["outputs"]["previous_fe_manifest_backend_sha"] == "${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+    assert DEPLOY["outputs"]["previous_frontend_sha"] == "${{ steps.rollback_baseline.outputs.frontend_sha }}"
+
+    # Capture, deploy (seal), and deploy-job compensation take served backend + FE manifest backend.
+    assert step(DEPLOY, "artifact_baseline")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "artifact_baseline")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+    assert step(DEPLOY, "deploy")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "deploy")["env"]["PANTHEON_DEV_ROLLBACK_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "deploy")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+    assert step(DEPLOY, "deploy_compensation")["env"]["PANTHEON_ROLLBACK_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "deploy_compensation")["env"]["PANTHEON_DEV_ROLLBACK_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "deploy_compensation")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+
+    # Coordinate job: frontend_release keeps FE manifest backend for --predecessor-bff-sha,
+    # while final_artifact_verify and compensation use served backend + FE manifest backend.
+    fe_step = step(COORDINATE, "frontend_release")
+    assert fe_step["env"]["PREVIOUS_BACKEND_SHA"] == "${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}"
+    assert '--predecessor-bff-sha "${PREVIOUS_BACKEND_SHA}"' in fe_step["run"]
+    for name in ("final_artifact_verify", "compensation"):
+        env = step(COORDINATE, name)["env"]
+        assert env["PANTHEON_ROLLBACK_BACKEND_SHA"] == "${{ needs.deploy-dev.outputs.previous_backend_sha }}"
+        assert env["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}"

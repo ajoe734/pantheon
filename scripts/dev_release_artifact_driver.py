@@ -214,9 +214,17 @@ def _url(value, kind):
     return value.rstrip("/")
 
 
+def _previous_fe_manifest_backend_sha(args) -> str:
+    value = getattr(args, "previous_fe_manifest_backend_sha", None)
+    if value is None or value == "":
+        return args.previous_backend_sha
+    return a._match(value, a.SHA, "previous_fe_manifest_backend_sha")
+
+
 def _identity(args):
     for name in ("controller_sha", "candidate_backend_sha", "candidate_frontend_sha", "previous_backend_sha", "previous_frontend_sha"):
         a._match(getattr(args, name), a.SHA, name)
+    _previous_fe_manifest_backend_sha(args)
     a._match(args.candidate_id, a.DIGEST, "candidate ID")
     if not re.fullmatch(r"[0-9]{1,20}", args.run_id) or not re.fullmatch(r"[0-9]{1,10}", args.attempt):
         raise a.ArtifactError("invalid run/attempt")
@@ -826,8 +834,9 @@ def _load(args, identity, manifest_path):
         raise a.ArtifactError("outer manifest scope mismatch")
     a._match(outer["compose_sha256"], a.DIGEST, "baseline Compose digest")
     a._match(outer["image_bundle_sha256"], a.DIGEST, "image bundle digest")
+    expected_fe_backend = _previous_fe_manifest_backend_sha(args)
     if (not isinstance(outer["frontend"], dict) or outer["frontend"].get("frontend_sha") != args.previous_frontend_sha or
-        outer["frontend"].get("backend_sha") != args.previous_backend_sha):
+        outer["frontend"].get("backend_sha") != expected_fe_backend):
         raise a.ArtifactError("FE source pair is not the admitted baseline")
     _validate_config(outer["baseline_nonsecret_config"])
     try:
@@ -957,8 +966,9 @@ def run(args, *, docker, http, barrier):
     compose = _compose_bytes(args.compose_file, target_sha)
     compose_digest = hashlib.sha256(compose).hexdigest()
     if args.command == "capture":
+        expected_fe_backend = _previous_fe_manifest_backend_sha(args)
         frontend = a.capture_frontend(release_store=args.fe_release_store, live_link=args.fe_live_link,
-                                      frontend_sha=args.previous_frontend_sha, backend_sha=args.previous_backend_sha)
+                                      frontend_sha=args.previous_frontend_sha, backend_sha=expected_fe_backend)
         _public(args, frontend, http, barrier)
         owners_before = _owners(docker)
         config_before = _config(docker)
@@ -1095,6 +1105,7 @@ def parse_args(argv=None):
     for name in ("environment", "project-id", "vm", "candidate-id", "run-id", "attempt", "controller-sha",
                  "candidate-backend-sha", "candidate-frontend-sha", "previous-backend-sha", "previous-frontend-sha", "bff-url", "fe-url"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--previous-fe-manifest-backend-sha", default=None)
     parser.add_argument("--artifact-root", type=Path, default=ROOT)
     parser.add_argument("--compose-file", type=Path, required=True)
     parser.add_argument("--fe-release-store", type=Path, default=FE_STORE)
