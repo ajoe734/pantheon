@@ -5,7 +5,7 @@
   "reviewer": "Claude",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_dev_sha": "65ee68690",
+  "base_dev_sha": "341f2bc0f",
   "depends_on": [],
   "problem_register_classes": [
     "RC2",
@@ -56,16 +56,22 @@
   },
   "verification": {
     "passed": [
-      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_issue_dev_paper_principals.py scripts/test_persona_cycle_owner_ports_compose_contract.py scripts/test_compose_memory_limits.py scripts/test_persona_tool_mcp_runtime_compose_contract.py scripts/test_dev_paper_principal_renewal.py -> 162 passed, 0 failed (exit 0)",
-      "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test (npm run build && node --test dist/test/index.test.js) -> 39 passed, 0 failed (exit 0)",
-      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_current_l12_compose_wiring.py scripts/test_worker_tenant_compose_contract.py services/openclaw-gateway-adapter/test_compose_activation.py integrations/openclaw/test_governed_mcp_registration.py -> 31 passed, 0 failed (exit 0)",
-      "./.venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'node_e2e or test_tdb_01_to_05' -> 3 passed, 0 failed (exit 0)"
+      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_issue_dev_paper_principals.py scripts/test_persona_cycle_owner_ports_compose_contract.py scripts/test_compose_memory_limits.py scripts/test_persona_tool_mcp_runtime_compose_contract.py scripts/test_dev_paper_principal_renewal.py scripts/test_current_l12_compose_wiring.py scripts/test_worker_tenant_compose_contract.py services/openclaw-gateway-adapter/test_compose_activation.py integrations/openclaw/test_governed_mcp_registration.py -> 195 passed, 0 failed (exit 0)",
+      "./.venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'node_e2e or test_tdb_01_to_05' -> 3 passed, 0 failed (exit 0)",
+      "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test (npm run build && node --test dist/test/index.test.js) -> 39 passed, 0 failed (exit 0)"
     ],
     "ci_return_fix": {
       "returned_pr": 8690,
       "failed_check": "Test sweep (shard 0): scripts/test_persona_cycle_owner_ports_compose_contract.py::test_dev_persona_tool_broker_resolves_enabled_with_shared_token",
       "root_cause": "_persistent_secret_file unconditionally called os.chmod(resolved.parent, 0o700), which failed with PermissionError on pre-existing shared parent directories such as /tmp.",
       "fix": "Only chmod resolved.parent to 0o700 when _persistent_secret_file newly created the parent directory; added regression test test_persistent_secret_file_does_not_chmod_preexisting_parent_dir."
+    },
+    "merge_conflict_resolution": {
+      "returned_pr": 8690,
+      "reason": "mergeStateStatus=DIRTY after PR #8688 (CONSULT-PUBLISH-HISTORY-READ-WIRING-20261209) landed on dev",
+      "merged_origin_dev_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "conflicting_file": "scripts/test_issue_dev_paper_principals.py",
+      "resolution": "Merged origin/dev (341f2bc0f) preserving both CONSULT-PUBLISH-HISTORY-READ-WIRING-20261209's test_consultation_publish_history_reader_is_viewer_and_wired_to_consultation_only and this task's P2 MCP secret/flag tests; re-ran all focused pytest (195 + 3 passed) and pantheon-persona-tools typecheck+test (39 passed)."
     },
     "not_run_or_environment_limited": [
       "Hosted dev deployment and post-deploy read-only probes (DEV-B mcp.servers readback, P2-A/P2-B/P2-C live calls) have not been executed yet; delivery state remains unmerged/undeployed/unaccepted until Root deploy."
