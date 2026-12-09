@@ -360,35 +360,96 @@ def test_empty_filtered_page_with_next_token_is_followed() -> None:
 
 
 def test_deadline_is_enforced_on_every_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
     monkeypatch.setenv("PANTHEON_BFF_EVIDENCE_OWNER_READ_TIMEOUT_SECONDS", "0.1")
 
-    def timed(read: Any) -> Tuple[Any, float]:
-        started = time.monotonic()
-        out = personas_service._pm12_read_all_evidence_pages(read)
-        return out, time.monotonic() - started
+    # 1. Single page slower than the budget: returns None while worker is still blocked.
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
 
-    # single page slower than the budget
-    out, took = timed(lambda **kw: (time.sleep(0.4), _result([{"ref_id": "a"}], None))[1])
-    assert out is None and took < 0.25, took
+    def slow_first(**_kw: Any):
+        entered.set()
+        try:
+            release.wait(timeout=10.0)
+            return _result([{"ref_id": "a"}], None)
+        finally:
+            finished.set()
 
-    # first page fast, next page slow (offset path)
+    try:
+        out = personas_service._pm12_read_all_evidence_pages(slow_first)
+        assert out is None
+        assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
+
+    # 2. First page fast, next pages slow (offset path: 9 remaining pages > 8 workers).
+    entered_next = threading.Event()
+    release_next = threading.Event()
+    lock = threading.Lock()
+    started_next = 0
+    finished_next = 0
+    all_next_done = threading.Condition(lock)
+
     def slow_next(**kw: Any):
+        nonlocal started_next, finished_next
         if kw["page_token"] is None:
-            time.sleep(0.02)
             return _result([{"ref_id": str(i)} for i in range(500)], "500", 5_000)
-        time.sleep(0.4)
-        return _result([{"ref_id": "x"}], None, 5_000)
+        with lock:
+            started_next += 1
+        entered_next.set()
+        try:
+            release_next.wait(timeout=10.0)
+            return _result([{"ref_id": "x"}], None, 5_000)
+        finally:
+            with all_next_done:
+                finished_next += 1
+                all_next_done.notify_all()
 
-    out, took = timed(slow_next)
-    assert out is None and took < 0.25, took  # 9 remaining pages > 8 workers
+    try:
+        out = personas_service._pm12_read_all_evidence_pages(slow_next)
+        assert out is None
+        assert entered_next.is_set()
+        with lock:
+            assert finished_next == 0
+    finally:
+        release_next.set()
+        with all_next_done:
+            assert all_next_done.wait_for(lambda: finished_next >= started_next, timeout=10.0)
 
-    # opaque-token sequential path
-    def opaque(**kw: Any):
-        time.sleep(0.04)
-        return _result([{"ref_id": "o"}], "t-" + str(time.monotonic()), None)
+    # 3. Opaque-token sequential path: patched clock exhausts the shared deadline
+    # across sequential pages so _pm12_read_all_evidence_pages stops instead of looping.
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    opaque_entered, opaque_release, opaque_finished = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    opaque_calls = 0
 
-    out, took = timed(opaque)
-    assert out is None and took < 0.25, took
+    def opaque(**_kw: Any):
+        nonlocal opaque_calls
+        opaque_calls += 1
+        clock[0] += 0.04
+        if opaque_calls == 4:
+            opaque_entered.set()
+            try:
+                opaque_release.wait(timeout=10.0)
+                return _result([{"ref_id": "o"}], f"t-{opaque_calls}", None)
+            finally:
+                opaque_finished.set()
+        return _result([{"ref_id": "o"}], f"t-{opaque_calls}", None)
+
+    try:
+        out = personas_service._pm12_read_all_evidence_pages(opaque)
+        assert out is None
+        assert opaque_calls <= 4
+        assert not opaque_finished.is_set()
+    finally:
+        opaque_release.set()
+        if opaque_entered.is_set():
+            assert opaque_finished.wait(timeout=10.0)
 
 
 class _WindowOwner:
