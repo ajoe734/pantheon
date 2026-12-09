@@ -1109,8 +1109,9 @@ time.sleep(30.0)
             )
             assert code_cross_tenant == 403
 
-            # Authorized mid-flight cancel must succeed immediately on the live event loop.
-            cancel_started = time.monotonic()
+            # Authorized mid-flight cancel must be answered while the 30 s worker is still running:
+            # the request's own 3 s socket timeout (not asserted) fails the test if the cancel
+            # waits for the worker instead of killing it.
             code_cancel, cancel_body = _http_json(
                 "POST",
                 f"/api/research-worker-gateway/jobs/{job_id_mcp}/cancel",
@@ -1119,7 +1120,6 @@ time.sleep(30.0)
                 timeout=3.0,
             )
             assert code_cancel == 200, cancel_body
-            assert time.monotonic() - cancel_started < 3.0
             assert isinstance(cancel_body, dict)
             assert cancel_body["status"] == "canceled"
             assert cancel_body["cancel_reason"] == "operator_midflight_mcp_cancel"

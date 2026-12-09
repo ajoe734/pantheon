@@ -305,6 +305,19 @@ def resolve_ledger_pnl_currency(
     return None, "unknown", "no_currency_fact"
 
 
+def trading_scope_bindings(bindings: Sequence[Any]) -> List[Mapping[str, Any]]:
+    """Bindings that can enter the trading scope (not retired or failed, trading stage).
+
+    The same pre-filter admit_trading_scope applies before it resolves a persona,
+    so only these bindings' personas ever need to be read.
+    """
+    return [
+        b for b in bindings
+        if isinstance(b, Mapping) and not binding_is_retired_or_failed(b)
+        and normalize_trading_stage(b) in TRADING_STAGES
+    ]
+
+
 def admit_trading_scope(
     personas: Sequence[Mapping[str, Any]],
     bindings: Sequence[Mapping[str, Any]],
@@ -633,6 +646,12 @@ def _extract_ledger_cash(
     return None, "missing_ledger_cash"
 
 
+def raw_last_fill_at(raw: Mapping[str, Any]) -> Optional[str]:
+    """Time of the ledger's last fill, kept apart from as_of (the valuation time)."""
+    last_fill = raw.get("last_fill") if isinstance(raw.get("last_fill"), Mapping) else {}
+    return last_fill.get("at") or last_fill.get("occurred_at") or last_fill.get("filled_at") or last_fill.get("created_at")
+
+
 def extract_binding_ledger_performance(
     binding: Mapping[str, Any],
     raw: Optional[Mapping[str, Any]],
@@ -676,6 +695,7 @@ def extract_binding_ledger_performance(
         "currency_status": "unknown",
         "currency_reason": "source_unavailable",
         "as_of": None,
+        "last_fill_at": None,
         "period_start_at": None,
         "valuation_status": "unavailable",
         "valuation_failure_reason": None,
@@ -860,6 +880,7 @@ def extract_binding_ledger_performance(
             "currency_status": currency_status,
             "currency_reason": currency_reason,
             "as_of": as_of,
+            "last_fill_at": raw_last_fill_at(raw),
             "period_start_at": period_start_at,
             "valuation_status": valuation_status,
             "valuation_failure_reason": valuation_failure_code,
@@ -890,6 +911,7 @@ def compute_trading_portfolio_totals(
             "currency_status": "unknown",
             "currency_reason": "no_admitted_trading_runtimes",
             "as_of": None,
+            "last_fill_at": None,
             "unavailable_reasons": reasons,
             "persona_breakdown": [],
         }
@@ -953,6 +975,8 @@ def compute_trading_portfolio_totals(
 
     as_of_candidates = [str(row.get("as_of") or "").strip() for row in perf_rows if row.get("as_of")]
     as_of = max(as_of_candidates) if as_of_candidates else None
+    fill_candidates = [str(row.get("last_fill_at")).strip() for row in perf_rows if row.get("last_fill_at")]
+    last_fill_at = max(fill_candidates) if fill_candidates else None
 
     breakdown: List[Dict[str, Any]] = []
     for row in perf_rows:
@@ -997,12 +1021,13 @@ def compute_trading_portfolio_totals(
         "currency_status": currency_status,
         "currency_reason": currency_reason,
         "as_of": as_of,
+        "last_fill_at": last_fill_at,
         "unavailable_reasons": reasons,
         "persona_breakdown": breakdown,
     }
 
 
-def _extract_incident_ids_and_component(incident: Mapping[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+def extract_incident_ids_and_component(incident: Mapping[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Return (persona_id, binding_id, runtime_id, component) from structured fields or text."""
     metadata = incident.get("metadata") if isinstance(incident.get("metadata"), Mapping) else {}
     persona_id = str(incident.get("persona_id") or metadata.get("persona_id") or "").strip() or None
@@ -1202,7 +1227,7 @@ def build_cockpit_attention(
             continue
         seen_incident_ids.add(inc_id)
 
-        persona_id, binding_id, runtime_id, component = _extract_incident_ids_and_component(inc)
+        persona_id, binding_id, runtime_id, component = extract_incident_ids_and_component(inc)
         matched_binding = binding_by_id.get(binding_id) if binding_id else None
         if matched_binding is None and runtime_id:
             matched_binding = binding_by_runtime_id.get(runtime_id)

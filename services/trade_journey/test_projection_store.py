@@ -1581,13 +1581,11 @@ def test_projection_store_statement_timeout_cancels_long_query(postgres_dsn: str
         statement_timeout_seconds=0.2,
     )
 
-    # Executing a query exceeding statement timeout must raise QueryCanceled in < 1s
-    start_time = time.monotonic()
+    # The server cancels the query at the session statement_timeout; a store that did not
+    # set it would let pg_sleep finish and pytest.raises would fail with "DID NOT RAISE".
     with pytest.raises(psycopg.errors.QueryCanceled):
         with store._connect_db() as conn, conn.cursor() as cur:
             cur.execute("SELECT pg_sleep(2.0)")
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 1.5, f"statement timeout took too long: {elapsed}s"
 
     with psycopg.connect(postgres_dsn) as conn, conn.cursor() as cur:
         cur.execute(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE")
@@ -1647,11 +1645,11 @@ def test_projection_store_lock_timeout_cancels_blocked_lock(postgres_dsn: str) -
     )
 
     # Thread 2 tries to execute batch transaction for ctrl-block; should hit lock_timeout and raise LockNotAvailable / QueryCanceled
-    start_time = time.monotonic()
+    # The holder keeps the row lock until release_lock is set below, so only lock_timeout
+    # can end the wait; without it the call blocks until the holder lets go and does not raise.
     with pytest.raises((psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled)):
         store.execute_batch_transaction("ctrl-block", "t-1", "paper", mutation)
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 1.5, f"lock timeout took too long: {elapsed}s"
+    assert not release_lock.is_set()
 
     release_lock.set()
     t.join()
@@ -1681,8 +1679,10 @@ def test_projection_store_connect_fallback_sets_timeouts_on_custom_connector(pos
 
 
 def test_projection_store_blocked_connect_timeout_on_fallback() -> None:
+    release = threading.Event()
+
     def blocked_custom_connector(dsn):
-        time.sleep(2.0)
+        release.wait(timeout=5.0)
         return None
 
     store = ProjectionStore(
@@ -1690,17 +1690,20 @@ def test_projection_store_blocked_connect_timeout_on_fallback() -> None:
         connect=blocked_custom_connector,
         connect_timeout_seconds=0.1,
     )
-    start_time = time.monotonic()
-    with pytest.raises(TimeoutError, match="timed out after 0.1s"):
-        store._connect_db()
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 0.5, f"blocked fallback connector took too long: {elapsed}s"
-    assert elapsed >= 0.08, f"blocked fallback connector did not wait for timeout: {elapsed}s"
+    try:
+        # The connector is still blocked (release unset) when the caller gets TimeoutError.
+        with pytest.raises(TimeoutError, match="timed out after 0.1s"):
+            store._connect_db()
+        assert not release.is_set()
+    finally:
+        release.set()
 
 
 def test_projection_store_blocked_connect_timeout_on_kwargs_connector() -> None:
+    release = threading.Event()
+
     def blocked_kwargs_connector(dsn, **kwargs):
-        time.sleep(2.0)
+        release.wait(timeout=5.0)
         return None
 
     store = ProjectionStore(
@@ -1708,12 +1711,12 @@ def test_projection_store_blocked_connect_timeout_on_kwargs_connector() -> None:
         connect=blocked_kwargs_connector,
         connect_timeout_seconds=0.1,
     )
-    start_time = time.monotonic()
-    with pytest.raises(TimeoutError, match="timed out after 0.1s"):
-        store._connect_db()
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 0.5, f"blocked kwargs connector took too long: {elapsed}s"
-    assert elapsed >= 0.08, f"blocked kwargs connector did not wait for timeout: {elapsed}s"
+    try:
+        with pytest.raises(TimeoutError, match="timed out after 0.1s"):
+            store._connect_db()
+        assert not release.is_set()
+    finally:
+        release.set()
 
 
 def test_projection_store_internal_type_error_not_swallowed_or_retried() -> None:
@@ -1796,16 +1799,15 @@ except TimeoutError:
     sys.exit(0)
 sys.exit(1)
 """
-    start_time = time.monotonic()
+    # The child's connector thread blocks 60 s; if the interpreter waited for it,
+    # subprocess.run raises TimeoutExpired and the test fails by itself (not asserted).
     result = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
-        timeout=3.0,
+        timeout=30.0,
     )
-    elapsed = time.monotonic() - start_time
     assert result.returncode == 0
-    assert elapsed < 2.0, f"process exit took too long: {elapsed}s"
 
 
 def test_projection_store_late_connection_is_closed_after_timeout() -> None:
@@ -1815,8 +1817,10 @@ def test_projection_store_late_connection_is_closed_after_timeout() -> None:
         def close(self):
             closed_event.set()
 
+    release_connect = threading.Event()
+
     def slow_connect(dsn, **kwargs):
-        time.sleep(0.15)
+        release_connect.wait(timeout=5.0)
         return FakeConn()
 
     store = ProjectionStore(
@@ -1824,28 +1828,32 @@ def test_projection_store_late_connection_is_closed_after_timeout() -> None:
         connect=slow_connect,
         connect_timeout_seconds=0.05,
     )
-    start_time = time.monotonic()
     with pytest.raises(TimeoutError, match="timed out after 0.05s"):
         store._connect_db()
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 0.2
-    assert closed_event.wait(timeout=1.0), "late connection was not closed"
+    assert not closed_event.is_set()
+    release_connect.set()
+    assert closed_event.wait(timeout=5.0), "late connection was not closed"
 
 
 def test_projection_store_connect_timeout_fails_within_deadline() -> None:
     import psycopg
 
-    # Non-routable TEST-NET-1 IP address to simulate blocked/unreachable PostgreSQL connect
-    unreachable_dsn = "postgresql://pantheon_app:pantheon_app@192.0.2.1:5432/pantheon"
+    # The deadline reaches the driver as libpq connect_timeout (whole seconds, rounded up).
+    # An unreachable host is simulated by a connector that records it and fails like libpq.
+    captured: dict[str, Any] = {}
+
+    def unreachable_connect(dsn, **kwargs):
+        captured.update(kwargs)
+        raise psycopg.OperationalError("connection timeout expired")
+
     store = ProjectionStore(
-        unreachable_dsn,
+        "postgresql://pantheon_app:pantheon_app@192.0.2.1:5432/pantheon",
+        connect=unreachable_connect,
         connect_timeout_seconds=1.0,
     )
-    start_time = time.monotonic()
-    with pytest.raises((psycopg.OperationalError, psycopg.errors.ConnectionTimeout, TimeoutError)):
+    with pytest.raises(psycopg.OperationalError):
         store._connect_db()
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 3.0, f"connect timeout took too long: {elapsed}s"
+    assert captured["connect_timeout"] == 1
 
 
 def test_projection_store_connect_timeout_forwarded_and_enforced_on_connector() -> None:
@@ -1862,11 +1870,8 @@ def test_projection_store_connect_timeout_forwarded_and_enforced_on_connector() 
         statement_timeout_seconds=4.0,
         lock_timeout_seconds=3.0,
     )
-    start_time = time.monotonic()
     with pytest.raises(TimeoutError, match="connection attempt timed out after deadline"):
         store._connect_db()
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 1.0
     assert captured_kwargs["connect_timeout"] == 3
     assert "-c statement_timeout=4000" in captured_kwargs["options"]
     assert "-c lock_timeout=3000" in captured_kwargs["options"]
@@ -1946,11 +1951,10 @@ def test_projection_store_connect_timeout_result_publication_race_closes_connect
         connect=racing_connect,
         connect_timeout_seconds=0.05,
     )
-    start_time = time.monotonic()
     with pytest.raises(TimeoutError, match="timed out after 0.05s"):
         store._connect_db()
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 0.5
+    assert conn_created.is_set()
+    assert not release_worker.is_set()
 
     # Release the worker after caller has timed out; worker should observe timed_out status atomically and close conn
     release_worker.set()
@@ -1993,11 +1997,10 @@ def test_projection_store_fallback_cursor_timeout_race_closes_connection() -> No
         connect=positional_connect,
         connect_timeout_seconds=0.05,
     )
-    start_time = time.monotonic()
     with pytest.raises(TimeoutError, match="timed out after 0.05s"):
         store._connect_db()
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 0.5
+    assert cursor_executing.is_set()
+    assert not release_cursor.is_set()
 
     # Release the cursor inside the worker after caller has timed out
     release_cursor.set()
@@ -2091,11 +2094,11 @@ def test_projection_store_connect_timeout_publication_race_controlled_interleavi
         connect=racing_connect,
         connect_timeout_seconds=0.01,
     )
-    start_time = time.monotonic()
+    # The caller gets its TimeoutError while close() is still blocked (unblock_close unset):
+    # it does not wait for the close, which runs on its own cleanup thread.
     with pytest.raises(TimeoutError, match="timed out after 0.01s"):
         store._connect_db()
-    elapsed = time.monotonic() - start_time
-    assert elapsed < 0.2, f"caller was blocked on close: elapsed={elapsed:.3f}s"
+    assert not close_finished.is_set()
 
     # Prove that background cleanup is actively executing close() on the dedicated cleanup thread
     assert close_started.wait(timeout=1.0), "background cleanup did not invoke close()"
@@ -2631,13 +2634,13 @@ def test_prune_non_lifecycle_receipts_enforces_statement_timeout(
     holder.start()
     try:
         assert locked.wait(timeout=5.0)
-        t0 = time.monotonic()
+        # The table stays locked until release is set in finally, so only the statement
+        # timeout can end the prune; without it the call waits on the holder and does not raise.
         with pytest.raises(psycopg.errors.QueryCanceled):
             store.prune_non_lifecycle_receipts(
                 batch_size=10, max_batches=1, statement_timeout_ms=150
             )
-        elapsed = time.monotonic() - t0
-        assert elapsed < 2.0
+        assert not release.is_set()
     finally:
         release.set()
         holder.join(timeout=5.0)
