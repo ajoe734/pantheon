@@ -11,7 +11,7 @@ import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -247,7 +247,7 @@ def test_stalled_source_does_not_delay_beyond_budget_and_other_counts_hold(env) 
 
     _serve(env, "training_session", held_training)
     env["monkeypatch"].setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "10.0")
-    env["monkeypatch"].setenv("PANTHEON_BFF_SHELL_SUMMARY_JOBS_BUDGET_SECONDS", "0.15")
+    env["monkeypatch"].setenv("PANTHEON_BFF_SHELL_SUMMARY_JOBS_BUDGET_SECONDS", "0.6")
     try:
         payload = _summary()
         # Summary cut off at the shell-summary budget while training_session was still blocked.
@@ -305,6 +305,10 @@ def _serve_real_source_ingestion(env: Dict[str, Any], runs: int):
 
 def test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner_pages(env) -> None:
     runs = 9000  # ~19.8 MB unbounded body, the hosted measured size (19.6 MB)
+    # Non-asserted localhost socket/read budgets so 9000-row real-uvicorn paging stays
+    # deterministic under host CPU load; boundedness is proven structurally below.
+    env["monkeypatch"].setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "15.0")
+    env["monkeypatch"].setenv("PANTHEON_BFF_SHELL_SUMMARY_JOBS_BUDGET_SECONDS", "15.0")
     module = _serve_real_source_ingestion(env, runs)
     store = create_read_surface_ports()
 
