@@ -42,6 +42,7 @@ services:
       - dev-paper-training-session-tokens:/issued/training-session-svc
       - dev-paper-training-worker-tokens:/issued/training-session-preview-worker
       - dev-paper-research-tokens:/issued/research-orchestrator-svc
+      - dev-paper-learning-feedback-bridge-tokens:/issued/learning-feedback-bridge
       - dev-paper-consultation-tokens:/issued/consultation-svc
       - dev-paper-agora-projector-tokens:/issued/source-ingest-agora-projector
       - dev-paper-openclaw-adapter-tokens:/issued/openclaw-gateway-adapter
@@ -1013,7 +1014,8 @@ services:
       PANTHEON_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}
       MEMORY_SVC_URL: http://memory:8086
       PANTHEON_MEMORY_AUTH_TOKEN: ${PANTHEON_MEMORY_AUTH_TOKEN:-}
-      PANTHEON_MEMORY_AUTH_TOKEN_FILE: ${PANTHEON_MEMORY_AUTH_TOKEN_FILE:-}
+      RESEARCH_MEMORY_WRITE_TOKEN_FILE: ${RESEARCH_MEMORY_WRITE_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_MEMORY_WRITE_TOKEN}
+      PANTHEON_MEMORY_AUTH_TOKEN_FILE: ${RESEARCH_MEMORY_WRITE_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_MEMORY_WRITE_TOKEN}
       RESEARCH_MEMORY_WORKER_ENABLED: "true"
       RESEARCH_MEMORY_POLL_SECONDS: "30"
       RESEARCH_ORCHESTRATOR_MAX_ACTIVE_RUNS: ${RESEARCH_ORCHESTRATOR_MAX_ACTIVE_RUNS:-8}
@@ -2463,7 +2465,10 @@ services:
       EVOLUTION_AUTH_TOKEN: ${EVOLUTION_AUTH_TOKEN:-pantheon-local-evolution-service}
       EVOLUTION_DEFAULT_TENANT_ID: ${EVOLUTION_DEFAULT_TENANT_ID:-${PANTHEON_DEV_BFF_TENANT_ID:-pantheon-default}}
       PANTHEON_MEMORY_AUTH_TOKEN: ${PANTHEON_MEMORY_AUTH_TOKEN:-}
-      PANTHEON_MEMORY_AUTH_TOKEN_FILE: ${PANTHEON_MEMORY_AUTH_TOKEN_FILE:-}
+      LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN_FILE: ${LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN_FILE:-/run/pantheon-principals/LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN}
+      PANTHEON_MEMORY_AUTH_TOKEN_FILE: ${LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN_FILE:-/run/pantheon-principals/LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN}
+    volumes:
+      - dev-paper-learning-feedback-bridge-tokens:/run/pantheon-principals:ro
     depends_on:
       memory:
         condition: service_healthy
@@ -3856,6 +3861,7 @@ volumes:
   dev-paper-training-session-tokens:
   dev-paper-training-worker-tokens:
   dev-paper-research-tokens:
+  dev-paper-learning-feedback-bridge-tokens:
   dev-paper-consultation-tokens:
   dev-paper-agora-projector-tokens:
   dev-paper-openclaw-adapter-tokens:
