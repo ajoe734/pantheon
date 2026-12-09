@@ -102,34 +102,48 @@
       "id": "RESIDUAL-STALE-DEPLOY-BUILD-ASSERTION-IN-LEASE-CONTRACT-TEST",
       "summary": "Pre-existing failure outside task scope: scripts/test_dev_environment_lease_deploy_contract.py::test_dev_root_phase_failure_prevents_release_admission_and_switch asserts the older build-failure line 'docker compose -p pantheon -f docker-compose.yml build \\ || { dump_dev_root_failure_diagnostics; exit 1; }' against untouched scripts/deploy_nonprod_vm.sh, which now reads '|| { dump_dev_root_failure_diagnostics; repoint_dev_compose_image_refs || true; exit 1; }' (line 9632). Not selected by branch-ci.yml; left untouched because scripts/deploy_nonprod_vm.sh is out of scope.",
       "register_class": "RC1 WP1.3 / dev deploy contract test drift"
+    },
+    {
+      "id": "RESIDUAL-LEASE-GUARD-TEST-STATE-WRITE-RACE",
+      "summary": "Pre-existing test race outside task scope observed on PR #8662 head 0282257ec in Branch CI Gate Smoke acceptance (run 48200834253 / job 147952810135): scripts/test_dev_environment_lease_guard.py::test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_at_without_starving_command (line 987, introduced in DEV-LEASE-HEARTBEAT-QUOTA-WAIT-20261208 #8618 25345bdc5) polls mock_gh.put_count >= 1 and immediately reads paths['state'] (state.json), but _MockGitHubLeaseServer.do_PUT() increments outer.put_count (line 809) before sending HTTP 200 (line 818) and before the heartbeat subprocess writes the extended expiresAt to state.json, occasionally reading initial expiresAt (now+30s) instead of reset_target+120s. File is untouched and outside this task's artifacts contract; passes locally (15/15).",
+      "register_class": "RC1 WP1.3 / lease heartbeat quota-wait test race"
     }
   ],
   "verification": {
+    "merged_origin_dev": "c44f87f93",
     "rebased_onto_origin_dev": "9e2fdd15d",
+    "ci_return_triage": {
+      "pr": 8662,
+      "prior_approved_head": "0282257ecc0c28064e3bd00f0952b60c4552ffd1",
+      "failed_run_id": 48200834253,
+      "failed_job_id": 147952810135,
+      "failed_check": "Smoke acceptance",
+      "finding": "1406 passed, 1 failed on untouched scripts/test_dev_environment_lease_guard.py:987 due to pre-existing mock_gh.put_count vs state.json write race (RESIDUAL-LEASE-GUARD-TEST-STATE-WRITE-RACE); all other required checks passed. Refreshed branch by merging origin/dev c44f87f93 (non-force) and re-verified locally before re-handoff."
+    },
     "commands": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_paper_diagnostics_failure_path.py",
-        "result": "28 passed in 51.19s",
+        "command": ".venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_agora_bundle_digests.py scripts/test_dev_paper_diagnostics_failure_path.py scripts/test_dev_environment_lease_guard.py",
+        "result": "stage0 validate ok; 52 passed in 65.08s (9 agora_bundle_digests + 28 dev_paper_diagnostics_failure_path + 15 dev_environment_lease_guard)",
         "exit_code": 0
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_input_defaults_false_and_is_rejected_with_incompatible_modes scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_refuses_the_served_pair_before_the_lease scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_step_runs_after_candidate_seal_and_before_paper_baseline scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_feeds_the_existing_compensation_step_only scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_has_its_own_run_name scripts/test_dev_environment_lease_deploy_contract.py::test_nonprod_deploy_single_source_lease_pin_rejects_duplicate_literal_in_step_or_payload scripts/test_dev_environment_lease_deploy_contract.py::test_root_48039381445_reproduction_and_pre_lease_rejection_in_resolve_and_validate_dev_payload scripts/test_dev_environment_lease_deploy_contract.py::test_compensate_script_verifies_workflow_supplied_pin_and_hashes_and_seals_after_pin_bump scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_cross_repo_release_controller.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_compensate_cross_repo_release_rate_limit.py",
-        "result": "686 passed, 2 deselected in 87.98s",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_input_defaults_false_and_is_rejected_with_incompatible_modes scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_refuses_the_served_pair_before_the_lease scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_step_runs_after_candidate_seal_and_before_paper_baseline scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_feeds_the_existing_compensation_step_only scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_has_its_own_run_name scripts/test_dev_environment_lease_deploy_contract.py::test_nonprod_deploy_single_source_lease_pin_rejects_duplicate_literal_in_step_or_payload scripts/test_dev_environment_lease_deploy_contract.py::test_root_48039381445_reproduction_and_pre_lease_rejection_in_resolve_and_validate_dev_payload scripts/test_dev_environment_lease_deploy_contract.py::test_compensate_script_verifies_workflow_supplied_pin_and_hashes_and_seals_after_pin_bump scripts/test_cross_repo_release_controller.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_compensate_cross_repo_release_rate_limit.py",
+        "result": "404 passed in 29.17s",
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+        "result": "282 passed, 2 deselected in 18.58s",
         "exit_code": 0
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_artifact_compensation_evidence.py scripts/test_nonprod_restore_accepted_baseline.py",
-        "result": "112 passed (verified alongside advisory reader inventory check; none of this task's files appeared in unaudited readers)",
+        "result": "112 passed in 9.14s",
         "exit_code": 0
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_agora_bundle_digests.py",
-        "result": "stage0 validate ok; 9 passed in 0.66s",
-        "exit_code": 0
-      },
-      {
-        "command": "bash -n scripts/compensate_cross_repo_release.sh && /usr/bin/python3 -c 'import sys; sys.path.insert(0, \"scripts\"); import auto_deploy_dev_pair as m; print(m.WORKFLOW_LEASE_CONTROLLER_ENV)' && git diff --check && python3 -c 'import yaml, json; yaml.safe_load(open(\".github/workflows/nonprod-deploy.yml\")); json.load(open(\"docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json\")); print(\"YAML+JSON ok\")'",
-        "result": "bash syntax ok, stdlib-only import ok, git diff --check clean, YAML+JSON parse ok",
+        "command": "bash -n scripts/compensate_cross_repo_release.sh && /usr/bin/python3 -c 'import sys; sys.path.insert(0, \"scripts\"); import auto_deploy_dev_pair as m; print(m.WORKFLOW_LEASE_CONTROLLER_ENV)' && git diff --check origin/dev..HEAD && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && .venv-pantheon/bin/python3 -c 'import yaml, json; yaml.safe_load(open(\".github/workflows/nonprod-deploy.yml\")); json.load(open(\"docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json\")); print(\"YAML+JSON ok\")'",
+        "result": "bash syntax ok, stdlib-only import ok, git diff --check clean, commit trailers ok, YAML+JSON parse ok",
         "exit_code": 0
       }
     ]
