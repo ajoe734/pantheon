@@ -33,7 +33,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from services.control_plane.bff.agora import widget_registry as wr
 from services.control_plane.bff.agora.router import create_agora_router
 from services.control_plane.bff.agora.trading_room import library_pg
-from services.control_plane.bff.agora.trading_room.library_store import LibraryOpResult
+from services.control_plane.bff.agora.trading_room.library_repository import (
+    MemoryLibraryRepository,
+    PostgresLibraryRepository,
+)
+from services.control_plane.bff.agora.trading_room.library_store import (
+    build_library_preview_proposal_record,
+)
 from services.control_plane.bff.agora.trading_room.routes.common import (
     _proposal_etag,
     _revision_proposal_etag,
@@ -43,6 +49,7 @@ from services.control_plane.bff.agora.trading_room.store import (
     PostgresTradingRoomStore,
     TradingRoomStore,
 )
+from services.control_plane.bff.agora.trading_room.transaction import postgres_transaction
 from services.control_plane.bff.agora.widget_runtime_records import (
     CURRENT_PLUGIN_HOST_API_VERSION,
     PLUGIN_MAX_ORDINARY_MUTATIONS_PER_DAY,
@@ -58,6 +65,7 @@ from services.control_plane.bff.agora.widget_runtime_records import (
 from services.control_plane.bff.agora.widget_runtime_status import (
     PLUGIN_STATUS_LEASE_SECONDS,
     PluginStatusRateLimiter,
+    WidgetRuntimeStatusService,
     _response_validator,
     create_widget_runtime_status_router,
 )
@@ -253,6 +261,8 @@ def _build_http_app(
     registry_pin_resolver: Any = None,
     rate_limiter: Optional[PluginStatusRateLimiter] = None,
     execution_deadline_seconds: float = 5.0,
+    library_repository: Any = None,
+    uow_factory: Any = None,
 ) -> FastAPI:
     app = FastAPI()
 
@@ -279,6 +289,8 @@ def _build_http_app(
             registry_pin_resolver=registry_pin_resolver,
             rate_limiter=rate_limiter,
             execution_deadline_seconds=execution_deadline_seconds,
+            library_repository=library_repository,
+            uow_factory=uow_factory,
         )
     )
     return app
@@ -306,6 +318,15 @@ def _seed_workspace(
     return ws, _workspace_etag(ws)
 
 
+def _library_repo_and_uow(tr_store: TradingRoomStore):
+    if getattr(tr_store, "schema", None) and getattr(tr_store, "_connect", None):
+        return (
+            PostgresLibraryRepository(tr_store.schema, connect=tr_store._connect),
+            lambda _c=tr_store._connect: postgres_transaction(_c),
+        )
+    return MemoryLibraryRepository(tr_store), tr_store.transaction
+
+
 def _seed_library_installation(
     tr_store: TradingRoomStore,
     *,
@@ -322,124 +343,123 @@ def _seed_library_installation(
 ) -> None:
     now = "2026-12-09T06:00:00Z"
     payload_sha = hashlib.sha256(json.dumps(widget, sort_keys=True).encode("utf-8")).hexdigest()
+    repo, uow_factory = _library_repo_and_uow(tr_store)
 
-    def _mutate(tx: Any) -> None:
-        tx.assets[asset_id] = {
-            "asset_id": asset_id,
-            "tenant_id": tenant_id,
-            "owner_user_id": "publisher-bob",
-            "asset_kind": "widget",
-            "visibility": visibility,
-            "status": "active",
-            "title": "Candidate Funnel Widget",
-            "description": "Reviewed plugin widget",
-            "categories": ["funnel"],
-            "tags": ["plugin"],
-            "current_draft_revision_id": revision_id,
-            "latest_release_id": release_id,
-            "latest_release_number": 1,
-            "sensitivity": "user_private",
-            "can_export": False,
-            "origin_type": "authored",
-            "origin_ref": None,
-            "attribution_verified": True,
-            "metadata_bytes": 256,
-            "etag": '"asset-1"',
-            "created_at": now,
-            "updated_at": now,
-            "deleted_at": None,
-        }
-        tx.revisions[revision_id] = {
-            "revision_id": revision_id,
-            "asset_id": asset_id,
-            "tenant_id": tenant_id,
-            "owner_user_id": "publisher-bob",
-            "revision_number": 1,
-            "revision_kind": "sanitized_publication",
-            "canonical_schema_id": "widget_spec.v2_2",
-            "canonical_payload": copy.deepcopy(widget),
-            "content_sha256": payload_sha,
-            "dependency_lock": copy.deepcopy(widget.get("dependency_pins") or {}),
-            "parameter_slots": [],
-            "required_sources": ["agora.candidate.members"],
-            "sensitivity": "user_private",
-            "can_export": False,
-            "payload_bytes": len(json.dumps(widget).encode("utf-8")),
-            "created_at": now,
-            "prunable_after": None,
-        }
-        tx.releases[release_id] = {
-            "release_id": release_id,
-            "asset_id": asset_id,
-            "tenant_id": tenant_id,
-            "publisher_user_id": "publisher-bob",
-            "release_number": 1,
-            "release_version": "1.0.0",
-            "compatibility_class": "minor",
-            "revision_id": revision_id,
-            "content_sha256": payload_sha,
-            "dependency_lock": copy.deepcopy(widget.get("dependency_pins") or {}),
-            "publication_state": publication_state,
-            "visibility": visibility,
-            "listing_title": "Candidate Funnel Widget",
-            "listing_summary": "Reviewed plugin widget",
-            "categories": ["funnel"],
-            "tags": ["plugin"],
-            "thumbnail_ref": None,
-            "replacement_release_id": None,
-            "deprecation_reason": None,
-            "revocation_reason": "security_issue" if publication_state == "revoked" else None,
-            "revoked_at": now if publication_state == "revoked" else None,
-            "revoked_by": "sec-ops" if publication_state == "revoked" else None,
-            "unlisted_at": now if publication_state == "unlisted" else None,
-            "listing_bytes": 256,
-            "published_at": now,
-            "updated_at": now,
-            "retired_prunable_after": None,
-        }
-        tx.installations[installation_id] = {
-            "installation_id": installation_id,
-            "tenant_id": tenant_id,
-            "recipient_user_id": user_id,
-            "workspace_id": workspace_id,
-            "workspace_version_id": "trdv_ws-1_v1",
-            "asset_id": asset_id,
-            "release_id": release_id,
-            "installed_revision_id": revision_id,
-            "asset_kind": "widget",
-            "pinned_release_number": 1,
-            "pinned_release_version": "1.0.0",
-            "dependency_lock": copy.deepcopy(widget.get("dependency_pins") or {}),
-            "recipient_bindings": {},
-            "installed_view_ids": ["v-main"],
-            "installed_widget_ids": [widget["widget_id"]],
-            "status": "active",
-            "previous_installation_id": None,
-            "source_proposal_id": "libprev_1",
-            "record_bytes": 512,
-            "installed_at": now,
-            "updated_at": now,
-            "uninstalled_at": None,
-        }
-        return LibraryOpResult(status=200, body={"seeded": True})
-
-    tr_store.library_commit(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        operation_id="test.seed_library_installation",
-        operation_type="seed",
-        now=now,
-        correlation_id=f"corr-{uuid.uuid4().hex[:8]}",
-        idempotency=None,
-        fn=_mutate,
-    )
+    with uow_factory():
+        repo.put_asset(
+            {
+                "asset_id": asset_id,
+                "tenant_id": tenant_id,
+                "owner_user_id": "publisher-bob",
+                "asset_kind": "widget",
+                "visibility": visibility,
+                "status": "active",
+                "title": "Candidate Funnel Widget",
+                "description": "Reviewed plugin widget",
+                "categories": ["funnel"],
+                "tags": ["plugin"],
+                "current_draft_revision_id": revision_id,
+                "latest_release_id": release_id,
+                "latest_release_number": 1,
+                "sensitivity": "user_private",
+                "can_export": False,
+                "origin_type": "authored",
+                "origin_ref": None,
+                "attribution_verified": True,
+                "metadata_bytes": 256,
+                "etag": '"asset-1"',
+                "created_at": now,
+                "updated_at": now,
+                "deleted_at": None,
+            }
+        )
+        repo.put_revision(
+            {
+                "revision_id": revision_id,
+                "asset_id": asset_id,
+                "tenant_id": tenant_id,
+                "owner_user_id": "publisher-bob",
+                "revision_number": 1,
+                "revision_kind": "sanitized_publication",
+                "canonical_schema_id": "widget_spec.v2_2",
+                "canonical_payload": copy.deepcopy(widget),
+                "content_sha256": payload_sha,
+                "dependency_lock": copy.deepcopy(widget.get("dependency_pins") or {}),
+                "parameter_slots": [],
+                "required_sources": ["agora.candidate.members"],
+                "sensitivity": "user_private",
+                "can_export": False,
+                "payload_bytes": len(json.dumps(widget).encode("utf-8")),
+                "created_at": now,
+                "prunable_after": None,
+            }
+        )
+        repo.put_release(
+            {
+                "release_id": release_id,
+                "asset_id": asset_id,
+                "tenant_id": tenant_id,
+                "publisher_user_id": "publisher-bob",
+                "release_number": 1,
+                "release_version": "1.0.0",
+                "compatibility_class": "minor",
+                "revision_id": revision_id,
+                "content_sha256": payload_sha,
+                "dependency_lock": copy.deepcopy(widget.get("dependency_pins") or {}),
+                "publication_state": publication_state,
+                "visibility": visibility,
+                "listing_title": "Candidate Funnel Widget",
+                "listing_summary": "Reviewed plugin widget",
+                "categories": ["funnel"],
+                "tags": ["plugin"],
+                "thumbnail_ref": None,
+                "replacement_release_id": None,
+                "deprecation_reason": None,
+                "revocation_reason": "security_issue" if publication_state == "revoked" else None,
+                "revoked_at": now if publication_state == "revoked" else None,
+                "revoked_by": "sec-ops" if publication_state == "revoked" else None,
+                "unlisted_at": now if publication_state == "unlisted" else None,
+                "listing_bytes": 256,
+                "published_at": now,
+                "updated_at": now,
+                "retired_prunable_after": None,
+            }
+        )
+        repo.put_installation(
+            {
+                "installation_id": installation_id,
+                "tenant_id": tenant_id,
+                "recipient_user_id": user_id,
+                "workspace_id": workspace_id,
+                "workspace_version_id": "trdv_ws-1_v1",
+                "asset_id": asset_id,
+                "release_id": release_id,
+                "installed_revision_id": revision_id,
+                "asset_kind": "widget",
+                "pinned_release_number": 1,
+                "pinned_release_version": "1.0.0",
+                "dependency_lock": copy.deepcopy(widget.get("dependency_pins") or {}),
+                "recipient_bindings": {},
+                "installed_view_ids": ["v-main"],
+                "installed_widget_ids": [widget["widget_id"]],
+                "status": "active",
+                "previous_installation_id": None,
+                "source_proposal_id": "libprev_1",
+                "record_bytes": 512,
+                "installed_at": now,
+                "updated_at": now,
+                "uninstalled_at": None,
+            }
+        )
 
 
 def _set_library_release_state(
     tr_store: TradingRoomStore, *, tenant_id: str, release_id: str, state: str
 ) -> None:
-    def _mutate(tx: Any) -> LibraryOpResult:
-        rel = tx.releases[release_id]
+    repo, uow_factory = _library_repo_and_uow(tr_store)
+    with uow_factory():
+        rel = repo.get_release(release_id, for_update=True)
+        assert rel is not None and rel["tenant_id"] == tenant_id
         rel["publication_state"] = state
         rel["updated_at"] = "2026-12-09T06:01:00Z"
         if state == "revoked":
@@ -448,18 +468,47 @@ def _set_library_release_state(
             rel["revocation_reason"] = "cve-test"
         elif state == "unlisted":
             rel["unlisted_at"] = "2026-12-09T06:01:00Z"
-        return LibraryOpResult(status=200, body={"state": state})
+        repo.put_release(rel)
 
-    tr_store.library_commit(
-        tenant_id=tenant_id,
-        user_id="sec-ops",
-        operation_id=f"test.set_release_state.{state}",
-        operation_type="release_state",
-        now="2026-12-09T06:01:00Z",
-        correlation_id=f"corr-{uuid.uuid4().hex[:8]}",
-        idempotency=None,
-        fn=_mutate,
+
+def _seed_library_preview_proposal(
+    tr_store: TradingRoomStore,
+    *,
+    preview_id: str,
+    tenant_id: str = "pantheon-dev",
+    user_id: str = "trader-alice",
+    workspace_id: str = "ws-1",
+    asset_id: str = "liba_plugin_1",
+    release_id: str = "librel_plugin_1",
+    revision_id: str = "librv_plugin_1",
+) -> Tuple[Dict[str, Any], str]:
+    preview_row = {
+        "preview_id": preview_id,
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "workspace_id": workspace_id,
+        "asset_id": asset_id,
+        "release_id": release_id,
+        "revision_id": revision_id,
+        "status": "preview",
+        "created_at": "2026-12-09T06:00:00Z",
+        "expires_at": "2026-12-09T07:00:00Z",
+    }
+    rec = build_library_preview_proposal_record(
+        preview_id,
+        preview_row,
+        proposal_views=[],
+        validate=True,
     )
+    tr_store.upsert_workspace_proposal(
+        rec["proposal"],
+        tenant_id=tenant_id,
+        user_id=user_id,
+        generation_meta=rec["generation_meta"],
+    )
+    prop_rec = tr_store.get_workspace_proposal_record(preview_id)
+    assert prop_rec is not None
+    return prop_rec, _proposal_etag(prop_rec["proposal"])
 
 
 # ── 1. Canonical PluginArtifactManifestV1 tests ─────────────────────────────
@@ -1002,7 +1051,11 @@ def test_http_library_tombstone_vs_unlisted_and_library_preview_context(monkeypa
     assert get_rev["items"][0]["revocation"]["library_revoked"] is True
 
     # GET library_release context directly
-    rel_etag = f'"lib-release:librel_plugin_1:{tr.releases["librel_plugin_1"]["content_sha256"][:12]}"'
+    repo, uow_factory = _library_repo_and_uow(tr)
+    with uow_factory():
+        rel_row = repo.get_release("librel_plugin_1")
+    assert rel_row is not None
+    rel_etag = f'"lib-release:librel_plugin_1:{rel_row["content_sha256"][:12]}"'
     get_lib = client.get(
         "/bff/agora/widget-runtime/status",
         headers=auth,
@@ -1012,20 +1065,14 @@ def test_http_library_tombstone_vs_unlisted_and_library_preview_context(monkeypa
     assert get_lib.json()["data"]["items"][0]["reason_code"] == "LIBRARY_RELEASE_REVOKED"
 
     # Library preview as canonical workspace_proposal also consults Library tombstone
-    tr.previews["libprev_test_1"] = {
-        "preview_id": "libprev_test_1",
-        "tenant_id": "pantheon-dev",
-        "user_id": "trader-alice",
-        "workspace_id": ws["id"],
-        "asset_id": "liba_plugin_1",
-        "release_id": "librel_plugin_1",
-        "revision_id": "librv_plugin_1",
-        "status": "preview",
-        "created_at": "2026-12-09T06:00:00Z",
-        "expires_at": "2026-12-09T07:00:00Z",
-    }
-    prop_rec = tr.get_workspace_proposal_record("libprev_test_1")
-    prop_etag = _proposal_etag(prop_rec["proposal"])
+    _prop_rec, prop_etag = _seed_library_preview_proposal(
+        tr,
+        preview_id="libprev_test_1",
+        workspace_id=ws["id"],
+        asset_id="liba_plugin_1",
+        release_id="librel_plugin_1",
+        revision_id="librv_plugin_1",
+    )
     prev_resp = client.post(
         "/bff/agora/widget-runtime/status",
         headers=auth,
@@ -1159,6 +1206,35 @@ def test_http_fail_closed_on_missing_authority_backend_error_and_rate_limit(monk
     assert r_slow.status_code == 503
     assert r_slow.json()["error"]["details"]["reason"] == "plugin_status_authority_unavailable"
 
+    # Failing LibraryRepository -> 503 fail closed (library_lifecycle_authority)
+    class _BrokenLibraryRepo:
+        def list_installations_for_user(self, tenant_id, user_id):
+            raise RuntimeError("library repo unavailable")
+
+    app_broken_lib = _build_http_app(
+        trading_room_store=tr,
+        plugin_record_store=MemoryPluginRuntimeRecordStore(clock=clock.now),
+        clock=clock,
+        library_repository=_BrokenLibraryRepo(),
+    )
+    r_broken_lib = TestClient(app_broken_lib, raise_server_exceptions=False).post(
+        "/bff/agora/widget-runtime/status", headers=auth, json=body
+    )
+    assert r_broken_lib.status_code == 503
+    assert r_broken_lib.json()["error"]["details"]["reason"] == "plugin_status_authority_unavailable"
+    assert r_broken_lib.json()["error"]["details"]["precondition_failed"] == "library_lifecycle_authority"
+
+    # Service resolves MemoryLibraryRepository for in-memory TradingRoomStore without retired library_read
+    svc = WidgetRuntimeStatusService(
+        trading_room_store=tr,
+        plugin_record_store=MemoryPluginRuntimeRecordStore(clock=clock.now),
+        utc_now=clock.now,
+    )
+    resolved_repo, _uow = svc._resolve_library_access(tr)
+    assert isinstance(resolved_repo, MemoryLibraryRepository)
+    assert not hasattr(tr, "library_read")
+    assert not hasattr(tr, "library_commit")
+
     # Rate limiter -> 429 with Retry-After header
     limiter = PluginStatusRateLimiter(limit=2, window_seconds=3600)
     client, _c, _tr2, _rec2, _mf2, _d2, w2, ws2, ws2_etag = _setup_http_harness(monkeypatch, rate_limiter=limiter)
@@ -1268,6 +1344,54 @@ def test_postgres_migration_002_idempotent_lifecycle_quota_and_http_e2e(monkeypa
     assert post_lib_rev.status_code == 200
     assert post_lib_rev.json()["data"]["items"][0]["decision"] == "blocked_revoked"
     assert post_lib_rev.json()["data"]["items"][0]["reason_code"] == "LIBRARY_RELEASE_REVOKED"
+
+    # GET library_release context directly on real PG16 via PostgresLibraryRepository + UoW
+    pg_repo, pg_uow_factory = _library_repo_and_uow(pg_tr)
+    with pg_uow_factory():
+        pg_rel_row = pg_repo.get_release("librel_pg16")
+    assert pg_rel_row is not None
+    pg_rel_etag = f'"lib-release:librel_pg16:{pg_rel_row["content_sha256"][:12]}"'
+    get_pg_lib = client.get(
+        "/bff/agora/widget-runtime/status",
+        headers=auth,
+        params={"context_kind": "library_release", "context_id": "librel_pg16", "context_revision": pg_rel_etag},
+    )
+    assert get_pg_lib.status_code == 200, get_pg_lib.text
+    assert get_pg_lib.json()["data"]["items"][0]["decision"] == "blocked_revoked"
+    assert get_pg_lib.json()["data"]["items"][0]["reason_code"] == "LIBRARY_RELEASE_REVOKED"
+
+    # Library preview canonical workspace_proposal on real PG16 consults Library revision & tombstone
+    _pg_prop_rec, pg_prop_etag = _seed_library_preview_proposal(
+        pg_tr,
+        preview_id="libprev_pg16_1",
+        workspace_id=ws["id"],
+        asset_id="liba_pg16",
+        release_id="librel_pg16",
+        revision_id="librv_pg16",
+    )
+    prev_pg_resp = client.post(
+        "/bff/agora/widget-runtime/status",
+        headers=auth,
+        json={
+            "request_version": "1.0",
+            "context": {"kind": "workspace_proposal", "id": "libprev_pg16_1", "revision": pg_prop_etag},
+            "widget_ids": ["w-pg16-1"],
+        },
+    )
+    assert prev_pg_resp.status_code == 200, prev_pg_resp.text
+    assert prev_pg_resp.json()["data"]["items"][0]["decision"] == "blocked_revoked"
+    assert prev_pg_resp.json()["data"]["items"][0]["reason_code"] == "LIBRARY_RELEASE_REVOKED"
+
+    # Verify PostgresLibraryRepository is selected for PostgresTradingRoomStore and retired methods stay absent
+    pg_svc = WidgetRuntimeStatusService(
+        trading_room_store=pg_tr,
+        plugin_record_store=pg_rec,
+        utc_now=clock.now,
+    )
+    pg_resolved_repo, _pg_uow = pg_svc._resolve_library_access(pg_tr)
+    assert isinstance(pg_resolved_repo, PostgresLibraryRepository)
+    assert not hasattr(pg_tr, "library_read")
+    assert not hasattr(pg_tr, "library_commit")
 
     # Plugin revocation in PG16 even when ordinary daily quota is exhausted
     with psycopg.connect(TEST_PG_DSN) as conn:
