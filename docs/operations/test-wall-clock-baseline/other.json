@@ -24,30 +24,6 @@
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
   },
   {
-   "path": "services/execution/lean_runtime/test_paper_runtime.py",
-   "function": "PaperRuntimeServiceTest.test_lifecycle_replay_does_not_block_runtime_snapshot",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/execution/lean_runtime/test_paper_signal_producer.py",
-   "function": "test_overall_tick_deadline_interrupts_dependency_catch_and_heartbeats",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/execution/lean_runtime/test_pool_market_inputs_integration.py",
-   "function": "test_screened_member_pool_orders_from_governed_normalized_market",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/execution/lean_runtime/test_pool_market_inputs_integration.py",
-   "function": "test_two_member_three_symbol_pool_orders_from_real_source",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
    "path": "services/execution/lean_runtime/test_signal_isolation.py",
    "function": "TestRedisPendingSignalStoreClaimVisibility.test_redis7_enqueue_claim_requeue_recovery_retains_enqueue_observation_and_correlation",
    "count": 2,
