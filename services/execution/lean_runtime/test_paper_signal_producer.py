@@ -827,6 +827,22 @@ class TestPaperSignalProducer(unittest.TestCase):
         mock_urlopen.assert_not_called()
 
 
+class TestOfficialDailyOpenReaderIgnoresProvisionalOpens(unittest.TestCase):
+    @patch("urllib.request.urlopen")
+    def test_provisional_opens_never_settle(self, mock_urlopen) -> None:
+        body = {"symbol": "0050.TWSE", "observed_at": "2026-12-08T23:34:15Z",
+                "provisional_opens": [{"event_time": "2026-12-09T05:30:00Z", "open": 90.4,
+                                       "source_id": "collector-tw-twse-price-history"}]}
+        response = MagicMock()
+        response.read.return_value = json.dumps(body).encode("utf-8")
+        context = MagicMock()
+        context.__enter__.return_value = response
+        mock_urlopen.return_value = context
+        with patch.dict("os.environ", {"PANTHEON_SOURCE_INGEST_URL": "http://source-ingest:8080"}):
+            self.assertEqual(_psp.official_daily_open_reader(
+                "0050.TWSE", "2026-12-09", datetime(2026, 12, 9, 6, tzinfo=timezone.utc)), [])
+
+
 class TestSharedSnapshotAdmissionDecisions(unittest.TestCase):
     """Verify that pure snapshot admission rule returns correct and deterministic decisions."""
 
