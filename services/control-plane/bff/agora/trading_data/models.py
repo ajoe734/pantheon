@@ -10,6 +10,7 @@ class WidgetDataStatus(str, Enum):
     OK = "ok"
     DEGRADED = "degraded"
     UNAVAILABLE = "unavailable"
+    DENIED = "denied"
 
 
 class WidgetUnavailableReason(str, Enum):
@@ -32,6 +33,11 @@ class WidgetUnavailableReason(str, Enum):
     PIT_VIOLATION = "PIT_VIOLATION"
     RATE_LIMITED = "RATE_LIMITED"
     COST_CAP_EXCEEDED = "COST_CAP_EXCEEDED"
+    # Data V2 (SD_FREEZE_DATA_FACTOR §2)
+    SOURCE_NOT_SUPPORTED = "SOURCE_NOT_SUPPORTED"
+    REGISTRY_PIN_INVALID = "REGISTRY_PIN_INVALID"
+    # Owner cannot reproduce state as of the requested historical cutoff (fail closed).
+    HISTORICAL_CUTOFF_UNSUPPORTED = "HISTORICAL_CUTOFF_UNSUPPORTED"
 
 
 class WidgetLineageRef(BaseModel):
@@ -52,16 +58,54 @@ class WidgetDataQueryRequest(BaseModel):
     widget_type: str = Field(min_length=1)
     cutoff: Optional[str] = None
     params: Dict[str, Any] = Field(default_factory=dict)
+    # Set only by the v2 dispatcher (never accepted from a legacy body: see
+    # ``TradingDataService.query_widget_data`` / router legacy-key check).
+    data_source_id: Optional[str] = None
 
 
 class WidgetDataQueryResponse(BaseModel):
     model_config = {"extra": "forbid"}
 
     widget_type: str = Field(min_length=1)
-    status: Literal["ok", "degraded", "unavailable"]
+    status: Literal["ok", "degraded", "unavailable", "denied"]
     source: str = Field(min_length=1)
     as_of: str = Field(min_length=1)
     cutoff: str = Field(min_length=1)
     lineage: List[WidgetLineageRef] = Field(default_factory=list)
     data: Any = Field(default_factory=dict)
     unavailable_reason: Optional[str] = None
+
+
+class TradingSourceQueryV2(BaseModel):
+    """Closed ordinary-source query (data_v2.schema.json TradingSourceQueryV2)."""
+
+    model_config = {"extra": "forbid"}
+
+    strategy_id: Optional[str] = Field(default=None, min_length=1)
+    limit: Optional[int] = Field(default=None, ge=1, le=10000)
+
+
+class FactorSeriesQueryV2(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    rule_ref: str = Field(min_length=1)
+    rule_digest: str = Field(min_length=1)
+    evaluator_semantics_version: Literal["factor_rule_eval.v2"]
+    dataset_ref: str = Field(min_length=1)
+    instrument: str = Field(min_length=1)
+    frequency: str
+    window: Dict[str, str]
+
+
+class WidgetDataQueryRequestV2(BaseModel):
+    """Canonical Data V2 command; tenant/user always derive from authenticated scope."""
+
+    model_config = {"extra": "forbid"}
+
+    request_version: Literal["2.0"]
+    widget_type: str = Field(min_length=1)
+    data_source_id: str = Field(min_length=1)
+    query: Dict[str, Any]
+    registry_version: str = Field(pattern=r"^widget_registry\.v[1-9][0-9]*$")
+    registry_checksum: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    cutoff: Optional[str] = None

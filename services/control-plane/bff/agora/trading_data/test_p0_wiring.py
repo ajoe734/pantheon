@@ -93,7 +93,8 @@ def test_candidate_funnel_and_ranking_read_live_store_tenant_scoped():
 def test_evidence_trace_reads_plans_from_live_store():
     store = _research_store()
     store.create_plan({"plan_id": "pl1", "tenant_id": "tenant-a", "user_id": "u1",
-                       "evidence_refs": [{"ref": "e1"}, {"ref": "e2"}]})
+                       "evidence_refs": [{"ref": "e1", "recorded_at": "2026-11-01T00:00:00+00:00"},
+                                          {"ref": "e2", "recorded_at": "2026-11-02T00:00:00+00:00"}]})
     store.create_plan({"plan_id": "pl2", "tenant_id": "tenant-b", "user_id": "u1",
                        "evidence_refs": [{"ref": "leak"}]})
     svc = TradingDataService(research_store=store, is_live_profile=False)
