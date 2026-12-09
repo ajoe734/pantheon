@@ -6632,3 +6632,40 @@ def test_r2_post_retirement_terminal_preserves_paused_successor(pause_reason):
     assert producer.degraded_bindings == {}
     producer._daily_bar_reader.assert_not_called()
     producer._produce_current.assert_not_called()
+
+
+# --- decision mark session open (PAPER-DECISION-MARK-SESSION-OPEN-R1-20261209) ----------------------
+def _session_open_input(**opens):
+    return {"event_time": "2026-12-09T05:30:00Z", "session_opens": opens}
+
+
+def test_decision_session_open_prefers_official_opens_entry_of_the_session():
+    from services.execution.lean_runtime.paper_signal_producer import _decision_session_open
+
+    got = _decision_session_open(_session_open_input(
+        opens=[{"event_time": "2026-12-08T05:30:00Z", "open": 80.0},
+               {"event_time": "2026-12-09T05:30:00Z", "open": 90.0}],
+        provisional_opens=[{"event_time": "2026-12-09T05:30:00Z", "open": 91.0}]))
+    assert got == (90.0, "official")
+
+
+def test_decision_session_open_falls_back_to_provisional_then_null():
+    from services.execution.lean_runtime.paper_signal_producer import _decision_session_open
+
+    assert _decision_session_open(_session_open_input(
+        opens=[{"event_time": "2026-12-08T05:30:00Z", "open": 80.0}],
+        provisional_opens=[{"event_time": "2026-12-09T05:30:00Z", "open": 91.0}])) == (91.0, "collector_provisional")
+    assert _decision_session_open(_session_open_input(
+        opens=[{"event_time": "2026-12-08T05:30:00Z", "open": 80.0}])) == (None, None)
+    assert _decision_session_open({"event_time": "2026-12-09T05:30:00Z"}) == (None, None)
+    assert _decision_session_open(_session_open_input(
+        provisional_opens=[{"event_time": "2026-12-09T05:30:00Z", "open": -1}])) == (None, None)
+
+
+def test_session_opens_do_not_enter_the_strategy_features():
+    import inspect
+    from services.execution.lean_runtime import paper_signal_producer as psp
+
+    src = inspect.getsource(psp)
+    assert '"session_opens": {k: raw.get(k)' in src
+    assert "_decision_bar_open" not in src
