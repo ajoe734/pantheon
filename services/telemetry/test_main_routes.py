@@ -2072,6 +2072,9 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         async def _explain():
             conn = await asyncpg.connect(self.dsn)
             try:
+                # Small test tables make the planner prefer a seq scan on cost grounds; disabling it
+                # leaves one only when no usable index exists, which is the structural property.
+                await conn.execute("SET enable_seqscan = off")
                 raw = await conn.fetchval("EXPLAIN (FORMAT JSON) " + sql, *args)
             finally:
                 await conn.close()
