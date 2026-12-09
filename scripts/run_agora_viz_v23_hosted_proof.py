@@ -252,6 +252,7 @@ class Context:
     operator: Actor | None = None
     peer: Actor | None = None
     viewer: Actor | None = None
+    admin: Actor | None = None  # security/admin role; only role permitted to POST /revoke
     fixtures: Mapping[str, Any] = field(default_factory=dict)
     created_assets: list[str] = field(default_factory=list)
     created_releases: list[tuple[str, str]] = field(default_factory=list)  # (owner key, release id)
@@ -480,7 +481,12 @@ def check_library(ctx: Context, ledger: Ledger) -> None:
         expect(c.call(peer, "GET", f"{LIB}/installations/{inst}"), (200,), "existing installation survives unlist")
         expect(c.write(op, "POST", f"{LIB}/releases/{state['rel1']}/deprecate", {"reason": "v23 proof"}),
                (200, 201), "deprecate")
-        expect(c.write(op, "POST", f"{LIB}/releases/{state['rel1']}/revoke", {"reason": "v23 proof"}),
+        admin = ctx.admin
+        if admin is None:
+            raise ProofError("revoke requires the admin dev-login session (agora:security:revoke); not configured")
+        if c.write(op, "POST", f"{LIB}/releases/{state['rel1']}/revoke", {"reason": "v23 proof"})[0] != 403:
+            raise ProofError("operator role was not refused (403) on /revoke")
+        expect(c.write(admin, "POST", f"{LIB}/releases/{state['rel1']}/revoke", {"reason": "v23 proof"}),
                (200, 201), "revoke")
         return "unlist/deprecate/revoke enforced; existing installation preserved"
     step(("version_lifecycle.journeys.journey_7", "version_lifecycle.flows.deprecation",
@@ -538,7 +544,10 @@ def cleanup(ctx: Context, ledger: Ledger) -> None:
         return
     failures: list[str] = []
     for _, rel in ctx.created_releases:
-        reply = c.write(op, "POST", f"{LIB}/releases/{rel}/revoke", {"reason": "v23 proof cleanup"})
+        if ctx.admin is not None:
+            reply = c.write(ctx.admin, "POST", f"{LIB}/releases/{rel}/revoke", {"reason": "v23 proof cleanup"})
+        else:  # publisher-permitted withdrawal; operator cannot /revoke
+            reply = c.write(op, "POST", f"{LIB}/releases/{rel}/unlist")
         if reply[0] >= 400 and reply[0] != 409:
             failures.append(f"revoke {rel}: HTTP {reply[0]}")
     for asset in ctx.created_assets:
@@ -874,6 +883,9 @@ def main(argv: Sequence[str] | None = None, *, transport: Transport | None = Non
                       env.get("AGORA_HOSTED_PEER_CLIENT_SECRET", "")),
              "viewer": (env.get("AGORA_HOSTED_VIEWER_CLIENT_ID", "pantheon-dev-viewer-v1"),
                         env.get("AGORA_HOSTED_VIEWER_CLIENT_SECRET", ""))}
+    if env.get("AGORA_HOSTED_ADMIN_CLIENT_SECRET"):
+        creds["admin"] = (env.get("AGORA_HOSTED_ADMIN_CLIENT_ID", "pantheon-dev-admin-test"),
+                          env["AGORA_HOSTED_ADMIN_CLIENT_SECRET"])
     if not all(secret for _, secret in creds.values()):
         print("operator, peer and viewer client secrets are all required", file=sys.stderr)
         return 2

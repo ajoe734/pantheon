@@ -62,7 +62,7 @@ class FakeBff:
                 return 401, {}, {"error": "bad"}
             return 200, {}, {"access_token": f"tok-{body['client_id']}"}
         who = headers.get("Authorization", "").replace("Bearer tok-", "")
-        role = "viewer" if "viewer" in who else ("peer" if "operator-b" in who else "operator")
+        role = "viewer" if "viewer" in who else ("admin" if "admin" in who else ("peer" if "operator-b" in who else "operator"))
         tenant = headers.get("X-Tenant-Id")
         if path == "/bff/agora/me":
             if tenant != "tenant-dev":
@@ -119,9 +119,12 @@ def anc(tested, live, key):
     return True
 
 
-def run_execute(transport, fixtures=None, static=None, tmp=None):
+ADMIN_CREDS = {**CREDS, "admin": ("pantheon-dev-admin-test", "a" * 8)}
+
+
+def run_execute(transport, fixtures=None, static=None, tmp=None, creds=ADMIN_CREDS):
     ctx = make_ctx(transport, fixtures)
-    return runner.execute(ctx, fetch=fetch, raw=raw, static=static or {}, creds=CREDS,
+    return runner.execute(ctx, fetch=fetch, raw=raw, static=static or {}, creds=creds,
                           manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc), ctx
 
 
@@ -466,7 +469,7 @@ class ContractBff(FakeBff):
         if not path.startswith(base) or path.startswith(base + "/search") or path == base + "/collections":
             return super().__call__(method, url, headers, body)
         who = headers.get("Authorization", "").replace("Bearer tok-", "")
-        role = "viewer" if "viewer" in who else ("peer" if "operator-b" in who else "operator")
+        role = "viewer" if "viewer" in who else ("admin" if "admin" in who else ("peer" if "operator-b" in who else "operator"))
         tail = path[len(base):]
         with self.lock:
             self.calls.append((method, path))
@@ -521,6 +524,8 @@ class ContractBff(FakeBff):
             return (200, {}, {"data": {"releaseId": m.group(1)}}) if m.group(1) in self.releases else (404, {}, {})
         m = re.fullmatch(r"/releases/([\w-]+)/(unlist|deprecate|revoke)", tail)
         if m:
+            if m.group(2) == "revoke" and role != "admin":
+                return 403, {}, {"error": "library_admin_required"}
             self.releases[m.group(1)]["state"] = m.group(2)
             return 200, {}, {"data": {}}
         if tail == "/installations/preview":
@@ -681,3 +686,25 @@ def test_foreign_tenant_negative_control_uses_enforcing_route_and_exact_403():
     (ev2, _), _ = run_execute(Open(), FULL_FX)
     assert ev2["areas"]["library_experience"]["journeys"]["journey_2"] is False
     assert ev2["areas"]["resource_operation"]["checks"]["concurrent_tenants"] is False
+
+
+def test_revoke_is_admin_only_and_operator_is_refused():
+    bff = ContractBff()
+    (evidence, _), ctx = run_execute(bff, FULL_FX)
+    assert evidence["areas"]["version_lifecycle"]["journeys"]["journey_7"]["passed"] is True
+    assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
+    assert ctx.admin is not None
+
+
+def test_without_admin_session_j7_fails_closed_but_cleanup_does_not_403():
+    bff = ContractBff()
+    (evidence, _), _ = run_execute(bff, FULL_FX, creds=CREDS)
+    j7 = evidence["areas"]["version_lifecycle"]["journeys"]["journey_7"]
+    assert j7 is False or j7.get("passed") is not True
+    assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
+    assert bff.assets == {}
+
+
+def test_workflow_wires_admin_dev_login():
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
+    assert "DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_SECRET" in wf and "pantheon-dev-admin-test" in wf
