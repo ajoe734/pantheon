@@ -4576,8 +4576,7 @@ PREPARE_DATASET_PY
   info "prepared bounded source refresh dataset ${dataset} for ${connector_id} (symbols=${active_symbols_csv})"
 }
 
-# Post-close gate for tw-finmind-kbar-1m (FinMind publishes TaiwanStockKBar after 15:50 Asia/Taipei).
-# Pure clock/calendar check: no network and no provider call. A closed gate is a skip, never a failure.
+# tw-finmind-kbar-1m: post-close gate and owner-path run (non-blocking; receipts only).
 check_finmind_kbar_1m_preflight() {
   PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" python3 - <<'KBAR_PREFLIGHT_PY'
 import json, os
@@ -4606,8 +4605,6 @@ if str(now_t.date()) in (evidence.get("holidays") or {}):
     emit("skipped", reason="holiday")
 if now_t.time() < time(15, 50):
     emit("skipped", reason="not_yet_published_before_1550_taipei")
-# Release the dev lease before the dedicated broker_window dispatches (11:30Z / 13:30Z): the KBar step can
-# hold the lease for up to the 900s run timeout, so do not start within 25 minutes of a broker window.
 utc_minutes = now_u.astimezone(timezone.utc).hour * 60 + now_u.astimezone(timezone.utc).minute
 for window_minutes in (11 * 60 + 30, 13 * 60 + 30):
     if window_minutes - 25 <= utc_minutes < window_minutes:
@@ -4616,11 +4613,6 @@ emit("proceed", session_date=str(now_t.date()))
 KBAR_PREFLIGHT_PY
 }
 
-# Runs the already merged post-close owner path for tw-finmind-kbar-1m inside the run's bounded runtime:
-# FinMindTaiwanKBarAdapter connector config upsert -> active-universe schedule -> run-scheduled (exclusive),
-# which executes K1-K4 (run_post_close_session). Never writes tw_price_daily and never adds a scheduler,
-# daemon or writer. Always leaves a JSON receipt in KBAR_1M_JSON; every provider/credential problem is a
-# receipt status, not a shell failure.
 run_finmind_kbar_1m_session() {
   local cid="${1:-}" controller_token="${SOURCE_INGEST_CONTROLLER_TOKEN:-}" token_file="${SOURCE_INGEST_CONTROLLER_TOKEN_FILE:-}" out="" rc=0
   KBAR_1M_JSON=""
@@ -4664,8 +4656,6 @@ schedule_enabled = False
 
 
 def done(status, reason, **kw):
-    # Best-effort cleanup: the steady source-ingest-scheduler reconcile owns the long-lived schedule, so do
-    # not leave the 86400s connector schedule enabled after this bounded run. Never masks the receipt.
     global schedule_enabled
     if schedule_enabled:
         schedule_enabled = False
@@ -6179,8 +6169,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
   fi
 
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" == "tw-finmind-kbar-1m" ]]; then
-    # INTRADAY-EXISTING-OWNER-WRITER-20261204 owner path only: connector config upsert, active-universe
-    # schedule and run-scheduled on the already recreated source-ingest. No scheduler, daemon or writer is added.
+    # INTRADAY-EXISTING-OWNER-WRITER-20261204 owner path only.
     local kbar_status="" kbar_reason=""
     run_finmind_kbar_1m_session "${cid}" || true
     [[ -n "${KBAR_1M_JSON:-}" ]] || KBAR_1M_JSON='{"status":"failed","reason":"kbar_1m_run_no_receipt"}'
