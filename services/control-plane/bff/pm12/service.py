@@ -2047,9 +2047,11 @@ def _control_room_capital_snapshot(read_store: Any, *, snapshot_at: str) -> Dict
     from ..core.owner_reads import (
         shared_persona_directory_list, selected_tenant, authorization, verified_caller_tenant,
     )
-    personas = shared_persona_directory_list(read_store, lambda: read_store.list_personas())
+    from ..management_read_models.trading_performance import trading_scope_bindings
     runtimes = read_store.list_runtime_bindings() or []
-    if not personas and runtimes:
+    scoped_runtimes = trading_scope_bindings(runtimes)
+    personas = shared_persona_directory_list(read_store, lambda: read_store.list_personas(), scoped_runtimes)
+    if not personas and scoped_runtimes:
         raise ValueError("persona_directory_unavailable")
     telemetry, raw = _management_portfolio_telemetry_snapshot_with_raw(read_store, runtimes)
     tenant = verified_caller_tenant() if authorization.get() else selected_tenant.get()
@@ -2057,7 +2059,7 @@ def _control_room_capital_snapshot(read_store: Any, *, snapshot_at: str) -> Dict
         personas or [], runtimes, raw, telemetry, caller_tenant=tenant, snapshot_at=snapshot_at,
     )
     fields = ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl",
-              "currency", "as_of", "unavailable_reasons", "persona_breakdown")
+              "currency", "as_of", "last_fill_at", "unavailable_reasons", "persona_breakdown")
     data = {key: totals[key] for key in fields}
     data["persona_breakdown"] = [
         {key: row.get(key) for key in ("persona_id", "persona_name", "nav", "cash", "gross_exposure", "pnl", "pnl_today")}
