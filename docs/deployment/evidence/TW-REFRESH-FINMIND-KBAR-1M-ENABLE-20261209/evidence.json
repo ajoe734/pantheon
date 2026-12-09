@@ -40,5 +40,13 @@
     "bash -n scripts/deploy_nonprod_vm.sh": "ok",
     "live_hosted_run": "not performed; first live evidence comes from the next post-close dev run",
     "scripts/test_dev_tw_market_refresh.py + _workflow.py": "325 passed (includes real SourceIngestionRuntime TestClient Day1 -> steady reconcile -> Day2 -> ran=[] -> operator_stop regression)"
+  },
+  "domain_owner_review_fixes": {
+    "broker_window_guard": "preflight skips broker_window_imminent within 25 min before 11:30Z/13:30Z",
+    "step_summary": "KBar non-blocking status/reason/intraday_status line appended to GITHUB_STEP_SUMMARY; tw_refresh_outcome_summary.py STEP_PROFILES/PROFILE_HOSTS sync is an explicit follow-up (outside scoped artifacts)",
+    "skip_reason": "run_plan_has_no_finmind emitted when PANTHEON_RUN_FINMIND != true",
+    "calendar_clock": "calendar_unavailable fail-closed; preflight session_date passed via KBAR_SESSION_DATE (no datetime.now in KBAR_RUN_PY)",
+    "receipt_detail": "error strings / intraday reason precede JSON dump before 300-char truncation",
+    "pytest": "333 passed (test_dev_tw_market_refresh.py + _workflow.py); bash -n ok"
   }
 }

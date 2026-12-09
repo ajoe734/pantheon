@@ -2268,3 +2268,13 @@ def test_kbar_1m_step_is_non_blocking_post_close_and_reuses_the_bounded_lane():
     text = WORKFLOW_PATH.read_text(encoding="utf-8")
     assert "steps.finmind_kbar_1m_refresh.outcome" not in text
     assert "tw-finmind-kbar-1m-refresh-outcome.json" in text
+
+
+def test_kbar_1m_step_distinguishes_skip_reasons_and_writes_summary_line():
+    wf = yaml.safe_load((ROOT / ".github/workflows/dev-tw-market-refresh.yml").read_text())
+    step = next(st for st in next(iter(wf["jobs"].values()))["steps"] if st.get("id") == "finmind_kbar_1m_refresh")
+    run = step["run"]
+    assert "run_plan_has_no_finmind" in run and "missing_credential" in run
+    assert run.index("run_plan_has_no_finmind") < run.index('skip_reason="missing_credential"')
+    assert run.count("GITHUB_STEP_SUMMARY") >= 2 and "FinMind KBar 1m (non-blocking)" in run
+    assert step["continue-on-error"] is True and run.rstrip().endswith("exit 0")

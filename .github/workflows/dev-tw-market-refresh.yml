@@ -551,9 +551,18 @@ jobs:
           PANTHEON_RUN_MAX_RECORDS: ${{ steps.plan.outputs.max_records }}
         run: |
           refresh_rc=0
-          if [[ -z "${FINMIND_API_TOKEN}" || "${PANTHEON_RUN_FINMIND}" != "true" ]]; then
-            printf '%s\n' '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","log":"","reason":"missing_credential","status":"skipped"}' > "${REFRESH_OUTPUT_PATH}"
-            echo "FinMind KBar 1m refresh skipped: missing_credential"
+          skip_reason=""
+          if [[ "${PANTHEON_RUN_FINMIND}" != "true" ]]; then
+            skip_reason="run_plan_has_no_finmind"
+          elif [[ -z "${FINMIND_API_TOKEN}" ]]; then
+            skip_reason="missing_credential"
+          fi
+          if [[ -n "${skip_reason}" ]]; then
+            printf '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","log":"","reason":"%s","status":"skipped"}\n' "${skip_reason}" > "${REFRESH_OUTPUT_PATH}"
+            echo "FinMind KBar 1m refresh skipped: ${skip_reason}"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              echo "- FinMind KBar 1m (non-blocking): status=skipped reason=${skip_reason}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
             exit 0
           fi
           .lease-controller/scripts/run_with_dev_environment_lease.sh \
@@ -568,6 +577,9 @@ jobs:
           fi
           echo "FinMind KBar 1m refresh rc=${refresh_rc} (non-blocking)"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("FinMind KBar 1m outcome: status=%s reason=%s" % (d.get("status"), d.get("reason")))' "${REFRESH_OUTPUT_PATH}" || true
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d.get("receipt") if isinstance(d.get("receipt"), dict) else d; print("- FinMind KBar 1m (non-blocking): status=%s reason=%s intraday_status=%s" % (d.get("status"), d.get("reason"), r.get("intraday_status") or d.get("intraday_status") or "n/a"))' "${REFRESH_OUTPUT_PATH}" >> "${GITHUB_STEP_SUMMARY}" || true
+          fi
           exit 0
 
       - name: Re-arm lease heartbeat after a guarded step quarantine

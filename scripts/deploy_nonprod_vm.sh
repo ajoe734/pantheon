@@ -4591,10 +4591,18 @@ def emit(status, **kw):
 if now_t.weekday() >= 5:
     emit("skipped", reason="weekend")
 evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=str(now_t.date()))
-if evidence and str(now_t.date()) in (evidence.get("holidays") or {}):
+if evidence is None:
+    emit("skipped", reason="calendar_unavailable")
+if str(now_t.date()) in (evidence.get("holidays") or {}):
     emit("skipped", reason="holiday")
 if now_t.time() < time(15, 50):
     emit("skipped", reason="not_yet_published_before_1550_taipei")
+# Release the dev lease before the dedicated broker_window dispatches (11:30Z / 13:30Z): the KBar step can
+# hold the lease for up to the 900s run timeout, so do not start within 25 minutes of a broker window.
+utc_minutes = now_u.astimezone(timezone.utc).hour * 60 + now_u.astimezone(timezone.utc).minute
+for window_minutes in (11 * 60 + 30, 13 * 60 + 30):
+    if window_minutes - 25 <= utc_minutes < window_minutes:
+        emit("skipped", reason="broker_window_imminent")
 emit("proceed", session_date=str(now_t.date()))
 KBAR_PREFLIGHT_PY
 }
@@ -4621,6 +4629,7 @@ run_finmind_kbar_1m_session() {
     SOURCE_INGEST_CONTROLLER_TOKEN="${controller_token}" \
     SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS="${SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS:-900}" \
     SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" \
+    KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}" \
     PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
     python3 - 2>/dev/null <<'KBAR_RUN_PY'
 import json, os, urllib.error, urllib.request
@@ -4662,7 +4671,9 @@ symbols = list(dict.fromkeys(s.strip() for s in os.environ.get("SOURCE_INGEST_AC
 if not symbols:
     done("skipped", "no_active_taiwan_symbols", requests_made=0)
 symbols = symbols[:INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION]
-run_date = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8))).date().isoformat()
+run_date = os.environ.get("KBAR_SESSION_DATE", "").strip()
+if not run_date:
+    done("failed", "session_date_missing", requests_made=0)
 rule = next((r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == cid and r.dataset == INTRADAY_MINUTE_DATASET), None)
 if rule is None:
     done("failed", "kbar_update_rule_missing")
@@ -4720,8 +4731,10 @@ bad += [r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("conn
         and (r.get("error") or str(r.get("status") or r.get("outcome") or "").lower() in {"failed", "error", "dlq"})]
 if bad:
     text = json.dumps(bad, default=str)
+    errors = "; ".join(str(i.get("error")) for i in bad if isinstance(i, dict) and i.get("error"))
+    detail = (errors + " | " if errors else "") + text
     done("failed", "provider_402_quota_stop" if "402" in text or "FinMindQuotaError" in text else "kbar_run_failed",
-         detail=text[:300], symbols=len(symbols))
+         detail=detail[:300], symbols=len(symbols))
 intraday = ((final.get("state") or {}).get("intraday_outcome") or {}) if isinstance(final, dict) else {}
 istatus = str(intraday.get("status") or "")
 ran_mine = [r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("connector_id") == cid]
@@ -4730,7 +4743,9 @@ if not ran_mine:
     done("skipped", ",".join(reasons) or "kbar_not_run", requests_made=0, symbols=len(symbols),
          intraday_status=istatus or None)
 if istatus.lower() in {"failed", "error"}:
-    done("failed", "kbar_intraday_outcome_failed", detail=json.dumps(intraday, default=str)[:300],
+    ireason = str(intraday.get("reason") or "")
+    detail = (ireason + " | " if ireason else "") + json.dumps(intraday, default=str)
+    done("failed", "kbar_intraday_outcome_failed", detail=detail[:300],
          symbols=len(symbols), intraday_status=istatus)
 done("completed", "refreshed", session_date=run_date, symbols=len(symbols), enqueued=len(enqueued),
      ran=len(ran_mine), intraday_status=istatus or None)
@@ -5823,6 +5838,8 @@ OUTCOME_PY
     preflight_output='{"status":"proceed","reason":"whole_market_per_symbol_cursor"}'
   elif [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-kbar-1m" ]]; then
     preflight_output="$(check_finmind_kbar_1m_preflight)" || error "KBar preflight execution failed: ${preflight_output}"
+    KBAR_SESSION_DATE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("session_date") or "")' "${preflight_output}" 2>/dev/null || true)"
+    export KBAR_SESSION_DATE
   else
     preflight_output="$(check_taiwan_refresh_preflight "${force}")" || error "preflight execution failed: ${preflight_output}"
   fi

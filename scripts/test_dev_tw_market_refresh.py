@@ -5381,6 +5381,11 @@ def test_kbar_1m_runs_inside_bounded_runtime_before_generic_prepare_and_never_re
         ("2026-12-09T07:50:00Z", "proceed", None),  # 15:50 Taipei
         ("2026-12-09T12:30:00Z", "proceed", None),  # 20:30 Taipei
         ("2026-12-12T08:00:00Z", "skipped", "weekend"),  # Saturday
+        ("2026-12-09T11:05:00Z", "skipped", "broker_window_imminent"),  # 25 min before 11:30Z
+        ("2026-12-09T11:04:00Z", "proceed", None),
+        ("2026-12-09T13:10:00Z", "skipped", "broker_window_imminent"),
+        ("2026-12-09T11:30:00Z", "proceed", None),  # window itself is dispatched separately
+        ("2027-01-05T08:00:00Z", "skipped", "calendar_unavailable"),  # no governed calendar evidence
     ],
 )
 def test_kbar_1m_post_close_gate_is_1550_taipei(now, status, reason):
@@ -5402,7 +5407,7 @@ def test_kbar_1m_post_close_gate_is_1550_taipei(now, status, reason):
         assert out["reason"] == reason
 
 
-def _run_kbar_py_against_runtime(code, client, token, symbols="2330,2317", run_scheduled=None):
+def _run_kbar_py_against_runtime(code, client, token, symbols="2330,2317", run_scheduled=None, session_date="2026-12-09"):
     """Executes KBAR_RUN_PY verbatim; HTTP is routed into the real SourceIngestionRuntime app.
 
     Only /run-scheduled is stubbed (it would call the live FinMind provider); every connector,
@@ -5438,7 +5443,8 @@ def _run_kbar_py_against_runtime(code, client, token, symbols="2330,2317", run_s
         return _Resp(resp.content)
 
     env = {"SOURCE_INGEST_API_URL": "http://runtime.test", "SOURCE_INGEST_CONTROLLER_TOKEN": token,
-           "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": symbols, "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "5"}
+           "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": symbols, "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "5",
+           "KBAR_SESSION_DATE": session_date}
     out = _io.StringIO()
     with _mock.patch.dict(os.environ, env), _mock.patch("urllib.request.urlopen", fake_urlopen), _cl.redirect_stdout(out):
         with pytest.raises(SystemExit) as ei:
@@ -5505,3 +5511,23 @@ def test_kbar_1m_workflow_fallback_preserves_real_exit_code():
     wf = (ROOT / ".github/workflows/dev-tw-market-refresh.yml").read_text(encoding="utf-8")
     line = next(l for l in wf.splitlines() if "--dataset tw_price_1m --output" in l)
     assert "|| exit 0" not in line
+
+
+def test_kbar_1m_review_items_session_date_skip_reason_and_receipt_detail():
+    script = _kbar_deploy_script()
+    # session_date from preflight is passed through instead of recomputing datetime.now()
+    assert 'KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}"' in script
+    start = script.index("<<'KBAR_RUN_PY'\n")
+    run_py = script[start:script.index("\nKBAR_RUN_PY\n", start)]
+    assert "datetime.now" not in run_py
+    assert 'done("failed", "session_date_missing"' in run_py
+    # error strings and intraday reason come before the (truncated) JSON dump
+    assert 'errors + " | "' in run_py and 'ireason + " | "' in run_py
+
+
+def test_kbar_1m_run_py_receipt_detail_surfaces_error_before_truncation(tmp_path):
+    from services.source_ingestion.active_universe import INTRADAY_MINUTE_CONNECTOR_ID as cid  # noqa: F401
+    script = _kbar_deploy_script()
+    start = script.index("<<'KBAR_RUN_PY'\n") + len("<<'KBAR_RUN_PY'\n")
+    code = script[start:script.index("\nKBAR_RUN_PY\n", start)]
+    assert code.index('errors = "; ".join') < code.index("detail=detail[:300]")
