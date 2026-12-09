@@ -2302,22 +2302,34 @@ class PaperRuntimeServiceTest(unittest.TestCase):
 
         def slow_replay():
             replay_started.set()
-            release_replay.wait(timeout=2)
+            release_replay.wait(timeout=10)
             return True
+
+        snapshot_box: dict = {}
+        snapshot_done = threading.Event()
+
+        def take_snapshot():
+            snapshot_box["value"] = service.snapshot()
+            snapshot_done.set()
 
         with patch.object(service, "_flush_lifecycle_outbox", side_effect=slow_replay):
             worker = threading.Thread(target=service.drain_once)
             worker.start()
-            self.assertTrue(replay_started.wait(timeout=1))
-            started = time.monotonic()
-            snapshot = service.snapshot()
-            elapsed = time.monotonic() - started
+            self.assertTrue(replay_started.wait(timeout=5))
+            # Event proof: the snapshot completes while the replay is still held. A snapshot
+            # that waited on the replay could only finish after release_replay, so
+            # snapshot_done would stay unset here (the wait is a hang guard, not a bound).
+            reader = threading.Thread(target=take_snapshot)
+            reader.start()
+            snapshot_done.wait(timeout=3)
+            finished_while_replay_held = snapshot_done.is_set() and not release_replay.is_set()
             release_replay.set()
-            worker.join(timeout=2)
+            worker.join(timeout=10)
+            reader.join(timeout=10)
 
         self.assertFalse(worker.is_alive())
-        self.assertEqual(snapshot["runtime_package"], "paper_execution_runtime")
-        self.assertLess(elapsed, 0.25)
+        self.assertTrue(finished_while_replay_held)
+        self.assertEqual(snapshot_box["value"]["runtime_package"], "paper_execution_runtime")
 
     def test_dedicated_heartbeat_continues_while_replay_is_blocked(self):
         telemetry = _FakeTelemetryEmitter()
