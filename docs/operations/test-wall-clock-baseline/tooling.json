@@ -5,6 +5,18 @@
  "entries": [
   {
    "path": ".orchestrator/test_common.py",
+   "function": "ClaudeAuthTests.test_claude_auth_serializes_shared_identity_with_separate_account_fallbacks",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": ".orchestrator/test_common.py",
+   "function": "ClaudeAuthTests.test_refresh_claude_oauth_tokens_serializes_same_account_lock_key",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": ".orchestrator/test_common.py",
    "function": "LogicalActivityReaderTests.test_content_archive_non_adjacent_tail_diagnostic_is_structured_and_bounded",
    "count": 1,
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"

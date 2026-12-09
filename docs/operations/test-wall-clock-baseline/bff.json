@@ -42,7 +42,7 @@
   {
    "path": "services/control-plane/bff/test_downstream_health_monitor.py",
    "function": "TestBoundedHealthPruneAtHostedScale.test_500k_plus_outbox_and_870k_dead_letter_backlog_drain_under_500ms",
-   "count": 1,
+   "count": 3,
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
   },
   {
@@ -154,6 +154,24 @@
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
   },
   {
+   "path": "services/control-plane/bff/tests/test_bff_lifespan_background_work.py",
+   "function": "test_downstream_health_reports_targets_observed_within_two_intervals",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_bff_lifespan_background_work.py",
+   "function": "test_lifespan_monitor_reconciles_dead_lettered_resolving_incident_within_one_interval",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_bff_lifespan_background_work.py",
+   "function": "test_lifespan_monitor_reconciles_orphaned_infrastructure_incidents_within_one_interval",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
    "path": "services/control-plane/bff/tests/test_evidence_source_backend.py",
    "function": "test_hung_owner_is_unavailable_inside_route_budget_with_null_summary",
    "count": 1,
@@ -213,9 +231,7 @@
    "path": "services/control-plane/bff/tests/test_persona_fleet_current_latency.py",
    "function": "test_delayed_defaults_league_and_pools_overlap_instead_of_serializing",
    "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209",
-   "allowed": true,
-   "reason": "asserts only that the returned rows are non-empty; the elapsed value from the same helper is not asserted here"
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
   },
   {
    "path": "services/control-plane/bff/tests/test_quarter_evidence_linked_filter.py",

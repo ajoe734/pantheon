@@ -87,6 +87,9 @@ _CLOCK_HINT = re.compile(r"monotonic|perf_counter|process_time|thread_time|time_
 _DURATION_KEY = re.compile(r"(_ms|_s|_sec|_secs|_seconds|elapsed|latency|duration|took|wall|cpu)$|^(ms|elapsed|latency|duration|took|wall)", re.I)
 
 
+_TIMING_CONTAINER = re.compile(r"(duration|elapsed|timing|latenc|took)", re.I)
+
+
 class _Module:
     """Clock-name resolution for one module: what `time`, `datetime`, ... mean."""
 
@@ -151,22 +154,35 @@ def _dotted(node: ast.AST) -> str | None:
     return None
 
 
-def _patches_clock(own_nodes) -> bool:
-    """True when the scope's own statements patch a clock (monkeypatch.setattr / mock.patch of a clock name)."""
+def _patches_clock(own_nodes, mod: "_Module") -> bool:
+    """True when the scope patches the real ``time`` module clock.
+
+    Only a patch whose *target* is the time module counts: ``setattr(time, "monotonic", f)``,
+    ``setattr(pkg.time, "monotonic", f)``, ``patch("time.monotonic")``,
+    ``patch("pkg.mod.time.monotonic")``. Patching ``time`` on some other object, or
+    putting a clock in the replacement value, leaves real clock reads real.
+    """
+    str_form = re.compile(r"(^|\.)time\.(%s)$" % "|".join(sorted(CLOCK_FUNCS)))
     for node in own_nodes:
         if not isinstance(node, ast.Call):
             continue
         f = node.func
         fname = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
-        if fname not in {"setattr", "patch", "object"}:
+        if fname not in {"setattr", "patch", "object"} or not node.args:
             continue
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                tail = sub.value.rsplit(".", 1)[-1]
-                if tail in CLOCK_FUNCS or sub.value == "time":
-                    return True
-            if isinstance(sub, ast.Attribute) and sub.attr in CLOCK_FUNCS - {"time"}:
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            if str_form.search(first.value):
                 return True
+            continue
+        if len(node.args) < 2:
+            continue
+        name = node.args[1]
+        if not (isinstance(name, ast.Constant) and isinstance(name.value, str) and name.value in CLOCK_FUNCS):
+            continue
+        d = _dotted(first)
+        if d and (d in mod.time_mods or d.endswith(".time")):
+            return True
     return False
 
 
@@ -235,7 +251,7 @@ class _Analyzer:
         self.tree = tree
         self.scopes = list(_walk_scopes(tree))
         self.owns = {q: list(_own_nodes(n)) for q, n in self.scopes}
-        own_patch = {q: _patches_clock(self.owns[q]) for q, _ in self.scopes if q != "<module>"}
+        own_patch = {q: _patches_clock(self.owns[q], self.mod) for q, _ in self.scopes if q != "<module>"}
         self.patched = {"<module>": False}
         for q, _ in self.scopes:
             if q != "<module>":
@@ -246,13 +262,31 @@ class _Analyzer:
         self.module_names: set[str] = set()  # tainted module-level names
         self.helper_tuple: dict[str, set[int]] = {}  # helpers returning a tuple: tainted positions
         self.dict_names: set[str] = set()    # names assigned a dict literal
+        self.list_pos: dict[str, set[int]] = {}  # list name -> tainted tuple positions of what was appended
+        self.free_taint: dict[str, set[str]] = {}  # enclosing scope -> free names tainted by nested scopes
 
     # Calls that pass a clock value through (arithmetic-like); every other call
     # yields a clock value only through a same-module helper that returns one.
     _PASS_THROUGH = {
         "round", "abs", "max", "min", "float", "int", "sum", "sorted", "list", "tuple", "set",
         "total_seconds", "timestamp", "median", "mean", "fmean", "percentile", "quantile",
+        "all", "any",
     }
+    _ASYNC_PASS = {"asyncio.run", "asyncio.wait_for", "asyncio.gather", "asyncio.ensure_future",
+                   "asyncio.shield", "run", "wait_for", "gather", "run_until_complete"}
+
+    def _unwrap(self, expr: ast.AST) -> ast.AST:
+        """Strip `await x` and asyncio.run(x) / loop.run_until_complete(x) wrappers."""
+        while True:
+            if isinstance(expr, ast.Await):
+                expr = expr.value
+            elif (isinstance(expr, ast.Call) and len(expr.args) >= 1
+                  and (_dotted(expr.func) or "") in {"asyncio.run", "asyncio.wait_for", "wait_for"}
+                  or isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                  and expr.func.attr == "run_until_complete" and expr.args):
+                expr = expr.args[0]
+            else:
+                return expr
 
     def _expr_tainted(self, expr: ast.AST, tainted: set[str], scope_patched: bool) -> bool:
         """True when expr is a scalar (or list of scalars) derived from a real clock read.
@@ -262,7 +296,15 @@ class _Analyzer:
         measurement, so it does not propagate.
         """
         t = self._expr_tainted
+        if isinstance(expr, ast.Await):
+            return t(expr.value, tainted, scope_patched)
         if isinstance(expr, ast.Call):
+            dn = _dotted(expr.func) or ""
+            if dn in self._ASYNC_PASS and any(t(a, tainted, scope_patched) for a in expr.args):
+                return True
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "run_until_complete" and any(
+                    t(a, tainted, scope_patched) for a in expr.args):
+                return True
             if not scope_patched and self.mod.is_clock_call(expr):
                 return True
             f = expr.func
@@ -272,6 +314,20 @@ class _Analyzer:
             if short and short in self.helpers:
                 return True
             name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+            if name in {"all", "any"} and expr.args and isinstance(expr.args[0], (ast.GeneratorExp, ast.ListComp)):
+                comp = expr.args[0]  # a bool of the element, not of the iterable
+                inner = set(tainted)
+                for g in comp.generators:
+                    if not t(g.iter, tainted, scope_patched):
+                        continue
+                    if isinstance(g.target, (ast.Tuple, ast.List)):
+                        pos = self.list_pos.get(_dotted(g.iter) or "")
+                        for i, te in enumerate(g.target.elts):
+                            if pos is None or i in pos:
+                                inner.update(_target_names(te))
+                    else:
+                        inner.update(_target_names(g.target))
+                return t(comp.elt, inner, scope_patched)
             if name in self._PASS_THROUGH:
                 if any(t(a, tainted, scope_patched) for a in expr.args):
                     return True
@@ -298,6 +354,9 @@ class _Analyzer:
             return t(expr.body, tainted, scope_patched) or t(expr.orelse, tainted, scope_patched)
         if isinstance(expr, ast.Subscript):
             sl = expr.slice
+            base = _dotted(expr.value) or ""
+            if _TIMING_CONTAINER.search(base.rsplit(".", 1)[-1]) and t(expr.value, tainted, scope_patched):
+                return True  # durations["obtain"]: the container is named for timings
             if isinstance(expr.value, ast.Call):  # helper()[i] on a tuple-returning helper
                 f = expr.value.func
                 short = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
@@ -326,6 +385,9 @@ class _Analyzer:
         """Elementwise (target, taint-test) pairs for `a, b = x, y` and `a, b = tuple_helper()`; else None."""
         if not isinstance(target, (ast.Tuple, ast.List)):
             return None
+        value = self._unwrap(value)
+        if isinstance(value, ast.Call) and (_dotted(value.func) or "") == "asyncio.gather":
+            value = ast.Tuple(elts=[self._unwrap(a) for a in value.args], ctx=ast.Load())
         if (isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts)
                 and not any(isinstance(e, ast.Starred) for e in target.elts + value.elts)):
             return [(te, (lambda tn, pa, ve=ve: self._expr_tainted(ve, tn, pa))) for te, ve in zip(target.elts, value.elts)]
@@ -340,6 +402,9 @@ class _Analyzer:
     def _scope_taint(self, qual: str, own: list) -> set[str]:
         patched = self.patched.get(qual, False)
         tainted = set(self.module_names) if qual != "<module>" else set()
+        # A nested function that records a clock value into a free variable of this
+        # scope (durations[name] = time.monotonic() - start) taints that variable here.
+        tainted |= self.free_taint.get(qual, set())
         own = [n for n in own if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr, ast.For, ast.AsyncFor))
                or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute))]
         changed = True
@@ -382,6 +447,10 @@ class _Analyzer:
                     while isinstance(recv, ast.Subscript):
                         recv = recv.value
                     d = _dotted(recv)
+                    if d and n.func.attr in {"append", "add"} and n.args and isinstance(n.args[0], ast.Tuple):
+                        pos = {i for i, e in enumerate(n.args[0].elts) if self._expr_tainted(e, tainted, patched)}
+                        if pos:
+                            self.list_pos.setdefault(d, set()).update(pos)
                     if d and any(self._expr_tainted(a, tainted, patched) for a in n.args):
                         targets = [d]
                         value = ast.Constant(True)
@@ -404,11 +473,22 @@ class _Analyzer:
         owns = self.owns
         # Scopes with no statement that can carry taint are skipped in the fixpoint.
         results: dict[str, set[str]] = {}
+        results_funcs = {q for q, n in funcs if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         for _ in range(4):
-            before = (len(self.helpers), len(self.self_attrs), len(self.module_names), sum(map(len, self.helper_tuple.values())))
+            before = (sum(map(len, self.free_taint.values())), len(self.helpers), len(self.self_attrs), len(self.module_names), sum(map(len, self.helper_tuple.values())))
             for q, n in self.scopes:
                 tainted = self._scope_taint(q, owns[q])
                 results[q] = tainted
+                if q != "<module>":
+                    local = {x.id for x in owns[q] if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+                    local |= {a.arg for a in getattr(n, "args").args} if hasattr(n, "args") else set()
+                    free = {t for t in tainted if "." not in t and t not in local and t not in self.module_names}
+                    if free:
+                        parent = q.rsplit(".", 1)[0] if "." in q else "<module>"
+                        # class scopes are not variable scopes: walk up to a function
+                        while parent != "<module>" and parent not in results_funcs:
+                            parent = parent.rsplit(".", 1)[0] if "." in parent else "<module>"
+                        self.free_taint.setdefault(parent, set()).update(free)
                 if q == "<module>":
                     self.module_names |= {t for t in tainted if "." not in t}
                 for t in tainted:
@@ -427,7 +507,7 @@ class _Analyzer:
                             self.helper_tuple.setdefault(short, set()).update(pos)
                     elif self._expr_tainted(r.value, tainted, patched):
                         self.helpers.add(short)
-            if before == (len(self.helpers), len(self.self_attrs), len(self.module_names), sum(map(len, self.helper_tuple.values()))):
+            if before == (sum(map(len, self.free_taint.values())), len(self.helpers), len(self.self_attrs), len(self.module_names), sum(map(len, self.helper_tuple.values()))):
                 break
         out: list[tuple[int, str]] = []
         for q, n in self.scopes:

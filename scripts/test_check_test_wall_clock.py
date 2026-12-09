@@ -236,3 +236,83 @@ def test_area_table_and_wrong_area_entry(tmp_path):
     root = _repo(tmp_path, {"scripts/test_x.py": BAD}, baseline={"bff": [_entry("scripts/test_x.py")]})
     assert any("belongs to area tooling" in e for e in w.check(root))
 
+
+
+def test_awaited_helper_and_asyncio_run_are_flagged():
+    got = flagged("""
+        import asyncio, time
+        async def _timed(c):
+            s = time.perf_counter()
+            await c
+            return time.perf_counter() - s
+        async def test_a():
+            took = await _timed(1)
+            assert took < 1
+        def test_b():
+            took = asyncio.run(_timed(1))
+            assert took < 1
+        def test_c():
+            result, elapsed = asyncio.run(_pair())
+            assert elapsed < 1
+        async def _pair():
+            s = time.monotonic()
+            return 1, time.monotonic() - s
+    """)
+    assert [q for _, q in got] == ["test_a", "test_b", "test_c"]
+
+
+def test_all_any_and_awaited_clock_in_assertion_are_flagged():
+    got = flagged("""
+        import time
+        def test_a():
+            ds = []
+            for _ in range(3):
+                s = time.monotonic()
+                ds.append(time.monotonic() - s)
+            assert all(d < 1 for d in ds)
+            assert any(d < 1 for d in ds)
+    """)
+    assert [q for _, q in got] == ["test_a", "test_a"]
+
+
+def test_nested_function_recording_into_free_variable_is_flagged():
+    assert flagged("""
+        import time
+        def test_a():
+            durations = {}
+            def wait(name):
+                s = time.monotonic()
+                durations[name] = time.monotonic() - s
+            wait("x")
+            assert durations["x"] >= 1
+    """) == [(9, "test_a")]
+
+
+def test_patching_time_on_another_object_does_not_suppress_real_clock():
+    assert flagged("""
+        import time
+        def test_a(monkeypatch, other):
+            monkeypatch.setattr(other, "time", lambda: 1)
+            s = time.perf_counter()
+            elapsed = time.perf_counter() - s
+            assert elapsed < 1800
+    """) == [(7, "test_a")]
+
+
+def test_clock_in_replacement_value_does_not_suppress_real_clock():
+    assert flagged("""
+        import time
+        def test_a(monkeypatch, other):
+            monkeypatch.setattr(other, "now", time.monotonic)
+            s = time.monotonic()
+            assert time.monotonic() - s < 5
+    """) == [(6, "test_a")]
+
+
+def test_patching_time_module_clock_is_not_flagged():
+    assert flagged("""
+        import time
+        def test_a(monkeypatch):
+            monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+            assert time.monotonic() - 0.5 < 1
+    """) == []

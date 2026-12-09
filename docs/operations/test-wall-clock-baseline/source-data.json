@@ -52,6 +52,12 @@
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
   },
   {
+   "path": "services/reconciliation-drift/tests/test_reconciliation_drift_consumer.py",
+   "function": "test_tick_budget_bounds_slow_downstream_and_drains_across_ticks",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
+  },
+  {
    "path": "services/registry/test_alpha_template_seed_postgres.py",
    "function": "test_fresh_and_rerun_seeding_under_ten_seconds",
    "count": 2,
@@ -114,6 +120,18 @@
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
   },
   {
+   "path": "services/source_ingestion/tests/test_collector_bundle_connector.py",
+   "function": "_measure_real_size_sweep",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
+  },
+  {
+   "path": "services/source_ingestion/tests/test_collector_bundle_connector.py",
+   "function": "test_real_size_two_day_sweep_continues_and_preserves_newest_priority",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
+  },
+  {
    "path": "services/source_ingestion/tests/test_collector_market_provenance_bound.py",
    "function": "test_pg_two_year_reload_budget_with_existing_population",
    "count": 1,
@@ -123,6 +141,12 @@
    "path": "services/source_ingestion/tests/test_collector_market_provenance_bound.py",
    "function": "test_real_pg_30_day_controller_backfill",
    "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
+  },
+  {
+   "path": "services/source_ingestion/tests/test_collector_newest_session_progress.py",
+   "function": "test_hosted_size_sessions_through_controller_and_real_persistence",
+   "count": 2,
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
   },
   {
@@ -171,6 +195,12 @@
    "path": "services/source_ingestion/tests/test_scheduled_connector.py",
    "function": "test_real_controller_drains_1349_t86_rows_before_daily_cadence",
    "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
+  },
+  {
+   "path": "services/source_ingestion/tests/test_scheduled_connector.py",
+   "function": "test_real_controller_real_size_backfill_fits_timeout_and_shared_48h_budget",
+   "count": 2,
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209"
   },
   {
