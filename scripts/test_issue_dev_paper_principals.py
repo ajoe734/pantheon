@@ -48,7 +48,7 @@ def test_fixed_product_profiles_are_tenant_scoped_short_lived_and_separate():
     for variable, (subject, role, scope) in WRITERS.items():
         claims = verify(values[variable])
         assert claims["sub"] == subject
-        assert claims["roles"] == [role]
+        assert claims["roles"] == ([role] if isinstance(role, str) else list(role))
         assert claims["tenant_id"] == "tenant-dev"
         assert claims["allowed_tenants"] == ["tenant-dev"]
         assert claims["exp"] - claims["iat"] == TTL_SECONDS
@@ -118,7 +118,7 @@ def test_writers_do_not_have_admin_operator_or_approval_roles(variable):
     }
     subject, role, scope = WRITERS[variable]
     context = validate_request_auth(authorization="Bearer " + token,
-                                    required_roles=(role,), env=env)
+                                    required_roles=(role,) if isinstance(role, str) else role, env=env)
     assert context.actor_id == subject
     with pytest.raises(AuthError) as rejected:
         validate_request_auth(authorization="Bearer " + token, mfa_header=None,
@@ -429,6 +429,7 @@ def test_research_retrain_executor_principals_are_exact_and_mounted_read_only():
         "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN", "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN",
         # Operator decision 2026-12-08 (RD-CASE-FILE-SEARCH-GRANT-20261208) replaces the earlier "no search reader".
         "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
+        "RESEARCH_MEMORY_WRITE_TOKEN",  # DEV-MEMORY-WRITEBACK-PRINCIPALS-20261209
     )
     values = issue_environment(configured(), now=NOW)
 
@@ -1261,3 +1262,82 @@ def test_evolution_capital_reader_uses_own_mount_without_scheduler_authority(tmp
     assert claims["roles"] == ["capital-reader"]
     assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
     assert claims["iss"] == "isolated-issuer" and claims["aud"] == "isolated-audience"
+
+
+def test_dev_memory_writeback_principals_are_least_privilege_and_wired(tmp_path, monkeypatch):
+    import time
+    import yaml
+    from fastapi.testclient import TestClient
+    from services.memory import main as memory_main
+
+    root = Path(__file__).resolve().parents[1]
+    bridge, research = "LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN", "RESEARCH_MEMORY_WRITE_TOKEN"
+    assert bridge in CONSUMER_FILES["learning-feedback-bridge"]
+    assert research in CONSUMER_FILES["research-orchestrator-svc"]
+    for variable in (bridge, research):
+        assert sum(variable in names for names in CONSUMER_FILES.values()) == 1
+    now = int(time.time())
+    values = issue_environment(configured(), now=now)
+    bc, rc = verify(values[bridge], now=now + 1), verify(values[research], now=now + 1)
+    assert bc["sub"] == "pantheon-dev-learning-feedback-bridge-memory-writer"
+    assert bc["roles"] == ["evolution-svc", "incident-svc"] and bc["scope"] == "pantheon:dev-owner-write"
+    assert rc["sub"] == "pantheon-dev-research-memory-writer"
+    assert rc["roles"] == ["research-svc"] and rc["scope"] == "pantheon:dev-owner-write"
+
+    monkeypatch.setenv("PANTHEON_MEMORY_STORE", str(tmp_path / "m.json"))
+    monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(tmp_path / "p.json"))
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", KEY)
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_ISSUER", "isolated-issuer")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_AUDIENCE", "isolated-audience")
+    memory_main._STORE = None
+    memory_main._PERSONA_STORE = None
+    client = TestClient(memory_main.app)
+    url = "/api/memory/writebacks/learn-feedback"
+
+    event_types = {
+        "evolution-svc": "evolution_decision_approved", "incident-svc": "postmortem_published",
+        "research-svc": "research_task_completed", "telemetry-svc": "runtime_telemetry_outcome",
+        "consultation-svc": "consultation_closed", "persona-svc": "pool_outcome",
+    }
+
+    def post(variable, authority, n):
+        payload = {
+            "tenant_id": "tenant-dev", "source_event_type": event_types.get(authority, "pool_outcome"),
+            "source_event_id": f"evt:{n}", "write_authority": authority,
+            "sponsor_persona_id": "persona-a", "contributing_persona_ids": ["persona-a"],
+            "evidence_refs": ["consultation://memos/mem-x"], "summary": "S.", "headline": "H", "body": "B.",
+        }
+        return client.post(url, json=payload, headers={"Authorization": "Bearer " + values[variable]})
+
+    n = 0
+    for variable, allowed in ((bridge, ("evolution-svc", "incident-svc")), (research, ("research-svc",))):
+        for authority in allowed:
+            n += 1
+            assert post(variable, authority, n).status_code in (200, 201)
+        for authority in ("telemetry-svc", "consultation-svc", "persona-svc", "cross-service"):
+            n += 1
+            assert post(variable, authority, n).status_code == 403
+    n += 1
+    assert post(bridge, "research-svc", n).status_code == 403
+    n += 1
+    assert post(research, "evolution-svc", n).status_code == 403
+
+    revoked = issuer.revoked_environment({**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})
+    assert revoked[bridge] == "" and revoked[research] == ""
+    assert values[bridge + "_FILE"] == "/run/pantheon-principals/" + bridge
+    assert values[research + "_FILE"] == "/run/pantheon-principals/" + research
+
+    compose = yaml.safe_load((root / "docker-compose.yml").read_text())
+    services = compose["services"]
+    assert "dev-paper-learning-feedback-bridge-tokens" in compose["volumes"]
+    assert "dev-paper-learning-feedback-bridge-tokens:/issued/learning-feedback-bridge" in (
+        services["dev-paper-principal-issuer"]["volumes"])
+    assert "dev-paper-learning-feedback-bridge-tokens:/run/pantheon-principals:ro" in (
+        services["learning-feedback-bridge"]["volumes"])
+    assert "dev-paper-research-tokens:/run/pantheon-principals:ro" in services["research-orchestrator-svc"]["volumes"]
+    for svc, variable in (("learning-feedback-bridge", bridge), ("research-orchestrator-svc", research)):
+        env = services[svc]["environment"]
+        assert env[variable + "_FILE"].endswith("/run/pantheon-principals/" + variable + "}")
+        assert env["PANTHEON_MEMORY_AUTH_TOKEN_FILE"].endswith("/run/pantheon-principals/" + variable + "}")
