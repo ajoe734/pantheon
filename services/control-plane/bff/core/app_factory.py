@@ -1654,10 +1654,12 @@ def mount_bff_routers(
     from ..agora.trading_room.library_entitlement import make_governed_library_entitlement_provider
 
     def _library_known_sources() -> Any:
-        from ..agora.widget_registry import load_registry
-        from ..agora.trading_room.routes.common import _DEFAULT_PROPOSAL_REGISTRY_VERSION
-        entries, _checksum = load_registry(_DEFAULT_PROPOSAL_REGISTRY_VERSION)
-        return {s for e in entries.values() for s in (e.get("allowed_data_sources") or [])}
+        from ..agora.widget_registry import REGISTRY_RELEASE_FILES, load_registry
+        sources: set = set()
+        for version in REGISTRY_RELEASE_FILES:
+            entries, _checksum = load_registry(version)
+            sources.update(s for e in entries.values() for s in (e.get("allowed_data_sources") or []))
+        return sources
 
     agora_router = create_agora_router(
         library_entitlement_provider=make_governed_library_entitlement_provider(_library_known_sources),

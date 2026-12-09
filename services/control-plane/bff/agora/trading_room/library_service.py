@@ -503,6 +503,8 @@ class LibraryService:
             if not isinstance(vega, dict) or not all(vega.get(k) for k in ("vega_lite", "vega", "vega_interpreter")):
                 raise validation("library_unpinned_dependency_rejected", "vega_lite widget requires exact vega pins")
             for k in ("vega_lite", "vega", "vega_interpreter"):
+                if _has_unpinned(str(vega[k])):
+                    raise validation("library_unpinned_dependency_rejected", "Vega runtime pins must be exact versions")
                 if merged.setdefault(k, str(vega[k])) != str(vega[k]):
                     raise validation("library_unpinned_dependency_rejected", "Widgets pin conflicting Vega runtimes")
         if not needs:
@@ -540,6 +542,10 @@ class LibraryService:
             candidates += [str(plugin.get("plugin_version") or ""), str(plugin.get("host_api_version") or "")]
         for rule in lock.get("factor_rules") or []:
             candidates.append(str(rule.get("rule_version") or ""))
+        vega_rt = lock.get("vega_runtime")
+        if vega_rt:
+            candidates += [str(vega_rt.get("adapter_contract_version") or ""),
+                           str(vega_rt.get("release_build_manifest_ref") or "")]
         for value in candidates:
             if _has_unpinned(value):
                 raise validation("library_unpinned_dependency_rejected", "Dependencies must be exact immutable versions")

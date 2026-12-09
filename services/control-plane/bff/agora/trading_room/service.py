@@ -741,7 +741,7 @@ class TradingRoomService:
         if exc.status not in (413, 429):
             raise exc
         ErrorCode = self._error_code_enum()
-        code = getattr(ErrorCode, exc.error_code, exc.error_code)
+        code = ErrorCode.__members__.get(exc.error_code, exc.error_code)
         return self.bff_error(
             exc.status, code, exc.message, exc.detail_type,
             details_extra={"retryable": exc.retryable, **exc.details},

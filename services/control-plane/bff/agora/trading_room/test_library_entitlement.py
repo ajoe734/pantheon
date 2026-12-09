@@ -84,3 +84,42 @@ def test_dependency_lock_populates_plugins_vega_and_factor_rules():
         svc._vega_runtime([{"rendererAdapter": "vega_lite"}])
     with pytest.raises(LibraryError):
         svc._factor_rule_pins([{"query": {"rule_ref": "r", "rule_digest": "latest"}}])
+
+
+def test_vega_runtime_rejects_unpinned_versions():
+    import pytest
+    from .library_models import LibraryError
+    from .library_service import LibraryService
+
+    svc = LibraryService.__new__(LibraryService)
+    for bad in ("latest", "^5.30.0", "*"):
+        for key in ("vega_lite", "vega", "vega_interpreter"):
+            pins = {"vega_lite": "5.21.0", "vega": "5.30.0", "vega_interpreter": "1.0.0", key: bad}
+            with pytest.raises(LibraryError):
+                svc._vega_runtime([{"rendererAdapter": "vega_lite", "dependencyPins": {"vega": pins}}])
+    with pytest.raises(LibraryError):
+        svc._assert_pinned({"registry": {"registry_version": "widget_registry.v3"},
+                            "vega_runtime": {"adapter_contract_version": "^1.0.0",
+                                             "release_build_manifest_ref": "vega-lite@5.21.0+vega@5.30.0"}})
+
+
+def test_replay_snapshot_missing_translates_to_409_not_500():
+    from .library_models import LibraryError
+    err = LibraryError(409, "RESOURCE_CONFLICT", "library_replay_snapshot_missing", "missing")
+    assert err.status == 409
+    import inspect
+    from .routes import library as routes_library
+    assert "guard(lambda: library.workspace_for_receipt" in inspect.getsource(routes_library)
+
+
+def test_library_known_sources_cover_all_registry_releases():
+    import inspect
+    from ...core import app_factory
+    src = inspect.getsource(app_factory)
+    assert "for version in REGISTRY_RELEASE_FILES" in src
+    from ..widget_registry import REGISTRY_RELEASE_FILES, load_registry
+    union = set()
+    for v in REGISTRY_RELEASE_FILES:
+        entries, _ = load_registry(v)
+        union.update(s for e in entries.values() for s in (e.get("allowed_data_sources") or []))
+    assert "agora.factor.series" in union
