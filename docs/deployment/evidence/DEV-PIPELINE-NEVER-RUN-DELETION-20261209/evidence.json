@@ -64,165 +64,119 @@
       {
         "name": "Refuse compensation drill when the pair is already served",
         "if": "${{ env.COMPENSATION_DRILL == 'true' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Deploy bootstrap predecessor pair in strict live read-only mode under lease",
         "if": "${{ env.BOOTSTRAP_EMPTY_HOST == 'true' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Refresh Taiwan market session under lease after candidate stack deploy",
         "if": "${{ env.PAPER_BOOTSTRAP_REQUESTED == 'true' && env.BOUNDED_SOURCE_REFRESH_ENABLED != 'true' && env.BOOTSTRAP_EMPTY_HOST != 'true' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Upload Taiwan market refresh evidence",
         "if": "${{ always() && steps.market_refresh.conclusion != 'skipped' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Refresh TAIFEX contract dataset under lease after candidate stack deploy",
         "if": "${{ env.PAPER_BOOTSTRAP_REQUESTED == 'true' && env.BOUNDED_SOURCE_REFRESH_ENABLED != 'true' && env.BOOTSTRAP_EMPTY_HOST != 'true' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Execute bounded TAIFEX contract refresh under lease",
         "if": "${{ env.BOUNDED_SOURCE_REFRESH_ENABLED == 'true' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Upload TAIFEX contract refresh evidence",
         "if": "${{ always() && (steps.taifex_market_refresh.conclusion != 'skipped' || steps.bounded_taifex_refresh.conclusion != 'skipped') }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Intentional compensation drill failure after candidate stack is up",
         "if": "${{ env.COMPENSATION_DRILL == 'true' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Ensure governed dev paper baseline under lease",
         "if": "${{ env.PAPER_BOOTSTRAP_REQUESTED == 'true' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Upload dev paper failure diagnostics",
         "if": "${{ always() && steps.paper_bootstrap.conclusion != 'skipped' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Dev evolution dispatch hosted probe",
         "if": "${{ github.event_name == 'workflow_dispatch' && inputs.run_evolution_dispatch_probe && env.TARGET_COMPONENT == 'root' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Upload evolution dispatch hosted evidence",
         "if": "${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_evolution_dispatch_probe && env.TARGET_COMPONENT == 'root' && steps.evolution-dispatch-probe.outputs.artifact_path != '' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Dev canonical paper lifecycle hosted probe",
         "if": "${{ github.event_name == 'workflow_dispatch' && inputs.run_loop_prod_tel_002_probe && env.TARGET_COMPONENT == 'root' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Upload canonical paper lifecycle hosted evidence",
         "if": "${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_loop_prod_tel_002_probe && env.TARGET_COMPONENT == 'root' && steps.loop-prod-tel-002-probe.outputs.artifact_path != '' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Enforce strict functional checks when requested",
         "if": "${{ always() && env.FUNCTIONAL_CHECKS_STRICT == 'true' && steps.advisory_summary.conclusion != 'skipped' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Retire this run's dev paper release case before deploy compensation",
         "if": "${{ always() && env.PAPER_BOOTSTRAP_REQUESTED == 'true' && steps.lease.outcome == 'success' && steps.artifact_baseline.outcome == 'success' && (cancelled() || steps.heartbeat.outcome != 'success' || steps.deploy.outcome != 'success' || steps.compensation_drill.outcome == 'failure' || steps.artifact_baseline_upload.outcome != 'success' || steps.artifact_candidate_seal.outcome != 'success' || steps.artifact_candidate_upload.outcome != 'success' || steps.functional_gate.outcome == 'failure' || steps.steady_restart_loop.outcome != 'success' || steps.public_smoke.outcome != 'success' || steps.deploy-posture-evidence.outcome != 'success') }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Upload compensation drill marker",
         "if": "${{ always() && steps.compensation_drill.conclusion != 'skipped' && steps.compensation_drill.conclusion != '' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       },
       {
         "name": "Upload dev paper release case retirement evidence",
         "if": "${{ always() && steps.retire_release_cases.conclusion != 'skipped' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 60
-        }
+        "conclusions_over_60_runs": {"skipped": 60}
       }
     ],
     "coordinate-dev-release": [
       {
         "name": "Retire this run's dev paper release case before roundtrip baseline restore",
         "if": "${{ steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && inputs.run_exact_artifact_roundtrip && needs.deploy-dev.outputs.paper_bootstrap_requested == 'true' }}",
-        "conclusions_over_60_runs": {
-          "skipped": 49
-        }
+        "conclusions_over_60_runs": {"skipped": 49}
       },
       {
         "name": "Roundtrip baseline restore under shared dev lease",
         "if": "${{ steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && inputs.run_exact_artifact_roundtrip }}",
-        "conclusions_over_60_runs": {
-          "skipped": 49
-        }
+        "conclusions_over_60_runs": {"skipped": 49}
       },
       {
         "name": "Roundtrip same-final return under shared dev lease",
         "if": "${{ steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && steps.roundtrip_baseline_restore.outcome == 'success' && inputs.run_exact_artifact_roundtrip }}",
-        "conclusions_over_60_runs": {
-          "skipped": 49
-        }
+        "conclusions_over_60_runs": {"skipped": 49}
       },
       {
         "name": "Retire this run's dev paper release case before rollback compensation",
         "if": "${{ always() && needs.deploy-dev.outputs.paper_bootstrap_requested == 'true' && (steps.frontend_release.outcome != 'success' || (steps.final_artifact_verify.conclusion != 'skipped' && steps.final_artifact_verify.outcome != 'success') || (steps.roundtrip_baseline_restore.conclusion != 'skipped' && steps.roundtrip_baseline_restore.outcome != 'success') || (steps.roundtrip_final_return.conclusion != 'skipped' && steps.roundtrip_final_return.outcome != 'success')) }}",
-        "conclusions_over_60_runs": {
-          "skipped": 49
-        }
+        "conclusions_over_60_runs": {"skipped": 49}
       },
       {
         "name": "Retire non-served dev paper release cases",
         "if": "${{ always() && needs.deploy-dev.outputs.paper_bootstrap_requested == 'true' && steps.frontend_release.outputs.evidence_dir != '' && steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && !inputs.run_exact_artifact_roundtrip }}",
-        "conclusions_over_60_runs": {
-          "skipped": 49
-        }
+        "conclusions_over_60_runs": {"skipped": 49}
       }
     ]
   },
@@ -279,121 +233,25 @@
     "baseline_root": 48203338889,
     "baseline_executed_steps": {
       "deploy-dev": {
-        "root_48203338889_executed": [
-          "Checkout pinned lease controller",
-          "Checkout requested payload",
-          "Checkout accepted Agora gate controller",
-          "Checkout accepted Agora frontend history",
-          "Resolve and validate dev payload",
-          "Resolve exact execute-plans dev payload",
-          "Generate immutable exact-pair admission before any dev switch",
-          "Capture exact hosted FE and BFF rollback baseline",
-          "Seal exact-pair admission artifact before any dev switch",
-          "Enforce dev auth deployment floor",
-          "Prepare pinned direct SSH transport",
-          "Prepare fixed trusted command path",
-          "Acquire shared dev environment lease",
-          "Start identity-bound lease heartbeat",
-          "Capture actual prior artifacts under pinned dev lease",
-          "Upload sealed prior artifact metadata before candidate mutation",
-          "Deploy dev VM stack under lease",
-          "Validate retained candidate image seal for evidence upload",
-          "Upload candidate image admission receipt",
-          "Public dev BFF smoke and exact version proof under lease",
-          "Upload dev deployment posture evidence",
-          "Dev Agora restart persistence smoke under lease",
-          "Record advisory functional check results",
-          "Upload advisory functional check evidence",
-          "Steady stack restart-loop check (two samples, read-only)",
-          "Upload steady restart-loop evidence",
-          "Stop heartbeat and release only after complete success",
-          "Summarize dev deployment"
-        ],
+        "root_48203338889_executed": ["Checkout pinned lease controller", "Checkout requested payload", "Checkout accepted Agora gate controller", "Checkout accepted Agora frontend history", "Resolve and validate dev payload", "Resolve exact execute-plans dev payload", "Generate immutable exact-pair admission before any dev switch", "Capture exact hosted FE and BFF rollback baseline", "Seal exact-pair admission artifact before any dev switch", "Enforce dev auth deployment floor", "Prepare pinned direct SSH transport", "Prepare fixed trusted command path", "Acquire shared dev environment lease", "Start identity-bound lease heartbeat", "Capture actual prior artifacts under pinned dev lease", "Upload sealed prior artifact metadata before candidate mutation", "Deploy dev VM stack under lease", "Validate retained candidate image seal for evidence upload", "Upload candidate image admission receipt", "Public dev BFF smoke and exact version proof under lease", "Upload dev deployment posture evidence", "Dev Agora restart persistence smoke under lease", "Record advisory functional check results", "Upload advisory functional check evidence", "Steady stack restart-loop check (two samples, read-only)", "Upload steady restart-loop evidence", "Stop heartbeat and release only after complete success", "Summarize dev deployment"],
         "present_in_new_workflow_in_same_order": true,
         "executed_missing_from_new_workflow": [],
         "runner_pseudo_steps_excluded": "Set up job, Post <action> and Complete job are added by the runner and are not workflow steps",
-        "expected_executed_after_change": [
-          "Checkout pinned lease controller",
-          "Checkout requested payload",
-          "Checkout accepted Agora gate controller",
-          "Checkout accepted Agora frontend history",
-          "Resolve and validate dev payload",
-          "Resolve exact execute-plans dev payload",
-          "Generate immutable exact-pair admission before any dev switch",
-          "Capture exact hosted FE and BFF rollback baseline",
-          "Seal exact-pair admission artifact before any dev switch",
-          "Enforce dev auth deployment floor",
-          "Prepare pinned direct SSH transport",
-          "Prepare fixed trusted command path",
-          "Acquire shared dev environment lease",
-          "Start identity-bound lease heartbeat",
-          "Capture actual prior artifacts under pinned dev lease",
-          "Upload sealed prior artifact metadata before candidate mutation",
-          "Deploy dev VM stack under lease",
-          "Validate retained candidate image seal for evidence upload",
-          "Upload candidate image admission receipt",
-          "Public dev BFF smoke and exact version proof under lease",
-          "Upload dev deployment posture evidence",
-          "Dev Agora restart persistence smoke under lease",
-          "Record advisory functional check results",
-          "Upload advisory functional check evidence",
-          "Steady stack restart-loop check (two samples, read-only)",
-          "Upload steady restart-loop evidence",
-          "Stop heartbeat and release only after complete success",
-          "Summarize dev deployment"
-        ]
+        "expected_executed_after_change": ["Checkout pinned lease controller", "Checkout requested payload", "Checkout accepted Agora gate controller", "Checkout accepted Agora frontend history", "Resolve and validate dev payload", "Resolve exact execute-plans dev payload", "Generate immutable exact-pair admission before any dev switch", "Capture exact hosted FE and BFF rollback baseline", "Seal exact-pair admission artifact before any dev switch", "Enforce dev auth deployment floor", "Prepare pinned direct SSH transport", "Prepare fixed trusted command path", "Acquire shared dev environment lease", "Start identity-bound lease heartbeat", "Capture actual prior artifacts under pinned dev lease", "Upload sealed prior artifact metadata before candidate mutation", "Deploy dev VM stack under lease", "Validate retained candidate image seal for evidence upload", "Upload candidate image admission receipt", "Public dev BFF smoke and exact version proof under lease", "Upload dev deployment posture evidence", "Dev Agora restart persistence smoke under lease", "Record advisory functional check results", "Upload advisory functional check evidence", "Steady stack restart-loop check (two samples, read-only)", "Upload steady restart-loop evidence", "Stop heartbeat and release only after complete success", "Summarize dev deployment"]
       },
       "coordinate-dev-release": {
-        "root_48203338889_executed": [
-          "Checkout pinned lease controller",
-          "Checkout exact release controller",
-          "Fetch exact same-run rollback artifacts before frontend switch",
-          "Dispatch exact frontend gate and switch",
-          "Upload accepted or compensated release evidence",
-          "Enforce accepted or proven compensated outcome"
-        ],
+        "root_48203338889_executed": ["Checkout pinned lease controller", "Checkout exact release controller", "Fetch exact same-run rollback artifacts before frontend switch", "Dispatch exact frontend gate and switch", "Upload accepted or compensated release evidence", "Enforce accepted or proven compensated outcome"],
         "present_in_new_workflow_in_same_order": true,
         "executed_missing_from_new_workflow": [],
         "runner_pseudo_steps_excluded": "Set up job, Post <action> and Complete job are added by the runner and are not workflow steps",
-        "expected_executed_after_change": [
-          "Checkout pinned lease controller",
-          "Checkout exact release controller",
-          "Fetch exact same-run rollback artifacts before frontend switch",
-          "Dispatch exact frontend gate and switch",
-          "Upload accepted or compensated release evidence",
-          "Enforce accepted or proven compensated outcome"
-        ]
+        "expected_executed_after_change": ["Checkout pinned lease controller", "Checkout exact release controller", "Fetch exact same-run rollback artifacts before frontend switch", "Dispatch exact frontend gate and switch", "Upload accepted or compensated release evidence", "Enforce accepted or proven compensated outcome"]
       },
       "dev-acceptance-stage": {
-        "root_48203338889_executed": [
-          "Checkout exact deployed backend release",
-          "Checkout pinned lease controller",
-          "Plan acceptance checks",
-          "Prepare pinned direct SSH transport",
-          "Prepare fixed trusted command path",
-          "Record acceptance pending",
-          "Publish pending verdict beside the hosted deployment manifest",
-          "Run acceptance checks and probes",
-          "Record frontend gate failure for the unchanged served frontend",
-          "Publish verdict beside the hosted deployment manifest",
-          "Upload acceptance verdict"
-        ],
+        "root_48203338889_executed": ["Checkout exact deployed backend release", "Checkout pinned lease controller", "Plan acceptance checks", "Prepare pinned direct SSH transport", "Prepare fixed trusted command path", "Record acceptance pending", "Publish pending verdict beside the hosted deployment manifest", "Run acceptance checks and probes", "Record frontend gate failure for the unchanged served frontend", "Publish verdict beside the hosted deployment manifest", "Upload acceptance verdict"],
         "present_in_new_workflow_in_same_order": true,
         "executed_missing_from_new_workflow": [],
         "runner_pseudo_steps_excluded": "Set up job, Post <action> and Complete job are added by the runner and are not workflow steps",
-        "expected_executed_after_change": [
-          "Checkout exact deployed backend release",
-          "Checkout pinned lease controller",
-          "Plan acceptance checks",
-          "Prepare pinned direct SSH transport",
-          "Prepare fixed trusted command path",
-          "Record acceptance pending",
-          "Publish pending verdict beside the hosted deployment manifest",
-          "Run acceptance checks and probes",
-          "Record frontend gate failure for the unchanged served frontend",
-          "Publish verdict beside the hosted deployment manifest",
-          "Upload acceptance verdict"
-        ]
+        "expected_executed_after_change": ["Checkout exact deployed backend release", "Checkout pinned lease controller", "Plan acceptance checks", "Prepare pinned direct SSH transport", "Prepare fixed trusted command path", "Record acceptance pending", "Publish pending verdict beside the hosted deployment manifest", "Run acceptance checks and probes", "Record frontend gate failure for the unchanged served frontend", "Publish verdict beside the hosted deployment manifest", "Upload acceptance verdict"]
       }
     },
     "status": "pending: compared against the first Root dispatched after this PR merges and reaching its switch (merged, deployed, accepted are separate states)"
@@ -401,11 +259,15 @@
   "deleted_files": {
     "docs/deployment/hosted-all12-causal-chain-design.md": {
       "search": "git grep -n -F hosted-all12-causal-chain-design.md (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
-      "remaining_references": []
+      "remaining_references": [
+
+      ]
     },
     "docs/deployment/hosted-all12-natural-chain-execution-plan.md": {
       "search": "git grep -n -F hosted-all12-natural-chain-execution-plan.md (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
-      "remaining_references": []
+      "remaining_references": [
+
+      ]
     },
     "scripts/run_loop_prod_tel_002_hosted_probe.sh": {
       "search": "git grep -n -F run_loop_prod_tel_002_hosted_probe.sh (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
@@ -417,7 +279,9 @@
     },
     "scripts/test_isolated_l12_provider_workflow.py": {
       "search": "git grep -n -F test_isolated_l12_provider_workflow.py (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
-      "remaining_references": []
+      "remaining_references": [
+
+      ]
     },
     "scripts/test_loop_prod_tel_002_hosted_workflow.py": {
       "search": "git grep -n -F test_loop_prod_tel_002_hosted_workflow.py (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
@@ -433,7 +297,9 @@
     },
     "scripts/test_run_loop_prod_tel_002_hosted_probe.py": {
       "search": "git grep -n -F test_run_loop_prod_tel_002_hosted_probe.py (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
-      "remaining_references": []
+      "remaining_references": [
+
+      ]
     },
     "scripts/run_isolated_l12_runtime_e2e.py and scripts/test_run_isolated_l12_runtime_e2e.py": {
       "decision": "coordinator: delete both; the only live caller scripts/test_project_market_data_to_bff_agora_surfaces.py now defines _mint_projector_service_jwt locally (identical body)",
@@ -446,7 +312,9 @@
     "scripts/openclaw_isolated_model_bootstrap.py and scripts/test_openclaw_isolated_model_bootstrap.py": {
       "decision": "coordinator: delete; only the removed isolated-l12-provider-qualification job ran it",
       "search": "git grep -n -F openclaw_isolated_model_bootstrap after this change, same exclusions",
-      "remaining_references": [],
+      "remaining_references": [
+
+      ],
       "edited": [
         "scripts/test_openclaw_shared_model_pool_contract.py: test renamed test_skip_bootstrap_readback; only the isolated-bootstrap parity assertions dropped, skipBootstrap readback assertions on the serving gateway kept",
         "integrations/openclaw/model-pool-and-persona-routing.md: the five references (and the isolated-qualification paragraph/teardown sentence) removed"
