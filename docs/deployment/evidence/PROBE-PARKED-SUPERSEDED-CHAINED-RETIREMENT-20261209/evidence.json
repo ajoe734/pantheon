@@ -1,0 +1,35 @@
+{
+  "task_id": "PROBE-PARKED-SUPERSEDED-CHAINED-RETIREMENT-20261209",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base_sha": "bc2f3e02a5a35cd28db3d55a54f51ab9cdd0e5f1",
+  "defect": {
+    "root_run": "48358542477",
+    "backend": "ba77aa46b",
+    "failure": "replacement_superseded:dec-rb-d2ad01c55c6b4d249260c1f93f74def5-efe835fd743204694ae173d6",
+    "source": "task acceptance record (reported by f4c32790, re-read by 77b586b6); not re-read from hosted by this worker"
+  },
+  "change": [
+    "check() successor loop: a superseded successor decision is accepted only when its settlement retired_binding_id equals the successor and the successor is in this run's retired set",
+    "probe added to acceptance/state_probes.json with this task as owner",
+    "probe acceptance-owner header changed to this task, because test_state_probe_ids_match_probe_files_with_owner requires it to equal the state_probes.json owner"
+  ],
+  "verification": [
+    {
+      "command": "python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py scripts/test_dev_acceptance_stage.py -p no:cacheprovider",
+      "result": "322 passed, 15 subtests passed, exit 0"
+    },
+    {
+      "command": "chained A->B->C test fixture run against the probe at base_sha",
+      "result": "exit_code 1, failures [replacement_superseded:dec-rb-d2ad01c55c6b4d249260c1f93f74def5-efe835fd743204694ae173d6]"
+    }
+  ],
+  "scripts_test_dev_acceptance_stage": "unchanged; the state-probe move requires no expected-list edit",
+  "runtime_budget": "none",
+  "hosted_check": {
+    "status": "not_run",
+    "reason": "acceptance item 5 is a post-merge read-only check",
+    "expected": "probe inside paper-signal-producer, via the acceptance-stage exec path, no longer reports replacement_superseded for efe835fd"
+  },
+  "delivery": {"merged": false, "deployed": false, "accepted": false}
+}
