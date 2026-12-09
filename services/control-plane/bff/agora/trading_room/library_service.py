@@ -39,6 +39,9 @@ from .library_models import (
     validation,
 )
 from .library_entitlement import claimed_data_sources
+from .library_repository import (
+    AuthenticatedScope, LibrarySearchQuery, MemoryLibraryRepository, PostgresLibraryRepository,
+)
 from ..identity.scope import AGORA_SECURITY_REVOKE_PERMISSION, agora_permissions_for_identity
 from .library_store import LibraryOpResult, _iso, _norm, _parse
 from .routes.common import (
@@ -600,63 +603,31 @@ class LibraryService:
             "projection_json": projection, "updated_at": now,
         }
 
+    def _repository(self) -> Any:
+        """SQL repository on Postgres stores; the memory double (same semantics) on the in-memory test store."""
+        repo = getattr(self, "_repo", None)
+        if repo is None:
+            if getattr(self.store, "schema", None) and getattr(self.store, "_connect", None):
+                repo = PostgresLibraryRepository(self.store.schema, connect=self.store._connect)
+            else:
+                repo = MemoryLibraryRepository(self.store)
+            self._repo = repo
+        return repo
+
     def search_library(self, identity: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """ACL, filters, sort, count and keyset pagination all run inside the repository (SQL on Postgres)."""
         caller = self._caller(identity)
-        scope = str(params.get("scope") or "all")
-        if scope not in ("mine", "collection", "shared", "tenant", "all"):
-            raise validation("library_search_scope_invalid", "scope must be mine|collection|shared|tenant|all")
-        page_size = max(1, min(int(params.get("page_size") or 20), 50))
-        try:
-            offset = int(base64.urlsafe_b64decode(str(params["cursor"]).encode()).decode()) if params.get("cursor") else 0
-        except Exception:
-            raise validation("library_cursor_invalid", "cursor is invalid")
-        needle = str(params.get("q") or "").lower().split()
-
-        def run(tx: Any) -> List[Dict[str, Any]]:
-            rows = []
-            for row in tx.search_rows.values():
-                if row["tenant_id"] != caller["tenant_id"]:
-                    continue
-                if not self._row_visible(tx, row, caller):
-                    continue
-                if scope == "mine" and not (row["entry_kind"] == "private_asset" or row["publisher_user_id"] == caller["user_id"]):
-                    continue
-                if scope == "collection" and row["entry_kind"] != "collection_entry":
-                    continue
-                if scope == "shared" and not (row["entry_kind"] == "shared_release" and row["visibility"] == "shared"):
-                    continue
-                if scope == "tenant" and not (row["entry_kind"] == "shared_release" and row["visibility"] == "tenant_published"):
-                    continue
-                if scope == "all" and row["entry_kind"] == "collection_entry":
-                    continue
-                if params.get("kind") and row["asset_kind"] != params["kind"]:
-                    continue
-                if params.get("renderer") and params["renderer"] not in row["renderer_modes"]:
-                    continue
-                if params.get("data_source") and params["data_source"] not in row["required_data_sources"]:
-                    continue
-                if params.get("compatibility") and row["compatibility_status"] != params["compatibility"]:
-                    continue
-                if params.get("publisher") and row["publisher_user_id"] != params["publisher"]:
-                    continue
-                if params.get("category") and params["category"] not in row["categories"]:
-                    continue
-                if params.get("tag") and params["tag"] not in row["tags"]:
-                    continue
-                if any(tok not in row["search_text"] for tok in needle):
-                    continue
-                rows.append(row)
-            rows.sort(key=lambda r: (r["updated_at"], r["search_row_id"]), reverse=True)
-            return copy.deepcopy(rows)
-
-        rows = self.store.library_read(run, tenant_id=caller["tenant_id"])
-        page = rows[offset: offset + page_size]
-        nxt = offset + page_size
-        return {
-            "items": [r["projection_json"] for r in page],
-            "total": len(rows),  # counted AFTER the access predicate
-            "nextCursor": base64.urlsafe_b64encode(str(nxt).encode()).decode() if nxt < len(rows) else None,
-        }
+        scope = AuthenticatedScope(
+            tenant_id=caller["tenant_id"], user_id=caller["user_id"],
+            roles=tuple(sorted(caller["roles"])), groups=tuple(sorted(caller["groups"])))
+        query = LibrarySearchQuery(
+            scope=str(params.get("scope") or "all"), q=str(params.get("q") or ""), kind=params.get("kind"),
+            renderer=params.get("renderer"), data_source=params.get("data_source"),
+            compatibility=params.get("compatibility"), publisher=params.get("publisher"),
+            category=params.get("category"), tag=params.get("tag"),
+            limit=int(params.get("page_size") or 20), cursor=params.get("cursor"))
+        page = self._repository().search(scope, query)
+        return {"items": page.items, "total": page.total, "nextCursor": page.next_cursor}
 
     def _row_visible(self, tx: Any, row: Dict[str, Any], caller: Dict[str, Any]) -> bool:
         if row["owner_scope_user_id"] is not None:
