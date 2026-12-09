@@ -1631,7 +1631,11 @@ def mount_bff_routers(
 
     # 37: Agora. Select once at composition; never silently build a different
     # local writer if the configured authority is absent or unreachable.
-    from ..agora.router import _UNSET_DECISION_LOCK_OWNER, create_agora_router
+    from ..agora.router import (
+        _UNSET_DECISION_LOCK_OWNER,
+        _UNSET_PLUGIN_RECORD_STORE,
+        create_agora_router,
+    )
     from ..models import ErrorCode
     journal_owner = app_deps.decision_journal_write_owner
     if "decision_lock_owner" in dependencies:
@@ -1640,6 +1644,12 @@ def mount_bff_routers(
         _agora_owner_dep = dependencies["agora_owner"]
     else:
         _agora_owner_dep = _UNSET_DECISION_LOCK_OWNER
+    _agora_plugin_record_store_dep = (
+        dependencies["plugin_record_store"]
+        if "plugin_record_store" in dependencies
+        else _UNSET_PLUGIN_RECORD_STORE
+    )
+    _agora_trading_room_store_dep = dependencies.get("trading_room_store")
 
     def get_journal_write_owner() -> Any:
         if journal_owner is None or not journal_owner.is_storage_healthy:
@@ -1678,6 +1688,8 @@ def mount_bff_routers(
         sync_servant_agent=lambda p: _dep("_ensure_agora_servant_openclaw_agent", lambda: lambda p_: {})(dict(p)),
         canonical_context_ref_resolver=_dep("_resolve_agora_interaction_context_ref"),
         decision_lock_owner=_agora_owner_dep,
+        trading_room_store=_agora_trading_room_store_dep,
+        plugin_record_store=_agora_plugin_record_store_dep,
         idempotency_store=_dep("_AGORA_CORE_BFF_IDEMPOTENCY"),
         sse_buffers=sse_buffers,
         sse_subscribers=sse_subscribers,
@@ -1751,6 +1763,7 @@ def mount_bff_routers(
     app.state.workshop_store = agora_router.workshop_store
     app.state.proposal_store = agora_router.proposal_store
     app.state.trading_room_store = getattr(agora_router, "trading_room_store", None)
+    app.state.plugin_record_store = getattr(agora_router, "plugin_record_store", None)
     app.state.decision_lock_owner = getattr(agora_router, "decision_lock_owner", None)
     app.state.research_store = getattr(agora_router, "research_store", None)
     app.state.dataset_store = getattr(agora_router, "dataset_store", None)

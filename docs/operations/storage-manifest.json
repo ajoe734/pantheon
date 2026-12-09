@@ -32,6 +32,35 @@
   },
   {
    "bound_proof": {
+    "contains": "PLUGIN_MAX_RELEASE_STATE_RECORDS = 10_000",
+    "file": "services/control-plane/bff/agora/widget_runtime_records.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "Governed plugin proposal/review/release transitions only: ordinary creation/activation/deprecation capped at PLUGIN_MAX_ORDINARY_MUTATIONS_PER_DAY = 100/UTC day; terminal security revocations use a separate pre-reserved bounded envelope (at most 1 transition per existing release-state row, idempotent on replay); GET/POST /bff/agora/widget-runtime/status is strictly read-only (0 writes, 0 audit rows, 0 receipts).",
+   "cap": "PLUGIN_MAX_RELEASE_STATE_RECORDS = 10000 retained release-state rows; PLUGIN_MAX_PROPOSAL_RECORDS = 10000 retained proposal rows; PLUGIN_MAX_RELEASE_RECORD_BYTES = 16384 (16 KiB metadata per record); PLUGIN_MAX_MANIFEST_BYTES = 131072 (128 KiB JSONB artifact manifest, <= 256 files, <= 8 MiB uncompressed reachable graph); PLUGIN_MAX_EVIDENCE_REFS = 8 per record; PLUGIN_MAX_ORDINARY_MUTATIONS_PER_DAY = 100 (DB CHECK BETWEEN 0 AND 100); PLUGIN_MAX_AUDIT_RECORD_BYTES = 2048 (2 KiB per audit row); emergency revocation sweep envelope <= 10000 existing-row transitions (~156.25 MiB row images) + <= 10000 terminal revocation audit rows (<= 19.54 MiB).",
+   "cleanup": "PostgresPluginRuntimeRecordStore.prune_expired / MemoryPluginRuntimeRecordStore.prune_expired deletes unreferenced rejected/superseded proposals after PLUGIN_TERMINAL_PROPOSAL_RETENTION_DAYS = 90 days, ordinary non-revocation audit events after PLUGIN_ORDINARY_AUDIT_RETENTION_DAYS = 90 days, and daily quota rows after PLUGIN_QUOTA_RETENTION_DAYS = 90 days (also triggered automatically before proposal cap rejection). Revoked release-state tombstones and terminal revocation audit rows are immutable and never pruned; duplicate revocation retries replay without allocating new rows.",
+   "count_at_hosted_scale": "0 plugin release records initially (registry v2/v3 carry 0 plugins); steady-state ceiling <= 10000 release-state rows, <= 10000 proposals, <= 90 quota rows, and bounded 90-day ordinary audit + <= 1 revocation audit per revoked version.",
+   "growth_driver": "Governed D1 plugin proposal submission, independent review recording, immutable release registration/activation/deprecation, and terminal security revocation via widget_runtime_records.py; 0 new recurring jobs or runtime status poll writers.",
+   "growth_per_day": "Ordinary mutations capped at <= 100/UTC day (<= 1.6 MiB/day release metadata + <= 12.8 MiB/day manifests at cap, typically < 10 KiB/week); ordinary audit <= 200 KiB/day before 90-day TTL pruning; emergency revocation bounded once per existing release row.",
+   "kind": "table",
+   "migration_spec": {
+    "digest_algorithm": "sha256 over exact file bytes, recorded in trading_room_schema_migrations by library_pg.run_migrations (fails closed with MigrationDigestMismatch on drift)",
+    "file": "services/control-plane/bff/agora/trading_room/migrations/002_agora_plugin_runtime_records.sql",
+    "sha256": "e832b64e5576ff6c67f8abed9da503fc077ef3d8e16d6fdeb5b1843ccfe81c30"
+   },
+   "owner": "Agora plugin runtime governance owner (services/control-plane/bff/agora/widget_runtime_records.py + migrations/002_agora_plugin_runtime_records.sql)",
+   "pattern": "services/control-plane/bff/agora/trading_room/migrations/002_agora_plugin_runtime_records\\.sql::\\$\\{AGORA_SCHEMA\\}\\.widget_plugin_(proposals|release_state|release_audit|mutation_quota)",
+   "readers": [
+    "services/control-plane/bff/agora/widget_runtime_records.py",
+    "services/control-plane/bff/agora/widget_runtime_status.py"
+   ],
+   "register_class": "RC4",
+   "size": "Release-state / proposal metadata <= 16 KiB/row, artifact_manifest JSONB <= 128 KiB/row, audit row <= 2 KiB/row, quota row < 256 B/day.",
+   "task": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208",
+   "writer": "PostgresPluginRuntimeRecordStore / MemoryPluginRuntimeRecordStore in services/control-plane/bff/agora/widget_runtime_records.py (transactional FOR UPDATE + advisory locks; 0 writes from status read endpoints)"
+  },
+  {
+   "bound_proof": {
     "contains": "def _record_market_closures",
     "file": "services/source_ingestion/connectors/collector_bundle.py"
    },
