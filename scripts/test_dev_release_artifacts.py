@@ -1491,14 +1491,34 @@ def test_legacy_issuer_baseline_without_posture_is_rejected_not_migrated(stack_c
 
 # --- Source journal streaming qualification (DEV-SOURCE-JOURNAL-QUALIFY-STREAMING-R2) ---
 
+def _vm_hwm_kib(pid):
+    try:
+        with open(f"/proc/{pid}/status") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _spawn_measured(argv, **kwargs):
-    """Run argv; return (returncode, stdout, peak_kib) for exactly this child (wait4 rusage)."""
-    import resource  # noqa: F401  (ru_maxrss is reported in KiB on Linux)
+    """Run argv; return (returncode, stdout, peak_kib) for exactly this child.
+
+    wait4's ru_maxrss is NOT usable here: a forked child inherits its parent's RSS
+    high-water mark (the ~200 MiB pytest process) across exec. /proc/<pid>/status VmHWM is
+    per-mm and reset by exec, so it is sampled while the child runs (monotonic, so the last
+    sample is the peak seen).
+    """
+    peak = 0
     with tempfile.TemporaryFile() as out:
         proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, **kwargs)
         deadline = time.monotonic() + 900
         while True:
-            pid, status, ru = os.wait4(proc.pid, os.WNOHANG)
+            hwm = _vm_hwm_kib(proc.pid)
+            if hwm:
+                peak = max(peak, hwm)
+            pid, status, _ru = os.wait4(proc.pid, os.WNOHANG)
             if pid:
                 break
             if time.monotonic() > deadline:
@@ -1506,10 +1526,10 @@ def _spawn_measured(argv, **kwargs):
                 os.wait4(proc.pid, 0)
                 proc.returncode = -9
                 raise subprocess.TimeoutExpired(argv, 900)
-            time.sleep(0.05)
+            time.sleep(0.01)
         proc.returncode = os.waitstatus_to_exitcode(status)
         out.seek(0)
-        return proc.returncode, out.read().decode("utf-8", "replace"), ru.ru_maxrss
+        return proc.returncode, out.read().decode("utf-8", "replace"), peak
 
 
 def _run_probe(path):
@@ -1523,10 +1543,10 @@ def _run_probe(path):
 
 def test_run_probe_peak_rss_not_polluted_by_prior_high_rss_child():
     # A prior >200 MiB child must not leak into later measurements (RUSAGE_CHILDREN is cumulative).
-    rc, _, big = _spawn_measured([sys.executable, "-c", "b = bytearray(300*1024*1024); b[::4096] = b'x' * len(b[::4096])"])
+    rc, _, big = _spawn_measured([sys.executable, "-c", "b = bytearray(300*1024*1024); b[::4096] = b'x' * len(b[::4096]); import time; time.sleep(1)"])
     assert rc == 0 and big > 250 * 1024
     rc, _, small = _spawn_measured([sys.executable, "-c", "pass"])
-    assert rc == 0 and small < 200 * 1024
+    assert rc == 0 and 0 < small < 200 * 1024
 
 
 def _legacy_identity(raw: bytes):
