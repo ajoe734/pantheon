@@ -256,53 +256,6 @@ def _paper_bootstrap_steps():
     return steps, names
 
 
-def test_diagnostic_collection_happens_inside_the_guarded_baseline_child():
-    steps, names = _paper_bootstrap_steps()
-    baseline = steps[names.index("paper_bootstrap")]
-    upload = steps[names.index("paper_bootstrap_diagnostics_upload")]
-
-    # The failure-capture ID from the broken cross-step design must not
-    # reappear: a second, separate guard invocation after the guard already
-    # quarantined the heartbeat can never observe a healthy lease.
-    assert "paper_bootstrap_diagnostics" not in names
-    assert names.index("paper_bootstrap") < names.index("deploy_compensation")
-
-    run = baseline["run"]
-    assert "run_dev_paper_baseline_with_diagnostics.sh" in run
-    assert "collect_dev_paper_diagnostics.py" in run
-    assert "run_with_dev_environment_lease.sh" in run
-    assert "StrictHostKeyChecking=no" not in run
-    # The baseline's own exit status must reach the outer step unchanged so
-    # deploy_compensation still triggers on the same condition as before.
-    assert 'exit "${baseline_status}"' in run
-    assert "|| true" not in run
-
-    # Predeclared fixed runner paths and initialized terminal evidence
-    assert 'diagnostic_dir="${RUNNER_TEMP}/dev-paper-diagnostics-${DEV_PAPER_RUN_ID}-${DEV_PAPER_ATTEMPT}"' in run
-    assert "collection-status.json" in run
-
-    assert upload["with"]["retention-days"] == 7
-    assert upload["continue-on-error"] is True
-    assert "steps.paper_bootstrap.conclusion != 'skipped'" in upload["if"]
-    # Upload does not depend on failed-step final outputs
-    assert "steps.paper_bootstrap.outputs" not in upload["if"]
-
-    # Only an explicit safe-file allowlist from fixed runner paths is uploaded;
-    # never the whole directory and never depending on final step outputs.
-    upload_path = upload["with"]["path"]
-    assert "${{ runner.temp }}/dev-paper-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}/diagnostics.json" in upload_path
-    assert "${{ runner.temp }}/dev-paper-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}/collection-status.json" in upload_path
-    assert "${{ runner.temp }}/dev-paper-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}/SHA256SUMS" in upload_path
-    assert "steps.paper_bootstrap.outputs" not in upload_path
-    assert "artifact_path" not in upload_path
-
-    run = baseline["run"]
-    assert "EXPECTED_FE_SHA=" in run
-    assert "DEV_PAPER_RUN_ID=" in run
-    assert "DEV_PAPER_ATTEMPT=" in run
-    assert "DEV_PAPER_PHASE=" in run
-
-
 def test_diagnostics_script_preserves_baseline_exit_and_never_masks_it():
     script = (Path(__file__).resolve().parents[1] / "scripts" / "run_dev_paper_baseline_with_diagnostics.sh").read_text()
     assert "|| true" not in script

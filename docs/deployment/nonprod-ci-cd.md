@@ -110,7 +110,7 @@ when a known quota limit already explains the failure.
 ## Dev acceptance stage
 
 `dev-acceptance-stage` runs after `coordinate-dev-release` succeeded, on every
-dev release (automatic or manual, not compensation drills). It runs
+dev release (automatic or manual). It runs
 `scripts/dev_acceptance_stage.py`: the read-only `deployed-pair-identity` check,
 the checks declared in `acceptance/checks.json` and every probe in
 `acceptance/probes/` (contract: `acceptance/README.md`). It is `continue-on-error`,
@@ -249,14 +249,13 @@ An already accepted hosted manifest and matching live BFF version produce
 `up_to_date`. Otherwise the checker explicitly dispatches `nonprod-deploy.yml`
 with both SHAs, strict auth, and the currently accepted persistent frontend
 profile (`read-only` or `operator-live`). Temporary proof profiles are never
-propagated. Automatic releases are deploy-only: the checker no longer sends
-`run_loop_prod_tel_002_probe` (or any input that sets `PAPER_BOOTSTRAP_REQUESTED`),
-so the deploy job runs build, switch and stack health only, with no Taiwan market
-refresh, TAIFEX refresh, governed paper baseline or canonical paper lifecycle
-probe. Only an unhealthy stack rolls back. Their functional acceptance is the
-verdict of the `dev-acceptance-stage` job (see "Dev acceptance stage"). A manual
-dispatch that sets the input still runs the probe, now as an advisory check (see
-"Dev deploy: blocking set and advisory set"). Missing or unaccepted baseline evidence requires recovery through
+propagated. Releases are deploy-only: the deploy job runs build, switch and
+stack health only, with no Taiwan market refresh, TAIFEX refresh, governed paper
+baseline or canonical paper lifecycle probe (the dispatch inputs that used to
+enable them were removed on 2026-12-09 after no run since 2026-12-01 used them).
+Only an unhealthy stack rolls back. Their functional acceptance is the
+verdict of the `dev-acceptance-stage` job (see "Dev acceptance stage").
+Missing or unaccepted baseline evidence requires recovery through
 the existing deployment flow. The checker can run without `--apply` to inspect
 its decision without dispatching.
 
@@ -275,9 +274,7 @@ atomic switch and final verify.
 **Advisory set** (runs after the switch; records its real result; never rolls
 back, never fails the deploy job and is not part of `complete_success`):
 
-- workflow steps: Taiwan market refresh after candidate stack deploy, governed
-  dev paper baseline, evolution dispatch probe, canonical paper lifecycle probe,
-  Agora restart persistence smoke;
+- workflow steps: Agora restart persistence smoke;
 - deploy-script checks: `verify_dev_paper_fleet`,
   `verify_dev_evolution_daily_sweep`, `verify_trade_journey_residual_dev.sh`,
   `verify_bounded_source_refresh_readback` (run through `run_dev_advisory_check`).
@@ -294,16 +291,10 @@ failing checks) in the `pantheon-dev-advisory-checks-<run>-<attempt>` artifact
 and in the run summary, so a release with failed checks is visible as deployed
 with acceptance not passed.
 
-Manual strict mode: set the repository variable
-`DEV_DEPLOY_STRICT_FUNCTIONAL_CHECKS` to `true` (unset or any other value means
-advisory; the automatic deployer never sets it). It is a variable and not a
-dispatch input because GitHub rejects a workflow with more than 25
-`workflow_dispatch` inputs and this workflow already declares 25; a 26th input
-invalidated the whole workflow on 2026-11-17. The workflow steps then keep
-today's blocking behaviour, the deploy script receives
-`--strict-functional-checks` and rolls back on the original stage names, and the
-gate step "Enforce strict functional checks when requested" fails and triggers
-the whole-stack compensation. Staging and production are unchanged.
+Dev functional checks are always advisory. The strict mode that a repository
+variable could switch on was removed on 2026-12-09 (the variable was never set);
+the workflow keeps the advisory behaviour only. Staging and production are
+unchanged.
 
 The existing release workflow admits the exact current pair before any switch.
 Once admitted, new dev merges queue work for the next tick: the active release
@@ -564,23 +555,8 @@ controller run described above. There is no staging-live promotion lane since th
 
 Dev compensation restores every Compose service recorded in the pre-mutation
 baseline, not only the three sealed BFF images, and proves it with a bounded
-readback (900 s inside the 60 minute step). The roundtrip steps keep their
-three-image scope. Design, scope flag, prune safety and evidence:
+readback (900 s inside the 60 minute step). Design, scope flag, prune safety and evidence:
 `docs/deployment/dev-exact-artifact-rollback.md` ("Whole-stack compensation").
-
-### Whole-stack compensation drill
-
-`compensation_drill` (dev root dispatch input, default `false`) proves the
-whole-stack compensation on hosted without waiting for an accidental failure.
-Dispatch it (operator only) with a requested pair that differs from the pair
-`deployment.json` serves (`bffCommit` / `frontendSha`); the run is named
-`Dev compensation drill <backend> + <frontend>`. After the candidate stack is
-up, the dedicated step "Intentional compensation drill failure after candidate
-stack is up" fails on purpose and the existing compensation step restores and
-reads back every service. The same pair stays eligible for
-`auto_deploy_dev_pair` because the drill run name never equals the
-`Dev release ...` pair title. Details: `dev-exact-artifact-rollback.md`
-("Compensation drill").
 
 ## Rollback
 
@@ -606,40 +582,6 @@ snapshot recovery remains an operator procedure and must be followed by a
 controller release that restores repository/deployment identity agreement.
 
 Pantheon dev frontend delivery does not use Lovable publish state.
-
-### Market session refresh before stack mutation
-
-The paper baseline admits a new binding only when the latest closed Taiwan
-session is stored. The scheduled refresh (`0 7 * * 1-5`) can run hours late, so
-a deploy between the 13:30 Taipei close and that refresh used to pause its new
-binding with `market_input_stale`, time out in the baseline wait, and fail
-after the stack had already been replaced.
-
-Nonprod Deploy therefore runs `Refresh Taiwan market session under lease before
-stack mutation` right after `Start identity-bound lease heartbeat` and before
-the bootstrap predecessor, `Capture actual prior artifacts under pinned dev
-lease`, and `Deploy dev VM stack under lease`. It uses the lease already held
-(through the pinned `run_with_dev_environment_lease.sh`) and the existing
-`deploy_nonprod_vm.sh --refresh-only --output` path without `--force`, so the
-refresh's own preflight skips the pull when the closed session is already
-stored. A completed refresh only proves that it ran, so the step then repeats the
-preflight with `--refresh-only --preflight-only --output`, which never changes
-the stack. The step passes only for `noop` `already_fresh` or `skipped`
-`weekend`, `holiday`, or `session_not_closed`. Every other outcome, including
-`proceed`, `error`, and `no_active_taiwan_symbols`, fails the step and the failure
-names the status, reason, and outcome JSON.
-
-The step runs only when the paper baseline will run (`PAPER_BOOTSTRAP_REQUESTED`)
-and is skipped when `run_bounded_source_refresh` is true, on an empty bootstrap
-host, and for every mode that does not run the paper baseline.
-
-A failure stops the job before any prior artifact capture or candidate image
-build, so compensation (which needs a successful artifact baseline) does not
-run and the lease ends as it does for any other pre-mutation failure.
-`auto_deploy_dev_pair.py` treats this step like the lease step: the pair is not
-recorded as failed and the next tick dispatches the same pair again. A failure
-in any later step returns `failed_pair_not_retried`. The GitHub schedule itself
-is unchanged.
 
 ## Dev steady-state restart-loop check
 

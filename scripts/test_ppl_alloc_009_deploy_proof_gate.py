@@ -56,24 +56,18 @@ def _run_deploy(
     )
 
 
-def test_workflow_input_defaults_false_and_is_shape_locked() -> None:
+def test_workflow_pins_proof_flag_false_and_keeps_posture_evidence() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
 
-    input_start = workflow.index("      ppl_alloc_009_dev_proof_enabled:")
-    input_end = workflow.index("      run_evolution_dispatch_probe:", input_start)
-    input_block = workflow[input_start:input_end]
-    assert "default: false" in input_block
-    assert "type: boolean" in input_block
+    # The dispatch input was removed (no run ever enabled it): the flag is a
+    # constant false and no input can turn the proof producer on.
+    assert "ppl_alloc_009_dev_proof_enabled" not in workflow
+    assert '      PPL_ALLOC_009_DEV_PROOF_ENABLED: "false"' in workflow
 
     dev_start = workflow.index("  deploy-dev:")
     dev = workflow[dev_start:]
     for marker in (
-        '"${TARGET_COMPONENT}" != "root"',
-        '"${DEV_AUTH_PROFILE}" != "strict"',
-        '"${ALLOW_DIRTY}" != "false"',
-        '"${RUN_EVOLUTION_DISPATCH_PROBE}" != "false"',
-        '"${RUN_LOOP_PROD_TEL_002_PROBE}" != "false"',
-        "DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED:",
+        'DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED: "false"',
         "assert_ppl_alloc_009_dev_proof_gate",
         "ppl_alloc_009_deployment_evidence.py",
         "docker inspect pantheon-operator-bff-1",

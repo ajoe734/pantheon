@@ -338,7 +338,8 @@ def test_market_session_refresh_failure_is_post_switch_and_not_retried():
     # like other post-switch failures and the same pair is not retried automatically.
     from scripts.auto_deploy_dev_pair import MARKET_REFRESH_STEP, LEASE_STEP, PRE_MUTATION_STEPS
     workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/nonprod-deploy.yml").read_text(encoding="utf-8")
-    assert f"- name: {MARKET_REFRESH_STEP}\n" in workflow and MARKET_REFRESH_STEP != LEASE_STEP
+    # The workflow no longer has the refresh step; the checker still classifies it.
+    assert f"- name: {MARKET_REFRESH_STEP}\n" not in workflow and MARKET_REFRESH_STEP != LEASE_STEP
     assert MARKET_REFRESH_STEP not in PRE_MUTATION_STEPS
     backend, _, _, _, run = setup_pair()
     backend.deploys = [deploy_run(10, "failure")]
@@ -533,7 +534,9 @@ def drill_run(run_id, conclusion, backend=B, frontend=F):
 
 def test_drill_run_name_is_distinct_and_matches_workflow():
     workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/nonprod-deploy.yml").read_text()
-    assert "format('Dev compensation drill {0} + {1}', inputs.ref || github.sha, inputs.frontend_sha)" in workflow
+    # The drill dispatch input and its run name were removed from the workflow
+    # (no run ever used them); only the checker's recognition stays.
+    assert "Dev compensation drill" not in workflow
     assert drill_title(B, F) == f"Dev compensation drill {B} + {F}"
     assert drill_title(B, F) != pair_title(B, F)
 
@@ -626,7 +629,7 @@ def test_workflow_accepts_older_green_payload_on_dev_and_names_script_source():
     assert 'git merge-base --is-ancestor "${sha}" "${trusted_ref}"' in workflow
     assert 'git merge-base --is-ancestor "${requested}" "${ref_tip}"' in workflow
     assert "has no successful dev push Branch CI run" in workflow
-    assert '"${sha}" != "${trusted_ref}"' not in workflow.split("Compensation drill is a dev root only drill")[1].split("docker compose")[0]
+    assert '"${sha}" != "${trusted_ref}"' not in workflow.split("- name: Resolve and validate dev payload")[1].split("docker compose")[0]
     # Older payload: deploy scripts run from .target (the payload), workflow from dev tip.
     assert "Deploy scripts under .target/ come from that payload" in workflow
 
