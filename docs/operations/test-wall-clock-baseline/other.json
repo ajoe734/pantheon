@@ -48,12 +48,6 @@
    "reason": "asserts a recorded enqueue timestamp lies between a before and an after capture; it cannot fail from load"
   },
   {
-   "path": "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py",
-   "function": "test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
    "path": "services/research/tests/test_research_single_owner_routes.py",
    "function": "test_research_dag_fan_in_progression.wait_until",
    "count": 1,
@@ -68,12 +62,6 @@
   {
    "path": "services/research/tests/test_template_demand_search.py",
    "function": "test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/runtime-manager/test_runtime_manager.py",
-   "function": "KillSwitchLatencyBenchmarkTests.test_dispatch_hot_path_meets_latency_target",
    "count": 1,
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
   }
