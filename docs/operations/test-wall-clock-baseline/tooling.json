@@ -1,0 +1,127 @@
+{
+ "schema_version": 1,
+ "area": "tooling",
+ "rule": "docs/operations/test-wall-clock-baseline/README.md",
+ "entries": [
+  {
+   "path": ".orchestrator/test_common.py",
+   "function": "ClaudeAuthTests.test_claude_auth_serializes_shared_identity_with_separate_account_fallbacks",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": ".orchestrator/test_common.py",
+   "function": "ClaudeAuthTests.test_refresh_claude_oauth_tokens_serializes_same_account_lock_key",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": ".orchestrator/test_common.py",
+   "function": "LogicalActivityReaderTests.test_content_archive_non_adjacent_tail_diagnostic_is_structured_and_bounded",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": ".orchestrator/test_supervisor.py",
+   "function": "SupervisorCycleLatencyRecoveryTests.test_large_queue_records_reconciliation_is_bounded",
+   "count": 3,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": ".orchestrator/test_supervisor.py",
+   "function": "SupervisorCycleLatencyRecoveryTests.test_supervisor_cycle_metrics_and_latency_under_1600_records_fixture_load",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": ".orchestrator/test_supervisor_watchdog.py",
+   "function": "SupervisorWatchdogTests.test_lock_contention_timeout_decouples_and_returns_fallback",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_ai_status.py",
+   "function": "ArchiveWorkflowTests.test_real_show_is_bounded_and_does_not_mutate_pending_outbox",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_ai_status.py",
+   "function": "ArchiveWorkflowTests.test_real_show_returns_immediately_when_writer_holds_task_lock",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_collect_dev_paper_diagnostics.py",
+   "function": "test_wrapper_enforces_overall_collection_deadline",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py",
+   "function": "test_auth_gate_fails_fast_on_deployed_config_violation",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_deploy_nonprod_vm.py",
+   "function": "test_docker_storage_diagnostics_bounded_in_dev_and_skips_after_when_no_prune_ran",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_dev_acceptance_stage.py",
+   "function": "test_container_timeout_terminates_in_container_probe_and_children_without_disk_writes",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_dev_remote_watchdog.py",
+   "function": "TestDevRemoteWatchdog.test_runtime_pause_still_triggers_at_pause_after_launch",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_fetch_dev_artifact_evidence.py",
+   "function": "test_transport_rejects_oversized_stream_and_reaps_child",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_openclaw_assistant_openclaw_live_smoke.py",
+   "function": "test_never_ready_http_503_fails_within_the_total_budget",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_promote_supervisor_runtime.py",
+   "function": "test_pid_alive_reaps_an_actual_exited_direct_child",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_retire_dev_paper_release_cases.py",
+   "function": "test_blocked_list_all_in_execute_is_bounded",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_retire_dev_paper_release_cases.py",
+   "function": "test_real_process_prints_evidence_and_exits_zero_within_budget",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_run_agora_interaction_worker.py",
+   "function": "InteractionWorkerLauncherTests._timed_healthcheck",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  },
+  {
+   "path": "scripts/test_smoke_source_search_bounded.py",
+   "function": "test_request_timeout_is_bounded_and_names_phase_connector_checkpoint",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209"
+  }
+ ]
+}

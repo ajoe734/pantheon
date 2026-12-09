@@ -1037,6 +1037,10 @@ jobs:
           python3 -m pip install pytest
           python3 -m pytest -q scripts/test_ci_test_inventory.py
           python3 scripts/ci_test_inventory.py check
+          # No test asserts on measured real elapsed time; the rule and the
+          # shrink-only baseline are in docs/operations/test-wall-clock-baseline/README.md.
+          python3 -m pytest -q scripts/test_check_test_wall_clock.py
+          python3 scripts/check_test_wall_clock.py check
 
   test-sweep:
     name: Test sweep (shard ${{ matrix.shard }})

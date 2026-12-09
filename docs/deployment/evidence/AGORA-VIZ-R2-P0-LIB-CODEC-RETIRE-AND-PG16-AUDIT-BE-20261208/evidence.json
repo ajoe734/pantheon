@@ -1,0 +1,112 @@
+{
+  "task_id": "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208",
+  "scope": "part2_backend_delivery",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "completed": {
+    "acceptance_1_uow_repo_port_injection": "Refactored LibraryService (library_service.py), routes/common.py, and routes/library.py to inject PostgresLibraryRepository (or MemoryLibraryRepository on memory store), WorkspaceRevisionPort (StoreWorkspaceRevisionPort), transaction.py UoW (postgres_transaction on Postgres / store.transaction on memory), and StoreWorkspacePreviewPort. Removed TradingRoomService.store, library_commit, and library_read closures from LibraryService and routes.",
+    "acceptance_2_codec_retirement_and_large_replay_auth": "Deleted shared mutable _lib_* whole-tenant persistence and LibraryRelationalCodec from library_pg.py, library_store.py, and store.py (retained direct SQL one-time backfill_legacy_jsonb without _lib_* working-store hydration, and preserved storage-manifest bound_proof in library_store.py). Enforced caller permission re-check (replay_auth) on all non-Workspace idempotent replays in library_service.py (including >4 KiB export_package immutable payload replays) and in service.py idempotent_receipt_call. Implemented read-time revoked_blocked derivation so revoke_release writes zero fan-out updates to library_installations.",
+    "acceptance_3_library_preview_view_alignment": "Aligned LibraryPreviewView, build_library_preview_proposal_record, and validate_library_preview_proposal in library_store.py and library_service.py with canonical versioned TradingRoomWorkspaceProposal (v8/trading_room_workspace_v1_7.schema.json) and LibraryPreviewProposalEnvelope (v3_1/agora_library_v1.schema.json), validating views, dataAvailability, personalizationApplied, baseDashboardVersion, registryVersion, sourceKind, workspaceId, and expiresAt.",
+    "acceptance_4_pg16_eight_audit_failure_cases": "Enumerated and proved all 8 evening-audit Library and Workspace PG and HTTP failure cases one-by-one on real PostgreSQL 16 (pgvector/pgvector:pg16, PostgreSQL 16.16) with zero skipped tests."
+  },
+  "pg16_audit_matrix": [
+    {
+      "case": 1,
+      "scenario": "Crash before commit rolls back both Workspace and Library mutations and receipts",
+      "test": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py::test_pg16_audit_case_1_crash_before_commit_rolls_back_workspace_and_library",
+      "status": "passed"
+    },
+    {
+      "case": 2,
+      "scenario": "Crash after commit replays exact immutable response body and headers across restart",
+      "test": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py::test_pg16_audit_case_2_crash_after_commit_replays_exact_immutable_response_across_restart",
+      "status": "passed"
+    },
+    {
+      "case": 3,
+      "scenario": "Concurrent identical retries serialize on idempotency lock and execute mutation once",
+      "test": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py::test_pg16_audit_case_3_concurrent_identical_retries_serialize_and_execute_once",
+      "status": "passed"
+    },
+    {
+      "case": 4,
+      "scenario": "Idempotency key reuse with different payload or If-Match returns HTTP 409 conflict",
+      "test": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py::test_pg16_audit_case_4_idempotency_key_reuse_with_different_payload_or_if_match_returns_409",
+      "status": "passed"
+    },
+    {
+      "case": 5,
+      "scenario": "Concurrent Workspace edits with same If-Match produce one HTTP 200 winner and one HTTP 412",
+      "test": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py::test_pg16_audit_case_5_concurrent_workspace_edits_same_if_match_one_wins_one_412",
+      "status": "passed"
+    },
+    {
+      "case": 6,
+      "scenario": "Concurrent initial Workspace create accepts one Workspace (HTTP 200) and rejects the other (HTTP 412)",
+      "test": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py::test_pg16_audit_case_6_concurrent_initial_create_accepts_one_workspace_one_412",
+      "status": "passed"
+    },
+    {
+      "case": 7,
+      "scenario": "Validation, authorization, or CAS failure never poisons the idempotency key for subsequent valid retry",
+      "test": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py::test_pg16_audit_case_7_validation_auth_cas_failure_never_poisons_idempotency_key",
+      "status": "passed"
+    },
+    {
+      "case": 8,
+      "scenario": "Cross-tenant and cross-user isolation fails closed with zero writes",
+      "test": "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py::test_pg16_audit_case_8_cross_tenant_and_cross_user_isolation_zero_writes",
+      "status": "passed"
+    }
+  ],
+  "verification": {
+    "database": "REAL PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) via pgvector/pgvector:pg16 container, TEST_DATABASE_URL set, fresh agora_* schema per test",
+    "commands": [
+      {
+        "command": "TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:<port>/pantheon_test .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/agora/trading_room/",
+        "result": "192 passed, 0 failed, 0 skipped"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_router.py services/control-plane/bff/tests/test_agora_servant_boundary_wp6.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "result": "81 passed, 0 failed, 0 skipped"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_agora_workshop_restart_persistence_smoke.py",
+        "result": "43 passed, 0 failed, 0 skipped"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q tests/agora_write_owner/",
+        "result": "19 passed, 0 failed, 0 skipped"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "result": "passed=true, failures=[]"
+      }
+    ],
+    "new_and_updated_tests": [
+      "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py (25 passed on PG16, including all 8 audit cases + port injection + >4 KiB replay auth + zero-fanout revoke)",
+      "services/control-plane/bff/agora/trading_room/test_library_persistence.py (retired codec & port injection assertion + canonical LibraryPreviewView proposal validation + >4 KiB replay permission re-check)"
+    ]
+  },
+  "boundary_preserved": [
+    "services/control-plane/bff/agora/router.py (untouched)",
+    "services/control-plane/bff/core/app_factory.py (untouched)",
+    "docs/operations/storage-manifest.json (untouched)",
+    "services/control-plane/bff/agora/trading_room/transaction.py (untouched)",
+    "services/control-plane/bff/agora/trading_room/workspace_revision_port.py (untouched)"
+  ],
+  "changed_files": [
+    "services/control-plane/bff/agora/trading_room/library_pg.py",
+    "services/control-plane/bff/agora/trading_room/library_repository.py",
+    "services/control-plane/bff/agora/trading_room/library_service.py",
+    "services/control-plane/bff/agora/trading_room/library_store.py",
+    "services/control-plane/bff/agora/trading_room/routes/common.py",
+    "services/control-plane/bff/agora/trading_room/routes/library.py",
+    "services/control-plane/bff/agora/trading_room/service.py",
+    "services/control-plane/bff/agora/trading_room/store.py",
+    "services/control-plane/bff/agora/trading_room/test_library_normalized_pg.py",
+    "services/control-plane/bff/agora/trading_room/test_library_persistence.py",
+    "docs/deployment/evidence/AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208/evidence.json"
+  ],
+  "not_done": []
+}
