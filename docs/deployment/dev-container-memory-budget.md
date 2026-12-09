@@ -1,6 +1,6 @@
 # Dev container memory budget
 
-Task: DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117 (repairs DEV-COMPOSE-MEMORY-LIMITS-20261117). Scope: dev `docker-compose.yml` only, every service in the `root` profile (58). Staging and production definitions are untouched.
+Task: DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117 (repairs DEV-COMPOSE-MEMORY-LIMITS-20261117). Scope: dev `docker-compose.yml` only, every service in the `root` profile (59). Staging and production definitions are untouched.
 
 Source of numbers: hosted cgroup `memory.peak` and `memory.events` (max) on release 80d4cf2ca, 2026-11-17 15:15-15:20Z, containers up about 60 minutes (host 32086 MiB, no swap). Machine-readable copy: `evidence/DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117/evidence.json`. The first budget (`evidence/DEV-COMPOSE-MEMORY-LIMITS-20261117/`) is kept as history only.
 
@@ -28,6 +28,7 @@ A peak recorded at the limit (limit reached many times) is a lower bound only; t
 - Source preflight repair `SOURCE-SURVIVORSHIP-COLD-READ-BOUND-20261203` keeps that declared 1536m Dev cap and the 90 s deadline. Dispatch evidence reports actual 1536m OOMs and a temporary 3 GiB live rescue with 2,264,580,096 B preflight peak; this task neither changes that running container nor treats the rescue as durable sizing. The existing Source scan now drops each parsed day manifest after use; Template search explicitly projects only non-traded code details to its exact market (normally 60 codes x 501 sessions), while all sessions and both venues still require evidence. The existing process-local memo remains at 8 entries / 8 MiB total, keyed by evidence signatures and the normalized projection, evicted oldest first and discarded on exit; oversized full-market results still bypass it. Cadence is once per existing search preflight, not per template; no new job, emitter, disk cache, persistent writer or persistent bytes/day. Two fresh offline synthetic 501-day reads measured about 5.2–5.5 s / 80 MiB process peak, versus 1.39 GiB cold / 1.82 GiB on a repeated original read; these are fixture measurements, not hosted headroom proof. Existing executable read-only probe accepts `--first-session`, `--last-session`, `--symbols` and `--require-complete`. Approved-head hosted two-sample memory/cgroup, numeric gate and restoration of temporary resource posture remain with the original RC2 discovery/replay owner. Evidence: `evidence/SOURCE-SURVIVORSHIP-COLD-READ-BOUND-20261203/evidence.json`.
 - `registry` 768m (steady peak 129): raised from 256m by REGISTRY-MEMORY-LIMIT-PEAK-SIZED-20261125. Eight concurrent `strategy_summary_page` reads (page_size 200, owner hide) peak at 294 MiB process RSS at hosted row count (9148 strategy_spec + 4000 other rows), so 1.5x is 441 MiB; 768m (2.6x) also holds one unpaged full-catalog `GET /api/registry/strategy-specs` (667 MiB, pool autonomy) while that read is fixed by its owner. Evidence: `evidence/REGISTRY-MEMORY-LIMIT-PEAK-SIZED-20261125/evidence.json`; `scripts/test_compose_memory_limits.py` fails if the limit drops below 1.5x the recorded peak.
 - `persona` 512m (peak 230) and `postmortems` 512m (peak 280) are not exceptions: they follow the 1.5x rule and were raised from 256m and 384m.
+- `research-worker-gateway-compute-svc` 1536m (peak 55 MiB / 54.92 MiB / 57,589,760 bytes measured on the Hosted Dev VM cgroup `memory.peak`, 2026-12-09; `PERSONA-TOOL-R1-HOSTED-MCP-ACTIVATION-20261209`): joins the `root` profile with `mem_limit: ${DEV_MEM_LIMIT_RESEARCH_WORKER_GATEWAY_COMPUTE_SVC:-1536m}`, satisfying >= 1.5x measured peak (82.5 MiB) while reserving 1024m for the `RESEARCH_WORKER_GATEWAY_COMPUTE_SANDBOX_MEMORY_MB` statsmodels worker sandbox ceiling (max 1 active job).
 
 ## Table
 
@@ -88,13 +89,14 @@ A peak recorded at the limit (limit reached many times) is a lower bound only; t
 | reconciliation-drift-scheduler | 48 | 256 | 256m | `DEV_MEM_LIMIT_RECONCILIATION_DRIFT_SCHEDULER` | 5.3x |
 | reconciliation-drift-incident-listener | 36 | 256 | 256m | `DEV_MEM_LIMIT_RECONCILIATION_DRIFT_INCIDENT_LISTENER` | 7.1x |
 | research-worker-gateway-svc | 59 | 256 | 256m | `DEV_MEM_LIMIT_RESEARCH_WORKER_GATEWAY_SVC` | 4.3x |
+| research-worker-gateway-compute-svc | 55 (54.92 MiB / 57589760 B, 2026-12-09 Dev VM) | n/a | 1536m | `DEV_MEM_LIMIT_RESEARCH_WORKER_GATEWAY_COMPUTE_SVC` | 27.9x |
 | monitor-agent | 50 | 256 | 256m | `DEV_MEM_LIMIT_MONITOR_AGENT` | 5.1x |
 | persona-evaluator-agent | 35 | 256 | 256m | `DEV_MEM_LIMIT_PERSONA_EVALUATOR_AGENT` | 7.3x |
 | openclaw-data-init | not measured | n/a | 128m | `DEV_MEM_LIMIT_OPENCLAW_DATA_INIT` | n/a |
 
 ## Overcommit vs the 32 GiB host
 
-- Sum of all limits: 86272 MiB (84.25 GiB) = 2.69x host RAM. Deliberately overcommitted: limits are ceilings, not reservations.
+- Sum of all limits: 87808 MiB (85.75 GiB) = 2.74x host RAM. Deliberately overcommitted: limits are ceilings, not reservations.
 - Sum of recorded cgroup peaks (historical 2026-11-17; the local Research process peak above is not a replacement cgroup sample): 24740 MiB (24.2 GiB), of which search-svc is 4578 MiB.
 - Limits that mostly bound reclaimable page cache rather than process memory: postgres (8g; anon 22 MiB), paper-fleet-reconciler (file 382 of 640 MiB), hindsight and search-svc (large cached data). A page cache ceiling is reclaimed under pressure and does not OOM-kill, but a ceiling that is too low causes IO thrash, which is what happened to postgres.
 - Limits that bound process memory: openclaw-gateway-adapter (3g, six concurrent node pairs), operator-bff, source-ingest, telemetry, loop-run-projector-scheduler (16g).
