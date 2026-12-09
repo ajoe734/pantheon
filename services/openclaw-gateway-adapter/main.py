@@ -146,7 +146,7 @@ from integrations.openclaw.persona_agent_sync import (
     persona_research_child_runtime_policy,
     persona_research_readonly_runtime_policy,
     persona_tool_profile_revision,
-    GOVERNANCE_METADATA_FILENAME,
+    agent_governance_metadata_path,
     merge_agent_governance_metadata,
     readback_agent_tool_profile,
     readback_agent_tool_profile_from_agents,
@@ -2044,7 +2044,8 @@ def _config_requires_openclaw_cli(value: Any) -> bool:
 
 
 def _gateway_governance_metadata_path() -> str:
-    return str(_OPENCLAW_AGENT_STATE_DIR / GOVERNANCE_METADATA_FILENAME)
+    # Single source of truth shared with every sync writer (env override / lock dir / workspace parent).
+    return agent_governance_metadata_path()
 
 
 def _read_gateway_state_config_direct() -> Optional[Dict[str, Any]]:
@@ -4788,6 +4789,8 @@ def readback_governed_mcp_servers_http() -> JSONResponse:
             and isinstance(direct_agents, list)
             and not _config_requires_openclaw_cli(direct_agents)
             and not _config_requires_openclaw_cli(direct_servers)
+            and "$include" not in direct["agents"]
+            and not (isinstance(direct.get("mcp"), dict) and "$include" in direct["mcp"])
         ):
             servers = direct_servers if direct_servers is not None else {}
             agents = direct_agents
@@ -4823,17 +4826,17 @@ def readback_persona_tool_profile_http(persona_id: str) -> JSONResponse:
             content={"status": "invalid_request", "error_code": "INVALID_PERSONA_ID"},
         )
     try:
-        direct_agents = (
-            _read_gateway_state_agents_list_direct()
-            if _gateway_state_agent_runner is _DEFAULT_GATEWAY_STATE_AGENT_RUNNER
-            else None
-        )
-        if direct_agents is not None:
+        profile = None
+        if _gateway_state_agent_runner is _DEFAULT_GATEWAY_STATE_AGENT_RUNNER:
+            # Read openclaw.json and the sidecar under one lock so a concurrent writer cannot
+            # produce a spurious digest_mismatch between the two reads.
             with agent_registry_lock():
-                profile = readback_agent_tool_profile_from_agents(
-                    direct_agents, persona_id.strip(), metadata_path=_gateway_governance_metadata_path(),
-                )
-        else:
+                direct_agents = _read_gateway_state_agents_list_direct()
+                if direct_agents is not None:
+                    profile = readback_agent_tool_profile_from_agents(
+                        direct_agents, persona_id.strip(), metadata_path=_gateway_governance_metadata_path(),
+                    )
+        if profile is None:
             profile = readback_agent_tool_profile(_gateway_state_agent_runner, persona_id.strip())
     except RuntimeError as exc:
         msg = str(exc)

@@ -52,6 +52,7 @@ class FakeCli:
     def __init__(self):
         self.agents: list[dict] = []
         self.calls: list[list[str]] = []
+        self.top_level_tool_search = None
 
     def __call__(self, args):
         self.calls.append(list(args))
@@ -60,8 +61,12 @@ class FakeCli:
             out = json.dumps([{"id": a["id"]} for a in self.agents])
         elif args[:3] == ["openclaw", "agents", "add"]:
             self.agents.append({"id": args[3]})
+        elif args[:4] == ["openclaw", "config", "get", "tools.toolSearch"]:
+            out = json.dumps(self.top_level_tool_search)
         elif args[:3] == ["openclaw", "config", "get"]:
             out = json.dumps(self.agents)
+        elif args[:4] == ["openclaw", "config", "set", "tools.toolSearch"]:
+            self.top_level_tool_search = json.loads(args[4])
         elif args[:3] == ["openclaw", "config", "set"]:
             self.agents = json.loads(args[4])
         return subprocess.CompletedProcess(args, 0, out, "")
@@ -687,6 +692,7 @@ def test_r1_adapter_ensure_activates_v3_and_research_child_rollback_and_http_too
     )
 
     root, cli, client = env
+    monkeypatch.setenv("PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH", str(root / "pantheon-agent-governance-metadata.json"))
     monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
     monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", raising=False)
 
@@ -704,7 +710,17 @@ def test_r1_adapter_ensure_activates_v3_and_research_child_rollback_and_http_too
     agent_body = resp.json()["agent"]
     assert agent_body["profile_revision"].startswith(f"{PERSONA_NATIVE_TOOL_PROFILE_REVISION}:")
     assert agent_body["research_child_agent_id"] == child_id
-    by_id = {a["id"]: a for a in cli.agents}
+    from integrations.openclaw.persona_agent_sync import (
+        GOVERNANCE_METADATA_KEYS,
+        merge_agent_governance_metadata,
+    )
+
+    # Strict schema: governance metadata + toolSearch live in the sidecar, never in agents.list.
+    for raw in cli.agents:
+        assert not any(k in raw for k in GOVERNANCE_METADATA_KEYS), raw
+        assert "toolSearch" not in (raw.get("tools") or {}), raw
+    assert cli.top_level_tool_search == {"enabled": True, "mode": "tools"}
+    by_id = {a["id"]: merge_agent_governance_metadata(a)[0] for a in cli.agents}
     assert cohort_pid in by_id
     assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL in by_id[cohort_pid]["tools"]["allow"]
     assert by_id[cohort_pid]["tools"]["toolSearch"] == {"mode": "tools"}
@@ -724,7 +740,7 @@ def test_r1_adapter_ensure_activates_v3_and_research_child_rollback_and_http_too
     assert rb.status_code == 200, rb.text
     assert rb.json()["agent"]["profile_revision"].startswith(f"{PERSONA_TOOL_PROFILE_REVISION}:")
     assert rb.json()["agent"].get("research_child_agent_id") is None
-    after_rb = next(a for a in cli.agents if a["id"] == cohort_pid)
+    after_rb = next(a for a in cli.agents if a["id"] == cohort_pid)  # raw: tool lists only
     assert "tool_search" not in after_rb["tools"]["allow"]
     assert PERSONA_ACTION_EVIDENCE_SEGMENT_TOOL not in after_rb["tools"]["allow"]
 
@@ -765,7 +781,7 @@ def test_r1_adapter_ensure_activates_v3_and_research_child_rollback_and_http_too
     )
     assert ensure_again.status_code == 200, ensure_again.text
     assert ensure_again.json()["agent"]["profile_revision"] == rev_id
-    gw_entry = next(a for a in cli.agents if a["id"] == granted_pid)
+    gw_entry = merge_agent_governance_metadata(next(a for a in cli.agents if a["id"] == granted_pid))[0]
     assert "market_data_get_snapshot" in gw_entry["tools"]["allow"]
     assert gw_entry["pantheon_tool_grants"] == grants
 

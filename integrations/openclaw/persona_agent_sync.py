@@ -1031,7 +1031,13 @@ def _agent_fallbacks(agent: Mapping[str, Any]) -> Optional[List[str]]:
 # ``openclaw_tools_digest`` so out-of-band edits of ``openclaw.json`` fail closed.
 GOVERNANCE_METADATA_FILENAME = "pantheon-agent-governance-metadata.json"
 GOVERNANCE_METADATA_PATH_ENV = "PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH"
-GOVERNANCE_METADATA_KEYS = ("profile_revision", "tenant_id", "pantheon_tool_grants")
+GOVERNANCE_METADATA_KEYS = (
+    "profile_revision",
+    "tenant_id",
+    "pantheon_tool_grants",
+    "profile_scope",
+    "parent_persona_id",
+)
 TOP_LEVEL_TOOL_SEARCH = {"enabled": True, "mode": "tools"}
 
 

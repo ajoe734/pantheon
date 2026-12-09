@@ -8,10 +8,11 @@
     "adapter": "services/openclaw-gateway-adapter/main.py: _persona_agent_registry_lookup, tool-profile GET and governed-servers GET read openclaw.json + sidecar directly on the default runner, CLI fallback otherwise",
     "v3": "services/persona/tool_profile_revisions.py: _native_v3_enabled_for_revision used at apply, replace, revoke and rollback; PANTHEON_PERSONA_NATIVE_V3_ENABLED=false still reverts",
     "probe": "acceptance/persona_tool_probe_support.py http_get_json default timeout 10.0 -> 30.0",
-    "docs": "storage-manifest.json runtime_budgets[] entry added; problem-register R1 row carries this task id"
+    "docs": "storage-manifest.json runtime_budgets[] entry added; problem-register R1 row carries this task id",
+    "rework_pr8691": "profile_scope/parent_persona_id moved to sidecar (GOVERNANCE_METADATA_KEYS); adapter sidecar path now agent_governance_metadata_path() (single source); tool-profile readback reads openclaw.json+sidecar under agent_registry_lock; governed-servers readback checks $include on agents/mcp; FakeCli and lifecycle-governance test lookups merge sidecar"
   },
   "verification": {
-    "pytest": "116 passed, 4 skipped (integrations/openclaw/test_persona_agent_sync.py, services/persona/test_tool_profile_revisions.py, services/openclaw-gateway-adapter/test_persona_tool_broker.py)",
+    "pytest": "130 passed, 4 skipped across test_persona_agent_sync, test_tool_profile_revisions, test_persona_tool_broker, test_trading_persona_agent_adapter, test_tool_lifecycle_governance",
     "check_storage_manifest": "exit 0"
   },
   "not_verified": "Hosted Dev: OpenClaw 2026.7.1 `openclaw config set agents.list` validation against the real CLI was not run here; hosted acceptance pending after deploy."

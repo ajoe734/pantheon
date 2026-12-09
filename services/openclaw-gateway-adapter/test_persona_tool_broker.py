@@ -11751,6 +11751,7 @@ def test_r1_p1b_adapter_direct_readback_merges_verified_sidecar_and_fails_closed
         "tool_search": profile["toolSearch"],
         "openclaw_tools_digest": sync.openclaw_tools_digest(live_tools),
     }}}), encoding="utf-8")
+    monkeypatch.setenv("PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH", str(sidecar))
     monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
     monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "svc-token")
     hdr = {"X-Pantheon-Service-Token": "svc-token"}
