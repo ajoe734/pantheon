@@ -2,11 +2,11 @@
   "task_id": "AGORA-VIZ-R2-DEV-CI-UNBLOCK-20261209",
   "changes": [
     "test_factor_series.py: live-router denied status 'unavailable' -> 'denied'",
-    "test_dev_release_artifacts.py: _run_probe/_spawn_measured now sample the child's own /proc/<pid>/status VmHWM; wait4 ru_maxrss is unusable because a forked child inherits the parent's (~205 MiB pytest) RSS high-water mark across exec (PR #8673 CI failed at 205604 KiB even with wait4); regression test added; 200*1024 KiB bound preserved"
+    "test_dev_release_artifacts.py: _spawn_measured now runs a post-exec wrapper (subprocess.run, timeout=900, capture_output) whose atexit hook writes /proc/self/status VmHWM (fallback RUSAGE_SELF) to a dedicated temp file; SOURCE_PROBE executed via exec(compile(...)) so stdout/stderr are untouched. wait4/RUSAGE ru_maxrss are latched to parent RSS across fork+exec (PR #8673 CI failed at 205604 KiB). 200*1024 KiB bound preserved",
+    "regression test: (a) 300 MiB child measures > 250*1024 KiB with no sleep; (b) small child spawned from a 220 MiB intermediate parent measures < 200*1024 KiB"
   ],
   "results": {
-    "scripts/test_dev_release_artifacts.py": "217 passed, 2 skipped, 0 failed (full file, 394s)",
-    "services/control-plane/bff/agora/trading_data": "68 passed, 1 failed (worst_cold timing test, see caveat)"
-  },
-  "caveat": "test_worst_cold_concurrency_and_ordinary_bff_read_isolation fails with COMPUTE_DEADLINE_EXCEEDED on this host (load avg ~21); it also fails with my changes stashed, so it is independent of them (timing-based, not a denied-contract issue). It was not re-verified on an idle host."
+    "scripts/test_dev_release_artifacts.py": "217 passed, 2 skipped, 0 failed",
+    "services/control-plane/bff/agora/trading_data": "69 passed, 0 failed"
+  }
 }
