@@ -371,5 +371,11 @@
       "scripts/test_check_storage_manifest.py: 11 passed",
       "nonprod-deploy.yml parses as YAML and every run: block passes bash -n"
     ]
-  }
+  },
+  "residual_findings_for_later_wp16_steps": [
+    "step 1b: scripts/deploy_nonprod_vm.sh and scripts/cross_repo_release_controller.py dead paths reachable only via removed inputs; not edited here",
+    "step 1c: scripts/dev_acceptance_stage.py; not edited here (waits on #8658)",
+    "step 1d: scripts/auto_deploy_dev_pair.py #8637 hold; not edited here",
+    "operator decision: product code reading the PPL-ALLOC-009 flag now always sees default false"
+  ]
 }

@@ -892,6 +892,9 @@ def test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_t
     assert "--connector-id tw-taifex-futures-options-chip" in taifex_step["run"]
     assert "--allowed-hosts openapi.taifex.com.tw,www.taifex.com.tw" in taifex_step["run"]
     assert "--dataset taifex_ssf_contracts" in taifex_step["run"]
+    assert taifex_step.get("continue-on-error") is True
+    assert "--non-blocking" in taifex_step["run"]
+    assert "if log_text:\n    print(log_text)" in taifex_step["run"]
 
     deploy_wf = yaml.safe_load(DEPLOY_WORKFLOW.read_text(encoding="utf-8"))
     deploy_steps = deploy_wf["jobs"]["deploy-dev"]["steps"]
