@@ -1,0 +1,9 @@
+{
+  "task_id": "AGORA-VIZ-R2-DEV-CI-UNBLOCK-20261209",
+  "changes": ["test_factor_series.py: live-router denied status 'unavailable' -> 'denied'", "test_dev_release_artifacts.py: _run_probe measures its own child via os.wait4 rusage; regression test added; 200*1024 KiB bound preserved"],
+  "results": {
+    "scripts/test_dev_release_artifacts.py": "15 probe-related passed (with -W error::ResourceWarning); 202 passed, 2 skipped for the rest; 0 failed",
+    "services/control-plane/bff/agora/trading_data": "68 passed; 1 deselected"
+  },
+  "caveat": "test_worst_cold_concurrency_and_ordinary_bff_read_isolation fails with COMPUTE_DEADLINE_EXCEEDED on this host (load avg ~21); it also fails with my changes stashed, so it is independent of them (timing-based, not a denied-contract issue). It was not re-verified on an idle host."
+}

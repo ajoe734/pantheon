@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -1490,14 +1491,42 @@ def test_legacy_issuer_baseline_without_posture_is_rejected_not_migrated(stack_c
 
 # --- Source journal streaming qualification (DEV-SOURCE-JOURNAL-QUALIFY-STREAMING-R2) ---
 
+def _spawn_measured(argv, **kwargs):
+    """Run argv; return (returncode, stdout, peak_kib) for exactly this child (wait4 rusage)."""
+    import resource  # noqa: F401  (ru_maxrss is reported in KiB on Linux)
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, **kwargs)
+        deadline = time.monotonic() + 900
+        while True:
+            pid, status, ru = os.wait4(proc.pid, os.WNOHANG)
+            if pid:
+                break
+            if time.monotonic() > deadline:
+                proc.kill()
+                os.wait4(proc.pid, 0)
+                proc.returncode = -9
+                raise subprocess.TimeoutExpired(argv, 900)
+            time.sleep(0.05)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        out.seek(0)
+        return proc.returncode, out.read().decode("utf-8", "replace"), ru.ru_maxrss
+
+
 def _run_probe(path):
-    import resource
     repo = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(repo)}
-    done = subprocess.run([sys.executable, "-c", artifacts.SOURCE_PROBE, "journal", str(path)],
-                          capture_output=True, text=True, env=env, cwd=repo, timeout=900)
-    peak_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return json.loads(done.stdout.strip().splitlines()[-1]), peak_kib
+    rc, stdout, peak_kib = _spawn_measured(
+        [sys.executable, "-c", artifacts.SOURCE_PROBE, "journal", str(path)], env=env, cwd=repo)
+    assert rc == 0, stdout
+    return json.loads(stdout.strip().splitlines()[-1]), peak_kib
+
+
+def test_run_probe_peak_rss_not_polluted_by_prior_high_rss_child():
+    # A prior >200 MiB child must not leak into later measurements (RUSAGE_CHILDREN is cumulative).
+    rc, _, big = _spawn_measured([sys.executable, "-c", "b = bytearray(300*1024*1024); b[::4096] = b'x' * len(b[::4096])"])
+    assert rc == 0 and big > 250 * 1024
+    rc, _, small = _spawn_measured([sys.executable, "-c", "pass"])
+    assert rc == 0 and small < 200 * 1024
 
 
 def _legacy_identity(raw: bytes):
