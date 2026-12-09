@@ -453,6 +453,7 @@ def stack(
             "tenant_id": TENANT,
             "strategy_id": "momentum",
             "artifact_type": "strategy_spec",
+            "checksum": "sha256:" + "c" * 64,
             "version": "1",
             "artifact_state": "candidate",
             "metadata": {"underlyings": ["2330"], "instrument_class": "equity"},
@@ -981,14 +982,16 @@ def test_both_consultation_classes_gate_panel_and_deliberative_with_c2_module(
     # Class 1: Gate panel (persona_panel)
     req = triggers.required_consultation(
         triggers.DECISION_TRIAL_ADMISSION,
-        "reg-member-1",
+        "trial-admission-x",
         initiator_persona_id="persona-alpha",
+        candidate_digest=triggers.candidate_digest("reg-cand-1", "sha256:" + "c" * 64),
     )
     assert req is not None
     panel_created = client.open_persona_panel(
         req,
         persona_id="persona-alpha",
         trace_id="trace-panel-class-1",
+        evidence_refs=["ooda://packet-1", "reg-cand-1"],
     )
 
     # Class 2: Deliberative meeting (persona_meeting, MT-4)
