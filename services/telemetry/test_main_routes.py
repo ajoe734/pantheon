@@ -2065,15 +2065,24 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
 
         return patch.object(asyncpg.Connection, "fetch", _rec)
 
-    def _seq_scanned_relations(self, sql: str, args: tuple) -> list:
-        """Relations the planner would scan sequentially for ``sql`` (structural, not timed)."""
+    # Selective indexes a binding read may use. A scan of any other index on the event table
+    # (notably the created_at ordering index) is a full-table walk with a filter, not an indexed read.
+    _SELECTIVE_EVENT_INDEXES = frozenset({
+        "idx_telemetry_events_binding_id",
+        "idx_telemetry_events_payload_gin",
+        "telemetry_events_pkey",
+    })
+
+    def _unindexed_event_scans(self, sql: str, args: tuple) -> list:
+        """Plan nodes that read the event table without a selective binding/PK index (structural, not timed)."""
         import asyncpg, json
 
         async def _explain():
             conn = await asyncpg.connect(self.dsn)
             try:
                 # Small test tables make the planner prefer a seq scan on cost grounds; disabling it
-                # leaves one only when no usable index exists, which is the structural property.
+                # makes an unindexed predicate fall back to a full Index Scan on the ordering index,
+                # so Seq Scan alone is not enough: the index used must also be a selective one.
                 await conn.execute("SET enable_seqscan = off")
                 raw = await conn.fetchval("EXPLAIN (FORMAT JSON) " + sql, *args)
             finally:
@@ -2083,8 +2092,13 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         found: list = []
 
         def _walk(node):
-            if node.get("Node Type") == "Seq Scan":
-                found.append(node.get("Relation Name"))
+            ntype = node.get("Node Type")
+            if ntype == "Seq Scan":
+                found.append(("Seq Scan", node.get("Relation Name"), None))
+            elif ntype in ("Index Scan", "Index Only Scan", "Bitmap Index Scan"):
+                idx = node.get("Index Name")
+                if idx not in self._SELECTIVE_EVENT_INDEXES:
+                    found.append((ntype, node.get("Relation Name"), idx))
             for child in node.get("Plans", []) or []:
                 _walk(child)
 
@@ -2092,10 +2106,10 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         return found
 
     def _assert_reads_are_indexed(self, captured: list) -> None:
-        """The binding read must plan without a sequential scan of the event table."""
+        """The binding read must plan without a sequential or full ordering-index scan of the event table."""
         self.assertTrue(captured, "reader issued no PostgreSQL query")
         for sql, args in captured:
-            self.assertEqual(self._seq_scanned_relations(sql, args), [], f"sequential scan in: {sql}")
+            self.assertEqual(self._unindexed_event_scans(sql, args), [], f"unindexed scan in: {sql}")
 
     def test_08_owned_pg_exclusive_lock_fetch_deadline_fails_closed_within_bounds(self):
         """Under concurrent ACCESS EXCLUSIVE table lock, fetch fails closed at its deadline with RuntimeError.
