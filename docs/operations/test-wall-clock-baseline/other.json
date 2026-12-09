@@ -48,30 +48,6 @@
    "reason": "asserts a recorded enqueue timestamp lies between a before and an after capture; it cannot fail from load"
   },
   {
-   "path": "services/openclaw-gateway-adapter/test_consult_agent_provisioning.py",
-   "function": "test_matching_live_spec_is_one_read_and_does_not_wait_for_the_registry_lock",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/openclaw-gateway-adapter/tests/test_openresponses_transport_contract.py",
-   "function": "TestRealLocalHttpServerRegressions.test_newline_free_slow_drip_is_bounded_by_total_deadline",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/openclaw-gateway-adapter/tests/test_openresponses_transport_contract.py",
-   "function": "TestRealLocalHttpServerRegressions.test_overlapping_deadlines_never_corrupt_process_global_http_classes",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/persona/test_meeting_triggers.py",
-   "function": "test_owner_past_write_budget_that_created_the_meeting_is_recovered_by_readback",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
    "path": "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py",
    "function": "test_real_uvicorn_http_midflight_cancel_preserves_metadata_and_cleans_workspace",
    "count": 1,
