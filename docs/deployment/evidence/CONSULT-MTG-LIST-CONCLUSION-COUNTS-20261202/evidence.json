@@ -1,0 +1,156 @@
+{
+  "task_id": "CONSULT-MTG-LIST-CONCLUSION-COUNTS-20261202",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "date": "2026-12-02",
+  "repository": "ajoe734/pantheon",
+  "merge_target": "dev",
+  "rebased_on_origin_dev": "1f9f30fdba970cc896437ed0f4d2f243cfa84f6e",
+  "parent_task": {
+    "task_id": "BFF-MEETING-LIST-CONCLUSION-20261202",
+    "pr": 8216,
+    "merge_commit": "d0718c824276108f90643b8d0add349b6a109549"
+  },
+  "problem_class": {
+    "class": "RC6",
+    "work_package": "WP6.1",
+    "register_reference": "https://github.com/ajoe734/pantheon/pull/8212 (updated in PR #8235; no register edit in this task)",
+    "frontend_consumer": "FE-MEETINGS-CENTER-CARD-READABLE-20261202"
+  },
+  "scope": "Attach compact conclusion_counts from stored synthesis on consultation GET /api/consult/meetings list items and consume it in BFF list shaping when raw synthesis is absent; detail path and BFF conclusion field names stay unchanged.",
+  "recorded_shape_provenance": "Stored synthesis and row shapes for mtg-b6daec0bc86b1651 and mtg-c7bc36c4e4522551 transcribed from the supervisor task brief and local coordinator evidence files cited in the brief; no VM, SSH, operator key, or live hosted access performed by this worker. Additional edge cases are explicitly labelled derived mutations.",
+  "implementation_summary": {
+    "consultation_list_view": {
+      "file": "services/consultation/meetings.py",
+      "helper": "_meeting_conclusion_counts(meeting)",
+      "field_added": "conclusion_counts",
+      "shape": {
+        "proposal_count": "int (len of stored synthesis.proposals list, else 0)",
+        "adopted_action_count": "int (len of stored synthesis.actions list, else 0)",
+        "rejected_action_count": "int (len of stored synthesis.rejected_actions list, else 0)",
+        "has_dissent_memo": "bool (True only when stored synthesis.dissent_memo_id is a nonblank str)"
+      },
+      "when_synthesis_absent_or_non_mapping": null,
+      "unchanged_surfaces": [
+        "get_meeting_detail_view",
+        "check_meeting_budgets",
+        "_effective_status",
+        "compose_meeting_case_file"
+      ]
+    },
+    "bff_list_shaper": {
+      "file": "services/control-plane/bff/meetings/client.py",
+      "changes": [
+        "_shape_meeting_conclusion(raw, *, allow_counts=False) falls back to raw['conclusion_counts'] only when allow_counts=True and raw.get('synthesis') is None, strictly coercing counts with _non_negative_int (rejecting bool/negative/non-int) and requiring has_dissent_memo is True",
+        "shape_meeting_list_item calls _shape_meeting_conclusion(raw, allow_counts=True) and pops raw 'conclusion_counts' from the shaped copy without mutating raw",
+        "shape_meeting_detail keeps _shape_meeting_conclusion(raw) unchanged (reads stored synthesis only)"
+      ]
+    },
+    "contract": {
+      "file": "services/control-plane/bff/BFF_API_CONTRACT.md",
+      "change": "Kept detail path and all five BFF conclusion field names as merged; noted consultation list conclusion_counts source and BFF list consumption/omission of the raw helper key."
+    }
+  },
+  "functional_results": {
+    "mtg-b6daec0bc86b1651": {
+      "consultation_list_conclusion_counts": {
+        "proposal_count": 0,
+        "adopted_action_count": 0,
+        "rejected_action_count": 1,
+        "has_dissent_memo": true
+      },
+      "bff_list_and_detail_conclusion": {
+        "proposal_count": 0,
+        "adopted_action_count": 0,
+        "rejected_action_count": 1,
+        "has_dissent_memo": true,
+        "convened_by_kind": "operator"
+      },
+      "list_equals_detail": true
+    },
+    "mtg-c7bc36c4e4522551": {
+      "consultation_list_conclusion_counts": {
+        "proposal_count": 0,
+        "adopted_action_count": 0,
+        "rejected_action_count": 1,
+        "has_dissent_memo": true
+      },
+      "bff_list_and_detail_conclusion": {
+        "proposal_count": 0,
+        "adopted_action_count": 0,
+        "rejected_action_count": 1,
+        "has_dissent_memo": true,
+        "convened_by_kind": "persona"
+      },
+      "list_equals_detail": true
+    },
+    "derived_no_synthesis_meeting": {
+      "consultation_list_conclusion_counts": null,
+      "bff_list_conclusion": null
+    },
+    "coverage": [
+      "Real ConsultationStore + list_meetings_view and FastAPI GET /api/consult/meetings output driven straight into BFF shape_meeting_list (no hand-built raw rows)",
+      "Real get_meeting_detail_view -> shape_meeting_detail asserted equal to list items and data.items conclusions for both recorded W49 shapes",
+      "No raw synthesis key added to consultation list items; raw conclusion_counts key stripped from shaped BFF list rows; inputs not mutated",
+      "Derived sensitive payload verifies no proposal, action, rejection, memo id, summary, or private text leaks into conclusion_counts or consultation list items",
+      "Absent/null/non-mapping synthesis produces null; empty synthesis or malformed subfields produce zeros and has_dissent_memo false",
+      "Malformed conclusion_counts values (negative ints, booleans, strings) coerce defensively to 0/false; explicit invalid synthesis still returns null; detail path ignores conclusion_counts"
+    ]
+  },
+  "consultation_list_row_size": {
+    "field_count": 4,
+    "field_types": "3 non-negative ints (proposal_count, adopted_action_count, rejected_action_count) + 1 bool (has_dissent_memo)",
+    "recorded_row_value_compact_json_bytes": 95,
+    "recorded_row_with_key_and_separator_bytes": 116,
+    "null_row_with_key_and_separator_bytes": 25,
+    "worst_case_64bit_sys_maxsize_value_compact_json_bytes": 150,
+    "worst_case_64bit_sys_maxsize_value_default_json_bytes": 157,
+    "worst_case_64bit_sys_maxsize_with_key_and_separator_bytes": 171,
+    "bff_list_row_additional_keys_beyond_merged_contract": 0,
+    "measurement": "UTF-8 len(json.dumps(counts, separators=(',', ':')).encode()); worst case uses sys.maxsize (9223372036854775807) for all three counts and false for has_dissent_memo"
+  },
+  "runtime_budget": {
+    "cadence": "Response shaping only on existing GET /api/consult/meetings and GET /bff/management/meetings requests; no recurring job",
+    "additional_owner_requests_per_response": 0,
+    "additional_writers": 0,
+    "additional_jobs": 0,
+    "persistent_size_bytes": 0,
+    "persistent_object_count": 0,
+    "growth_per_day_bytes": 0,
+    "storage_cap_bytes": 0,
+    "cleanup": "No persistent output to clean; response objects are released with the existing request",
+    "computation": "O(1) per listed row (3 list lengths + 1 str.strip check on already-loaded store.list_meetings() records; no extra store or owner read)",
+    "hosted_scale_example": "For a 100-row consultation list page, <= 17100 extra compact JSON bytes worst-case (11600 bytes at recorded W49 counts; 2500 bytes for rows without synthesis); BFF strips raw conclusion_counts after projecting into the existing merged conclusion field.",
+    "storage_manifest_registration": "Not applicable: no new writer"
+  },
+  "existing_assertion_changes": [],
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_list_conclusion.py services/control-plane/bff/meetings/test_client_conclusion.py services/control-plane/bff/meetings/test_client_execution_state.py",
+      "exit_code": 0,
+      "result": "37 passed, 1 warning in 4.92s"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_list_conclusion.py services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py",
+      "exit_code": 0,
+      "result": "171 passed, 1 warning in 97.29s"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/meetings services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_agora_meetings.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_meetings_owner_writes.py services/control-plane/bff/tests/test_meeting_action_human_response.py",
+      "exit_code": 0,
+      "result": "318 passed, 3 skipped, 3 warnings in 67.26s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_list_conclusion.py services/control-plane/bff/meetings/test_client_conclusion.py services/control-plane/bff/meetings/test_client_execution_state.py (post-rebase on origin/dev 1f9f30fdb)",
+      "exit_code": 0,
+      "result": "37 passed, 1 warning in 5.01s"
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending_operator_acceptance_after_release",
+    "probe": "~/claude-evidence/meetings-center-20261201/probe_meetings.py (conclusion check)",
+    "instructions": "After a hosted dev release containing this task, the coordinator runs the read-only probe and verifies that list rows of W49 MT-2 meetings mtg-b6daec0bc86b1651 and mtg-c7bc36c4e4522551 carry the conclusion counts. Report as merged or deployed until the hosted probe passes.",
+    "worker_performed_hosted_access": false
+  },
+  "residual_findings": []
+}

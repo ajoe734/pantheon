@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from services.execution.lean_runtime.member_virtual_book import (
     FILL_CONVENTION,
@@ -142,6 +142,20 @@ def bars_per_year(frequency: str) -> int:
     return TRADING_SESSIONS_PER_YEAR * bars_per_session(frequency)
 
 
+SHARPE_STD_EPSILON = 1e-12
+
+
+def _return_std(returns: Sequence[float], *, ddof: int = 1) -> float:
+    n = len(returns)
+    denom = n - ddof
+    if n == 0 or denom <= 0:
+        return 0.0
+    if not all(math.isfinite(r) for r in returns):
+        return float("nan")
+    mean = sum(returns) / n
+    return (sum((r - mean) ** 2 for r in returns) / denom) ** 0.5
+
+
 def _annualized_sharpe(returns: Sequence[float], periods_per_year: int, *, ddof: int = 0) -> float:
     n = len(returns)
     if n == 0:
@@ -151,7 +165,7 @@ def _annualized_sharpe(returns: Sequence[float], periods_per_year: int, *, ddof:
     if denom <= 0:
         return 0.0
     std = (sum((r - mean) ** 2 for r in returns) / denom) ** 0.5
-    return (mean / std) * (periods_per_year ** 0.5) if std > 1e-12 else 0.0
+    return (mean / std) * (periods_per_year ** 0.5) if std > SHARPE_STD_EPSILON else 0.0
 
 
 def _parse_aware(value: Any, label: str) -> datetime:
@@ -823,19 +837,17 @@ class StubVectorbtBackend:
 
         # Aggregate: mean of per-instrument metrics
         returns = [m["total_return"] for m in per_instrument.values()]
-        sharpes = [m["sharpe_ratio"] for m in per_instrument.values()]
         drawdowns = [m["max_drawdown"] for m in per_instrument.values()]
         mean_return = sum(returns) / len(returns) if returns else 0.0
-        mean_sharpe = sum(sharpes) / len(sharpes) if sharpes else 0.0
         mean_drawdown = sum(drawdowns) / len(drawdowns) if drawdowns else 0.0
         total_trades = sum(m["trade_count"] for m in per_instrument.values())
 
         aggregate: dict[str, Any] = {
             "num_instruments": dataset.num_instruments,
             "mean_total_return": round(mean_return, 6),
-            "mean_sharpe_ratio": round(mean_sharpe, 6),
             "mean_max_drawdown": round(mean_drawdown, 6),
             "total_trades": total_trades,
+            **_aggregate_sharpe_metrics(per_instrument),
         }
         if not _is_intraday(dataset):
             aggregate["fill_convention"] = config.fill_convention
@@ -868,14 +880,39 @@ def _intraday_aggregate(
 
 NO_TRADING_ACTIVITY = "no_trading_activity"
 ZERO_RETURN_VARIANCE = "zero_return_variance"
+EXPLAINED_SHARPE_UNDEFINED_REASONS = (NO_TRADING_ACTIVITY, ZERO_RETURN_VARIANCE)
 
 
-def _sharpe_undefined_reason(metrics: Mapping[str, Any]) -> str | None:
+def _portfolio_daily_sharpe(pf: Any) -> tuple[float, float | None]:
+    """Compute per-instrument daily Sharpe with the adapter's degenerate-variance epsilon.
+
+    vectorbt 1.1.1 returns ``inf`` for all-zero returns and huge finite numbers
+    (e.g. ~2.89e16 for 30 constant 0.1% returns) for near-constant return series.
+    When return std <= ``SHARPE_STD_EPSILON``, return ``nan`` so the instrument is
+    classified by ``_sharpe_undefined_reason`` instead of producing a huge number.
+    """
+    returns_raw = pf.returns()
+    if hasattr(returns_raw, "dropna"):
+        returns = [float(r) for r in returns_raw.dropna()]
+    else:
+        returns = [float(r) for r in returns_raw]
+    return_std = _return_std(returns, ddof=1)
+    if math.isfinite(return_std) and return_std <= SHARPE_STD_EPSILON:
+        return float("nan"), return_std
+    raw_sharpe = float(pf.sharpe_ratio())
+    return (round(raw_sharpe, 6) if math.isfinite(raw_sharpe) else raw_sharpe), return_std
+
+
+def _sharpe_undefined_reason(
+    metrics: Mapping[str, Any], *, return_std: float | None = None
+) -> str | None:
     """Name why a non-finite Sharpe is a legitimate zero-activity outcome.
 
-    Sharpe is 0/0 when nothing traded or returns never varied. A non-finite
-    Sharpe from an instrument that traded and had return variance stays
-    unexplained so downstream consumers keep rejecting it fail-closed.
+    Sharpe is 0/0 when nothing traded or returns never varied (including
+    constant non-zero return series whose std <= ``SHARPE_STD_EPSILON``). A
+    non-finite Sharpe from an instrument that traded and had non-degenerate
+    return variance stays unexplained so downstream consumers keep rejecting it
+    fail-closed.
     """
 
     if math.isfinite(metrics["sharpe_ratio"]):
@@ -884,29 +921,72 @@ def _sharpe_undefined_reason(metrics: Mapping[str, Any]) -> str | None:
         return NO_TRADING_ACTIVITY
     if metrics["total_return"] == 0 and metrics["max_drawdown"] == 0:
         return ZERO_RETURN_VARIANCE
+    if return_std is not None and math.isfinite(return_std) and return_std <= SHARPE_STD_EPSILON:
+        return ZERO_RETURN_VARIANCE
     return None
 
 
-def _annotate_sharpe_reason(metrics: dict[str, Any]) -> None:
-    reason = _sharpe_undefined_reason(metrics)
+def _annotate_sharpe_reason(
+    metrics: dict[str, Any], *, return_std: float | None = None
+) -> None:
+    reason = _sharpe_undefined_reason(metrics, return_std=return_std)
     if reason is not None:
         metrics["sharpe_undefined_reason"] = reason
 
 
-def _aggregate_sharpe_reason(per_instrument: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Aggregate reason only when every non-finite Sharpe is explained."""
+def _aggregate_sharpe_metrics(
+    per_instrument: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Build aggregate Sharpe fields from per-instrument metrics (single source of truth).
 
-    reasons: set[str] = set()
+    The mean is taken over instruments with a finite Sharpe. Instruments whose
+    Sharpe is undefined for an explained reason (``no_trading_activity``,
+    ``zero_return_variance``) are excluded and counted by reason. If no
+    instrument has a finite Sharpe, or any instrument's non-finite Sharpe is
+    unexplained, ``mean_sharpe_ratio`` stays non-finite. ``sharpe_undefined_reason``
+    keeps its aggregate meaning (present only when the aggregate itself is
+    undefined and every non-finite instrument is explained).
+    """
+
+    all_sharpes: list[float] = []
+    finite_sharpes: list[float] = []
+    excluded: dict[str, int] = {}
+    has_unexplained_nonfinite = False
+
     for metrics in per_instrument.values():
-        if math.isfinite(metrics["sharpe_ratio"]):
+        sharpe = float(metrics["sharpe_ratio"])
+        all_sharpes.append(sharpe)
+        if math.isfinite(sharpe):
+            finite_sharpes.append(sharpe)
             continue
         reason = metrics.get("sharpe_undefined_reason")
-        if reason is None:
-            return {}
-        reasons.add(reason)
-    if not reasons:
-        return {}
-    return {"sharpe_undefined_reason": NO_TRADING_ACTIVITY if NO_TRADING_ACTIVITY in reasons else ZERO_RETURN_VARIANCE}
+        if reason in EXPLAINED_SHARPE_UNDEFINED_REASONS:
+            excluded[reason] = excluded.get(reason, 0) + 1
+        else:
+            has_unexplained_nonfinite = True
+
+    excluded_sorted = {reason: excluded[reason] for reason in sorted(excluded)}
+    out: dict[str, Any] = {
+        "sharpe_instruments_defined": len(finite_sharpes),
+        "sharpe_instruments_excluded": excluded_sorted,
+    }
+    if not all_sharpes:
+        out["mean_sharpe_ratio"] = 0.0
+        return out
+    if has_unexplained_nonfinite:
+        out["mean_sharpe_ratio"] = sum(all_sharpes) / len(all_sharpes)
+        return out
+    if not finite_sharpes:
+        out["mean_sharpe_ratio"] = sum(all_sharpes) / len(all_sharpes)
+        if excluded_sorted:
+            out["sharpe_undefined_reason"] = (
+                NO_TRADING_ACTIVITY
+                if NO_TRADING_ACTIVITY in excluded_sorted
+                else ZERO_RETURN_VARIANCE
+            )
+        return out
+    out["mean_sharpe_ratio"] = round(sum(finite_sharpes) / len(finite_sharpes), 6)
+    return out
 
 
 def _instrument_tax_rate(instrument: str, config: BacktestConfig) -> float:
@@ -1099,9 +1179,21 @@ class VectorbtBackend:
                     commission_rate=comm_rate,
                     tax_rate=inst_tax_rate,
                 )
+                daily_return_std: float | None = None
+                if _is_intraday(dataset):
+                    sharpe_ratio = round(
+                        _annualized_sharpe(
+                            [float(r) for r in pf.returns().dropna()],
+                            bars_per_year(dataset.data_frequency),
+                            ddof=1,
+                        ),
+                        6,
+                    )
+                else:
+                    sharpe_ratio, daily_return_std = _portfolio_daily_sharpe(pf)
                 per_instrument[inst] = {
                     "total_return": round(float(pf.total_return()), 6),
-                    "sharpe_ratio": round(float(pf.sharpe_ratio()), 6),
+                    "sharpe_ratio": sharpe_ratio,
                     "max_drawdown": round(abs(float(pf.max_drawdown())), 6),
                     "final_portfolio_value": round(float(pf.final_value()), 4),
                     "trade_count": int(pf.orders.count()),
@@ -1112,12 +1204,6 @@ class VectorbtBackend:
                 if _is_intraday(dataset):
                     gross_pf = _simulate(0.0)
                     per_instrument[inst].update(
-                        sharpe_ratio=round(
-                            _annualized_sharpe(
-                                [float(r) for r in pf.returns().dropna()], bars_per_year(dataset.data_frequency), ddof=1
-                            ),
-                            6,
-                        ),
                         gross_total_return=round(float(gross_pf.total_return()), 6),
                         gross_final_portfolio_value=round(float(gross_pf.final_value()), 4),
                         bars_per_year=bars_per_year(dataset.data_frequency),
@@ -1129,7 +1215,7 @@ class VectorbtBackend:
                         fill_rule="next_open" if daily_next_open else "decision_close",
                         unfilled_decisions=list(fill_gaps.get(inst, [])),
                     )
-                _annotate_sharpe_reason(per_instrument[inst])
+                _annotate_sharpe_reason(per_instrument[inst], return_std=daily_return_std)
                 continue
             short_ma = closes.rolling(short_window).mean()
             long_ma = closes.rolling(long_window).mean()
@@ -1176,9 +1262,10 @@ class VectorbtBackend:
                 commission_rate=comm_rate,
                 tax_rate=inst_tax_rate,
             )
+            sharpe_ratio, daily_return_std = _portfolio_daily_sharpe(pf)
             per_instrument[inst] = {
                 "total_return": round(float(pf.total_return()), 6),
-                "sharpe_ratio": round(float(pf.sharpe_ratio()), 6),
+                "sharpe_ratio": sharpe_ratio,
                 "max_drawdown": round(abs(float(pf.max_drawdown())), 6),
                 "final_portfolio_value": round(float(pf.final_value()), 4),
                 "trade_count": int(pf.trades.count()),
@@ -1188,15 +1275,13 @@ class VectorbtBackend:
                 "unfilled_decisions": ma_gaps,
                 **cost_summary,
             }
-            _annotate_sharpe_reason(per_instrument[inst])
+            _annotate_sharpe_reason(per_instrument[inst], return_std=daily_return_std)
 
         returns = [m["total_return"] for m in per_instrument.values()]
-        sharpes = [m["sharpe_ratio"] for m in per_instrument.values()]
         drawdowns = [m["max_drawdown"] for m in per_instrument.values()]
         aggregate: dict[str, Any] = {
             "num_instruments": len(per_instrument),
             "mean_total_return": round(sum(returns) / len(returns), 6) if returns else 0.0,
-            "mean_sharpe_ratio": round(sum(sharpes) / len(sharpes), 6) if sharpes else 0.0,
             "mean_max_drawdown": round(sum(drawdowns) / len(drawdowns), 6) if drawdowns else 0.0,
             "total_trades": sum(m["trade_count"] for m in per_instrument.values()),
             "total_round_trips": sum(int(m.get("round_trips", 0)) for m in per_instrument.values()),
@@ -1211,7 +1296,7 @@ class VectorbtBackend:
             "total_fees_paid": round(
                 sum(float(m.get("total_fees_paid", 0.0)) for m in per_instrument.values()), 6
             ),
-            **_aggregate_sharpe_reason(per_instrument),
+            **_aggregate_sharpe_metrics(per_instrument),
         }
         if not _is_intraday(dataset):
             aggregate["fill_convention"] = config.fill_convention
@@ -1487,15 +1572,68 @@ def _require_artifact_frequency(dataset: PreparedVectorbtDataset, artifact: Mapp
         )
 
 
+def _non_traded_explainer(market: Mapping[str, Any] | None) -> Callable[[str, str], tuple[list[dict[str, Any]], str]]:
+    """``explain(symbol, session) -> (explaining inputs, why none)`` from the governed status carried by the market.
+
+    Only the execution step asks: an input is a TWTAWU suspension record, an all-market page row without a close
+    (``non_traded_sessions``) or an official half-open [halt_start, resume_date) window of the corporate-action
+    reader (``corporate_action_halts``). A missing, malformed or unknown status explains nothing.
+    """
+    market = market if isinstance(market, Mapping) else {}
+    status = market.get("non_traded_sessions")
+    status = status if isinstance(status, Mapping) else {}
+    sessions = status.get("sessions") if isinstance(status.get("sessions"), Mapping) else {}
+    unknown = status.get("status_unknown") if isinstance(status.get("status_unknown"), Mapping) else {}
+    halts = market.get("corporate_action_halts")
+    halts = halts if isinstance(halts, Mapping) else {}
+    halt_known = halts.get("status") == "known" and isinstance(halts.get("windows"), list)
+
+    def explain(symbol: str, session: str) -> tuple[list[dict[str, Any]], str]:
+        found: list[dict[str, Any]] = []
+        entry = (sessions.get(session) or {}) if isinstance(sessions.get(session), Mapping) else {}
+        listed = entry.get(symbol)
+        if isinstance(listed, Mapping):
+            for name in listed.get("inputs") or ():
+                found.append({"input": name, "ref": str(listed.get("ref") or ""), "session": session})
+        if halt_known:
+            for window in halts["windows"]:
+                if (isinstance(window, Mapping) and window.get("symbol") == symbol
+                        and str(window.get("halt_start")) <= session < str(window.get("resume_date"))):
+                    found.append({"input": "corporate_action_halt_window", "ref": str(window.get("ref") or ""),
+                                  "halt_start": window.get("halt_start"), "resume_date": window.get("resume_date"),
+                                  "action_id": window.get("action_id")})
+        if found:
+            return found, ""
+        venue = symbol.rsplit(".", 1)[-1]
+        if session in (unknown.get(venue) or ()):
+            return [], f"governed non-trading status is unknown for {venue} on {session}"
+        if not sessions and not status:
+            return [], "no governed non-trading status is attached to the market"
+        return [], "the governed status does not list it as non-traded"
+
+    return explain
+
+
 def _screened_artifact_view_sequence(
     dataset: PreparedVectorbtDataset, artifact: Mapping[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
+    return _screened_artifact_replay(dataset, artifact)[0]
+
+
+def _screened_artifact_replay(
+    dataset: PreparedVectorbtDataset, artifact: Mapping[str, Any],
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Replay the production screen evaluator with explicit virtual holdings.
 
     A complete market snapshot is required; parameters.symbols is a legacy
     provisioning identity and does not restrict strategy-owned screens.
+
+    A non-HOLD decision on a session without a bar for that symbol is left unfilled, the virtual position
+    unchanged and the decision listed (second result), only when the governed status explains the session
+    (same as paper's ``expired_no_price``). Screen eligibility, factors and selection never read that status.
+    Any other missing execution bar still refuses.
     """
-    from services.registry.candidate_pool import canonical_symbol, evaluate_screened_views, _market
+    from services.registry.candidate_pool import canonical_symbol, replay_screened_views, _market
     from services.registry.strategy_artifact import validate_strategy_artifact
 
     _require_artifact_frequency(dataset, artifact)
@@ -1513,16 +1651,27 @@ def _screened_artifact_view_sequence(
         by_instrument = {inst: [] for inst in dataset.instruments}
         positions = {s: {"current_direction": "FLAT", "holding_bars": 0} for s in symbols}
         instrument_days = {inst: set(dataset.dates_by_instrument[inst]) for inst in dataset.instruments}
-        for day in dates:
+        explain = _non_traded_explainer(dataset.candidate_pool_market)
+        unfilled: list[dict[str, Any]] = []
+        def roll_holdings(_day: Any) -> None:
             for position in positions.values():
                 if position["current_direction"] != "FLAT":
                     position["holding_bars"] += 1
-            views = evaluate_screened_views(artifact, dataset.candidate_pool_market, day, positions=positions)
+
+        def record(day: Any, views: dict[str, dict[str, Any]]) -> None:
             for symbol, inst in keyed.items():
                 view = views[symbol]
                 if day not in instrument_days[inst]:
                     if view["action"] != "HOLD":
-                        raise ValueError(f"screen decision for {inst} lacks an execution bar on {day}")
+                        inputs, why = explain(symbol, str(day)[:10])
+                        if not inputs:
+                            raise ValueError(f"screen decision for {inst} lacks an execution bar on {day}"
+                                             f" and {why}")
+                        unfilled.append({
+                            "symbol": symbol, "instrument": inst, "session": str(day)[:10],
+                            "action": view["action"], "target_direction": view.get("target_direction"),
+                            "outcome": "unfilled_non_traded_session", "position_unchanged": dict(positions[symbol]),
+                            "explained_by": inputs})
                     continue
                 by_instrument[inst].append(view)
                 previous = positions[symbol]
@@ -1530,7 +1679,10 @@ def _screened_artifact_view_sequence(
                     "current_direction": view.get("target_direction", previous["current_direction"]),
                     "holding_bars": view.get("holding_bars", previous["holding_bars"]),
                 }
-        return by_instrument
+
+        replay_screened_views(artifact, dataset.candidate_pool_market, dates, positions,
+                              before_day=roll_holdings, after_day=record)
+        return by_instrument, unfilled
     except (ValueError, TypeError) as exc:
         raise VectorbtWorkflowError(f"screen evaluation failed: {exc}") from exc
 
@@ -2043,10 +2195,11 @@ def _build_artifact_bundle(
     strength_summary, _ = _artifact_view_strength(dataset, config.strategy_artifact)
     screen_evidence = {}
     if config.strategy_artifact and "screen" in config.strategy_artifact["strategy_logic"]:
-        sequences = _screened_artifact_view_sequence(dataset, config.strategy_artifact)
+        sequences, unfilled = _screened_artifact_replay(dataset, config.strategy_artifact)
         snapshots = {v["candidate_pool_digest"]: v["candidate_pool_snapshot"]
                      for seq in sequences.values() for v in seq}
         screen_evidence = {
+            "unfilled_decisions": unfilled,
             "candidate_pool_snapshots": list(snapshots.values()),
             "survivorship_limited": any(s["survivorship_limited"] for s in snapshots.values()),
         }
@@ -2167,13 +2320,36 @@ def _build_registry_entry(
     }
 
 
+def _slice_prepared_dataset_by_sessions(
+    dataset: PreparedVectorbtDataset,
+    first_session: str,
+    end_session: str | None,
+    suffix: str,
+) -> PreparedVectorbtDataset:
+    """Slice onto the governed sessions ``[first_session, end_session)`` (``None``: to the end).
+
+    Every instrument keeps every actual bar dated inside the window; unlike a position-index slice,
+    unequal bar counts cannot move one instrument's window off the shared calendar.
+    """
+    from bisect import bisect_left
+
+    bounds: dict[str, tuple[int, int]] = {}
+    for inst in dataset.instruments:
+        days = [str(d)[:10] for d in (dataset.dates_by_instrument.get(inst) or ())]
+        bounds[inst] = (bisect_left(days, first_session),
+                        len(days) if end_session is None else bisect_left(days, end_session))
+    return _slice_prepared_dataset(dataset, 0, 0, suffix, bounds=bounds)
+
+
 def _slice_prepared_dataset(
     dataset: PreparedVectorbtDataset,
     start_idx: int,
     end_idx: int,
     suffix: str,
+    *,
+    bounds: Mapping[str, tuple[int, int]] | None = None,
 ) -> PreparedVectorbtDataset:
-    """Slice a PreparedVectorbtDataset onto bar range ``[start_idx, end_idx)``."""
+    """Slice a PreparedVectorbtDataset onto bar range ``[start_idx, end_idx)`` (or per-instrument ``bounds``)."""
     bars_per_inst: dict[str, int] = {}
     ohlcv_by_inst: dict[str, tuple[tuple[float, float, float, float, float], ...]] = {}
     dates_by_inst: dict[str, tuple[str, ...]] = {}
@@ -2182,6 +2358,8 @@ def _slice_prepared_dataset(
     features_by_inst: dict[str, dict[str, Any]] = {}
 
     for inst in dataset.instruments:
+        if bounds is not None:
+            start_idx, end_idx = bounds[inst]
         full_bars = dataset.ohlcv_by_instrument[inst]
         total_len = len(full_bars)
         sliced_bars = full_bars[start_idx:end_idx]
@@ -2607,7 +2785,7 @@ def _summarize_window_result(
         else ()
     )
     sharpe = float(agg.get("mean_sharpe_ratio", 0.0))
-    return {
+    summary: dict[str, Any] = {
         "run_id": result.run_id,
         "start_date": dates[0] if dates else None,
         "end_date": dates[-1] if dates else None,
@@ -2625,6 +2803,15 @@ def _summarize_window_result(
         "total_fees_paid": round(float(agg.get("total_fees_paid", 0.0)), 6),
         "per_instrument_metrics": copy.deepcopy(result.per_instrument_metrics),
     }
+    if "sharpe_instruments_defined" in agg:
+        summary["sharpe_instruments_defined"] = int(agg["sharpe_instruments_defined"])
+    if isinstance(agg.get("sharpe_instruments_excluded"), Mapping):
+        summary["sharpe_instruments_excluded"] = {
+            str(k): int(v) for k, v in agg["sharpe_instruments_excluded"].items()
+        }
+    if agg.get("sharpe_undefined_reason") is not None:
+        summary["sharpe_undefined_reason"] = str(agg["sharpe_undefined_reason"])
+    return summary
 
 
 def run_replication_backtest_protocol(
@@ -2749,18 +2936,37 @@ def run_replication_backtest_protocol(
         if inst.split(".")[0].strip() == "0050"
     ]
 
-    total_len = min(prepared.bars_per_instrument[inst] for inst in target_instruments)
-    split_idx = int(total_len * in_sample_fraction)
-    is_dataset = _slice_prepared_dataset(prepared, 0, split_idx, "in_sample")
-    oos_dataset = _slice_prepared_dataset(prepared, split_idx, total_len, "out_of_sample")
+    if screened:
+        # One governed calendar for every instrument: cut IS/OOS and fold boundaries at session dates, never at
+        # per-instrument bar positions (which drop a present bar of an instrument that has fewer bars).
+        calendar = sorted({str(d)[:10] for inst in target_instruments for d in prepared.dates_by_instrument[inst]}
+                          | {str(d)[:10] for d in pool_market["trading_sessions"]})
+        total_len = len(calendar)
+        split_idx = int(total_len * in_sample_fraction)
+        def cut(position: int) -> str | None:
+            return calendar[position] if position < total_len else None
 
-    fold_datasets: list[PreparedVectorbtDataset] = []
-    for k in range(walk_forward_folds):
-        f_start = (k * split_idx) // walk_forward_folds
-        f_end = ((k + 1) * split_idx) // walk_forward_folds
-        fold_datasets.append(
-            _slice_prepared_dataset(prepared, f_start, f_end, f"wf_fold_{k + 1}")
-        )
+        is_dataset = _slice_prepared_dataset_by_sessions(prepared, calendar[0], cut(split_idx), "in_sample")
+        oos_dataset = _slice_prepared_dataset_by_sessions(prepared, cut(split_idx) or "9999", None, "out_of_sample")
+        fold_datasets = []
+        for k in range(walk_forward_folds):
+            f_start = (k * split_idx) // walk_forward_folds
+            f_end = ((k + 1) * split_idx) // walk_forward_folds
+            fold_datasets.append(_slice_prepared_dataset_by_sessions(
+                prepared, calendar[f_start], cut(f_end), f"wf_fold_{k + 1}"))
+    else:
+        total_len = min(prepared.bars_per_instrument[inst] for inst in target_instruments)
+        split_idx = int(total_len * in_sample_fraction)
+        is_dataset = _slice_prepared_dataset(prepared, 0, split_idx, "in_sample")
+        oos_dataset = _slice_prepared_dataset(prepared, split_idx, total_len, "out_of_sample")
+
+        fold_datasets = []
+        for k in range(walk_forward_folds):
+            f_start = (k * split_idx) // walk_forward_folds
+            f_end = ((k + 1) * split_idx) // walk_forward_folds
+            fold_datasets.append(
+                _slice_prepared_dataset(prepared, f_start, f_end, f"wf_fold_{k + 1}")
+            )
 
     prev_env = os.environ.get("PANTHEON_VECTORBT_BACKEND")
     os.environ["PANTHEON_VECTORBT_BACKEND"] = "real"
@@ -2883,6 +3089,7 @@ def run_replication_backtest_protocol(
             "tw_0050": bh_0050,
         },
         "artifact_bundle": full_workflow.artifact_bundle,
+        "unfilled_decisions": list((full_workflow.artifact_bundle or {}).get("unfilled_decisions") or []),
         "registry_entry": full_workflow.registry_entry,
     }
 
@@ -3083,3 +3290,504 @@ def build_governed_tw_replication_dataset(
     if source_strategy_spec_id:
         payload["source_strategy_spec_id"] = source_strategy_spec_id
     return payload
+
+
+# --- Governed Persona Backtest & Reproducibility Protocol (PERSONA-TOOL-P2-C-20261201) ---
+
+GOVERNED_BACKTEST_ABS_TOL = 1e-9
+GOVERNED_BACKTEST_REL_TOL = 1e-7
+ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES = frozenset({"equity", "etf", "tw_equity", "tw_etf"})
+ALLOWED_GOVERNED_BACKTEST_MARKETS = frozenset({"TW", "TWSE", "TPEX", "TAIWAN"})
+_FORBIDDEN_SAMPLE_DATASET_TOKENS = (
+    "sample",
+    "fixture",
+    "stub",
+    "smoke",
+    "demo",
+    "strategy_dataset_sample",
+    "pricing_dataset_sample",
+)
+
+
+class GovernedBacktestRefusal(VectorbtWorkflowError):
+    """Fail-closed refusal for governed persona backtests with a machine-readable reason."""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        self.reason = str(reason or "governed_backtest_refused").strip()
+        super().__init__(message or self.reason)
+
+
+def _has_forbidden_sample_token(value: str) -> bool:
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", str(value or "").lower()) if tok]
+    if not tokens:
+        return False
+    token_set = set(tokens)
+    joined = "_".join(tokens)
+    return any(
+        marker in token_set or marker in joined
+        for marker in _FORBIDDEN_SAMPLE_DATASET_TOKENS
+    )
+
+
+def _canonicalize_for_digest(value: Any) -> Any:
+    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return round(value, 12)
+    if isinstance(value, Mapping):
+        return {str(k): _canonicalize_for_digest(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_canonicalize_for_digest(v) for v in value]
+    return str(value)
+
+
+def _sha256_canonical_prefixed(value: Any) -> str:
+    encoded = json.dumps(
+        _canonicalize_for_digest(value),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _vectorbt_code_digest() -> str:
+    from pathlib import Path
+
+    adapter_bytes = Path(__file__).read_bytes()
+    return "sha256:" + hashlib.sha256(adapter_bytes).hexdigest()
+
+
+def _vectorbt_runtime_versions() -> dict[str, str]:
+    import platform
+
+    versions: dict[str, str] = {"python": platform.python_version()}
+    for mod_name in ("numpy", "pandas", "vectorbt"):
+        try:
+            mod = __import__(mod_name)
+            versions[mod_name] = str(getattr(mod, "__version__", "unknown"))
+        except Exception:  # noqa: BLE001
+            versions[mod_name] = "unavailable"
+    return versions
+
+
+def _sanitize_json_numbers(value: Any) -> Any:
+    """Convert non-finite floats (NaN/Inf) to None so outputs are strict RFC-8259 JSON across HTTP readback."""
+    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {k: _sanitize_json_numbers(v) for k, v in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_sanitize_json_numbers(v) for v in value]
+    return value
+
+
+def _deterministic_window_metrics(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip ephemeral run_id from a window summary for deterministic digesting."""
+    cleaned = copy.deepcopy(dict(summary))
+    cleaned.pop("run_id", None)
+    return _sanitize_json_numbers(cleaned)
+
+
+def run_governed_persona_backtest(
+    dataset: Mapping[str, Any],
+    *,
+    research_mode: str = "exploratory",
+    strategy_params: Mapping[str, Any] | None = None,
+    strategy_artifact: Mapping[str, Any] | None = None,
+    snapshot_id: str | None = None,
+    dataset_manifest_digest: str | None = None,
+    as_of: str | None = None,
+    asset_class: str = "equity",
+    market: str = "TW",
+    in_sample_fraction: float = 0.70,
+    init_cash: float = 100_000.0,
+    commission_rate: float = TAIWAN_BROKER_COMMISSION_RATE,
+    transaction_tax_rate: float = TAIWAN_EQUITY_TRANSACTION_TAX_RATE,
+    etf_transaction_tax_rate: float = TAIWAN_ETF_TRANSACTION_TAX_RATE,
+    fill_convention: str = FILL_CONVENTION,
+    seed: int = 0,
+    requested_by: str = "persona-research",
+    backend: VectorbtBackendProtocol | None = None,
+    strict_governed: bool = True,
+) -> dict[str, Any]:
+    """Run a reproducible real vectorbt backtest with prespecified OOS, cost, fill, and replay rules.
+
+    Fail-closed invariants:
+    - Refuses StubVectorbtBackend and requires PANTHEON_VECTORBT_BACKEND=real.
+    - Refuses sample/fixture/demo dataset IDs and source_dataset_refs in strict governed mode.
+    - Enforces Taiwan equity/ETF asset and market scope.
+    - Enforces next-open fill convention and statutory Taiwan transaction costs.
+    - Emits deterministic input_digest, result_digest, code_digest, env_digest independent of run_id/clock.
+    - Keeps artifact_state='draft', deployment_stage='none', direct_live_influence=False.
+    """
+    clean_mode = str(research_mode or "").strip().lower()
+    if clean_mode not in {"exploratory", "formal_experiment"}:
+        raise GovernedBacktestRefusal(
+            "invalid_research_mode",
+            f"research_mode must be 'exploratory' or 'formal_experiment', got {research_mode!r}",
+        )
+
+    if isinstance(backend, StubVectorbtBackend):
+        raise GovernedBacktestRefusal(
+            "stub_worker_forbidden",
+            "StubVectorbtBackend is forbidden for governed persona backtests",
+        )
+    if os.environ.get("PANTHEON_VECTORBT_BACKEND", "stub").strip().lower() != "real":
+        raise GovernedBacktestRefusal(
+            "activation_deferred",
+            "real vectorbt backend is not enabled (PANTHEON_VECTORBT_BACKEND!=real)",
+        )
+
+    clean_asset = str(asset_class or "").strip().lower()
+    if clean_asset not in ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES:
+        raise GovernedBacktestRefusal(
+            "asset_scope_denied",
+            f"asset_class {asset_class!r} is outside governed backtest scope {sorted(ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES)}",
+        )
+    clean_market = str(market or "").strip().upper()
+    if clean_market not in ALLOWED_GOVERNED_BACKTEST_MARKETS:
+        raise GovernedBacktestRefusal(
+            "market_scope_denied",
+            f"market {market!r} is outside governed backtest scope {sorted(ALLOWED_GOVERNED_BACKTEST_MARKETS)}",
+        )
+
+    if fill_convention != FILL_CONVENTION:
+        raise GovernedBacktestRefusal(
+            "unsupported_fill_convention",
+            f"governed backtest requires fill_convention={FILL_CONVENTION!r}, got {fill_convention!r}",
+        )
+    if not (0.50 <= float(in_sample_fraction) <= 0.85):
+        raise GovernedBacktestRefusal(
+            "invalid_oos_split",
+            f"in_sample_fraction must be within [0.50, 0.85], got {in_sample_fraction!r}",
+        )
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise GovernedBacktestRefusal("invalid_seed", "seed must be a non-negative integer")
+
+    if not isinstance(dataset, Mapping):
+        raise GovernedBacktestRefusal("invalid_dataset", "dataset must be a JSON object")
+
+    prepared = GovernedVectorbtInputAdapter().prepare(dataset)
+    if strict_governed:
+        if _has_forbidden_sample_token(prepared.dataset_id):
+            raise GovernedBacktestRefusal(
+                "sample_dataset_forbidden",
+                f"sample/fixture dataset_id {prepared.dataset_id!r} is forbidden in governed backtests",
+            )
+        for ref in prepared.source_dataset_refs:
+            if _has_forbidden_sample_token(ref):
+                raise GovernedBacktestRefusal(
+                    "sample_dataset_forbidden",
+                    f"sample/fixture source_dataset_ref {ref!r} is forbidden in governed backtests",
+                )
+        clean_snapshot = str(snapshot_id or dataset.get("snapshot_id") or "").strip()
+        clean_manifest_digest = str(
+            dataset_manifest_digest or dataset.get("dataset_manifest_digest") or ""
+        ).strip()
+        if not clean_snapshot and not clean_manifest_digest:
+            raise GovernedBacktestRefusal(
+                "governed_snapshot_required",
+                "governed backtest requires snapshot_id or dataset_manifest_digest from the Source/Research owner",
+            )
+        if clean_snapshot and _has_forbidden_sample_token(clean_snapshot):
+            raise GovernedBacktestRefusal(
+                "sample_dataset_forbidden",
+                f"sample/fixture snapshot_id {clean_snapshot!r} is forbidden in governed backtests",
+            )
+    else:
+        clean_snapshot = str(snapshot_id or dataset.get("snapshot_id") or "").strip()
+        clean_manifest_digest = str(
+            dataset_manifest_digest or dataset.get("dataset_manifest_digest") or ""
+        ).strip()
+
+    min_len = min(prepared.bars_per_instrument.values())
+    # IS/OOS split is a SESSION boundary on the shared calendar, not a per-instrument bar index:
+    # unequal bar counts must not move one instrument's OOS window onto another's IS sessions.
+    calendar = sorted({
+        str(d)[:10]
+        for inst in prepared.instruments
+        for d in (prepared.dates_by_instrument.get(inst) or ())
+    })
+    if calendar and all(prepared.dates_by_instrument.get(inst) for inst in prepared.instruments):
+        split_session = calendar[min(len(calendar) - 1, int(len(calendar) * float(in_sample_fraction)))]
+        is_dataset = _slice_prepared_dataset_by_sessions(prepared, calendar[0], split_session, "in_sample")
+        oos_dataset = _slice_prepared_dataset_by_sessions(prepared, split_session, None, "out_of_sample")
+        split_idx = min(is_dataset.bars_per_instrument.values())
+        oos_bars = min(oos_dataset.bars_per_instrument.values())
+    else:
+        split_idx = int(min_len * float(in_sample_fraction))
+        oos_bars = min_len - split_idx
+        is_dataset = _slice_prepared_dataset(prepared, 0, split_idx, "in_sample")
+        oos_dataset = _slice_prepared_dataset(prepared, split_idx, min_len, "out_of_sample")
+    if split_idx < 10 or oos_bars < 5:
+        raise GovernedBacktestRefusal(
+            "insufficient_oos_bars",
+            f"governed OOS protocol requires >=10 IS bars and >=5 OOS bars; got IS={split_idx}, OOS={oos_bars}",
+        )
+
+    eff_params = dict(strategy_params or {"short_window": 5, "long_window": 20})
+    if strategy_artifact is None:
+        short_w = int(eff_params.get("short_window", 5))
+        long_w = int(eff_params.get("long_window", 20))
+        if short_w < 2 or long_w <= short_w or long_w >= split_idx:
+            raise GovernedBacktestRefusal(
+                "invalid_strategy_params",
+                f"short_window ({short_w}) < long_window ({long_w}) < IS bars ({split_idx}) required",
+            )
+        eff_params = {"short_window": short_w, "long_window": long_w}
+
+    bt_config = BacktestConfig(
+        version="1.0.0",
+        requested_by=str(requested_by or "persona-research"),
+        strategy_params=eff_params,
+        strategy_artifact=dict(strategy_artifact) if isinstance(strategy_artifact, Mapping) else None,
+        init_cash=float(init_cash),
+        fees=float(commission_rate),
+        commission_rate=float(commission_rate),
+        transaction_tax_rate=float(transaction_tax_rate),
+        etf_transaction_tax_rate=float(etf_transaction_tax_rate),
+        apply_taiwan_fill_costs=True,
+        fill_convention=FILL_CONVENTION,
+    )
+
+    runner = backend or VectorbtBackend()
+    full_workflow = run_vectorbt_workflow(dataset, backend=runner, config=bt_config)
+    if full_workflow.backtest_result.backend != PRIMARY_BACKEND:
+        raise GovernedBacktestRefusal(
+            "stub_worker_forbidden",
+            f"governed backtest requires real backend {PRIMARY_BACKEND!r}, got {full_workflow.backtest_result.backend!r}",
+        )
+    is_result = runner.run(is_dataset, bt_config)
+    oos_result = runner.run(oos_dataset, bt_config)
+    if is_result.backend != PRIMARY_BACKEND or oos_result.backend != PRIMARY_BACKEND:
+        raise GovernedBacktestRefusal(
+            "stub_worker_forbidden",
+            "IS/OOS slices must execute on the real vectorbt backend",
+        )
+
+    is_summary = _sanitize_json_numbers(
+        _summarize_window_result(is_dataset, is_result, window_fraction=float(in_sample_fraction))
+    )
+    oos_summary = _sanitize_json_numbers(
+        _summarize_window_result(
+            oos_dataset, oos_result, window_fraction=round(1.0 - float(in_sample_fraction), 4)
+        )
+    )
+
+    canonical_input = {
+        "dataset_id": prepared.dataset_id,
+        "strategy_id": prepared.strategy_id,
+        "source_dataset_refs": list(prepared.source_dataset_refs),
+        "snapshot_id": clean_snapshot or None,
+        "dataset_manifest_digest": clean_manifest_digest or None,
+        "as_of": str(as_of or dataset.get("as_of") or "").strip() or None,
+        "asset_class": clean_asset,
+        "market": clean_market,
+        "data_frequency": prepared.data_frequency,
+        "instruments": list(prepared.instruments),
+        "dates_by_instrument": {k: list(v) for k, v in sorted(prepared.dates_by_instrument.items())},
+        "ohlcv_by_instrument": {
+            k: [list(bar) for bar in v] for k, v in sorted(prepared.ohlcv_by_instrument.items())
+        },
+        "strategy_params": eff_params,
+        "strategy_artifact_id": (
+            str(strategy_artifact.get("artifact_id") or "") if isinstance(strategy_artifact, Mapping) else None
+        ),
+        "protocol": {
+            "in_sample_fraction": round(float(in_sample_fraction), 4),
+            "out_of_sample_fraction": round(1.0 - float(in_sample_fraction), 4),
+            "fill_convention": FILL_CONVENTION,
+            "init_cash": float(init_cash),
+            "commission_rate": round(float(commission_rate), 6),
+            "transaction_tax_rate": round(float(transaction_tax_rate), 6),
+            "etf_transaction_tax_rate": round(float(etf_transaction_tax_rate), 6),
+            "apply_taiwan_fill_costs": True,
+            "seed": seed,
+        },
+    }
+    input_digest = _sha256_canonical_prefixed(canonical_input)
+    deterministic_results = {
+        "backend": PRIMARY_BACKEND,
+        "framework": "vectorbt",
+        "framework_version": VECTORBT_VERSION_PIN,
+        "full": _sanitize_json_numbers(
+            {
+                "aggregate_metrics": copy.deepcopy(full_workflow.backtest_result.aggregate_metrics),
+                "per_instrument_metrics": copy.deepcopy(full_workflow.backtest_result.per_instrument_metrics),
+            }
+        ),
+        "in_sample": _deterministic_window_metrics(is_summary),
+        "out_of_sample": _deterministic_window_metrics(oos_summary),
+    }
+    result_digest = _sha256_canonical_prefixed(deterministic_results)
+    versions = _vectorbt_runtime_versions()
+    code_digest = _vectorbt_code_digest()
+    env_digest = _sha256_canonical_prefixed(versions)
+    backtest_run_id = full_workflow.backtest_result.run_id
+
+    return {
+        "status": "completed",
+        "backtest_run_id": backtest_run_id,
+        "registry_id": full_workflow.registry_entry["registry_id"],
+        "artifact_ref": f"vectorbt://backtest-runs/{backtest_run_id}",
+        "research_mode": clean_mode,
+        "formal_experiment_allowed": clean_mode == "formal_experiment",
+        "worker": "vectorbt",
+        "backend": PRIMARY_BACKEND,
+        "real_backend": True,
+        "stub": False,
+        "framework": "vectorbt",
+        "framework_version": VECTORBT_VERSION_PIN,
+        "asset_class": clean_asset,
+        "market": clean_market,
+        "dataset_id": prepared.dataset_id,
+        "strategy_id": prepared.strategy_id,
+        "source_dataset_refs": list(prepared.source_dataset_refs),
+        "snapshot_id": clean_snapshot or None,
+        "dataset_manifest_digest": clean_manifest_digest or None,
+        "as_of": str(as_of or dataset.get("as_of") or "").strip() or None,
+        "seed": seed,
+        "protocol": {
+            "in_sample_fraction": round(float(in_sample_fraction), 4),
+            "out_of_sample_fraction": round(1.0 - float(in_sample_fraction), 4),
+            "fill_convention": FILL_CONVENTION,
+            "fill_rule": "next_open",
+            "cost_model": "taiwan_statutory_fill_costs",
+            "commission_rate": round(float(commission_rate), 6),
+            "equity_transaction_tax_rate": round(float(transaction_tax_rate), 6),
+            "etf_transaction_tax_rate": round(float(etf_transaction_tax_rate), 6),
+            "rate_citations": copy.deepcopy(TAIWAN_COST_RATE_CITATIONS),
+            "replay_tolerance": {
+                "abs_tol": GOVERNED_BACKTEST_ABS_TOL,
+                "rel_tol": GOVERNED_BACKTEST_REL_TOL,
+            },
+        },
+        "full": deterministic_results["full"],
+        "in_sample": is_summary,
+        "out_of_sample": oos_summary,
+        "input_digest": input_digest,
+        "result_digest": result_digest,
+        "code_digest": code_digest,
+        "env_digest": env_digest,
+        "versions": versions,
+        "artifact_family": "vectorbt_backtest",
+        "artifact_state": "draft",
+        "deployment_stage": "none",
+        "governance": {
+            "direct_live_influence": False,
+            "lean_consumption": "scoring_only_not_direct_action",
+            "write_boundary": "research_plane_only",
+            "mutates_strategy_approval": False,
+            "mutates_paper_pool": False,
+            "mutates_runtime_binding": False,
+            "mutates_orders": False,
+        },
+        "artifact_bundle": full_workflow.artifact_bundle,
+        "registry_entry": full_workflow.registry_entry,
+    }
+
+
+def _collect_numeric_leaves(value: Any, prefix: str = "") -> dict[str, float]:
+    leaves: dict[str, float] = {}
+    if isinstance(value, bool) or value is None:
+        return leaves
+    if isinstance(value, (int, float)):
+        leaves[prefix] = float(value)
+        return leaves
+    if isinstance(value, Mapping):
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+            if str(k) in {"run_id", "backtest_run_id", "registry_id"}:
+                continue
+            child = f"{prefix}.{k}" if prefix else str(k)
+            leaves.update(_collect_numeric_leaves(v, child))
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for idx, item in enumerate(value):
+            leaves.update(_collect_numeric_leaves(item, f"{prefix}[{idx}]"))
+    return leaves
+
+
+def verify_backtest_reproducibility(
+    primary: Mapping[str, Any],
+    replay: Mapping[str, Any],
+    *,
+    abs_tol: float = GOVERNED_BACKTEST_ABS_TOL,
+    rel_tol: float = GOVERNED_BACKTEST_REL_TOL,
+) -> dict[str, Any]:
+    """Verify two real governed vectorbt backtest runs reproduce within prespecified tolerances."""
+    for label, run in (("primary", primary), ("replay", replay)):
+        if not isinstance(run, Mapping):
+            raise GovernedBacktestRefusal("invalid_replay_payload", f"{label} must be an object")
+        if run.get("real_backend") is not True or run.get("stub") is not False:
+            raise GovernedBacktestRefusal(
+                "stub_worker_forbidden",
+                f"{label} run is not a verified real non-stub vectorbt execution",
+            )
+    if str(primary.get("input_digest") or "") != str(replay.get("input_digest") or ""):
+        raise GovernedBacktestRefusal(
+            "replay_input_mismatch",
+            "replay input_digest differs from primary governed backtest",
+        )
+    exact_digest = bool(
+        str(primary.get("result_digest") or "").startswith("sha256:")
+        and primary.get("result_digest") == replay.get("result_digest")
+    )
+    primary_nums = _collect_numeric_leaves(
+        {
+            "full": primary.get("full"),
+            "in_sample": primary.get("in_sample"),
+            "out_of_sample": primary.get("out_of_sample"),
+        }
+    )
+    replay_nums = _collect_numeric_leaves(
+        {
+            "full": replay.get("full"),
+            "in_sample": replay.get("in_sample"),
+            "out_of_sample": replay.get("out_of_sample"),
+        }
+    )
+    if set(primary_nums.keys()) != set(replay_nums.keys()):
+        raise GovernedBacktestRefusal(
+            "reproducibility_mismatch",
+            "numeric metric key sets differ between primary and replay backtests",
+        )
+    max_abs_diff = 0.0
+    mismatches: list[str] = []
+    for key in sorted(primary_nums.keys()):
+        a, b = primary_nums[key], replay_nums[key]
+        if math.isnan(a) and math.isnan(b):
+            continue
+        if not (math.isfinite(a) and math.isfinite(b)):
+            if a != b:
+                mismatches.append(f"{key}: {a!r} != {b!r}")
+            continue
+        diff = abs(a - b)
+        max_abs_diff = max(max_abs_diff, diff)
+        if not math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol):
+            mismatches.append(f"{key}: |{a} - {b}| = {diff}")
+    within_tol = not mismatches
+    if not (exact_digest and within_tol):
+        raise GovernedBacktestRefusal(
+            "reproducibility_mismatch",
+            f"backtest replay failed reproducibility check: exact_digest={exact_digest}, mismatches={mismatches[:5]}",
+        )
+    return {
+        "verified": True,
+        "exact_digest_match": exact_digest,
+        "within_tolerance": within_tol,
+        "abs_tol": abs_tol,
+        "rel_tol": rel_tol,
+        "max_abs_diff": max_abs_diff,
+        "compared_metrics": len(primary_nums),
+        "input_digest": primary.get("input_digest"),
+        "result_digest": primary.get("result_digest"),
+        "code_digest": primary.get("code_digest"),
+        "primary_run_id": primary.get("backtest_run_id"),
+        "replay_run_id": replay.get("backtest_run_id"),
+    }

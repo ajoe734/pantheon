@@ -1,0 +1,55 @@
+{
+  "task": "BFF-COCKPIT-LATE-SECTION-COMPLETION-20261208",
+  "kind": "functional_only_no_hosted_measurement",
+  "behaviour": {
+    "response_deadline": "unchanged (PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS, default 3 s)",
+    "continuation": "on the response deadline, unfinished trading_pulse/today/attention/capital_snapshot futures keep running; today is submitted from the pulse completion callback and attention once pulse and runtime_health exist, using the coordinator's copied context (credential, request cache, deadline)",
+    "grace_deadline": {
+      "env": "PANTHEON_BFF_COCKPIT_LATE_COMPLETION_GRACE_SECONDS",
+      "default_seconds": 20,
+      "cap_seconds": 30,
+      "zero": "disables continuation"
+    },
+    "owner_reads": "core/owner_reads.py effective_read_deadline(): a section carrying a ReadGrace uses the grace deadline once the response deadline passed; submit_owner_read, remaining_management_read_budget, cached_owner_call and ReadSnapshots.read use it. Nested deadlines that differ from the response deadline are untouched.",
+    "remembering": "existing last-good store only; a section finishing after its grace deadline is not remembered; failures filtered as before",
+    "never_from_store": [
+      "runtime_health",
+      "system_health"
+    ],
+    "default_cockpit": "unchanged (test_default_cockpit_unchanged)"
+  },
+  "bounds": {
+    "per_key": "one continuation per sha256(credential) + tenant + view",
+    "process_cap": {
+      "name": "_COCKPIT_CONTINUATION_CAP",
+      "value": 4
+    },
+    "executor": "existing _COCKPIT_SECTION_EXECUTOR (40 workers); no new pool, no recurring job, no writer; continuation holds no thread of its own (completion callbacks only submit)",
+    "when_saturated": "a cut read whose key is running or whose cap is reached starts no continuation: its ReadGrace is marked denied, queued sections are cancelled and running ones keep the response deadline, i.e. exactly the prior behaviour"
+  },
+  "runtime_budget": {
+    "extra_cpu_per_cut_read": {
+      "profile": "local calibrated hosted-scale control-room fixture (calibrated_control_room_client), 5 rounds, per-section time.thread_time around each builder, pulse delayed 0.6 s past a 0.3 s response deadline so every section is finished by the continuation",
+      "median_thread_cpu_seconds": {
+        "trading_pulse": 0.0066,
+        "today": 0.0243,
+        "attention": 0.0128,
+        "capital_snapshot": 0.0605
+      },
+      "extra_per_cut_read_today_attention_pulse_tail_seconds": 0.0437,
+      "note": "fixture CPU, not hosted CPU; the 2.46 s per-round hosted comparison is AC6 and is measured by the chain owner after release"
+    },
+    "wall_clock_or_cpu_bound_added_to_required_check": false,
+    "worst_case_threads": "4 continuations x 4 sections = 16 of 40 section workers for at most 30 s",
+    "failure_gating": "dependents (today, attention) are spawned and remembered only while the grace deadline has not passed, trading_pulse is a rememberable value (no unavailable operator_scope/runtime_roster, no timeout/error) and, for attention, runtime_health is not unavailable; a failed upstream never overwrites last-good"
+  },
+  "known_limits": [
+    "an owner read already waiting with a timeout computed before the response deadline still ends at the response deadline; only reads started or re-evaluated after it use the grace deadline"
+  ],
+  "tests": {
+    "new": "services/control-plane/bff/tests/test_cockpit_late_section_completion.py (11 tests: adds all-four-cut re-read from cache, tenant isolation via X-Tenant-Id, failed pulse keeps last-good, failed runtime_health spawns no attention)",
+    "existing_changed_assertions": "none; no test weakened or deleted (the new test's tautological assertion was removed from the new file itself)",
+    "passed": "late_completion + section_last_good + shared_read_deadline + bff_management_cockpit: 68 passed; control_room_slim_views + hosted_scale_routes: 20 passed, 1 skipped"
+  },
+  "hosted_acceptance": "item 6 is measured by the chain owner after the release; not claimed here"
+}

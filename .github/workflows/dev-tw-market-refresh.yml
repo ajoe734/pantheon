@@ -7,13 +7,19 @@ on:
     # FinMind broker reports publish at 18:00 Taipei (10:00 UTC); poll after publication.
     - cron: '30 10 * * 1-5'
     - cron: '30 12 * * 1-5'
-    # Two dedicated broker windows: up to 2400s collecting, with separate startup/restore budgets.
-    # No broker collection in the 10:30Z run (10:50Z dev-host timer).
-    - cron: '30 11,13 * * 1-5'
+    # Dedicated broker windows (11:30Z and 13:30Z weekdays) are dispatched on time from the
+    # development host via deploy/dev-host/systemd/pantheon-tw-broker-window-dispatch.{timer,service}
+    # using workflow_dispatch input broker_window=true. GitHub cron 30 11,13 * * 1-5 was removed
+    # because late runs can only be refused.
   workflow_dispatch:
     inputs:
       force:
         description: 'Force refresh even outside market session or if already fresh'
+        required: false
+        default: false
+        type: boolean
+      broker_window:
+        description: 'Run the dedicated whole-market FinMind broker collection window (broker-only, 2400s collect)'
         required: false
         default: false
         type: boolean
@@ -29,12 +35,16 @@ jobs:
       CONTROLLER: ${{ github.workspace }}/.lease-controller
       DEV_DEPLOY_SSH_HOST: ${{ vars.DEV_DEPLOY_SSH_HOST }}
       DEV_DEPLOY_SSH_USER: ${{ vars.NONPROD_REMOTE_USER }}
+      # Single derived slot read by every schedule/broker branch in this job:
+      # 'broker_window' for dedicated broker workflow_dispatch, the cron string for schedule runs,
+      # or '' for ordinary workflow_dispatch.
+      REFRESH_SLOT: ${{ (github.event_name == 'workflow_dispatch' && inputs.broker_window) && 'broker_window' || github.event.schedule || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: ajoe734/pantheon
-          ref: a4b0cdca261b714c386341534b07fc43badd1a7e
+          ref: 09955f592202d0896ccc982fd76862184ee16859
           path: .lease-controller
           fetch-depth: 1
           persist-credentials: false
@@ -46,7 +56,7 @@ jobs:
         run: scripts/dev_vm_ssh.sh prepare "${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >/dev/null
       - name: Check broker completion before acquiring lease
         id: broker_preflight
-        if: ${{ github.event.schedule == '30 11,13 * * 1-5' }}
+        if: ${{ env.REFRESH_SLOT == 'broker_window' }}
         timeout-minutes: 2
         run: |
           if python3 scripts/tw_refresh_outcome_summary.py --broker-prelease-python | timeout 90 scripts/dev_vm_ssh.sh exec '
@@ -66,27 +76,92 @@ jobs:
         if: ${{ steps.broker_preflight.outputs.complete != 'true' }}
         env:
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ env.REFRESH_SLOT }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
-          [[ "$(git -C "${CONTROLLER}" rev-parse HEAD)" == "a4b0cdca261b714c386341534b07fc43badd1a7e" ]]
+          [[ "$(git -C "${CONTROLLER}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
           printf '%s  %s\n' \
-            d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac "${CONTROLLER}/scripts/dev_environment_lease.py" \
-            6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2 "${CONTROLLER}/scripts/run_with_dev_environment_lease.sh" \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${CONTROLLER}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${CONTROLLER}/scripts/run_with_dev_environment_lease.sh" \
             | sha256sum --check --strict
-          python3 scripts/tw_refresh_outcome_summary.py --broker-lease-window "${{ github.event.schedule }}"
+          wait_seconds=0
+          poll_seconds=5
+          lease_window_rc=0
+          lease_window_out="$(python3 scripts/tw_refresh_outcome_summary.py --broker-lease-window "${SCHEDULE:-}" --print-wait-seconds)" || lease_window_rc=$?
+          if (( lease_window_rc != 0 )); then
+            printf '%s\n' "${lease_window_out}"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              printf '%s\n' "${lease_window_out}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+            exit "${lease_window_rc}"
+          fi
+          while IFS='=' read -r k v; do
+            case "${k}" in
+              wait_seconds) wait_seconds="${v}" ;;
+              poll_seconds) poll_seconds="${v}" ;;
+            esac
+          done <<< "${lease_window_out}"
           lease_dir="$(mktemp -d "${RUNNER_TEMP}/pantheon-dev-lease-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
-          python3 "${CONTROLLER}/scripts/dev_environment_lease.py" acquire \
-            --repository ajoe734/execute-plans \
-            --branch environment-coordination \
-            --path .pantheon/environment-leases/pantheon-dev-environment.json \
-            --resource pantheon-dev-environment \
-            --mode deployment \
-            --owner "pantheon:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
-            --ttl-seconds 300 \
-            --wait-seconds 0 \
-            --poll-seconds 5 \
-            --state-file "${lease_dir}/state.json" \
-            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          acquire_stderr="${lease_dir}/acquire.stderr"
+          acquire_rc=0
+          if [[ "${SCHEDULE:-}" == "broker_window" ]]; then
+            summary_out="${lease_dir}/acquire-summary.txt"
+            python3 scripts/tw_refresh_outcome_summary.py \
+              --acquire-broker-lease \
+              --schedule "${SCHEDULE}" \
+              --wait-seconds "${wait_seconds}" \
+              --poll-seconds "${poll_seconds}" \
+              --lease-cli "${CONTROLLER}/scripts/dev_environment_lease.py" \
+              --lease-repository ajoe734/execute-plans \
+              --lease-branch environment-coordination \
+              --lease-path .pantheon/environment-leases/pantheon-dev-environment.json \
+              --lease-resource pantheon-dev-environment \
+              --lease-mode deployment \
+              --lease-owner "pantheon:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
+              --lease-ttl-seconds 300 \
+              --lease-state-file "${lease_dir}/state.json" \
+              --lease-run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              --deploy-repository "${GITHUB_REPOSITORY}" \
+              --deploy-workflow nonprod-deploy.yml \
+              --summary-out "${summary_out}" || acquire_rc=$?
+            if (( acquire_rc != 0 )); then
+              if [[ -s "${summary_out}" ]]; then
+                cat "${summary_out}"
+                if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                  cat "${summary_out}" >> "${GITHUB_STEP_SUMMARY}"
+                fi
+              fi
+              exit "${acquire_rc}"
+            fi
+          else
+            python3 "${CONTROLLER}/scripts/dev_environment_lease.py" acquire \
+              --repository ajoe734/execute-plans \
+              --branch environment-coordination \
+              --path .pantheon/environment-leases/pantheon-dev-environment.json \
+              --resource pantheon-dev-environment \
+              --mode deployment \
+              --owner "pantheon:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
+              --ttl-seconds 300 \
+              --wait-seconds "${wait_seconds}" \
+              --poll-seconds "${poll_seconds}" \
+              --state-file "${lease_dir}/state.json" \
+              --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              2>"${acquire_stderr}" || acquire_rc=$?
+            if [[ -s "${acquire_stderr}" ]]; then
+              cat "${acquire_stderr}" >&2
+            fi
+            if (( acquire_rc != 0 )); then
+              if (( acquire_rc == 75 )); then
+                summary_line="$(python3 scripts/tw_refresh_outcome_summary.py --lease-busy-summary "${acquire_stderr}" --schedule "${SCHEDULE:-}" --wait-seconds "${wait_seconds}")"
+                printf '%s\n' "${summary_line}"
+                if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                  printf '%s\n' "${summary_line}" >> "${GITHUB_STEP_SUMMARY}"
+                fi
+              fi
+              exit "${acquire_rc}"
+            fi
+          fi
           echo "ld=${lease_dir}" >> "${GITHUB_OUTPUT}"
 
       - name: Start identity-bound lease heartbeat
@@ -145,7 +220,7 @@ jobs:
         id: plan
         if: ${{ steps.lease.outcome == 'success' }}
         env:
-          SCHEDULE: ${{ github.event.schedule }}
+          SCHEDULE: ${{ env.REFRESH_SLOT }}
           HAS_FINMIND_TOKEN: ${{ secrets.FINMIND_API_TOKEN != '' }}
         run: |
           plan_args=(--plan "${SCHEDULE}")
@@ -153,7 +228,7 @@ jobs:
           python3 scripts/tw_refresh_outcome_summary.py "${plan_args[@]}" | tee -a "${GITHUB_OUTPUT}"
 
       - name: Execute bounded Taiwan market refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13 * * 1-5' }}
+        if: ${{ env.REFRESH_SLOT != '30 10 * * 1-5' && env.REFRESH_SLOT != '30 12 * * 1-5' && env.REFRESH_SLOT != 'broker_window' }}
         id: refresh
         continue-on-error: true
         env:
@@ -201,7 +276,7 @@ jobs:
           fi
 
       - name: Execute bounded TAIFEX contract refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13 * * 1-5' }}
+        if: ${{ env.REFRESH_SLOT != '30 10 * * 1-5' && env.REFRESH_SLOT != '30 12 * * 1-5' && env.REFRESH_SLOT != 'broker_window' }}
         id: taifex_refresh
         continue-on-error: true
         env:
@@ -255,18 +330,18 @@ jobs:
           PY
 
       - name: Execute bounded FinMind broker branch refresh
-        # Dedicated collection windows; manual dispatch retains the original short profile when its window is open.
-        if: ${{ steps.broker_preflight.outputs.complete != 'true' && steps.plan.outputs.broker_window_open == 'true' && (github.event.schedule == '30 11,13 * * 1-5' || github.event_name == 'workflow_dispatch') }}
+        # Dedicated collection windows; ordinary dispatch retains the original short profile when its window is open.
+        if: ${{ steps.broker_preflight.outputs.complete != 'true' && steps.plan.outputs.broker_window_open == 'true' && (env.REFRESH_SLOT == 'broker_window' || github.event_name == 'workflow_dispatch') }}
         id: finmind_refresh
         continue-on-error: true
-        timeout-minutes: ${{ github.event.schedule == '30 11,13 * * 1-5' && 48 || 15 }}
+        timeout-minutes: ${{ env.REFRESH_SLOT == 'broker_window' && 48 || 15 }}
         env:
           PANTHEON_DEPLOY_WORKTREE_ROOT: ${{ vars.DEV_DEPLOY_WORKTREE_ROOT }}
           TARGET_ENV: dev
-          SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2820 || 900 }}
-          DEV_DEPLOY_DEADLINE_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2820 || 840 }}
-          SOURCE_INGEST_BOUNDED_READY_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 300 || 600 }}
-          BROKER_WHOLE_MARKET_MAX_WALL_SECONDS: ${{ github.event.schedule == '30 11,13 * * 1-5' && 2400 || 480 }}
+          SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: ${{ env.REFRESH_SLOT == 'broker_window' && 2820 || 900 }}
+          DEV_DEPLOY_DEADLINE_SECONDS: ${{ env.REFRESH_SLOT == 'broker_window' && 2820 || 840 }}
+          SOURCE_INGEST_BOUNDED_READY_SECONDS: ${{ env.REFRESH_SLOT == 'broker_window' && 300 || 600 }}
+          BROKER_WHOLE_MARKET_MAX_WALL_SECONDS: ${{ env.REFRESH_SLOT == 'broker_window' && 2400 || 480 }}
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
           PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.ld }}/state.json
           PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE: ${{ steps.lease.outputs.ld }}/heartbeat.pid
@@ -279,7 +354,7 @@ jobs:
           FINMIND_API_TOKEN: ${{ secrets.FINMIND_API_TOKEN }}
           REFRESH_OUTPUT_PATH: ${{ runner.temp }}/finmind-broker-refresh-outcome.json
           FORCE_REFRESH: ${{ inputs.force || false }}
-          SCHEDULE: ${{ github.event.schedule }}
+          SCHEDULE: ${{ env.REFRESH_SLOT }}
           PANTHEON_RUN_HOSTS: ${{ steps.plan.outputs.hosts }}
           PANTHEON_RUN_FINMIND: ${{ steps.plan.outputs.finmind }}
           PANTHEON_RUN_MAX_RECORDS: ${{ steps.plan.outputs.max_records }}
@@ -313,7 +388,7 @@ jobs:
           echo "FinMind broker refresh rc=${refresh_rc}"
 
       - name: Execute bounded Taiwan chip refresh
-        if: ${{ github.event.schedule != '30 10 * * 1-5' && github.event.schedule != '30 12 * * 1-5' && github.event.schedule != '30 11,13 * * 1-5' }}
+        if: ${{ env.REFRESH_SLOT != '30 10 * * 1-5' && env.REFRESH_SLOT != '30 12 * * 1-5' && env.REFRESH_SLOT != 'broker_window' }}
         id: chip_refresh
         # Failure of a profile is reported by this step's own exit code (after the guarded
         # command returns 0, so the lease guard does not quarantine the lease) and by the
@@ -382,7 +457,7 @@ jobs:
 
       - name: Execute bounded FinMind fundamentals refresh
         # FinMind publishes after the close (18:00 Taipei = 10:00 UTC): never run on the 07:00/08:00 UTC crons.
-        if: ${{ github.event.schedule != '0 7 * * 1-5' && github.event.schedule != '0 8 * * 1-5' && github.event.schedule != '30 11,13 * * 1-5' }}
+        if: ${{ env.REFRESH_SLOT != '0 7 * * 1-5' && env.REFRESH_SLOT != '0 8 * * 1-5' && env.REFRESH_SLOT != 'broker_window' }}
         id: finmind_fundamentals_refresh
         continue-on-error: true
         timeout-minutes: 15
@@ -676,10 +751,10 @@ jobs:
           STEADY_CHECK_OUTCOME: ${{ steps.steady_check.outcome }}
           BROKER_WINDOW_OPEN: ${{ steps.plan.outputs.broker_window_open }}
           BROKER_PREFLIGHT_COMPLETE: ${{ steps.broker_preflight.outputs.complete }}
-          SCHEDULE: ${{ github.event.schedule }}
+          SCHEDULE: ${{ env.REFRESH_SLOT }}
         run: |
           extra_args=()
-          if [[ "${FINMIND_REFRESH_OUTCOME:-}" == "skipped" && "${BROKER_PREFLIGHT_COMPLETE:-}" != "true" && "${BROKER_WINDOW_OPEN:-}" == "false" && ( -z "${SCHEDULE:-}" || "${SCHEDULE:-}" == "30 11,13 * * 1-5" ) ]]; then
+          if [[ "${FINMIND_REFRESH_OUTCOME:-}" == "skipped" && "${BROKER_PREFLIGHT_COMPLETE:-}" != "true" && "${BROKER_WINDOW_OPEN:-}" == "false" && ( -z "${SCHEDULE:-}" || "${SCHEDULE:-}" == "broker_window" ) ]]; then
             extra_args+=(--step-reason "finmind_refresh=broker window closed: quiet or market window")
           fi
           python3 scripts/tw_refresh_outcome_summary.py \

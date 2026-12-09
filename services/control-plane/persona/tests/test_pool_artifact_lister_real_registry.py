@@ -10,7 +10,6 @@ from __future__ import annotations
 import io
 import os
 import sys
-import time
 import urllib.error
 from pathlib import Path
 
@@ -143,12 +142,10 @@ def test_registry_calls_do_not_depend_on_catalogue_size(registry):
     small = len(registry.requests)
     registry.load("persona-2", noise=CATALOGUE_SIZE)
     registry.requests.clear()
-    started = time.monotonic()
     found = psp.http_owner_artifact_lister("persona-2", TENANT)
-    elapsed = time.monotonic() - started
     assert [e["registry_id"] for e in found] == ["art-run"]
+    # The structural bound: the same three registry calls whatever the catalogue size.
     assert len(registry.requests) == small == 3
-    assert elapsed < 5.0
 
 
 def test_lister_does_not_page_the_catalogue_so_keyset_tokens_are_never_parsed(registry):

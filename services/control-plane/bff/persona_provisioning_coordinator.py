@@ -6591,8 +6591,38 @@ class PersonaProvisioningCoordinator:
                 raise PersonaProvisioningCoordinationError(f"{label_name} is required")
 
         ledger_record = self.store.get_by_persona(tenant_id, persona_id) if self.store is not None else None
+        default_pool_id = ""
+        default_binding_id = ""
         if ledger_record is not None:
-            ids = deterministic_provisioning_ids(ledger_record)
+            from .personas.trader_paper_book import (
+                is_trader_paper_book_ledger_record,
+                trader_paper_book_generation,
+                trader_paper_book_generation_ids,
+            )
+
+            if is_trader_paper_book_ledger_record(ledger_record):
+                ids = trader_paper_book_generation_ids(
+                    ledger_record.tenant_id,
+                    ledger_record.persona_id,
+                    trader_paper_book_generation(ledger_record),
+                )
+                raw_result = ledger_record.result if isinstance(ledger_record.result, Mapping) else {}
+                raw_refs = ledger_record.references if isinstance(ledger_record.references, Mapping) else {}
+                gen_marker = raw_refs.get("book_generation") if isinstance(raw_refs.get("book_generation"), Mapping) else {}
+                default_pool_id = str(
+                    raw_result.get("capital_pool_id")
+                    or gen_marker.get("capital_pool_id")
+                    or ids.capital_pool_id
+                ).strip()
+                default_binding_id = str(
+                    raw_result.get("persona_capital_binding_id")
+                    or gen_marker.get("persona_capital_binding_id")
+                    or ids.persona_capital_binding_id
+                ).strip()
+            else:
+                ids = deterministic_provisioning_ids(ledger_record)
+                default_pool_id = ids.capital_pool_id
+                default_binding_id = ids.persona_capital_binding_id
         else:
             synthetic = ProvisioningRecord(
                 tenant_id=tenant_id,
@@ -6603,9 +6633,11 @@ class PersonaProvisioningCoordinator:
                 request_payload={},
             )
             ids = deterministic_provisioning_ids(synthetic)
+            default_pool_id = ids.capital_pool_id
+            default_binding_id = ids.persona_capital_binding_id
 
-        resolved_pool_id = str(capital_pool_id or ids.capital_pool_id).strip()
-        resolved_binding_id = str(binding_id or ids.persona_capital_binding_id).strip()
+        resolved_pool_id = str(capital_pool_id or default_pool_id).strip()
+        resolved_binding_id = str(binding_id or default_binding_id).strip()
         pool_path = f"/api/capital-pools/{_path_id(resolved_pool_id)}"
         pool = self._owner_get("capital", pool_path)
         if pool is None:
@@ -6760,12 +6792,31 @@ class PersonaProvisioningCoordinator:
                 approval_reader=approval_reader,
                 require_limits=("gross_limit",),
             )
-            if auto_res.resolved and auto_res.policy is not None and auto_res.approval_decision_id is not None:
-                auto_discovered_policy = (
-                    deepcopy(dict(auto_res.raw_policy))
-                    if isinstance(auto_res.raw_policy, Mapping)
-                    else auto_res.policy.to_dict()
+            auto_policy_dict = (
+                deepcopy(dict(auto_res.raw_policy))
+                if isinstance(auto_res.raw_policy, Mapping)
+                else auto_res.policy.to_dict()
+                if auto_res.policy is not None
+                else None
+            )
+            auto_policy_valid_for_redraft = (
+                force_redraft_reason is None
+                or (
+                    auto_policy_dict is not None
+                    and validate_drafted_pool_risk_policy(
+                        auto_policy_dict,
+                        profile=str(effective_profile or ""),
+                    )[0]
+                    is not None
                 )
+            )
+            if (
+                auto_res.resolved
+                and auto_policy_dict is not None
+                and auto_res.approval_decision_id is not None
+                and auto_policy_valid_for_redraft
+            ):
+                auto_discovered_policy = auto_policy_dict
                 clean_ref = auto_res.risk_policy_ref
                 effective_approval_id = auto_res.approval_decision_id
                 caller_approval_id = auto_res.approval_decision_id
@@ -6802,7 +6853,12 @@ class PersonaProvisioningCoordinator:
                     "after_resolution": after_dict,
                     "owner_decision_request": routed_req,
                 }
-            elif not pool_existing_ref or not before_resolution.resolved or before_resolution.profile_mapping_status != "explicit_policy":
+            elif (
+                force_redraft_reason is not None
+                or not pool_existing_ref
+                or not before_resolution.resolved
+                or before_resolution.profile_mapping_status != "explicit_policy"
+            ):
                 repair_draft: DraftResult | None = None
                 inline_policy = pool_meta.get("risk_policy") if isinstance(pool_meta.get("risk_policy"), Mapping) else None
                 if force_redraft_reason is None and auto_res.candidate_policy is not None and not self._is_legacy_default_policy(
@@ -6816,6 +6872,27 @@ class PersonaProvisioningCoordinator:
                 else:
                     # Absent, or a legacy inline policy without single-name cap / cash reserve (the former
                     # hardcoded default): the next version is drafted by the risk officer, never invented here.
+                    draft_request: dict[str, Any] | None = (
+                        dict(ledger_record.request_payload)
+                        if ledger_record is not None and isinstance(ledger_record.request_payload, Mapping)
+                        else None
+                    )
+                    if ledger_record is not None:
+                        raw_refs = ledger_record.references if isinstance(ledger_record.references, Mapping) else {}
+                        gen_marker = (
+                            raw_refs.get("book_generation")
+                            if isinstance(raw_refs.get("book_generation"), Mapping)
+                            else None
+                        )
+                        if isinstance(gen_marker, Mapping):
+                            gen_symbols = gen_marker.get("symbols")
+                            if isinstance(gen_symbols, (list, tuple)) and gen_symbols:
+                                draft_request = dict(draft_request or {})
+                                draft_request["symbols"] = list(gen_symbols)
+                            gen_currency = str(gen_marker.get("currency") or "").strip()
+                            if gen_currency:
+                                draft_request = dict(draft_request or {})
+                                draft_request["currency"] = gen_currency
                     repair_draft = self._risk_officer_policy_candidate(
                         tenant_id=tenant_id,
                         persona_id=persona_id,
@@ -6823,7 +6900,7 @@ class PersonaProvisioningCoordinator:
                         profile=effective_profile,
                         budget=pool.get("budget"),
                         currency=str(pool.get("currency") or ""),
-                        request=ledger_record.request_payload if ledger_record is not None else None,
+                        request=draft_request,
                         base_pool=pool,
                         version=self._next_policy_version(
                             auto_res.candidate_policy.version if auto_res.candidate_policy is not None
@@ -6839,13 +6916,32 @@ class PersonaProvisioningCoordinator:
                     )
                 ):
                     candidate_baseline["version"] = explicit_repair_version
-                candidate_owner_meta = {
-                    **pool_meta,
-                    "profile_auto_resolved": True,
-                    "risk_policy": candidate_baseline,
-                }
-                if effective_approval_id is not None:
-                    candidate_owner_meta["profile_mapping_approval_id"] = effective_approval_id
+                if repair_draft is not None:
+                    redraft_stripped_keys = {
+                        "risk_policy_stale",
+                        "risk_policy_superseded_by",
+                        "risk_policy_expires_at",
+                        "risk_policy_effective_from",
+                        "expected_risk_policy_version",
+                        "expected_risk_policy_digest",
+                        "profile_mapping_approval_id",
+                        "approval_decision_id",
+                        "decision_id",
+                        "profile_mapping_approval",
+                    }
+                    candidate_owner_meta = {
+                        **{k: v for k, v in pool_meta.items() if k not in redraft_stripped_keys},
+                        "profile_auto_resolved": True,
+                        "risk_policy": candidate_baseline,
+                    }
+                else:
+                    candidate_owner_meta = {
+                        **pool_meta,
+                        "profile_auto_resolved": True,
+                        "risk_policy": candidate_baseline,
+                    }
+                    if effective_approval_id is not None:
+                        candidate_owner_meta["profile_mapping_approval_id"] = effective_approval_id
                 candidate_owner_pool = self._candidate_pool_with_approval_digest(
                     base_pool=pool,
                     pool_id=resolved_pool_id,
@@ -6904,6 +7000,15 @@ class PersonaProvisioningCoordinator:
                         "after_resolution": after_dict,
                         "owner_decision_request": routed_req,
                     }
+                elif (
+                    repair_draft is not None
+                    and owner_decision_res.resolved
+                    and owner_decision_res.policy is not None
+                    and owner_decision_res.profile_mapping_approval_id is not None
+                ):
+                    auto_discovered_policy = deepcopy(candidate_baseline)
+                    effective_approval_id = owner_decision_res.profile_mapping_approval_id
+                    caller_approval_id = owner_decision_res.profile_mapping_approval_id
 
         has_existing_inline_or_markers = bool(
             ("risk_policy" in pool_meta and pool_meta.get("risk_policy") is not None)

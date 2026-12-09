@@ -675,6 +675,7 @@ def test_price_only_factor_rule_does_not_require_decision_time() -> None:
 
 def _mutate(operator: str | None, seed: int = 7, artifact: dict[str, Any] | None = None):
     import random
+    from services.registry import factor_rule as fr
 
     from services.registry.factor_rule import mutate_factor_rule_structure
 
@@ -716,6 +717,7 @@ def test_add_filter_uses_catalogue_feature_and_declared_controls_then_remove_res
     assert lag["availability_lag_days"] >= get_feature_definition(desc["dataset"], desc["field"]).min_availability_lag_days
 
     import random
+    from services.registry import factor_rule as fr
 
     from services.registry.factor_rule import mutate_factor_rule_structure
 
@@ -792,3 +794,162 @@ def test_tx_daily_front_month_series_are_mirrored_with_declared_lag() -> None:
         definition = get_feature_definition("taifex_market_tx_daily", name)
         assert definition.min_availability_lag_days == lag_days_for("taifex_market_tx_daily", name) == 0
         assert definition.release_cadence == "daily"
+
+
+def test_trailing_bars_required_bounds_every_operator_exactly():
+    """The latest value over the last L bars equals the latest value over the whole history."""
+    import random
+    from services.registry import factor_rule as fr
+
+    ops = sorted(fr.TIME_SERIES_OPERATORS)
+    rng = random.Random(20261202)
+    close = [100.0 + rng.uniform(-5, 5) for _ in range(120)]
+    open_ = [c + rng.uniform(-1, 1) for c in close]
+    env = {"close": tuple(close), "open": tuple(open_)}
+    parameters = {"w": 5, "k": 3, "q": 0.3}
+    w, k, q = ({"const_param": n} for n in ("w", "k", "q"))
+    c, o = {"ref": "close"}, {"ref": "open"}
+    nodes = []
+    for op in ops:
+        arity = fr.OPERATOR_ARITY[op]
+        if op in {"lag", "delta", "pct_change"}:
+            nodes.append({"op": op, "args": [c, k]})
+        elif op == "ts_quantile":
+            nodes.append({"op": op, "args": [c, w, q]})
+        elif op in {"ts_corr", "ts_cov"}:
+            nodes.append({"op": op, "args": [c, o, w]})
+        elif op.startswith("ts_"):
+            nodes.append({"op": op, "args": [c, w]})
+        elif arity == 1:
+            nodes.append({"op": op, "args": [{"op": "sub", "args": [c, o]}]})
+        else:
+            nodes.append({"op": op, "args": [c, o]})
+    nodes.append({"op": "ts_mean", "args": [{"op": "delta", "args": [{"op": "sub", "args": [c, o]}, k]}, w]})
+    nodes.append({"op": "gt", "args": [{"op": "ts_zscore", "args": [c, w]}, {"op": "lag", "args": [o, k]}]})
+    checked = 0
+    for node in nodes:
+        try:
+            parsed = fr.parse_factor_expression(node, allow_literal_constants=False)
+        except fr.FactorRuleValidationError:
+            continue
+        need = fr.trailing_bars_required(parsed, parameters)
+        assert need is not None, node
+        try:
+            full = fr.evaluate_factor_expression(parsed, env, parameters)
+        except fr.FactorRuleValidationError:
+            full = None
+        for extra in (0, 1):
+            tail = {name: series[-(need + extra):] for name, series in env.items()}
+            try:
+                trimmed = fr.evaluate_factor_expression(parsed, tail, parameters)
+            except fr.FactorRuleValidationError:
+                trimmed = None
+            assert trimmed == full, (node, need, extra)
+        checked += 1
+    assert checked >= 30
+    assert fr.trailing_bars_required({"op": "mystery", "args": []}, parameters) is None
+    assert fr.trailing_bars_required({"ref": "signal"}, parameters) is None
+
+
+def test_evaluator_semantics_version_pinning_and_constant_corr_rsquare() -> None:
+    from services.registry import factor_rule as fr
+
+    const_env = {"a": [5.0, 5.0, 5.0], "b": [1.0, 2.0, 3.0]}
+    corr_node = {"op": "ts_corr", "args": [{"ref": "a"}, {"ref": "b"}, {"const_param": "w"}]}
+    rsq_node = {"op": "ts_rsquare", "args": [{"ref": "a"}, {"const_param": "w"}]}
+
+    # Explicitly pinned v1 preserves legacy scalar 0.0 compatibility.
+    assert evaluate_factor_expression(
+        corr_node, const_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V1
+    ) == 0.0
+    assert evaluate_factor_expression(
+        rsq_node, const_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V1
+    ) == 0.0
+    # Default scalar path remains pinned to v1.
+    assert evaluate_factor_expression(corr_node, const_env, {"w": 3}) == 0.0
+    assert evaluate_factor_expression(rsq_node, const_env, {"w": 3}) == 0.0
+
+    # Under v2, undefined constant-series ts_corr and ts_rsquare are null (zero_variance), not 0.0.
+    with pytest.raises(FactorRuleValidationError, match="zero_variance"):
+        evaluate_factor_expression(
+            corr_node, const_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
+        )
+    with pytest.raises(FactorRuleValidationError, match="zero_variance"):
+        evaluate_factor_expression(
+            rsq_node, const_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
+        )
+
+    # Legitimate zeros remain 0.0 under v2 as well as v1.
+    zero_corr_env = {"a": [1.0, 2.0, 3.0], "b": [1.0, 3.0, 1.0]}
+    assert evaluate_factor_expression(
+        corr_node, zero_corr_env, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
+    ) == pytest.approx(0.0, abs=1e-12)
+    assert evaluate_factor_expression(
+        rsq_node, {"a": [1.0, 3.0, 1.0]}, {"w": 3}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
+    ) == pytest.approx(0.0, abs=1e-12)
+
+    # Nullable input raises controlled FactorRuleValidationError (never TypeError).
+    with pytest.raises(FactorRuleValidationError, match="missing_input"):
+        evaluate_factor_expression(
+            {"ref": "a"}, {"a": [1.0, None]}, {}, evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2
+        )
+
+    # Unknown version fails closed everywhere.
+    with pytest.raises(FactorRuleValidationError) as exc_info:
+        evaluate_factor_expression(
+            {"ref": "a"}, const_env, {}, evaluator_semantics_version="factor_rule_eval.v0"
+        )
+    assert exc_info.value.code == "EVALUATOR_VERSION_UNSUPPORTED"
+
+
+def test_evaluate_factor_rule_view_explicit_v1_vs_v2_semantics() -> None:
+    from services.registry import factor_rule as fr
+
+    artifact = _sample_factor_rule_artifact()
+    # Constant revenue series triggers zero-variance ts_zscore on signal.
+    const_obs = [
+        {"event_time": "2026-01-31", "available_time": "2026-02-10T09:00:00Z", "value": 10.0},
+        {"event_time": "2026-02-28", "available_time": "2026-03-10T09:00:00Z", "value": 10.0},
+        {"event_time": "2026-03-31", "available_time": "2026-04-10T09:00:00Z", "value": 10.0},
+        {"event_time": "2026-04-30", "available_time": "2026-05-10T09:00:00Z", "value": 10.0},
+    ]
+    # v1 (default) retains legacy 0.0 z-score -> HOLD.
+    view_v1 = evaluate_factor_rule_view(
+        artifact,
+        [100.0] * 4,
+        features={"rev_yoy": const_obs},
+        decision_time="2026-05-15T13:30:00Z",
+        evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V1,
+    )
+    assert view_v1["signal"] == 0.0 and view_v1["action"] == "HOLD"
+
+    # v2 rejects undefined zero-variance signal rather than emitting fake 0.0.
+    with pytest.raises(FactorRuleValidationError, match="sufficient point-in-time history"):
+        evaluate_factor_rule_view(
+            artifact,
+            [100.0] * 4,
+            features={"rev_yoy": const_obs},
+            decision_time="2026-05-15T13:30:00Z",
+            evaluator_semantics_version=fr.EVALUATOR_SEMANTICS_V2,
+        )
+
+
+def test_validity_reason_enum_and_warmup_count_helper() -> None:
+    from services.registry import factor_rule as fr
+
+    assert set(fr.VALIDITY_REASON_CATEGORY.keys()) == set(fr.VALIDITY_REASONS)
+    assert set(fr.VALIDITY_REASON_CATEGORY.values()) == {
+        "ok",
+        "warmup",
+        "missing_input",
+        "pit_unavailable",
+        "arithmetic_undefined",
+    }
+    pts = (
+        fr.FactorSeriesPoint("2026-11-02T05:30:00Z", None, fr.VALIDITY_REASON_INSUFFICIENT_HISTORY),
+        fr.FactorSeriesPoint("2026-11-03T05:30:00Z", None, fr.VALIDITY_REASON_ZERO_DENOMINATOR),
+        fr.FactorSeriesPoint("2026-11-04T05:30:00Z", 1.0, None),
+        fr.FactorSeriesPoint("2026-11-05T05:30:00Z", 1.0, None),
+    )
+    assert fr.compute_warmup_count(pts) == 1
+    assert fr.compute_warmup_count(pts[1:]) == 0

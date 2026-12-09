@@ -1,0 +1,168 @@
+{
+  "task_id": "TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "delivery": {
+    "repository": "ajoe734/pantheon",
+    "branch": "task/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203",
+    "target": "dev",
+    "base_commit": "1ccae67d86c20732da1c22ab1cb128ec732ff0c8",
+    "closeout_class": "evidence_only_hosted_proof",
+    "prior_source_pr": 8389,
+    "prior_source_pr_url": "https://github.com/ajoe734/pantheon/pull/8389",
+    "prior_source_base_commit": "9dc09f7d60a231b5abf1065ba8efc34409b640ac",
+    "prior_source_head_sha": "6d3f6380b5176bf1717fa36e3959f4ef9dfb935d",
+    "prior_source_merge_commit": "68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949",
+    "prior_source_merged_at": "2026-12-03T21:32:18Z",
+    "prior_source_review_proof_tag": "refs/tags/pantheon-review/approve/6d3f6380b5176bf1717fa36e3959f4ef9dfb935d",
+    "source_status": "merged",
+    "hosted_status": "accepted",
+    "delivery_state": "accepted",
+    "approval": "Reviewer Codex must independently review this evidence-only hosted-proof closeout PR head before merge and final done closeout. Prior source PR #8389 was independently approved by Codex and merged to dev at 68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949."
+  },
+  "scope": {
+    "owned": [
+      "Governance trade_lesson_candidate target enum, propose validation, SQL-bounded exact target_id/target_version/target_ref/persona_id/limit query with truncation headers, and contract documentation",
+      "Language-independent verifiable evaluation gates, Governance decision classification, and owner-verified DeploymentPlan + typed evidence validation in lesson_governance.py",
+      "Memory submit-review/decide/merge wiring to real Governance and Deployment owners via existing origin aliases, Pantheon Compose service-family resolution contract (http://governance:8082 -> sibling http://deployment:8095 when no Deployment alias is explicitly declared; explicit empty alias or non-compose origin fails closed with 503 deployment_owner_unconfigured), and caller JWT",
+      "BFF trade_journal.py elimination of gov-approval-default, distinct receipt/decision payloads, and bounded exact-target/version Governance readback with row/byte overflow fail-closed handling and malformed unrelated row isolation",
+      "Focused unit, native-compose resolution contract, scale/overflow, mounted-Postgres E2E (using ONLY unmodified native docker-compose.yml Memory owner origins with zero Deployment URL env vars), architecture/tenant guard tests, and read-only hosted probe"
+    ],
+    "unchanged": [
+      "Ordinary clean paper endorsement, reject, quarantine, expire flows",
+      "Existing Governance write-authority matrix and approval_decision/trade_lesson_candidate JSON schemas",
+      "Legacy PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL adapter vocabulary",
+      "execute-plans source (coordinated via FE-TRADE-LESSON-DECISION-READBACK-20261203)",
+      "Live hosted candidate and Governance records (0 hosted writes)"
+    ],
+    "problem_class": "RC2 WP2.3 original human-only lesson incident (Qinghe 4 and Chengchuan 5)",
+    "satisfied_dependency": "BFF-TRADE-LESSON-DECISION-ACTIONS-20261203"
+  },
+  "acceptance": {
+    "submit_review_governance_proposal": "Human submit-review on qualifying sensitive or canary/live candidates (both proposed and pre-existing pending_review) queries Governance, reuses pending/decided work for the exact (tenant, persona, candidate, reflection_version), or proposes one deterministic pending trade_lesson_candidate decision (apv-tlc-...) with stable idempotency and 409-conflict recovery. Pending proposals never endorse or deploy anything. Zero automatic proposals filed for the 9 live candidates.",
+    "caller_authority_and_scoped_reader": "Memory reuses PANTHEON_GOVERNANCE_AUTHZ_URL/API/SERVICE/APPROVAL origin aliases and forwards the authenticated caller JWT through ApprovalReader/NoOwnerRedirect. Validates tenant, persona, target_type=trade_lesson_candidate, exact target_id/target_version, subject, current decided approved state, authoritative provenance, unexpired future expires_at, and genuine human role (governance_reviewer/risk_owner/governance_committee). Eliminates gov-approval-default.",
+    "language_independent_gates_and_deployment_owner_check": "English magic words removed from check_evaluation_gates. Natural zh-TW and en-US rationales behave identically; English keywords without verified Governance approval fail closed. Canary/live promotion preserves distinct trade_lesson_candidate and registry_entry Governance approval authorities: Memory resolves DeploymentPlan from explicit Deployment URL aliases or—under the unmodified native docker-compose.yml Memory environment where PANTHEON_GOVERNANCE_AUTHZ_URL=http://governance:8082 is set and no Deployment alias is declared—the established Pantheon Compose service-family sibling http://deployment:8095 (explicit empty alias or non-compose/unconfigured origins fail closed with 503 deployment_owner_unconfigured). Memory fetches GET /api/deployment/plans/{plan_id}, verifies tenant, persona, Registry artifact identity, explicit metadata.lesson_candidate_id/reflection_version linkage (plus optional lesson_approval_decision_id and Governance-bound Registry refs), stage, approved status, supersession, schedule window, and rollback linkage, AND re-verifies DeploymentPlan.approval_decision_id in Governance as a distinct human-approved, unrevoked, unexpired registry_entry decision valid for the canary/live usage context (at /decide and /merge). Proven against the real installed Deployment, Registry, Governance, and Memory services on isolated PostgreSQL using ONLY Memory's unmodified native rendered docker-compose.yml environment (zero Deployment URL env vars injected); bare client strings, wrong-link plans, conflated approval IDs, paper-scoped/revoked approvals, and unrelated evidence_refs fail closed without mutation. Paper endorsement requires no deployment plan.",
+    "bounded_governance_readback": "BFF GET /bff/personas/{persona_id}/trade-reflections scopes Governance GET /api/governance/approvals at the owner to exact (persona_id, target_id, target_version, target_ref) for displayed sensitive candidates with limit=256 (1 HTTP call up to 64 sensitive candidates; 0 for empty/clean-paper-only pages; never N+1). Enforces 256-row and 256 KiB byte bounds plus X-Pantheon-Approvals-Truncated overflow detection failing closed as status=unavailable (never false not_requested), and isolates displayed candidates from unrelated malformed same-tenant rows while failing closed on cross-tenant rows.",
+    "fe_contract_handoff": {
+      "target_task": "FE-TRADE-LESSON-DECISION-READBACK-20261203",
+      "new_ui_endpoints": 0,
+      "submit_review_fields": ["data.governance_decision", "data.governance_decision_id", "data.receipt", "data.review_state", "meta.audit.governance_decision_id"],
+      "decide_fields": ["data.receipt", "data.governance_decision", "data.governance_decision_id", "meta.audit.governance_decision_id"],
+      "reflections_per_candidate_fields": ["governance_review", "reflection_version", "target_env", "review_state", "receipt", "memory_review"],
+      "contract_doc": "README.md"
+    },
+    "hosted_probe": "probe_hosted.py"
+  },
+  "validation": {
+    "focused_persona_memory_bff_governance_unit": "189 passed, 3 warnings in 72.37s (incl. unmodified native docker-compose.yml Memory origin resolution contract and real installed services.deployment.service:app HTTP canary/live proof with zero Deployment URL env vars); exit 0",
+    "isolated_postgres_governance_targets_and_e2e": "155 passed, 3 warnings in 78.82s (real postgres:16-alpine + mounted uvicorn Governance + real Registry + real Deployment + real installed BFF/Memory/Persona using ONLY unmodified native docker-compose.yml Memory environment with zero Deployment URL env vars, zero mocked approval dicts, container removed); exit 0",
+    "governance_api_postgres": "44 passed, 1 warning in 9.43s (real postgres:16-alpine, container removed); exit 0",
+    "native_compose_origin_and_memory_suite": "86 passed, 1 warning, 2 subtests passed in 15.55s + native docker compose --profile root --env-file /dev/null -f docker-compose.yml config --format json verified memory_compose_deployment_keys={} -> memory._deployment_base_url()==http://deployment:8095 and memory._governance_base_url()==http://governance:8082; exit 0",
+    "compose_contract_persona_deployment_and_companion_regressions": "170 passed, 97 warnings, 2 subtests passed in 42.41s; exit 0",
+    "architecture_and_tenant_guards": "179 passed, 1 skipped, 3 warnings in 91.77s; exit 0",
+    "probe_syntax_and_cli": "py_compile and --help exit 0",
+    "terminal_output": "validation.log"
+  },
+  "hosted_evidence": {
+    "status": "accepted",
+    "pre_change_reference": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/original-lesson-review-20261203/",
+    "original_candidates": {"persona-6507750312870d03a241": 5, "persona-2448c7053e33ea48da47": 4},
+    "executed_at": "2026-12-08T13:19:03.888105+00:00",
+    "canonical_hosted_milestone_updated_at": "2026-12-08T13:21:15Z",
+    "canonical_hosted_milestone_updated_by": "Human/Ops",
+    "probe_script": "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/probe_hosted.py",
+    "probe_method": "GET only",
+    "probe_exit_code": 0,
+    "probe_status": "passed",
+    "release_pair": {
+      "root_run_id": "48039381445",
+      "root_run_url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445",
+      "integration_gate_run_id": "48050598380",
+      "integration_gate_run_url": "https://github.com/ajoe734/execute-plans/actions/runs/48050598380",
+      "pair_id": "dc0ad8c7e3e80fce056b56aa7db5ed1f79876c12a75507add3d9f1f4724f2f35",
+      "frontend_sha": "1f228445b71639d45729e6420c54a040d8726f6b",
+      "expected_bff": "468294c346e43efaa19beb8d00b2954da4873487",
+      "served_bff": "468294c346e43efaa19beb8d00b2954da4873487",
+      "bff_image_digest": "sha256:be83e0497f77bcfaea19dc3fcdca08293bb755e93206ab2433e9a984ce5d364c",
+      "bff_build_time": "2026-12-08T10:47:09Z",
+      "pr_8389_merge_is_ancestor_of_served_bff": true,
+      "pr_8389_head_is_ancestor_of_served_bff": true,
+      "bookend_pair_identical": true
+    },
+    "artifact_path": "/home/chloe_ong_dev_cctech_support_com/code/pantheon-artifacts/TRADE-LESSON-HOSTED-ACCEPTANCE-20261208/backend-probe-hosted-readback.json",
+    "committed_artifact": "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/hosted-probe-readback.json",
+    "artifact_sha256": "fd8e1e538583285b3fb8dabafeb82a4f2f970590cbb0eb073b30167ee3233bf1",
+    "authenticated_current_check": "2026-12-08T13:19:03.888105+00:00 official read-only probe_hosted.py exited 0 (status=passed) on accepted Dev pair FE 1f228445b71639d45729e6420c54a040d8726f6b + BFF 468294c346e43efaa19beb8d00b2954da4873487 (Root 48039381445, PR #8389 ancestor verified, bookend identical). All 9 original tenant-dev lesson candidates (5 on persona-6507750312870d03a241, 4 on persona-2448c7053e33ea48da47) matched independent Memory and Governance state (review_state=proposed, receipt_present=false, governance_status=not_requested, governance_decision_id=null, endorsement_ready=false) with zero hosted writes and zero automatic governance proposals.",
+    "verified_candidates": {
+      "persona-6507750312870d03a241": [
+        "04bb1caa-c074-496e-ba15-1dfac47201d5",
+        "4150a6d6-c6bf-42ef-8bad-a1a2f678ffc7",
+        "51dc4653-f5b9-4549-923d-70ee0ab3f1f1",
+        "5297cf82-77c6-481d-9627-0fcef0a6423f",
+        "b931d813-c4d1-4fb9-8e7e-801f14c1c973"
+      ],
+      "persona-2448c7053e33ea48da47": [
+        "0a2121e9-a9c8-4ac6-8450-d84fbeeb4d0f",
+        "3bbdf2e9-2c4b-4ca7-afc8-6a32d42d23da",
+        "851b15ae-f49c-4ce6-8437-eb4941a2123d",
+        "afd6f770-7b2c-4fe2-a32b-ee748b0cb3ce"
+      ]
+    },
+    "writes": 0,
+    "automatic_governance_proposals_filed": 0,
+    "closeout_scope": {
+      "product_or_test_files_modified": [],
+      "evidence_files_updated": [
+        "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/evidence.json",
+        "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/README.md",
+        "docs/deployment/evidence/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203/hosted-probe-readback.json"
+      ]
+    }
+  },
+  "completion_tracks": {
+    "functional": {
+      "status": "done",
+      "updated_at": "2026-12-03T21:36:14Z",
+      "updated_by": "Antigravity",
+      "pr": 8389,
+      "merge_commit": "68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949"
+    },
+    "hosted": {
+      "status": "done",
+      "updated_at": "2026-12-08T13:21:15Z",
+      "updated_by": "Human/Ops",
+      "root_run_id": "48039381445",
+      "artifact_sha256": "fd8e1e538583285b3fb8dabafeb82a4f2f970590cbb0eb073b30167ee3233bf1"
+    }
+  },
+  "runtime_budget": {
+    "cadence": "user/operator-initiated only; zero new scheduled jobs, emitters, dispatchers, queues, or persistent writers",
+    "bounded_governance_reads_per_reflection_page": "1 exact-target Governance GET (target_type, persona_id, target_id, target_version, target_ref, limit=256, 256 KiB byte cap) for up to 64 distinct sensitive candidates per page (0 for empty or clean-paper-only pages; never N+1); overflow fails closed as status=unavailable",
+    "governance_writes_per_candidate_version": "at most 1 pending proposal (~1.1 KB decision + ~1.4 KB receipt + ~0.4 KB audit event) on explicit human submit-review; retries/concurrent requests add 0 rows; 0 automatic proposals for the 9 live candidates (~26 KB if all 9 are manually submitted)",
+    "memory_writes_per_command": "in-place candidate state/receipt update plus 1 idempotency entry (~1.0 KB) per unique command key; identical replay adds 0 rows",
+    "daily_growth": "0 B/day without explicit human actions; ~3 KB Governance + ~1 KB Memory per unique human review/decision action",
+    "bounds_and_retention": "Uses existing Governance Postgres append-only audit/history and Memory JSON stores; no new writer registration needed; inherited global retention cap remains attached to RC3 WP3.1"
+  },
+  "residual_findings": [
+    {
+      "class": "RC6",
+      "owner": "frontend coordinator (FE-TRADE-LESSON-DECISION-READBACK-20261203)",
+      "status": "satisfied_in_paired_fe_task",
+      "satisfied_at": "2026-12-08T13:22:25Z",
+      "finding": "Paired FE task FE-TRADE-LESSON-DECISION-READBACK-20261203 merged PRs #1188/#1189 in ajoe734/execute-plans and passed read-only hosted browser readback on the same Dev pair FE 1f228445b71639d45729e6420c54a040d8726f6b + BFF 468294c346e43efaa19beb8d00b2954da4873487 (Root 48039381445, summary SHA-256 c439ee44f121bee266e27652f29f9bf5f0d92faf4e7acc3326a531c076543e39)."
+    },
+    {
+      "class": "RC3 WP3.1",
+      "owner": "storage coordinator",
+      "status": "retained",
+      "finding": "Existing Memory candidate/idempotency store and Governance append-only history lack a global retention/cleanup cap. This change adds no new writer and bounds the newly added BFF Governance readback to the displayed page's exact candidate/version set with SQL limit=256 and 256 KiB response byte cap."
+    },
+    {
+      "class": "RC1",
+      "owner": "release and hosted operations coordinator",
+      "status": "satisfied",
+      "satisfied_at": "2026-12-08T13:19:03.888105+00:00",
+      "finding": "Satisfied on hosted Dev pair FE 1f228445b71639d45729e6420c54a040d8726f6b + BFF 468294c346e43efaa19beb8d00b2954da4873487 (Root 48039381445, PR #8389 merge 68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949 ancestor verified): read-only probe_hosted.py exited 0 (status=passed, 0 writes, SHA-256 fd8e1e538583285b3fb8dabafeb82a4f2f970590cbb0eb073b30167ee3233bf1) and Human/Ops recorded completion_tracks.hosted=done at 2026-12-08T13:21:15Z."
+    }
+  ]
+}

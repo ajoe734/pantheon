@@ -20,12 +20,12 @@ if str(SCRIPTS) not in sys.path:
 import dev_environment_lease as lease
 WORKFLOW = ROOT / ".github" / "workflows" / "nonprod-deploy.yml"
 DEPLOY = ROOT / "scripts" / "deploy_nonprod_vm.sh"
-CONTROLLER_SHA = "a4b0cdca261b714c386341534b07fc43badd1a7e"
+CONTROLLER_SHA = "09955f592202d0896ccc982fd76862184ee16859"
 CONTROLLER_SCRIPT_SHA256 = (
-    "d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac"
+    "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
 )
 CONTROLLER_WRAPPER_SHA256 = (
-    "6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2"
+    "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
 )
 CHECKOUT_SHA = "34e114876b0b11c390a56381ad16ebd13914f8d5"
 AUTH_SHA = "c200f3691d83b41bf9bbd8638997a462592937ed"
@@ -63,29 +63,37 @@ def _git_show_sha256(ref_path: str) -> str:
 
 
 def test_controller_checkout_is_an_exact_immutable_separate_trust_root() -> None:
-    workflow = _workflow()
-    dev = _job(workflow, "deploy-dev")
+    import yaml
 
-    assert f"ref: {CONTROLLER_SHA}" in dev
+    workflow = _workflow()
+    doc = yaml.safe_load(workflow)
+    top_env = doc["env"]
+    assert top_env["DEV_LEASE_CONTROLLER_SHA"] == CONTROLLER_SHA
+    assert top_env["DEV_LEASE_CLI_SHA256"] == CONTROLLER_SCRIPT_SHA256
+    assert top_env["DEV_LEASE_WRAPPER_SHA256"] == CONTROLLER_WRAPPER_SHA256
+    # Single source of truth: the commit and both SHA-256 digests appear literally once in the file.
+    assert workflow.count(CONTROLLER_SHA) == 1
+    assert workflow.count(CONTROLLER_SCRIPT_SHA256) == 1
+    assert workflow.count(CONTROLLER_WRAPPER_SHA256) == 1
+
+    dev = _job(workflow, "deploy-dev")
+    assert "ref: ${{ env.DEV_LEASE_CONTROLLER_SHA }}" in dev
     assert "path: .lease-controller" in dev
     assert dev.count("persist-credentials: false") >= 2
-    assert '[[ "$(git -C "${controller}" rev-parse HEAD)" == ' in dev
-    assert CONTROLLER_SHA in dev
+    assert '[[ "$(git -C "${controller}" rev-parse HEAD)" == "${DEV_LEASE_CONTROLLER_SHA}" ]]' in dev
     assert "path: .target" in dev
     assert 'python3 "${controller}/scripts/dev_environment_lease.py" acquire' in dev
     assert '"${GITHUB_WORKSPACE}/.lease-controller/scripts/run_with_dev_environment_lease.sh"' in dev
     assert "CONTROLLER_REF" not in dev
-    assert (
-        dev.count(
-            CONTROLLER_SCRIPT_SHA256
-        )
-        >= 7
-    )
-    assert dev.count(CONTROLLER_WRAPPER_SHA256) >= 7
+    assert dev.count('"${DEV_LEASE_CLI_SHA256}"') >= 7
+    assert dev.count('"${DEV_LEASE_WRAPPER_SHA256}"') >= 7
 
 
 def test_controller_checksums_match_pinned_controller_files() -> None:
+    import yaml
+
     workflow = _workflow()
+    doc = yaml.safe_load(workflow)
     dev = _job(workflow, "deploy-dev")
 
     assert (
@@ -96,24 +104,50 @@ def test_controller_checksums_match_pinned_controller_files() -> None:
         _git_show_sha256(f"{CONTROLLER_SHA}:scripts/run_with_dev_environment_lease.sh")
         == CONTROLLER_WRAPPER_SHA256
     )
-    assert dev.count(CONTROLLER_SCRIPT_SHA256) >= 7
-    assert dev.count(CONTROLLER_WRAPPER_SHA256) >= 7
+    assert doc["env"]["DEV_LEASE_CONTROLLER_SHA"] == CONTROLLER_SHA
+    assert doc["env"]["DEV_LEASE_CLI_SHA256"] == CONTROLLER_SCRIPT_SHA256
+    assert doc["env"]["DEV_LEASE_WRAPPER_SHA256"] == CONTROLLER_WRAPPER_SHA256
+    assert dev.count('"${DEV_LEASE_CLI_SHA256}"') >= 7
+    assert dev.count('"${DEV_LEASE_WRAPPER_SHA256}"') >= 7
     # A controller-only fix must reach the immutable workflow entry point.
     # This catches the historical case where local tests covered newer code
     # but deployments continued executing the older fail-on-first-500 blob.
     assert hashlib.sha256((SCRIPTS / "dev_environment_lease.py").read_bytes()).hexdigest() == CONTROLLER_SCRIPT_SHA256
+    assert hashlib.sha256((SCRIPTS / "run_with_dev_environment_lease.sh").read_bytes()).hexdigest() == CONTROLLER_WRAPPER_SHA256
+
+
+def test_heartbeat_forwards_quota_floor_and_cleanup_surfaces_heartbeat_log() -> None:
+    steps = _dev_steps()
+    heartbeat = next(step for step in steps if step.get("id") == "heartbeat")
+    assert (
+        heartbeat["env"]["PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA"]
+        == "${{ vars.DEV_LEASE_MIN_REMAINING_QUOTA || '1500' }}"
+    )
+    assert 'PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA="${PANTHEON_DEV_LEASE_MIN_REMAINING_QUOTA:-1500}"' in heartbeat["run"]
+    cleanup = next(step for step in steps if step.get("id") == "lease_cleanup")
+    assert 'sed -n \'1,200p\' "${LEASE_HEARTBEAT_LOG}" >&2' in cleanup["run"]
 
 
 def test_compensation_and_other_lease_callers_use_the_repaired_controller(tmp_path: Path) -> None:
     for relative in (
         ".github/workflows/agora-hosted-acceptance.yml",
         ".github/workflows/dev-tw-market-refresh.yml",
-        "scripts/compensate_cross_repo_release.sh",
     ):
         text = (ROOT / relative).read_text(encoding="utf-8")
         assert CONTROLLER_SHA in text, relative
         assert CONTROLLER_SCRIPT_SHA256 in text, relative
         assert CONTROLLER_WRAPPER_SHA256 in text, relative
+    comp_text = (ROOT / "scripts/compensate_cross_repo_release.sh").read_text(encoding="utf-8")
+    assert "PINNED_LEASE_CONTROLLER_SHA" not in comp_text
+    assert CONTROLLER_SHA not in comp_text
+    assert CONTROLLER_SCRIPT_SHA256 not in comp_text
+    assert CONTROLLER_WRAPPER_SHA256 not in comp_text
+    for required_var in (
+        "PANTHEON_LEASE_CONTROLLER_SHA",
+        "PANTHEON_LEASE_CLI_SHA256",
+        "PANTHEON_LEASE_WRAPPER_SHA256",
+    ):
+        assert required_var in comp_text
     fixture_workflow = (ROOT / ".github/workflows/persona-owner-contract.yml").read_text()
     assert f"git fetch --no-tags --depth=1 origin {CONTROLLER_SHA}" in fixture_workflow
     _assert_compensation_startup_consumers(tmp_path)
@@ -235,7 +269,6 @@ def test_all_dev_mutations_and_public_proofs_use_pinned_wrapper() -> None:
 
     for step_name in (
         "Deploy dev VM stack under lease",
-        "Ensure governed dev paper baseline under lease",
         "Public dev BFF smoke and exact version proof under lease",
         "Dev Agora restart persistence smoke under lease",
     ):
@@ -247,7 +280,7 @@ def test_all_dev_mutations_and_public_proofs_use_pinned_wrapper() -> None:
 
     assert '${DEV_BFF_URL}/bff/version' in dev
     assert '[[ "${actual}" == "${TARGET_SHA}" ]]' in dev
-    assert "FUNCTIONAL_GATE_OUTCOME: ${{ steps.functional_gate.outcome }}" in dev
+    assert "FUNCTIONAL_GATE_OUTCOME: skipped" in dev
     assert "PAPER_BOOTSTRAP_OUTCOME" not in dev and "AGORA_OUTCOME" not in dev
     assert '"${HEARTBEAT_OUTCOME}:${DEPLOY_OUTCOME}' in dev
     assert '[[ "${complete_success}" != "true" || -e "${LEASE_FAILURE_FILE}" ]]' in dev
@@ -559,10 +592,8 @@ def test_dev_deploy_job_has_explicit_timeout_and_command_deadline() -> None:
     assert deadline_match is not None, "DEV_DEPLOY_DEADLINE_SECONDS default must be explicit"
     initial_deadline_seconds = int(deadline_match.group(1))
 
-    # Root paper baseline bootstrap timeout
-    bootstrap_match = re.search(r"id:\s*paper_bootstrap[\s\S]*?--timeout-seconds\s+(\d+)", dev)
-    assert bootstrap_match is not None, "paper_bootstrap step must specify --timeout-seconds"
-    paper_bootstrap_timeout_seconds = int(bootstrap_match.group(1))
+    # The paper baseline bootstrap step never ran and was removed.
+    assert "id: paper_bootstrap" not in dev
 
     # Public smoke step deadline and curl bounds
     public_smoke_match = re.search(r"id:\s*public_smoke[\s\S]*?timeout-minutes:\s*(\d+)", dev)
@@ -624,7 +655,6 @@ def test_dev_deploy_job_has_explicit_timeout_and_command_deadline() -> None:
     min_required_compensation_budget = (
         initial_lease_wait_seconds
         + initial_deadline_seconds
-        + paper_bootstrap_timeout_seconds
         + public_smoke_timeout_seconds
         + rollback_lease_wait_seconds
         + rollback_deadline_seconds
@@ -632,7 +662,7 @@ def test_dev_deploy_job_has_explicit_timeout_and_command_deadline() -> None:
 
     assert job_timeout_seconds >= min_required_compensation_budget, (
         f"deploy-dev job timeout ({job_timeout_seconds}s) must accommodate initial lease wait ({initial_lease_wait_seconds}s) "
-        f"+ initial deploy deadline ({initial_deadline_seconds}s) + paper bootstrap timeout ({paper_bootstrap_timeout_seconds}s) "
+        f"+ initial deploy deadline ({initial_deadline_seconds}s)"
         f"+ public smoke timeout ({public_smoke_timeout_seconds}s) "
         f"+ rollback lease wait ({rollback_lease_wait_seconds}s) + rollback compensation deadline ({rollback_deadline_seconds}s) = {min_required_compensation_budget}s"
     )
@@ -1387,7 +1417,7 @@ def test_dev_root_post_up_failure_rolls_back_to_captured_baseline_negative(tmp_p
     assert "PANTHEON_ROLLBACK_FRONTEND_SHA: ${{ steps.rollback_baseline.outputs.frontend_sha }}" in dev_job
     condition = _extract_deploy_compensation_condition()
     assert "steps.paper_bootstrap" not in condition and "steps.agora" not in condition
-    assert "steps.functional_gate.outcome == 'failure'" in condition
+    assert "steps.functional_gate" not in condition
     for component in ("root", "auto"):
         for requested in (True, False):
             context = {
@@ -1404,9 +1434,6 @@ def test_dev_root_post_up_failure_rolls_back_to_captured_baseline_negative(tmp_p
             assert not _evaluate_github_actions_condition(condition, context)  # advisory
             context["steps"]["agora"]["outcome"] = "failure"
             assert not _evaluate_github_actions_condition(condition, context)  # advisory
-            context["steps"]["functional_gate"] = {"outcome": "failure"}  # strict dispatch only
-            assert _evaluate_github_actions_condition(condition, context)
-            context["steps"]["functional_gate"] = {"outcome": "skipped"}
             context["steps"]["public_smoke"]["outcome"] = "failure"
             assert _evaluate_github_actions_condition(condition, context)
 
@@ -2239,6 +2266,9 @@ def _setup_mock_compensation_environment(
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_REPOSITORY": "ajoe734/pantheon",
         "GITHUB_SERVER_URL": "https://github.com",
+        "DEV_LEASE_CONTROLLER_SHA": CONTROLLER_SHA,
+        "DEV_LEASE_CLI_SHA256": CONTROLLER_SCRIPT_SHA256,
+        "DEV_LEASE_WRAPPER_SHA256": CONTROLLER_WRAPPER_SHA256,
         "DEV_AUTH_PROFILE": "strict",
         "DEV_BFF_URL": "https://bff.contract.invalid",
         "DEV_FE_URL": "https://fe.contract.invalid",
@@ -3317,43 +3347,6 @@ def _step_text(name: str, next_name: str) -> str:
     return text[start:end]
 
 
-def test_release_case_retirement_precedes_restore_and_accepted_cleanup_follows_verification() -> None:
-    import yaml
-
-    deploy = _dev_steps()
-    coordinate = yaml.safe_load(_workflow())["jobs"]["coordinate-dev-release"]["steps"]
-    retirements = []
-    for steps, retire_id, restore_id in (
-        (deploy, "retire_release_cases", "deploy_compensation"),
-        (coordinate, "roundtrip_retire_release_case", "roundtrip_baseline_restore"),
-        (coordinate, "rollback_retire_release_case", "compensation"),
-    ):
-        ids = [step.get("id") for step in steps]
-        assert ids.index(retire_id) < ids.index(restore_id)
-        retire = steps[ids.index(retire_id)]
-        assert retire["env"]["RELEASE_OUTCOME"] == "pre_restore"
-        assert "paper_bootstrap_requested == 'true'" in retire["if"].lower()
-        assert f"steps.{restore_id}.outcome" not in retire["if"]
-        assert '"preparation_only":true' in retire["run"]
-        retirements.append(retire)
-
-    ids = [step.get("id") for step in coordinate]
-    accepted = coordinate[ids.index("retire_release_cases")]
-    assert ids.index("final_artifact_verify") < ids.index("retire_release_cases")
-    assert accepted["env"]["RELEASE_OUTCOME"] == "accepted"
-    assert "steps.frontend_release.outcome == 'success'" in accepted["if"]
-    assert "steps.final_artifact_verify.outcome == 'success'" in accepted["if"]
-    assert "paper_bootstrap_requested == 'true'" in accepted["if"]
-    assert "!inputs.run_exact_artifact_roundtrip" in accepted["if"]
-    assert "steps.compensation.outcome" not in accepted["if"]
-    for step in (*retirements, accepted):
-        assert step["continue-on-error"] is True
-        assert "--new-case-key" in step["run"]
-        assert "dev-paper-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" in step["run"]
-        assert "dev-paper-release-case-retire.json" in step["run"]
-        assert "timeout --kill-after" in step["run"]
-
-
 @pytest.mark.parametrize("outcome", ["accepted", "pre_restore", "compensated"])
 def test_release_case_retirement_uses_only_the_provisioning_coordinator(outcome: str) -> None:
     from scripts.test_retire_dev_paper_release_cases import Coordinator, KEYS, Rec, _run, _store
@@ -3403,99 +3396,16 @@ def _step_index(steps: list[dict], name: str) -> int:
     return [step.get("name") for step in steps].index(name)
 
 
-def test_market_refresh_runs_under_held_lease_after_candidate_stack_deploy() -> None:
-    steps = _dev_steps()
-    refresh = _step_index(steps, MARKET_REFRESH_STEP)
-    # After the heartbeat and the candidate stack switch, before the paper baseline.
-    assert _step_index(steps, "Start identity-bound lease heartbeat") < refresh
-    for earlier in (
-        "Deploy bootstrap predecessor pair in strict live read-only mode under lease",
-        "Capture actual prior artifacts under pinned dev lease",
-        "Upload sealed prior artifact metadata before candidate mutation",
-        "Deploy dev VM stack under lease",
-    ):
-        assert _step_index(steps, earlier) < refresh, earlier
-    assert refresh < _step_index(steps, "Ensure governed dev paper baseline under lease")
-    assert steps[refresh]["id"] == "market_refresh"
-
-    text = steps[refresh]["run"]
-    # Existing refresh-only path under the pinned wrapper (through guarded_advisory,
-    # which is the only caller of the wrapper); no second lease or implementation.
-    assert "guarded_advisory() {" in text
-    assert text.count("guarded_advisory ") == 2  # the two refresh-only calls
-    assert text.count('run_with_dev_environment_lease.sh" "$@"') == 1  # strict path
-    assert text.count('bash -c \'rcfile=') == 1  # advisory path wraps the guarded child so it exits 0
-    assert text.count('bash "${deploy_script}"') == 2
-    assert '--refresh-only --output "${outcome_dir}/refresh.json"' in text
-    assert '--refresh-only --preflight-only --output "${outcome_dir}/preflight.json"' in text
-    assert text.index("refresh.json") < text.index("preflight.json")
-    assert CONTROLLER_SCRIPT_SHA256 in text and CONTROLLER_WRAPPER_SHA256 in text
-    assert "dev_environment_lease.py acquire" not in text and " acquire " not in text
-    assert "--force" not in text
-    # Passing outcomes are exactly the proven-session ones; every other outcome fails by name.
-    for allowed in ('("noop", "already_fresh")', '("skipped", "weekend")',
-                    '("skipped", "holiday")', '("skipped", "session_not_closed")'):
-        assert allowed in text
-    assert "no_active_taiwan_symbols" not in text.split("ALLOWED = {", 1)[1].split("}", 1)[0]
-    assert "status={status!r} reason={reason!r}" in text
-
-
-def test_market_refresh_failure_is_a_post_switch_failure_handled_by_compensation() -> None:
-    steps = _dev_steps()
-    names = [step.get("name") for step in steps]
-    # The artifact baseline exists before the refresh runs, so compensation is eligible.
-    assert names.index("Capture actual prior artifacts under pinned dev lease") < names.index(MARKET_REFRESH_STEP)
-    assert names.index("Deploy dev VM stack under lease") < names.index(MARKET_REFRESH_STEP)
-    refresh = steps[names.index(MARKET_REFRESH_STEP)]
-    # continue-on-error is not enough for a lease-guarded step; the step itself
-    # exits 0 in advisory mode (see guarded_advisory) and records its result.
-    assert "continue-on-error" not in refresh
-    assert "guarded_advisory" in refresh["run"]
-    # The baseline and lifecycle steps are not `always()` steps: they never run after this failure.
-    for later in ("Ensure governed dev paper baseline under lease",):
-        assert "always()" not in str(steps[names.index(later)].get("if", ""))
-    compensation = next(step for step in steps if step.get("id") == "deploy_compensation")
-    assert "steps.artifact_baseline.outcome == 'success'" in compensation["if"]
-    # Functional checks are advisory: neither market refresh nor the paper
-    # baseline nor the Agora smoke is a compensation trigger any more.
-    assert "steps.market_refresh" not in compensation["if"]
-    assert "steps.functional_gate.outcome == 'failure'" in compensation["if"]
-
-
-def test_market_refresh_skips_for_refresh_bootstrap_and_non_paper_modes() -> None:
-    steps = _dev_steps()
-    condition = steps[_step_index(steps, MARKET_REFRESH_STEP)]["if"]
-    assert "env.PAPER_BOOTSTRAP_REQUESTED == 'true'" in condition
-    assert "env.BOUNDED_SOURCE_REFRESH_ENABLED != 'true'" in condition
-    assert "env.BOOTSTRAP_EMPTY_HOST != 'true'" in condition
-
-    workflow = _workflow()
-    paper_line = next(line for line in workflow.splitlines() if line.strip().startswith("PAPER_BOOTSTRAP_REQUESTED:"))
-    assert "(inputs.component == 'auto' || inputs.component == 'root')" in paper_line
-
-    def evaluate(paper: bool, refresh: bool, bootstrap: bool) -> bool:
-        return paper and not refresh and not bootstrap
-
-    assert evaluate(True, False, False)
-    assert not evaluate(True, True, False)   # run_bounded_source_refresh
-    assert not evaluate(True, False, True)   # empty bootstrap host
-    assert not evaluate(False, False, False)  # modes that do not run the paper baseline
-    # run_bounded_source_refresh input and its profile wiring are unchanged.
-    assert "BOUNDED_SOURCE_REFRESH_ENABLED: ${{ inputs.run_bounded_source_refresh }}" in workflow
-
-
 # --- Whole-stack compensation contract -------------------------------------
 
-def test_whole_stack_scope_is_forwarded_and_only_the_roundtrip_keeps_three_images() -> None:
+def test_whole_stack_scope_is_forwarded_and_no_workflow_step_pins_three_images() -> None:
     workflow, deploy = _workflow(), DEPLOY.read_text(encoding="utf-8")
     # The deploy shell forwards a validated scope and carries it to the remote.
     assert '--scope "${artifact_scope}"' in deploy
     assert "PANTHEON_DEV_ARTIFACT_SCOPE \\" in deploy
     assert "mixed-summary" in deploy
-    # Only the roundtrip baseline restore pins the three-image scope.
-    assert workflow.count("PANTHEON_DEV_ARTIFACT_SCOPE: images") == 1
-    roundtrip = workflow.split("id: roundtrip_baseline_restore", 1)[1].split("- name:", 1)[0]
-    assert "PANTHEON_DEV_ARTIFACT_SCOPE: images" in roundtrip
+    # The roundtrip (the only three-image scope user) was removed: nothing pins it.
+    assert "PANTHEON_DEV_ARTIFACT_SCOPE: images" not in workflow
     for step in ("id: deploy_compensation", "id: compensation"):
         assert "PANTHEON_DEV_ARTIFACT_SCOPE" not in workflow.split(step, 1)[1].split("\n      - name:", 1)[0]
     compensation = workflow.split("id: compensation\n", 1)[1].split("- name:", 1)[0]
@@ -3520,66 +3430,6 @@ def test_prior_images_are_held_before_any_prune_and_compose_containers_survive_i
     assert flow.index("prune_dev_docker_storage_for_build") < flow.index("compose", flow.index("prune_dev_docker_storage_for_build"))
 
 
-def test_compensation_drill_input_defaults_false_and_is_rejected_with_incompatible_modes() -> None:
-    workflow = _workflow()
-    inputs = workflow.split("compensation_drill:\n", 1)[1].split("\n      chain_id:", 1)[0]
-    assert "default: false" in inputs and "type: boolean" in inputs
-    deploy = _job(workflow, "deploy-dev", "isolated-l12-provider-qualification")
-    target = deploy.split("id: target", 1)[1].split("- name:", 1)[0]
-    guard = target.split('case "${COMPENSATION_DRILL}" in', 1)[1].split("echo \"sha=", 1)[0]
-    for term in ("DRILL_ISOLATED", "DRILL_HOSTED_CHAIN", "DRILL_ROUNDTRIP",
-                 "BOOTSTRAP_EMPTY_HOST", 'DEV_AUTH_PROFILE}" != "strict"'):
-        assert term in guard
-    isolated = _job(workflow, "isolated-l12-provider-qualification", "hosted-all12-chain-phase")
-    assert "compensation_drill is rejected together with the isolated gate" in isolated
-    assert "compensation_drill is rejected together with the hosted chain" in workflow.split("  hosted-all12-chain-phase:\n", 1)[1]
-
-
-def test_compensation_drill_refuses_the_served_pair_before_the_lease() -> None:
-    deploy = _job(_workflow(), "deploy-dev", "isolated-l12-provider-qualification")
-    names = re.findall(r"^      - name: (.+)$", deploy, re.M)
-    refuse = "Refuse compensation drill when the pair is already served"
-    assert names.index("Capture exact hosted FE and BFF rollback baseline") < names.index(refuse)
-    assert names.index(refuse) < names.index("Acquire shared dev environment lease")
-    step = deploy.split(f"- name: {refuse}", 1)[1].split("\n      - name:", 1)[0]
-    assert "steps.rollback_baseline.outputs.sha" in step and "steps.rollback_baseline.outputs.frontend_sha" in step
-    assert "steps.target.outputs.sha" in step and "steps.frontend.outputs.sha" in step
-    assert "exit 1" in step and "ssh" not in step.lower()
-
-
-def test_compensation_drill_step_runs_after_candidate_seal_and_before_paper_baseline() -> None:
-    deploy = _job(_workflow(), "deploy-dev", "isolated-l12-provider-qualification")
-    names = re.findall(r"^      - name: (.+)$", deploy, re.M)
-    drill = "Intentional compensation drill failure after candidate stack is up"
-    order = ["Deploy dev VM stack under lease", "Validate retained candidate image seal for evidence upload",
-             "Upload candidate image admission receipt", drill, "Ensure governed dev paper baseline under lease",
-             "Compensate dev deployment failure to exact hosted baseline"]
-    assert [names.index(n) for n in order] == sorted(names.index(n) for n in order)
-    step = deploy.split(f"- name: {drill}", 1)[1].split("\n      - name:", 1)[0]
-    assert "if: ${{ env.COMPENSATION_DRILL == 'true' }}" in step
-    assert "INTENTIONAL COMPENSATION DRILL" in step and "exit 1" in step
-    assert "continue-on-error" not in step and "ssh" not in step.lower()
-
-
-def test_compensation_drill_feeds_the_existing_compensation_step_only() -> None:
-    workflow = _workflow()
-    deploy = _job(workflow, "deploy-dev", "isolated-l12-provider-qualification")
-    comp = deploy.split("id: deploy_compensation", 1)[1].split("- name:", 1)[0]
-    assert "steps.compensation_drill.outcome == 'failure'" in comp
-    assert "steps.deploy.outcome != 'success'" in comp and "steps.agora" not in comp
-    assert "COMPENSATION DRILL" in comp and "compensation-drill.json" in comp
-    assert deploy.count("Compensate dev deployment failure") == 1
-    assert workflow.count("--artifact-${PANTHEON_DEV_ARTIFACT_OPERATION}") == 1
-    assert "id: deploy_compensation_drill" not in workflow
-
-
-def test_compensation_drill_has_its_own_run_name() -> None:
-    head = _workflow().split("\non:\n", 1)[0]
-    assert "format('Dev compensation drill {0} + {1}'" in head
-    assert "inputs.compensation_drill &&" in head
-    assert "format('Dev release {0} + {1}'" in head
-
-
 def test_acceptance_stage_is_advisory_and_lease_scoped():
     """The acceptance job follows coordinate-dev-release, never fails the run, never uses the
     lease guard wrapper (a guarded step cannot be advisory) and takes the lease only for mutating checks."""
@@ -3594,7 +3444,7 @@ def test_acceptance_stage_is_advisory_and_lease_scoped():
     acquire = steps["Acquire qualification lease and start identity-bound heartbeat"]
     assert acquire["if"] == "${{ steps.plan.outputs.mutating == 'true' }}"
     assert "--mode qualification" in acquire["run"]
-    body = workflow.split("  dev-acceptance-stage:\n", 1)[1].split("  isolated-l12-provider-qualification:\n", 1)[0]
+    body = workflow.split("  dev-acceptance-stage:\n", 1)[1]
     assert ".lease-controller/scripts/run_with_dev_environment_lease.sh\"" not in body
     assert "exec \"${controller}/scripts/run_with_dev_environment_lease.sh\"" not in body
     run = steps["Run acceptance checks and probes"]
@@ -3604,3 +3454,321 @@ def test_acceptance_stage_is_advisory_and_lease_scoped():
     # no other job depends on the acceptance verdict: it cannot gate or roll back a deploy
     for name, other in yaml.safe_load(workflow)["jobs"].items():
         assert "dev-acceptance-stage" not in (other.get("needs") or [])
+
+
+# --- Single-source lease controller pin contract (DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209) ---
+
+def _assert_single_source_lease_pin(workflow_text: str, compensate_text: str) -> None:
+    """Contract validator: fails if nonprod-deploy.yml defines the lease pin/hashes more than
+    once, if any Checkout pinned lease controller step or plain-git fetch carries a literal pin,
+    or if compensate_cross_repo_release.sh carries its own literal pin or hash constant."""
+    import yaml
+
+    doc = yaml.safe_load(workflow_text)
+    top_env = doc.get("env") or {}
+    pin = str(top_env.get("DEV_LEASE_CONTROLLER_SHA") or "")
+    cli_hash = str(top_env.get("DEV_LEASE_CLI_SHA256") or "")
+    wrapper_hash = str(top_env.get("DEV_LEASE_WRAPPER_SHA256") or "")
+    assert re.fullmatch(r"[0-9a-f]{40}", pin), f"invalid DEV_LEASE_CONTROLLER_SHA: {pin!r}"
+    assert re.fullmatch(r"[0-9a-f]{64}", cli_hash), f"invalid DEV_LEASE_CLI_SHA256: {cli_hash!r}"
+    assert re.fullmatch(r"[0-9a-f]{64}", wrapper_hash), f"invalid DEV_LEASE_WRAPPER_SHA256: {wrapper_hash!r}"
+
+    # Single definition: each value appears literally once in the entire workflow.
+    assert workflow_text.count(pin) == 1, f"lease controller SHA duplicated in workflow ({workflow_text.count(pin)}x)"
+    assert workflow_text.count(cli_hash) == 1, f"lease CLI hash duplicated in workflow ({workflow_text.count(cli_hash)}x)"
+    assert workflow_text.count(wrapper_hash) == 1, f"lease wrapper hash duplicated in workflow ({workflow_text.count(wrapper_hash)}x)"
+
+    checkout_steps = [
+        (job_name, step)
+        for job_name, job in (doc.get("jobs") or {}).items()
+        for step in (job.get("steps") or [])
+        if isinstance(step, dict) and step.get("name") == "Checkout pinned lease controller"
+    ]
+    assert len(checkout_steps) == 3
+    for job_name, step in checkout_steps:
+        assert (step.get("with") or {}).get("ref") == "${{ env.DEV_LEASE_CONTROLLER_SHA }}", (
+            f"{job_name}: Checkout pinned lease controller must read env.DEV_LEASE_CONTROLLER_SHA"
+        )
+
+    for job_name, job in (doc.get("jobs") or {}).items():
+        for step in job.get("steps") or []:
+            run = str(step.get("run") or "")
+            assert not re.search(r"\bcontroller_sha=[0-9a-f]{40}\b", run), (
+                f"{job_name}/{step.get('name')}: hardcoded controller_sha literal"
+            )
+
+    # Payload script carries no PINNED_LEASE_CONTROLLER_SHA and no literal CLI/wrapper hash constants.
+    assert not re.search(r"(?m)^\s*(?:export\s+)?PINNED_LEASE_CONTROLLER_SHA\s*=", compensate_text), (
+        "compensate_cross_repo_release.sh must not define PINNED_LEASE_CONTROLLER_SHA"
+    )
+    assert not re.search(r"(?m)^\s*(?:export\s+)?LEASE_(?:CLI|WRAPPER)_SHA256\s*=", compensate_text), (
+        "compensate_cross_repo_release.sh must not define LEASE_CLI_SHA256 or LEASE_WRAPPER_SHA256"
+    )
+    assert pin not in compensate_text, "compensate_cross_repo_release.sh must not embed lease controller SHA"
+    assert cli_hash not in compensate_text, "compensate_cross_repo_release.sh must not embed lease CLI hash"
+    assert wrapper_hash not in compensate_text, "compensate_cross_repo_release.sh must not embed lease wrapper hash"
+
+
+def test_nonprod_deploy_single_source_lease_pin_rejects_duplicate_literal_in_step_or_payload() -> None:
+    workflow_text = _workflow()
+    compensate_text = (SCRIPTS / "compensate_cross_repo_release.sh").read_text(encoding="utf-8")
+    _assert_single_source_lease_pin(workflow_text, compensate_text)
+
+    # Negative: a Checkout pinned lease controller step carrying a literal pin fails the contract.
+    mutated_wf = workflow_text.replace(
+        "ref: ${{ env.DEV_LEASE_CONTROLLER_SHA }}",
+        f"ref: {CONTROLLER_SHA}",
+        1,
+    )
+    with pytest.raises(AssertionError):
+        _assert_single_source_lease_pin(mutated_wf, compensate_text)
+
+    # Negative: compensate_cross_repo_release.sh carrying its own literal pin or hash fails.
+    with pytest.raises(AssertionError):
+        _assert_single_source_lease_pin(
+            workflow_text,
+            f'PINNED_LEASE_CONTROLLER_SHA="{CONTROLLER_SHA}"\n' + compensate_text,
+        )
+    with pytest.raises(AssertionError):
+        _assert_single_source_lease_pin(
+            workflow_text,
+            f'LEASE_CLI_SHA256="{CONTROLLER_SCRIPT_SHA256}"\n' + compensate_text,
+        )
+
+
+def test_root_48039381445_reproduction_and_pre_lease_rejection_in_resolve_and_validate_dev_payload(
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    legacy_pin = "a4b0cdca261b714c386341534b07fc43badd1a7e"
+    legacy_payload_sha = "468294c346e43efaa19beb8d00b2954da4873487"
+    bumped_pin = "f" * 40
+
+    # 1. Reproduce Root 48039381445: workflow checks out 09955f592 while legacy payload
+    #    468294c34's compensate_cross_repo_release.sh pins a4b0cdca2 -> exit 75.
+    legacy_script_bytes = subprocess.run(
+        ["git", "show", f"{legacy_payload_sha}:scripts/compensate_cross_repo_release.sh"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    ).stdout
+    if not legacy_script_bytes:
+        legacy_script_bytes = (
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f'PINNED_LEASE_CONTROLLER_SHA="{legacy_pin}"\n'
+            'die() { echo "[cross-repo-release-compensation] ERROR: $*" >&2; exit 75; }\n'
+            '[[ "$(git -C "${PANTHEON_LEASE_CONTROLLER_ROOT}" rev-parse HEAD)" == "${PINNED_LEASE_CONTROLLER_SHA}" ]] '
+            '|| die "lease controller is not the pinned trust root"\n'
+        ).encode("utf-8")
+
+    lease_ctrl = tmp_path / "lease-ctrl"
+    subprocess.run(["git", "init", "-q", str(lease_ctrl)], check=True)
+    for k, v in (("user.name", "t"), ("user.email", "t@t")):
+        subprocess.run(["git", "-C", str(lease_ctrl), "config", k, v], check=True)
+    (lease_ctrl / "f").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(lease_ctrl), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(lease_ctrl), "commit", "-qm", "controller"], check=True)
+    # The fixture commit SHA differs from legacy_pin a4b0cdca2, matching Root 48039381445.
+    assert subprocess.check_output(
+        ["git", "-C", str(lease_ctrl), "rev-parse", "HEAD"], text=True
+    ).strip() != legacy_pin
+
+    legacy_payload_root = tmp_path / "legacy-payload"
+    (legacy_payload_root / "scripts").mkdir(parents=True)
+    legacy_script_path = legacy_payload_root / "scripts" / "compensate_cross_repo_release.sh"
+    legacy_script_path.write_bytes(legacy_script_bytes)
+    legacy_script_path.chmod(0o755)
+
+    repro = subprocess.run(
+        ["bash", str(legacy_script_path)],
+        env={
+            **os.environ,
+            "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "dummy",
+            "PANTHEON_LEASE_CONTROLLER_ROOT": str(lease_ctrl),
+            "PANTHEON_RELEASE_REPO_ROOT": str(legacy_payload_root),
+            "PANTHEON_ROLLBACK_BACKEND_SHA": "a" * 40,
+            "PANTHEON_ROLLBACK_FRONTEND_SHA": "b" * 40,
+            "PANTHEON_FAILED_BACKEND_SHA": legacy_payload_sha,
+            "PANTHEON_FAILED_FRONTEND_SHA": "1" * 40,
+            "PANTHEON_RELEASE_CANDIDATE_ID": "c" * 64,
+            "PANTHEON_ROLLBACK_EVIDENCE_OUT": str(tmp_path / "out.json"),
+            "DEV_BFF_URL": "https://bff.invalid",
+            "DEV_FE_URL": "https://fe.invalid",
+            "REMOTE_USER": "runner",
+            "DEV_VM": "vm",
+            "DEV_ZONE": "zone",
+            "GCP_DEPLOY_PROJECT_ID": "proj",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_REPOSITORY": "ajoe734/pantheon",
+            "GITHUB_RUN_ID": "48039381445",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SERVER_URL": "https://github.com",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert repro.returncode == 75
+    assert "lease controller is not the pinned trust root" in repro.stderr
+
+    # 2. Verify Resolve and validate dev payload runs before Acquire shared dev environment lease,
+    #    build, and switch, and refuses the Root 48039381445 legacy payload naming both commits.
+    doc = yaml.safe_load(_workflow())
+    dev_steps = doc["jobs"]["deploy-dev"]["steps"]
+    names = [s.get("name") for s in dev_steps]
+    assert names.index("Resolve and validate dev payload") < names.index("Acquire shared dev environment lease")
+    assert names.index("Acquire shared dev environment lease") < names.index("Deploy dev VM stack under lease")
+
+    target_step = next(s for s in dev_steps if s.get("id") == "target")
+    run_body = target_step["run"]
+    start = run_body.index('python3 - "${sha}" "${DEV_LEASE_CONTROLLER_SHA}" scripts/compensate_cross_repo_release.sh')
+    end = run_body.index("\nPY\n", start) + len("\nPY\n")
+    precheck_snippet = run_body[start:end]
+
+    def run_precheck(cwd: Path, payload_sha: str, workflow_pin: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", precheck_snippet],
+            cwd=cwd,
+            env={**os.environ, "sha": payload_sha, "DEV_LEASE_CONTROLLER_SHA": workflow_pin},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    # Root 48039381445 pair is refused before the lease and names both commits.
+    refused = run_precheck(legacy_payload_root, legacy_payload_sha, CONTROLLER_SHA)
+    assert refused.returncode != 0
+    assert legacy_pin in refused.stderr
+    assert CONTROLLER_SHA in refused.stderr
+    assert legacy_payload_sha in refused.stderr
+
+    # Matching legacy payload passes.
+    assert run_precheck(legacy_payload_root, legacy_payload_sha, legacy_pin).returncode == 0
+
+    # Modern payload (no PINNED_LEASE_CONTROLLER_SHA) passes both under current pin and a bumped pin.
+    assert run_precheck(ROOT, "d" * 40, CONTROLLER_SHA).returncode == 0
+    assert run_precheck(ROOT, "d" * 40, bumped_pin).returncode == 0
+
+    # Malformed legacy pin fails closed.
+    bad_root = tmp_path / "bad-payload"
+    (bad_root / "scripts").mkdir(parents=True)
+    (bad_root / "scripts" / "compensate_cross_repo_release.sh").write_text(
+        '#!/usr/bin/env bash\nPINNED_LEASE_CONTROLLER_SHA="not-a-sha"\n',
+        encoding="utf-8",
+    )
+    bad = run_precheck(bad_root, "e" * 40, CONTROLLER_SHA)
+    assert bad.returncode != 0
+    assert CONTROLLER_SHA in bad.stderr
+
+
+def test_compensate_script_verifies_workflow_supplied_pin_and_hashes_and_seals_after_pin_bump(
+    tmp_path: Path,
+) -> None:
+    """A payload without its own pin seals cleanly under a bumped workflow lease controller pin,
+    while missing, malformed, or wrong workflow-supplied pin/hashes fail closed with exit 75."""
+    # Build a synthetic bumped lease controller commit distinct from CONTROLLER_SHA.
+    bumped_ctrl = tmp_path / "bumped-lease-controller"
+    (bumped_ctrl / "scripts").mkdir(parents=True)
+    cli_path = bumped_ctrl / "scripts" / "dev_environment_lease.py"
+    wrapper_path = bumped_ctrl / "scripts" / "run_with_dev_environment_lease.sh"
+    cli_path.write_text("# bumped lease cli fixture\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    wrapper_path.write_text("#!/usr/bin/env bash\nexec \"$@\"\n", encoding="utf-8")
+    wrapper_path.chmod(0o755)
+    subprocess.run(["git", "init", "-q", str(bumped_ctrl)], check=True)
+    for k, v in (("user.name", "t"), ("user.email", "t@t")):
+        subprocess.run(["git", "-C", str(bumped_ctrl), "config", k, v], check=True)
+    subprocess.run(["git", "-C", str(bumped_ctrl), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(bumped_ctrl), "commit", "-qm", "bumped lease controller"], check=True)
+    bumped_sha = subprocess.check_output(
+        ["git", "-C", str(bumped_ctrl), "rev-parse", "HEAD"], text=True
+    ).strip()
+    assert bumped_sha != CONTROLLER_SHA
+    bumped_cli_hash = hashlib.sha256(cli_path.read_bytes()).hexdigest()
+    bumped_wrapper_hash = hashlib.sha256(wrapper_path.read_bytes()).hexdigest()
+
+    # Minimal release root whose prepare helper exits 99 right after the trust-root check,
+    # proving the trust-root check itself passed (or failed with 75 before reaching prepare).
+    release_root = tmp_path / "release-root"
+    (release_root / "scripts").mkdir(parents=True)
+    (release_root / "scripts" / "deploy_nonprod_vm.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (release_root / "scripts" / "deploy_nonprod_vm.sh").chmod(0o755)
+    (release_root / "scripts" / "dev_artifact_compensation_evidence.py").write_text(
+        "import sys\nprint('REACHED_PREPARE_AFTER_TRUST_ROOT_CHECK')\nsys.exit(99)\n",
+        encoding="utf-8",
+    )
+
+    base_env = {
+        **os.environ,
+        "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "dummy",
+        "PANTHEON_LEASE_CONTROLLER_ROOT": str(bumped_ctrl),
+        "PANTHEON_LEASE_CONTROLLER_SHA": bumped_sha,
+        "PANTHEON_LEASE_CLI_SHA256": bumped_cli_hash,
+        "PANTHEON_LEASE_WRAPPER_SHA256": bumped_wrapper_hash,
+        "PANTHEON_RELEASE_REPO_ROOT": str(release_root),
+        "PANTHEON_ROLLBACK_BACKEND_SHA": "a" * 40,
+        "PANTHEON_ROLLBACK_FRONTEND_SHA": "b" * 40,
+        "PANTHEON_FAILED_BACKEND_SHA": "c" * 40,
+        "PANTHEON_FAILED_FRONTEND_SHA": "d" * 40,
+        "PANTHEON_RELEASE_CANDIDATE_ID": "e" * 64,
+        "PANTHEON_ROLLBACK_EVIDENCE_OUT": str(tmp_path / "out.json"),
+        "PANTHEON_DEV_ARTIFACT_OPERATION": "verify",
+        "PANTHEON_DEV_ARTIFACT_TARGET": "final",
+        "DEV_BFF_URL": "https://bff.invalid",
+        "DEV_FE_URL": "https://fe.invalid",
+        "REMOTE_USER": "runner",
+        "DEV_VM": "vm",
+        "DEV_ZONE": "zone",
+        "GCP_DEPLOY_PROJECT_ID": "proj",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_REPOSITORY": "ajoe734/pantheon",
+        "GITHUB_RUN_ID": "12345",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_SERVER_URL": "https://github.com",
+    }
+
+    def run_comp(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SCRIPTS / "compensate_cross_repo_release.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    # Positive: after a pin bump, the single-source script verifies the workflow-supplied pin
+    # and both hashes, logs the check, and reaches prepare without exit 75.
+    ok = run_comp(base_env)
+    assert ok.returncode == 99, ok.stderr
+    assert f"verified workflow-supplied lease controller trust root {bumped_sha}" in ok.stdout
+    assert "REACHED_PREPARE_AFTER_TRUST_ROOT_CHECK" in ok.stdout
+
+    # Negative: missing any of the three workflow-supplied vars fails closed with exit 75.
+    for key in ("PANTHEON_LEASE_CONTROLLER_SHA", "PANTHEON_LEASE_CLI_SHA256", "PANTHEON_LEASE_WRAPPER_SHA256"):
+        missing_env = {k: v for k, v in base_env.items() if k != key}
+        res = run_comp(missing_env)
+        assert res.returncode == 75, (key, res.returncode, res.stderr)
+        assert f"{key} is required" in res.stderr
+
+    # Negative: malformed format fails closed with exit 75.
+    for key, bad_val in (
+        ("PANTHEON_LEASE_CONTROLLER_SHA", "not-a-sha"),
+        ("PANTHEON_LEASE_CLI_SHA256", "not-a-digest"),
+        ("PANTHEON_LEASE_WRAPPER_SHA256", "not-a-digest"),
+    ):
+        res = run_comp({**base_env, key: bad_val})
+        assert res.returncode == 75, (key, res.returncode, res.stderr)
+
+    # Negative: wrong HEAD pin or wrong CLI/wrapper hash fails closed with exit 75.
+    wrong_head = run_comp({**base_env, "PANTHEON_LEASE_CONTROLLER_SHA": "0" * 40})
+    assert wrong_head.returncode == 75
+    assert "lease controller is not the pinned trust root" in wrong_head.stderr
+    assert bumped_sha in wrong_head.stderr and ("0" * 40) in wrong_head.stderr
+
+    wrong_cli = run_comp({**base_env, "PANTHEON_LEASE_CLI_SHA256": "0" * 64})
+    assert wrong_cli.returncode == 75
+    assert "file hashes do not match" in wrong_cli.stderr
+
+    wrong_wrapper = run_comp({**base_env, "PANTHEON_LEASE_WRAPPER_SHA256": "0" * 64})
+    assert wrong_wrapper.returncode == 75
+    assert "file hashes do not match" in wrong_wrapper.stderr

@@ -40,3 +40,71 @@ jobs:
             persona-day.json
             pool-risk-snapshot-day.json
           retention-days: 30
+
+  # State probes (acceptance/state_probes.json): probes whose answer waits for the daily cycle, a daily
+  # ledger, a natural event or an operator decision. Same stage, state mode, against the pair hosted serves.
+  # Advisory and read-only: never gates or rolls back a deploy; the verdict artifact is the evidence.
+  state-probes:
+    name: State probes against the served pair
+    runs-on: ubuntu-latest
+    environment: dev
+    timeout-minutes: 60
+    env:
+      DEV_DEPLOY_SSH_HOST: ${{ vars.DEV_DEPLOY_SSH_HOST }}
+      DEV_DEPLOY_SSH_USER: ${{ vars.NONPROD_REMOTE_USER }}
+      DEV_BFF_URL: ${{ vars.DEV_BFF_URL || 'https://api.dev.mvl-cap.tw' }}
+      DEV_FE_URL: ${{ vars.DEV_FE_URL || 'https://app.dev.mvl-cap.tw' }}
+      STATE_VERDICT_FILE: ${{ github.workspace }}/acceptance-state-verdict.json
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare pinned direct SSH transport
+        id: ssh
+        continue-on-error: true
+        env:
+          DEV_DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEV_DEPLOY_SSH_PRIVATE_KEY }}
+          DEV_DEPLOY_SSH_KNOWN_HOSTS: ${{ vars.DEV_DEPLOY_SSH_KNOWN_HOSTS }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          scripts/dev_vm_ssh.sh prepare "${credentials_dir}" >/dev/null
+      - name: Prepare fixed trusted command path
+        id: runtime
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          trusted_bin="${RUNNER_TEMP}/pantheon-trusted-bin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          install -d -m 0700 "${trusted_bin}"
+          for command_name in ssh scp ssh-keygen; do
+            command_path="$(command -v "${command_name}")"
+            [[ -x "${command_path}" && ! -L "${command_path}" ]]
+            ln -s "${command_path}" "${trusted_bin}/${command_name}"
+          done
+          echo "safe_path=${trusted_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> "${GITHUB_OUTPUT}"
+      - name: Run state probes (read-only; viewer identity)
+        id: state
+        continue-on-error: true
+        env:
+          PATH: ${{ steps.runtime.outputs.safe_path }}
+          ACCEPTANCE_VIEWER_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID || 'pantheon-dev-viewer-v1' }}
+          ACCEPTANCE_VIEWER_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}
+        shell: /bin/bash --noprofile --norc -uo pipefail {0}
+        run: |
+          credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export DEV_DEPLOY_SSH_KEY_FILE="${credentials_dir}/deploy_key"
+          export DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE="${credentials_dir}/known_hosts"
+          # Advisory: the stage exits 0 on every outcome; the verdict file carries the result.
+          python3 scripts/dev_acceptance_stage.py state \
+            --fe-url "${DEV_FE_URL}" --bff-url "${DEV_BFF_URL}" --verdict-out "${STATE_VERDICT_FILE}" || true
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-state-verdict-${{ github.run_id }}-${{ github.run_attempt }}
+          path: acceptance-state-verdict.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove SSH credentials and trusted command path
+        if: always()
+        shell: /bin/bash --noprofile --norc -uo pipefail {0}
+        run: |
+          rm -rf "${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+                 "${RUNNER_TEMP}/pantheon-trusted-bin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

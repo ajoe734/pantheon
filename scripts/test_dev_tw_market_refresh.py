@@ -45,7 +45,7 @@ def test_workflow_triggers():
     cron_exprs = [item.get("cron") for item in schedule if isinstance(item, dict)]
     assert "0 7 * * 1-5" in cron_exprs, f"Expected cron '0 7 * * 1-5', got: {cron_exprs}"
 
-    # workflow_dispatch trigger with force boolean input
+    # workflow_dispatch trigger with force and broker_window boolean inputs
     wf_dispatch = on.get("workflow_dispatch")
     assert wf_dispatch is not None, "Missing workflow_dispatch trigger"
     inputs = wf_dispatch.get("inputs") or {}
@@ -53,29 +53,72 @@ def test_workflow_triggers():
     force_input = inputs["force"]
     assert force_input.get("type") == "boolean", f"force input must be boolean, got {force_input}"
     assert force_input.get("default") is False, f"force default must be false, got {force_input}"
+    assert "broker_window" in inputs, "workflow_dispatch must declare 'broker_window' input"
+    bw_input = inputs["broker_window"]
+    assert bw_input.get("type") == "boolean", f"broker_window input must be boolean, got {bw_input}"
+    assert bw_input.get("default") is False, f"broker_window default must be false, got {bw_input}"
+
+
+def _eval_gha_expr(expr: str, *, event_name: str, schedule: str | None, broker_window: bool = False, refresh_slot: str | None = None, broker_preflight_complete: str = "false", broker_window_open: str = "true") -> Any:
+    """Evaluate a restricted GitHub Actions expression using Python boolean/short-circuit rules."""
+    raw = str(expr).strip()
+    if raw.startswith("${{") and raw.endswith("}}"):
+        raw = raw[3:-2].strip()
+    env_map = {"REFRESH_SLOT": refresh_slot if refresh_slot is not None else ""}
+    github_map = {"event_name": event_name, "event": {"schedule": schedule}}
+    inputs_map = {"broker_window": broker_window}
+    steps_map = {
+        "broker_preflight": {"outputs": {"complete": broker_preflight_complete}},
+        "plan": {"outputs": {"broker_window_open": broker_window_open}},
+    }
+
+    class _AttrDict(dict):
+        def __getattr__(self, item: str) -> Any:
+            val = self.get(item)
+            return _AttrDict(val) if isinstance(val, dict) else val
+
+    py_expr = raw.replace("&&", " and ").replace("||", " or ")
+    return eval(
+        py_expr,
+        {"__builtins__": {}},
+        {
+            "github": _AttrDict(github_map),
+            "inputs": _AttrDict(inputs_map),
+            "env": _AttrDict(env_map),
+            "steps": _AttrDict(steps_map),
+        },
+    )
 
 
 def test_finmind_refresh_skipped_before_broker_publication_crons():
     data = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-    steps = data["jobs"]["refresh"]["steps"]
+    job = data["jobs"]["refresh"]
+    slot_expr = str(job["env"]["REFRESH_SLOT"])
+    steps = job["steps"]
     fm = next(s for s in steps if s.get("id") == "finmind_refresh")
     cond = str(fm.get("if") or "")
 
-    def runs(schedule, broker_window_open="true"):
-        expr = cond.removeprefix("${{").removesuffix("}}").strip()
-        expr = expr.replace("steps.broker_preflight.outputs.complete", "'false'")
-        expr = expr.replace("steps.plan.outputs.broker_window_open", repr(broker_window_open))
-        expr = expr.replace("github.event.schedule", repr(schedule))
-        expr = expr.replace("github.event_name", repr("workflow_dispatch" if schedule in (None, "") else "schedule"))
-        return eval(expr.replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
+    def runs(schedule, broker_window_open="true", *, broker_window=False):
+        event_name = "workflow_dispatch" if schedule in (None, "") else "schedule"
+        slot = _eval_gha_expr(slot_expr, event_name=event_name, schedule=schedule, broker_window=broker_window)
+        return bool(
+            _eval_gha_expr(
+                cond,
+                event_name=event_name,
+                schedule=schedule,
+                broker_window=broker_window,
+                refresh_slot=slot,
+                broker_window_open=broker_window_open,
+            )
+        )
 
     for schedule in ("0 7 * * 1-5", "0 8 * * 1-5", "30 10 * * 1-5", "30 12 * * 1-5"):
         assert not runs(schedule, "true")
         assert not runs(schedule, "false")
-    assert runs("30 11,13 * * 1-5", "true")
-    assert not runs("30 11,13 * * 1-5", "false")
-    assert runs("", "true")  # workflow_dispatch keeps the original short profile when window allows
-    assert not runs("", "false")  # suppressed in quiet/market windows without blocking normal refresh
+    assert runs("", "true", broker_window=True)
+    assert not runs("", "false", broker_window=True)
+    assert runs("", "true", broker_window=False)  # ordinary dispatch keeps the short profile when window allows
+    assert not runs("", "false", broker_window=False)  # suppressed in quiet/market windows without blocking normal refresh
 
 
 def test_workflow_strict_absence_of_hardcoded_ips_and_fallbacks():
@@ -154,9 +197,9 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/source-ingest/snapshots/latest"):
             import urllib.parse
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            sym = (qs.get("symbol") or [""])[0]
-            snapshots = state.get("snapshots") or {}
-            snap = snapshots.get(sym)
+            sym = (qs.get("symbol") or [""])[0].strip()
+            snapshots = state.get("snapshots") or state.get("latest_snapshots") or {}
+            snap = snapshots.get(sym) if sym in snapshots else snapshots.get(sym.upper())
             if snap is not None:
                 body = json.dumps(snap).encode("utf-8")
                 self.send_response(200)
@@ -305,6 +348,20 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
                 },
                 "selected_entry_ids": replayed_entries[:1] if replayed_entries else [],
                 "correlated_resolutions": correlated_resolutions,
+            }).encode("utf-8"))
+        elif self.path == "/api/source-ingest/persona-source-provisioning/reconcile":
+            content_len = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(content_len).decode("utf-8")) if content_len > 0 else {}
+            state_file = getattr(self.server, "state_file", None)
+            if state_file and state_file.exists():
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                state.setdefault("reconcile_requests", []).append(body)
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "summary": {"conflicts": 0, "unsupported": 0, "skipped": 0, "mutated": 1, "satisfied": 0},
             }).encode("utf-8"))
         elif self.path == "/api/source-ingest/connectors":
             content_len = int(self.headers.get("Content-Length", 0))
@@ -679,6 +736,20 @@ elif args[0] == "exec":
         state["written_desired_state_cid"] = target_cid
         state_file.write_text(json.dumps(state))
         sys.exit(0)
+    if cmd_args[:2] == ["python3", "-"] and state.get("monitored_snapshot_path"):
+        import subprocess as _sp
+        script_src = sys.stdin.read()
+        if "load_monitored_close_snapshots" in script_src:
+            state["monitored_close_exec_count"] = int(state.get("monitored_close_exec_count") or 0) + 1
+            state_file.write_text(json.dumps(state))
+            env = dict(os.environ)
+            env["SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH"] = str(state["monitored_snapshot_path"])
+            if state.get("monitored_snapshot_store_mode"):
+                env["SOURCE_INGEST_MARKET_SNAPSHOT_STORE_MODE"] = str(state["monitored_snapshot_store_mode"])
+            proc = _sp.run([sys.executable, "-"], input=script_src, text=True, capture_output=True, env=env)
+            sys.stdout.write(proc.stdout)
+            sys.stderr.write(proc.stderr)
+            sys.exit(proc.returncode)
     sys.exit(0)
 
 elif args[0] == "logs":
@@ -2574,9 +2645,9 @@ def test_workflow_dispatches_taifex_ssf_contracts_after_twse_with_separate_conne
     taifex_idx, taifex_step = by_id["taifex_refresh"]
     assert twse_idx < taifex_idx, "Official market refresh must run first to deliver opens before the guard"
     twse_if = twse_step.get("if") or ""
-    # Only the post-publication FinMind polling crons may skip TWSE; never a prior-step outcome.
+    # Only the post-publication FinMind polling crons or dedicated broker window may skip TWSE; never a prior-step outcome.
     assert "steps." not in twse_if and "failure()" not in twse_if, "TWSE market refresh must never be prevented by a TAIFEX failure"
-    assert not twse_if or "github.event.schedule" in twse_if
+    assert not twse_if or "env.REFRESH_SLOT" in twse_if
 
     assert twse_step["env"]["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-twse-tpex-official-market"
     assert twse_step["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "tw_price_daily"
@@ -4114,32 +4185,46 @@ def test_broker_progress_summary_fails_only_when_overdue(tmp_path, hours, status
 
 
 def test_broker_only_resume_schedules_match_workflow_and_preserve_other_profile_budgets():
-    from scripts.tw_refresh_outcome_summary import BROKER_RESUME_SCHEDULES, plan_run
-    workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
-    steps = workflow["jobs"]["refresh"]["steps"]
+    from scripts.tw_refresh_outcome_summary import BROKER_RESUME_SCHEDULES, BROKER_WINDOW_SLOT, plan_run
+    workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(workflow_text)
+    job = workflow["jobs"]["refresh"]
+    steps = job["steps"]
     schedules = {s["cron"] for s in (workflow.get("on") or workflow[True])["schedule"]}
-    allowed_now = datetime(2026, 12, 1, 11, 30, tzinfo=timezone.utc)
-    for cron in BROKER_RESUME_SCHEDULES:
-        assert cron in schedules
-        plan = plan_run(cron, True, now=allowed_now)
+    # AC 4: broker cron 30 11,13 * * 1-5 is removed; the other four crons are unchanged.
+    assert "30 11,13 * * 1-5" not in schedules
+    assert schedules == {"0 7 * * 1-5", "0 8 * * 1-5", "30 10 * * 1-5", "30 12 * * 1-5"}
+    # AC 2: github.event.schedule is read in exactly one place (jobs.refresh.env.REFRESH_SLOT);
+    # every step branch reads env.REFRESH_SLOT so no branch is missed.
+    assert workflow_text.count("github.event.schedule") == 1
+    assert "github.event.schedule" in str(job["env"]["REFRESH_SLOT"])
+    assert "inputs.broker_window" in str(job["env"]["REFRESH_SLOT"])
+
+    allowed_now = datetime(2026, 12, 8, 11, 30, tzinfo=timezone.utc)
+    assert BROKER_RESUME_SCHEDULES == frozenset({BROKER_WINDOW_SLOT})
+    for slot in BROKER_RESUME_SCHEDULES:
+        plan = plan_run(slot, True, now=allowed_now)
         assert plan["profiles"] == ["tw-finmind-broker-daily-report"]
         assert plan["broker_window_open"] is True
         assert plan["max_records"] == 500
         for step in steps:
             if step.get("id") in {"refresh", "taifex_refresh", "chip_refresh", "finmind_fundamentals_refresh"}:
-                assert f"github.event.schedule != '{cron}'" in step["if"]
+                assert f"env.REFRESH_SLOT != '{slot}'" in step["if"]
+                assert "github.event.schedule" not in step["if"]
     fm = next(s for s in steps if s.get("id") == "finmind_refresh")
-    assert "48 || 15" in fm["timeout-minutes"]
-    assert "2820 || 900" in fm["env"]["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"]
-    assert "2400 || 480" in fm["env"]["BROKER_WHOLE_MARKET_MAX_WALL_SECONDS"]
+    assert "env.REFRESH_SLOT == 'broker_window' && 48 || 15" in fm["timeout-minutes"]
+    assert "env.REFRESH_SLOT == 'broker_window' && 2820 || 900" in fm["env"]["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"]
+    assert "env.REFRESH_SLOT == 'broker_window' && 2820 || 840" in fm["env"]["DEV_DEPLOY_DEADLINE_SECONDS"]
+    assert "env.REFRESH_SLOT == 'broker_window' && 300 || 600" in fm["env"]["SOURCE_INGEST_BOUNDED_READY_SECONDS"]
+    assert "env.REFRESH_SLOT == 'broker_window' && 2400 || 480" in fm["env"]["BROKER_WHOLE_MARKET_MAX_WALL_SECONDS"]
+    assert fm["env"]["SCHEDULE"] == "${{ env.REFRESH_SLOT }}"
     assert "steps.plan.outputs.broker_window_open == 'true'" in fm["if"]
+    assert "env.REFRESH_SLOT == 'broker_window'" in fm["if"]
     assert "--broker-step-window" in fm["run"]
-    assert len(BROKER_RESUME_SCHEDULES) == 1
-    assert schedules == {"0 7 * * 1-5", "0 8 * * 1-5", "30 10 * * 1-5", "30 12 * * 1-5", "30 11,13 * * 1-5"}
     for cron in ("30 10 * * 1-5", "30 12 * * 1-5"):
         assert "tw-finmind-broker-daily-report" not in plan_run(cron, True, now=allowed_now)["profiles"]
-    assert "github.event.schedule == '30 11,13 * * 1-5'" in fm["if"]
     acquire = next(s for s in steps if s.get("id") == "lease")
+    assert acquire["env"]["SCHEDULE"] == "${{ env.REFRESH_SLOT }}"
     assert acquire["run"].index("--broker-lease-window") < acquire["run"].index("--ttl-seconds")
     assert workflow["jobs"]["refresh"]["timeout-minutes"] == 150
 
@@ -4149,9 +4234,9 @@ def test_delayed_broker_run_refuses_lease_before_quiet_window(monkeypatch, capsy
     class Delayed(datetime):
         @classmethod
         def now(cls, tz=None):
-            return cls(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+            return cls(2026, 12, 8, 0, 43, tzinfo=timezone.utc)
     monkeypatch.setattr(summary, "datetime", Delayed)
-    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 75
+    assert summary.main(["--broker-lease-window", summary.BROKER_WINDOW_SLOT]) == 75
     assert "not acquired" in capsys.readouterr().out
 
 
@@ -4164,7 +4249,7 @@ def test_dedicated_broker_lease_admission_reserves_3900_seconds(monkeypatch, sta
         def now(cls, tz=None):
             return datetime.fromisoformat(stamp)
     monkeypatch.setattr(summary, "datetime", Delayed)
-    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == (0 if allowed else 75)
+    assert summary.main(["--broker-lease-window", summary.BROKER_WINDOW_SLOT]) == (0 if allowed else 75)
 
 
 def test_completed_broker_preflight_skips_lease_and_runtime(tmp_path):
@@ -4172,6 +4257,7 @@ def test_completed_broker_preflight_skips_lease_and_runtime(tmp_path):
     workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
     steps = workflow["jobs"]["refresh"]["steps"]
     preflight = next(s for s in steps if s.get("id") == "broker_preflight")
+    assert preflight["if"] == "${{ env.REFRESH_SLOT == 'broker_window' }}"
     assert steps.index(preflight) < next(i for i,s in enumerate(steps) if s.get("id") == "lease")
     for step_id in ("lease", "finmind_refresh"):
         assert "steps.broker_preflight.outputs.complete != 'true'" in next(s for s in steps if s.get("id") == step_id)["if"]
@@ -4210,8 +4296,8 @@ def test_workflow_dispatch_at_taipei_0730_and_0830_admits_normal_lease_and_suppr
 
     # Empty schedule (workflow_dispatch) must NOT be blocked at pre-lease; normal refresh stays eligible.
     assert summary.main(["--broker-lease-window", ""]) == 0
-    # Dedicated broker cron at the same protected time still refuses lease acquisition before acquire.
-    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 75
+    # Dedicated broker window at the same protected time still refuses lease acquisition before acquire.
+    assert summary.main(["--broker-lease-window", summary.BROKER_WINDOW_SLOT]) == 75
     assert "Broker collection lease not acquired" in capsys.readouterr().out
 
     # Planner suppresses the broker leg while preserving ordinary market, TAIFEX, chip, and fundamentals.
@@ -4239,15 +4325,16 @@ def test_workflow_dispatch_at_taipei_0730_and_0830_admits_normal_lease_and_suppr
 @pytest.mark.parametrize(
     ("stamp", "schedule", "expected_lease_rc", "expected_broker_open"),
     [
-        # Dedicated broker crons at permitted windows (11:30Z, 13:30Z, 22:19:59Z) keep full 3900s admission.
-        ("2026-12-01T11:30:00+00:00", "30 11,13 * * 1-5", 0, True),
-        ("2026-12-01T13:30:00+00:00", "30 11,13 * * 1-5", 0, True),
-        ("2026-12-01T22:19:59+00:00", "30 11,13 * * 1-5", 0, True),
-        # Dedicated broker cron too late / protected refuses lease before acquire (exit 75).
-        ("2026-12-01T22:20:00+00:00", "30 11,13 * * 1-5", 75, True),  # 22:20Z fails 3900s lease, still >600s before 23:25Z
-        ("2026-12-01T23:15:00+00:00", "30 11,13 * * 1-5", 75, False),
-        ("2026-12-02T01:00:00+00:00", "30 11,13 * * 1-5", 75, False),
-        # Manual workflow_dispatch allows bounded short broker leg when 1500s (900s step + 600s restore) fits.
+        # Dedicated broker window at permitted times (11:30Z, 13:30Z, 22:19:59Z) keeps full 3900s admission.
+        ("2026-12-01T11:30:00+00:00", "broker_window", 0, True),
+        ("2026-12-01T13:30:00+00:00", "broker_window", 0, True),
+        ("2026-12-01T22:19:59+00:00", "broker_window", 0, True),
+        # Dedicated broker window too late / protected refuses lease before acquire (exit 75).
+        ("2026-12-01T22:20:00+00:00", "broker_window", 75, True),  # 22:20Z fails 3900s lease, still >600s before 23:25Z
+        ("2026-12-01T23:15:00+00:00", "broker_window", 75, False),
+        ("2026-12-08T00:43:00+00:00", "broker_window", 75, False),  # 2026-12-08 late run inside quiet/market window
+        ("2026-12-02T01:00:00+00:00", "broker_window", 75, False),
+        # Ordinary workflow_dispatch allows bounded short broker leg when 1500s (900s step + 600s restore) fits.
         ("2026-12-01T11:30:00+00:00", "", 0, True),
         ("2026-12-01T22:59:59+00:00", "", 0, True),
         ("2026-12-01T23:00:00+00:00", "", 0, False),  # 23:00Z + 1500s crosses 23:25Z quiet window
@@ -4288,7 +4375,7 @@ def test_broker_lease_and_step_window_boundaries_across_schedules(
     "env_value",
     [
         "2026-12-01T11:30:00Z",      # stale/allowed timestamp must not bypass protected actual time
-        "2026-12-01T13:30:00+00:00", # second dedicated cron timestamp must not bypass protected actual time
+        "2026-12-01T13:30:00+00:00", # second dedicated slot timestamp must not bypass protected actual time
         "2026-12-01T11:30:00",       # naive timestamp must not raise or alter admission
         "not-a-timestamp",           # malformed value must not raise or alter admission
     ],
@@ -4304,9 +4391,9 @@ def test_production_broker_window_ignores_pantheon_refresh_now_env(monkeypatch, 
     monkeypatch.setattr(summary, "datetime", FixedProtected)
     monkeypatch.setenv("PANTHEON_REFRESH_NOW", env_value)
 
-    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 75
+    assert summary.main(["--broker-lease-window", summary.BROKER_WINDOW_SLOT]) == 75
     assert summary.main(["--broker-lease-window", ""]) == 0
-    assert summary.main(["--broker-step-window", "30 11,13 * * 1-5"]) == 75
+    assert summary.main(["--broker-step-window", summary.BROKER_WINDOW_SLOT]) == 75
     assert summary.main(["--broker-step-window", ""]) == 75
     plan = summary.plan_run("", True)
     assert plan["broker_window_open"] is False
@@ -4319,19 +4406,21 @@ def test_production_broker_window_ignores_pantheon_refresh_now_env(monkeypatch, 
 
     monkeypatch.setattr(summary, "datetime", FixedAllowed)
     monkeypatch.setenv("PANTHEON_REFRESH_NOW", "2026-12-01T23:30:35Z" if "11:30" in env_value else env_value)
-    assert summary.main(["--broker-lease-window", "30 11,13 * * 1-5"]) == 0
+    assert summary.main(["--broker-lease-window", summary.BROKER_WINDOW_SLOT]) == 0
     assert summary.main(["--broker-step-window", ""]) == 0
     assert summary.plan_run("", True)["broker_window_open"] is True
 
 
-# TW-REFRESH-DISPATCH-BROKER-WINDOW-SKIPS-BROKER-ONLY-20261202: exact timer slots (23:30Z, 00:25Z, 10:50Z)
-# and job-summary reason surfacing for closed broker windows.
+# TW-REFRESH-DISPATCH-BROKER-WINDOW-SKIPS-BROKER-ONLY-20261202 & TW-REFRESH-BROKER-WINDOW-DEV-HOST-DISPATCH-20261208:
+# Exact dev-host timer slots (06:40Z, 07:40Z, 10:50Z, 23:30Z, 00:25Z) and job-summary reason surfacing.
 @pytest.mark.parametrize(
     ("stamp", "broker_open"),
     [
-        ("2026-12-01T23:30:00+00:00", False),
-        ("2026-12-02T00:25:00+00:00", False),
-        ("2026-12-02T10:50:00+00:00", True),
+        ("2026-12-08T06:40:00+00:00", True),
+        ("2026-12-08T07:40:00+00:00", True),
+        ("2026-12-08T10:50:00+00:00", True),
+        ("2026-12-07T23:30:00+00:00", False),
+        ("2026-12-08T00:25:00+00:00", False),
     ],
 )
 def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch, capsys, stamp, broker_open):
@@ -4343,7 +4432,9 @@ def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch
             return datetime.fromisoformat(stamp)
 
     monkeypatch.setattr(summary, "datetime", Clock)
-    assert summary.main(["--broker-lease-window", ""]) == 0
+    assert summary.main(["--broker-lease-window", "", "--print-wait-seconds"]) == 0
+    lease_out = capsys.readouterr().out
+    assert "wait_seconds=0\n" in lease_out and "poll_seconds=5\n" in lease_out
     step_rc = summary.main(["--broker-step-window", ""])
     assert step_rc == (0 if broker_open else 75)
     out = capsys.readouterr().out
@@ -4352,8 +4443,277 @@ def test_dispatch_timer_slots_never_block_lease_and_gate_broker_only(monkeypatch
     plan = summary.plan_run("", True)
     assert plan["broker_window_open"] is broker_open
     assert ("tw-finmind-broker-daily-report" in plan["profiles"]) is broker_open
+    assert len(plan["profiles"]) == (12 if broker_open else 11)
     assert "tw-twse-tpex-official-market" in plan["profiles"]
     assert "tw-taifex-futures-options-chip" in plan["profiles"]
+
+
+@pytest.mark.parametrize(
+    ("stamp", "schedule", "expected"),
+    [
+        ("2026-12-08T11:30:00+00:00", "broker_window", (3600, 60)),
+        ("2026-12-08T13:30:00+00:00", "broker_window", (3600, 60)),
+        ("2026-12-04T19:52:00+00:00", "broker_window", (3600, 60)),
+        ("2026-12-08T22:00:00+00:00", "broker_window", (1139, 60)),
+        ("2026-12-08T22:10:00+00:00", "broker_window", (539, 60)),
+        ("2026-12-08T22:19:00+00:00", "broker_window", (0, 60)),
+        ("2026-12-08T22:19:59+00:00", "broker_window", (0, 60)),
+        ("2026-12-08T22:20:00+00:00", "broker_window", None),
+        ("2026-12-08T00:43:00+00:00", "broker_window", None),
+        ("2026-12-08T11:30:00+00:00", "", (0, 5)),
+        ("2026-12-08T06:40:00+00:00", "", (0, 5)),
+        ("2026-12-08T00:25:00+00:00", "", (0, 5)),
+        ("2026-12-08T07:00:00+00:00", "0 7 * * 1-5", (0, 5)),
+    ],
+)
+def test_broker_lease_wait_seconds_respects_admission_cutoff(stamp, schedule, expected):
+    from scripts import tw_refresh_outcome_summary as summary
+    from services.source_ingestion.finmind_broker_backfill import broker_collection_window_open
+
+    now = datetime.fromisoformat(stamp)
+    got = summary.broker_lease_wait_seconds(schedule, now=now)
+    assert got == expected
+    if schedule == summary.BROKER_WINDOW_SLOT and got is not None:
+        wait_s, poll_s = got
+        assert poll_s >= 60
+        # Worst-case wakeup after one poll sleep must still satisfy the 3900s admission window.
+        worst_case_acquire = now + timedelta(seconds=wait_s + (poll_s if wait_s > 0 else 0))
+        assert broker_collection_window_open(worst_case_acquire, summary.DEDICATED_BROKER_LEASE_BUDGET_SECONDS)
+
+
+# TW-REFRESH-BROKER-WINDOW-ROOT-LEASE-GAP-20261208: unit tests for deploy-run-aware broker lease polling.
+@pytest.mark.parametrize("active_status", ["queued", "waiting", "in_progress"])
+def test_acquire_dedicated_broker_lease_waits_for_active_deploy_then_acquires_with_zero_cli_wait(
+    tmp_path, active_status
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    clock = [datetime(2026, 12, 8, 11, 30, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    deploy_checks: list[datetime] = []
+    acquire_cmds: list[list[str]] = []
+
+    def now_fn():
+        return clock[0]
+
+    def mono_fn():
+        return mono[0]
+
+    def sleep_fn(seconds: float):
+        sleeps.append(seconds)
+        mono[0] += seconds
+        clock[0] += timedelta(seconds=seconds)
+
+    def check_deploy():
+        deploy_checks.append(clock[0])
+        if len(deploy_checks) <= 2:
+            return {
+                "id": "48039381445",
+                "status": active_status,
+                "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445",
+            }
+        return None
+
+    def run_acquire(cmd: list[str]) -> tuple[int, str]:
+        acquire_cmds.append(cmd)
+        return 0, ""
+
+    rc, summary_line = summary.acquire_dedicated_broker_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:48049000001:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/48049000001",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=now_fn,
+        monotonic_fn=mono_fn,
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+    )
+    assert rc == 0 and summary_line == ""
+    assert sleeps == [60.0, 60.0]
+    assert len(deploy_checks) == 3
+    # Never called acquire while deploy run was active; called once after completion with --wait-seconds 0.
+    assert len(acquire_cmds) == 1
+    cmd = acquire_cmds[0]
+    assert cmd[cmd.index("--wait-seconds") + 1] == "0"
+
+
+def test_acquire_dedicated_broker_lease_handles_non_deploy_holder_release_and_clamp_exhaustion(tmp_path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    # 1. Non-deploy lease holder holds for 2 polls then releases on poll 3.
+    clock = [datetime(2026, 12, 8, 13, 30, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    acquire_attempts: list[list[str]] = []
+
+    def sleep_fn(s: float):
+        sleeps.append(s)
+        mono[0] += s
+        clock[0] += timedelta(seconds=s)
+
+    def run_acquire_release(cmd: list[str]) -> tuple[int, str]:
+        acquire_attempts.append(cmd)
+        if len(acquire_attempts) <= 2:
+            return (
+                75,
+                "environment lease busy: dev environment is leased by "
+                "pantheon:ajoe734/pantheon:99900001:1 (deployment) until 2026-12-08T13:35:00Z\n",
+            )
+        return 0, ""
+
+    rc, line = summary.acquire_dedicated_broker_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:48049000002:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/48049000002",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=run_acquire_release,
+    )
+    assert rc == 0 and line == ""
+    assert sleeps == [60.0, 60.0]
+    assert len(acquire_attempts) == 3
+    assert all(cmd[cmd.index("--wait-seconds") + 1] == "0" for cmd in acquire_attempts)
+
+    # 2. Clamp exhaustion while deploy run stays active names the blocking deploy run URL.
+    clock2 = [datetime(2026, 12, 8, 22, 10, 0, tzinfo=timezone.utc)]
+    mono2 = [0.0]
+    sleeps2: list[float] = []
+    acquires2: list[list[str]] = []
+
+    def sleep_fn2(s: float):
+        sleeps2.append(s)
+        mono2[0] += s
+        clock2[0] += timedelta(seconds=s)
+
+    rc2, line2 = summary.acquire_dedicated_broker_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:48049000003:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/48049000003",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock2[0],
+        monotonic_fn=lambda: mono2[0],
+        sleep_fn=sleep_fn2,
+        check_deploy_fn=lambda: {
+            "id": "48039381445",
+            "status": "in_progress",
+            "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48039381445",
+        },
+        acquire_cli_fn=lambda cmd: (acquires2.append(cmd) or (0, "")),
+    )
+    assert rc2 == 75
+    assert acquires2 == []
+    assert sum(sleeps2) <= 539 and all(s == 60.0 for s in sleeps2)
+    assert "https://github.com/ajoe734/pantheon/actions/runs/48039381445" in line2
+    assert "exit 75" in line2 and "durable cursor" in line2
+
+
+@pytest.mark.parametrize(
+    ("bad_payload", "expected_fragment"),
+    [
+        ("not-a-dict", "expected JSON object"),
+        ({}, "missing workflow_runs list"),
+        ({"workflow_runs": ["bad-entry"]}, "not an object"),
+        ({"workflow_runs": [{"id": 1}]}, "missing status"),
+        ({"workflow_runs": [{"id": 1, "status": "bogus"}]}, "unrecognized status"),
+        ({"workflow_runs": [{"status": "in_progress"}]}, "missing html_url"),
+    ],
+)
+def test_parse_active_dev_deploy_run_rejects_malformed_replies(bad_payload, expected_fragment):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    with pytest.raises(summary.DeployRunReadError, match=expected_fragment):
+        summary.parse_active_dev_deploy_run(bad_payload, repository="ajoe734/pantheon")
+
+
+def test_fetch_active_dev_deploy_run_handles_http_rate_limit_and_malformed_json():
+    from scripts import tw_refresh_outcome_summary as summary
+
+    with pytest.raises(summary.DeployRunReadError, match="missing GITHUB_TOKEN"):
+        summary.fetch_active_dev_deploy_run(repository="ajoe734/pantheon", token="")
+
+    def _rate_limit_opener(req, timeout=30):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            {"X-RateLimit-Remaining": "0", "Retry-After": "120"},
+            io.BytesIO(b'{"message":"API rate limit exceeded"}'),
+        )
+
+    with pytest.raises(summary.DeployRunReadError, match="HTTP 403 rate limit"):
+        summary.fetch_active_dev_deploy_run(
+            repository="ajoe734/pantheon",
+            token="ghs_test",
+            opener=_rate_limit_opener,
+        )
+
+    class _BadJsonResp:
+        status = 200
+        def read(self):
+            return b"{not-json"
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    with pytest.raises(summary.DeployRunReadError, match="malformed JSON"):
+        summary.fetch_active_dev_deploy_run(
+            repository="ajoe734/pantheon",
+            token="ghs_test",
+            opener=lambda req, timeout=30: _BadJsonResp(),
+        )
+
+
+def test_format_lease_busy_summary_names_holder_and_cursor_resume(tmp_path, capsys):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    stderr_file = tmp_path / "acquire.stderr"
+    stderr_file.write_text(
+        "environment lease busy: dev environment is leased by "
+        "pantheon:ajoe734/pantheon:48039381445:1 (deployment) until 2026-12-08T11:06:00Z\n",
+        encoding="utf-8",
+    )
+    rc = summary.main([
+        "--lease-busy-summary", str(stderr_file),
+        "--schedule", summary.BROKER_WINDOW_SLOT,
+        "--wait-seconds", "3600",
+    ])
+    assert rc == 0
+    line = capsys.readouterr().out.strip()
+    assert "pantheon:ajoe734/pantheon:48039381445:1" in line
+    assert "2026-12-08T11:06:00Z" in line
+    assert "exit 75" in line
+    assert "3600s" in line
+    assert "durable cursor" in line
 
 
 def test_summary_step_reason_surfaces_closed_broker_window_and_passes(tmp_path):
@@ -4384,3 +4744,582 @@ def test_summary_step_reason_surfaces_closed_broker_window_and_passes(tmp_path):
     table = summary_file.read_text(encoding="utf-8")
     assert "| Execute bounded FinMind broker branch refresh | step | skipped | broker window closed: quiet or market window | yes |" in table
     assert "**Result: all statuses passing**" in table
+
+
+def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:
+    """Copy of deploy_nonprod_vm.sh keeping REAL preflight & binding, skipping only post-run readback."""
+    scripts = tmp_path / "scripts-real-preflight"
+    scripts.mkdir()
+    for entry in DEPLOY_SCRIPT.parent.iterdir():
+        if entry != DEPLOY_SCRIPT:
+            (scripts / entry.name).symlink_to(entry)
+    content = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    needle = '  verify_bounded_source_refresh_readback "${refresh_started_at}" || refresh_rc=$?\n'
+    assert needle in content
+    content = content.replace(needle, "")
+    patched = scripts / DEPLOY_SCRIPT.name
+    patched.write_text(content, encoding="utf-8")
+    return patched
+
+
+def test_ordinary_official_cash_refresh_binds_monitored_pending_symbols_unbound_vs_bound_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204: real caller capture + unbound vs bound controls."""
+    from services.source_ingestion.active_universe import build_active_universe_job_fanout
+    from services.source_ingestion.connectors.taiwan_official import (
+        TaiwanOfficialMarketDatasetAdapter,
+        governed_taiwan_calendar_evidence,
+    )
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+    from services.source_ingestion.snapshot_universe import STATE_SCHEMA_VERSION
+    from services.source_ingestion.tests.test_taiwan_official_connectors import _two_venue_cash_request
+    from services.source_ingestion.tests.test_tw_close_reconcile import (
+        DAILY_QUOTES_URL,
+        MI_INDEX_URL,
+        _collector_records,
+        _row,
+    )
+
+    session = "2026-06-23"
+    active_paper = ("2330.TWSE", "2317.TWSE", "0050.TWSE")
+    monitored_tpex = ("4563.TPEX", "6488.TPEX", "8069.TPEX")
+    older_monitored = "8299.TPEX"
+
+    # Build real snapshot store + governed SnapshotUniverse: active Paper already official for 2026-06-23;
+    # 3 monitored TPEx symbols hold provisional collector closes for 2026-06-23; 8299.TPEX holds an older
+    # provisional close for 2026-06-21 (must NOT be bound as a 2026-06-23 symbol).
+    snap_path = tmp_path / "latest_market_snapshots.jsonl"
+    store = LatestMarketSnapshotStore(snap_path)
+    seed_req = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=("3105",), max_records=100)
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", ",".join(active_paper))
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+
+    def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("live provider fetch must never be called in offline binding control")
+
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_payload", forbidden_fetch)
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_price_history_records", forbidden_fetch)
+
+    initial_official = execute_provider_owned_adapter(
+        connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+        fetch={
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": seed_req,
+            "max_records": 100,
+        },
+        trace_id="seed-active-official",
+    )
+    store.append_normalized_records(initial_official, ingest_run_id="official-active", observed_at="2026-06-23T11:00:00Z")
+    for sym in monitored_tpex:
+        code = sym.rsplit(".", 1)[0]
+        store.append_normalized_records(
+            _collector_records(
+                tmp_path,
+                [{**_row(session, 999.0, url=DAILY_QUOTES_URL), "symbol": code, "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id=f"collector-{code}",
+            observed_at="2026-06-23T07:00:00Z",
+        )
+    store.append_normalized_records(
+        _collector_records(
+            tmp_path,
+            [{**_row("2026-06-21", 888.0, url=DAILY_QUOTES_URL), "symbol": "8299", "exchange": "TPEX"}],
+            source_id="collector-tw-tpex-price-history",
+        ),
+        ingest_run_id="collector-8299",
+        observed_at="2026-06-21T07:00:00Z",
+    )
+
+    universe_path = snap_path.with_name(snap_path.name + ".universe.json")
+    universe_payload = {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "updated_at": "2026-06-23T07:05:00Z",
+        "members": {
+            "2330": {"symbol": "2330.TWSE", "last_requested_date": session, "origin": "static"},
+            "2317": {"symbol": "2317.TWSE", "last_requested_date": session, "origin": "static"},
+            "0050": {"symbol": "0050.TWSE", "last_requested_date": session, "origin": "static"},
+            "4563": {"symbol": "4563.TPEX", "last_requested_date": session, "origin": "request"},
+            "6488": {"symbol": "6488.TPEX", "last_requested_date": session, "origin": "request"},
+            "8069": {"symbol": "8069.TPEX", "last_requested_date": session, "origin": "request"},
+            "8299": {"symbol": older_monitored, "last_requested_date": "2026-06-21", "origin": "request"},
+        },
+        "transitions": [],
+        "transitions_total": 0,
+    }
+    universe_bytes = json.dumps(universe_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    universe_path.write_bytes(universe_bytes)
+    universe_mtime_before = universe_path.stat().st_mtime_ns
+
+    cal_ev = {
+        **governed_taiwan_calendar_evidence(venue="TWSE", trade_date=session),
+        "fetched_at": "2026-06-01T00:00:00Z",
+    }
+    latest_snapshots = {}
+    for sym in active_paper:
+        pub = store.get(sym).to_public_dict()
+        pub["calendar_evidence"] = cal_ev
+        latest_snapshots[sym] = pub
+
+    image_id = "sha256:" + "a" * 64
+    initial_state = {
+        "image_id": image_id,
+        "compose_image_id": image_id,
+        "container_env": [
+            "PANTHEON_EXTERNAL_EGRESS=deny",
+            "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=",
+            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS=" + ",".join(active_paper),
+        ],
+        "latest_snapshots": latest_snapshots,
+        "monitored_snapshot_path": str(snap_path),
+        "runtime_manager_output": ",".join(active_paper),
+    }
+    bin_dir, state_file, events_file, output_file, port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    patched_script = _deploy_script_real_preflight_without_readback(tmp_path)
+
+    test_env = dict(os.environ)
+    test_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    test_env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{port}"
+    test_env["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] = "30"
+    test_env["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] = ",".join(active_paper)
+    test_env["PANTHEON_REMOTE_DIR"] = str(ROOT)
+    test_env["PYTHONPATH"] = str(ROOT)
+    # 2026-06-24 07:30 Taipei: past official 07:00 publication cutoff for 2026-06-23.
+    test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-06-23T23:30:00Z"
+
+    preflight_out = tmp_path / "preflight_only_valid.json"
+    pre_proc = subprocess.run(
+        ["bash", str(patched_script), "--refresh-only", "--preflight-only", "--output", str(preflight_out)],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert pre_proc.returncode == 0, f"stderr:\n{pre_proc.stderr}\nstdout:\n{pre_proc.stdout}"
+    pre_json = json.loads(preflight_out.read_text(encoding="utf-8"))
+    assert (pre_json["status"], pre_json["reason"], pre_json["session_date"]) == (
+        "proceed",
+        "official_rows_missing_collector_only",
+        session,
+    )
+    assert pre_json["pending_session_symbols"] == list(monitored_tpex)
+
+    proc = subprocess.run(
+        ["bash", str(patched_script), "--refresh-only", "--output", str(output_file)],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+    # Verify read-only SnapshotUniverse inspection and exact caller request capture.
+    assert universe_path.read_bytes() == universe_bytes
+    assert universe_path.stat().st_mtime_ns == universe_mtime_before
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state.get("monitored_close_exec_count") == 2
+    schedules = state.get("active_universe_schedules") or []
+    assert len(schedules) == 1
+    captured_schedule = schedules[0]
+    assert captured_schedule["run_date"] == session
+    assert captured_schedule["enqueue"] is True
+    assert captured_schedule["default_max_symbols_per_job"] == 100
+    assert [m["symbol"] for m in captured_schedule["members"]] == list(monitored_tpex)
+    assert older_monitored not in [m["symbol"] for m in captured_schedule["members"]]
+    assert len(captured_schedule["rules"]) == 1
+    assert captured_schedule["rules"][0]["connector_id"] == "tw-twse-tpex-official-market"
+    assert captured_schedule["rules"][0]["dataset"] == "tw_price_daily"
+    # Official cash pending binding never re-registers connectors or writes desired_state.json.
+    assert not state.get("configured_connectors")
+    assert "written_desired_state" not in state
+
+    # Active Paper priority set passed into bounded runtime stays strictly active_paper (never widened!).
+    events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
+    bounded_up = next(
+        e
+        for e in events
+        if e.get("event") == "compose_up"
+        and "source-ingest" in e.get("services", [])
+        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
+    )
+    assert bounded_up["env"]["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] == ",".join(active_paper)
+
+    # Convert the REAL captured active-universe/schedule request into frontier job_parameters.
+    fanout = build_active_universe_job_fanout(
+        members=captured_schedule["members"],
+        rules=captured_schedule["rules"],
+        run_date=captured_schedule["run_date"],
+        default_max_symbols_per_job=captured_schedule["default_max_symbols_per_job"],
+    )
+    assert len(fanout["jobs"]) == 1
+    captured_job_parameters = fanout["jobs"][0]
+    assert captured_job_parameters["symbols"] == list(monitored_tpex)
+    assert captured_job_parameters["run_date"] == session
+
+    # Unbound vs bound controls across BOTH venue orders, cap 100, >100 preceding TPEx rows.
+    for venues in (("TWSE", "TPEx"), ("TPEx", "TWSE")):
+        cash_request = _two_venue_cash_request(
+            venues,
+            tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"),
+            max_records=100,
+        )
+        fetch_cfg = {
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": cash_request,
+            "max_records": 100,
+        }
+        # UNBOUND CONTROL (job_parameters=None): misses all 3 monitored pending TPEx symbols!
+        unbound_records = execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch=fetch_cfg,
+            job_parameters=None,
+            trace_id=f"unbound-{'-'.join(venues)}",
+        )
+        assert len(unbound_records) == 100
+        unbound_symbols = {r.metadata["symbol_canonical"] for r in unbound_records}
+        assert set(monitored_tpex).isdisjoint(unbound_symbols)
+
+        # BOUND CONTROL (job_parameters=captured_job_parameters): keeps all 3 TPEx + 32 closes/active Paper.
+        bound_records = execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch=fetch_cfg,
+            job_parameters=captured_job_parameters,
+            trace_id=f"bound-{'-'.join(venues)}",
+        )
+        assert len(bound_records) == 100
+        bound_symbols = {r.metadata["symbol_canonical"] for r in bound_records}
+        assert set(monitored_tpex) <= bound_symbols
+        for sym in active_paper:
+            dates = [r.metadata["normalized_row"]["date"] for r in bound_records if r.metadata["symbol_canonical"] == sym]
+            assert len(dates) == 32 and dates[-1] == session
+
+        # Persist bound records onto an isolated copy of the provisional store and verify official readback!
+        order_store = LatestMarketSnapshotStore(tmp_path / f"reconcile-{'-'.join(venues)}.jsonl")
+        for sym in (*active_paper, *monitored_tpex):
+            venue = sym.rsplit(".", 1)[1]
+            order_store.append_normalized_records(
+                _collector_records(
+                    tmp_path,
+                    [
+                        {
+                            **_row(session, 999.0, url=MI_INDEX_URL if venue == "TWSE" else DAILY_QUOTES_URL),
+                            "symbol": sym.rsplit(".", 1)[0],
+                            "exchange": venue,
+                        }
+                    ],
+                    source_id=f"collector-tw-{'twse' if venue == 'TWSE' else 'tpex'}-price-history",
+                ),
+                ingest_run_id=f"collector-{sym}",
+                observed_at="2026-06-23T07:00:00Z",
+            )
+        order_store.append_normalized_records(
+            _collector_records(
+                tmp_path,
+                [{**_row("2026-06-21", 888.0, url=DAILY_QUOTES_URL), "symbol": "8299", "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id="collector-8299",
+            observed_at="2026-06-21T07:00:00Z",
+        )
+        order_store.append_normalized_records(
+            bound_records,
+            ingest_run_id=f"official-bound-{'-'.join(venues)}",
+            observed_at="2026-06-24T01:00:00Z",
+        )
+        reloaded = LatestMarketSnapshotStore(order_store.path)
+        for sym in monitored_tpex:
+            snap = reloaded.get(sym)
+            assert snap.closes[-1] == 118.5
+            assert not snap.lineage.get("collector_close")
+            comp = snap.to_public_dict()["close_reconciliation"]
+            assert comp["compared"] == 1 and comp["agreed"] == 0 and comp["mismatched"] == 1
+            mismatch = comp["mismatches"][0]
+            assert mismatch["trade_date"] == session
+            assert mismatch["kept"] == "official"
+            assert mismatch["reason_code"] == "collector_close_mismatch"
+            assert (mismatch["collector_close"], mismatch["official_close"]) == (999.0, 118.5)
+        # Older prior-session 8299.TPEX row was never rewritten as 2026-06-23.
+        older_snap = reloaded.get(older_monitored)
+        assert older_snap.closes[-1] == 888.0
+        assert any(e.get("trade_date") == "2026-06-21" for e in (older_snap.lineage.get("collector_close") or []))
+
+
+def test_non_cash_profile_does_not_read_monitored_cash_snapshots_or_bind_cash_symbols(tmp_path: Path):
+    """Unrelated non-cash profiles (e.g. TAIFEX SSF) never invoke cash SnapshotUniverse binding."""
+    snap_path = tmp_path / "latest_market_snapshots.jsonl"
+    snap_path.write_text("", encoding="utf-8")
+    image_id = "sha256:" + "c" * 64
+    initial_state = {
+        "image_id": image_id,
+        "compose_image_id": image_id,
+        "container_env": [
+            "PANTHEON_EXTERNAL_EGRESS=deny",
+            "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=",
+            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS=2330.TWSE",
+        ],
+        "monitored_snapshot_path": str(snap_path),
+    }
+    bin_dir, state_file, _events_file, output_file, port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    patched_script = _deploy_script_real_preflight_without_readback(tmp_path)
+
+    test_env = dict(os.environ)
+    test_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    test_env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{port}"
+    test_env["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] = "30"
+    test_env["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] = "tw-taifex-futures-options-chip"
+    test_env["SOURCE_INGEST_BOUNDED_DATASET"] = "taifex_ssf_contracts"
+    test_env["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] = "2330.TWSE"
+    test_env["PANTHEON_REMOTE_DIR"] = str(ROOT)
+    test_env["PYTHONPATH"] = str(ROOT)
+    test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-06-23T23:30:00Z"
+
+    proc = subprocess.run(
+        ["bash", str(patched_script), "--refresh-only", "--output", str(output_file)],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert int(state.get("monitored_close_exec_count") or 0) == 0
+    schedules = state.get("active_universe_schedules") or []
+    assert len(schedules) == 1
+    assert schedules[0]["rules"][0]["connector_id"] == "tw-taifex-futures-options-chip"
+    assert schedules[0]["rules"][0]["dataset"] == "taifex_ssf_contracts"
+
+
+@pytest.mark.parametrize("calendar_mode", ["missing", "corrupt_checksum"])
+def test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_calendar_evidence(
+    tmp_path: Path, monkeypatch, calendar_mode: str
+):
+    """Real ordinary caller preserves governed session + pending TPEx binding during calendar recovery."""
+    from services.source_ingestion.active_universe import build_active_universe_job_fanout
+    from services.source_ingestion.connectors.taiwan_official import (
+        TaiwanOfficialMarketDatasetAdapter,
+        governed_taiwan_calendar_evidence,
+    )
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+    from services.source_ingestion.snapshot_universe import STATE_SCHEMA_VERSION
+    from services.source_ingestion.tests.test_taiwan_official_connectors import _two_venue_cash_request
+    from services.source_ingestion.tests.test_tw_close_reconcile import DAILY_QUOTES_URL, _collector_records, _row
+
+    session = "2026-06-23"
+    active_paper = ("2330.TWSE", "2317.TWSE", "0050.TWSE")
+    monitored_tpex = ("4563.TPEX", "6488.TPEX", "8069.TPEX")
+    older_monitored = "8299.TPEX"
+
+    snap_path = tmp_path / "latest_market_snapshots.jsonl"
+    store = LatestMarketSnapshotStore(snap_path)
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", ",".join(active_paper))
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+
+    def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("live provider fetch must never be called in offline calendar-recovery control")
+
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_payload", forbidden_fetch)
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_price_history_records", forbidden_fetch)
+
+    initial_official = execute_provider_owned_adapter(
+        connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+        fetch={
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=("3105",), max_records=100),
+            "max_records": 100,
+        },
+        trace_id=f"seed-active-{calendar_mode}",
+    )
+    store.append_normalized_records(initial_official, ingest_run_id="official-active", observed_at="2026-06-23T11:00:00Z")
+    for sym in monitored_tpex:
+        code = sym.rsplit(".", 1)[0]
+        store.append_normalized_records(
+            _collector_records(
+                tmp_path,
+                [{**_row(session, 999.0, url=DAILY_QUOTES_URL), "symbol": code, "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id=f"collector-{code}",
+            observed_at="2026-06-23T07:00:00Z",
+        )
+    store.append_normalized_records(
+        _collector_records(
+            tmp_path,
+            [{**_row("2026-06-21", 888.0, url=DAILY_QUOTES_URL), "symbol": "8299", "exchange": "TPEX"}],
+            source_id="collector-tw-tpex-price-history",
+        ),
+        ingest_run_id="collector-8299",
+        observed_at="2026-06-21T07:00:00Z",
+    )
+
+    universe_path = snap_path.with_name(snap_path.name + ".universe.json")
+    universe_payload = {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "updated_at": "2026-06-23T07:05:00Z",
+        "members": {
+            "2330": {"symbol": "2330.TWSE", "last_requested_date": session, "origin": "static"},
+            "2317": {"symbol": "2317.TWSE", "last_requested_date": session, "origin": "static"},
+            "0050": {"symbol": "0050.TWSE", "last_requested_date": session, "origin": "static"},
+            "4563": {"symbol": "4563.TPEX", "last_requested_date": session, "origin": "request"},
+            "6488": {"symbol": "6488.TPEX", "last_requested_date": session, "origin": "request"},
+            "8069": {"symbol": "8069.TPEX", "last_requested_date": session, "origin": "request"},
+            "8299": {"symbol": older_monitored, "last_requested_date": "2026-06-21", "origin": "request"},
+        },
+        "transitions": [],
+        "transitions_total": 0,
+    }
+    universe_bytes = json.dumps(universe_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    universe_path.write_bytes(universe_bytes)
+    universe_mtime_before = universe_path.stat().st_mtime_ns
+
+    valid_cal = {
+        **governed_taiwan_calendar_evidence(venue="TWSE", trade_date=session),
+        "fetched_at": "2026-06-01T00:00:00Z",
+    }
+    latest_snapshots = {}
+    for sym in active_paper:
+        pub = store.get(sym).to_public_dict()
+        if sym == active_paper[0]:
+            if calendar_mode == "missing":
+                pub.pop("calendar_evidence", None)
+                if isinstance(pub.get("lineage"), dict):
+                    pub["lineage"].pop("calendar_evidence", None)
+            else:
+                pub["calendar_evidence"] = {**valid_cal, "checksum": "0" * 64}
+        else:
+            pub["calendar_evidence"] = valid_cal
+        latest_snapshots[sym] = pub
+
+    image_id = "sha256:" + "d" * 64
+    initial_state = {
+        "image_id": image_id,
+        "compose_image_id": image_id,
+        "container_env": [
+            "PANTHEON_EXTERNAL_EGRESS=deny",
+            "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=",
+            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS=" + ",".join(active_paper),
+        ],
+        "latest_snapshots": latest_snapshots,
+        "monitored_snapshot_path": str(snap_path),
+        "runtime_manager_output": ",".join(active_paper),
+    }
+    bin_dir, state_file, events_file, output_file, port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    patched_script = _deploy_script_real_preflight_without_readback(tmp_path)
+
+    test_env = dict(os.environ)
+    test_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    test_env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{port}"
+    test_env["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] = "30"
+    test_env["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] = ",".join(active_paper)
+    test_env["PANTHEON_REMOTE_DIR"] = str(ROOT)
+    test_env["PYTHONPATH"] = str(ROOT)
+    test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-06-23T23:30:00Z"
+
+    preflight_out = tmp_path / f"preflight_only_{calendar_mode}.json"
+    pre_proc = subprocess.run(
+        ["bash", str(patched_script), "--refresh-only", "--preflight-only", "--output", str(preflight_out)],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert pre_proc.returncode == 0, f"stderr:\n{pre_proc.stderr}\nstdout:\n{pre_proc.stdout}"
+    pre_json = json.loads(preflight_out.read_text(encoding="utf-8"))
+    assert (pre_json["status"], pre_json["reason"], pre_json["session_date"]) == (
+        "proceed",
+        "calendar_evidence_refresh_needed",
+        session,
+    )
+    assert pre_json["pending_session_symbols"] == list(monitored_tpex)
+
+    proc = subprocess.run(
+        ["bash", str(patched_script), "--refresh-only", "--output", str(output_file)],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    # Calendar validation still ran and triggered calendar-evidence recovery.
+    assert "refresh needed: existing snapshot calendar evidence unusable" in proc.stderr
+
+    # Read-only SnapshotUniverse inspection preserved.
+    assert universe_path.read_bytes() == universe_bytes
+    assert universe_path.stat().st_mtime_ns == universe_mtime_before
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state.get("monitored_close_exec_count") == 2
+    schedules = state.get("active_universe_schedules") or []
+    assert len(schedules) == 1
+    captured_schedule = schedules[0]
+    assert captured_schedule["run_date"] == session
+    assert captured_schedule["enqueue"] is True
+    assert captured_schedule["default_max_symbols_per_job"] == 100
+    assert [m["symbol"] for m in captured_schedule["members"]] == list(monitored_tpex)
+    assert older_monitored not in [m["symbol"] for m in captured_schedule["members"]]
+    assert captured_schedule["rules"][0]["connector_id"] == "tw-twse-tpex-official-market"
+    assert captured_schedule["rules"][0]["dataset"] == "tw_price_daily"
+    assert not state.get("configured_connectors")
+    assert "written_desired_state" not in state
+
+    # Active Paper priority set stays strictly unwidened.
+    events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
+    bounded_up = next(
+        e
+        for e in events
+        if e.get("event") == "compose_up"
+        and "source-ingest" in e.get("services", [])
+        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
+    )
+    assert bounded_up["env"]["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] == ",".join(active_paper)
+
+    # Real captured schedule binds all 3 monitored pending TPEx rows across both venue orders within cap 100.
+    fanout = build_active_universe_job_fanout(
+        members=captured_schedule["members"],
+        rules=captured_schedule["rules"],
+        run_date=captured_schedule["run_date"],
+        default_max_symbols_per_job=captured_schedule["default_max_symbols_per_job"],
+    )
+    assert len(fanout["jobs"]) == 1
+    captured_job_parameters = fanout["jobs"][0]
+    assert captured_job_parameters["symbols"] == list(monitored_tpex)
+    assert captured_job_parameters["run_date"] == session
+
+    for venues in (("TWSE", "TPEx"), ("TPEx", "TWSE")):
+        fetch_cfg = {
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": _two_venue_cash_request(
+                venues,
+                tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"),
+                max_records=100,
+            ),
+            "max_records": 100,
+        }
+        unbound = execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch=fetch_cfg,
+            job_parameters=None,
+            trace_id=f"cal-recovery-unbound-{calendar_mode}-{'-'.join(venues)}",
+        )
+        assert len(unbound) == 100
+        assert set(monitored_tpex).isdisjoint({r.metadata["symbol_canonical"] for r in unbound})
+
+        bound = execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch=fetch_cfg,
+            job_parameters=captured_job_parameters,
+            trace_id=f"cal-recovery-bound-{calendar_mode}-{'-'.join(venues)}",
+        )
+        assert len(bound) == 100
+        assert set(monitored_tpex) <= {r.metadata["symbol_canonical"] for r in bound}
+        for sym in active_paper:
+            dates = [r.metadata["normalized_row"]["date"] for r in bound if r.metadata["symbol_canonical"] == sym]
+            assert len(dates) == 32 and dates[-1] == session

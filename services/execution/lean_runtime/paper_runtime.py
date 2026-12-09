@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import math
 import os
+import re
 import threading
 import sys
 import tempfile
@@ -23,12 +25,14 @@ except Exception:  # pragma: no cover - fallback if package path differs at runt
         ticker = s.rsplit(".", 1)[0] if "." in s else s
         suffix = s.rsplit(".", 1)[1] if "." in s else "TW"
         return ticker, {"TPEX": "OTC", "TWO": "OTC"}.get(suffix, "TSE")
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field, replace as _dc_replace
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.parse import parse_qs, urlparse, quote, urlencode
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -94,6 +98,14 @@ from services.capital.risk_policy import (
     RiskPolicyEvaluator,
     RiskPolicyLoadError,
     RiskPolicyTargetType,
+    LADDER_HALVED,
+    LADDER_HALVED_BUDGET_FACTOR,
+    LADDER_NORMAL,
+    LADDER_REDUCE_ONLY,
+    LADDER_STATES,
+    drawdown_ladder_policy_key,
+    drawdown_ladder_step,
+    drawdown_ladder_thresholds,
     load_risk_policy,
     load_risk_policy_model,
     normalize_risk_policy,
@@ -110,7 +122,555 @@ from services.trade_journey.correlation_envelope import (
 log = logging.getLogger(__name__)
 
 
+def paper_account_identity(binding: Mapping[str, Any]) -> dict[str, str]:
+    """The paper book belongs to a tenant/runtime/pool, never a publication."""
+    metadata = binding.get("metadata") or {}
+    if not isinstance(metadata, Mapping):
+        raise ValueError("paper_account_binding_metadata_invalid")
+    identity = {
+        field: str(binding.get(field) or metadata.get(field) or "").strip()
+        for field in ("tenant_id", "runtime_id", "capital_pool_id", "deployment_mode")
+    }
+    if any(binding.get(key) and metadata.get(key) and binding[key] != metadata[key]
+           for key in identity):
+        raise ValueError('paper_account_conflicting_identity')
+    # Runtime-manager's default tenant is explicit in the worker environment.
+    identity["tenant_id"] = identity["tenant_id"] or os.getenv("PANTHEON_TENANT_ID", "default")
+    if not all(identity.values()) or identity["deployment_mode"] != "paper":
+        raise ValueError("paper_account_identity_invalid")
+    return identity
+
+
+def paper_account_state_filename(binding: Mapping[str, Any]) -> str:
+    identity = paper_account_identity(binding)
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return f"paper-account-{digest}.json"
+
+
+def verified_paper_account_lineage(
+    binding: Mapping[str, Any], bindings: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Verify unique child-to-parent forward edges in the authoritative catalog.
+
+    RuntimeBindingStore.cutover persists the child's forward metadata and the
+    parent's retirement atomically; it does not persist an inverse pointer.
+    Matching a pool or runtime alone does not confer permission to adopt a book.
+    A truncated catalog, rollback, cycle, or disconnected account fails closed.
+    """
+    identity = paper_account_identity(binding)
+    by_id = {}
+    for item in bindings:
+        bid = item.get('binding_id')
+        if not isinstance(bid, str) or not bid or bid in by_id:
+            raise ValueError('paper_account_binding_catalog_duplicate_or_invalid')
+        by_id[bid] = dict(item)
+    current = by_id.get(str(binding.get("binding_id") or ""))
+    if current is None or paper_account_identity(current) != identity:
+        raise ValueError("paper_account_binding_catalog_missing")
+    children: dict[str, list[str]] = {}
+    for item in by_id.values():
+        metadata = item.get('metadata') or {}
+        if isinstance(metadata, Mapping) and metadata.get('replacement_parent_binding_id'):
+            parent_id = str(metadata['replacement_parent_binding_id'])
+            children.setdefault(parent_id, []).append(item['binding_id'])
+    lineage: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    while current is not None:
+        bid = current["binding_id"]
+        if bid in seen or len(seen) >= 4096:
+            raise ValueError("paper_account_lineage_cycle_or_limit")
+        seen.add(bid)
+        if paper_account_identity(current) != identity:
+            raise ValueError("paper_account_lineage_identity_mismatch")
+        lineage.append(current)
+        metadata = current.get("metadata") or {}
+        if current.get('rollback_parent') or current.get('rollback_action_type'):
+            raise ValueError('paper_account_forward_lineage_unverified')
+        parent_id = metadata.get("replacement_parent_binding_id")
+        if not parent_id:
+            if metadata.get('replacement_kind'):
+                raise ValueError('paper_account_forward_lineage_unverified')
+            break
+        parent = by_id.get(str(parent_id))
+        if (metadata.get("replacement_kind") != "forward" or parent is None
+                or parent.get("status") != "retired"
+                or children.get(str(parent_id)) != [bid]
+                or (parent.get("replacement_binding_id")
+                    and parent["replacement_binding_id"] != bid)):
+            raise ValueError("paper_account_forward_lineage_unverified")
+        old_persona = parent.get("persona_id") or (parent.get("metadata") or {}).get("persona_id")
+        new_persona = current.get("persona_id") or metadata.get("persona_id")
+        if old_persona != new_persona:
+            raise ValueError("paper_account_lineage_persona_mismatch")
+        current = parent
+    for item in by_id.values():
+        try:
+            same_account = paper_account_identity(item) == identity
+        except ValueError:
+            continue
+        if same_account and item["binding_id"] not in seen:
+            raise ValueError("paper_account_disconnected_binding")
+    return list(reversed(lineage))
+
+
 _HALT_BINDING_STATUSES = frozenset({"paused", "pending_pause", "failed", "retired"})
+CORPORATE_ACTION_ADJUSTED_EVENT_TYPE = "paper_corporate_action_adjusted"
+ADJUSTABLE_CORPORATE_ACTION_KINDS = frozenset(
+    {
+        "split",
+        "reverse_split",
+        "par_value_change",
+        "capital_reduction",
+        "stock_dividend",
+    }
+)
+DEFAULT_CORPORATE_ACTION_STORE_ROOT = "/data/source-ingest/market_data_store"
+_TW_CORP_ACTION_CODE_RE = re.compile(r"^[0-9][0-9A-Za-z]{3,5}$")
+_TW_CORP_ACTION_SUFFIX_VENUE = {
+    "TW": "TWSE",
+    "TSE": "TWSE",
+    "TWSE": "TWSE",
+    "TWO": "TPEx",
+    "OTC": "TPEx",
+    "TPEX": "TPEx",
+}
+
+
+def resolve_corporate_action_store_root(
+    root: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    if root is not None and str(root).strip():
+        return Path(str(root).strip())
+    source = os.environ if env is None else env
+    for key in (
+        "PANTHEON_CORPORATE_ACTION_STORE_ROOT",
+        "GOVERNED_MARKET_STORE_ROOT",
+        "PANTHEON_TAIFEX_SSF_NORMALIZED_ROOT",
+    ):
+        value = str(source.get(key) or "").strip()
+        if value:
+            return Path(value)
+    return Path(DEFAULT_CORPORATE_ACTION_STORE_ROOT)
+
+
+def taiwan_corporate_action_symbol(symbol: Any) -> str | None:
+    """Map an execution/book symbol to a governed ``tw_corporate_action`` code."""
+    raw = str(symbol or "").strip()
+    if not raw or raw.startswith("ssf:"):
+        return None
+    if raw.startswith("eq:"):
+        raw = raw[3:].strip()
+    if "." in raw:
+        code, suffix = raw.rsplit(".", 1)
+        code = code.strip().upper()
+        venue = _TW_CORP_ACTION_SUFFIX_VENUE.get(suffix.strip().upper())
+        if not venue or not _TW_CORP_ACTION_CODE_RE.fullmatch(code):
+            return None
+        return f"{code}.{venue}"
+    code = raw.upper()
+    if _TW_CORP_ACTION_CODE_RE.fullmatch(code):
+        return code
+    return None
+
+
+def symbol_matches_corporate_action(symbol: Any, action: Mapping[str, Any]) -> bool:
+    """Whether ``symbol`` (e.g. ``0050.TW`` or ``0050``) matches an official action row."""
+    mapped = taiwan_corporate_action_symbol(symbol)
+    if not mapped:
+        return False
+    action_symbol = str(action.get("symbol") or "").strip().upper()
+    action_venue = str(action.get("venue") or "").strip()
+    if not action_symbol:
+        return False
+    if "." in mapped:
+        sym_code, sym_venue = mapped.split(".", 1)
+        if sym_code != action_symbol:
+            return False
+        if action_venue and sym_venue != action_venue:
+            return False
+        return True
+    return mapped == action_symbol
+
+
+_PAR_ARROW_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:->|→)\s*(\d+(?:\.\d+)?)\s*$")
+_PER_THOUSAND_SHARES_RE = re.compile(r"^\s*([0-9,]+(?:\.\d+)?)\s*(?:股)?\s*$")
+_PLAIN_DECIMAL_RE = re.compile(r"^\s*([0-9,]+(?:\.\d+)?)\s*$")
+
+
+def _taiwan_reference_tick(reference_price: float, *, symbol: str = "") -> float:
+    """Official Taiwan exchange price tick size used to confirm reference prices."""
+    clean_sym = str(symbol or "").strip().upper()
+    if clean_sym.startswith("00"):
+        return 0.01 if reference_price < 50.0 else 0.05
+    if reference_price < 10.0:
+        return 0.01
+    if reference_price < 50.0:
+        return 0.05
+    if reference_price < 100.0:
+        return 0.10
+    if reference_price < 500.0:
+        return 0.50
+    if reference_price < 1000.0:
+        return 1.0
+    return 5.0
+
+
+def _resolve_corporate_action_quantity_ratio(
+    action: Mapping[str, Any],
+    *,
+    action_type: str,
+    symbol: str,
+    qf: float,
+    pf: float,
+    ref_price: float,
+) -> tuple[Fraction | None, str | None]:
+    """Derive the exact rational ``quantity_factor`` with supporting evidence.
+
+    Reverse-split factors published by TWSE/TPEx can be truncated/rounded
+    decimals of exact unit ratios (e.g. ``00632R`` ``0.14285714`` for ``1/7``,
+    ``00676R`` ``0.16666667`` for ``1/6``). When a published decimal matches a
+    small rational ratio to within its publication ULP AND the official
+    reference price / price factor confirms it within one exchange tick, return
+    that exact ``Fraction`` so share counts like ``7000 * (1/7)`` stay exact
+    ``1000`` instead of flooring ``999.99998`` to ``999``.
+    """
+    raw_num = action.get("quantity_factor_numerator")
+    raw_den = action.get("quantity_factor_denominator")
+    if raw_num is not None or raw_den is not None:
+        if (
+            isinstance(raw_num, bool)
+            or isinstance(raw_den, bool)
+            or not isinstance(raw_num, int)
+            or not isinstance(raw_den, int)
+            or raw_num <= 0
+            or raw_den <= 0
+        ):
+            return None, "corporate_action_invalid_quantity_ratio"
+        cand = Fraction(raw_num, raw_den)
+        if abs(float(cand) - qf) > max(1e-6, 1e-6 * float(cand)):
+            return None, "corporate_action_conflicting_quantity_ratio"
+        return cand, None
+
+    ratio_text = str(action.get("ratio_as_published") or "").strip()
+
+    if action_type == "par_value_change":
+        old_par = action.get("old_par_value")
+        new_par = action.get("new_par_value")
+        if (
+            not isinstance(old_par, bool)
+            and not isinstance(new_par, bool)
+            and isinstance(old_par, (int, float))
+            and isinstance(new_par, (int, float))
+            and math.isfinite(float(old_par))
+            and math.isfinite(float(new_par))
+            and float(old_par) > 0.0
+            and float(new_par) > 0.0
+        ):
+            cand = Fraction(Decimal(str(old_par))) / Fraction(Decimal(str(new_par)))
+            if abs(float(cand) - qf) <= max(1e-6, 1e-6 * float(cand)):
+                return cand, None
+        arrow_m = _PAR_ARROW_RATIO_RE.match(ratio_text)
+        if arrow_m:
+            old_d, new_d = Decimal(arrow_m.group(1)), Decimal(arrow_m.group(2))
+            if old_d > 0 and new_d > 0:
+                cand = Fraction(old_d) / Fraction(new_d)
+                if abs(float(cand) - qf) <= max(1e-6, 1e-6 * float(cand)):
+                    return cand, None
+
+    if action_type in {"capital_reduction", "stock_dividend"} and ratio_text:
+        shares_m = _PER_THOUSAND_SHARES_RE.match(ratio_text)
+        if shares_m:
+            try:
+                shares_dec = Decimal(shares_m.group(1).replace(",", ""))
+            except InvalidOperation:
+                shares_dec = None
+            if shares_dec is not None and shares_dec >= 0:
+                cand = (
+                    (Fraction(shares_dec) / 1000)
+                    if action_type == "capital_reduction"
+                    else (1 + Fraction(shares_dec) / 1000)
+                )
+                if cand > 0 and abs(float(cand) - qf) <= 1e-12:
+                    return cand, None
+
+    dec: Decimal | None = None
+    if ratio_text:
+        plain_m = _PLAIN_DECIMAL_RE.match(ratio_text)
+        if plain_m:
+            try:
+                d_cand = Decimal(plain_m.group(1).replace(",", ""))
+                if d_cand > 0 and abs(float(d_cand) - qf) <= 1e-12:
+                    dec = d_cand
+            except InvalidOperation:
+                dec = None
+    if dec is None:
+        dec = Decimal(str(qf))
+
+    raw_frac = Fraction(dec)
+    scale = max(0, -dec.as_tuple().exponent)
+    if action_type in {"reverse_split", "split", "par_value_change"} and scale >= 4:
+        cand = raw_frac.limit_denominator(200)
+        if cand > 0 and cand != raw_frac:
+            pow10 = 10**scale
+            published_int = int(raw_frac * pow10)
+            scaled_cand = cand * pow10
+            trunc_match = (scaled_cand.numerator // scaled_cand.denominator) == published_int
+            round_match = abs(cand - raw_frac) <= Fraction(1, 2 * pow10)
+            if trunc_match or round_match:
+                raw_cd = action.get("cash_dividend")
+                cash_div = (
+                    float(raw_cd)
+                    if not isinstance(raw_cd, bool)
+                    and isinstance(raw_cd, (int, float))
+                    and math.isfinite(float(raw_cd))
+                    and float(raw_cd) > 0.0
+                    else 0.0
+                )
+                raw_prev = action.get("previous_close")
+                prev_close = (
+                    float(raw_prev)
+                    if not isinstance(raw_prev, bool)
+                    and isinstance(raw_prev, (int, float))
+                    and math.isfinite(float(raw_prev))
+                    and float(raw_prev) > 0.0
+                    else None
+                )
+                tick = _taiwan_reference_tick(ref_price, symbol=symbol)
+                if prev_close is not None:
+                    expected_ref = (prev_close - cash_div) / float(cand)
+                else:
+                    implied_prev = (
+                        ref_price + (cash_div / float(cand) if cash_div else 0.0)
+                    ) / pf
+                    expected_ref = (implied_prev - cash_div) / float(cand)
+                if abs(ref_price - expected_ref) <= tick + 1e-9:
+                    return cand, None
+
+    return raw_frac, None
+
+
+def validate_corporate_action_row(
+    action: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate an official ``tw_corporate_action`` row fail-closed.
+
+    ``tw_corporate_action`` (SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202)
+    publishes ``quantity_factor = new_shares / old_shares`` (e.g. 4.0 for a
+    1-for-4 split, 0.25 for a 4-for-1 reverse split) and
+    ``price_factor = (reference_price + cash_dividend / quantity_factor) / previous_close``
+    (e.g. ~0.25 for a 1-for-4 split, 4.0 for a 4-for-1 reverse split), matching
+    ``services/source_ingestion/price_adjustment.py``.
+    """
+    if not isinstance(action, Mapping):
+        return None, "corporate_action_invalid_identity"
+    action_type = str(action.get("action_type") or "").strip()
+    if action_type == "cash_dividend":
+        return None, "cash_dividend_not_adjusted"
+    if action_type not in ADJUSTABLE_CORPORATE_ACTION_KINDS:
+        return None, "corporate_action_unsupported_kind"
+    if action.get("adjustment_eligible") is False:
+        return None, "corporate_action_not_adjustment_eligible"
+    action_id_val = str(action.get("action_id") or "").strip()
+    symbol = str(action.get("symbol") or "").strip().upper()
+    effective_date = str(action.get("effective_date") or "").strip()
+    venue = str(action.get("venue") or "").strip()
+    if not action_id_val or not symbol or not effective_date:
+        return None, "corporate_action_invalid_identity"
+    try:
+        if date.fromisoformat(effective_date).isoformat() != effective_date:
+            return None, "corporate_action_invalid_identity"
+    except ValueError:
+        return None, "corporate_action_invalid_identity"
+
+    def _pos_num(raw: Any) -> float | None:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0.0 else None
+
+    qf = _pos_num(action.get("quantity_factor"))
+    if qf is None:
+        return None, "corporate_action_missing_quantity_factor"
+    pf = _pos_num(action.get("price_factor"))
+    if pf is None:
+        return None, "corporate_action_missing_price_factor"
+    ref_price = _pos_num(action.get("reference_price"))
+    if ref_price is None:
+        return None, "corporate_action_missing_reference_price"
+
+    exact_ratio, ratio_err = _resolve_corporate_action_quantity_ratio(
+        action,
+        action_type=action_type,
+        symbol=symbol,
+        qf=qf,
+        pf=pf,
+        ref_price=ref_price,
+    )
+    if exact_ratio is None:
+        return None, ratio_err or "corporate_action_invalid_quantity_ratio"
+
+    capital_return = 0.0
+    if action_type == "capital_reduction":
+        raw_ret = action.get("capital_return")
+        if isinstance(raw_ret, bool) or not isinstance(raw_ret, (int, float)):
+            return None, "corporate_action_missing_capital_return"
+        ret_val = float(raw_ret)
+        if not math.isfinite(ret_val) or ret_val < 0.0:
+            return None, "corporate_action_missing_capital_return"
+        raw_fields = action.get("raw_fields")
+        if (
+            isinstance(raw_fields, Mapping)
+            and str(raw_fields.get("減資原因") or "").strip() == "退還股款"
+            and ret_val <= 0.0
+        ):
+            return None, "corporate_action_missing_capital_return"
+        capital_return = ret_val
+
+    return {
+        "action_id": action_id_val,
+        "venue": venue,
+        "symbol": symbol,
+        "action_type": action_type,
+        "effective_date": effective_date,
+        "quantity_factor": float(exact_ratio),
+        "quantity_factor_numerator": int(exact_ratio.numerator),
+        "quantity_factor_denominator": int(exact_ratio.denominator),
+        "price_factor": pf,
+        "reference_price": ref_price,
+        "capital_return": capital_return,
+        "halt_start": action.get("halt_start"),
+        "resume_date": action.get("resume_date"),
+    }, None
+
+
+def compute_corporate_action_quantity(
+    quantity: float,
+    quantity_factor: float | Fraction,
+    *,
+    numerator: int | None = None,
+    denominator: int | None = None,
+) -> tuple[float, float, float]:
+    """Return ``(exact_qty, whole_qty, fractional_remainder)`` rounding down to whole shares."""
+    if numerator is not None and denominator is not None:
+        ratio = Fraction(int(numerator), int(denominator))
+    elif isinstance(quantity_factor, Fraction):
+        ratio = quantity_factor
+    else:
+        ratio = Fraction(Decimal(str(float(quantity_factor))))
+    q_frac = Fraction(Decimal(str(float(quantity))))
+    exact_frac = q_frac * ratio
+    if exact_frac >= 0:
+        whole_int = exact_frac.numerator // exact_frac.denominator
+    else:
+        abs_frac = -exact_frac
+        whole_int = -(abs_frac.numerator // abs_frac.denominator)
+    rem_frac = exact_frac - whole_int
+    exact = float(exact_frac)
+    whole = float(whole_int)
+    remainder = float(rem_frac)
+    if abs(remainder) <= 1e-12:
+        remainder = 0.0
+    return exact, whole, remainder
+
+
+def compute_corporate_action_adjustment(
+    quantity: float,
+    average_entry_price: float,
+    execution_price: float,
+    validated: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Deterministic position/cost/cash adjustment preserving ledger reconciliation."""
+    q0 = float(quantity)
+    c0 = float(average_entry_price)
+    p0 = float(execution_price)
+    raw_num = validated.get("quantity_factor_numerator")
+    raw_den = validated.get("quantity_factor_denominator")
+    if (
+        isinstance(raw_num, int)
+        and not isinstance(raw_num, bool)
+        and isinstance(raw_den, int)
+        and not isinstance(raw_den, bool)
+        and raw_num > 0
+        and raw_den > 0
+    ):
+        ratio = Fraction(raw_num, raw_den)
+    else:
+        ratio = Fraction(Decimal(str(float(validated["quantity_factor"]))))
+    pf = float(validated["price_factor"])
+    ref_price = float(validated["reference_price"])
+    cap_return = float(validated.get("capital_return") or 0.0)
+    q_frac_in = Fraction(Decimal(str(q0)))
+    exact_frac = q_frac_in * ratio
+    if exact_frac >= 0:
+        whole_int = exact_frac.numerator // exact_frac.denominator
+    else:
+        abs_frac = -exact_frac
+        whole_int = -(abs_frac.numerator // abs_frac.denominator)
+    rem_frac = exact_frac - whole_int
+    q_exact = float(exact_frac)
+    q1 = float(whole_int)
+    q_frac = float(rem_frac)
+    if abs(q_frac) <= 1e-12:
+        q_frac = 0.0
+        rem_frac = Fraction(0)
+    cash_frac = float(rem_frac * Fraction(Decimal(str(ref_price))))
+    cash_return = float(q_frac_in * Fraction(Decimal(str(cap_return))))
+    cash_delta = cash_frac + cash_return
+    c1 = (c0 * pf) if abs(q1) > 1e-12 else 0.0
+    p1 = p0 * pf
+    realized_delta = cash_delta + (q1 * c1 - q0 * c0)
+    return {
+        "quantity_before": q0,
+        "quantity_exact": q_exact,
+        "quantity_after": q1,
+        "fractional_remainder": q_frac,
+        "average_entry_price_before": c0,
+        "average_entry_price_after": c1,
+        "execution_price_before": p0,
+        "execution_price_after": p1,
+        "fractional_cash_credit": cash_frac,
+        "capital_return_cash_credit": cash_return,
+        "cash_delta": cash_delta,
+        "realized_pnl_delta": realized_delta,
+    }
+
+
+def read_governed_corporate_actions(
+    symbols: Sequence[str],
+    start_session: str,
+    end_session: str,
+    *,
+    root: str | os.PathLike[str] | None = None,
+    as_of: str | None = None,
+    reader: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Query the governed ``tw_corporate_action`` reader once for Taiwan symbols only."""
+    tw_symbols = sorted(
+        {
+            mapped
+            for sym in symbols
+            for mapped in (taiwan_corporate_action_symbol(sym),)
+            if mapped is not None
+        }
+    )
+    if not tw_symbols:
+        return {
+            "schema_version": "tw_corporate_action_read.v1",
+            "actions": [],
+            "halt_windows": [],
+            "coverage": "no_taiwan_symbols",
+        }
+    if reader is not None:
+        return dict(reader(tw_symbols, start_session, end_session, as_of=as_of))
+    from services.source_ingestion.corporate_action_reader import read_corporate_actions
+
+    store_root = resolve_corporate_action_store_root(root)
+    return read_corporate_actions(
+        store_root, tw_symbols, start_session, end_session, as_of=as_of
+    )
+
+
 _CANONICAL_LIFECYCLE_EVENT_TYPES = frozenset(
     {
         "signal_generation",
@@ -125,6 +685,7 @@ _CANONICAL_LIFECYCLE_EVENT_TYPES = frozenset(
         "paper_futures_settled",
         "paper_margin_call",
         "paper_forced_liquidation",
+        CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
     }
 )
 _LIFECYCLE_CHAIN_RETENTION_DEFAULT_SECONDS = 35 * 24 * 3600.0
@@ -474,6 +1035,7 @@ class PaperExecutionAlgorithm:
         capital_pool_id: str | None = None,
         capital_pool_reader: Callable[[str], Any] | None = None,
         binding_resolver: Any = None,
+        signal_store: Any = None,
         broker_fee_per_contract_per_side: float = 0.0,
         futures_costs_enabled: bool = True,
         in_process_broker: bool = False,
@@ -516,6 +1078,9 @@ class PaperExecutionAlgorithm:
         self._performance_window_state: dict[str, Any] = {}
         self._pending_performance_pair: dict[str, Any] | None = None
         self._performance_binding_id: str | None = None
+        self._paper_account: dict[str, str] | None = None
+        self._binding_lineage: list[str] = []
+        self._fill_replay: dict[str, Any] | None = None
         self._default_persona_binding_id: str | None = (
             str(persona_binding_id).strip() if persona_binding_id else None
         )
@@ -527,6 +1092,9 @@ class PaperExecutionAlgorithm:
         self._margin_call_since: str | None = None
         self._last_futures_mark_session_date: str | None = None
         self._settled_futures_contracts: set[str] = set()
+        self._applied_corporate_action_ids: list[str] = []
+        self._corporate_action_refusals: list[dict[str, Any]] = []
+        self._session_clock: Callable[[], datetime] | None = None
         self._broker_fee_per_contract_per_side: float = float(
             broker_fee_per_contract_per_side
         )
@@ -546,6 +1114,7 @@ class PaperExecutionAlgorithm:
         )
         self._capital_pool_reader: Callable[[str], Any] | None = capital_pool_reader
         self._binding_resolver: Any = binding_resolver
+        self._signal_store: Any = signal_store
         self._bound_runtime_binding: dict[str, Any] | None = None
         self._last_risk_gate_result: dict[str, Any] | None = None
         self._order_reservations: dict[str, dict[str, Any]] = {}
@@ -557,6 +1126,10 @@ class PaperExecutionAlgorithm:
         if risk_policy is not None:
             self.SetRiskPolicy(risk_policy)
         self._state_binding_error: str | None = None
+        # Paper pool drawdown ladder state (SD_PAPER_RISK_MANAGEMENT 3.2): lives in the performance ledger
+        # state file, so it survives a worker restart and a binding replacement of the same pool.
+        self._drawdown_ladder: dict[str, Any] | None = None
+        self._gate_ladder_note: dict[str, Any] | None = None
         self._loaded_state_missing_binding_id = False
         self._state_path = Path(state_path) if state_path else None
         if self._state_path is not None:
@@ -1082,6 +1655,78 @@ class PaperExecutionAlgorithm:
     def last_submission_outcome(self) -> dict[str, Any] | None:
         return dict(self._last_submission_outcome) if self._last_submission_outcome is not None else None
 
+    def _agora_trader_intent_context(self) -> tuple[bool, str]:
+        meta = (
+            self._current_signal_metadata
+            if isinstance(self._current_signal_metadata, Mapping)
+            else {}
+        )
+        source = str(meta.get("source") or "").strip()
+        source_worker = str(meta.get("source_worker") or "").strip()
+        decision_id = str(meta.get("decision_id") or "").strip()
+        run_id = str(meta.get("run_id") or "").strip()
+        explicit_handoff = str(meta.get("agora_handoff_id") or "").strip()
+        handoff_id = explicit_handoff
+        if not handoff_id and decision_id.startswith("agora-intent:"):
+            handoff_id = decision_id[len("agora-intent:"):].strip()
+        if not handoff_id and run_id.startswith("agora-intent-"):
+            handoff_id = run_id[len("agora-intent-"):].strip()
+        is_agora = (
+            source == "agora_trader_intent"
+            or source_worker == "paper-signal-producer.agora-intent"
+            or decision_id.startswith("agora-intent:")
+            or bool(explicit_handoff)
+        )
+        return is_agora, handoff_id
+
+    def _record_agora_risk_gate_rejection(
+        self,
+        *,
+        signal_id: str,
+        symbol: str,
+        gate_result: Mapping[str, Any],
+    ) -> None:
+        """Persist one compact binding-store decision record when EvaluateOrderRiskGate rejects an Agora intent."""
+        store = getattr(self, "_signal_store", None)
+        put_record = getattr(store, "put_decision_record", None)
+        if not callable(put_record):
+            return
+        clean_sig_id = str(signal_id or "").strip()
+        if not clean_sig_id:
+            return
+        is_agora, handoff_id = self._agora_trader_intent_context()
+        if not is_agora:
+            return
+        reason = str(gate_result.get("reason") or "risk_gate_rejected").strip() or "risk_gate_rejected"
+        diagnostic = str(gate_result.get("diagnostic") or "").strip()
+        if not diagnostic:
+            available = gate_result.get("available")
+            if isinstance(available, str) and available.strip():
+                diagnostic = available.strip()
+        detail = (
+            f"risk_gate:{reason}: {diagnostic}" if diagnostic else f"risk_gate:{reason}"
+        )[:300]
+        record: dict[str, Any] = {
+            "signal_id": clean_sig_id,
+            "handoff_id": handoff_id or None,
+            "status": "rejected",
+            "stage": "order_risk_gate",
+            "reason_code": "broker_rejected",
+            "risk_reason": reason,
+            "detail": detail,
+            "risk_decision_id": str(gate_result.get("decision_id") or ""),
+            "symbol": str(symbol),
+            "rejected_at": _iso_now(),
+        }
+        try:
+            put_record(f"agora-intent-risk-rejected:{clean_sig_id}", record)
+        except Exception as exc:  # noqa: BLE001 - best-effort writeback marker; never break runtime loop
+            log.warning(
+                "[%s] failed to persist Agora risk-gate rejection record: %s",
+                clean_sig_id,
+                exc,
+            )
+
     def _active_holidays(self) -> tuple[Any, ...]:
         if self._holidays_override is not None:
             return self._holidays_override
@@ -1091,6 +1736,8 @@ class PaperExecutionAlgorithm:
         return tuple(governed_twse_holidays())
 
     def _resolve_persona_binding_id(self, explicit_binding_id: str | None = None) -> str:
+        if self._paper_account is not None and self._performance_binding_id:
+            return self._performance_binding_id
         for candidate in (
             explicit_binding_id,
             self._current_signal_metadata.get("persona_capital_binding_id"),
@@ -1588,7 +2235,92 @@ class PaperExecutionAlgorithm:
         except ValueError:
             return None
 
-    def EvaluateOrderRiskGate(  # noqa: N802
+    @staticmethod
+    def _validated_drawdown_ladder(raw: Any) -> dict[str, Any] | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, dict) or raw.get("state") not in LADDER_STATES:
+            raise ValueError("paper performance ledger drawdown_ladder is invalid")
+        out: dict[str, Any] = {"state": raw["state"]}
+        for key in ("peak", "trigger_peak"):
+            value = raw.get(key)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                    raise ValueError(f"paper performance ledger drawdown_ladder.{key} is invalid")
+                value = float(value)
+            out[key] = value
+        for key in ("policy_key", "as_of", "last_event_day"):
+            value = raw.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"paper performance ledger drawdown_ladder.{key} is invalid")
+            out[key] = value
+        return out
+
+    def drawdown_ladder_state(self) -> dict[str, Any] | None:
+        return dict(self._drawdown_ladder) if self._drawdown_ladder is not None else None
+
+    def advance_drawdown_ladder(
+        self, *, policy: RiskPolicy, equity: float | None, as_of: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Step the deterministic pool drawdown ladder with the pool's equity; persist when it changes.
+
+        None when the bound policy carries no valid warn/risk_off pair (nothing is invented) or equity is unknown.
+        A transition is logged once; at most one transition event per trading day is emitted (further flips on the
+        same day change the state but do not emit).
+        """
+        thresholds = drawdown_ladder_thresholds(policy)
+        if thresholds is None or equity is None or not math.isfinite(float(equity)) or float(equity) <= 0:
+            return None
+        stamp = as_of or _iso_now()
+        previous = self._drawdown_ladder
+        seed = float(self._initial_cash) if self._starting_cash_resolved and self._initial_cash else None
+        new_state, transition = drawdown_ladder_step(
+            previous, equity=float(equity), thresholds=thresholds,
+            policy_key=drawdown_ladder_policy_key(policy), as_of=stamp, seed_peak=seed,
+        )
+        new_state["last_event_day"] = (previous or {}).get("last_event_day")
+        if transition is not None:
+            day = stamp[:10]
+            if new_state["last_event_day"] != day:
+                new_state["last_event_day"] = day
+                log.warning(
+                    "pool_drawdown_ladder_transition pool=%s from=%s to=%s drawdown_pct=%.6g warn=%s risk_off=%s peak=%s as_of=%s",
+                    self._capital_pool_id, transition["from"], transition["to"], transition["drawdown_pct"],
+                    thresholds[0], thresholds[1], transition["peak"], stamp,
+                )
+        comparable = ("state", "peak", "trigger_peak", "policy_key", "last_event_day")
+        if previous is None or any(previous.get(k) != new_state.get(k) for k in comparable):
+            self._drawdown_ladder = new_state
+            self._persist_state()
+        else:
+            self._drawdown_ladder = {**previous, "as_of": stamp}
+        return dict(self._drawdown_ladder)
+
+    def EvaluateOrderRiskGate(self, **kwargs: Any) -> dict[str, Any]:  # noqa: N802
+        """Pre-trade order risk gate; adds the paper pool drawdown ladder reasons (see ``_evaluate_order_risk_gate``)."""
+        self._gate_ladder_note = None
+        result = self._evaluate_order_risk_gate(**kwargs)
+        note, self._gate_ladder_note = self._gate_ladder_note, None
+        if not isinstance(result, dict) or not note:
+            return result
+        result["drawdown_ladder"] = dict(note)
+        if note["state"] != LADDER_HALVED or not note.get("is_opening"):
+            return result
+        evidence = result.get("sizing_evidence")
+        binding = evidence.get("binding_limit") if isinstance(evidence, dict) else None
+        halved_bound = binding in ("gross_limit", "max_leverage") or result.get("reason") in (
+            "gross_limit", "leverage_limit", "gross_exposure_limit_exceeded", "leverage_limit_exceeded")
+        if not halved_bound:
+            return result
+        if isinstance(evidence, dict):
+            evidence["halved_binding_limit"] = binding
+            evidence["binding_limit"] = "drawdown_halved_budget"
+            result["binding_limit"] = "drawdown_halved_budget"
+        if not result.get("accepted") and int((evidence or {}).get("permitted_units") or 0) <= 0:
+            result["reason"] = "drawdown_halved_budget_exhausted"
+        return result
+
+    def _evaluate_order_risk_gate(  # noqa: N802
         self,
         *,
         symbol: str,
@@ -1985,6 +2717,46 @@ class PaperExecutionAlgorithm:
         raw_cash_before = float(self._cash) - float(self._injected_equity_capital)
         effective_cash_before = raw_cash_before - reserved_cash
         equity_before = raw_cash_before + equity_holdings_before + futures_unrealized_before
+        unladdered_policy = policy
+        ladder_drawdown_pct: float | None = None
+        ladder = self.advance_drawdown_ladder(policy=policy, equity=equity_before)
+        if ladder is not None:
+            ladder_peak = float(ladder.get("peak") or 0.0)
+            ladder_drawdown_pct = max(0.0, (ladder_peak - equity_before) / ladder_peak) if ladder_peak > 0 else None
+            ladder_thresholds = drawdown_ladder_thresholds(policy)
+            self._gate_ladder_note = {
+                "state": ladder["state"], "is_opening": bool(is_opening_or_increasing),
+                "drawdown_pct": ladder_drawdown_pct, "peak": ladder.get("peak"),
+                "warn": ladder_thresholds[0] if ladder_thresholds else None,
+                "risk_off": ladder_thresholds[1] if ladder_thresholds else None,
+            }
+            if is_opening_or_increasing and ladder["state"] == LADDER_REDUCE_ONLY:
+                return {
+                    "accepted": False,
+                    "risk_status": "rejected",
+                    "reason": "drawdown_risk_off",
+                    "diagnostic": (
+                        f"pool drawdown {ladder_drawdown_pct:.6g} from peak {ladder_peak:.6g} reached the risk_off "
+                        f"threshold; reduce_only until a new policy version is bound"
+                    ),
+                    "required": float(ladder_drawdown_pct or 0.0),
+                    "available": float(equity_before),
+                    "limit": float(ladder_thresholds[1]) if ladder_thresholds else 0.0,
+                    "instrument_id": instrument_id,
+                    "decision_id": raw_decision_id or f"rg-{uuid.uuid4()}",
+                    "risk_policy_id": policy.risk_policy_id,
+                    "risk_policy_version": str(policy.version),
+                    "risk_policy_digest": risk_policy_digest(policy),
+                }
+            if is_opening_or_increasing and ladder["state"] == LADDER_HALVED:
+                # Halved: the usable gross exposure and leverage are 0.5 x the policy limits for opening or
+                # increasing orders (held positions are never force-closed; reducing orders keep the full policy).
+                halved: dict[str, Any] = {}
+                for limit_name in ("gross_limit", "max_leverage"):
+                    configured = getattr(policy, limit_name, None)
+                    if configured is not None:
+                        halved[limit_name] = float(configured) * LADDER_HALVED_BUDGET_FACTOR
+                policy = _dc_replace(policy, **halved)
         min_reserve_pct = getattr(policy, "min_cash_reserve_pct", None)
         min_reserve_abs = getattr(policy, "min_cash_reserve", None)
         cash_reserve_required = max(
@@ -2062,10 +2834,11 @@ class PaperExecutionAlgorithm:
             active_reservations_count=len(active_res),
             current_sig_id=current_sig_id,
         )
+        sizing_evidence["risk_policy_digest"] = risk_policy_digest(unladdered_policy)
         policy_provenance = {
             "risk_policy_id": policy.risk_policy_id,
             "risk_policy_version": str(policy.version),
-            "risk_policy_digest": risk_policy_digest(policy),
+            "risk_policy_digest": risk_policy_digest(unladdered_policy),
             "permitted_units": sizing_evidence["permitted_units"],
             "binding_limit": sizing_evidence["binding_limit"],
             "sizing_evidence": sizing_evidence,
@@ -2223,6 +2996,7 @@ class PaperExecutionAlgorithm:
             cash_reserve_pct=observed_cash_reserve_pct,
             cash_reserve=observed_cash_reserve,
             runtime_action="order_reduce" if is_pure_reducing_exit else "order_increase",
+            drawdown_pct=ladder_drawdown_pct,
             asset_classes=order_asset_classes,
             decision_id=raw_decision_id or None,
             instrument_id=instrument_id,
@@ -3408,6 +4182,10 @@ class PaperExecutionAlgorithm:
                 execution_price=resolved_fill_price,
                 price_as_of=market_price_as_of if is_market else _iso_now(),
                 price_source=market_price_source if is_market else "paper_limit_fill",
+                filled_at=(
+                    str(pending.get("filled_at") or pending.get("submitted_at") or "").strip()
+                    or (market_price_as_of if is_market else self._current_clock_iso())
+                ),
             )
             fill_metadata: dict[str, Any] = {
                 **base_metadata,
@@ -4036,6 +4814,7 @@ class PaperExecutionAlgorithm:
                 or "expression_decision" in self._current_signal_metadata
                 or is_close_leg
                 or (clean_sig_id and self._find_order_reservation_key(clean_sig_id) is not None)
+                or (gate_result.get("drawdown_ladder") or {}).get("state") == LADDER_HALVED
                 or (
                     gate_result.get("reason") == "max_sector_exposure"
                     and permitted_units is not None
@@ -4048,6 +4827,7 @@ class PaperExecutionAlgorithm:
             "risk_policy_unavailable",
             "settlement_pending",
             "margin_call_active",
+            "drawdown_risk_off",
             "instrument_not_in_candidates",
             "price_stale",
             "asset_class_not_allowed",
@@ -4228,6 +5008,11 @@ class PaperExecutionAlgorithm:
                 broker_submission_status=reason,
                 submitted_to_broker=False,
                 metadata=rej_meta,
+            )
+            self._record_agora_risk_gate_rejection(
+                signal_id=clean_sig_id,
+                symbol=str(symbol),
+                gate_result=gate_result,
             )
             log.warning(
                 "[%s] TW order rejected by risk gate for %s (%s): reason=%s required=%s available=%s limit=%s",
@@ -4470,6 +5255,14 @@ class PaperExecutionAlgorithm:
                     else str(order.get("filled_at") or order.get("updated_at") or _iso_now())
                 ),
                 price_source=market_price_source if is_market else "paper_limit_fill",
+                filled_at=(
+                    self._current_clock_iso()
+                    if is_market
+                    else (
+                        str(order.get("filled_at") or order.get("updated_at") or "").strip()
+                        or self._current_clock_iso()
+                    )
+                ),
             )
             fill_metadata = {
                 **base_metadata,
@@ -5114,6 +5907,649 @@ class PaperExecutionAlgorithm:
             holidays=holidays,
         )
 
+    def _record_corporate_action_refusal(self, entry: Mapping[str, Any]) -> bool:
+        key = (
+            str(entry.get("action_id") or ""),
+            str(entry.get("instrument_id") or entry.get("symbol") or ""),
+            str(entry.get("reason") or ""),
+        )
+        for existing in self._corporate_action_refusals:
+            existing_key = (
+                str(existing.get("action_id") or ""),
+                str(existing.get("instrument_id") or existing.get("symbol") or ""),
+                str(existing.get("reason") or ""),
+            )
+            if existing_key == key:
+                return False
+        self._corporate_action_refusals.append(dict(entry))
+        if len(self._corporate_action_refusals) > 256:
+            self._corporate_action_refusals = self._corporate_action_refusals[-256:]
+        return True
+
+    def _held_corporate_action_symbols(self) -> list[str]:
+        """Distinct Taiwan symbols for currently held cash_share and non-cash_share positions."""
+        symbols: set[str] = set()
+        for sym, holding in self.Portfolio.items():
+            if abs(float(holding.Quantity)) > 1e-12:
+                mapped = taiwan_corporate_action_symbol(sym)
+                if mapped:
+                    symbols.add(mapped)
+        for pos in self._instrument_positions.values():
+            if abs(float(pos.get("quantity", 0.0))) <= 1e-12:
+                continue
+            for candidate in (pos.get("symbol"), pos.get("normalised_underlying")):
+                mapped = taiwan_corporate_action_symbol(candidate)
+                if mapped:
+                    symbols.add(mapped)
+                    break
+        return sorted(symbols)
+
+    def _current_clock_iso(self) -> str:
+        clock = getattr(self, "_session_clock", None)
+        if callable(clock):
+            now_dt = clock()
+            if isinstance(now_dt, datetime):
+                if now_dt.tzinfo is None:
+                    now_dt = now_dt.replace(tzinfo=timezone.utc)
+                return (
+                    now_dt.astimezone(timezone.utc)
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+        return _iso_now()
+
+    @staticmethod
+    def _taiwan_session_date(value: Any) -> str | None:
+        if isinstance(value, datetime):
+            dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+            return (dt.astimezone(timezone.utc) + timedelta(hours=8)).date().isoformat()
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if len(text) == 10:
+                try:
+                    return date.fromisoformat(text).isoformat()
+                except ValueError:
+                    return None
+            dt = _parse_iso_utc(text)
+            if dt is not None:
+                return (dt + timedelta(hours=8)).date().isoformat()
+        return None
+
+    def _find_cash_share_position(self, holding_symbol: str) -> tuple[tuple[str, str, str], dict[str, Any] | None]:
+        binding_id = self._resolve_persona_binding_id()
+        norm_u = self._normalise_underlying_symbol(holding_symbol)
+        eq_inst_id = f"eq:{norm_u}"
+        eq_key = (binding_id, norm_u, eq_inst_id)
+        eq_pos = self._instrument_positions.get(eq_key)
+        if eq_pos is None:
+            for existing_key, existing_pos in list(self._instrument_positions.items()):
+                if (
+                    existing_pos.get("kind") == "cash_share"
+                    and existing_pos.get("normalised_underlying") == norm_u
+                    and abs(float(existing_pos.get("quantity", 0.0))) > 1e-12
+                ):
+                    return existing_key, existing_pos
+        return eq_key, eq_pos
+
+    def _held_corporate_action_entitlements(self) -> dict[str, str | None]:
+        """Return currently held Taiwan symbols mapped to their earliest open session."""
+        entitlements: dict[str, str | None] = {}
+
+        def _merge(mapped_sym: str, opened: str | None) -> None:
+            if mapped_sym not in entitlements:
+                entitlements[mapped_sym] = opened
+                return
+            existing = entitlements[mapped_sym]
+            if existing is None or opened is None:
+                entitlements[mapped_sym] = None
+            else:
+                entitlements[mapped_sym] = min(existing, opened)
+
+        for sym, holding in self.Portfolio.items():
+            if abs(float(holding.Quantity)) <= 1e-12:
+                continue
+            mapped = taiwan_corporate_action_symbol(sym)
+            if not mapped:
+                continue
+            resolved = self._resolve_holding_symbol(sym)
+            _key, eq_pos = self._find_cash_share_position(resolved)
+            opened = self._taiwan_session_date(eq_pos.get("opened_session")) if eq_pos else None
+            _merge(mapped, opened)
+
+        for pos in self._instrument_positions.values():
+            if abs(float(pos.get("quantity", 0.0))) <= 1e-12:
+                continue
+            for candidate in (pos.get("symbol"), pos.get("normalised_underlying")):
+                mapped = taiwan_corporate_action_symbol(candidate)
+                if mapped:
+                    opened = self._taiwan_session_date(pos.get("opened_session"))
+                    _merge(mapped, opened)
+                    break
+        return entitlements
+
+    def ApplyCorporateAction(  # noqa: N802
+        self,
+        action: Mapping[str, Any],
+        *,
+        as_of_session: str | None = None,
+        applied_at: str | None = None,
+        emit_event: bool = True,
+    ) -> dict[str, Any]:
+        """Apply one official Taiwan corporate action to held cash_share positions.
+
+        Idempotent per ``action_id``; skips ``cash_dividend``; enforces the
+        ex-date entitlement boundary so positions acquired on or after
+        ``effective_date`` are never adjusted by historical actions; refuses
+        malformed rows, mixed pre/post-ex-date positions, or non-``cash_share``
+        positions (e.g. stock futures) with a named reason while leaving the
+        account unchanged.
+        """
+        action_id_val = str(action.get("action_id") or "").strip() if isinstance(action, Mapping) else ""
+        action_type = str(action.get("action_type") or "").strip() if isinstance(action, Mapping) else ""
+        effective_date = str(action.get("effective_date") or "").strip() if isinstance(action, Mapping) else ""
+        if action_type == "cash_dividend":
+            return {
+                "status": "skipped",
+                "reason": "cash_dividend_not_adjusted",
+                "action_id": action_id_val,
+            }
+        if action_id_val and action_id_val in self._applied_corporate_action_ids:
+            return {
+                "status": "already_applied",
+                "action_id": action_id_val,
+            }
+        if as_of_session is not None and effective_date:
+            try:
+                if date.fromisoformat(effective_date) > date.fromisoformat(str(as_of_session)[:10]):
+                    return {
+                        "status": "not_yet_effective",
+                        "action_id": action_id_val,
+                    }
+            except ValueError:
+                pass
+
+        effective_session = self._taiwan_session_date(effective_date)
+        account_first_session = self._taiwan_session_date(self._first_fill_at)
+        account_last_session = self._taiwan_session_date(self._last_fill_at)
+
+        def _entitlement_state(pos: Mapping[str, Any] | None) -> str:
+            if not effective_session:
+                return "entitled"
+            opened = self._taiwan_session_date(pos.get("opened_session")) if pos else None
+            last_fill = self._taiwan_session_date(pos.get("last_fill_session")) if pos else None
+            if opened is not None:
+                if opened >= effective_session:
+                    return "not_entitled"
+                if last_fill is not None and last_fill >= effective_session:
+                    return "post_ex_date_fill_preceded"
+                if last_fill is None:
+                    if account_last_session is not None and account_last_session < effective_session:
+                        return "entitled"
+                    return "entitlement_unknown"
+                return "entitled"
+            # Legacy position without per-symbol opened_session/last_fill_session:
+            # only account-wide bounds can prove entitlement without verified fills.
+            if account_first_session is not None and account_first_session >= effective_session:
+                return "not_entitled"
+            if (
+                account_first_session is not None
+                and account_last_session is not None
+                and account_last_session < effective_session
+            ):
+                return "entitled"
+            return "entitlement_unknown"
+
+        # Locate open positions matching this corporate action's (symbol, venue).
+        non_cash_matches: list[dict[str, Any]] = []
+        not_entitled_count = 0
+        for pos in self._instrument_positions.values():
+            qty = float(pos.get("quantity", 0.0))
+            if abs(qty) <= 1e-12:
+                continue
+            kind = str(pos.get("kind") or "cash_share")
+            if kind == "cash_share":
+                continue
+            if symbol_matches_corporate_action(pos.get("symbol"), action) or symbol_matches_corporate_action(
+                pos.get("normalised_underlying"), action
+            ):
+                if _entitlement_state(pos) == "not_entitled":
+                    not_entitled_count += 1
+                    continue
+                non_cash_matches.append(pos)
+
+        cash_symbols: list[str] = []
+        mixed_post_ex_refusals: list[dict[str, Any]] = []
+        entitlement_unknown_refusals: list[dict[str, Any]] = []
+        seen_resolved: set[str] = set()
+        for sym, holding in sorted(self.Portfolio.items()):
+            if abs(float(holding.Quantity)) <= 1e-12:
+                continue
+            if not symbol_matches_corporate_action(sym, action):
+                continue
+            resolved = self._resolve_holding_symbol(sym)
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            _eq_key, eq_pos = self._find_cash_share_position(resolved)
+            entitlement = _entitlement_state(eq_pos)
+            if entitlement == "not_entitled":
+                not_entitled_count += 1
+                continue
+            if entitlement == "entitlement_unknown":
+                entitlement_unknown_refusals.append(
+                    {
+                        "action_id": action_id_val,
+                        "symbol": resolved,
+                        "instrument_id": str((eq_pos or {}).get("instrument_id") or f"eq:{self._normalise_underlying_symbol(resolved)}"),
+                        "kind": "cash_share",
+                        "action_type": action_type,
+                        "effective_date": effective_date,
+                        "opened_session": (eq_pos or {}).get("opened_session"),
+                        "last_fill_session": (eq_pos or {}).get("last_fill_session"),
+                        "account_first_session": account_first_session,
+                        "account_last_session": account_last_session,
+                        "reason": "corporate_action_legacy_position_entitlement_unknown",
+                        "detail": (
+                            f"Refused corporate action {action_id_val or '<missing>'} on {resolved}: "
+                            "legacy position lacks per-symbol opened_session/last_fill_session across ex-date; "
+                            "recover per-symbol entitlement from verified fills before adjusting"
+                        ),
+                    }
+                )
+                continue
+            if entitlement == "post_ex_date_fill_preceded":
+                mixed_post_ex_refusals.append(
+                    {
+                        "action_id": action_id_val,
+                        "symbol": resolved,
+                        "instrument_id": str((eq_pos or {}).get("instrument_id") or f"eq:{self._normalise_underlying_symbol(resolved)}"),
+                        "kind": "cash_share",
+                        "action_type": action_type,
+                        "effective_date": effective_date,
+                        "opened_session": (eq_pos or {}).get("opened_session"),
+                        "last_fill_session": (eq_pos or {}).get("last_fill_session"),
+                        "reason": "corporate_action_post_ex_date_fill_preceded_adjustment",
+                        "detail": (
+                            f"Refused corporate action {action_id_val or '<missing>'} on {resolved}: "
+                            "position already received a fill on or after effective_date before adjustment"
+                        ),
+                    }
+                )
+                continue
+            cash_symbols.append(resolved)
+
+        if (
+            not cash_symbols
+            and not non_cash_matches
+            and not mixed_post_ex_refusals
+            and not entitlement_unknown_refusals
+        ):
+            if not_entitled_count > 0:
+                return {
+                    "status": "not_entitled",
+                    "reason": "corporate_action_position_acquired_on_or_after_ex_date",
+                    "action_id": action_id_val,
+                }
+            return {
+                "status": "no_position",
+                "action_id": action_id_val,
+            }
+
+        non_cash_refusals: list[dict[str, Any]] = []
+        refusal_mutated = False
+        for pos in non_cash_matches:
+            refusal = {
+                "action_id": action_id_val,
+                "symbol": str(pos.get("symbol") or pos.get("instrument_id") or ""),
+                "instrument_id": str(pos.get("instrument_id") or ""),
+                "kind": str(pos.get("kind") or "unknown"),
+                "action_type": action_type,
+                "effective_date": effective_date,
+                "reason": "corporate_action_non_cash_share_unsupported",
+                "detail": "Only cash_share positions are adjusted; TAIFEX adjusted contracts and non-cash_share positions are out of scope",
+            }
+            non_cash_refusals.append(refusal)
+            if self._record_corporate_action_refusal(refusal):
+                refusal_mutated = True
+
+        if entitlement_unknown_refusals:
+            for refusal in entitlement_unknown_refusals:
+                if self._record_corporate_action_refusal(refusal):
+                    refusal_mutated = True
+            for refusal in mixed_post_ex_refusals:
+                if self._record_corporate_action_refusal(refusal):
+                    refusal_mutated = True
+            if refusal_mutated:
+                self._persist_state()
+            return {
+                "status": "refused",
+                "reason": "corporate_action_legacy_position_entitlement_unknown",
+                "action_id": action_id_val,
+                "refusals": [
+                    *entitlement_unknown_refusals,
+                    *mixed_post_ex_refusals,
+                    *non_cash_refusals,
+                ],
+            }
+
+        if mixed_post_ex_refusals:
+            for refusal in mixed_post_ex_refusals:
+                if self._record_corporate_action_refusal(refusal):
+                    refusal_mutated = True
+            if refusal_mutated:
+                self._persist_state()
+            return {
+                "status": "refused",
+                "reason": "corporate_action_post_ex_date_fill_preceded_adjustment",
+                "action_id": action_id_val,
+                "refusals": [*mixed_post_ex_refusals, *non_cash_refusals],
+            }
+
+        if not cash_symbols:
+            if refusal_mutated:
+                self._persist_state()
+            return {
+                "status": "refused",
+                "reason": "corporate_action_non_cash_share_unsupported",
+                "action_id": action_id_val,
+                "refusals": non_cash_refusals,
+            }
+
+        validated, err_reason = validate_corporate_action_row(action)
+        if validated is None:
+            refusal = {
+                "action_id": action_id_val,
+                "symbol": str(action.get("symbol") or "") if isinstance(action, Mapping) else "",
+                "instrument_id": f"eq:{str(action.get('symbol') or '').strip().upper()}" if isinstance(action, Mapping) else "",
+                "kind": "cash_share",
+                "action_type": action_type,
+                "effective_date": effective_date,
+                "reason": err_reason or "corporate_action_invalid_identity",
+                "detail": f"Refused corporate action {action_id_val or '<missing>'}: {err_reason}",
+            }
+            if self._record_corporate_action_refusal(refusal) or refusal_mutated:
+                self._persist_state()
+            return {
+                "status": "refused",
+                "reason": err_reason or "corporate_action_invalid_identity",
+                "action_id": action_id_val,
+                "refusals": [refusal, *non_cash_refusals],
+            }
+
+        self.resolve_starting_cash()
+        event_created_at = str(applied_at or _iso_now())
+        checkpoint = {
+            "portfolio": {sym: float(h.Quantity) for sym, h in self.Portfolio.items()},
+            "securities": {
+                sym: (
+                    float(sec.Price),
+                    sec.MarkAsOf,
+                    sec.MarkSource,
+                    bool(sec.MarkAuthoritative),
+                )
+                for sym, sec in self.Securities.items()
+            },
+            "cash": float(self._cash),
+            "realized_pnl": float(self._realized_pnl),
+            "injected_equity_capital": float(self._injected_equity_capital),
+            "active_episodes": dict(self._active_episodes),
+            "last_fill_episode_id": self._last_fill_episode_id,
+            "reversal_info": self._reversal_info,
+            "instrument_positions": {k: dict(v) for k, v in self._instrument_positions.items()},
+            "applied_ids": list(self._applied_corporate_action_ids),
+            "pending_fill_publications": list(self._pending_fill_publications),
+        }
+
+        adjusted_records: list[dict[str, Any]] = []
+        prepared_publications: list[tuple[dict[str, Any], dict[str, Any], "OrderEvent"]] = []
+        try:
+            binding_id = self._resolve_persona_binding_id()
+            for holding_symbol in cash_symbols:
+                holding = self._holding(holding_symbol)
+                tw_key = self._taiwan_underlying_key(holding_symbol)
+                alias_symbols = [
+                    sym
+                    for sym, h in self.Portfolio.items()
+                    if sym != holding_symbol
+                    and tw_key is not None
+                    and self._taiwan_underlying_key(sym) == tw_key
+                ]
+                q0 = float(holding.Quantity) + sum(
+                    float(self.Portfolio[s].Quantity) for s in alias_symbols
+                )
+                if abs(q0) <= 1e-12:
+                    continue
+                holding_sec = self._security(holding_symbol)
+                p0 = float(holding_sec.Price)
+                norm_u = self._normalise_underlying_symbol(holding_symbol)
+                eq_inst_id = f"eq:{norm_u}"
+                eq_key = (binding_id, norm_u, eq_inst_id)
+                eq_pos = self._instrument_positions.get(eq_key)
+                if eq_pos is None:
+                    for existing_key, existing_pos in list(self._instrument_positions.items()):
+                        if (
+                            existing_pos.get("kind") == "cash_share"
+                            and existing_pos.get("normalised_underlying") == norm_u
+                            and abs(float(existing_pos.get("quantity", 0.0))) > 1e-12
+                        ):
+                            eq_key = existing_key
+                            eq_pos = existing_pos
+                            break
+                if eq_pos is None:
+                    eq_pos = {
+                        "persona_binding_id": binding_id,
+                        "normalised_underlying": norm_u,
+                        "instrument_id": eq_inst_id,
+                        "symbol": holding_symbol,
+                        "kind": "cash_share",
+                        "contract": None,
+                        "contract_month": None,
+                        "quantity": q0,
+                        "multiplier": 1.0,
+                        "average_entry_price": p0,
+                        "mark_price": p0,
+                        "initial_margin_reserved": 0.0,
+                        "maintenance_margin_required": 0.0,
+                        "unrealized_pnl": 0.0,
+                        "realized_pnl": 0.0,
+                        "costs": 0.0,
+                        "status": "open",
+                    }
+                    self._instrument_positions[eq_key] = eq_pos
+                c0 = float(eq_pos.get("average_entry_price") or p0)
+                if not math.isfinite(p0) or p0 <= 0.0:
+                    p0 = float(eq_pos.get("mark_price") or c0)
+                calc = compute_corporate_action_adjustment(q0, c0, p0, validated)
+                q1 = calc["quantity_after"]
+                c1 = calc["average_entry_price_after"]
+                p1 = calc["execution_price_after"]
+                cash_delta = calc["cash_delta"]
+                realized_delta = calc["realized_pnl_delta"]
+
+                self._advance_episode_state(holding_symbol, q0, q1)
+                for alias_sym in alias_symbols:
+                    self.Portfolio[alias_sym].Quantity = 0.0
+                holding.Quantity = q1
+                self._cash += cash_delta
+                self._realized_pnl += realized_delta
+
+                eq_record = dict(eq_pos)
+                eq_record.update(
+                    {
+                        "quantity": q1,
+                        "average_entry_price": c1,
+                        "mark_price": p1,
+                        "mark_as_of": event_created_at,
+                        "mark_source": f"corporate_action:{validated['action_id']}",
+                        "realized_pnl": float(eq_record.get("realized_pnl", 0.0)) + realized_delta,
+                        "status": "open" if abs(q1) > 1e-12 else "closed",
+                    }
+                )
+                self._instrument_positions[eq_key] = eq_record
+
+                self.SetSecurityPrice(
+                    holding_symbol,
+                    p1,
+                    as_of=event_created_at,
+                    source=f"corporate_action:{validated['action_id']}",
+                    authoritative=False,
+                )
+                for alias_sym in alias_symbols:
+                    if alias_sym in self.Securities:
+                        self.SetSecurityPrice(
+                            alias_sym,
+                            p1,
+                            as_of=event_created_at,
+                            source=f"corporate_action:{validated['action_id']}",
+                            authoritative=False,
+                        )
+
+                adjusted_records.append(
+                    {
+                        "symbol": holding_symbol,
+                        "instrument_id": eq_record["instrument_id"],
+                        "kind": "cash_share",
+                        **validated,
+                        **calc,
+                        "ledger_cash": float(self._cash),
+                        "ledger_fill_count": int(self._fill_count),
+                    }
+                )
+
+            self._applied_corporate_action_ids.append(validated["action_id"])
+            self.assert_ledger_reconciliation()
+            account_scope = (
+                json.dumps(self._paper_account, sort_keys=True)
+                if self._paper_account
+                else str(self._performance_binding_id or "default")
+            )
+            for rec in adjusted_records:
+                det_event_id = str(
+                    uuid.uuid5(
+                        _LIFECYCLE_UUID_NAMESPACE,
+                        f"{CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:{account_scope}:{validated['action_id']}:{rec['symbol']}",
+                    )
+                )
+                rec["event_id"] = det_event_id
+                if emit_event:
+                    event_meta = {
+                        **rec,
+                        "ledger_committed": True,
+                        "applied_corporate_action_ids": list(self._applied_corporate_action_ids),
+                        "decision_status": "no_order",
+                        "order_status": "not_submitted",
+                        "risk_status": "skipped",
+                    }
+                    if self._paper_account is not None:
+                        event_meta["paper_account"] = dict(self._paper_account)
+                        event_meta["ledger_initial_cash"] = float(self._initial_cash)
+                    if non_cash_refusals:
+                        event_meta["non_cash_refusals"] = list(non_cash_refusals)
+                    order_event = self._build_order_event(
+                        CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+                        rec["symbol"],
+                        rec["quantity_after"],
+                        "corporate_action_adjusted",
+                        broker_submission_status="not_submitted_corporate_action",
+                        submitted_to_broker=False,
+                        metadata=event_meta,
+                        event_id=det_event_id,
+                        created_at=event_created_at,
+                    )
+                    prepared_publications.append((rec, event_meta, order_event))
+            if emit_event and self._durable_fill_publication and prepared_publications:
+                existing_pending_ids = {
+                    str(item.get("event_id"))
+                    for item in self._pending_fill_publications
+                    if isinstance(item, Mapping) and item.get("event_id") is not None
+                }
+                new_pending_records: list[dict[str, Any]] = []
+                for _rec, _event_meta, order_event in prepared_publications:
+                    if order_event.event_id in existing_pending_ids:
+                        continue
+                    record = json.loads(json.dumps(order_event.to_dict(), allow_nan=False))
+                    new_pending_records.append(record)
+                    existing_pending_ids.add(order_event.event_id)
+                if new_pending_records:
+                    self._pending_fill_publications = [
+                        *self._pending_fill_publications,
+                        *new_pending_records,
+                    ]
+            if not self._persist_state():
+                raise RuntimeError(
+                    f"paper corporate action persistence failed: {self._state_error or 'unknown persistence error'}"
+                )
+        except BaseException:
+            self.Portfolio = {sym: _Holding(qty) for sym, qty in checkpoint["portfolio"].items()}
+            self.Securities = {}
+            for sym, (px, as_of, src, auth) in checkpoint["securities"].items():
+                sec = _Security(price=px)
+                sec.MarkAsOf = as_of
+                sec.MarkSource = src
+                sec.MarkAuthoritative = auth
+                self.Securities[sym] = sec
+            self._cash = checkpoint["cash"]
+            self._realized_pnl = checkpoint["realized_pnl"]
+            self._injected_equity_capital = checkpoint["injected_equity_capital"]
+            self._active_episodes = dict(checkpoint["active_episodes"])
+            self._last_fill_episode_id = checkpoint["last_fill_episode_id"]
+            self._reversal_info = checkpoint["reversal_info"]
+            self._instrument_positions = checkpoint["instrument_positions"]
+            self._applied_corporate_action_ids = checkpoint["applied_ids"]
+            self._pending_fill_publications = list(checkpoint["pending_fill_publications"])
+            raise
+
+        for rec, event_meta, order_event in prepared_publications:
+            self._publish(
+                CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+                rec["symbol"],
+                rec["quantity_after"],
+                "corporate_action_adjusted",
+                broker_submission_status="not_submitted_corporate_action",
+                submitted_to_broker=False,
+                metadata=event_meta,
+                event_id=order_event.event_id,
+                created_at=event_created_at,
+                prebuilt_event=order_event,
+                already_staged=self._durable_fill_publication,
+            )
+
+        return {
+            "status": "applied",
+            "action_id": validated["action_id"],
+            "adjustments": adjusted_records,
+            "refusals": non_cash_refusals,
+        }
+
+    def ApplyCorporateActions(  # noqa: N802
+        self,
+        actions: Sequence[Mapping[str, Any]],
+        *,
+        as_of_session: str | None = None,
+        applied_at: str | None = None,
+        emit_event: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Apply corporate actions in deterministic ``(effective_date, action_id)`` order."""
+        ordered = sorted(
+            actions,
+            key=lambda row: (
+                str(row.get("effective_date") or ""),
+                str(row.get("action_id") or ""),
+            ),
+        )
+        return [
+            self.ApplyCorporateAction(
+                row,
+                as_of_session=as_of_session,
+                applied_at=applied_at,
+                emit_event=emit_event,
+            )
+            for row in ordered
+        ]
+
     def _taiwan_capital_pool_id(self) -> str:
         binding = getattr(self, "_cached_binding", None) or {}
         return str(binding.get("capital_pool_id") or "pool-tw-equity-paper")
@@ -5189,7 +6625,7 @@ class PaperExecutionAlgorithm:
             raise err
         return dict(order)
 
-    def _publish(
+    def _build_order_event(
         self,
         event_type: str,
         symbol: str,
@@ -5199,11 +6635,14 @@ class PaperExecutionAlgorithm:
         broker_submission_status: str | None = None,
         submitted_to_broker: bool = False,
         metadata: dict[str, Any] | None = None,
-    ) -> None:
-        if self._event_sink is None:
-            self._reversal_info = None
-            return
-        event_metadata = dict(self._current_signal_metadata)
+        event_id: str | None = None,
+        created_at: str | None = None,
+    ) -> OrderEvent:
+        event_metadata = (
+            {}
+            if event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+            else dict(self._current_signal_metadata)
+        )
         if metadata:
             event_metadata.update(metadata)
         price_lookup_symbol = (
@@ -5231,6 +6670,9 @@ class PaperExecutionAlgorithm:
                 float(self._holding(str(symbol)).Quantity),
             )
             event_metadata["ledger_cash"] = float(self._cash)
+            if self._paper_account is not None:
+                event_metadata["paper_account"] = dict(self._paper_account)
+                event_metadata["ledger_initial_cash"] = float(self._initial_cash)
             if self._reversal_info:
                 rev = self._reversal_info
                 self._reversal_info = None
@@ -5246,19 +6688,60 @@ class PaperExecutionAlgorithm:
                 event_metadata["trade_episode_id"] = self._last_fill_episode_id
             else:
                 event_metadata.pop("trade_episode_id", None)
-        order_event = OrderEvent(
-            event_type=event_type,
-            symbol=str(symbol),
-            quantity=event_quantity,
-            fill_price=event_price,
-            action=action,
-            submitted_to_broker=submitted_to_broker,
-            broker_submission_status=broker_submission_status,
-            metadata=event_metadata,
-        )
+        order_event_kwargs: dict[str, Any] = {
+            "event_type": event_type,
+            "symbol": str(symbol),
+            "quantity": event_quantity,
+            "fill_price": event_price,
+            "action": action,
+            "submitted_to_broker": submitted_to_broker,
+            "broker_submission_status": broker_submission_status,
+            "metadata": event_metadata,
+        }
+        if event_id is not None:
+            order_event_kwargs["event_id"] = str(event_id)
+        if created_at is not None:
+            order_event_kwargs["created_at"] = str(created_at)
+        elif callable(getattr(self, "_session_clock", None)):
+            order_event_kwargs["created_at"] = self._current_clock_iso()
+        return OrderEvent(**order_event_kwargs)
+
+    def _publish(
+        self,
+        event_type: str,
+        symbol: str,
+        quantity: float,
+        action: str,
+        *,
+        broker_submission_status: str | None = None,
+        submitted_to_broker: bool = False,
+        metadata: dict[str, Any] | None = None,
+        event_id: str | None = None,
+        created_at: str | None = None,
+        prebuilt_event: "OrderEvent | None" = None,
+        already_staged: bool = False,
+    ) -> None:
+        if self._event_sink is None:
+            self._reversal_info = None
+            return
+        if prebuilt_event is not None:
+            order_event = prebuilt_event
+        else:
+            order_event = self._build_order_event(
+                event_type,
+                symbol,
+                quantity,
+                action,
+                broker_submission_status=broker_submission_status,
+                submitted_to_broker=submitted_to_broker,
+                metadata=metadata,
+                event_id=event_id,
+                created_at=created_at,
+            )
         if (
-            event_type == "paper_fill_simulated"
+            event_type in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}
             and self._durable_fill_publication
+            and not already_staged
             and not self._stage_fill_publication(order_event)
         ):
             # The fill is already committed; keep going so the event is still
@@ -5332,6 +6815,7 @@ class PaperExecutionAlgorithm:
             str(symbol),
             next_quantity=target_quantity,
             next_cash=next_cash,
+            filled_at=self._current_clock_iso(),
         )
         self._publish(
             "paper_fill_simulated", symbol, delta, "set_holdings",
@@ -5372,6 +6856,7 @@ class PaperExecutionAlgorithm:
             str(symbol),
             next_quantity=next_quantity,
             next_cash=next_cash,
+            filled_at=self._current_clock_iso(),
         )
         self._publish("paper_fill_simulated", symbol, fill_quantity, "market_order")
 
@@ -5405,13 +6890,15 @@ class PaperExecutionAlgorithm:
                 metadata={"diagnostic": str(exc)},
             )
             return
+        limit_filled_at = self._current_clock_iso()
         self._commit_fill(
             str(symbol),
             next_quantity=next_quantity,
             next_cash=next_cash,
             execution_price=fill_price,
-            price_as_of=_iso_now(),
+            price_as_of=limit_filled_at,
             price_source="paper_limit_fill",
+            filled_at=limit_filled_at,
         )
         self._publish("paper_fill_simulated", symbol, fill_quantity, "limit_order")
 
@@ -5477,6 +6964,7 @@ class PaperExecutionAlgorithm:
             str(symbol),
             next_quantity=0.0,
             next_cash=next_cash,
+            filled_at=self._current_clock_iso(),
         )
         self._publish("paper_fill_simulated", symbol, -quantity, "liquidate")
 
@@ -5755,7 +7243,492 @@ class PaperExecutionAlgorithm:
             "state_error": self._state_error,
             "state_load_error": self._state_load_error,
             "state_binding_error": self._state_binding_error,
+            "paper_account": self._paper_account,
+            "binding_lineage": list(self._binding_lineage),
+            "fill_replay": self._fill_replay,
+            "applied_corporate_action_ids": list(self._applied_corporate_action_ids),
+            "corporate_action_refusals": list(self._corporate_action_refusals),
         }
+
+    def BindPerformanceAccount(  # noqa: N802
+        self, binding: Mapping[str, Any], bindings: Iterable[Mapping[str, Any]],
+        *, history: Mapping[str, Any],
+    ) -> bool:
+        """Adopt/recover an account only from a complete committed fill history.
+
+        The caller reads the history before queue consumption. Replay uses an
+        isolated algorithm with no event sink and publishes one atomic ledger;
+        malformed history cannot expose a partially replayed portfolio.
+        """
+        try:
+            identity = paper_account_identity(binding)
+            lineage = verified_paper_account_lineage(binding, bindings)
+            ids = [item["binding_id"] for item in lineage]
+            if self._state_load_error:
+                raise ValueError("paper_account_existing_ledger_unreadable")
+            if self._paper_account is not None and self._paper_account != identity:
+                raise ValueError("paper_account_ledger_identity_mismatch")
+            if self._performance_binding_id and self._performance_binding_id not in ids:
+                raise ValueError("paper_account_ledger_binding_not_in_lineage")
+            if self._binding_lineage and ids[:len(self._binding_lineage)] != self._binding_lineage:
+                raise ValueError("paper_account_ledger_lineage_mismatch")
+            if history.get("complete") is not True:
+                raise ValueError(history.get("reason") or "paper_account_fill_history_incomplete")
+            events = history.get("events")
+            if not isinstance(events, list):
+                raise ValueError("paper_account_fill_history_unreadable")
+            pnl_snapshots = history.get("pnl_snapshots")
+            if pnl_snapshots is not None and not isinstance(pnl_snapshots, Mapping):
+                raise ValueError("paper_account_fill_history_unreadable")
+            corporate_actions = history.get("corporate_actions")
+            if corporate_actions is not None and not isinstance(corporate_actions, Sequence):
+                raise ValueError("paper_account_fill_history_unreadable")
+            replay = self._replay_account_fills(
+                identity, ids, events, history.get("initial_cash"),
+                pnl_snapshots=pnl_snapshots,
+                corporate_actions=corporate_actions,
+            )
+            if self._starting_cash_resolved and not math.isclose(
+                self._initial_cash, replay._initial_cash, abs_tol=1e-9, rel_tol=0.0
+            ):
+                raise ValueError("paper_account_recorded_starting_cash_mismatch")
+            if self._fill_count > replay._fill_count:
+                # A fill may be durable locally and waiting in the lifecycle
+                # outbox. Never overwrite it with a shorter remote history.
+                raise ValueError("paper_account_committed_fill_history_gap")
+            missing = self._state_path is None or not self._state_path.exists()
+            recover = missing or self._fill_count < replay._fill_count
+            if recover and (self._pending_fill_publications or self._pending_performance_pair):
+                raise ValueError("paper_account_recovery_has_pending_publications")
+            if recover:
+                # Persist the recovered object before exposing any of its book.
+                replay._state_path = self._state_path
+                replay._paper_account = identity
+                replay._binding_lineage = ids
+                replay._performance_binding_id = ids[-1]
+                replay._drawdown_ladder = self._drawdown_ladder  # a recovered book keeps its ladder state
+                replay._fill_replay = {
+                    "event_count": len(events),
+                    "first_event_id": replay._replay_event_ids[0] if events else None,
+                    "last_event_id": replay._replay_event_ids[-1] if events else None,
+                }
+                if replay._verified_closed_segments:
+                    replay._fill_replay["verified_closed_segments"] = list(
+                        replay._verified_closed_segments
+                    )
+                if not replay._persist_state():
+                    raise ValueError("paper_account_replay_persistence_failed")
+                # Copy only durable book fields; retain runtime dependencies,
+                # event sink, risk policy and execution configuration.
+                for field in (
+                    "_initial_cash", "_cash", "_starting_cash_resolved", "Portfolio", "Securities",
+                    "_instrument_positions", "_realized_pnl", "_total_costs", "_fill_count",
+                    "_first_fill_at", "_last_fill_at", "_ledger_started_at", "_active_episodes",
+                    "_paper_account", "_binding_lineage", "_performance_binding_id", "_fill_replay",
+                    "_performance_window_state",
+                    "_applied_corporate_action_ids", "_corporate_action_refusals",
+                ):
+                    setattr(self, field, getattr(replay, field))
+            else:
+                # Keep the live cash/PnL/marks and outboxes. Adoption only
+                # changes ownership after validating forward lineage.
+                if ids[-1] != self._performance_binding_id and (self._pending_performance_pair or self._pending_fill_publications):
+                    raise ValueError("paper_account_adoption_has_pending_performance_pair")
+                checkpoint = (self._paper_account, self._binding_lineage,
+                              self._performance_binding_id, self._instrument_positions)
+                replay_sessions_by_inst = {
+                    (u_code, inst_id): (pos.get("opened_session"), pos.get("last_fill_session"))
+                    for (_rb, u_code, inst_id), pos in replay._instrument_positions.items()
+                    if abs(float(pos.get("quantity", 0.0))) > 1e-12
+                }
+                rekeyed = {}
+                for (_old, underlying, instrument), position in self._instrument_positions.items():
+                    key = (ids[-1], underlying, instrument)
+                    if key in rekeyed:
+                        raise ValueError("paper_account_instrument_position_collision")
+                    pos_copy = dict(position, persona_binding_id=ids[-1])
+                    if abs(float(pos_copy.get("quantity", 0.0))) > 1e-12:
+                        rep_sessions = replay_sessions_by_inst.get((underlying, instrument))
+                        if rep_sessions is not None:
+                            rep_opened, rep_last = rep_sessions
+                            if not pos_copy.get("opened_session") and rep_opened:
+                                pos_copy["opened_session"] = rep_opened
+                            if not pos_copy.get("last_fill_session") and rep_last:
+                                pos_copy["last_fill_session"] = rep_last
+                    rekeyed[key] = pos_copy
+                self._paper_account = identity
+                self._binding_lineage = ids
+                self._performance_binding_id = ids[-1]
+                self._instrument_positions = rekeyed
+                if not self._persist_state():
+                    (self._paper_account, self._binding_lineage,
+                     self._performance_binding_id, self._instrument_positions) = checkpoint
+                    raise ValueError("paper_account_adoption_persistence_failed")
+            self._state_binding_error = None
+            return True
+        except (ValueError, TypeError, KeyError) as exc:
+            self._state_binding_error = str(exc)
+            return False
+
+    @staticmethod
+    def _is_futures_fill_metadata(metadata: Mapping[str, Any]) -> bool:
+        return (
+            metadata.get("kind") in {"stock_future", "future", "futures"}
+            or str(metadata.get("instrument_id", "")).startswith("ssf:")
+            or str(metadata.get("symbol", "")).startswith("ssf:")
+        )
+
+    @classmethod
+    def _is_legacy_missing_cost_cash_fill(
+        cls, symbol: Any, metadata: Mapping[str, Any],
+    ) -> bool:
+        return (
+            isinstance(symbol, str)
+            and bool(symbol.strip())
+            and cls._taiwan_underlying_key(symbol) is not None
+            and any(key not in metadata for key in ("fee", "tax"))
+        )
+
+    @classmethod
+    def _verify_closed_ancestor_segment(
+        cls,
+        identity: dict[str, str],
+        closed_bid: str,
+        seg_events: list[tuple[datetime, str, dict[str, Any]]],
+        starting_cash: float,
+        pnl_snapshots: Mapping[str, Any] | None,
+    ) -> tuple[float, float]:
+        """Verify a retired ancestor segment ended flat with matching terminal snapshot.
+
+        Covers legacy Taiwan cash-share fills lacking fee/tax keys and
+        stock-future round trips without settlement rows. Retains explicitly
+        recorded non-negative fee/tax components without inventing missing
+        costs, and fails closed on any open position, sequence gap,
+        missing/mismatched snapshot, or cash drift.
+        """
+        net_by_instrument: dict[tuple[str, Any], float] = {}
+        last_fill_ledger_cash: float | None = None
+        known_costs = 0.0
+        for idx, (_at, _eid, event) in enumerate(seg_events, 1):
+            metadata, metrics = event["metadata"], event["metrics"]
+            if metadata.get("paper_account") not in (None, identity):
+                raise ValueError("paper_account_fill_account_mismatch")
+            count = metadata.get("ledger_fill_count")
+            if isinstance(count, bool) or not isinstance(count, int) or count != idx:
+                raise ValueError("paper_account_committed_fill_sequence_gap")
+            raw_cash = metadata.get("ledger_cash")
+            if raw_cash is None or isinstance(raw_cash, bool):
+                raise ValueError("paper_account_closed_segment_ledger_cash_missing")
+            try:
+                fill_ledger_cash = _finite_float(
+                    raw_cash, field="paper_account_closed_segment_ledger_cash",
+                )
+            except ValueError:
+                raise ValueError("paper_account_closed_segment_ledger_cash_invalid") from None
+            symbol = metadata.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError("paper_account_fill_symbol_missing")
+            raw_qty = metrics.get("fill_quantity")
+            if isinstance(raw_qty, bool):
+                raise ValueError("paper_account_fill_quantity_invalid")
+            quantity = _finite_float(raw_qty, field="paper_account_fill_quantity")
+            if quantity == 0:
+                raise ValueError("paper_account_zero_fill_quantity")
+            raw_price = metrics.get("fill_price")
+            if isinstance(raw_price, bool):
+                raise ValueError("paper_account_fill_price_invalid")
+            _finite_float(raw_price, field="paper_account_fill_price", positive=True)
+            for key in ("fee", "tax"):
+                if key in metadata:
+                    raw_cost = metadata[key]
+                    if raw_cost is None or isinstance(raw_cost, bool):
+                        raise ValueError(f"paper_account_fill_{key}_invalid")
+                    cost_val = _finite_float(raw_cost, field=f"paper_account_fill_{key}")
+                    if cost_val < 0:
+                        raise ValueError("paper_account_negative_fill_cost")
+                    known_costs += cost_val
+            if cls._is_futures_fill_metadata(metadata):
+                inst_id = str(metadata.get("instrument_id") or "").strip()
+                if not inst_id:
+                    if symbol.strip().startswith("ssf:"):
+                        inst_id = symbol.strip()
+                    else:
+                        raise ValueError("paper_account_closed_segment_instrument_missing")
+                inst_key: tuple[str, Any] = ("stock_future", inst_id)
+            else:
+                tw_key = cls._taiwan_underlying_key(symbol)
+                inst_key = ("cash_share", tw_key if tw_key is not None else symbol.strip())
+            net_by_instrument[inst_key] = net_by_instrument.get(inst_key, 0.0) + quantity
+            last_fill_ledger_cash = fill_ledger_cash
+        if not net_by_instrument or any(abs(qty) > 1e-12 for qty in net_by_instrument.values()):
+            raise ValueError("paper_account_closed_segment_open_position")
+        if (
+            not isinstance(pnl_snapshots, Mapping)
+            or closed_bid not in pnl_snapshots
+            or not isinstance(pnl_snapshots[closed_bid], Mapping)
+        ):
+            raise ValueError("paper_account_closed_segment_snapshot_missing")
+        snap = pnl_snapshots[closed_bid]
+        snap_meta = snap.get("metadata")
+        if snap_meta is not None and not isinstance(snap_meta, Mapping):
+            raise ValueError("paper_account_closed_segment_snapshot_invalid")
+        snap_meta = snap_meta or {}
+        snap_bid = snap.get("binding_id") or snap.get("runtime_binding_id")
+        if (
+            snap.get("event_type") != "pnl_snapshot"
+            or snap_bid != closed_bid
+            or snap.get("runtime_binding_id", snap_bid) != snap_bid
+            or snap_meta.get("binding_id") not in (None, snap_bid)
+            or snap_meta.get("runtime_binding_id") not in (None, snap_bid)
+            or snap.get("deployment_stage") != "paper"
+            or any(snap.get(key) != value for key, value in identity.items() if key != "deployment_mode")
+            or any(snap_meta.get(key) not in (None, value) for key, value in identity.items() if key != "deployment_mode")
+            or snap_meta.get("paper_account") not in (None, identity)
+        ):
+            raise ValueError("paper_account_closed_segment_snapshot_identity_mismatch")
+        if snap.get("created_at") is not None:
+            _, snap_dt = _parse_ledger_timestamp(
+                snap.get("created_at"), field="paper_account_closed_segment_snapshot_time",
+            )
+            if snap_dt < seg_events[-1][0]:
+                raise ValueError("paper_account_closed_segment_snapshot_predates_fill")
+        snap_metrics = snap.get("metrics")
+        if not isinstance(snap_metrics, Mapping):
+            raise ValueError("paper_account_closed_segment_snapshot_invalid")
+        snap_fill_count = snap_metrics.get("fill_count")
+        if (
+            isinstance(snap_fill_count, bool)
+            or not isinstance(snap_fill_count, int)
+            or snap_fill_count != len(seg_events)
+        ):
+            raise ValueError("paper_account_closed_segment_snapshot_fill_count_mismatch")
+        snap_open = snap_metrics.get("open_position_count")
+        if isinstance(snap_open, bool) or not isinstance(snap_open, int):
+            raise ValueError("paper_account_closed_segment_snapshot_invalid")
+        if snap_open != 0:
+            raise ValueError("paper_account_closed_segment_open_position")
+        raw_snap_init = snap_metrics.get("initial_cash")
+        if raw_snap_init is None or isinstance(raw_snap_init, bool):
+            raise ValueError("paper_account_closed_segment_initial_cash_mismatch")
+        try:
+            snap_init = _finite_float(
+                raw_snap_init, field="paper_account_closed_segment_initial_cash", positive=True,
+            )
+        except ValueError:
+            raise ValueError("paper_account_closed_segment_initial_cash_mismatch") from None
+        if not math.isclose(snap_init, starting_cash, abs_tol=1e-9, rel_tol=0.0):
+            raise ValueError("paper_account_closed_segment_initial_cash_mismatch")
+        raw_snap_cash = snap_metrics.get("cash")
+        if raw_snap_cash is None or isinstance(raw_snap_cash, bool):
+            raise ValueError("paper_account_closed_segment_ledger_cash_mismatch")
+        try:
+            snap_cash = _finite_float(raw_snap_cash, field="paper_account_closed_segment_cash")
+        except ValueError:
+            raise ValueError("paper_account_closed_segment_ledger_cash_mismatch") from None
+        if last_fill_ledger_cash is None or not math.isclose(
+            snap_cash, last_fill_ledger_cash, rel_tol=1e-12, abs_tol=1e-8,
+        ):
+            raise ValueError("paper_account_closed_segment_ledger_cash_mismatch")
+        total_known_costs = _finite_float(
+            known_costs, field="paper_account_closed_segment_known_costs",
+        )
+        return float(snap_cash), float(total_known_costs)
+
+    @classmethod
+    def _replay_account_fills(
+        cls, identity: dict[str, str], binding_ids: list[str],
+        events: list[Any], initial_cash: Any,
+        *, pnl_snapshots: Mapping[str, Any] | None = None,
+        corporate_actions: Sequence[Mapping[str, Any]] | None = None,
+        as_of_session: str | None = None,
+    ) -> PaperExecutionAlgorithm:
+        if isinstance(initial_cash, bool):
+            raise ValueError("paper_account_recorded_starting_cash_invalid")
+        starting_cash = _finite_float(initial_cash, field="paper_account_recorded_starting_cash", positive=True)
+        replay = cls(initial_cash=starting_cash)
+        ordered: list[tuple[datetime, str, dict[str, Any]]] = []
+        event_actions: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for event in events:
+            if not isinstance(event, dict):
+                raise ValueError("paper_account_unreadable_fill_event")
+            ev_type = event.get("event_type")
+            if ev_type not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:
+                raise ValueError("paper_account_unreadable_fill_event")
+            metadata = event.get("metadata")
+            if not isinstance(metadata, dict) or not isinstance(event.get("metrics"), dict):
+                raise ValueError("paper_account_unreadable_fill_event")
+            bid = event.get("binding_id") or event.get("runtime_binding_id")
+            if bid not in binding_ids or any(
+                event.get(key) != value for key, value in identity.items() if key != "deployment_mode"
+            ) or event.get("deployment_stage") != "paper":
+                raise ValueError("paper_account_fill_identity_mismatch")
+            if event.get("runtime_binding_id", bid) != bid:
+                raise ValueError("paper_account_uncommitted_or_conflicting_fill")
+            eid = event.get("event_id")
+            if not isinstance(eid, str) or not eid.strip() or eid in seen:
+                raise ValueError("paper_account_duplicate_or_missing_fill_event_id")
+            seen.add(eid)
+            if ev_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+                if metadata.get("paper_account") not in (None, identity):
+                    raise ValueError("paper_account_fill_account_mismatch")
+                event_actions.append(dict(metadata))
+                continue
+            if metadata.get("ledger_committed") is not True:
+                raise ValueError("paper_account_uncommitted_or_conflicting_fill")
+            _, stamp = _parse_ledger_timestamp(event.get("created_at"), field="paper_account_fill_time")
+            ordered.append((stamp, eid, event))
+        ordered.sort(key=lambda item: (item[0], item[1]))
+        local_counts: dict[str, int] = {}
+        replay._replay_event_ids = []
+        replay._verified_closed_segments = []
+        if ordered:
+            replay._ledger_started_at = ordered[0][2]["created_at"]
+        non_strict_bindings: list[str] = []
+        non_strict_seen: set[str] = set()
+        for _at, _eid, event in ordered:
+            meta = event["metadata"]
+            bid = event.get("binding_id") or event.get("runtime_binding_id")
+            if (
+                cls._is_futures_fill_metadata(meta)
+                or cls._is_legacy_missing_cost_cash_fill(meta.get("symbol"), meta)
+            ) and bid not in non_strict_seen:
+                non_strict_seen.add(bid)
+                non_strict_bindings.append(bid)
+        start_index = 0
+        if non_strict_bindings:
+            ancestors = set(binding_ids[:-1])
+            for bid in non_strict_bindings:
+                if bid not in ancestors:
+                    if any(
+                        cls._is_futures_fill_metadata(ev["metadata"])
+                        for _at, _eid, ev in ordered
+                        if (ev.get("binding_id") or ev.get("runtime_binding_id")) == bid
+                    ):
+                        raise ValueError("paper_account_futures_recovery_requires_settlement_history")
+                    raise ValueError("paper_account_fill_costs_missing")
+            if len(non_strict_bindings) > 1:
+                raise ValueError("paper_account_closed_segment_multiple_unsupported")
+            closed_bid = non_strict_bindings[0]
+            seg_events = [
+                item for item in ordered
+                if (item[2].get("binding_id") or item[2].get("runtime_binding_id")) == closed_bid
+            ]
+            if ordered[:len(seg_events)] != seg_events:
+                raise ValueError("paper_account_closed_segment_not_initial")
+            snap_cash, known_costs = cls._verify_closed_ancestor_segment(
+                identity, closed_bid, seg_events, starting_cash, pnl_snapshots,
+            )
+            gross_segment_pnl = _finite_float(
+                (float(snap_cash) - float(starting_cash)) + float(known_costs),
+                field="paper_account_closed_segment_realized_pnl",
+            )
+            replay._performance_binding_id = binding_ids[-1]
+            replay._paper_account = identity
+            replay._cash = float(snap_cash)
+            replay._realized_pnl = gross_segment_pnl
+            replay._total_costs = float(known_costs)
+            replay._fill_count = len(seg_events)
+            replay._first_fill_at = seg_events[0][2]["created_at"]
+            replay._last_fill_at = seg_events[-1][2]["created_at"]
+            replay._replay_event_ids.extend(eid for _at, eid, _ev in seg_events)
+            replay._verified_closed_segments.append(closed_bid)
+            local_counts[closed_bid] = len(seg_events)
+            start_index = len(seg_events)
+
+        # Deduplicate corporate actions (governed reader rows + any lifecycle
+        # corporate-action events) and interleave in ex-date order between fills.
+        dedup_actions: dict[str, dict[str, Any]] = {}
+        raw_action_inputs: list[Mapping[str, Any]] = []
+        if corporate_actions:
+            raw_action_inputs.extend(corporate_actions)
+        raw_action_inputs.extend(event_actions)
+        for idx, act in enumerate(raw_action_inputs):
+            if not isinstance(act, Mapping):
+                continue
+            aid = str(act.get("action_id") or "").strip() or f"__invalid_action_{idx}"
+            if aid not in dedup_actions:
+                dedup_actions[aid] = dict(act)
+
+        timeline: list[tuple[datetime, int, str, str, Any]] = []
+        for aid, act in dedup_actions.items():
+            eff = str(act.get("effective_date") or "").strip()
+            if as_of_session is not None and eff:
+                try:
+                    if date.fromisoformat(eff) > date.fromisoformat(str(as_of_session)[:10]):
+                        continue
+                except ValueError:
+                    pass
+            try:
+                eff_dt = datetime.fromisoformat(
+                    f"{date.fromisoformat(eff).isoformat()}T00:00:00+08:00"
+                ).astimezone(timezone.utc)
+            except ValueError:
+                eff_dt = datetime.max.replace(tzinfo=timezone.utc)
+            timeline.append((eff_dt, 0, aid, "corporate_action", act))
+        for stamp, eid, event in ordered[start_index:]:
+            timeline.append((stamp, 1, eid, "fill", event))
+        timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        for _ts, _prio, item_id, kind, item_payload in timeline:
+            if kind == "corporate_action":
+                replay._performance_binding_id = binding_ids[-1]
+                replay._paper_account = identity
+                eff = str(item_payload.get("effective_date") or "").strip()
+                replay.ApplyCorporateAction(
+                    item_payload,
+                    as_of_session=as_of_session,
+                    applied_at=f"{eff}T01:00:00Z" if eff else _iso_now(),
+                    emit_event=False,
+                )
+                continue
+            eid = item_id
+            event = item_payload
+            metadata, metrics = event["metadata"], event.get("metrics") or {}
+            bid = event.get("binding_id") or event.get("runtime_binding_id")
+            local_counts[bid] = local_counts.get(bid, 0) + 1
+            expected = replay._fill_count + 1 if metadata.get("paper_account") else local_counts[bid]
+            count = metadata.get("ledger_fill_count")
+            if isinstance(count, bool) or not isinstance(count, int) or count != expected:
+                raise ValueError("paper_account_committed_fill_sequence_gap")
+            if metadata.get("paper_account") not in (None, identity):
+                raise ValueError("paper_account_fill_account_mismatch")
+            # Futures need settlement/margin events too: refusing them is safer
+            # than inventing a cash-share book from a derivative fill.
+            if cls._is_futures_fill_metadata(metadata):
+                raise ValueError("paper_account_futures_recovery_requires_settlement_history")
+            symbol = metadata.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError("paper_account_fill_symbol_missing")
+            quantity = _finite_float(metrics.get("fill_quantity"), field="paper_account_fill_quantity")
+            price = _finite_float(metrics.get("fill_price"), field="paper_account_fill_price", positive=True)
+            if quantity == 0:
+                raise ValueError("paper_account_zero_fill_quantity")
+            if cls._is_legacy_missing_cost_cash_fill(symbol, metadata):
+                raise ValueError("paper_account_fill_costs_missing")
+            costs = 0.0
+            for key in ("fee", "tax"):
+                value = _finite_float(metadata.get(key, 0.0), field=f"paper_account_fill_{key}")
+                if value < 0:
+                    raise ValueError("paper_account_negative_fill_cost")
+                costs += value
+            replay._performance_binding_id = binding_ids[-1]
+            replay._paper_account = identity
+            replay._current_signal_metadata = dict(metadata)
+            # Instrument positions are account positions after adoption.
+            replay._current_signal_metadata["persona_binding_id"] = binding_ids[-1]
+            previous = replay._holding(replay._resolve_holding_symbol(symbol)).Quantity
+            replay._commit_fill(
+                symbol, next_quantity=previous + quantity,
+                next_cash=replay._cash - quantity * price - costs,
+                cost_delta=costs, execution_price=price,
+                price_as_of=event["created_at"], price_source="committed_paper_fill_replay",
+                filled_at=event["created_at"],
+            )
+            replay._first_fill_at = ordered[0][2]["created_at"]
+            replay._last_fill_at = event["created_at"]
+            replay._replay_event_ids.append(eid)
+        return replay
 
     def _rekey_default_instrument_positions(self, binding_id: str) -> None:
         if not binding_id or binding_id == "default":
@@ -5984,8 +7957,13 @@ class PaperExecutionAlgorithm:
         return json.loads(json.dumps(self._pending_fill_publications))
 
     def _stage_fill_publication(self, event: "OrderEvent") -> bool:
-        record = json.loads(json.dumps(event.to_dict(), allow_nan=False))
         previous = self._pending_fill_publications
+        if any(
+            isinstance(r, Mapping) and r.get("event_id") == event.event_id
+            for r in previous
+        ):
+            return True
+        record = json.loads(json.dumps(event.to_dict(), allow_nan=False))
         self._pending_fill_publications = [*previous, record]
         if not self._persist_state():
             self._pending_fill_publications = previous
@@ -6003,12 +7981,12 @@ class PaperExecutionAlgorithm:
             return False
         return True
 
-    def _record_fill(self) -> None:
-        filled_at = _iso_now()
-        if self._fill_count == 0:
-            self._first_fill_at = filled_at
+    def _record_fill(self, *, filled_at: str | None = None) -> None:
+        effective_filled_at = str(filled_at).strip() if filled_at else self._current_clock_iso()
+        if self._fill_count == 0 or self._first_fill_at is None:
+            self._first_fill_at = effective_filled_at
         self._fill_count += 1
-        self._last_fill_at = filled_at
+        self._last_fill_at = effective_filled_at
         if not self._persist_state():
             raise RuntimeError(
                 "paper fill ledger persistence failed: "
@@ -6025,6 +8003,7 @@ class PaperExecutionAlgorithm:
         execution_price: float | None = None,
         price_as_of: str | None = None,
         price_source: str = "paper_fill",
+        filled_at: str | None = None,
     ) -> None:
         """Atomically mutate and persist a fill before any fill event is published."""
         holding_symbol = self._resolve_holding_symbol(symbol)
@@ -6144,6 +8123,39 @@ class PaperExecutionAlgorithm:
                 realized_delta_eq = closed_c * (eff_price - avg_prev_eq) * sign_prev
                 avg_next_eq = eff_price
 
+            fill_session = (
+                self._taiwan_session_date(filled_at)
+                or self._taiwan_session_date(price_as_of)
+                or (
+                    self._taiwan_session_date(self._session_clock())
+                    if callable(getattr(self, "_session_clock", None))
+                    else None
+                )
+            )
+            prev_opened_session = self._taiwan_session_date(
+                eq_pos.get("opened_session") if eq_pos else None
+            )
+            prev_last_fill_session = self._taiwan_session_date(
+                eq_pos.get("last_fill_session") if eq_pos else None
+            )
+            if abs(new_qty) <= 1e-12:
+                next_opened_session = None
+                next_last_fill_session = None
+            elif abs(prev_qty) <= 1e-12 or (prev_qty > 0 and new_qty < 0) or (prev_qty < 0 and new_qty > 0):
+                next_opened_session = fill_session
+                next_last_fill_session = fill_session
+            else:
+                if prev_opened_session and fill_session:
+                    next_opened_session = min(prev_opened_session, fill_session)
+                else:
+                    # Preserve None when an existing open legacy position lacked opened_session
+                    # so a later fill never masquerades as the position's original opening date.
+                    next_opened_session = prev_opened_session
+                if prev_last_fill_session and fill_session:
+                    next_last_fill_session = max(prev_last_fill_session, fill_session)
+                else:
+                    next_last_fill_session = fill_session or prev_last_fill_session
+
             eq_record = dict(eq_pos or {})
             eq_record.update(
                 {
@@ -6160,6 +8172,8 @@ class PaperExecutionAlgorithm:
                     "mark_price": eff_price,
                     "mark_as_of": price_as_of,
                     "mark_source": price_source,
+                    "opened_session": next_opened_session,
+                    "last_fill_session": next_last_fill_session,
                     "initial_margin_reserved": 0.0,
                     "maintenance_margin_required": 0.0,
                     "unrealized_pnl": 0.0,
@@ -6214,7 +8228,7 @@ class PaperExecutionAlgorithm:
             if len(self._ledger_fill_history) > 256:
                 self._ledger_fill_history = self._ledger_fill_history[-256:]
             try:
-                self._record_fill()
+                self._record_fill(filled_at=filled_at)
             except Exception:
                 self._ledger_fill_history = self._ledger_fill_history[:prev_hist_len]
                 raise
@@ -6377,6 +8391,19 @@ class PaperExecutionAlgorithm:
                 isinstance(item, str) for item in raw_settled_contracts
             ):
                 raise ValueError("paper performance ledger settled_futures_contracts must be a list of strings")
+            raw_applied_ca_ids = payload.get("applied_corporate_action_ids", [])
+            if not isinstance(raw_applied_ca_ids, list) or not all(
+                isinstance(item, str) and item.strip() for item in raw_applied_ca_ids
+            ):
+                raise ValueError("paper performance ledger applied_corporate_action_ids must be a list of strings")
+            if len(set(raw_applied_ca_ids)) != len(raw_applied_ca_ids):
+                raise ValueError("paper performance ledger applied_corporate_action_ids contains duplicates")
+            raw_ca_refusals = payload.get("corporate_action_refusals", [])
+            if not isinstance(raw_ca_refusals, list) or not all(
+                isinstance(item, dict) for item in raw_ca_refusals
+            ):
+                raise ValueError("paper performance ledger corporate_action_refusals must be a list of objects")
+            json.dumps(raw_ca_refusals, allow_nan=False)
 
             if fill_count == 0:
                 if first_fill_at_raw is not None or last_fill_at_raw is not None:
@@ -6483,7 +8510,8 @@ class PaperExecutionAlgorithm:
                 if (
                     not isinstance(record, dict)
                     or not isinstance(record.get("event_id"), str)
-                    or record.get("event_type") != "paper_fill_simulated"
+                    or record.get("event_type")
+                    not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}
                 ):
                     raise ValueError("pending fill publication record is malformed")
                 restored_publications.append(json.loads(json.dumps(record, allow_nan=False)))
@@ -6506,6 +8534,8 @@ class PaperExecutionAlgorithm:
                     if normalized_symbol in restored or normalized_symbol in open_instrument_ids:
                         restored_episodes[normalized_symbol] = ep_id.strip()
 
+            restored_ladder = self._validated_drawdown_ladder(payload.get("drawdown_ladder"))
+            self._drawdown_ladder = restored_ladder
             self._initial_cash = initial_cash
             self._starting_cash_resolved = True
             self._cash = cash
@@ -6528,6 +8558,8 @@ class PaperExecutionAlgorithm:
             else:
                 self._last_futures_mark_diagnostic = None
             self._settled_futures_contracts = set(raw_settled_contracts)
+            self._applied_corporate_action_ids = [str(item).strip() for item in raw_applied_ca_ids]
+            self._corporate_action_refusals = [dict(item) for item in raw_ca_refusals]
             self._active_episodes = restored_episodes
             self.Securities = {}
             for symbol, price in restored_prices.items():
@@ -6542,6 +8574,18 @@ class PaperExecutionAlgorithm:
             self._pending_performance_pair = pending_performance_pair
             self._pending_fill_publications = restored_publications
             self._performance_binding_id = normalized_binding_id or None
+            if "paper_account" in payload:
+                account = payload["paper_account"]
+                lineage = payload.get("binding_lineage")
+                if (not isinstance(account, dict) or paper_account_identity(account) != account
+                        or not isinstance(lineage, list) or not lineage or len(lineage) > 4096
+                        or not all(isinstance(item, str) and item for item in lineage)
+                        or len(set(lineage)) != len(lineage)
+                        or lineage[-1] != normalized_binding_id):
+                    raise ValueError("paper_account_ledger_metadata_invalid")
+                self._paper_account = dict(account)
+                self._binding_lineage = list(lineage)
+                self._fill_replay = payload.get("fill_replay")
             if self._performance_binding_id is None:
                 self._loaded_state_missing_binding_id = True
                 self._state_binding_error = (
@@ -6613,8 +8657,19 @@ class PaperExecutionAlgorithm:
             "futures_mark_diagnostic": self._last_futures_mark_diagnostic,
             "settled_futures_contracts": sorted(self._settled_futures_contracts),
         }
+        if self._drawdown_ladder is not None:
+            payload["drawdown_ladder"] = dict(self._drawdown_ladder)
+        if self._applied_corporate_action_ids:
+            payload["applied_corporate_action_ids"] = list(self._applied_corporate_action_ids)
+        if self._corporate_action_refusals:
+            payload["corporate_action_refusals"] = list(self._corporate_action_refusals)
+        if self._paper_account is not None:
+            payload.update(paper_account=self._paper_account, binding_lineage=self._binding_lineage,
+                           fill_replay=self._fill_replay)
         try:
             serialized = json.dumps(payload, sort_keys=True, allow_nan=False)
+            if self._paper_account is not None and len(serialized.encode('utf-8')) > 8 * 1024 * 1024:
+                raise ValueError('paper_account_ledger_byte_limit')
             atomic_write_text(self._state_path, serialized)
             self._state_error = None
             return True
@@ -7648,7 +9703,13 @@ class PaperRuntimeService:
         lifecycle_outbox_path: str | os.PathLike[str] | None = None,
         final_settlement_source: Any = None,
         capital_pool_reader: Callable[[str], Mapping[str, Any] | None] | None = None,
+        corporate_action_reader: Callable[..., Mapping[str, Any]] | None = None,
+        corporate_action_root: str | os.PathLike[str] | None = None,
     ) -> None:
+        self._corporate_action_reader = corporate_action_reader
+        self._corporate_action_root = (
+            Path(corporate_action_root) if corporate_action_root is not None else None
+        )
         if final_settlement_source is None:
             from services.execution.lean_runtime.futures_session_inputs import (
                 final_settlement_source_from_env,
@@ -7744,10 +9805,11 @@ class PaperRuntimeService:
         # immutable member histories under the persona identity across replacements, also when the
         # reconciler sets a per-binding PANTHEON_PERFORMANCE_STATE_PATH (hosted): one book file per
         # persona, never one per binding (MEMBER-BOOK-ADMISSION-GAP-FILL-20261126).
-        if not configured_lifecycle_path and self._identity.persona_id:
+        if (not configured_lifecycle_path or _as_bool(os.getenv('PANTHEON_PAPER_ACCOUNT_LEDGER'))) and self._identity.persona_id:
             import hashlib
             from services.execution.lean_runtime.member_virtual_book import (
                 governed_admission_replay_source,
+                governed_official_open_source,
             )
 
             tenant_for_books = os.getenv("PANTHEON_TENANT_ID", "default")
@@ -7772,7 +9834,31 @@ class PaperRuntimeService:
                 entry_reader=_registry_entry,
                 tenant_id=(tenant_for_books.strip() or "default"),
             )
+            # Null opens of recorded marks are completed from the official daily bar of the same
+            # session (tw-official lineage only) on every observe and once at start-up, so rows
+            # written before this release are completed on the first pass after deploy
+            # (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201).
+            member_book_options["official_open_source"] = governed_official_open_source()
+        if self._corporate_action_reader is not None or self._corporate_action_root is not None:
+            from services.execution.lean_runtime.member_virtual_book import (
+                governed_corporate_action_source,
+            )
+
+            member_book_options["corporate_action_source"] = governed_corporate_action_source(
+                root=self._corporate_action_root,
+                reader=self._corporate_action_reader,
+            )
+        elif (not configured_lifecycle_path or _as_bool(os.getenv('PANTHEON_PAPER_ACCOUNT_LEDGER'))) and self._identity.persona_id:
+            from services.execution.lean_runtime.member_virtual_book import (
+                governed_corporate_action_source,
+            )
+
+            member_book_options["corporate_action_source"] = governed_corporate_action_source()
         self._member_virtual_books = MemberVirtualBooks(member_book_path, **member_book_options)
+        try:
+            self._member_virtual_books.complete_official_opens()
+        except Exception as exc:  # noqa: BLE001 - completion never blocks the runtime; retried on observe
+            log.warning("member book official open completion deferred: %s", type(exc).__name__)
         self._lifecycle_outbox = LifecycleTelemetryOutbox(resolved_lifecycle_path)
         try:
             self._lifecycle_chains = self._lifecycle_outbox.chains()
@@ -7812,8 +9898,14 @@ class PaperRuntimeService:
             capital_pool_id=self._identity.capital_pool_id or None,
             binding_resolver=self._binding_resolver,
             capital_pool_reader=capital_pool_reader,
+            signal_store=self._store,
         )
         self._algo._after_signal_context_hook = self._maybe_process_futures_lifecycle
+        self._algo._session_clock = lambda: self._valuation_now()
+        self._last_ca_tick_queried = False
+        self._account_ledger_enabled = _as_bool(os.getenv("PANTHEON_PAPER_ACCOUNT_LEDGER"))
+        self._account_adoption_attempt: tuple[str, bool] | None = None
+        self._account_adoption_retry: tuple[str, int, float] | None = None
         self._algo._member_virtual_books = self._member_virtual_books
         self._performance_state_restore_error: str | None = None
         try:
@@ -7889,6 +9981,128 @@ class PaperRuntimeService:
         if self._heartbeat_thread is not None:
             self._heartbeat_thread.join(timeout=5)
 
+    def _bind_performance_ledger(self, binding: Mapping[str, Any]) -> bool:
+        binding_id = str(binding.get('binding_id') or '')
+        if not self._account_ledger_enabled:
+            return self._algo.BindPerformanceBinding(binding_id)
+        if self._account_adoption_attempt is not None and self._account_adoption_attempt[0] == binding_id:
+            retry = getattr(self, '_account_adoption_retry', None)
+            if (self._account_adoption_attempt[1] or retry is None
+                    or retry[0] != binding_id or time.monotonic() < retry[2]):
+                return self._account_adoption_attempt[1]
+        # Successful adoption and semantic refusals are final per binding.
+        # Transient owner reads retry on drain ticks, with no sleeping or writes.
+        self._account_adoption_attempt = (binding_id, False)
+        transient_read = False
+        try:
+            identity = paper_account_identity(binding)
+            if (identity['runtime_id'] != self._identity.runtime_id
+                    or identity['capital_pool_id'] != self._identity.capital_pool_id
+                    or identity['tenant_id'] != (os.getenv('PANTHEON_TENANT_ID', 'default').strip() or 'default')):
+                raise ValueError('paper_account_runtime_identity_mismatch')
+            catalog = self._runtime_manager_client.list_by_pool(identity['capital_pool_id'])
+            lineage = verified_paper_account_lineage(binding, catalog)
+            path = self._algo._state_path
+            if path is None or path.name != paper_account_state_filename(binding):
+                raise ValueError('paper_account_state_path_mismatch')
+            # Never erase unpublished predecessor fills or an undecodable book.
+            # Binding outbox delivery retains its existing owner and retry path.
+            for item in lineage:
+                legacy_id = item['binding_id']
+                slug = (re.sub(r'[^A-Za-z0-9._-]+', '-', legacy_id).strip('._-') or 'binding')[:48]
+                legacy_name = f"{slug}-{hashlib.sha256(legacy_id.encode()).hexdigest()[:12]}.json"
+                legacy = path.parent / legacy_name
+                for candidate, keys in ((legacy, ('pending_fill_publications', 'pending_performance_pair')),
+                                        (legacy.with_name(legacy.name + '.lifecycle-outbox.json'), ('pending',))):
+                    if candidate.exists():
+                        payload = json.loads(candidate.read_text(encoding='utf-8'))
+                        if not isinstance(payload, dict) or any(payload.get(key) for key in keys):
+                            raise ValueError('paper_account_predecessor_publications_pending')
+            url = str(self._identity.telemetry_url or os.getenv('PANTHEON_TELEMETRY_URL', '')).rstrip('/')
+            if not url:
+                raise ValueError('paper_account_durable_history_unavailable')
+            request = urllib.request.Request(
+                f"{url}/api/telemetry/paper-accounts/{quote(identity['runtime_id'], safe='')}/history?{urlencode({'binding_id': binding_id})}",
+                headers={'Accept': 'application/json', 'X-Tenant-Id': identity['tenant_id'],
+                         'Authorization': 'Bearer ' + os.getenv('PANTHEON_TELEMETRY_SERVICE_TOKEN', '').strip()},
+                method='GET')
+            try:
+                response = urllib.request.urlopen(request, timeout=35)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 503:
+                    transient_read = exc.code in (500, 502, 504)
+                    raise
+                response = exc
+            except (TimeoutError, ConnectionError, urllib.error.URLError):
+                transient_read = True
+                raise
+            transient_read = getattr(response, 'code', None) == 503
+            with response:
+                try:
+                    raw = response.read(32 * 1024 * 1024 + 1)
+                except (TimeoutError, ConnectionError, urllib.error.URLError, http.client.IncompleteRead):
+                    transient_read = True
+                    raise
+                remaining = getattr(response, 'length', None)
+            if len(raw) > 32 * 1024 * 1024:
+                transient_read = False
+                raise ValueError('paper_account_history_byte_limit')
+            # HTTPResponse.read(amt) returns short fixed-length bodies at EOF
+            # without raising IncompleteRead. Its remaining length proves the
+            # interrupted transport, even if the received prefix is valid JSON.
+            if isinstance(remaining, int) and remaining > 0:
+                transient_read = True
+                raise http.client.IncompleteRead(raw, remaining)
+            history = json.loads(raw)
+            if history.get('complete') is not True:
+                reason = history.get('reason') or 'paper_account_fill_history_incomplete'
+                transient_read = reason in {
+                    'paper_account_durable_history_read_failed', 'paper_account_durable_history_unavailable',
+                    'paper_account_history_deadline', 'paper_account_history_page_timeout',
+                } or (transient_read and reason == 'paper_account_fill_history_incomplete')
+                raise ValueError(reason)
+            transient_read = False
+            if (history.get('paper_account') != identity
+                    or history.get('binding_lineage') != [item['binding_id'] for item in lineage]):
+                raise ValueError('paper_account_history_lineage_mismatch')
+            if history.get('unfunded') is True:
+                if len(lineage) != 1 or history.get('events') != [] or self._algo._fill_count:
+                    raise ValueError('paper_account_unfunded_history_conflict')
+                if self._algo._starting_cash_resolved:
+                    history['initial_cash'] = self._algo._initial_cash
+                else:
+                    # A genuinely new, fill-free account uses the existing pool
+                    # funding contract, isolated so refusal never writes a book.
+                    funding = PaperExecutionAlgorithm(capital_pool_id=identity['capital_pool_id'],
+                        capital_pool_reader=self._algo._capital_pool_reader)
+                    funding.BindRuntimeBinding(binding)
+                    funding._ensure_starting_cash()
+                    history['initial_cash'] = funding._initial_cash
+            if 'corporate_actions' not in history and history.get('events'):
+                ca_rows = self._read_corporate_actions_for_events(history['events'])
+                if ca_rows is not None:
+                    history['corporate_actions'] = ca_rows
+            ok = self._algo.BindPerformanceAccount(binding, catalog, history=history)
+            self._account_adoption_attempt = (binding_id, ok)
+            self._account_adoption_retry = None
+            return ok
+        except Exception as exc:
+            self._algo._state_binding_error = (str(exc) if isinstance(exc, ValueError)
+                                               and str(exc).startswith('paper_account_')
+                                               else 'paper_account_history_owner_unavailable')
+            if transient_read:
+                previous = getattr(self, '_account_adoption_retry', None)
+                failures = min(previous[1] + 1, 7) if previous and previous[0] == binding_id else 1
+                delay = min(5 * 2 ** (failures - 1), 300)
+                self._account_adoption_retry = (binding_id, failures, time.monotonic() + delay)
+                log.warning('paper account adoption refused binding=%s reason=%s error_type=%s retry_in_seconds=%s',
+                            binding_id, self._algo._state_binding_error, type(exc).__name__, delay)
+            else:
+                self._account_adoption_retry = None
+                log.warning('paper account adoption refused binding=%s reason=%s retryable=false',
+                            binding_id, self._algo._state_binding_error)
+            return False
+
     def drain_once(self) -> dict[str, Any]:
         # Lifecycle replay performs remote I/O and a durable JSON rewrite.  It
         # must not hold the service-state lock: readiness/heartbeat readers
@@ -7919,7 +10133,7 @@ class PaperRuntimeService:
                     or binding.get("runtime_binding_id")
                     or ""
                 )
-                if not self._algo.BindPerformanceBinding(binding_id):
+                if not self._bind_performance_ledger(binding):
                     ledger = self._algo.performance_ledger()
                     ledger_binding_failed = True
                     self._performance_telemetry = {
@@ -7951,7 +10165,11 @@ class PaperRuntimeService:
                 else:
                     self._last_skipped_status = None
                     self._algo._drained_signal_contexts.clear()
+                    self._maybe_apply_corporate_actions()
+                    fills_before = self._algo._fill_count
                     self._consumer.drain(algo=self._algo)
+                    if not self._last_ca_tick_queried and self._algo._fill_count > fills_before:
+                        self._maybe_apply_corporate_actions()
                     self._maybe_process_futures_lifecycle()
                     self._last_drain_at = _iso_now()
                     self._last_error = None
@@ -7971,6 +10189,121 @@ class PaperRuntimeService:
                 # failure through the normal heartbeat diagnostics path.
                 self._maybe_emit_heartbeat()
             return self.snapshot()
+
+    def _corporate_action_store_available(self) -> bool:
+        if getattr(self, "_corporate_action_reader", None) is not None:
+            return True
+        from services.source_ingestion.corporate_action_reader import _path as _ca_db_path
+
+        root = resolve_corporate_action_store_root(getattr(self, "_corporate_action_root", None))
+        return _ca_db_path(root).is_file()
+
+    def _read_corporate_actions_for_events(
+        self, events: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]] | None:
+        if not self._corporate_action_store_available():
+            return None
+        symbols: set[str] = set()
+        dates: list[date] = []
+        for ev in events:
+            if not isinstance(ev, Mapping):
+                continue
+            meta = ev.get("metadata")
+            if isinstance(meta, Mapping):
+                mapped = taiwan_corporate_action_symbol(meta.get("symbol"))
+                if mapped:
+                    symbols.add(mapped)
+            dt = _parse_iso_utc(ev.get("created_at"))
+            if dt is not None:
+                dates.append((dt + timedelta(hours=8)).date())
+        if not symbols:
+            return []
+        valuation_now = getattr(self, "_valuation_now", None)
+        now_dt = valuation_now() if callable(valuation_now) else datetime.now(timezone.utc)
+        end_day = (now_dt + timedelta(hours=8)).date()
+        start_day = min(dates) if dates else end_day
+        if start_day > end_day:
+            start_day = end_day
+        from services.source_ingestion.corporate_action_reader import (
+            CorporateActionUnavailable,
+            MAX_SPAN_DAYS,
+        )
+
+        if (end_day - start_day).days > MAX_SPAN_DAYS:
+            start_day = end_day - timedelta(days=MAX_SPAN_DAYS)
+        try:
+            res = read_governed_corporate_actions(
+                sorted(symbols),
+                start_day.isoformat(),
+                end_day.isoformat(),
+                root=getattr(self, "_corporate_action_root", None),
+                as_of=now_dt.isoformat().replace("+00:00", "Z"),
+                reader=getattr(self, "_corporate_action_reader", None),
+            )
+            return list(res.get("actions") or [])
+        except CorporateActionUnavailable as exc:
+            log.warning("corporate action store unavailable during account recovery: %s", exc)
+            return None
+
+    def _maybe_apply_corporate_actions(self) -> list[dict[str, Any]]:
+        """Query governed ``tw_corporate_action`` once per tick for eligible held Taiwan symbols only."""
+        self._last_ca_tick_queried = False
+        entitlements = self._algo._held_corporate_action_entitlements()
+        if not entitlements or not self._corporate_action_store_available():
+            return []
+        valuation_now = getattr(self, "_valuation_now", None)
+        now_dt = valuation_now() if callable(valuation_now) else datetime.now(timezone.utc)
+        end_day = (now_dt + timedelta(hours=8)).date()
+        account_first_session = self._algo._taiwan_session_date(self._algo._first_fill_at)
+        eligible_symbols: list[str] = []
+        eligible_starts: list[date] = []
+        for sym, opened_session in sorted(entitlements.items()):
+            basis_session = opened_session or account_first_session
+            if basis_session is not None:
+                try:
+                    sym_start = date.fromisoformat(basis_session) + timedelta(days=1)
+                except ValueError:
+                    sym_start = end_day - timedelta(days=30)
+            else:
+                sym_start = end_day - timedelta(days=30)
+            if sym_start <= end_day:
+                eligible_symbols.append(sym)
+                eligible_starts.append(sym_start)
+        if not eligible_symbols:
+            return []
+        start_day = min(eligible_starts)
+        from services.source_ingestion.corporate_action_reader import (
+            CorporateActionUnavailable,
+            MAX_SPAN_DAYS,
+        )
+
+        if (end_day - start_day).days > MAX_SPAN_DAYS:
+            start_day = end_day - timedelta(days=MAX_SPAN_DAYS)
+        if start_day > end_day:
+            start_day = end_day
+        as_of_iso = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        self._last_ca_tick_queried = True
+        try:
+            result = read_governed_corporate_actions(
+                eligible_symbols,
+                start_day.isoformat(),
+                end_day.isoformat(),
+                root=getattr(self, "_corporate_action_root", None),
+                as_of=as_of_iso,
+                reader=getattr(self, "_corporate_action_reader", None),
+            )
+        except CorporateActionUnavailable as exc:
+            log.warning("corporate action reader unavailable for held symbols %s: %s", eligible_symbols, exc)
+            return []
+        actions = result.get("actions") or []
+        if not actions:
+            return []
+        return self._algo.ApplyCorporateActions(
+            actions,
+            as_of_session=end_day.isoformat(),
+            applied_at=as_of_iso,
+            emit_event=True,
+        )
 
     def _maybe_process_futures_lifecycle(self) -> None:
         contexts = list(self._algo._drained_signal_contexts)
@@ -8113,8 +10446,8 @@ class PaperRuntimeService:
                     or binding.get("runtime_binding_id")
                     or ""
                 )
-                if binding_id:
-                    self._algo.BindPerformanceBinding(binding_id)
+                if binding_id and not self._bind_performance_ledger(binding):
+                    raise RuntimeError(self._algo.performance_ledger().get('state_binding_error'))
             effective_source = (
                 final_settlement_source
                 if final_settlement_source is not None
@@ -8467,8 +10800,8 @@ class PaperRuntimeService:
         return exact_payload
 
     def _on_order_event(self, event: OrderEvent) -> None:
-        """Event sink: a committed paper fill is never undone by publication."""
-        if event.event_type != "paper_fill_simulated":
+        """Event sink: a committed paper fill or corporate action is never undone by publication."""
+        if event.event_type not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:
             self._handle_order_event(event)
             return
         try:
@@ -8660,6 +10993,7 @@ class PaperRuntimeService:
                     source_ref=mark.get("source_ref"), members=member_views,
                     bar_frequency=signal_metadata["portfolio_bar_frequency"],
                     open_price=mark.get("open"),
+                    open_source=mark.get("open_source"),
                 )
                 signal_metadata["member_virtual_books"] = self._member_book_snapshot(
                     binding_id=signal_metadata["binding_id"],
@@ -8806,6 +11140,16 @@ class PaperRuntimeService:
                 or bool(telemetry_metadata.get("noop_reason"))
             ):
                 telemetry_metadata.setdefault("risk_status", "skipped")
+        elif event.event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+            metrics = {
+                "action": event.action,
+                "quantity_before": event.metadata.get("quantity_before"),
+                "quantity_after": event.metadata.get("quantity_after"),
+                "quantity_factor": event.metadata.get("quantity_factor"),
+                "price_factor": event.metadata.get("price_factor"),
+                "cash_delta": event.metadata.get("cash_delta"),
+                "submitted_to_broker": False,
+            }
         else:
             metrics = {
                 "fill_quantity": event.quantity,
@@ -8942,7 +11286,50 @@ class PaperRuntimeService:
                 batch=batch,
             )
         if lifecycle_payload is None and not canonical_lifecycle:
-            self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
+            builder = getattr(self._telemetry, "build_event", None)
+            sender = getattr(self._telemetry, "emit_payload", None)
+            if (
+                event.event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+                and callable(builder)
+                and callable(sender)
+            ):
+                built = builder(
+                    event.event_type,
+                    metrics,
+                    metadata=telemetry_metadata,
+                    event_id=event.event_id,
+                    created_at=event.created_at,
+                )
+                if built is not None:
+                    delivered = sender(built)
+                    if (
+                        delivered is False
+                        and getattr(self._telemetry, "enabled", False)
+                        and self._algo._durable_fill_publication
+                    ):
+                        raise RuntimeError(
+                            f"corporate action telemetry delivery deferred for {event.event_id}"
+                        )
+                elif (
+                    getattr(self._telemetry, "enabled", False)
+                    and self._algo._durable_fill_publication
+                ):
+                    raise RuntimeError(
+                        f"corporate action telemetry payload build failed for {event.event_id}"
+                    )
+                else:
+                    self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
+            else:
+                delivered = self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
+                if (
+                    event.event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+                    and delivered is False
+                    and getattr(self._telemetry, "enabled", False)
+                    and self._algo._durable_fill_publication
+                ):
+                    raise RuntimeError(
+                        f"corporate action telemetry delivery deferred for {event.event_id}"
+                    )
 
         if (
             committed_fill
@@ -9254,6 +11641,13 @@ class PaperRuntimeService:
             return
 
         sample = valuation.sample
+        try:
+            # The pool drawdown ladder follows the pool's equity at every valuation, not only at order time.
+            self._algo.advance_drawdown_ladder(
+                policy=self._resolve_active_risk_policy(), equity=sample.portfolio_value, as_of=sample.as_of,
+            )
+        except Exception as exc:  # noqa: BLE001 - never breaks valuation; the next order re-steps the ladder
+            log.warning("drawdown ladder valuation step skipped: %s", type(exc).__name__)
         tracker_checkpoint = self._drawdown_tracker.export_state()
         try:
             drawdown_metrics = self._drawdown_tracker.observe(
@@ -9302,6 +11696,8 @@ class PaperRuntimeService:
                 ledger["positions"], {symbol: mark.price for symbol, mark in provider_marks.items()}
             ),
         }
+        if ledger.get("paper_account") is not None:
+            metadata["paper_account"] = dict(ledger["paper_account"])
         common_metrics = {
             "portfolio_value": sample.portfolio_value,
             "initial_cash": sample.initial_cash,
