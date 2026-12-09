@@ -624,7 +624,8 @@ def _settle(world: World, run_id: str) -> None:
     """Wait until this process's executor thread for the run has fully exited."""
     deadline = time.monotonic() + 30
     while run_id in world.research._retrain_active_runs:
-        assert time.monotonic() < deadline, "executor thread never exited"
+        if time.monotonic() >= deadline:
+            pytest.fail("executor thread never exited")
         time.sleep(0.05)
 
 

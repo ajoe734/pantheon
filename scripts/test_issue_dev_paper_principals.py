@@ -1349,6 +1349,28 @@ def test_dev_memory_writeback_principals_are_least_privilege_and_wired(tmp_path,
         assert env["PANTHEON_MEMORY_AUTH_TOKEN_FILE"].endswith("/run/pantheon-principals/" + variable + "}")
 
 
+def test_consultation_publish_history_reader_is_viewer_and_wired_to_consultation_only():
+    import time
+    import yaml
+
+    variable = "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN"
+    assert variable in CONSUMER_FILES["consultation-svc"]
+    assert all(variable not in names for consumer, names in CONSUMER_FILES.items() if consumer != "consultation-svc")
+    now = int(time.time())
+    values = issue_environment(configured(), now=now)
+    claims = verify(values[variable], now=now + 1)
+    assert claims["sub"] == "pantheon-dev-consultation-case-file-publish-history-reader"
+    assert claims["roles"] == ["viewer"]
+    assert not {"persona_pool_publisher", "operator", "admin", "approver", "service"} & set(claims["roles"])
+    assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
+    assert values[variable + "_FILE"] == "/run/pantheon-principals/" + variable
+    env = yaml.safe_load(Path("docker-compose.yml").read_text())["services"]["consultation-svc"]["environment"]
+    assert env[variable + "_FILE"] == "${" + variable + "_FILE:-/run/pantheon-principals/" + variable + "}"
+    assert env["PANTHEON_BFF_URL"].endswith("http://operator-bff:8001}")
+    assert issuer.revoked_environment(
+        {**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})[variable] == ""
+
+
 def test_persona_mcp_environment_issues_persistent_private_secrets_and_dev_only_flags(tmp_path, monkeypatch, capsys):
     import re
     import yaml

@@ -139,6 +139,14 @@ READERS = {
         "pantheon-dev-consultation-case-file-research-reader",
         "service",
     ),
+    # Consultation panel case file (empty-pool envelope publication) -> BFF GET
+    # /bff/personas/{id}/strategy-pool/publish-history ONLY. That route admits persona_pool_publisher (the
+    # publish write role) or any BFF read role; viewer is the read-only one, so no publish/operator/admin
+    # authority is issued. Distinct read subject; file-delivered only.
+    "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN": (
+        "pantheon-dev-consultation-case-file-publish-history-reader",
+        "viewer",
+    ),
     # Consultation executor -> memory learn-feedback writeback ONLY as write_authority consultation-svc.
     # Role consultation-svc is in the memory write set and satisfies the authority check; no
     # operator/admin/system/memory-writer role, so it cannot represent any other memory writer.
@@ -366,6 +374,7 @@ CONSUMER_FILES = {
                          "CONSULTATION_TELEMETRY_READ_TOKEN",
                          "CONSULTATION_RESEARCH_SERVICE_TOKEN",
                          "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN",
+                         "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN",
                          # Same principal as the persona daily-cycle reader: meeting case files read Search
                          # through PANTHEON_SEARCH_SERVICE_TOKEN_FILE so reissued claims rotate in place.
                          "PERSONA_SEARCH_SERVICE_TOKEN"),
