@@ -685,8 +685,10 @@ def _persistent_secret_file(path: Path, *, label: str) -> str:
             raise ValueError(f"{label} token file must be private")
         token = resolved.read_text(encoding="utf-8").strip()
     if len(token) < 32:
+        created_parent = not resolved.parent.exists()
         resolved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(resolved.parent, 0o700)
+        if created_parent:
+            os.chmod(resolved.parent, 0o700)
         token = secrets.token_urlsafe(48)
         descriptor, temporary = tempfile.mkstemp(prefix=".secret-", dir=resolved.parent)
         try:

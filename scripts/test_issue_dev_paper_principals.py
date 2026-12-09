@@ -1456,3 +1456,20 @@ def test_persona_mcp_environment_issues_persistent_private_secrets_and_dev_only_
                         assert str(svc_env.get(key, "")).lower() not in {"true", "real"}, (
                             f"{compose_file.name}:{svc_name}:{key} must not enable dev P2 MCP"
                         )
+
+
+def test_persistent_secret_file_does_not_chmod_preexisting_parent_dir(tmp_path):
+    """Existing shared parent directories (e.g. /tmp in contract tests) must not be chmodded."""
+    from scripts import issue_dev_paper_principals as m
+
+    existing_parent = tmp_path / "shared-parent"
+    existing_parent.mkdir(mode=0o755)
+    os.chmod(existing_parent, 0o755)
+    token_path = existing_parent / "broker.token"
+    env = m.broker_environment({
+        "PANTHEON_ENV": "dev",
+        "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(token_path),
+    })
+    assert len(env["PERSONA_TOOL_BROKER_TOKEN"]) >= 32
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    assert existing_parent.stat().st_mode & 0o777 == 0o755
