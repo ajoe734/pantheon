@@ -44,9 +44,8 @@ has no new writer: only the existing `dev-pair` deployer dispatches Nonprod Depl
 `scripts/test_dev_green_commit_deploy_trigger.py` pins the concurrency expression,
 the `workflow_run` trigger and job conditions, the cron offset, unchanged dispatch
 inputs, and the decision fixtures (served commit, superseded green commit, served
-commit while tip is not green). `scripts/test_isolated_l12_provider_workflow.py` and
-`scripts/test_release_gate_current_run.py` do not pin `branch-ci.yml` (they cover
-`nonprod-deploy.yml` and a stage0 workflow), so they are unchanged.
+commit while tip is not green). `scripts/test_release_gate_current_run.py` does not pin `branch-ci.yml` (it covers
+a stage0 workflow), so it is unchanged.
 
 ## Unchanged frontend: a gate or pre-switch deploy failure keeps the backend
 

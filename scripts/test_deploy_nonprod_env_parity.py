@@ -765,7 +765,7 @@ def test_dev_deploy_step_maps_steady_collector_pull_var_to_env() -> None:
 def test_model_chain_variable_reaches_every_deploy_path_and_refusal_is_advisory() -> None:
     """One repo/environment variable feeds deploy, restore, return and compensation."""
     workflow = (REPO_ROOT / ".github" / "workflows" / "nonprod-deploy.yml").read_text(encoding="utf-8")
-    assert workflow.count("OPENCLAW_MODEL_CHAIN: ${{ vars.OPENCLAW_MODEL_CHAIN }}") == 4
+    assert workflow.count("OPENCLAW_MODEL_CHAIN: ${{ vars.OPENCLAW_MODEL_CHAIN }}") == 2
     assert "inputs.OPENCLAW_MODEL_CHAIN" not in workflow  # a variable, never a dispatch input
     source = _read_deploy_script()
     assert 'OPENCLAW_MODEL_CHAIN=$(shell_quote "${OPENCLAW_MODEL_CHAIN:-}")' in source
@@ -785,8 +785,8 @@ def test_openai_api_route_secrets_reach_every_deploy_path_without_dispatch_input
         assert f'{var}="${{{var}:-}}" \\' in deploy  # exported to the compose invocation
     for n, suffix in ((1, ""), (2, "_2")):
         assert f'DEV_OPENCLAW_OPENAI_API_KEY{suffix}="${{DEV_OPENCLAW_OPENAI_API_KEY{suffix}:-}}"' in deploy
-        # deploy, restore, same-final return, compensation and the dev-artifact steps all pass both secrets
-        assert wf_text.count(f"DEV_OPENCLAW_OPENAI_API_KEY{suffix}: ${{{{ secrets.DEV_OPENCLAW_OPENAI_API_KEY{suffix} }}}}") >= 7
+        # deploy, compensation and the dev-artifact steps all pass both secrets
+        assert wf_text.count(f"DEV_OPENCLAW_OPENAI_API_KEY{suffix}: ${{{{ secrets.DEV_OPENCLAW_OPENAI_API_KEY{suffix} }}}}") >= 4
     inputs = yaml.safe_load(wf_text)[True]["workflow_dispatch"]["inputs"]
     assert len(inputs) <= 25
     assert not any("openai_api" in name.lower() for name in inputs)

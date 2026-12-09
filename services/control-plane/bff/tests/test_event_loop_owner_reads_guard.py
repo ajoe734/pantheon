@@ -226,92 +226,93 @@ def test_me_and_readiness_stay_responsive_while_persona_league_blocks(monkeypatc
     httpx = pytest.importorskip("httpx")
     from services.control_plane.bff.personas.service import PersonaService
 
-    hold_seconds = 5.0
-    entered = threading.Event()
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
 
     def _blocking_owner_read(self, *_args, **_kwargs):
         entered.set()
-        time.sleep(hold_seconds)  # stands in for a blocking owner read
-        return {"data": [], "items": [], "page_info": {}, "meta": {}}
+        try:
+            release.wait(timeout=10.0)  # stands in for a blocking owner read
+            return {"data": [], "items": [], "page_info": {}, "meta": {}}
+        finally:
+            finished.set()
 
     monkeypatch.setattr(PersonaService, "get_persona_league", _blocking_owner_read)
 
-    async def _drive(app) -> dict[str, float]:
+    async def _drive(app) -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://bff.test") as client:
             league = asyncio.create_task(
                 client.get("/bff/management/persona-league", headers=HEADERS)
             )
-            # The league task is scheduled first; if its handler blocks the
-            # event loop, the probes below cannot even start until it returns,
-            # so latency is measured from the moment all three are created.
-            started = time.perf_counter()
+            try:
+                for _ in range(200):
+                    if entered.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert entered.is_set(), "persona-league never reached the stubbed owner read"
 
-            async def _timed(path: str) -> float:
-                response = await client.get(path, headers=HEADERS)
-                assert response.status_code < 500, response.text
-                return time.perf_counter() - started
+                async def _probe(path: str) -> None:
+                    response = await client.get(path, headers=HEADERS)
+                    assert response.status_code < 500, response.text
 
-            me_task = asyncio.create_task(_timed("/bff/me"))
-            readiness_task = asyncio.create_task(_timed("/bff/auth/readiness"))
-            me, readiness = await asyncio.gather(me_task, readiness_task)
-            assert entered.wait(timeout=2), "persona-league never reached the stubbed owner read"
-            await league
-            return {"me": me, "readiness": readiness}
+                await asyncio.gather(_probe("/bff/me"), _probe("/bff/auth/readiness"))
+                # Both probes finished while the blocking persona-league read was still held.
+                assert entered.is_set() and not finished.is_set()
+            finally:
+                release.set()
+                await league
+                assert finished.wait(timeout=10.0)
 
     with _isolated_final_read_models() as client:
-        timings = asyncio.run(_drive(client.app))
-
-    print(f"concurrency timings (seconds): {timings}")
-    assert timings["me"] < 1.0, timings
-    assert timings["readiness"] < 1.0, timings
+        asyncio.run(_drive(client.app))
 
 
 def test_performance_attribution_blocking_read_does_not_stall_me_or_livez(monkeypatch) -> None:
     httpx = pytest.importorskip("httpx")
     from services.control_plane.bff.agora.performance import service as agora_perf
 
-    entered = threading.Event()
-    hold_seconds = 4.0
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
 
     def _blocking_owner_read(*_args, **_kwargs):
         entered.set()
-        time.sleep(hold_seconds)  # stands in for the ~12s hosted owner read
-        return {"data": [], "items": [], "meta": {}}
+        try:
+            release.wait(timeout=10.0)  # stands in for the ~12s hosted owner read
+            return {"data": [], "items": [], "meta": {}}
+        finally:
+            finished.set()
 
     monkeypatch.setattr(agora_perf, "pm12_performance_attribution_response", _blocking_owner_read)
     assert not inspect.iscoroutinefunction(
         _route_endpoint_for_probe("/bff/management/performance-attribution")
     )
 
-    async def _drive(app) -> dict[str, float]:
+    async def _drive(app) -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://bff.test") as client:
             attribution = asyncio.create_task(
                 client.get("/bff/management/performance-attribution", headers=HEADERS)
             )
-            for _ in range(200):  # let the handler reach the blocking read
-                if entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert entered.is_set(), "performance-attribution never reached the stubbed owner read"
-            started = time.perf_counter()
+            try:
+                for _ in range(200):  # let the handler reach the blocking read
+                    if entered.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                assert entered.is_set(), "performance-attribution never reached the stubbed owner read"
 
-            async def _timed(path: str) -> float:
-                response = await client.get(path, headers=HEADERS)
-                assert response.status_code < 500, response.text
-                return time.perf_counter() - started
+                async def _probe(path: str) -> None:
+                    response = await client.get(path, headers=HEADERS)
+                    assert response.status_code < 500, response.text
 
-            me, livez = await asyncio.gather(_timed("/bff/me"), _timed("/livez"))
-            await attribution
-            return {"me": me, "livez": livez}
+                await asyncio.gather(_probe("/bff/me"), _probe("/livez"))
+                # Both probes finished while the blocking attribution read was still held.
+                assert entered.is_set() and not finished.is_set()
+            finally:
+                release.set()
+                await attribution
+                assert finished.wait(timeout=10.0)
 
     with _isolated_final_read_models() as client:
-        timings = asyncio.run(_drive(client.app))
-
-    print(f"performance-attribution concurrency timings (seconds): {timings}")
-    assert timings["me"] < 1.0, timings
-    assert timings["livez"] < 1.0, timings
+        asyncio.run(_drive(client.app))
 
 
 def _route_endpoint_for_probe(path: str):

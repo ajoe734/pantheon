@@ -159,9 +159,8 @@ Final verification and same-final return (`restore-final`) reuse the existing gu
    - `PANTHEON_DEPLOY_SEALED_FROM_JSON` and `PANTHEON_DEPLOY_SEALED_TO_JSON` (carrying the reversed seals)
    This restores the hosted FE symlink via the authoritative frontend deploy owner under the active delegated lease before the BFF containers are started. If the live symlink already matches the target release, the switch is safely identified as redundant and skipped without error.
 
-2. **Deduplicated Release Verification & Opt-in Roundtrip Entry**:
+2. **Deduplicated Release Verification**:
    The workflow step `final_artifact_verify` reuses `scripts/compensate_cross_repo_release.sh` with `PANTHEON_DEV_ARTIFACT_OPERATION=verify` and `PANTHEON_DEV_ARTIFACT_TARGET=final`. This deduplicates the lease lifecycle (acquire, heartbeat, verify, release) and error handling, ensuring identical lease ownership semantics between compensation rollback and candidate admission verification.
-   Additionally, an optional workflow dispatch input `run_exact_artifact_roundtrip` (boolean, default false) executes a same-job baseline restore followed by a same-final return using unchanged original seals under the active lease. When enabled, actual roundtrip leg outcomes feed directly into release retirement and compensation enforcement.
 
 3. **Credential Preflight Isolation**:
    `deploy_nonprod_vm.sh` enforces full actor credential checks (`VIEWER`, `APPROVER`, `RISK_OWNER`, `OPERATOR_A`, `OPERATOR_B`) and human-provisioned OpenClaw tokens for normal VM deployment routines. During `--artifact-verify`, deploy-time runtime credential preflights are bypassed because verification probes already-deployed containers without recreating services. Conversely, during `--artifact-restore` and `--artifact-restore-final`, full runtime credential checks are retained because restoration recreates container services via docker-compose; missing credentials fail closed before any FE or container mutation is attempted.
@@ -170,7 +169,7 @@ Final verification and same-final return (`restore-final`) reuse the existing gu
    `compensate_cross_repo_release.sh` reads the run ID retained in `release-controller-accepted.json` and resolves that run's immutable `head_sha` through the existing `GitHubClient.get_run`; that is the admitted FE controller commit (not the FE candidate SHA or the BE controller SHA). It is exported as `PANTHEON_DEV_FE_CONTROLLER_SHA` and forwarded to the VM. FE `restore-sealed` exits before the FE controller's own expected-HEAD and tracked-clean checks, so `deploy_nonprod_vm.sh` applies the same semantics before executing the script: the script must be the checkout's `scripts/deploy-dev-vm.sh`, the checkout HEAD must equal the admitted commit, and the script plus `scripts/atomic-symlink-cas.py` and `scripts/atomic-release-manifest.py` must be tracked and unmodified. `restore-final` fails closed when no admitted identity is supplied. No controller service, lock, or copy of FE code is added.
 
 5. **Candidate Compose Context and Retirement**:
-   The final verify and both roundtrip legs receive `PANTHEON_DEV_ARTIFACT_CANDIDATE_COMPOSE_FILE` as `<DEV_DEPLOY_WORKTREE_ROOT>/dev-<root|bff>/docker-compose.yml` (the layout of `prepare_deploy_worktree`; `component=bff` selects `dev-bff`) plus `PANTHEON_DEV_ARTIFACT_CANDIDATE_COMPONENT`. The direct deploy remote resolver keeps its existing `$HOME/pantheon-ci-deploy/managed-deploy-worktrees` default, but compensation and the workflow's local prepare do not: final compensation requires an explicitly configured `DEV_DEPLOY_WORKTREE_ROOT` containing the candidate Compose for the actual component and the sealed digest, and a missing or unconfigured path is rejected (fail closed) rather than falling back to the VM `$HOME`. The receipt compose digest is still verified; there is no alias or directory search. Release-case retirement is `accepted` only for a successful frontend release, final verify and (when opted in) both roundtrip legs; otherwise it runs only after a successful compensation, as `compensated`. A failed roundtrip leg with failed compensation never retires.
+   The final verify receives `PANTHEON_DEV_ARTIFACT_CANDIDATE_COMPOSE_FILE` as `<DEV_DEPLOY_WORKTREE_ROOT>/dev-<root|bff>/docker-compose.yml` (the layout of `prepare_deploy_worktree`; `component=bff` selects `dev-bff`) plus `PANTHEON_DEV_ARTIFACT_CANDIDATE_COMPONENT`. The direct deploy remote resolver keeps its existing `$HOME/pantheon-ci-deploy/managed-deploy-worktrees` default, but compensation and the workflow's local prepare do not: final compensation requires an explicitly configured `DEV_DEPLOY_WORKTREE_ROOT` containing the candidate Compose for the actual component and the sealed digest, and a missing or unconfigured path is rejected (fail closed) rather than falling back to the VM `$HOME`. The receipt compose digest is still verified; there is no alias or directory search. Release-case retirement is `accepted` only for a successful frontend release, final verify and (when opted in) both roundtrip legs; otherwise it runs only after a successful compensation, as `compensated`. A failed roundtrip leg with failed compensation never retires.
 
 6. **Source-Level CLI Integration Test Coverage (AC5)**:
    `test_full_cli_restore_final_executes_original_bff_chain` runs `deploy_nonprod_vm.sh --artifact-restore-final` from a hostile working directory through the original guarded sender, original bootstrap and remote watchdog (real pulses, guard FD and exit status), the deploy payload, the ORIGINAL driver and library bytes taken from the admitted controller commit, and the external `dev_artifact_compensation_evidence.py readback` validator, which consumes the driver-generated readback. Baseline manifest, candidate receipt and final FE seal are produced by the original driver in-process beforehand. Synthetic boundaries (not hosted evidence): a PATH `ssh` runs the remote command locally and substitutes the fixed `/home/...` artifact-store constants in the transported payload; a PATH `python3` shim patches only the driver/validator path and hostname constants and swaps Docker/HTTP for the driver test models; the FE deploy command is an explicit mock that records its env and switches the live link (the real FE controller/CAS is covered by the independent FE tests and the parent hosted roundtrip). Negative cases reject a tampered final FE seal after the driver readback and an unadmitted FE controller commit before any FE or driver action. Hosted environment execution and parent business data acceptance remain separate boundaries.
@@ -196,7 +195,7 @@ rejected candidate while `deployment.json` still showed the old pair accepted.
   `minio-init`, `source-ingest-controller-migrate`) the image id, whether it has a
   healthcheck, and the recorded `PANTHEON_TENANT_ID` / `GIT_SHA` from its
   `Config.Env` (only those two names are read; the filter runs in Docker's
-  formatter). v1 manifests are still accepted for `verify` and the roundtrip but
+  formatter). v1 manifests are still accepted for `verify` but
   cannot be used for whole-stack scope.
 * **No new archives.** Other services add no tar (hosted: 54 images, 7.8 GB
   with shared layers, disk 111/193 GB, release-artifacts 3.1 GB; see
@@ -213,8 +212,8 @@ rejected candidate while `deployment.json` still showed the old pair accepted.
 * **Scope.** `--scope auto|images|stack` (`PANTHEON_DEV_ARTIFACT_SCOPE`). `auto` is
   whole-stack for a baseline `restore` of a v2 baseline: the deploy job compensation
   (`rollback_dev_bff_on_failure` and the `deploy_compensation` step) and
-  `compensate_cross_repo_release.sh`. `restore-final`, `verify`, and the roundtrip
-  baseline restore (workflow sets `images`) keep the three-image scope.
+  `compensate_cross_repo_release.sh`. `restore-final` and `verify`
+  keep the three-image scope.
 * **Restore** extends `restore_images` (no second path). It first checks every
   recorded image is held and names missing services before any mutation; then runs
   the unchanged three-service `up --force-recreate --wait --wait-timeout 120`; stops
@@ -238,29 +237,6 @@ rejected candidate while `deployment.json` still showed the old pair accepted.
   only); the deploy shell turns it into an `::error::` line and a job-summary
   section: "the stack is mixed" for mismatches or "compensation NOT proven" for
   missing images. The run fails; database migrations are not rolled back.
-
-## Compensation drill
-
-**Run:** dispatch `nonprod-deploy` for dev/root with `compensation_drill=true`,
-strict auth, a requested pair different from the served pair, and none of
-`isolated_provider_qualification`, `hosted_all12_chain`,
-`run_exact_artifact_roundtrip` or `bootstrap_empty_host`; any of those (or a
-non strict profile) is rejected before mutation, and a requested pair equal to
-the served pair is refused before the lease because restoring identical images
-proves nothing. Record the result as a drill against item 4 of
-HOSTED-DEPLOY-WINDOW-ATTRIBUTION-ACCEPTANCE-20261106.
-
-**Flow:** candidate deploy and seal, then the step "Intentional compensation
-drill failure after candidate stack is up" fails (no VM access), then the one
-existing compensation step and per-service readback run unchanged. The job
-summary and the `pantheon-dev-compensation-drill-<run>-<attempt>` marker state
-that the run was a drill; no second compensation path exists.
-
-**Proves:** after a failure that follows a changed stack, compensation restores
-the whole recorded stack to the hosted baseline. **Does not prove:** recovery
-from an unplanned failure point, or database migration rollback. The run name
-is `Dev compensation drill ...`, so `auto_deploy_dev_pair` never counts it as a
-failed attempt of the pair.
 
 ## Remote cancellation and limitations
 
@@ -349,12 +325,6 @@ services that were running at capture.
   baseline; a stopped service is started, a missing or wrong-image one is
   reported as `steady_service_compensation_incomplete` and the rollback is not
   reported as verified.
-- **Restore accepted baseline.** The job collects live container state over SSH
-  (`scripts/dev_steady_state_rows.py`), passes it with `--steady-state-file` to
-  `verify-preconditions` and `restore-accepted-baseline`, so a stack whose BFF
-  matches the accepted backend but whose steady service is stopped is restored
-  instead of refused. After the restore, `--mode verify-steady-state` re-checks
-  the stack and exits non-zero on any drift.
 
 ### Steady-state restart-loop check (DEV-DEPLOY-STEADY-STATE-RESTART-LOOP-20261117)
 
