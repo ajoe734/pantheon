@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,7 +33,9 @@ TASK_ID = "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207"
 SCHEMA = "pantheon.agora.viz-v22-hosted-acceptance.v1"
 EVIDENCE_SCHEMA = "pantheon.agora.viz-v22-hosted-evidence.v1"
 R2_TASK_ID = "AGORA-VIZ-R2-LIVE-PROBE-UPGRADE-20261209"
-DEFAULT_EVIDENCE = REPO_ROOT / "docs" / "deployment" / "evidence" / R2_TASK_ID / "evidence.json"
+# Evidence artifact owned by the downstream real-journey task; absent/pending => exit 77 once live checks pass.
+PROGRAM_EVIDENCE_TASK_ID = "AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208"
+DEFAULT_EVIDENCE = REPO_ROOT / "docs" / "deployment" / "evidence" / PROGRAM_EVIDENCE_TASK_ID / "evidence.json"
 STORAGE_MANIFEST = REPO_ROOT / "docs" / "operations" / "storage-manifest.json"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -91,7 +94,9 @@ LIBRARY_STORAGE_MARKER = "AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208"
 Fetch = Callable[[str], Mapping[str, Any]]
 # (status, lower-cased headers, body) for a read-only GET; never raises on HTTP error statuses.
 RawFetch = Callable[[str], "tuple[int, Mapping[str, str], bytes]"]
-Ancestry = Callable[[str, str], "bool | None"]  # (tested_sha, live_sha) -> tested is ancestor-or-equal of live; None = unknown
+# (tested_sha, live_sha, repo_key) -> tested is ancestor-or-equal of live; None = unknown.
+# repo_key is "frontend_sha" (ajoe734/execute-plans) or "backend_sha" (this repository): they are different repos.
+Ancestry = Callable[[str, str, str], "bool | None"]
 
 CSP_REQUIRED = {
     "script-src": ("https://apis.google.com", "https://www.gstatic.com/recaptcha/", "https://www.google.com/recaptcha/"),
@@ -129,17 +134,28 @@ def _fetch_raw(url: str) -> "tuple[int, Mapping[str, str], bytes]":
         return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read(64 * KIB)
 
 
-def _git_ancestry(tested: str, live: str) -> "bool | None":
-    if tested == live:
-        return True
+def _git_is_ancestor(repo: Path, tested: str, live: str) -> "bool | None":
     try:
-        proc = subprocess.run(["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", tested, live],
+        proc = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", tested, live],
                               capture_output=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode in (0, 1):
         return proc.returncode == 0
-    return None  # object missing (shallow clone / unfetched) -> unknown, caller fails closed
+    return None  # object missing (shallow clone / unfetched / wrong repo) -> unknown, caller fails closed
+
+
+def make_git_ancestry(be_repo: Path = REPO_ROOT, fe_repo: "Path | None" = None) -> Ancestry:
+    """Ancestry resolver using the right repository per SHA kind; no FE checkout => only exact equality is provable."""
+    def ancestry(tested: str, live: str, key: str) -> "bool | None":
+        if tested == live:
+            return True
+        repo = fe_repo if key == "frontend_sha" else be_repo
+        return None if repo is None else _git_is_ancestor(repo, tested, live)
+    return ancestry
+
+
+_git_ancestry = make_git_ancestry()
 
 
 def _now() -> datetime:
@@ -173,10 +189,11 @@ class Report:
 
 # --------------------------------------------------------------------------- identity / delivery states
 
-def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch) -> dict[str, Any]:
-    """Direct read-only observation of the deployed pair."""
-    manifest = fetch(f"{fe_url.rstrip('/')}/deployment.json")
-    version = fetch(f"{bff_url.rstrip('/')}/bff/version")
+def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch, *, manifest: Mapping[str, Any] | None = None,
+                       version: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Direct read-only observation of the deployed pair (pre-fetched documents are reused, not refetched)."""
+    manifest = manifest if manifest is not None else fetch(f"{fe_url.rstrip('/')}/deployment.json")
+    version = version if version is not None else fetch(f"{bff_url.rstrip('/')}/bff/version")
     return {
         "frontend_sha": manifest.get("frontendSha"),
         "backend_sha": manifest.get("bffCommit"),
@@ -189,9 +206,9 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch) -> dict[str, Any
 def pair_anchor(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry) -> dict[str, Any]:
     """Tested revisions must be the hosted revisions or their git ancestors (revision-anchored proof)."""
     out: dict[str, Any] = {}
-    for key, live_key in (("frontend_sha", "frontend_sha"), ("backend_sha", "backend_sha")):
-        tested, live = str(pair.get(key) or ""), str(observed.get(live_key) or "")
-        out[key] = ancestry(tested, live) if SHA40.fullmatch(tested) and SHA40.fullmatch(live) else False
+    for key in ("frontend_sha", "backend_sha"):
+        tested, live = str(pair.get(key) or ""), str(observed.get(key) or "")
+        out[key] = ancestry(tested, live, key) if SHA40.fullmatch(tested) and SHA40.fullmatch(live) else False
     out["exact"] = (pair.get("frontend_sha") == observed.get("frontend_sha")
                     and pair.get("backend_sha") == observed.get("backend_sha"))
     return out
@@ -217,7 +234,8 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
     for key, label in (("frontend_sha", "FE"), ("backend_sha", "BFF")):
         if anchor[key] is None:
             rep.fail("delivery_truth", f"cannot establish git ancestry of tested {label} {key} to the hosted {label} "
-                                       "(commit not in local git history; fetch full history)")
+                                       f"(commit not in the {label} repo git history; fetch full history"
+                                       + (" / pass --fe-repo for the frontend checkout" if key == "frontend_sha" else "") + ")")
         elif anchor[key] is False:
             rep.fail("delivery_truth", f"tested {label} {key} is not an ancestor of (or equal to) the hosted {label} revision")
     if observed.get("bff_version_sha") != observed.get("backend_sha"):
@@ -464,18 +482,20 @@ def check_live_lazy_bundle(fe: str, raw: RawFetch, html: str) -> list[str]:
     status, headers, _ = raw(_asset_url(fe, pick))
     if status != 200:
         return [f"FE lazy chunk {pick} returned HTTP {status}"]
-    if "javascript" not in headers.get("content-type", "javascript"):
-        return [f"FE lazy chunk {pick} served as {headers.get('content-type')}"]
+    ctype = headers.get("content-type", "").lower()
+    if "javascript" not in ctype:
+        return [f"FE lazy chunk {pick} served as {ctype or 'no content-type'}"]
     return []
 
 
 def live_checks(fe_url: str, bff_url: str, fetch: Fetch, raw: RawFetch,
-                manifest_path: Path = STORAGE_MANIFEST) -> dict[str, Any]:
+                manifest_path: Path = STORAGE_MANIFEST, *, manifest: Mapping[str, Any] | None = None,
+                version: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Read-only assertions executed against the live hosted origins on every run."""
     fe, bff = fe_url.rstrip("/"), bff_url.rstrip("/")
     results: dict[str, list[str]] = {}
-    manifest = fetch(f"{fe}/deployment.json")
-    version = fetch(f"{bff}/bff/version")
+    manifest = manifest if manifest is not None else fetch(f"{fe}/deployment.json")
+    version = version if version is not None else fetch(f"{bff}/bff/version")
     ident: list[str] = []
     for key, val in (("frontendSha", manifest.get("frontendSha")), ("bffCommit", manifest.get("bffCommit")),
                      ("source_commit_sha", version.get("source_commit_sha"))):
@@ -540,11 +560,14 @@ def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest
 
 
 def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawFetch = _fetch_raw,
-         ancestry: Ancestry = _git_ancestry) -> int:
+         ancestry: Ancestry | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--fe-url", required=False)
     parser.add_argument("--bff-url", required=False)
     parser.add_argument("--evidence", type=Path, default=DEFAULT_EVIDENCE)
+    parser.add_argument("--fe-repo", type=Path, default=Path(os.environ["ACCEPTANCE_FE_REPO"])
+                        if os.environ.get("ACCEPTANCE_FE_REPO") else None,
+                        help="local checkout of the frontend repo (ajoe734/execute-plans) for FE ancestry")
     parser.add_argument("--storage-manifest", type=Path, default=STORAGE_MANIFEST)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -556,8 +579,11 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
             print(f"refusing non-https origin: {url}", file=sys.stderr)
             return 2
     try:
-        observed = observe_deployment(args.fe_url, args.bff_url, fetch)
-        live = live_checks(args.fe_url, args.bff_url, fetch, raw, args.storage_manifest)
+        manifest = fetch(f"{args.fe_url.rstrip('/')}/deployment.json")
+        version = fetch(f"{args.bff_url.rstrip('/')}/bff/version")
+        observed = observe_deployment(args.fe_url, args.bff_url, fetch, manifest=manifest, version=version)
+        live = live_checks(args.fe_url, args.bff_url, fetch, raw, args.storage_manifest,
+                           manifest=manifest, version=version)
     except (OSError, json.JSONDecodeError, urllib.error.URLError, TimeoutError) as exc:
         print(f"cannot observe: {exc}", file=sys.stderr)
         return 1
@@ -583,7 +609,8 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawF
     if not isinstance(evidence, Mapping):
         print("evidence must be a JSON object", file=sys.stderr)
         return 1
-    report = verify(evidence, observed, manifest_path=args.storage_manifest, live=live, ancestry=ancestry)
+    report = verify(evidence, observed, manifest_path=args.storage_manifest, live=live,
+                    ancestry=ancestry or make_git_ancestry(REPO_ROOT, args.fe_repo))
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["overall_status"] == "passed" else 1
 

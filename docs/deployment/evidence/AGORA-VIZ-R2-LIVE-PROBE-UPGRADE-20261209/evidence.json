@@ -2,8 +2,14 @@
   "schema_version": "pantheon.agora.viz-v22-hosted-evidence.v1",
   "status": "pending",
   "reason": "The 13 real hosted journeys (2 strategy lenses, ECharts+Vega+Factor+Plugin under strict CSP with Firebase OAuth, Library save/publish/preview/install/apply/upgrade/rollback/revoke, concurrent write/replay, cross-tenant denial, revocation/120s status expiry, old v2 pin compat, storage budget/cutover) have not been executed with credentials on the served pair. Acceptance is NOT claimed. The probe now runs live read-only assertions (identity parity, Caddy CSP baseline, FE lazy bundle, Agora BFF fail-closed 401, storage-manifest writer registration) on every invocation; a real evidence document (git-ancestry anchored, no 6h TTL, no exact-SHA pin) replaces this record.",
-  "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"},
+  "delivery_states": {
+    "merged": "unknown",
+    "deployed": "unknown",
+    "accepted": "no"
+  },
   "supersedes": "docs/deployment/evidence/AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207/evidence.json",
   "probe": "scripts/verify_agora_viz_v22_hosted_acceptance.py",
-  "stage_probe": "scripts/acceptance/agora-viz-v22-hosted-acceptance"
+  "stage_probe": "scripts/acceptance/agora-viz-v22-hosted-acceptance",
+  "default_acceptance_evidence": "docs/deployment/evidence/AGORA-VIZ-R2-PROGRAM-HOSTED-ACCEPTANCE-20261208/evidence.json",
+  "ancestry": "BE SHA checked in this repo; FE SHA checked in --fe-repo/ACCEPTANCE_FE_REPO (ajoe734/execute-plans); unknown fails closed"
 }

@@ -18,4 +18,4 @@ fe, bff = os.environ.get("ACCEPTANCE_FE_URL", ""), os.environ.get("ACCEPTANCE_BF
 if not fe or not bff:
     print("ACCEPTANCE_FE_URL/ACCEPTANCE_BFF_URL missing")
     sys.exit(77)
-sys.exit(v.main(["--fe-url", fe, "--bff-url", bff]))
+sys.exit(v.main(["--fe-url", fe, "--bff-url", bff]))  # ACCEPTANCE_FE_REPO (optional) -> --fe-repo
