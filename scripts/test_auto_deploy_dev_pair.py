@@ -45,11 +45,40 @@ def _workflow_with_pins(*pins):
     return "name: Nonprod Deploy\njobs:\n" + "\n".join(blocks)
 
 
+def _workflow_with_single_pin(pin, *, step_count=3):
+    blocks = []
+    for idx in range(1, step_count + 1):
+        blocks.append(
+            f"  job_{idx}:\n"
+            f"    steps:\n"
+            f"      - name: Checkout pinned lease controller\n"
+            f"        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5\n"
+            f"        with:\n"
+            f"          repository: ajoe734/pantheon\n"
+            f"          ref: ${{{{ env.DEV_LEASE_CONTROLLER_SHA }}}}\n"
+            f"          path: .lease-controller\n"
+        )
+    return (
+        "name: Nonprod Deploy\n"
+        "env:\n"
+        f'  DEV_LEASE_CONTROLLER_SHA: "{pin}"\n'
+        "jobs:\n" + "\n".join(blocks)
+    )
+
+
 def _compensate_with_pin(pin):
     return (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         f'PINNED_LEASE_CONTROLLER_SHA="{pin}"\n'
+    )
+
+
+def _compensate_without_pin():
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        '[[ -n "${PANTHEON_LEASE_CONTROLLER_SHA:-}" ]] || exit 75\n'
     )
 
 
@@ -104,9 +133,9 @@ class Client:
             elif file_path in self.contents:
                 entry = self.contents[file_path]
             elif file_path == ".github/workflows/nonprod-deploy.yml":
-                entry = _workflow_with_pins(self.default_lease_pin, self.default_lease_pin, self.default_lease_pin)
+                entry = _workflow_with_single_pin(self.default_lease_pin)
             elif file_path == "scripts/compensate_cross_repo_release.sh":
-                entry = _compensate_with_pin(self.default_lease_pin)
+                entry = _compensate_without_pin()
             else:
                 raise ControllerError(f"404 not found: {file_path}@{ref}")
             if isinstance(entry, Exception):
@@ -2745,16 +2774,15 @@ PIN_0995 = "09955f592202d0896ccc982fd76862184ee16859"
 
 def test_root_48039381445_replay_holds_when_candidate_pin_differs_from_workflow_pin():
     # Root 48039381445: dev tip bcd14adef workflow checks out 09955f592 while newest green
-    # backend 468294c34 still pins a4b0cdca2 in scripts/compensate_cross_repo_release.sh.
+    # legacy backend 468294c34 still pins a4b0cdca2 in scripts/compensate_cross_repo_release.sh.
     backend, _, _, _, run = setup_pair(OLD, F)
     backend.sha = SHA_BCD1
     backend.ci = "cancelled"
     backend.extra_ci = [(10, SHA_4682, "success")]
     backend.comparisons[f"{SHA_4682}...{SHA_BCD1}"] = ahead()
     backend.comparisons[f"{OLD}...{SHA_4682}"] = ahead()
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_single_pin(PIN_0995)
     backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_4682)] = _compensate_with_pin(PIN_A4B0)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_BCD1)] = _compensate_with_pin(PIN_0995)
 
     result = run(apply=True)
     assert result["state"] == "held_lease_controller_pin_mismatch"
@@ -2763,13 +2791,11 @@ def test_root_48039381445_replay_holds_when_candidate_pin_differs_from_workflow_
     assert result["candidate_pin"] == PIN_A4B0
     assert result["workflow_pin"] == PIN_0995
     assert result["workflow_pins"] == [PIN_0995, PIN_0995, PIN_0995]
-    assert result["dev_tip_compensate_pin"] == PIN_0995
     assert result["dev_tip_sha"] == SHA_BCD1
     assert not backend.dispatches
     assert backend.contents_reads == [
         (DEPLOY_WORKFLOW_PATH, SHA_BCD1),
         (COMPENSATE_SCRIPT_PATH, SHA_4682),
-        (COMPENSATE_SCRIPT_PATH, SHA_BCD1),
     ]
 
     summary = summary_lines(result)
@@ -2781,7 +2807,7 @@ def test_root_48039381445_replay_holds_when_candidate_pin_differs_from_workflow_
 
 
 def test_root_48064342422_replay_dispatches_when_candidate_and_dev_tip_pins_match():
-    # Root 48064342422: backend cd5e5a44d under dev tip aa9d88d28 where both pin 09955f592
+    # Root 48064342422: legacy backend cd5e5a44d under dev tip aa9d88d28 where both pin 09955f592
     # dispatches unchanged with exact inputs.
     backend, _, _, _, run = setup_pair(OLD, F)
     backend.sha = SHA_AA9D
@@ -2789,9 +2815,8 @@ def test_root_48064342422_replay_dispatches_when_candidate_and_dev_tip_pins_matc
     backend.extra_ci = [(20, SHA_CD5E, "success")]
     backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
     backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_single_pin(PIN_0995)
     backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin(PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = _compensate_with_pin(PIN_0995)
 
     result = run(apply=True)
     assert result["state"] == "dispatched"
@@ -2803,7 +2828,30 @@ def test_root_48064342422_replay_dispatches_when_candidate_and_dev_tip_pins_matc
         "frontend_ref": "dev", "frontend_profile": "operator-live",
         "dev_auth_profile": "strict", "allow_dirty": "false",
     }
-    assert len(backend.contents_reads) == 3
+    assert len(backend.contents_reads) == 2
+
+
+def test_modern_payload_without_own_pin_is_never_held_across_workflow_pin_bump():
+    # A payload without PINNED_LEASE_CONTROLLER_SHA inherits the workflow-supplied pin and
+    # hashes, so it dispatches immediately even after dev bumps DEV_LEASE_CONTROLLER_SHA.
+    bumped_pin = "e" * 40
+    backend, _, _, _, run = setup_pair(OLD, F)
+    backend.sha = SHA_AA9D
+    backend.ci = "cancelled"
+    backend.extra_ci = [(20, SHA_CD5E, "success")]
+    backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
+    backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_single_pin(bumped_pin)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_without_pin()
+
+    result = run(apply=True)
+    assert result["state"] == "dispatched"
+    assert len(backend.dispatches) == 1
+    assert backend.dispatches[0][1]["ref"] == SHA_CD5E
+    assert backend.contents_reads == [
+        (DEPLOY_WORKFLOW_PATH, SHA_AA9D),
+        (COMPENSATE_SCRIPT_PATH, SHA_CD5E),
+    ]
 
 
 def test_pin_hold_releases_itself_when_green_backend_carries_workflow_pin_while_cancelled_pushes_stay_held():
@@ -2813,9 +2861,8 @@ def test_pin_hold_releases_itself_when_green_backend_carries_workflow_pin_while_
     backend.extra_ci = [(10, SHA_4682, "success")]
     backend.comparisons[f"{SHA_4682}...{SHA_BCD1}"] = ahead()
     backend.comparisons[f"{OLD}...{SHA_4682}"] = ahead()
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_single_pin(PIN_0995)
     backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_4682)] = _compensate_with_pin(PIN_A4B0)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_BCD1)] = _compensate_with_pin(PIN_0995)
 
     first = run(apply=True)
     assert first["state"] == "held_lease_controller_pin_mismatch"
@@ -2827,30 +2874,28 @@ def test_pin_hold_releases_itself_when_green_backend_carries_workflow_pin_while_
     backend.sha = SHA_8C4E
     backend.ci = "cancelled"
     backend.comparisons[f"{SHA_4682}...{SHA_8C4E}"] = ahead()
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_8C4E)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_8C4E)] = _compensate_with_pin(PIN_0995)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_8C4E)] = _workflow_with_single_pin(PIN_0995)
     second = run(apply=True)
     assert second["state"] == "held_lease_controller_pin_mismatch"
     assert second["dev_tip_sha"] == SHA_8C4E and second["backend_sha"] == SHA_4682
     assert SHA_8C4E in summary_lines(second)
     assert not backend.dispatches
 
-    # Later trigger / hourly fallback: cd5e5a44d turns green with PIN_0995 under tip aa9d88d28.
+    # Later trigger / hourly fallback: cd5e5a44d turns green without a hardcoded pin under tip aa9d88d28.
     backend.sha = SHA_AA9D
     backend.ci = "cancelled"
     backend.extra_ci.append((20, SHA_CD5E, "success"))
     backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
     backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin(PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = _compensate_with_pin(PIN_0995)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_single_pin(PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_without_pin()
     third = run(apply=True)
     assert third["state"] == "dispatched"
     assert backend.dispatches[0][1]["ref"] == SHA_CD5E
 
 
 def test_pin_check_compares_pre_dispatch_reselection_dev_tip_when_tip_advances_past_candidate():
-    # At inspection dev tip is SHA_4682 (green, PIN_A4B0). Before dispatch dev advances to
+    # At inspection dev tip is SHA_4682 (green, legacy PIN_A4B0). Before dispatch dev advances to
     # SHA_BCD1 (cancelled CI, PIN_0995), leaving SHA_4682 as the selected candidate; the pin
     # check must compare against SHA_BCD1 (the pre-dispatch re-selection tip), not SHA_4682.
     backend, _, _, _, run = setup_pair(OLD, F)
@@ -2859,10 +2904,9 @@ def test_pin_check_compares_pre_dispatch_reselection_dev_tip_when_tip_advances_p
     backend.extra_ci = [(10, SHA_4682, "success")]
     backend.comparisons[f"{SHA_4682}...{SHA_BCD1}"] = ahead()
     backend.comparisons[f"{OLD}...{SHA_4682}"] = ahead()
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_4682)] = _workflow_with_pins(PIN_A4B0, PIN_A4B0, PIN_A4B0)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_4682)] = _workflow_with_single_pin(PIN_A4B0)
     backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_4682)] = _compensate_with_pin(PIN_A4B0)
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_BCD1)] = _compensate_with_pin(PIN_0995)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_BCD1)] = _workflow_with_single_pin(PIN_0995)
 
     tips = iter([SHA_4682, SHA_BCD1])
     backend.get_ref = lambda ref: next(tips)
@@ -2896,40 +2940,18 @@ def test_pin_hold_on_disagreeing_workflow_refs():
     assert "this is not a broken trigger" in summary
 
 
-def test_pin_hold_on_dev_tip_compensate_pin_mismatch():
-    backend, _, _, _, run = setup_pair(OLD, F)
-    backend.sha = SHA_AA9D
-    backend.ci = "cancelled"
-    backend.extra_ci = [(20, SHA_CD5E, "success")]
-    backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
-    backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin(PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = _compensate_with_pin(PIN_A4B0)
-
-    result = run(apply=True)
-    assert result["state"] == "held_lease_controller_pin_mismatch"
-    assert result["reason"] == "dev_tip_compensate_pin_mismatch"
-    assert result["candidate_pin"] == PIN_0995
-    assert result["workflow_pin"] == PIN_0995
-    assert result["dev_tip_compensate_pin"] == PIN_A4B0
-    assert result["dev_tip_sha"] == SHA_AA9D
-    assert not backend.dispatches
-    summary = summary_lines(result)
-    assert len(summary.splitlines()) == 1
-    assert PIN_A4B0 in summary and "this is not a broken trigger" in summary
-
-
 @pytest.mark.parametrize("mode", [
     "workflow_api_error",
     "candidate_compensate_api_error",
-    "tip_compensate_api_error",
     "workflow_missing_step",
     "workflow_non_sha_ref",
     "workflow_missing_ref",
+    "workflow_unresolved_env_ref",
+    "workflow_invalid_top_env_pin",
+    "workflow_duplicate_top_env_pin",
     "workflow_non_base64",
     "workflow_corrupt_base64",
-    "compensate_missing_var",
+    "compensate_empty",
     "compensate_non_sha_var",
     "compensate_duplicate_var",
 ])
@@ -2940,16 +2962,13 @@ def test_pin_hold_on_unreadable_pins(mode):
     backend.extra_ci = [(20, SHA_CD5E, "success")]
     backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
     backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
-    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(PIN_0995, PIN_0995, PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin(PIN_0995)
-    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = _compensate_with_pin(PIN_0995)
+    backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_single_pin(PIN_0995)
+    backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_without_pin()
 
     if mode == "workflow_api_error":
         backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = ControllerError("GitHub 502")
     elif mode == "candidate_compensate_api_error":
         backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = ControllerError("GitHub 404")
-    elif mode == "tip_compensate_api_error":
-        backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_AA9D)] = ControllerError("GitHub 503")
     elif mode == "workflow_missing_step":
         backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = "name: Nonprod Deploy\njobs:\n  j:\n    steps:\n      - name: Other\n        run: echo hi\n"
     elif mode == "workflow_non_sha_ref":
@@ -2960,12 +2979,27 @@ def test_pin_hold_on_unreadable_pins(mode):
             f"      - name: {LEASE_CONTROLLER_CHECKOUT_STEP}\n"
             "        with:\n          path: .lease-controller\n"
         )
+    elif mode == "workflow_unresolved_env_ref":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_pins(
+            "${{ env.DEV_LEASE_CONTROLLER_SHA }}"
+        )
+    elif mode == "workflow_invalid_top_env_pin":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = _workflow_with_single_pin("dev")
+    elif mode == "workflow_duplicate_top_env_pin":
+        backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = (
+            "name: Nonprod Deploy\nenv:\n"
+            f'  DEV_LEASE_CONTROLLER_SHA: "{PIN_0995}"\n'
+            f'  DEV_LEASE_CONTROLLER_SHA: "{PIN_A4B0}"\n'
+            "jobs:\n  j:\n    steps:\n"
+            f"      - name: {LEASE_CONTROLLER_CHECKOUT_STEP}\n"
+            "        with:\n          ref: ${{ env.DEV_LEASE_CONTROLLER_SHA }}\n"
+        )
     elif mode == "workflow_non_base64":
         backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = {"type": "file", "encoding": "none", "content": ""}
     elif mode == "workflow_corrupt_base64":
         backend.contents[(DEPLOY_WORKFLOW_PATH, SHA_AA9D)] = {"type": "file", "encoding": "base64", "content": "!!!not-base64!!!"}
-    elif mode == "compensate_missing_var":
-        backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = "#!/usr/bin/env bash\nset -euo pipefail\n"
+    elif mode == "compensate_empty":
+        backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = ""
     elif mode == "compensate_non_sha_var":
         backend.contents[(COMPENSATE_SCRIPT_PATH, SHA_CD5E)] = _compensate_with_pin("not-a-40-char-sha")
     elif mode == "compensate_duplicate_var":
@@ -2987,12 +3021,11 @@ def test_pin_hold_on_unreadable_pins(mode):
 
 
 def test_pin_check_runtime_budget_read_counts_and_non_dispatch_ticks():
-    # Candidate == dev tip -> 2 contents reads (compensate script deduplicated).
+    # Always 2 contents reads per pre-dispatch tick (workflow at dev tip + compensate at candidate).
     backend, _, _, _, run = setup_pair(OLD, F)
     assert run(apply=True)["state"] == "dispatched"
     assert len(backend.contents_reads) == 2
 
-    # Candidate != dev tip -> 3 contents reads (at most three per tick).
     backend, _, _, _, run = setup_pair(OLD, F)
     backend.sha = SHA_AA9D
     backend.ci = "cancelled"
@@ -3000,7 +3033,7 @@ def test_pin_check_runtime_budget_read_counts_and_non_dispatch_ticks():
     backend.comparisons[f"{SHA_CD5E}...{SHA_AA9D}"] = ahead()
     backend.comparisons[f"{OLD}...{SHA_CD5E}"] = ahead()
     assert run(apply=True)["state"] == "dispatched"
-    assert len(backend.contents_reads) == 3
+    assert len(backend.contents_reads) == 2
 
     # Non-pre-dispatch exits make 0 contents reads.
     b_up, _, _, _, r_up = setup_pair(B, F)
@@ -3049,27 +3082,34 @@ def test_pin_parsers_match_live_workflow_and_compensate_script_and_ignore_block_
     workflow_pins = parse_workflow_lease_controller_pins(workflow_text)
     compensate_pin = parse_compensate_lease_controller_pin(compensate_text)
 
-    # Cross-check against full YAML parse of the live workflow.
+    # Cross-check against full YAML parse of the live workflow's single top-level env definition.
     parsed = yaml.safe_load(workflow_text)
-    yaml_pins = [
+    single_pin = parsed["env"]["DEV_LEASE_CONTROLLER_SHA"]
+    yaml_refs = [
         step["with"]["ref"]
         for job in parsed["jobs"].values()
         for step in (job.get("steps") or [])
         if isinstance(step, dict) and step.get("name") == LEASE_CONTROLLER_CHECKOUT_STEP
     ]
     assert len(workflow_pins) == 3
-    assert workflow_pins == yaml_pins
-    assert set(workflow_pins) == {compensate_pin}
+    assert yaml_refs == ["${{ env.DEV_LEASE_CONTROLLER_SHA }}"] * 3
+    assert workflow_pins == [single_pin] * 3
+    # Live payload script carries no hardcoded PINNED_LEASE_CONTROLLER_SHA.
+    assert compensate_pin is None
 
-    # Block scalars (`run: |`) cannot spoof a Checkout pinned lease controller step, and
-    # quoted/commented refs and shell assignments parse cleanly.
+    # Block scalars (`run: |`) cannot spoof top-level env or a Checkout pinned lease controller step,
+    # and quoted/commented refs and legacy shell assignments parse cleanly.
     tricky_workflow = (
+        "env:\n"
+        f"  DEV_LEASE_CONTROLLER_SHA: '{PIN_0995}' # single source\n"
         "jobs:\n"
         "  a:\n"
         "    steps:\n"
         "      - name: Script containing decoy\n"
         "        run: |\n"
         "          cat <<'EOF'\n"
+        "          env:\n"
+        f"            DEV_LEASE_CONTROLLER_SHA: {PIN_A4B0}\n"
         "          - name: Checkout pinned lease controller\n"
         "            with:\n"
         f"              ref: {PIN_A4B0}\n"
@@ -3077,15 +3117,18 @@ def test_pin_parsers_match_live_workflow_and_compensate_script_and_ignore_block_
         "      - name: \"Checkout pinned lease controller\" # real step\n"
         "        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5\n"
         "        with:\n"
-        f"          ref: '{PIN_0995}' # pinned trust root\n"
+        "          ref: '${{ env.DEV_LEASE_CONTROLLER_SHA }}' # pinned trust root\n"
     )
     assert parse_workflow_lease_controller_pins(tricky_workflow) == [PIN_0995]
     tricky_compensate = (
         "#!/usr/bin/env bash\n"
         f"# PINNED_LEASE_CONTROLLER_SHA=\"{PIN_A4B0}\"\n"
-        f"PINNED_LEASE_CONTROLLER_SHA='{PIN_0995}' # trust root\n"
+        f"PINNED_LEASE_CONTROLLER_SHA='{PIN_0995}' # legacy trust root\n"
     )
     assert parse_compensate_lease_controller_pin(tricky_compensate) == PIN_0995
+    assert parse_compensate_lease_controller_pin(
+        f"#!/usr/bin/env bash\n# PINNED_LEASE_CONTROLLER_SHA=\"{PIN_A4B0}\"\n"
+    ) is None
 
 
 def test_pin_hold_preserves_frontend_gate_skips(tmp_path, monkeypatch):

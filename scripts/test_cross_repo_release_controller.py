@@ -734,6 +734,12 @@ def test_compensation_step_provides_every_var_the_script_requires() -> None:
     ]
     required_vars = re.findall(r"^\s*([A-Z][A-Z0-9_]*)\s*\\?\s*$", required_block, re.MULTILINE)
     assert "GCP_DEPLOY_PROJECT_ID" in required_vars
+    for lease_var in (
+        "PANTHEON_LEASE_CONTROLLER_SHA",
+        "PANTHEON_LEASE_CLI_SHA256",
+        "PANTHEON_LEASE_WRAPPER_SHA256",
+    ):
+        assert lease_var in required_vars
 
     # These are populated by the Actions runner itself for every step; a
     # workflow author never declares them explicitly.
