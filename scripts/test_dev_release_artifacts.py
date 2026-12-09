@@ -1490,14 +1490,82 @@ def test_legacy_issuer_baseline_without_posture_is_rejected_not_migrated(stack_c
 
 # --- Source journal streaming qualification (DEV-SOURCE-JOURNAL-QUALIFY-STREAMING-R2) ---
 
+_HWM_WRAPPER = r"""
+import atexit, os, sys
+def _report():
+    peak = None
+    try:
+        with open("/proc/self/status") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    peak = int(line.split()[1])
+                    break
+    except OSError:
+        pass
+    if peak is None:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    with open(os.environ["HWM_OUT"], "w") as out:
+        out.write(str(peak))
+atexit.register(_report)
+mode = sys.argv[1]
+if mode == "probe":
+    code = os.environ["HWM_CODE"]
+    sys.argv = ["-c", "journal", sys.argv[2]]
+    exec(compile(code, "<source_probe>", "exec"), {"__name__": "__main__"})
+else:
+    exec(compile(sys.argv[2], "<child>", "exec"), {"__name__": "__main__"})
+"""
+
+
+def _spawn_measured(mode, arg, **kwargs):
+    """Run a child; return (returncode, stdout, peak_kib) for exactly that child.
+
+    wait4 / RUSAGE_* ru_maxrss are NOT usable: fork copies the parent's (~205 MiB pytest)
+    RSS high-water mark into the child before exec. Only /proc/self/status VmHWM read inside
+    the post-exec child reflects the child's own mm. It is written to a dedicated temp file
+    so the child's stdout/stderr stay untouched.
+    """
+    env = dict(kwargs.pop("env", None) or os.environ)
+    with tempfile.TemporaryDirectory() as tmp:
+        hwm_file = Path(tmp) / "hwm"
+        env["HWM_OUT"] = str(hwm_file)
+        if mode == "probe":
+            env["HWM_CODE"] = artifacts.SOURCE_PROBE
+        done = subprocess.run([sys.executable, "-c", _HWM_WRAPPER, mode, arg],
+                              capture_output=True, text=True, env=env, timeout=900, **kwargs)
+        peak = int(hwm_file.read_text()) if hwm_file.exists() else 0
+    return done.returncode, done.stdout, peak
+
+
 def _run_probe(path):
-    import resource
     repo = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(repo)}
-    done = subprocess.run([sys.executable, "-c", artifacts.SOURCE_PROBE, "journal", str(path)],
-                          capture_output=True, text=True, env=env, cwd=repo, timeout=900)
-    peak_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return json.loads(done.stdout.strip().splitlines()[-1]), peak_kib
+    rc, stdout, peak_kib = _spawn_measured("probe", str(path), env=env, cwd=repo)
+    assert rc == 0, stdout
+    return json.loads(stdout.strip().splitlines()[-1]), peak_kib
+
+
+_TOUCH = "b = bytearray({n}*1024*1024); b[::4096] = b'x' * len(b[::4096])"
+
+
+def test_run_probe_peak_rss_measures_child_only_not_inherited_parent_rss():
+    # (a) a genuinely large child is measured as large, without any sleep.
+    rc, _, big = _spawn_measured("code", _TOUCH.format(n=300))
+    assert rc == 0 and big > 250 * 1024
+    # (b) a small child spawned from an intermediate >220 MiB parent is not polluted by it.
+    # Measure the small grandchild via the same wrapper, launched from the heavy parent.
+    inner = (_TOUCH.format(n=220) + "\nimport subprocess, sys, os\n"
+             "sys.exit(subprocess.run([sys.executable, '-c', " + repr(_HWM_WRAPPER) + ", 'code', 'pass'],"
+             " env=os.environ).returncode)")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "small"
+        env = {**os.environ, "HWM_OUT": str(out)}
+        done = subprocess.run([sys.executable, "-c", inner], env=env, capture_output=True,
+                              text=True, timeout=900)
+        assert done.returncode == 0, done.stderr
+        small = int(out.read_text())
+    assert 0 < small < 200 * 1024
 
 
 def _legacy_identity(raw: bytes):

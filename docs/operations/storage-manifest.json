@@ -32,6 +32,35 @@
   },
   {
    "bound_proof": {
+    "contains": "PLUGIN_MAX_RELEASE_STATE_RECORDS = 10_000",
+    "file": "services/control-plane/bff/agora/widget_runtime_records.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "Governed plugin proposal/review/release transitions only: ordinary creation/activation/deprecation capped at PLUGIN_MAX_ORDINARY_MUTATIONS_PER_DAY = 100/UTC day; terminal security revocations use a separate pre-reserved bounded envelope (at most 1 transition per existing release-state row, idempotent on replay); GET/POST /bff/agora/widget-runtime/status is strictly read-only (0 writes, 0 audit rows, 0 receipts).",
+   "cap": "PLUGIN_MAX_RELEASE_STATE_RECORDS = 10000 retained release-state rows; PLUGIN_MAX_PROPOSAL_RECORDS = 10000 retained proposal rows; PLUGIN_MAX_RELEASE_RECORD_BYTES = 16384 (16 KiB metadata per record); PLUGIN_MAX_MANIFEST_BYTES = 131072 (128 KiB JSONB artifact manifest, <= 256 files, <= 8 MiB uncompressed reachable graph); PLUGIN_MAX_EVIDENCE_REFS = 8 per record; PLUGIN_MAX_ORDINARY_MUTATIONS_PER_DAY = 100 (DB CHECK BETWEEN 0 AND 100); PLUGIN_MAX_AUDIT_RECORD_BYTES = 2048 (2 KiB per audit row); emergency revocation sweep envelope <= 10000 existing-row transitions (~156.25 MiB row images) + <= 10000 terminal revocation audit rows (<= 19.54 MiB).",
+   "cleanup": "PostgresPluginRuntimeRecordStore.prune_expired / MemoryPluginRuntimeRecordStore.prune_expired deletes unreferenced rejected/superseded proposals after PLUGIN_TERMINAL_PROPOSAL_RETENTION_DAYS = 90 days, ordinary non-revocation audit events after PLUGIN_ORDINARY_AUDIT_RETENTION_DAYS = 90 days, and daily quota rows after PLUGIN_QUOTA_RETENTION_DAYS = 90 days (also triggered automatically before proposal cap rejection). Revoked release-state tombstones and terminal revocation audit rows are immutable and never pruned; duplicate revocation retries replay without allocating new rows.",
+   "count_at_hosted_scale": "0 plugin release records initially (registry v2/v3 carry 0 plugins); steady-state ceiling <= 10000 release-state rows, <= 10000 proposals, <= 90 quota rows, and bounded 90-day ordinary audit + <= 1 revocation audit per revoked version.",
+   "growth_driver": "Governed D1 plugin proposal submission, independent review recording, immutable release registration/activation/deprecation, and terminal security revocation via widget_runtime_records.py; 0 new recurring jobs or runtime status poll writers.",
+   "growth_per_day": "Ordinary mutations capped at <= 100/UTC day (<= 1.6 MiB/day release metadata + <= 12.8 MiB/day manifests at cap, typically < 10 KiB/week); ordinary audit <= 200 KiB/day before 90-day TTL pruning; emergency revocation bounded once per existing release row.",
+   "kind": "table",
+   "migration_spec": {
+    "digest_algorithm": "sha256 over exact file bytes, recorded in trading_room_schema_migrations by library_pg.run_migrations (fails closed with MigrationDigestMismatch on drift)",
+    "file": "services/control-plane/bff/agora/trading_room/migrations/002_agora_plugin_runtime_records.sql",
+    "sha256": "e832b64e5576ff6c67f8abed9da503fc077ef3d8e16d6fdeb5b1843ccfe81c30"
+   },
+   "owner": "Agora plugin runtime governance owner (services/control-plane/bff/agora/widget_runtime_records.py + migrations/002_agora_plugin_runtime_records.sql)",
+   "pattern": "services/control-plane/bff/agora/trading_room/migrations/002_agora_plugin_runtime_records\\.sql::\\$\\{AGORA_SCHEMA\\}\\.widget_plugin_(proposals|release_state|release_audit|mutation_quota)",
+   "readers": [
+    "services/control-plane/bff/agora/widget_runtime_records.py",
+    "services/control-plane/bff/agora/widget_runtime_status.py"
+   ],
+   "register_class": "RC4",
+   "size": "Release-state / proposal metadata <= 16 KiB/row, artifact_manifest JSONB <= 128 KiB/row, audit row <= 2 KiB/row, quota row < 256 B/day.",
+   "task": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208",
+   "writer": "PostgresPluginRuntimeRecordStore / MemoryPluginRuntimeRecordStore in services/control-plane/bff/agora/widget_runtime_records.py (transactional FOR UPDATE + advisory locks; 0 writes from status read endpoints)"
+  },
+  {
+   "bound_proof": {
     "contains": "def _record_market_closures",
     "file": "services/source_ingestion/connectors/collector_bundle.py"
    },
@@ -7923,7 +7952,7 @@
    "task": "AGORA-VIZ-WP8-LIBRARY-BACKEND-20261207",
    "register_class": "RC4",
    "cadence": "User action only: at most 200 admitted mutations per user per UTC day (LIBRARY_DAILY_MUTATIONS_PER_USER), of which at most 20 may write payload (draft revision, sanitized publication, import); retries with the same Idempotency-Key replay the committed receipt and consume 0 quota, 0 audit rows and 0 versions; search projection is written synchronously in the same commit (<= 8 row changes per op)",
-   "cap": "LIBRARY_DAILY_MUTATIONS_PER_USER = 200; LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER = 20; LIBRARY_MAX_METADATA_BYTES_PER_OP = 16384 (16 KiB); LIBRARY_MAX_PORTABLE_PACKAGE_BYTES = 262144 (256 KiB) with LIBRARY_MAX_WIDGET_CONFIG_BYTES = 131072 per widget; LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER = 32 MiB; LIBRARY_MAX_TENANT_RELEASES = 10000; LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736 (64 GiB); 50 assets, 20 retained revisions per asset, 200 collection entries and 200 active installations per user; idempotency receipts <= 4 KiB and <= 1400 retained per user; search rows <= 2 KiB; audit rows <= 2 KiB. Every cap is checked inside the committing transaction and rejects with 429 library_daily_quota_exceeded / library_quota_reached before any write. Additional bounds: pending install/upgrade/rollback/uninstall previews <= 50 per user with 1 h TTL (LIBRARY_PREVIEW_TTL_SECONDS / LIBRARY_MAX_PENDING_PREVIEWS_PER_USER, oldest evicted at write); tenant_retained_bytes() counts previews, grants, audit rows and idempotency receipts in addition to payloads/listings/records. The 64 GiB tenant cap is the real enforced Postgres cap: the normalized tables have no single-cell ceiling (PostgresTradingRoomStore.LIBRARY_PHYSICAL_CEILING_BYTES = None, so effective_tenant_cap_bytes() = LIBRARY_TENANT_AGGREGATE_CAP_BYTES) and admit_payload_bytes rejects with 429 library_quota_reached before any write once tenant_retained_bytes + add_bytes exceeds it",
+   "cap": "LIBRARY_DAILY_MUTATIONS_PER_USER = 200; LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER = 20; LIBRARY_MAX_METADATA_BYTES_PER_OP = 16384 (16 KiB); LIBRARY_MAX_PORTABLE_PACKAGE_BYTES = 262144 (256 KiB) with LIBRARY_MAX_WIDGET_CONFIG_BYTES = 131072 per widget; LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER = 32 MiB (user_retained_payload_bytes counts revision payloads plus the user's trading_room_idempotency receipts and trading_room_idempotency_payloads replay bodies); LIBRARY_MAX_TENANT_RELEASES = 10000; LIBRARY_TENANT_AGGREGATE_CAP_BYTES = 68719476736 (64 GiB); 50 assets, 20 retained revisions per asset, 200 collection entries and 200 active installations per user; idempotency receipts <= 4 KiB and <= 1400 retained per user; search rows <= 2 KiB; audit rows <= 2 KiB. Every cap is checked inside the committing transaction and rejects with 429 library_daily_quota_exceeded / library_quota_reached before any write. Additional bounds: pending install/upgrade/rollback/uninstall previews <= 50 per user with 1 h TTL (LIBRARY_PREVIEW_TTL_SECONDS / LIBRARY_MAX_PENDING_PREVIEWS_PER_USER, oldest evicted at write); tenant_retained_bytes() counts previews, grants, audit rows and idempotency receipts in addition to payloads/listings/records. The 64 GiB tenant cap is the real enforced Postgres cap: the normalized tables have no single-cell ceiling (PostgresTradingRoomStore.LIBRARY_PHYSICAL_CEILING_BYTES = None, so effective_tenant_cap_bytes() = LIBRARY_TENANT_AGGREGATE_CAP_BYTES) and admit_payload_bytes rejects with 429 library_quota_reached before any write once tenant_retained_bytes + add_bytes exceeds it",
    "size": "Idempotency receipt <= 4 KiB; asset metadata <= 4 KiB; release listing <= 8 KiB; collection / installation record <= 4 KiB; search row <= 2 KiB; audit row <= 2 KiB; canonical payload <= 256 KiB. Hosted row sizes are not measured yet (pg_total_relation_size calibration is a WP-8 hosted-acceptance step)",
    "size_per_day": "Pessimistic at N=1000 users: 1000 x 20 x 256 KiB = 4.88 GiB/day gross payload before cleanup, 1000 x 200 x 16 KiB = 3.05 GiB/day metadata bound, receipts 781 MiB/day, audit 391 MiB/day",
    "growth_per_day": "Bounded by the per-user daily admission cap and the 32 MiB/user + 64 GiB tenant retained-byte caps; retained ceiling at N=1000 about 31.25 GiB personal payload + 5.34 GiB receipts + 11.45 GiB audit + 507.82 MiB search rows",

@@ -18,7 +18,15 @@ def build_library_router(ctx: TradingRoomRouteContext) -> APIRouter:
 
     router = APIRouter()
     library = LibraryService(
-        ctx.service, entitlement_fn=getattr(ctx, "library_entitlement_fn", None)
+        repository=ctx.library_repository,
+        workspace_port=ctx.workspace_revision_port,
+        uow_factory=ctx.uow_factory,
+        preview_port=ctx.workspace_preview_port,
+        utc_now=ctx.utc_now,
+        bff_error=ctx.bff_error,
+        error_code_enum=ctx._error_code_enum,
+        identity_roles=ctx.service._identity_roles,
+        entitlement_fn=getattr(ctx, "library_entitlement_fn", None),
     )
     ctx.library = library  # type: ignore[attr-defined]
 
@@ -57,10 +65,8 @@ def build_library_router(ctx: TradingRoomRouteContext) -> APIRouter:
         body = result.response_body
         workspace, version = result.workspace, result.version
         if workspace is None:  # idempotent replay: rebuild from the committed receipt
-            workspace, version = library.workspace_for_receipt(body, identity)
-        installation = result.installation
-        if installation is None and body.get("installationId"):
-            installation = guard(lambda: library.get_installation(str(body["installationId"]), identity))
+            workspace, version = guard(lambda: library.workspace_for_receipt(body, identity))
+        installation = result.installation if result.installation is not None else body.get("installation")
         extra = {k: body[k] for k in ("mode", "draftAssetId") if body.get(k)}
         etag = result.etag or _workspace_etag(workspace)
         response.headers["ETag"] = etag

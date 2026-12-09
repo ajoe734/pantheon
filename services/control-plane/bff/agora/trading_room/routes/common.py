@@ -1373,6 +1373,40 @@ def _apply_workspace_layout_ops(
 # Trading Room Route Context
 # ---------------------------------------------------------------------------
 
+class StoreWorkspacePreviewPort:
+    """Narrow Workspace preview/read port for LibraryService (no direct TradingRoomStore coupling)."""
+
+    def __init__(self, *, service: Any, store: Any) -> None:
+        self._service = service
+        self._store = store
+
+    def load_workspace_for_identity(self, workspace_id: str, identity: Any) -> Dict[str, Any]:
+        workspace, _scope = self._service.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        return workspace
+
+    def get_preview(self, preview_id: str) -> Optional[Dict[str, Any]]:
+        return self._store.get_library_preview(preview_id)
+
+    def put_preview(
+        self,
+        row: Dict[str, Any],
+        *,
+        now: str,
+        workspace: Optional[Dict[str, Any]] = None,
+        proposal_views: Optional[List[Dict[str, Any]]] = None,
+        registry_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._store.put_library_preview(
+            row, now=now, workspace=workspace, proposal_views=proposal_views, registry_version=registry_version
+        )
+
+    def update_preview_status(self, preview_id: str, status: str) -> None:
+        self._store.update_library_preview_status(preview_id, status)
+
+    def prune_previews(self, now: str, *, tenant_id: Optional[str] = None) -> tuple[int, List[str]]:
+        return self._store.prune_library_previews(now, tenant_id=tenant_id)
+
+
 @dataclass
 class TradingRoomRouteContext:
     extract_identity: Callable[..., Any]
@@ -1394,6 +1428,10 @@ class TradingRoomRouteContext:
         require_write_role: Optional[Callable[..., None]] = None,
         workshop_store: Optional[Any] = None,
         trading_room_store: Optional[Any] = None,
+        library_repository: Optional[Any] = None,
+        workspace_revision_port: Optional[Any] = None,
+        uow_factory: Optional[Callable[[], Any]] = None,
+        workspace_preview_port: Optional[Any] = None,
         **kwargs: Any,
     ):
         self.extract_identity = extract_identity
@@ -1416,6 +1454,37 @@ class TradingRoomRouteContext:
                 attribution_client_factory=kwargs.get("attribution_client_factory"),
                 imitation_candidate_reader=kwargs.get("imitation_candidate_reader"),
             )
+        from ..library_repository import MemoryLibraryRepository, PostgresLibraryRepository
+        from ..transaction import postgres_transaction
+        from ..workspace_revision_port import StoreWorkspaceRevisionPort
+
+        backing_store = self.service.store
+        if library_repository is not None:
+            self.library_repository = library_repository
+        elif getattr(backing_store, "schema", None) and getattr(backing_store, "_connect", None):
+            self.library_repository = PostgresLibraryRepository(
+                backing_store.schema, connect=backing_store._connect
+            )
+        else:
+            self.library_repository = MemoryLibraryRepository(backing_store)
+
+        self.workspace_revision_port = (
+            workspace_revision_port
+            if workspace_revision_port is not None
+            else StoreWorkspaceRevisionPort(backing_store)
+        )
+        if uow_factory is not None:
+            self.uow_factory = uow_factory
+        elif getattr(backing_store, "schema", None) and getattr(backing_store, "_connect", None):
+            self.uow_factory = lambda _c=backing_store._connect: postgres_transaction(_c)
+        else:
+            self.uow_factory = backing_store.transaction
+
+        self.workspace_preview_port = (
+            workspace_preview_port
+            if workspace_preview_port is not None
+            else StoreWorkspacePreviewPort(service=self.service, store=backing_store)
+        )
 
     def _check_write_auth(self, identity: Any) -> None:
         if self.require_write_role is not None:
