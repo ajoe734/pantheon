@@ -34,18 +34,6 @@
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209",
    "allowed": true,
    "reason": "asserts a recorded enqueue timestamp lies between a before and an after capture; it cannot fail from load"
-  },
-  {
-   "path": "services/research/tests/test_research_single_owner_routes.py",
-   "function": "test_research_dag_fan_in_progression.wait_until",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/research/tests/test_retrain_executor_real_auth.py",
-   "function": "_settle",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
   }
  ]
 }
