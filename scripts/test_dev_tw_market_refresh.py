@@ -5347,6 +5347,7 @@ def test_kbar_1m_is_non_blocking_in_every_failure_exit_and_reuses_owner_path():
     # missing token: skipped, stack untouched
     assert "tw-finmind-kbar-1m|tw-finmind-monthly-revenue" in script and "tw-finmind-valuation)$ && -z" in script
     body = script[script.index("run_finmind_kbar_1m_session() {"):script.index("# Records the call id of this invocation")]
+    body += (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
     for needle in (
         "FinMindTaiwanKBarAdapter()",
         "/api/source-ingest/connectors",
@@ -5394,8 +5395,7 @@ def test_kbar_1m_post_close_gate_is_1550_taipei(now, status, reason):
     import sys as _sys
 
     script = _kbar_deploy_script()
-    start = script.index("<<'KBAR_PREFLIGHT_PY'\n") + len("<<'KBAR_PREFLIGHT_PY'\n")
-    code = script[start:script.index("\nKBAR_PREFLIGHT_PY\n", start)]
+    code = (ROOT / "scripts/finmind_kbar_1m_preflight.py").read_text(encoding="utf-8")
     proc = _sp.run(
         [_sys.executable, "-c", code], capture_output=True, text=True, cwd=str(ROOT),
         env={**os.environ, "PYTHONPATH": str(ROOT), "PANTHEON_REFRESH_PREFLIGHT_NOW": now},
@@ -5468,8 +5468,7 @@ def test_kbar_1m_run_py_real_runtime_day1_steady_reconcile_day2(tmp_path, monkey
     token = runtime.controller_token
     auth = {"Authorization": f"Bearer {token}"}
     script = _kbar_deploy_script()
-    start = script.index("<<'KBAR_RUN_PY'\n") + len("<<'KBAR_RUN_PY'\n")
-    code = script[start:script.index("\nKBAR_RUN_PY\n", start)]
+    code = (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
     cid = "tw-finmind-kbar-1m"
     ran_ok = {"ran": [{"connector_id": cid, "status": "completed"}], "failed": []}
 
@@ -5521,8 +5520,7 @@ def test_kbar_1m_review_items_session_date_skip_reason_and_receipt_detail():
     script = _kbar_deploy_script()
     # session_date from preflight is passed through instead of recomputing datetime.now()
     assert 'KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}"' in script
-    start = script.index("<<'KBAR_RUN_PY'\n")
-    run_py = script[start:script.index("\nKBAR_RUN_PY\n", start)]
+    run_py = (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
     assert "datetime.now" not in run_py
     assert 'done("failed", "session_date_missing"' in run_py
     # error strings and intraday reason come before the (truncated) JSON dump
@@ -5532,8 +5530,7 @@ def test_kbar_1m_review_items_session_date_skip_reason_and_receipt_detail():
 def test_kbar_1m_run_py_receipt_detail_surfaces_error_before_truncation(tmp_path):
     from services.source_ingestion.active_universe import INTRADAY_MINUTE_CONNECTOR_ID as cid  # noqa: F401
     script = _kbar_deploy_script()
-    start = script.index("<<'KBAR_RUN_PY'\n") + len("<<'KBAR_RUN_PY'\n")
-    code = script[start:script.index("\nKBAR_RUN_PY\n", start)]
+    code = (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
     assert code.index('errors = "; ".join') < code.index("detail=detail[:300]")
 
 
@@ -5549,8 +5546,7 @@ def test_kbar_1m_run_py_truncates_frontier_error_detail_to_300_chars(tmp_path, m
     module = importlib.reload(importlib.import_module("services.source_ingestion.main"))
     client = TestClient(module.app)
     script = _kbar_deploy_script()
-    start = script.index("<<'KBAR_RUN_PY'\n") + len("<<'KBAR_RUN_PY'\n")
-    code = script[start:script.index("\nKBAR_RUN_PY\n", start)]
+    code = (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
     cid = "tw-finmind-kbar-1m"
     long_error = "frontier_boom " + "x" * 600
     failed = {"ran": [], "failed": [{"connector_id": cid, "error": long_error}]}
