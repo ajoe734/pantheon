@@ -1,0 +1,210 @@
+{
+  "_comment": "Canonical hosted-proof fixtures (AGORA-VIZ-R2-HOSTED-PROOF-FIXTURES-20261209). Library payloads validated against LibraryService._validate_payload (widget_registry.v2 default for new Library records). vega_widget_payload / plugin_widget_payload are intentionally absent: see docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-FIXTURES-20261209/evidence.json. Probes are only declared where a real BFF route observes the key.",
+  "widget_payload": {
+    "id": "v23_proof_candidate_funnel",
+    "widgetType": "candidate_funnel",
+    "title": "v23 proof candidate funnel",
+    "purpose": "Track new, pending, monitored, Shadow, positioned, and removed candidates.",
+    "whyIncluded": "V11 View A requires a candidate funnel for day-level status.",
+    "dataSource": "agora.candidate.members",
+    "query": {
+      "filters": {
+        "strategyId": "v23-proof",
+        "strategyVersion": "V1"
+      },
+      "sort": {},
+      "limit": 250,
+      "window": "20d"
+    },
+    "chartSpec": {
+      "spec_version": "1.0",
+      "kind": "sankey",
+      "encodings": {
+        "source": {
+          "field": "source",
+          "type": "nominal"
+        },
+        "target": {
+          "field": "target",
+          "type": "nominal"
+        },
+        "value": {
+          "field": "flow",
+          "type": "quantitative"
+        }
+      },
+      "transforms": [],
+      "tooltip_fields": [],
+      "thresholds": [],
+      "click_action": {
+        "kind": "request_widget_revision"
+      },
+      "options": {}
+    },
+    "interactions": [
+      {
+        "kind": "filter_workspace"
+      },
+      {
+        "kind": "open_candidate"
+      },
+      {
+        "kind": "request_widget_revision"
+      }
+    ],
+    "placement": {
+      "x": 0,
+      "y": 0,
+      "width": 4,
+      "height": 3,
+      "minWidth": 3,
+      "minHeight": 2,
+      "maxWidth": 12,
+      "maxHeight": 8
+    },
+    "minSize": {
+      "width": 3,
+      "height": 2
+    },
+    "maxSize": {
+      "width": 12,
+      "height": 8
+    },
+    "sensitivity": "user_private",
+    "visible": true
+  },
+  "template_payload": {
+    "views": [
+      {
+        "id": "v23_proof_view",
+        "title": "v23 proof view",
+        "purpose": "Hosted proof template view",
+        "order": 1,
+        "layoutTemplate": "grid",
+        "widgets": [
+          {
+            "id": "v23_proof_template_funnel",
+            "widgetType": "candidate_funnel",
+            "title": "v23 proof candidate funnel",
+            "purpose": "Track new, pending, monitored, Shadow, positioned, and removed candidates.",
+            "whyIncluded": "V11 View A requires a candidate funnel for day-level status.",
+            "dataSource": "agora.candidate.members",
+            "query": {
+              "filters": {
+                "strategyId": "v23-proof",
+                "strategyVersion": "V1"
+              },
+              "sort": {},
+              "limit": 250,
+              "window": "20d"
+            },
+            "chartSpec": {
+              "spec_version": "1.0",
+              "kind": "sankey",
+              "encodings": {
+                "source": {
+                  "field": "source",
+                  "type": "nominal"
+                },
+                "target": {
+                  "field": "target",
+                  "type": "nominal"
+                },
+                "value": {
+                  "field": "flow",
+                  "type": "quantitative"
+                }
+              },
+              "transforms": [],
+              "tooltip_fields": [],
+              "thresholds": [],
+              "click_action": {
+                "kind": "request_widget_revision"
+              },
+              "options": {}
+            },
+            "interactions": [
+              {
+                "kind": "filter_workspace"
+              },
+              {
+                "kind": "open_candidate"
+              },
+              {
+                "kind": "request_widget_revision"
+              }
+            ],
+            "placement": {
+              "x": 0,
+              "y": 0,
+              "width": 4,
+              "height": 3,
+              "minWidth": 3,
+              "minHeight": 2,
+              "maxWidth": 12,
+              "maxHeight": 8
+            },
+            "minSize": {
+              "width": 3,
+              "height": 2
+            },
+            "maxSize": {
+              "width": 12,
+              "height": 8
+            },
+            "sensitivity": "user_private",
+            "visible": true
+          }
+        ]
+      }
+    ]
+  },
+  "workspace_ids": {
+    "peer": "auto"
+  },
+  "plugin_status_context": "auto",
+  "agora_schema": "agora",
+  "writer_budget_sql": {
+    "mutations_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where outcome='succeeded' and created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id) t(v)",
+    "payload_writes_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where outcome='succeeded' and payload_bytes_delta > 0 and created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id) t(v)",
+    "metadata_bytes_per_operation": "select coalesce(max(abs(metadata_bytes_delta)),0) from agora.library_audit_events",
+    "collection_entries_per_user": "select coalesce(max(v),0) from (select count(*) from agora.library_collections group by tenant_id, user_id) t(v)",
+    "installation_refs_per_user": "select coalesce(max(v),0) from (select count(*) from agora.library_installations where status='active' group by tenant_id, recipient_user_id) t(v)",
+    "collection_record_bytes": "select coalesce(max(record_bytes),0) from agora.library_collections",
+    "saved_assets_per_user": "select coalesce(max(v),0) from (select count(*) from agora.library_assets where status <> 'deleted_tombstone' group by tenant_id, owner_user_id) t(v)",
+    "revisions_per_asset": "select coalesce(max(v),0) from (select count(*) from agora.library_asset_revisions group by asset_id) t(v)",
+    "portable_payload_bytes": "select coalesce(max(payload_bytes),0) from agora.library_asset_revisions",
+    "retained_payload_bytes_per_user": "select coalesce(max(v),0) from (select sum(payload_bytes) from agora.library_asset_revisions group by tenant_id, owner_user_id) t(v)",
+    "retained_release_records_per_tenant": "select coalesce(max(v),0) from (select count(*) from agora.library_releases group by tenant_id) t(v)",
+    "release_listing_bytes": "select coalesce(max(listing_bytes),0) from agora.library_releases",
+    "search_row_bytes": "select coalesce(max(octet_length(projection_json::text)),0) from agora.library_search_index",
+    "search_row_changes_per_mutation": "select coalesce(max(v),0) from (select count(*) from agora.library_search_index group by tenant_id, asset_id) t(v)",
+    "idempotency_receipt_bytes": "select coalesce(max(receipt_bytes),0) from agora.trading_room_idempotency",
+    "idempotency_records_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency where created_at >= now() - interval '24 hours' group by tenant_id, user_id) t(v)",
+    "idempotency_records_retained_per_user": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency group by tenant_id, user_id) t(v)",
+    "replay_payloads_retained_per_user": "select coalesce(max(v),0) from (select count(*) from agora.trading_room_idempotency_payloads group by tenant_id, user_id) t(v)",
+    "audit_record_bytes": "select coalesce(max(octet_length(summary_json::text)),0) from agora.library_audit_events",
+    "audit_records_per_user_per_day": "select coalesce(max(v),0) from (select count(*) from agora.library_audit_events where created_at >= now() - interval '24 hours' group by tenant_id, actor_user_id) t(v)",
+    "tenant_aggregate_bytes": "select coalesce(max(v),0) from (select sum(retained_total_bytes) from agora.library_quota_usage group by tenant_id) t(v)"
+  },
+  "probes": [
+    {
+      "id": "data-v2-unsupported-request-version",
+      "keys": [
+        "canonical_contracts.checks.unsupported_version_explicit"
+      ],
+      "method": "POST",
+      "path": "/bff/agora/trading-data/query",
+      "actor": "operator",
+      "body": {
+        "request_version": "9.9",
+        "widget_type": "candidate_funnel",
+        "data_source_id": "agora.candidate.members",
+        "query": {},
+        "registry_version": "widget_registry.v2",
+        "registry_checksum": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expect_status": 422
+    }
+  ]
+}

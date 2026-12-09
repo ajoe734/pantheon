@@ -259,6 +259,7 @@ class Context:
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     shell: ShellRunner | None = None
     browser: BrowserCheck | None = None
+    discovery_errors: list[str] = field(default_factory=list)
 
 
 def login(ctx: Context, name: str, client_id: str, secret: str) -> Actor:
@@ -299,6 +300,48 @@ def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> t
     if not observed["plugin_artifacts"]:
         problems.append("no plugin artifact identities published (pluginArtifacts / plugin_artifacts)")
     return observed, problems
+
+
+def lookup_desk_workspace(ctx: Context, actor: Actor) -> tuple[str, str]:
+    """(workspace_id, etag) of ``actor``'s own desk workspace via the real read route.
+
+    The BFF exposes no workspace list/create route; ``GET /trading-room/workspaces/lookup`` without a
+    strategy returns the caller's desk workspace (built on first read, scoped to that caller), which is
+    exactly the recipient-owned workspace an install binds to.  Nothing is fabricated: no id => ProofError.
+    """
+    reply = ctx.client.call(actor, "GET", "/bff/agora/trading-room/workspaces/lookup")
+    body = expect(reply, (200,), f"{actor.name} workspace lookup")
+    workspace_id = str(dig(body, "data.id") or "")
+    etag = str(reply[1].get("etag") or "")
+    if not workspace_id or not etag:
+        raise ProofError(f"{actor.name} workspace lookup returned no id/etag")
+    return workspace_id, etag
+
+
+def resolve_auto_fixtures(ctx: Context) -> None:
+    """Resolve ``workspace_ids.peer`` and ``plugin_status_context`` when absent or ``"auto"``.
+
+    Failures are recorded in ``ctx.discovery_errors`` (not raised) so only the keys that depend on the
+    unresolved fixture fail closed; an explicitly supplied value is never overwritten.
+    """
+    fx = dict(ctx.fixtures)
+    ids = dict(fx.get("workspace_ids") or {})
+    if ids.get("peer") in (None, "", "auto") and ctx.peer is not None:
+        try:
+            ids["peer"], _ = lookup_desk_workspace(ctx, ctx.peer)
+        except ProofError as exc:
+            ids.pop("peer", None)
+            ctx.discovery_errors.append(f"peer workspace discovery FAILED: {exc}")
+    fx["workspace_ids"] = ids
+    pctx = fx.get("plugin_status_context")
+    if pctx == "auto" and ctx.operator is not None:
+        try:
+            workspace_id, etag = lookup_desk_workspace(ctx, ctx.operator)
+            fx["plugin_status_context"] = {"kind": "workspace", "id": workspace_id, "revision": etag}
+        except ProofError as exc:
+            fx.pop("plugin_status_context", None)
+            ctx.discovery_errors.append(f"plugin_status_context discovery FAILED: {exc}")
+    ctx.fixtures = fx
 
 
 def check_library(ctx: Context, ledger: Ledger) -> None:
@@ -826,6 +869,8 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
                 setattr(ctx, name, login(ctx, name, cid, secret))
             if len({getattr(ctx, n).subject for n in creds}) != len(creds):  # type: ignore[attr-defined]
                 raise ProofError("operator/peer/viewer dev-login identities must be distinct")
+            resolve_auto_fixtures(ctx)
+            ledger.notes.extend(ctx.discovery_errors)
             check_edge(ctx, ledger, fetch, raw, manifest_path)
             check_library(ctx, ledger)
             check_concurrent_tenants(ctx, ledger)
