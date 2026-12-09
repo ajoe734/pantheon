@@ -658,3 +658,71 @@ def test_mixed_summary_names_services_and_ignores_forged_lines(tmp_path):
     forged.write_bytes(e.MIXED_PREFIX + b'{"kind":"mixed","services":["bad name; rm"]}\n')
     forged.chmod(0o600)
     assert e.mixed_summary(forged, summary) is None
+
+
+def test_mixed_served_bff_baseline_prepare_readback_and_compensation(case):
+    served_sha = "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c"
+    manifest_sha = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+
+    # Agree case omits the optional export so behavior is byte-for-byte identical.
+    agree_evidence = e.load_evidence(case["env"], "runner-local")
+    assert e.ENV_PREFIX + "PREVIOUS_FE_MANIFEST_BACKEND_SHA" not in agree_evidence["exports"]
+
+    # Re-key fixture to Root 48282927391 mixed served-BFF / FE-manifest baseline.
+    case["identity"]["previous_backend_sha"] = served_sha
+    case["identity"]["previous_frontend_sha"] = fe_sha
+    case["baseline"]["identity"] = deepcopy(case["identity"])
+    case["baseline"]["image_bundle"]["source_sha"] = served_sha
+    case["baseline"]["image_bundle_sha256"] = e.capture.digest(e.capture.encoded(case["baseline"]["image_bundle"]))
+    case["baseline"]["frontend"]["frontend_sha"] = fe_sha
+    case["baseline"]["frontend"]["backend_sha"] = manifest_sha
+    baseline_bytes = e.capture.encoded(case["baseline"])
+    baseline_hash = e.capture.digest(baseline_bytes)
+    case["baseline_path"].write_bytes(baseline_bytes)
+
+    case["receipt"]["candidate_image_manifest"]["identity"] = deepcopy(case["identity"])
+    case["receipt"]["candidate_image_manifest"]["baseline_manifest_sha256"] = baseline_hash
+    case["receipt"]["candidate_image_manifest_sha256"] = e.capture.digest(
+        e.capture.encoded(case["receipt"]["candidate_image_manifest"])
+    )
+    case["receipt_path"].write_bytes(e.capture.encoded(case["receipt"]))
+
+    case["env"]["PANTHEON_ROLLBACK_BACKEND_SHA"] = served_sha
+    case["env"]["PANTHEON_ROLLBACK_FRONTEND_SHA"] = fe_sha
+    case["env"][e.ENV_PREFIX + "MANIFEST_SHA256"] = baseline_hash
+    case["env"][e.ENV_PREFIX + "CANDIDATE_IMAGE_MANIFEST_SHA256"] = case["receipt"]["candidate_image_manifest_sha256"]
+
+    # Without PREVIOUS_FE_MANIFEST_BACKEND_SHA, mixed baseline fails closed.
+    with pytest.raises(e.capture.CaptureError, match="capture FE differs from admitted prior pair"):
+        e.load_evidence(case["env"], "runner-local")
+
+    # Malformed value fails closed.
+    case["env"][e.ENV_PREFIX + "PREVIOUS_FE_MANIFEST_BACKEND_SHA"] = "not-a-sha"
+    with pytest.raises(e.capture.CaptureError):
+        e.load_evidence(case["env"], "runner-local")
+
+    # With exact FE manifest backend SHA, prepare exports it and validates readback/compensation.
+    case["env"][e.ENV_PREFIX + "PREVIOUS_FE_MANIFEST_BACKEND_SHA"] = manifest_sha
+    output_env = case["retained"] / "mixed-compensate.env"
+    evidence = e.prepare(case["env"], "runner-local", output_env)
+    assert evidence["exports"][e.ENV_PREFIX + "PREVIOUS_BACKEND_SHA"] == served_sha
+    assert evidence["exports"][e.ENV_PREFIX + "PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == manifest_sha
+    assert evidence["exports"][e.ENV_PREFIX + "COMPOSE_FILE"].endswith(f"/compose/{served_sha}/docker-compose.yml")
+    assert json.loads(evidence["exports"][e.ENV_PREFIX + "SEALED_TO_JSON"])["backend_sha"] == manifest_sha
+    assert f"export PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA={manifest_sha}" in output_env.read_text()
+
+    readback = deepcopy(case["value"])
+    readback["manifest_sha256"] = baseline_hash
+    readback["identity"] = deepcopy(case["identity"])
+    readback["frontend"] = deepcopy(case["baseline"]["frontend"])
+    readback["public"]["source_sha"] = served_sha
+    assert e.validate_readback(readback, evidence, "restore") == readback
+
+    actions(case["env"])
+    readback_path = write(case["retained"] / "mixed-readback.json", e.capture.encoded(readback))
+    failure_path = write(case["retained"] / "mixed-failure.log", b"fe switch rejected\n")
+    comp = e.compensation_evidence(case["env"], "actions-download", readback_path, failure_path)
+    assert comp["restored_pair"] == {"backend_sha": served_sha, "frontend_sha": fe_sha}
+    assert comp["artifact_readback"]["public"]["source_sha"] == served_sha
+    assert comp["artifact_readback"]["frontend"]["backend_sha"] == manifest_sha

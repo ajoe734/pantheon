@@ -276,8 +276,17 @@ memory LLM bridge (see `deploy/hindsight/README.md`).
 
 ## OpenAI API route (`openai-api`, `openai-api-2`)
 
-Shipped default chain: Opus, `openai-api/gpt-6.2-sol`, `openai-api-2/gpt-6.2-sol`, then the subscription
-entries `openai/gpt-5.6-sol`, `openai/gpt-5.5` (`DEFAULT_MODEL_CHAIN`, `OPENCLAW_MODEL_CHAIN` overrides).
+Shipped default chain (OPENCLAW-ANTHROPIC-TWO-KEYS-OPUS55-CHAIN-20261209): `anthropic-api/claude-opus-5-5`,
+`anthropic-api-2/claude-opus-5-5`, `openai-api/gpt-6.2-sol`, `openai-api-2/gpt-6.2-sol`, then the subscription
+entry `openai/gpt-5.6-sol` (`DEFAULT_MODEL_CHAIN`, `OPENCLAW_MODEL_CHAIN` overrides; dead `openai/gpt-5.5` dropped).
+
+Anthropic API routes `anthropic-api` / `anthropic-api-2` mirror the OpenAI ones: `baseUrl https://api.anthropic.com`,
+`api anthropic-messages`, `agentRuntime openclaw`, keys in container variables `OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1/_2`
+(env SecretRef; deploy secrets `DEV_OPENCLAW_ANTHROPIC_API_KEY` / `_2`). Each route may carry a literal
+`anthropic-workspace-id` header from its own non-secret `ANTHROPIC_WORKSPACE_ID` / `ANTHROPIC_WORKSPACE_ID_2`
+(`DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID` / `_2`); an empty value writes no header and Account 1's workspace is never applied
+to Account 2. Catalog entries declare `input: [text, image]`; anthropic-messages entries set `reasoning: false`, `contextWindow: 1000000`, `maxTokens: 64000` because pinned Gateway 2026.7.1 sends `thinking.type.disabled` when `reasoning: true` (rejected 400 by claude-opus-5-5) and fails when `maxTokens` is omitted; openai-responses entries keep `reasoning: true`. Runtime budget: 0 new jobs/daemons/tables/writers, 0 credentials on disk. The legacy `ANTHROPIC_API_KEY` /
+`ANTHROPIC_WORKSPACE_ID` stay wired for rollback safety. An absent key drops its provider and refs (`drop_absent_api_routes`).
 The default agent chain, `structured-extraction` and `memory-index` all carry it.
 
 - Mechanism (pinned image 2026.7.1): one provider per key (`baseUrl https://api.openai.com/v1`, `api openai-responses`,

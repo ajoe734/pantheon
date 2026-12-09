@@ -65,8 +65,10 @@ from `vm-dev-staging-prod-management-plan.md`, never a retired project or host.
    dist/manifest hashes, prior Compose blob and two allowlisted nonsecret BFF
    config values. Retain images in the VM's private artifact store, outside
    Docker pruning. Upload only the sealed metadata before candidate mutation.
-   Capture admits only a live BFF equal to the admitted previous backend with no
-   observed-live baseline so a drifted live BFF fails closed before mutation;
+   Capture admits only a live BFF equal to the admitted previous backend (the
+   served BFF when the latest backend-switching Root ended `deployed_not_accepted`
+   with the frontend unchanged; otherwise the FE manifest backend) so any
+   unexplained drifted live BFF fails closed before the lease and before mutation;
    capture, seal-candidate and verify may record an image's literal dev_login_enabled false.
 2. Build the candidate without changing running containers. The stable VM
    driver verifies the candidate Compose service/build ownership and each
@@ -395,3 +397,56 @@ and failed on `openclaw-gateway: image_rev=2d2ddc43d0dcf71f31283d780f9fe9ff4cc04
   for all; a release run on the new script verifies the same components with
   revision equality for the release-labelled subset only. No functional gate is
   added; `nonprod-deploy.yml` is unchanged.
+
+## Served-BFF rollback baseline after `deployed_not_accepted` (DEV-ROLLBACK-BASELINE-SERVED-BFF-20261209)
+
+**One rule:** Dev rollback always returns to what was actually served before the
+Root (the running BFF and stack images captured before mutation), while the FE
+`deployment.json` pair stays the frontend controller's predecessor identity
+(`cross_repo_release_controller.py --predecessor-bff-sha`) because that
+controller verifies the served FE manifest.
+
+- **Why the two values can legitimately differ.** Under Remediation Plan
+  2026-11-17 D1 (dev deployed vs accepted), a Root whose backend switches
+  healthily while the frontend gate fails for the unchanged served frontend ends
+  `deployed_not_accepted` without rolling back. For example, Root `48203338889`
+  switched the dev backend to `9e2fdd15d` while `/var/www/pantheon-dev-fe/deployment.json`
+  kept its previously accepted pair (`frontendSha` `0568a17c4`, `bffCommit`
+  `e0ac8851c`). Root `48282927391` then failed at `Capture actual prior artifacts`
+  (exit 75, `dev_release_artifact_driver.py:451`) because `rollback_baseline`
+  handed the manifest's `e0ac8851c` to capture while `/bff/version` served
+  `9e2fdd15d`.
+- **History of the earlier flip-flop.** Commit `283234579`
+  (`OPS-DEV-RELEASE-CAPTURE-DRIFT-CONTRACT-001`, 2026-09-17) previously allowed
+  capture to accept a drifted live BFF via `--baseline-source` /
+  `--observed-live-bff-sha`, and commit `074ce3376`
+  (`OPS-DEPLOY-DRIFT-RECOVERY-REMOVAL-20261007`, 2026-10-08) removed that
+  driver path while leaving `rollback_baseline` logging
+  `live_bff_drift_recovery` and still emitting the FE manifest backend as
+  `previous_backend_sha`. That left the workflow and driver contradicting each
+  other once D1 made `deployed_not_accepted` a normal dev state.
+- **Admission gate (fail closed before the lease).** `rollback_baseline` reads
+  both `/deployment.json` (`manifest_backend_sha`) and `/bff/version`
+  (`observed_live_bff_sha`). When they agree, `previous_backend_sha` and
+  `previous_fe_manifest_backend_sha` are equal and the Root runs identically to
+  before. When they differ, `rollback_baseline` promotes the served BFF to
+  `previous_backend_sha` **only if**:
+  1. the served SHA is an exact 40-hex commit contained in Pantheon `origin/dev`; and
+  2. the latest completed `nonprod-deploy.yml` Root on `dev` that actually ran
+     `Deploy dev VM stack under lease` succeeded in both deploy and admit and
+     recorded `outcome == "deployed_not_accepted"` with `frontend_deploy.run_id == null`
+     (frontend unchanged), `backend.commit == observed_live_bff_sha`, and
+     `pre_dispatch_verification.served_manifest` matching the current FE
+     manifest pair (`manifest_backend_sha` / `previous_frontend_sha`).
+  Every other drift (unexplained live change, off-`dev` SHA, missing or
+  non-matching Root evidence, or a newer failed backend deploy) fails closed
+  before the dev environment lease is acquired.
+- **Consumer split.**
+  - **Served backend (`previous_backend_sha`)**: artifact baseline capture,
+    candidate image seal, deploy-job compensation, final artifact verify, and
+    admit-job rollback (the images and Compose actually running on the VM).
+  - **FE manifest backend (`previous_fe_manifest_backend_sha`)**:
+    `cross_repo_release_controller.py --predecessor-bff-sha` and the FE
+    manifest verification input (`--previous-fe-manifest-backend-sha`) inside
+    the artifact capture/seal/verify/restore chain so the served unchanged
+    `deployment.json` is verified without forging its `bffCommit`.

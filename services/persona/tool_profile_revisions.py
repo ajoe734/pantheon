@@ -37,7 +37,9 @@ from integrations.openclaw.persona_agent_sync import (
     PERSONA_AGENT_TOOL_PROFILE,
     build_governed_persona_tool_profile,
     is_forbidden_persona_tool,
+    PERSONA_NATIVE_AGENT_TOOL_PROFILE,
     persona_native_v3_enabled_for_persona,
+    persona_native_v3_rollback_active,
     persona_tool_profile_config_digest,
     persona_tool_profile_revision,
     sync_and_verify_persona_tool_profile,
@@ -173,6 +175,26 @@ def default_governance_decision_reader() -> GovernanceDecisionReader | None:
             return ApprovalReader(base_url=base_url, service_token=token).get
         except ApprovalUnavailable:
             return None
+
+
+def _native_v3_enabled_for_revision(
+    revision: Optional[Mapping[str, Any]],
+    persona_id: str,
+    persona: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """True when a derived profile must keep the P0-C v3 native tools (grant/revoke/rollback transitions).
+
+    Honors the single rollback switch; otherwise v3 survives when the persona is enrolled or the
+    source revision already carried the full native tool set / native revision prefix.
+    """
+    if persona_native_v3_rollback_active():
+        return False
+    if persona_native_v3_enabled_for_persona(persona_id, persona):
+        return True
+    if not isinstance(revision, Mapping):
+        return False
+    allowed = {str(t) for t in (revision.get("allowed_tools") or [])}
+    return set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]) <= allowed
 
 
 def _build_initial_profile_state(
@@ -807,7 +829,10 @@ class PersistentToolProfileRevisionOwner:
                 baseline_allow = set(PERSONA_AGENT_TOOL_PROFILE["allow"])
                 extra_tools = sorted(t for t in merged_grants.keys() if t not in baseline_allow)
                 try:
-                    new_profile = build_governed_persona_tool_profile(extra_granted_tools=extra_tools)
+                    new_profile = build_governed_persona_tool_profile(
+                        extra_granted_tools=extra_tools,
+                        enable_native_search_and_subagent=_native_v3_enabled_for_revision(base_rev, persona_id),
+                    )
                 except ValueError as exc:
                     raise ToolProfileRevisionError("profile_validation_failed", 422, str(exc)) from exc
 
@@ -1046,7 +1071,10 @@ class PersistentToolProfileRevisionOwner:
                 base_allow = list(base_rev.get("allowed_tools") or PERSONA_AGENT_TOOL_PROFILE["allow"])
                 extra_tools = sorted(t for t in merged_grants.keys() if t not in baseline_allow)
                 try:
-                    new_profile = build_governed_persona_tool_profile(extra_granted_tools=extra_tools)
+                    new_profile = build_governed_persona_tool_profile(
+                        extra_granted_tools=extra_tools,
+                        enable_native_search_and_subagent=_native_v3_enabled_for_revision(base_rev, persona_id),
+                    )
                 except ValueError as exc:
                     raise ToolProfileRevisionError("profile_validation_failed", 422, str(exc)) from exc
                 next_num = max(
@@ -1728,6 +1756,7 @@ class PersistentToolProfileRevisionOwner:
                     )
                     safe_profile = build_governed_persona_tool_profile(
                         extra_granted_tools=sorted(surviving_grants.keys()),
+                        enable_native_search_and_subagent=_native_v3_enabled_for_revision(prev_active_rev, persona_id),
                     )
                     cfg_digest = persona_tool_profile_config_digest(safe_profile)
                     next_num = max(
@@ -2052,6 +2081,7 @@ class PersistentToolProfileRevisionOwner:
                 )
                 safe_profile = build_governed_persona_tool_profile(
                     extra_granted_tools=sorted(surviving_grants.keys()),
+                    enable_native_search_and_subagent=_native_v3_enabled_for_revision(target, persona_id),
                 )
                 cfg_digest = persona_tool_profile_config_digest(safe_profile)
                 next_num = max([int(r.get("revision_number") or 0) for r in updated_revs], default=1) + 1

@@ -1024,6 +1024,123 @@ def _agent_fallbacks(agent: Mapping[str, Any]) -> Optional[List[str]]:
     return None
 
 
+# --- OpenClaw 2026.7.1 strict-schema governance sidecar (PERSONA-TOOL-R1-P1B-OPENCLAW-SCHEMA-AND-V3-20261209) ---
+# OpenClaw 2026.7.1 rejects ``profile_revision``/``tenant_id``/``pantheon_tool_grants`` on
+# ``agents.list[i]`` and ``toolSearch`` inside per-agent ``tools``. Those governance fields live in an
+# atomic sidecar written under ``agent_registry_lock`` and bound to the live ``tools`` block by
+# ``openclaw_tools_digest`` so out-of-band edits of ``openclaw.json`` fail closed.
+GOVERNANCE_METADATA_FILENAME = "pantheon-agent-governance-metadata.json"
+GOVERNANCE_METADATA_PATH_ENV = "PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH"
+GOVERNANCE_METADATA_KEYS = (
+    "profile_revision",
+    "tenant_id",
+    "pantheon_tool_grants",
+    "profile_scope",
+    "parent_persona_id",
+)
+TOP_LEVEL_TOOL_SEARCH = {"enabled": True, "mode": "tools"}
+
+
+def agent_governance_metadata_path() -> str:
+    override = os.getenv(GOVERNANCE_METADATA_PATH_ENV, "").strip()
+    if override:
+        return override
+    lock_override = os.getenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", "").strip()
+    base = os.path.dirname(lock_override) if lock_override else os.path.dirname(PERSONA_WORKSPACE_ROOT)
+    return os.path.join(base or ".", GOVERNANCE_METADATA_FILENAME)
+
+
+def openclaw_tools_digest(tools: Any) -> str:
+    """Digest of the live per-agent ``tools`` block as persisted in openclaw.json (toolSearch excluded)."""
+    live = {k: v for k, v in dict(tools).items() if k != "toolSearch"} if isinstance(tools, Mapping) else {}
+    return hashlib.sha256(json.dumps(live, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def load_governance_metadata(path: Optional[str] = None) -> Dict[str, Any]:
+    """Plain read of the sidecar; missing/unreadable/non-object yields an empty document."""
+    try:
+        with open(path or agent_governance_metadata_path(), "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return {"version": 1, "agents": {}}
+    if not isinstance(doc, dict) or not isinstance(doc.get("agents"), dict):
+        return {"version": 1, "agents": {}}
+    return doc
+
+
+def _write_governance_metadata(doc: Mapping[str, Any], path: Optional[str] = None) -> None:
+    target = path or agent_governance_metadata_path()
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    tmp = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, sort_keys=True, separators=(",", ":"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        os.chmod(tmp, 0o644)
+    except OSError:
+        pass
+    os.replace(tmp, target)
+
+
+def merge_agent_governance_metadata(
+    agent: Mapping[str, Any],
+    *,
+    metadata: Optional[Mapping[str, Any]] = None,
+    path: Optional[str] = None,
+) -> tuple[Dict[str, Any], Optional[str]]:
+    """Overlay verified sidecar governance fields on one ``agents.list`` entry.
+
+    Returns ``(merged_entry, drift_reason)``. Inline legacy/mock fields win untouched. When the sidecar
+    digest does not match the live ``tools`` block nothing is restored (grants/toolSearch fail closed)
+    and ``drift_reason`` names the drift.
+    """
+    merged: Dict[str, Any] = json.loads(json.dumps(dict(agent)))
+    if any(key in merged for key in GOVERNANCE_METADATA_KEYS):
+        return merged, None
+    doc = metadata if metadata is not None else load_governance_metadata(path)
+    agents_doc = doc.get("agents") if isinstance(doc, Mapping) else None
+    record = agents_doc.get(str(merged.get("id") or "")) if isinstance(agents_doc, Mapping) else None
+    if not isinstance(record, Mapping):
+        return merged, None
+    tools = merged.get("tools")
+    if not isinstance(tools, Mapping) or record.get("openclaw_tools_digest") != openclaw_tools_digest(tools):
+        return merged, "governance_metadata_digest_mismatch"
+    for key in GOVERNANCE_METADATA_KEYS:
+        if key in record:
+            merged[key] = json.loads(json.dumps(record[key]))
+    if isinstance(record.get("tool_search"), Mapping):
+        merged["tools"] = {**dict(tools), "toolSearch": json.loads(json.dumps(record["tool_search"]))}
+    return merged, None
+
+
+def _split_runtime_policy(policy_extra: Mapping[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Split into (agents.list-safe extras, governance fields, toolSearch)."""
+    entry = json.loads(json.dumps(dict(policy_extra)))
+    gov = {k: entry.pop(k) for k in GOVERNANCE_METADATA_KEYS if k in entry}
+    tool_search = None
+    if isinstance(entry.get("tools"), dict):
+        raw = entry["tools"].pop("toolSearch", None)
+        tool_search = dict(raw) if isinstance(raw, Mapping) else None
+    return entry, gov, tool_search
+
+
+def _converge_top_level_tool_search(run: CliRunner) -> Optional[str]:
+    try:
+        current = _read_gateway_json(run, "tools.toolSearch")
+    except RuntimeError:
+        current = None
+    if current == TOP_LEVEL_TOOL_SEARCH:
+        return None
+    proc = run([
+        "openclaw", "config", "set", "tools.toolSearch",
+        json.dumps(TOP_LEVEL_TOOL_SEARCH, sort_keys=True, separators=(",", ":")), "--strict-json",
+    ])
+    if proc.returncode != 0:
+        return (proc.stderr or proc.stdout or "tools.toolSearch write failed")[:300]
+    return None
+
+
 def _reconcile_agent_model_policy(
     run: CliRunner,
     spec: PersonaAgentSpec,
@@ -1081,31 +1198,67 @@ def _reconcile_agent_model_policy(
             "repair_action": "recreate_openclaw_agent_or_add_set_model_support",
         }
     desired_policy = spec.model_policy()
+    effective_target, _drift = merge_agent_governance_metadata(target)
     if runtime_policy and profile_scope == "ordinary" and isinstance(runtime_policy.get("tools"), Mapping):
         effective_persona = persona if isinstance(persona, Mapping) else {"persona_id": spec.persona_id}
         policy_extra = resolve_persona_ensure_runtime_policy(
             effective_persona,
-            existing_target=target,
+            existing_target=effective_target,
             base_runtime_policy=runtime_policy,
         )
     else:
         policy_extra = json.loads(json.dumps(dict(runtime_policy))) if runtime_policy else {}
-    if target.get("model") == desired_policy and all(
-        target.get(key) == value for key, value in policy_extra.items()
-    ):
-        return None
-    target["model"] = desired_policy
-    target.update(policy_extra)
-    set_proc = run([
-        "openclaw", "config", "set", "agents.list",
-        json.dumps(agents, sort_keys=True, separators=(",", ":")),
-        "--strict-json", "--replace",
-    ])
-    if set_proc.returncode != 0:
-        return {
-            "persona_id": spec.persona_id,
-            "error": (set_proc.stderr or set_proc.stdout or "agents.list model policy write failed")[:300],
+    entry_extra, gov, tool_search = _split_runtime_policy(policy_extra)
+    want_tools = isinstance(entry_extra.get("tools"), Mapping)
+    doc = load_governance_metadata()
+    record = doc["agents"].get(spec.persona_id)
+    desired_record: Optional[Dict[str, Any]] = None
+    if want_tools:
+        desired_record = {
+            **{k: gov[k] for k in GOVERNANCE_METADATA_KEYS if k in gov},
+            "openclaw_tools_digest": openclaw_tools_digest(entry_extra["tools"]),
+            "tool_search": tool_search,
         }
+        if "pantheon_tool_grants" not in desired_record:
+            desired_record["pantheon_tool_grants"] = {}
+    legacy_inline = any(k in target for k in GOVERNANCE_METADATA_KEYS) or (
+        isinstance(target.get("tools"), Mapping) and "toolSearch" in target["tools"]
+    )
+    entry_ok = (
+        not legacy_inline
+        and target.get("model") == desired_policy
+        and all(target.get(key) == value for key, value in entry_extra.items())
+    )
+    record_ok = desired_record is None or record == desired_record
+    if not (entry_ok and record_ok):
+        if not entry_ok:
+            for key in GOVERNANCE_METADATA_KEYS:
+                target.pop(key, None)
+            if isinstance(target.get("tools"), dict):
+                target["tools"].pop("toolSearch", None)
+            target["model"] = desired_policy
+            target.update(entry_extra)
+            set_proc = run([
+                "openclaw", "config", "set", "agents.list",
+                json.dumps(agents, sort_keys=True, separators=(",", ":")),
+                "--strict-json", "--replace",
+            ])
+            if set_proc.returncode != 0:
+                return {
+                    "persona_id": spec.persona_id,
+                    "error": (set_proc.stderr or set_proc.stdout or "agents.list model policy write failed")[:300],
+                }
+        if desired_record is not None and record != desired_record:
+            doc["agents"][spec.persona_id] = desired_record
+            doc["version"] = 1
+            try:
+                _write_governance_metadata(doc)
+            except OSError as exc:
+                return {"persona_id": spec.persona_id, "error": f"governance_metadata_write_failed:{exc}"[:300]}
+    if tool_search is not None:
+        ts_error = _converge_top_level_tool_search(run)
+        if ts_error:
+            return {"persona_id": spec.persona_id, "error": ts_error}
     return None
 
 
@@ -1503,11 +1656,51 @@ def _try_materialize_memory(
     report.memory_materialized.append(spec.persona_id)
 
 
+def readback_agent_tool_profile_from_agents(
+    agents: Any,
+    persona_id: str,
+    *,
+    metadata_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the readback for one persona from an already-read ``agents.list`` + verified sidecar."""
+    clean_id = str(persona_id or "").strip()
+    if not clean_id:
+        raise ValueError("persona_id_required")
+    if not isinstance(agents, list):
+        raise RuntimeError("gateway_readback_not_list")
+    target = next(
+        (item for item in agents if isinstance(item, Mapping) and str(item.get("id") or "") == clean_id),
+        None,
+    )
+    if target is None:
+        raise RuntimeError(f"gateway_readback_agent_missing:{clean_id}")
+    if not isinstance(target.get("tools"), Mapping):
+        raise RuntimeError(f"gateway_readback_tools_missing:{clean_id}")
+    target, drift = merge_agent_governance_metadata(target, path=metadata_path)
+    if drift:
+        raise RuntimeError(f"gateway_readback_{drift}:{clean_id}")
+    tools_copy = json.loads(json.dumps(dict(target["tools"])))
+    grants = (
+        json.loads(json.dumps(dict(target.get("pantheon_tool_grants"))))
+        if isinstance(target.get("pantheon_tool_grants"), Mapping)
+        else {}
+    )
+    return {
+        "agent_id": clean_id,
+        "tenant_id": str(target.get("tenant_id") or "").strip() or None,
+        "profile_revision": str(target.get("profile_revision") or "").strip() or persona_tool_profile_revision(tools_copy),
+        "computed_revision": persona_tool_profile_revision(tools_copy),
+        "config_digest": persona_tool_profile_config_digest(tools_copy),
+        "tools": tools_copy,
+        "pantheon_tool_grants": grants,
+    }
+
+
 def readback_agent_tool_profile(
     runner: Optional[CliRunner],
     persona_id: str,
 ) -> Dict[str, Any]:
-    """Read back a persona agent's persisted tool profile and revision from Gateway agents.list."""
+    """Read back a persona agent's persisted tool profile and revision (agents.list + governance sidecar)."""
     run = runner or _default_runner
     clean_id = str(persona_id or "").strip()
     if not clean_id:
@@ -1522,36 +1715,7 @@ def readback_agent_tool_profile(
             agents = json.loads((proc.stdout or "").strip())
         except (TypeError, ValueError) as exc:
             raise RuntimeError("gateway_readback_invalid_json") from exc
-        if not isinstance(agents, list):
-            raise RuntimeError("gateway_readback_not_list")
-        target = next(
-            (
-                item
-                for item in agents
-                if isinstance(item, Mapping) and str(item.get("id") or "") == clean_id
-            ),
-            None,
-        )
-        if target is None:
-            raise RuntimeError(f"gateway_readback_agent_missing:{clean_id}")
-        tools = target.get("tools")
-        if not isinstance(tools, Mapping):
-            raise RuntimeError(f"gateway_readback_tools_missing:{clean_id}")
-        tools_copy = json.loads(json.dumps(dict(tools)))
-        grants = (
-            json.loads(json.dumps(dict(target.get("pantheon_tool_grants"))))
-            if isinstance(target.get("pantheon_tool_grants"), Mapping)
-            else {}
-        )
-        return {
-            "agent_id": clean_id,
-            "tenant_id": str(target.get("tenant_id") or "").strip() or None,
-            "profile_revision": str(target.get("profile_revision") or "").strip() or persona_tool_profile_revision(tools_copy),
-            "computed_revision": persona_tool_profile_revision(tools_copy),
-            "config_digest": persona_tool_profile_config_digest(tools_copy),
-            "tools": tools_copy,
-            "pantheon_tool_grants": grants,
-        }
+        return readback_agent_tool_profile_from_agents(agents, clean_id)
 
 
 def sync_and_verify_persona_tool_profile(
