@@ -74,9 +74,21 @@ How to use it:
   the capture requires `/bff/version` to equal it, while hosted serves
   `9e2fdd15d`. Admit and switch and the verdict were skipped; a read-only
   check by `f4c32790` at 10:44:22Z found `/bff/version` and the frontend
-  manifest unchanged (reported by `5724fc3b`, read by `f4c32790`; pipeline
-  owner `d10d818c`; the repair, a one-time return to a consistent pair or a
-  capture change, is with the operator).
+  manifest unchanged (reported by `5724fc3b`, read by `f4c32790`; instance of
+  RC1 WP1.6, owner `d10d818c`). The two layers have flip-flopped: 283234579
+  (2026-09-17, OPS-DEV-RELEASE-CAPTURE-DRIFT-CONTRACT-001) honoured the drift
+  in capture, 074ce3376 (2026-10-08,
+  OPS-DEPLOY-DRIFT-RECOVERY-REMOVAL-20261007) removed drift recovery from the
+  driver while the workflow step still records `live_bff_drift_recovery` and
+  keeps the manifest pair, and decision D1 of 2026-11-17 made this drift a
+  legal dev state without either layer being updated (history found by
+  `d10d818c`). Operator decision 2026-12-09T10:43:58Z in `d10d818c`'s
+  conversation: 「改核對：以實際在跑的為準」, a code fix, not a hosted rollback to
+  `e0ac8851c`: when the served BFF differs from the frontend manifest because
+  the previous Root ended deployed-not-accepted with the frontend unchanged,
+  the rollback baseline takes the served BFF as previous; any other drift
+  still fails closed; pulled forward from WP1.6 step 5 (one rollback path, one
+  baseline); task being opened by `d10d818c`.
   Before it backend `e0ac8851c` with frontend `0568a17c4` from Root
   [48149274124](https://github.com/ajoe734/pantheon/actions/runs/48149274124)
   (2026-12-08: dispatched 20:03:20Z by publish cut 48149102640 after the
