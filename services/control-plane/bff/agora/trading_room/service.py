@@ -25,6 +25,7 @@ from .library_models import (
     AtomicCommitResult,
     IdempotencyContext,
     IdempotencyPayloadMismatchError,
+    LibraryError,
     WorkspaceCasConflictError,
     request_sha256,
 )
@@ -370,10 +371,13 @@ def idempotent_receipt_call(
                     return decode(self, replay.response_body, arguments, identity)
                 result = func(self, *args, **kwargs)
                 body, ref = encode(self, result, arguments)
-                self.store.record_idempotency_receipt(
-                    scope["tenant_id"], scope["user_id"], ctx, status=200, etag=None, body=body, ref=ref,
-                    now=self.utc_now(),
-                )
+                try:
+                    self.store.record_idempotency_receipt(
+                        scope["tenant_id"], scope["user_id"], ctx, status=200, etag=None, body=body, ref=ref,
+                        now=self.utc_now(),
+                    )
+                except LibraryError as exc:
+                    raise self._library_receipt_error(exc)
                 return result
 
         return wrapper
@@ -733,6 +737,16 @@ class TradingRoomService:
             details_extra={"operation_id": exc.operation_id, "retryable": False},
         )
 
+    def _library_receipt_error(self, exc: LibraryError) -> Exception:
+        if exc.status not in (413, 429):
+            raise exc
+        ErrorCode = self._error_code_enum()
+        code = ErrorCode.__members__.get(exc.error_code, exc.error_code)
+        return self.bff_error(
+            exc.status, code, exc.message, exc.detail_type,
+            details_extra={"retryable": exc.retryable, **exc.details},
+        )
+
     def _cas_error(self, exc: WorkspaceCasConflictError) -> HTTPException:
         ErrorCode = self._error_code_enum()
         if exc.reason == "workspace_not_found":
@@ -866,6 +880,8 @@ class TradingRoomService:
             raise self._cas_error(exc)
         except IdempotencyPayloadMismatchError as exc:
             raise self._idempotency_mismatch_error(exc)
+        except LibraryError as exc:  # receipt admission: 413 oversize replay payload / 429 receipt quota
+            raise self._library_receipt_error(exc)
         if result.replayed:
             raise _ReplayShortCircuit(result)
         return result.version
