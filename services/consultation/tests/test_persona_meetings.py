@@ -1374,17 +1374,28 @@ def test_preread_memory_refusal_is_named_and_does_not_block(monkeypatch):
 
 
 def test_preread_runs_concurrently_with_one_slow_participant_and_unchanged_refusals(monkeypatch):
-    import time
+    import threading
     import urllib.error
     import integrations.openclaw.persona_memory_bridge as bridge
     from services.consultation.meetings import build_participant_pre_read
 
-    started = []
+    # Event proof of concurrency: every fetch holds until all four are in flight at once.
+    # A sequential pre-read never gets a second fetch in flight, so the event stays unset,
+    # the wait below expires (not asserted) and the in-flight peak assertion fails.
+    in_flight = {"now": 0, "peak": 0}
+    guard = threading.Lock()
+    all_in_flight = threading.Event()
 
     def fetch(url, **kw):
         pid = kw["persona_id"]
-        started.append(pid)
-        time.sleep(0.8 if pid == "persona-slow" else 0.4)
+        with guard:
+            in_flight["now"] += 1
+            in_flight["peak"] = max(in_flight["peak"], in_flight["now"])
+            if in_flight["now"] == 4:
+                all_in_flight.set()
+        all_in_flight.wait(timeout=3.0)
+        with guard:
+            in_flight["now"] -= 1
         if pid == "persona-refused":
             raise urllib.error.HTTPError(url, 403, "forbidden", {}, None)
         return {"hits": [{"type": "persona", "relevance_score": 1.0,
@@ -1398,12 +1409,10 @@ def test_preread_runs_concurrently_with_one_slow_participant_and_unchanged_refus
     refusals: dict = {}
     participants = [{"persona_id": pid, "role": "r", "style": "s", "origin": "o"}
                     for pid in ("persona-slow", "persona-a", "persona-refused", "persona-b")]
-    t0 = time.monotonic()
     out = build_participant_pre_read(
         refusals=refusals, meeting_id="m1", tenant_id=TENANT, topic="t",
         memory_url="http://memory.invalid", participants=participants)
-    elapsed = time.monotonic() - t0
-    assert elapsed < 1.4  # sequential would take 2.0 s; concurrent is bounded by the slow one
+    assert in_flight["peak"] == 4 and all_in_flight.is_set()
     assert [r["persona_id"] for r in out] == [p["persona_id"] for p in participants]
     assert refusals == {"persona-refused": "memory_read_refused:HTTPError:http_403"}
     assert out[1]["entry_ids"] == ["canon-persona-a"]

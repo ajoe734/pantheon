@@ -892,8 +892,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class FakeOwner:
     """POST /api/consult/meetings sleeps ``delay`` then (if ``commit``) holds the keyed meeting; GET lists them."""
 
-    def __init__(self, *, delay=0.0, commit=True, status=None, truncate=False):
+    def __init__(self, *, delay=0.0, commit=True, status=None, truncate=False, hold=None):
         self.delay, self.commit, self.status, self.truncate = delay, commit, status, truncate
+        self.hold = hold  # an Event the POST handler waits on (instead of a timed delay) until set
         self.meetings, self.posts, self.lists = {}, [], []
         owner = self
 
@@ -923,6 +924,8 @@ class FakeOwner:
                 if owner.commit and mid not in owner.meetings:
                     owner.meetings[mid] = {"meeting_id": mid, "meeting_type": body["meeting_type"],
                                            "status": "convened", "convened_by": body["convened_by"]}
+                if owner.hold is not None:
+                    owner.hold.wait(timeout=15)  # hang guard; the test sets it when done
                 _time.sleep(owner.delay)
                 if owner.truncate:  # 201 promising 1000 bytes, a partial JSON body, then the connection closes
                     self.close_connection = True
@@ -1010,10 +1013,16 @@ def test_owner_slower_than_old_budget_but_within_write_budget_is_convened(owner_
 
 
 def test_owner_past_write_budget_that_created_the_meeting_is_recovered_by_readback(owner_env):
-    owner = owner_env(delay=1.6)
-    start = _time.monotonic()
-    rec = mt1_cycle()
-    assert _time.monotonic() - start < 1.0 + 0.3 + 1.0  # one write budget plus one read
+    # The owner commits the meeting, then holds its response until the test releases it, so
+    # the only way the cycle can finish is by giving up on the write at its budget and reading
+    # the meeting back; a cycle that waited for the response would not report a readback.
+    hold = _threading.Event()
+    owner = owner_env(hold=hold)
+    try:
+        rec = mt1_cycle()
+        assert not hold.is_set()
+    finally:
+        hold.set()
     [entry] = mt1(rec)
     [held] = owner.meetings
     assert entry in rec["convened"]

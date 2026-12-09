@@ -478,3 +478,29 @@ def test_trial_admission_without_exactly_one_candidate_ref_blocks(stack, monkeyp
     with pytest.raises(wf.WorkflowBlocked, match="exactly one candidate artifact_ref"):
         wf._compose_panel_case_file(_config(stack, "http://unused"), _request(refs), decision)
     assert not any(p.startswith("/api/registry/entries/") for p in paths)
+
+def test_publish_history_read_sends_the_issued_reader_token(stack, monkeypatch, tmp_path):
+    seen = {}
+    _publication_owners(monkeypatch, [{"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone"])
+
+    def owners_http(endpoint, path, **kwargs):
+        if path.endswith("/publish-history"):
+            seen["url"], seen["token"] = endpoint.base_url if hasattr(endpoint, "base_url") else endpoint.url, endpoint.token
+            return {"data": {"published": {"16": {"pool_version": 16, "status": "published",
+                                                  "members": [{"artifact_ref": "reg-gone"}]}}}}
+        if path.endswith("/strategy-pool"):
+            return {"pool_version": 17, "members": [{"artifact_ref": "reg-gone", "stage": "removed"}]}
+        if path.startswith("/api/registry/entries/"):
+            return {"registry_id": "reg-gone", "tenant_id": TENANT, "strategy_id": "drawdown",
+                    "metadata": {"underlyings": ["2330"], "instrument_class": "equity"}}
+        return {}
+
+    monkeypatch.setattr(wf.decision_case, "http_json", owners_http)
+    token_file = tmp_path / "history-token"
+    token_file.write_text("issued-history-reader")
+    token_file.chmod(0o600)
+    monkeypatch.delenv(wf.CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(wf.CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV + "_FILE", str(token_file))
+    case = _compose_publication(stack)
+    assert case["subject"]["member_artifact_refs"] == ["reg-gone"]
+    assert seen["token"] == "issued-history-reader"

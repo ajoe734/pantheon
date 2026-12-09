@@ -108,7 +108,6 @@ def _body():
 
 def test_matching_live_spec_is_one_read_and_does_not_wait_for_the_registry_lock(env):
     import threading
-    import time
     from integrations.openclaw.persona_agent_sync import agent_registry_lock
 
     gateway, client = env
@@ -126,13 +125,26 @@ def test_matching_live_spec_is_one_read_and_does_not_wait_for_the_registry_lock(
     thread = threading.Thread(target=writer, daemon=True)
     thread.start()
     assert held.wait(5)
-    started = time.monotonic()
-    result = client.post(provisioning.ENSURE_PATH, json=_body(), headers=headers())
-    elapsed = time.monotonic() - started
+    box, answered = {}, threading.Event()
+
+    def ensure():
+        box["result"] = client.post(provisioning.ENSURE_PATH, json=_body(), headers=headers())
+        answered.set()
+
+    caller = threading.Thread(target=ensure, daemon=True)
+    caller.start()
+    # Event proof: the answer arrives while the writer still holds the lock. A request that
+    # waited for the lock could only answer after release.set() below (the wait is a hang
+    # guard, not an elapsed-time bound).
+    answered.wait(5)
+    answered_while_locked = answered.is_set() and not release.is_set()
     release.set()
     thread.join(5)
+    caller.join(15)
+    result = box["result"]
+    assert answered_while_locked
     assert result.status_code == 200 and result.json()["changed"] is False
-    assert calls == ["config.get"] and elapsed < 2
+    assert calls == ["config.get"]
     assert len(gateway.patches) == 1  # never re-patched an agent that already matches
 
 
