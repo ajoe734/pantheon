@@ -1696,6 +1696,7 @@ def create_management_router(
     async def bff_management_cockpit(
         view: Optional[Literal["overview"]] = Query(default=None),
         authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
         """BFF-B3-001: Pantheon Management cockpit aggregate."""
         identity = _extract_id(authorization)
@@ -1735,7 +1736,8 @@ def create_management_router(
             composer_kwargs["view"] = view
             if "read_model_key" in params or accepts_any:
                 composer_kwargs["read_model_key"] = cockpit_key(
-                    _extract_tenant_id(identity, tenant_payload_fn), getattr(identity, "roles", ()), "overview",
+                    _extract_tenant_id(identity, tenant_payload_fn, requested_tenant=(x_tenant_id or "").strip() or None),
+                    getattr(identity, "roles", ()), "overview",
                 )
             return await asyncio.to_thread(cockpit_composer, **composer_kwargs)
         if "completed_sections" in params or accepts_any:

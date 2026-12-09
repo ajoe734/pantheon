@@ -108,10 +108,9 @@ def test_stale_read_returns_at_once_and_seven_concurrent_reads_start_one_rebuild
 
     monkeypatch.setattr(msvc.ManagementService, "_build_cockpit_overview_sections", lambda self, snap: slow_build(snap))
     started = COCKPIT_READ_MODEL.stats()["rebuilds_started"]
-    t0 = time.monotonic()
     with ThreadPoolExecutor(max_workers=7) as pool:
         answers = list(pool.map(lambda _: get(client), range(7)))
-    assert time.monotonic() - t0 < 10                      # never waited for the slow build
+    assert not gate.is_set()                               # all reads returned while the build was still gated
     assert entered.wait(10)
     assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] - started == 1
     assert {a["meta"]["read_model"]["built_at"] for a in answers} == {first["meta"]["read_model"]["built_at"]}
@@ -220,6 +219,18 @@ def test_keys_never_mix(calibrated_control_room_client):
     assert again["meta"]["read_model"]["built_at"] == first["meta"]["read_model"]["built_at"]
     assert len(COCKPIT_READ_MODEL.stats()["keys"] if isinstance(COCKPIT_READ_MODEL.stats()["keys"], list) else
                COCKPIT_READ_MODEL.stats()["bytes"]) == 2
+
+
+def test_x_tenant_id_header_selects_the_key_and_unauthorized_tenant_is_rejected(calibrated_control_room_client):
+    client, _ = calibrated_control_room_client
+    default = get(client)
+    default_tenant = default["meta"]["read_model"]["key"]["tenant_id"]
+    foreign = client.get(OVERVIEW, headers={**AUTH, "X-Tenant-Id": "tenant-not-allowed"})
+    assert foreign.status_code == 403, foreign.text          # warm key exists; still rejected
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 1
+    same = client.get(OVERVIEW, headers={**AUTH, "X-Tenant-Id": default_tenant})
+    assert same.status_code == 200
+    assert same.json()["meta"]["read_model"]["key"]["tenant_id"] == default_tenant
 
 
 def test_rebuild_reads_only_referenced_personas_and_values_match_the_default_view(calibrated_control_room_client, monkeypatch):

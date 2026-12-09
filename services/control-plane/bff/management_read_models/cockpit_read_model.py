@@ -168,11 +168,14 @@ class CockpitReadModel:
         self.entries: "OrderedDict[CockpitKey, _Entry]" = OrderedDict()
         self.inflight: Dict[CockpitKey, Future] = {}
         self.rebuilds_started = 0
+        self.generation = 0
 
     def clear(self) -> None:
         """Drop every stored overview (tests and process reset); in-flight builds finish unobserved."""
         with self.cond:
             self.entries.clear()
+            self.generation += 1
+            self.inflight.clear()  # old-generation builds are abandoned, not awaited
             self.rebuilds_started = 0
             self.cond.notify_all()
 
@@ -230,13 +233,15 @@ class CockpitReadModel:
 
     def _start(self, key, context, executor, build, compose) -> Future:
         """Caller holds the lock. One rebuild per key; the context copy keeps the caller's credential."""
-        future = executor.submit(context.run, self._run_build, key, build, compose)
+        future = executor.submit(context.run, self._run_build, key, build, compose, self.generation)
         self.inflight[key] = future
         self.rebuilds_started += 1
         return future
 
     # -- build path --------------------------------------------------------
-    def _run_build(self, key: CockpitKey, build: Callable[[str], Dict[str, Any]], compose: Callable) -> None:
+    def _run_build(
+        self, key: CockpitKey, build: Callable[[str], Dict[str, Any]], compose: Callable, generation: int = 0,
+    ) -> None:
         started = utc_iso()
         try:
             try:
@@ -247,21 +252,26 @@ class CockpitReadModel:
                 failure = type(exc).__name__
             else:
                 failure = "section_not_built"
-            self._store(key, results, failure, compose)
+            self._store(key, results, failure, compose, generation)
         except Exception as exc:  # never leave a key permanently in flight
             log.warning("bff.cockpit read model store failed: %s", type(exc).__name__)
             with self.cond:
                 entry = self.entries.get(key)
-                if entry is not None:
+                if entry is not None and generation == self.generation:
                     entry.attempt_mono = self.clock()
         finally:
             with self.cond:
-                self.inflight.pop(key, None)
+                if generation == self.generation:
+                    self.inflight.pop(key, None)
                 self.cond.notify_all()
 
-    def _store(self, key: CockpitKey, results: Dict[str, Any], default_reason: str, compose: Callable) -> None:
+    def _store(
+        self, key: CockpitKey, results: Dict[str, Any], default_reason: str, compose: Callable, generation: int = 0,
+    ) -> None:
         now = utc_iso()
         with self.cond:
+            if generation != self.generation:
+                return
             previous = self.entries.get(key)
         sections: Dict[str, Dict[str, Any]] = {}
         errors: Dict[str, Dict[str, Any]] = {}
@@ -297,6 +307,8 @@ class CockpitReadModel:
         except (TypeError, ValueError):
             entry.size_bytes = 0
         with self.cond:
+            if generation != self.generation:
+                return  # cleared while building: finish unobserved
             self.entries[key] = entry
             self.entries.move_to_end(key)
             while len(self.entries) > MAX_KEYS:

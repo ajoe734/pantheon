@@ -2049,8 +2049,9 @@ def _control_room_capital_snapshot(read_store: Any, *, snapshot_at: str) -> Dict
     )
     from ..management_read_models.trading_performance import trading_scope_bindings
     runtimes = read_store.list_runtime_bindings() or []
-    personas = shared_persona_directory_list(read_store, lambda: read_store.list_personas(), trading_scope_bindings(runtimes))
-    if not personas and runtimes:
+    scoped_runtimes = trading_scope_bindings(runtimes)
+    personas = shared_persona_directory_list(read_store, lambda: read_store.list_personas(), scoped_runtimes)
+    if not personas and scoped_runtimes:
         raise ValueError("persona_directory_unavailable")
     telemetry, raw = _management_portfolio_telemetry_snapshot_with_raw(read_store, runtimes)
     tenant = verified_caller_tenant() if authorization.get() else selected_tenant.get()
