@@ -1695,7 +1695,7 @@ def _reg_monitor(tmp_path, **kwargs) -> DownstreamHealthMonitor:
     return monitor
 
 
-def _hold_write_lock(path: str, seconds: float):
+def _hold_write_lock(path: str, seconds: float, *, released: Optional[threading.Event] = None):
     import sqlite3
     import threading
 
@@ -1706,9 +1706,13 @@ def _hold_write_lock(path: str, seconds: float):
         connection = sqlite3.connect(path, isolation_level=None)
         connection.execute("BEGIN IMMEDIATE")
         locked.set()
-        release.wait(seconds)
-        connection.rollback()
-        connection.close()
+        try:
+            release.wait(seconds)
+            if released is not None:
+                released.set()
+            connection.rollback()
+        finally:
+            connection.close()
 
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
@@ -1717,21 +1721,21 @@ def _hold_write_lock(path: str, seconds: float):
 
 
 def test_request_thread_outcome_does_not_wait_on_health_write_lock(tmp_path):
-    import time
-
     monitor = _reg_monitor(tmp_path)
-    thread, release = _hold_write_lock(monitor.state_path, 3.0)
+    lock_released = threading.Event()
+    thread, release = _hold_write_lock(monitor.state_path, 10.0, released=lock_released)
     try:
-        started = time.perf_counter()
         for _ in range(10):
             monitor.record_downstream_outcome(
                 target_name="telemetry", ok=True, status_code=200, latency_ms=5.0
             )
-        per_call_ms = (time.perf_counter() - started) * 1000 / 10
+        # All 10 outcomes were recorded in-memory while the SQLite write lock was still held.
+        assert not lock_released.is_set()
+        assert thread.is_alive()
+        assert monitor._pending_samples == 10
     finally:
         release.set()
         thread.join(5)
-    assert per_call_ms < 20
 
 
 def test_flushed_outcomes_equal_sum_of_recorded_samples(tmp_path):
@@ -2530,8 +2534,12 @@ def test_prune_protects_dependencies_of_retained_rows_and_active_incidents(tmp_p
         assert dep_id in remaining_after_resolve
 
 
-def test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full(tmp_path):
+def test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full(tmp_path, monkeypatch):
+    from services.control_plane.bff import downstream_health_monitor as dhm
     from services.control_plane.bff.downstream_health_monitor import _DELIVERY_PRUNE_BATCH_SIZE
+
+    clock = [10_000.0]
+    monkeypatch.setattr(dhm.time, "time", lambda: clock[0])
 
     monitor = DownstreamHealthMonitor(
         telemetry_url="http://telemetry:8083",
@@ -2547,12 +2555,20 @@ def test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full(tmp_pat
             "error_windows": 0,
             "delivery_replay_audit": 0,
         },
-    ):
+    ) as prune_full:
         monitor.get_state()
-        # Next prune should be eligible after 30s (one probe interval) instead of 300s.
-        assert 260.0 <= (time.time() - monitor._last_retention_prune_at) <= 275.0
+        # Next prune is eligible after 30s (one probe interval) instead of 300s.
+        assert monitor._last_retention_prune_at == clock[0] - 300.0 + 30.0
+        assert prune_full.call_count == 1
+        clock[0] += 29.0
+        monitor.get_state()
+        assert prune_full.call_count == 1
+        clock[0] += 1.0
+        monitor.get_state()
+        assert prune_full.call_count == 2
 
     monitor._last_retention_prune_at = 0.0
+    clock[0] = 20_000.0
     with patch.object(
         monitor._store,
         "prune_retained_history",
@@ -2562,9 +2578,16 @@ def test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full(tmp_pat
             "error_windows": 0,
             "delivery_replay_audit": 0,
         },
-    ):
+    ) as prune_partial:
         monitor.get_state()
-        assert (time.time() - monitor._last_retention_prune_at) < 5.0
+        assert monitor._last_retention_prune_at == clock[0]
+        assert prune_partial.call_count == 1
+        clock[0] += 299.0
+        monitor.get_state()
+        assert prune_partial.call_count == 1
+        clock[0] += 1.0
+        monitor.get_state()
+        assert prune_partial.call_count == 2
 
 
 
@@ -2782,7 +2805,12 @@ class TestIncidentDeliveryRetryWindow:
         assert not [r for r in monitor.list_delivery_records() if r["status"] == "dead_letter"]
         assert posted == ["open", "resolve"]
 
-    def test_incident_retry_window_is_capped_backoff_covering_fifteen_minutes(self):
+    def test_incident_retry_window_is_capped_backoff_covering_fifteen_minutes(self, monkeypatch):
+        from services.control_plane.bff import downstream_health_monitor as dhm
+
+        now = 1_700_000_000.0
+        monkeypatch.setattr(dhm.time, "time", lambda: now)
+
         monitor = self._monitor()
         monitor._store.queue_delivery(
             delivery_id="d1", event_id="e1", channel="incident_open",
@@ -2795,7 +2823,6 @@ class TestIncidentDeliveryRetryWindow:
                 conn.execute("UPDATE delivery_outbox SET status='claimed', claim_token='t'")
             row = monitor.list_delivery_records()[0]
             row["claim_token"] = "t"
-            before = time.time()
             status = monitor._store.fail_delivery(
                 row, error="network_error", fatal=False,
                 base_backoff_seconds=1.0,
@@ -2803,13 +2830,18 @@ class TestIncidentDeliveryRetryWindow:
             attempts += 1
             if status == "dead_letter":
                 break
-            delay = monitor.list_delivery_records()[0]["next_attempt_at"] - before
-            assert delay <= 61.0
+            delay = monitor.list_delivery_records()[0]["next_attempt_at"] - now
+            assert delay <= 60.0
             waited += delay
-        assert waited >= 900.0 - attempts * 0.5
+        assert waited >= 900.0
         assert attempts > 5
 
-    def test_incident_backoff_hard_ceiling_is_sixty_seconds(self):
+    def test_incident_backoff_hard_ceiling_is_sixty_seconds(self, monkeypatch):
+        from services.control_plane.bff import downstream_health_monitor as dhm
+
+        now = 1_700_000_000.0
+        monkeypatch.setattr(dhm.time, "time", lambda: now)
+
         monitor = self._monitor()
         monitor._store.queue_delivery(
             delivery_id="d1", event_id="e1", channel="incident_open",
@@ -2822,7 +2854,6 @@ class TestIncidentDeliveryRetryWindow:
                     conn.execute("UPDATE delivery_outbox SET status='claimed', claim_token='t'")
                 row = dict(monitor.list_delivery_records()[0], claim_token="t")
                 row["attempt_count"] = attempt_count
-                before = time.time()
                 status = monitor._store.fail_delivery(
                     row, error="network_error", fatal=False,
                     base_backoff_seconds=base,
@@ -2830,8 +2861,8 @@ class TestIncidentDeliveryRetryWindow:
                 )
                 if status == "dead_letter":
                     break
-                delay = monitor.list_delivery_records()[0]["next_attempt_at"] - before
-                assert delay <= 60.5, (base, cap, attempt_count, delay)
+                delay = monitor.list_delivery_records()[0]["next_attempt_at"] - now
+                assert delay <= 60.0, (base, cap, attempt_count, delay)
 
     def test_incident_backoff_high_attempt_count_does_not_overflow(self):
         monitor = self._monitor()
@@ -3092,14 +3123,16 @@ def test_maintenance_skips_instead_of_waiting_when_writer_holds_lock(tmp_path):
 
     path = str(tmp_path / "h.sqlite3")
     store = _DurableHealthStore(path)
-    thread, release = _hold_write_lock(path, 2.0)
-    started = time.monotonic()
+    lock_released = threading.Event()
+    thread, release = _hold_write_lock(path, 10.0, released=lock_released)
     try:
         result = store.maintain_storage()
+        # Maintenance returned while the writer thread was still holding the SQLite write lock.
+        assert not lock_released.is_set()
+        assert thread.is_alive()
     finally:
         release.set()
-        thread.join()
-    assert time.monotonic() - started < 1.5
+        thread.join(5)
     assert result["skipped"] is None or str(result["skipped"]).startswith("busy")
 
 

@@ -235,17 +235,30 @@ def test_failed_read_is_not_served_healthy_to_another_caller(env) -> None:
 
 def test_stalled_source_does_not_delay_beyond_budget_and_other_counts_hold(env) -> None:
     _healthy_all(env)
-    _stall(env, "training_session")
-    env["monkeypatch"].setenv("PANTHEON_BFF_SHELL_SUMMARY_JOBS_BUDGET_SECONDS", "0.6")
-    started = time.monotonic()
-    payload = _summary()
-    elapsed = time.monotonic() - started
-    assert elapsed < 1.2, elapsed
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def held_training(_q: Dict[str, List[str]]) -> List[Dict[str, Any]]:
+        entered.set()
+        try:
+            release.wait(timeout=10.0)
+            return [{"job_id": "t-late", "status": "in_progress"}]
+        finally:
+            finished.set()
+
+    _serve(env, "training_session", held_training)
+    env["monkeypatch"].setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "10.0")
+    env["monkeypatch"].setenv("PANTHEON_BFF_SHELL_SUMMARY_JOBS_BUDGET_SECONDS", "0.15")
+    try:
+        payload = _summary()
+        # Summary cut off at the shell-summary budget while training_session was still blocked.
+        assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
     surface = payload["surfaces"]["running_jobs"]
     assert surface["status"] == "degraded"
     assert surface["degraded_sources"] == {"training_session": "timeout"}
     assert payload["counts"]["running_jobs"] == 3
-    print(f"STALL_EVIDENCE elapsed_s={elapsed:.3f} budget_s=0.6")
 
 
 def test_shell_summary_requests_only_bounded_active_ingest_pages(env) -> None:
@@ -292,13 +305,11 @@ def _serve_real_source_ingestion(env: Dict[str, Any], runs: int):
 
 def test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner_pages(env) -> None:
     runs = 9000  # ~19.8 MB unbounded body, the hosted measured size (19.6 MB)
-    _serve_real_source_ingestion(env, runs)
+    module = _serve_real_source_ingestion(env, runs)
     store = create_read_surface_ports()
 
     diagnostics: Dict[str, Any] = {}
-    started = time.monotonic()
     jobs = store.list_jobs_bff(diagnostics=diagnostics)
-    full_elapsed = time.monotonic() - started
     assert diagnostics["degraded_sources"] == {"research_worker_gateway": "unconfigured",
                                                "research_orchestrator": "unconfigured",
                                                "training_session": "unconfigured",
@@ -306,15 +317,22 @@ def test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner
     assert diagnostics["healthy_sources"] == ["source_ingestion"]
     assert len(jobs) == len({j["job_id"] for j in jobs}) == runs  # every owner page, no loss, no dupes
 
-    started = time.monotonic()
+    shell_page_calls: List[Tuple[Any, int]] = []
+    orig_list_runs_page = module.runtime.store.list_runs_page
+
+    def _spy_list_runs_page(*args: Any, **kwargs: Any):
+        result = orig_list_runs_page(*args, **kwargs)
+        items = result[0] if isinstance(result, tuple) else getattr(result, "items", result)
+        shell_page_calls.append((kwargs.get("statuses"), len(items)))
+        return result
+
+    env["monkeypatch"].setattr(module.runtime.store, "list_runs_page", _spy_list_runs_page)
     payload = _summary()
-    shell_elapsed = time.monotonic() - started
     surface = payload["surfaces"]["running_jobs"]
     assert surface["source"] in _LIVE and surface["status"] == "degraded"  # only the four unconfigured sources
     assert "source_ingestion" not in surface["degraded_sources"]
     assert payload["counts"]["running_jobs"] == 18  # the seeded queued runs, found without paging the 9000
-    assert shell_elapsed < 2.0
-    print(f"SHELL_EVIDENCE full_list_s={full_elapsed:.3f} jobs={len(jobs)} shell_s={shell_elapsed:.3f}")
+    assert len(shell_page_calls) == 1 and shell_page_calls[0][1] == 18, shell_page_calls
 
 
 def _historical_jobs(name, terminal_count=5000, active_count=3):

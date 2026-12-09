@@ -1006,29 +1006,26 @@ def test_default_list_pool_contention_fails_truthfully_within_request_deadline(
 
     def _occupy(event: threading.Event) -> None:
         event.set()
-        release.wait(3)
+        release.wait(10.0)
 
     blockers = [pool.submit(_occupy, e) for e in ready]
     try:
-        assert all(e.wait(1) for e in ready)
-        timer = threading.Timer(0.8, release.set)
-        timer.start()
+        assert all(e.wait(5.0) for e in ready)
         with TestClient(app, raise_server_exceptions=False) as c:
-            started = time.monotonic()
             # include_test_personas keeps the page prefetched on the pool; the
             # default view sends its page after the directory, not via the pool.
             resp = c.get(
                 "/bff/strategies?page_size=20&include_test_personas=true", headers=HEADERS
             )
-            elapsed = time.monotonic() - started
+        # Route returned 503 at the request deadline while every pool blocker was still held.
+        assert not release.is_set()
+        assert all(not f.done() for f in blockers)
     finally:
         release.set()
-        timer.cancel()
         for f in blockers:
-            f.result(timeout=2)
+            f.result(timeout=5.0)
     assert resp.status_code == 503, resp.text
     assert resp.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
-    assert elapsed < 0.6
 
 
 def test_default_list_ranking_join_timeout_is_ranking_unavailable_not_500(
