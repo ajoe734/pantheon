@@ -1,0 +1,18 @@
+{
+  "task_id": "PERSONA-TOOL-R1-P1B-OPENCLAW-SCHEMA-AND-V3-20261209",
+  "agent": "Claude",
+  "source_anchor": "5e71d6f0f",
+  "changes": {
+    "sidecar": "integrations/openclaw/persona_agent_sync.py: profile_revision/tenant_id/pantheon_tool_grants and per-agent toolSearch moved to pantheon-agent-governance-metadata.json (atomic tmp+fsync+replace under agent_registry_lock) bound by openclaw_tools_digest; top-level tools.toolSearch={enabled:true,mode:tools} converged idempotently",
+    "fail_closed": "merge_agent_governance_metadata restores nothing on digest mismatch; readback_agent_tool_profile raises gateway_readback_governance_metadata_digest_mismatch; inline mocked agents.list still honored",
+    "adapter": "services/openclaw-gateway-adapter/main.py: _persona_agent_registry_lookup, tool-profile GET and governed-servers GET read openclaw.json + sidecar directly on the default runner, CLI fallback otherwise",
+    "v3": "services/persona/tool_profile_revisions.py: _native_v3_enabled_for_revision used at apply, replace, revoke and rollback; PANTHEON_PERSONA_NATIVE_V3_ENABLED=false still reverts",
+    "probe": "acceptance/persona_tool_probe_support.py http_get_json default timeout 10.0 -> 30.0",
+    "docs": "storage-manifest.json runtime_budgets[] entry added; problem-register R1 row carries this task id"
+  },
+  "verification": {
+    "pytest": "116 passed, 4 skipped (integrations/openclaw/test_persona_agent_sync.py, services/persona/test_tool_profile_revisions.py, services/openclaw-gateway-adapter/test_persona_tool_broker.py)",
+    "check_storage_manifest": "exit 0"
+  },
+  "not_verified": "Hosted Dev: OpenClaw 2026.7.1 `openclaw config set agents.list` validation against the real CLI was not run here; hosted acceptance pending after deploy."
+}
