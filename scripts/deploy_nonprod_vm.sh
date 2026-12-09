@@ -30,9 +30,6 @@ DEV_BFF_AUTH_READINESS_POLL_INTERVAL_SECONDS="${DEV_BFF_AUTH_READINESS_POLL_INTE
 DEV_DEPLOY_DEADLINE_SECONDS="${DEV_DEPLOY_DEADLINE_SECONDS:-${DEV_DEPLOY_TIMEOUT_SECONDS:-7200}}"
 DEV_ROLLBACK_BACKEND_SHA="${DEV_ROLLBACK_BACKEND_SHA:-${PANTHEON_DEV_ROLLBACK_BACKEND_SHA:-}}"
 DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED="${DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED:-false}"
-# Dev functional checks are advisory by default (DEV-DEPLOY-FUNCTIONAL-CHECKS-ADVISORY-20261117);
-# --strict-functional-checks restores the legacy blocking/rollback behaviour.
-STRICT_FUNCTIONAL_CHECKS="${STRICT_FUNCTIONAL_CHECKS:-false}"
 PANTHEON_DEV_PAPER_EXPRESSION_LAYER="${PANTHEON_DEV_PAPER_EXPRESSION_LAYER-${DEV_PAPER_EXPRESSION_LAYER-off}}"
 DEV_EVOLUTION_AUTO_CONSUMER_ENABLED="${DEV_EVOLUTION_AUTO_CONSUMER_ENABLED:-${EVOLUTION_AUTO_CONSUMER_ENABLED:-false}}"
 DEV_L2_EXTRACTION_ENABLED="${DEV_L2_EXTRACTION_ENABLED:-false}"
@@ -258,21 +255,16 @@ verify_dev_environment_lease_contract() {
   local guarded_lease_id="${PANTHEON_DEV_ENVIRONMENT_LEASE_GUARD_LEASE_ID:-}"
   local lease_expected_backend_sha="${PANTHEON_DEV_LEASE_EXPECTED_BACKEND_SHA:-${DEPLOY_SHA}}"
 
-  # Empty-host bootstrap deliberately deploys a read-only predecessor before
-  # the candidate.  The job-owned lease remains bound to the candidate SHA;
-  # only this explicitly marked bootstrap invocation may deploy a different
-  # predecessor SHA under that lease. Sealed artifact compensation has its own
-  # narrow candidate-to-prior exception; it must not borrow the bootstrap flag.
-  # A fresh compensation lease bound directly to the prior SHA needs neither
-  # exception. Ordinary deploys cannot override the lease identity.
+  # Sealed artifact compensation has its own narrow candidate-to-prior
+  # exception. A fresh compensation lease bound directly to the prior SHA needs
+  # no exception. Ordinary deploys cannot override the lease identity.
   if [[ "${lease_expected_backend_sha}" != "${DEPLOY_SHA}" ]]; then
     if [[ "${ARTIFACT_RESTORE}" == true || "${ARTIFACT_VERIFY:-false}" == true ]]; then
       validate_artifact_restore_request
       [[ "${lease_expected_backend_sha}" == "${PANTHEON_DEV_ARTIFACT_CANDIDATE_BACKEND_SHA}" ]] \
         || error "artifact restore lease override must match the sealed candidate backend"
     else
-      [[ "${PANTHEON_DEV_BOOTSTRAP_PREDECESSOR:-false}" == "true" ]] \
-        || error "dev lease expected backend override is only permitted for an explicit bootstrap predecessor"
+      error "dev lease expected backend override is only permitted for sealed artifact restore or verify"
     fi
   fi
 
@@ -336,15 +328,6 @@ validate_target_selection() {
     DEV_BFF_CANONICAL_CORS_ORIGIN
     DEV_BFF_REQUIRED_CORS_ORIGINS
     PANTHEON_DEPLOY_WORKTREE_ROOT
-    STAGING_CONTROL_VM
-    STAGING_CONTROL_ZONE
-    STAGING_CONTROL_REMOTE_DIR
-    STAGING_EXEC_VM
-    STAGING_EXEC_ZONE
-    STAGING_EXEC_REMOTE_DIR
-    STAGING_EXEC_HEALTH_URL
-    STAGING_BFF_CORS_ORIGINS
-    STAGING_BFF_CANONICAL_CORS_ORIGIN
   )
   local var_name val
   local retired_pattern='sslip\.io|104\.155\.223\.192|35\.201\.204\.12|35\.201\.239\.38|34\.81\.75\.241|35\.236\.178\.81|pantheon-benjamin-20260528|pantheon-lupin-dev-20260719|pantheon-lupin-dev|/home/lupin|^lupin$'
@@ -376,39 +359,18 @@ validate_target_selection() {
         fi
       done
       ;;
-    staging-live)
-      [[ -n "${PROJECT_ID:-}" ]] || error "staging-live deployment requires --project-id or PROJECT_ID to be set"
-      [[ -n "${REMOTE_USER:-}" ]] || error "staging-live deployment requires REMOTE_USER to be set"
-      local required_staging_vars=()
-      case "${COMPONENT}" in
-        control)
-          required_staging_vars=(STAGING_CONTROL_VM STAGING_CONTROL_ZONE STAGING_CONTROL_REMOTE_DIR STAGING_BFF_CORS_ORIGINS)
-          ;;
-        exec)
-          required_staging_vars=(STAGING_EXEC_VM STAGING_EXEC_ZONE STAGING_EXEC_REMOTE_DIR STAGING_EXEC_HEALTH_URL)
-          ;;
-        all)
-          required_staging_vars=(STAGING_CONTROL_VM STAGING_CONTROL_ZONE STAGING_CONTROL_REMOTE_DIR STAGING_EXEC_VM STAGING_EXEC_ZONE STAGING_EXEC_REMOTE_DIR STAGING_EXEC_HEALTH_URL STAGING_BFF_CORS_ORIGINS)
-          ;;
-      esac
-      for var_name in "${required_staging_vars[@]}"; do
-        if [[ -z "${!var_name:-}" ]]; then
-          error "staging-live deployment requires ${var_name} to be set; refusing to deploy with missing target identity"
-        fi
-      done
-      ;;
   esac
 }
 
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/deploy_nonprod_vm.sh --environment <dev|staging-live> --sha <commit> [options]
+  scripts/deploy_nonprod_vm.sh --environment dev --sha <commit> [options]
 
 Options:
-  --environment <name>   Required. dev or staging-live.
-  --component <name>     auto, root, bff, control, exec, or all. Default: auto.
-                         auto maps to root for dev and all for staging-live.
+  --environment <name>   Required. dev.
+  --component <name>     auto, root, or bff. Default: auto.
+                         auto maps to root.
                          bff (dev only): rebuild operator-bff and its lifecycle
                          projector; paper fleet and all other services stay running.
   --sha <commit>         Required unless GITHUB_SHA is set. Commit to deploy.
@@ -435,10 +397,6 @@ Options:
   --output <path>        With --refresh-only: write JSON execution outcome to path.
   --preflight-only       With --refresh-only: run only the Taiwan closed-session preflight (no
                          refresh, no stack change) and write its JSON outcome to --output.
-  --strict-functional-checks
-                         dev root only: keep the in-script functional checks (paper fleet,
-                         evolution daily sweep, trade journey residual, bounded refresh
-                         readback) blocking with in-script rollback. Default: advisory.
   --help                 Show this message.
 
 Environment overrides:
@@ -499,10 +457,6 @@ Environment overrides:
   DEV_AGORA_PRIVATE_CONTENT_DEV_KEK
   DEV_MANAGEMENT_AI_ATTACH_BUCKET DEV_MANAGEMENT_AI_ATTACH_LOCATION
   DEV_APP_DB_USER PANTHEON_APP_DB_USER
-  STAGING_CONTROL_VM STAGING_CONTROL_ZONE STAGING_CONTROL_REMOTE_DIR
-  STAGING_EXEC_VM STAGING_EXEC_ZONE STAGING_EXEC_REMOTE_DIR
-  STAGING_EXEC_HEALTH_URL
-  STAGING_BFF_CANONICAL_CORS_ORIGIN STAGING_BFF_CORS_ORIGINS
 EOF
 }
 
@@ -658,7 +612,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --refresh-only) REFRESH_ONLY=true; shift ;;
     --non-blocking) NON_BLOCKING_REFRESH=true; shift ;;
-    --strict-functional-checks) STRICT_FUNCTIONAL_CHECKS=true; shift ;;
     --force) FORCE_REFRESH=true; shift ;;
     --preflight-only) PREFLIGHT_ONLY=true; shift ;;
     --steady-check) STEADY_CHECK=true; shift ;;
@@ -729,20 +682,8 @@ case "$DEPLOY_ENV" in
     if [[ -z "${DEV_FE_PUBLIC_HOST+x}" ]]; then DEV_FE_PUBLIC_HOST="app.dev.mvl-cap.tw"; fi
     if [[ -z "${DEV_FE_STATIC_ROOT+x}" ]]; then DEV_FE_STATIC_ROOT="/var/www/pantheon-dev-fe"; fi
     ;;
-  staging-live)
-    [[ "$COMPONENT" == "auto" ]] && COMPONENT="all"
-    case "$COMPONENT" in
-      control|exec|all) ;;
-      *) error "staging-live supports --component control, exec, or all" ;;
-    esac
-    if [[ -n "${STAGING_BFF_CORS_ORIGINS:-}" && -n "${STAGING_BFF_CANONICAL_CORS_ORIGIN:-}" ]]; then
-      STAGING_BFF_CORS_ORIGINS="$(append_csv_unique "$STAGING_BFF_CORS_ORIGINS" "$STAGING_BFF_CANONICAL_CORS_ORIGIN")"
-    elif [[ -z "${STAGING_BFF_CORS_ORIGINS+x}" && -n "${STAGING_BFF_CANONICAL_CORS_ORIGIN:-}" ]]; then
-      STAGING_BFF_CORS_ORIGINS="$STAGING_BFF_CANONICAL_CORS_ORIGIN"
-    fi
-    ;;
   *)
-    error "--environment must be dev or staging-live"
+    error "--environment must be dev"
     ;;
 esac
 
@@ -851,8 +792,6 @@ if [[ "$DRY_RUN" == "true" ]]; then
   info "management_ai_attach_location=${DEV_MANAGEMENT_AI_ATTACH_LOCATION}"
   info "reconciliation_drift_store_backend=${RECONCILIATION_DRIFT_STORE_BACKEND:-}"
   info "reconciliation_drift_store_dsn_configured=$([[ -n "${RECONCILIATION_DRIFT_STORE_DSN:-}" ]] && echo true || echo false)"
-  info "staging_exec_health_url=${STAGING_EXEC_HEALTH_URL:-}"
-  info "staging_bff_cors_origins=${STAGING_BFF_CORS_ORIGINS:-}"
   exit 0
 fi
 
@@ -899,30 +838,6 @@ if [[ "$DEPLOY_ENV" == "dev" ]]; then
     || error "dev direct-SSH transport is missing or not executable: $SCRIPT_DIR/dev_vm_ssh.sh"
 else
   require_cmd gcloud
-fi
-
-ensure_management_ai_bucket() {
-  if [[ "$DEPLOY_ENV" != "dev" ]]; then
-    return
-  fi
-
-  local bucket="${PANTHEON_MGMT_AI_ATTACH_BUCKET:-}"
-  if [[ -z "$bucket" ]]; then
-    info "dev Management AI attachment bucket not configured; using local attachment store"
-    return
-  fi
-
-  info "preflight Management AI attachment bucket: gs://${bucket}"
-  if command -v gcloud >/dev/null 2>&1 \
-    && gcloud storage buckets describe "gs://${bucket}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-    info "bucket visible to deploy runner: gs://${bucket}"
-  else
-    info "bucket not visible to deploy runner; dev VM will attempt idempotent provisioning"
-  fi
-}
-
-if [[ "${ARTIFACT_RESTORE}" != true && "${ARTIFACT_VERIFY}" != true ]]; then
-  ensure_management_ai_bucket
 fi
 
 prepare_dev_candidate_receipt_context() {
@@ -1114,7 +1029,6 @@ ssh_bash() {
   command_prefix+=" PANTHEON_DEV_FE_STATIC_ROOT=$(shell_quote "${DEV_FE_STATIC_ROOT:-}")"
   command_prefix+=" PANTHEON_DEV_LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS=$(shell_quote "$DEV_LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS")"
   command_prefix+=" PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED=$(shell_quote "$DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED")"
-  command_prefix+=" PANTHEON_DEV_STRICT_FUNCTIONAL_CHECKS=$(shell_quote "${STRICT_FUNCTIONAL_CHECKS:-false}")"
   command_prefix+=" PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED=$(shell_quote "$DEV_PAPER_PRINCIPALS_AUTHORIZED")"
   command_prefix+=" PANTHEON_DEV_CAPITAL_JWT_SECRET=$(shell_quote "$DEV_BFF_JWT_SECRET")"
   command_prefix+=" PANTHEON_DEV_BFF_CORS_ORIGINS=$(shell_quote "${DEV_BFF_CORS_ORIGINS:-}")"
@@ -1229,8 +1143,6 @@ ssh_bash() {
   command_prefix+=" PANTHEON_MANAGEMENT_AI_APP_DB_USER=$(shell_quote "${DEV_APP_DB_USER:-pantheon_app}")"
   command_prefix+=" RECONCILIATION_DRIFT_STORE_BACKEND=$(shell_quote "${RECONCILIATION_DRIFT_STORE_BACKEND:-}")"
   command_prefix+=" RECONCILIATION_DRIFT_STORE_DSN=$(shell_quote "${RECONCILIATION_DRIFT_STORE_DSN:-}")"
-  command_prefix+=" PANTHEON_STAGING_EXEC_HEALTH_URL=$(shell_quote "${STAGING_EXEC_HEALTH_URL:-}")"
-  command_prefix+=" PANTHEON_STAGING_BFF_CORS_ORIGINS=$(shell_quote "${STAGING_BFF_CORS_ORIGINS:-}")"
   command_prefix+=" bash -s"
 
   if [[ "${DEPLOY_ENV:-}" == "dev" ]]; then
@@ -6431,11 +6343,8 @@ prepare_deploy_worktree() {
   local root
   if [[ -n "${PANTHEON_DEPLOY_WORKTREE_ROOT:-}" ]]; then
     root="${PANTHEON_DEPLOY_WORKTREE_ROOT}"
-  elif [[ "${PANTHEON_DEPLOY_ENV}" == "dev" ]]; then
-    root="${HOME}/pantheon-ci-deploy/managed-deploy-worktrees"
   else
-    # Preserve the established staging-live layout.
-    root="${HOME}/pantheon-ci-deploy"
+    root="${HOME}/pantheon-ci-deploy/managed-deploy-worktrees"
   fi
   local deploy_dir="${root}/${PANTHEON_DEPLOY_ENV}-${PANTHEON_DEPLOY_COMPONENT}"
   local marker="${root}/.${PANTHEON_DEPLOY_ENV}-${PANTHEON_DEPLOY_COMPONENT}.marker"
@@ -6516,137 +6425,6 @@ PY
   git submodule update --init --recursive
   export PANTHEON_DEV_ARTIFACT_CANDIDATE_COMPOSE_FILE="${deploy_dir}/docker-compose.yml"
   info "prepared deploy worktree ${deploy_dir} at ${sha}"
-}
-
-real_env_or_example() {
-  local real_file="$1"
-  local example_file="$2"
-
-  if [[ -f "$real_file" ]]; then
-    printf '%s\n' "$real_file"
-    return
-  fi
-
-  if [[ -f "${PANTHEON_REMOTE_DIR}/${real_file}" ]]; then
-    printf '%s\n' "${PANTHEON_REMOTE_DIR}/${real_file}"
-    return
-  fi
-
-  if [[ "${PANTHEON_ALLOW_EXAMPLE_ENV}" == "true" && -f "$example_file" ]]; then
-    info "using example env file for rehearsal: ${example_file}" >&2
-    printf '%s\n' "$example_file"
-    return
-  fi
-
-  error "missing ${real_file}; pass --allow-example-env only for rehearsal"
-}
-
-use_local_management_ai_attachment_store() {
-  local reason="$1"
-
-  info "Management AI attachment bucket unavailable (${reason}); using local attachment store"
-  PANTHEON_MGMT_AI_ATTACH_BUCKET=""
-  export PANTHEON_MGMT_AI_ATTACH_BUCKET
-}
-
-ensure_dev_management_ai_bucket() {
-  if [[ "${PANTHEON_DEPLOY_ENV}" != "dev" ]]; then
-    return
-  fi
-
-  local bucket="${PANTHEON_MGMT_AI_ATTACH_BUCKET:-}"
-  if [[ -z "$bucket" ]]; then
-    info "dev Management AI attachment bucket not configured; using local attachment store"
-    return
-  fi
-  command -v curl >/dev/null 2>&1 || error "curl is required on the dev VM to provision ${bucket}"
-  command -v python3 >/dev/null 2>&1 || error "python3 is required on the dev VM to parse metadata token JSON"
-
-  local project="${PANTHEON_DEPLOY_PROJECT_ID:-}"
-  [[ -n "$project" ]] || error "PANTHEON_DEPLOY_PROJECT_ID is required for bucket provisioning"
-  local location="${PANTHEON_MGMT_AI_ATTACH_LOCATION:-asia-east1}"
-  local location_upper
-  location_upper="$(printf '%s' "$location" | tr '[:lower:]' '[:upper:]')"
-
-  case "$bucket" in
-    *[!a-z0-9.-]*)
-      error "invalid GCS bucket name for Management AI attachments: ${bucket}"
-      ;;
-  esac
-
-  local token_json
-  local access_token
-  token_json="$(
-    curl -fsS \
-      -H "Metadata-Flavor: Google" \
-      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
-  )"
-  access_token="$(printf '%s' "$token_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
-  [[ -n "$access_token" ]] || error "metadata service did not return an access token"
-
-  info "ensuring Management AI attachment bucket from dev VM metadata identity: gs://${bucket}"
-  local probe_object
-  local probe_object_encoded
-  local probe_file
-  local probe_read_file
-  probe_object="management-ai-attachments/.deploy-probe-${PANTHEON_DEPLOY_ENV}-$(date -u +%Y%m%dT%H%M%SZ)-$$.txt"
-  probe_object_encoded="$(
-    python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$probe_object"
-  )"
-  probe_file="$(mktemp)"
-  probe_read_file="$(mktemp)"
-  printf 'pantheon management ai attachment bucket probe %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$probe_file"
-
-  if curl -fsS \
-    -X POST \
-    -H "Authorization: Bearer ${access_token}" \
-    -H "Content-Type: text/plain" \
-    "https://storage.googleapis.com/upload/storage/v1/b/${bucket}/o?uploadType=media&name=${probe_object_encoded}" \
-    --data-binary "@${probe_file}" >/dev/null 2>&1; then
-    if curl -fsS \
-      -H "Authorization: Bearer ${access_token}" \
-      "https://storage.googleapis.com/storage/v1/b/${bucket}/o/${probe_object_encoded}?alt=media" >"${probe_read_file}" \
-      && cmp -s "$probe_file" "$probe_read_file"; then
-      curl -fsS \
-        -X DELETE \
-        -H "Authorization: Bearer ${access_token}" \
-        "https://storage.googleapis.com/storage/v1/b/${bucket}/o/${probe_object_encoded}" >/dev/null 2>&1 || true
-      rm -f "$probe_file" "$probe_read_file"
-      info "bucket object read/write probe passed: gs://${bucket}/${probe_object}"
-      return
-    fi
-    curl -fsS \
-      -X DELETE \
-      -H "Authorization: Bearer ${access_token}" \
-      "https://storage.googleapis.com/storage/v1/b/${bucket}/o/${probe_object_encoded}" >/dev/null 2>&1 || true
-  fi
-  rm -f "$probe_file" "$probe_read_file"
-
-  info "bucket object read/write probe failed; attempting bucket metadata/create bootstrap"
-  if curl -fsS \
-    -H "Authorization: Bearer ${access_token}" \
-    "https://storage.googleapis.com/storage/v1/b/${bucket}" >/dev/null 2>&1; then
-    info "bucket exists: gs://${bucket}"
-    use_local_management_ai_attachment_store "object probe failed for gs://${bucket}"
-    return
-  else
-    local create_payload
-    create_payload="$(
-      printf '{"name":"%s","location":"%s","iamConfiguration":{"uniformBucketLevelAccess":{"enabled":true}}}' \
-        "$bucket" "$location_upper"
-    )"
-    if curl -fsS \
-      -X POST \
-      -H "Authorization: Bearer ${access_token}" \
-      -H "Content-Type: application/json" \
-      "https://storage.googleapis.com/storage/v1/b?project=${project}" \
-      -d "$create_payload" >/dev/null; then
-      info "bucket created: gs://${bucket}"
-    else
-      use_local_management_ai_attachment_store "metadata/create bootstrap failed for gs://${bucket}"
-      return
-    fi
-  fi
 }
 
 bootstrap_dev_lifecycle_projection() {
@@ -7180,7 +6958,7 @@ retire_dormant_and_one_off_profile_containers() {
     COMPOSE_PROFILES="lifecycle-capacity-benchmark" \
       docker compose -p pantheon -f docker-compose.yml rm -f -s lifecycle-projector-capacity-benchmark 2>/dev/null || true
   fi
-  if declare -F retire_unselected_one_shot_service_containers >/dev/null; then retire_unselected_one_shot_service_containers; fi
+  retire_unselected_one_shot_service_containers
 }
 
 verify_dev_paper_fleet() {
@@ -8126,10 +7904,7 @@ prune_dev_docker_storage_for_build() {
         run_bounded_docker_prune "dangling images" docker image prune -f
         prune_ran=true
         if [[ "${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_REMOVE:-true}" != "false" ]]; then
-          # Guarded so harnesses that source only the older prune helpers keep working.
-          if declare -F remove_dev_untagged_unreferenced_images_for_build >/dev/null; then
-            remove_dev_untagged_unreferenced_images_for_build
-          fi
+          remove_dev_untagged_unreferenced_images_for_build
         fi
       fi
     else
@@ -9202,28 +8977,23 @@ verify_steady_services_restored() {
 # Advisory functional check (DEV-DEPLOY-FUNCTIONAL-CHECKS-ADVISORY-20261117).
 # Runs the check, prints one ADVISORY_CHECK_RESULT line with the real result for
 # the workflow to collect, and returns 0 so a failed functional check neither
-# rolls back nor makes the lease guard quarantine the lease. With
-# PANTHEON_DEV_STRICT_FUNCTIONAL_CHECKS=true a failure rolls back as before.
+# rolls back nor makes the lease guard quarantine the lease.
 run_dev_advisory_check() {
-  local check="$1" rollback_stage="$2" rc=0 strict=false
+  local check="$1" rollback_stage="$2" rc=0
   shift 2
   "$@" || rc=$?
-  [[ "${PANTHEON_DEV_STRICT_FUNCTIONAL_CHECKS:-false}" == "true" ]] && strict=true
-  python3 - "${check}" "${rc}" "${strict}" <<'ADVISORY_PY' || true
+  python3 - "${check}" "${rc}" <<'ADVISORY_PY' || true
 import json, sys
-check, rc, strict = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "true"
+check, rc = sys.argv[1], int(sys.argv[2])
 print("ADVISORY_CHECK_RESULT " + json.dumps({
     "check": check,
     "status": "passed" if rc == 0 else "failed",
     "reason": "" if rc == 0 else f"exit_{rc}",
-    "mode": "strict" if strict else "advisory",
+    "mode": "advisory",
     "scope": "deploy_script",
 }, sort_keys=True), flush=True)
 ADVISORY_PY
   if (( rc != 0 )); then
-    if [[ "${strict}" == "true" ]]; then
-      rollback_dev_bff_on_failure "${rollback_stage}"
-    fi
     info "advisory check ${check} failed (exit ${rc}); recorded, deploy continues"
   fi
   return 0
@@ -9611,7 +9381,6 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
       || rollback_dev_bff_on_failure "steady_service_baseline"
     record_dev_compose_image_refs "${DEV_STEADY_SERVICE_BASELINE_FILE}" || true
     source_refresh_deploy_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    ensure_dev_management_ai_bucket
     ensure_dev_management_ai_postgres_role
     prune_dev_management_ai_telemetry_for_disk
     retire_dormant_and_one_off_profile_containers
@@ -9631,8 +9400,7 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
       docker compose -p pantheon -f docker-compose.yml build \
       || { dump_dev_root_failure_diagnostics; repoint_dev_compose_image_refs || true; exit 1; }
     seal_dev_candidate_images || rollback_dev_bff_on_failure "candidate_image_seal"
-    # Guarded so harnesses that source only older helpers keep working.
-    if declare -F cap_dev_docker_builder_cache_after_build >/dev/null; then cap_dev_docker_builder_cache_after_build "after_build"; fi
+    cap_dev_docker_builder_cache_after_build "after_build"
     bootstrap_dev_lifecycle_projection || rollback_dev_bff_on_failure "projection_bootstrap"
     start_dev_paper_principal_issuer || rollback_dev_bff_on_failure "paper_principal_issuer"
     resolve_bounded_source_refresh_active_symbols \
@@ -9728,15 +9496,14 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
       docker compose -p pantheon -f docker-compose.yml build operator-bff agora-interaction-worker loop-run-projector-scheduler "${DEV_PAPER_ISSUER_BUILD_TARGETS[@]}" \
       || { dump_dev_root_failure_diagnostics; repoint_dev_compose_image_refs || true; exit 1; }
     seal_dev_candidate_images || rollback_dev_bff_on_failure "candidate_image_seal"
-    # Guarded so harnesses that source only older helpers keep working.
-    if declare -F cap_dev_docker_builder_cache_after_build >/dev/null; then cap_dev_docker_builder_cache_after_build "after_build"; fi
+    cap_dev_docker_builder_cache_after_build "after_build"
     bootstrap_dev_lifecycle_projection || rollback_dev_bff_on_failure "projection_bootstrap"
     start_dev_paper_principal_issuer || rollback_dev_bff_on_failure "paper_principal_issuer"
     DEV_PRE_DEPLOY_BFF_SHA="$(curl -fsS http://127.0.0.1:18001/bff/version 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("source_commit_sha") or "")' 2>/dev/null || true)"
     PANTHEON_DEV_ROLLBACK_BACKEND_SHA="${PANTHEON_DEV_ROLLBACK_BACKEND_SHA:-${DEV_PRE_DEPLOY_BFF_SHA:-}}"
     # Phase 3: Recreate operator-bff and loop-run-projector-scheduler.
     cleanup_stale_compose_replacement_containers
-    if declare -F retire_unselected_one_shot_service_containers >/dev/null; then retire_unselected_one_shot_service_containers; fi
+    retire_unselected_one_shot_service_containers
     with_dev_bff_runtime_env "${PANTHEON_DEPLOY_SHA}" "${PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED}" \
       run_dev_candidate_compose up -d --force-recreate --no-deps operator-bff agora-interaction-worker loop-run-projector-scheduler \
       || rollback_dev_bff_on_failure "bff_recreate"
@@ -9754,37 +9521,6 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
       || rollback_dev_bff_on_failure "caddy_ingress"
     verify_exact_component_deployment operator-bff agora-interaction-worker loop-run-projector-scheduler \
       || rollback_dev_bff_on_failure "bff_exact_component_deployment"
-    ;;
-
-  exec)
-    snapshot_remote_state pantheon-exec docker-compose.exec.yml
-    prepare_deploy_worktree
-    env_file="$(real_env_or_example env/prod-exec.env env/prod-exec.env.example)"
-    docker compose --env-file "$env_file" -p pantheon-exec -f docker-compose.exec.yml config --quiet
-    COMPOSE_BAKE=false GIT_SHA="${PANTHEON_DEPLOY_SHA}" \
-      docker compose --env-file "$env_file" -p pantheon-exec -f docker-compose.exec.yml up -d --build
-    curl_with_retry http://127.0.0.1:28081/__health__
-    curl_with_retry http://127.0.0.1:28097/__health__
-    curl_with_retry http://127.0.0.1:28098/__health__
-    # Paper-runtime readiness requires a RuntimeBinding; master auto-deploy
-    # only proves the execution substrate is live before control-plane binding.
-    curl_with_retry http://127.0.0.1:28110/livez
-    ;;
-
-  control)
-    snapshot_remote_state pantheon-control docker-compose.control.yml
-    prepare_deploy_worktree
-    env_file="$(real_env_or_example env/prod-control.env env/prod-control.env.example)"
-    docker compose --env-file "$env_file" -p pantheon-control -f docker-compose.control.yml config --quiet
-    COMPOSE_BAKE=false \
-    GIT_SHA="${PANTHEON_DEPLOY_SHA}" \
-    PANTHEON_ENV=staging-live \
-    PANTHEON_LIVE_BROKER_ENABLED=true \
-    PANTHEON_BFF_CORS_ORIGINS="${PANTHEON_STAGING_BFF_CORS_ORIGINS}" \
-      docker compose --env-file "$env_file" -p pantheon-control -f docker-compose.control.yml up -d --build
-    curl_with_retry http://127.0.0.1:38001/health
-    assert_bff_source_sha http://127.0.0.1:38001/bff/version
-    curl_with_retry "${PANTHEON_STAGING_EXEC_HEALTH_URL%/}/__health__"
     ;;
 
   refresh-only)
@@ -9822,14 +9558,6 @@ deploy_dev_bff() {
   ssh_bash "$DEV_VM" "$DEV_ZONE" "$DEV_REMOTE_DIR" bff
 }
 
-deploy_staging_exec() {
-  ssh_bash "$STAGING_EXEC_VM" "$STAGING_EXEC_ZONE" "$STAGING_EXEC_REMOTE_DIR" exec
-}
-
-deploy_staging_control() {
-  ssh_bash "$STAGING_CONTROL_VM" "$STAGING_CONTROL_ZONE" "$STAGING_CONTROL_REMOTE_DIR" control
-}
-
 case "${DEPLOY_ENV}:${COMPONENT}" in
   dev:refresh-only)
     ssh_bash "$DEV_VM" "$DEV_ZONE" "$DEV_REMOTE_DIR" refresh-only
@@ -9840,16 +9568,6 @@ case "${DEPLOY_ENV}:${COMPONENT}" in
     ;;
   dev:bff)
     deploy_dev_bff
-    ;;
-  staging-live:exec)
-    deploy_staging_exec
-    ;;
-  staging-live:control)
-    deploy_staging_control
-    ;;
-  staging-live:all)
-    deploy_staging_exec
-    deploy_staging_control
     ;;
   *)
     error "unsupported deployment target ${DEPLOY_ENV}:${COMPONENT}"
