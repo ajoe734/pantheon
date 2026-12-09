@@ -748,6 +748,12 @@ def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
         except (ProofError, ValueError, IndexError):
             ledger.notes.append(f"writer_budget.{key} not measurable")
     users = ctx.fixtures.get("hosted_active_users")
+    users_sql = ctx.fixtures.get("hosted_active_users_sql")
+    if users is None and users_sql and ctx.shell is not None:  # measured count, never a hard-coded guess
+        try:
+            users = int(remote_psql(ctx, str(users_sql)).splitlines()[-1])
+        except (ProofError, ValueError, IndexError):
+            ledger.notes.append("writer_budget.hosted_active_users not measurable")
     return {"hosted_active_users": users if isinstance(users, int) and not isinstance(users, bool) else None,
             "measured": measured}
 

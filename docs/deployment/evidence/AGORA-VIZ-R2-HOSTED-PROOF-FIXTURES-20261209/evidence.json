@@ -1,0 +1,34 @@
+{
+  "task": "AGORA-VIZ-R2-HOSTED-PROOF-FIXTURES-20261209",
+  "status": "partial_fail_closed",
+  "acceptance_claimed": false,
+  "delivered": {
+    "fixtures": "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json: widget_payload and template_payload (accepted by the real Library POST /assets validator via TestClient), writer_budget_sql for all 21 WRITER_CEILINGS keys (parsed with the PostgreSQL grammar via pglast; not executed, no Postgres available), hosted_active_users_sql (measured, not hard-coded), workspace_ids.peer=auto, plugin_status_context=auto, one real probe (Data V2 unsupported request_version -> 422).",
+    "static_evidence": "static-evidence.json: 18 merged R2 PRs (14 ajoe734/pantheon, 4 ajoe734/execute-plans) with merge commits from gh; retirement_ledger 9 retired rows + 2 KEEP rows, checked against pantheon dev and execute-plans dev 95a26459a635; strategy_lenses winner_branch/breakout_momentum/statistical_arbitrage from lenses.py.",
+    "runner": "scripts/run_agora_viz_v23_hosted_proof.py: resolve_auto_fixtures() resolves workspace_ids.peer and plugin_status_context from GET /bff/agora/trading-room/workspaces/lookup; failure fails closed and is recorded in notes.",
+    "tests": "scripts/test_run_agora_viz_v23_hosted_proof.py + scripts/test_verify_agora_viz_v22_hosted_acceptance.py: 83 passed, 0 failed (local venv)."
+  },
+  "deviations_from_brief": [
+    "The BFF has no GET or POST /bff/agora/trading-room/workspaces route. The real recipient workspace is the caller's desk workspace via GET /workspaces/lookup (no strategy_id), so discovery uses that and creates/cleans up nothing.",
+    "vega_widget_payload and plugin_widget_payload are NOT committed. LibraryService validates against widget_registry.v2 (DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS) and routes/common.py _WIDGET_ALLOWED_FIELDS rejects dependency_pins and plugin; a vega_lite/plugin Library payload is rejected with library_schema_or_registry_incompatible or library_unpinned_dependency_rejected. widget_registry.v3.json has no plugin descriptors. Journey 5 therefore fails closed. This is a product gap needing a BE task, not a fixture gap.",
+    "overall_status=accepted with unproven_keys=[] was NOT achieved: the 36 keys below have no real HTTP observation on the BFF/FE surface (browser/FE-build/CI/doc-state evidence). No probe was invented. The contract test pins this list and asserts overall_status=failed so the gap cannot be hidden."
+  ],
+  "unproven_keys": [
+    "canonical_contracts.checks.checksum_agreement_fe_bff_openclaw", "canonical_contracts.checks.old_recipe_compat",
+    "canonical_entry_points_retirement.checks.complete", "parallel_integration.checks.complete", "sd_closure.checks.complete",
+    "data_and_calculation.checks.cold_request_bounds", "data_and_calculation.checks.factor_parity_versioned",
+    "data_and_calculation.checks.null_vs_zero", "data_and_calculation.checks.per_bar_pit",
+    "data_and_calculation.checks.source_query_identity_fe_be_cache",
+    "plugin_runtime.cases.cleanup", "plugin_runtime.cases.data", "plugin_runtime.cases.pinned_artifacts", "plugin_runtime.cases.private_access",
+    "plugin_runtime.d1_trace.activation", "plugin_runtime.d1_trace.build_allowlist", "plugin_runtime.d1_trace.ci", "plugin_runtime.d1_trace.host",
+    "plugin_runtime.d1_trace.proposal", "plugin_runtime.d1_trace.review", "plugin_runtime.d1_trace.revocation",
+    "product_boundaries.negative_controls.no_internal_identity_leak_errors", "product_boundaries.negative_controls.no_internal_identity_leak_plugins",
+    "product_boundaries.negative_controls.no_internal_identity_leak_shared_recipes", "product_boundaries.negative_controls.no_internal_identity_leak_ui",
+    "product_boundaries.negative_controls.no_refresh_via_openclaw_mcp",
+    "resource_operation.checks.factor_cpu_queue_bounds", "resource_operation.checks.migration_backfill",
+    "resource_operation.checks.per_route_renderer_build_costs", "resource_operation.journeys.journey_10",
+    "vega_lite.checks.adapter", "vega_lite.checks.composition_selection_widgets", "vega_lite.checks.measured_budget", "vega_lite.checks.resize_cleanup",
+    "workspace_lifecycle.flows.library_template_same_path", "workspace_lifecycle.flows.no_unsolicited_mutation"
+  ],
+  "not_executed": "No hosted run: this worker holds no DEV_BFF_DEV_LOGIN_* / DEV_DEPLOY_SSH_* secrets. Fixtures are validated against source, not against the live hosted pair."
+}

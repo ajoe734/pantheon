@@ -206,5 +206,6 @@
       },
       "expect_status": 422
     }
-  ]
+  ],
+  "hosted_active_users_sql": "select count(distinct (tenant_id, user_id)) from (select tenant_id, owner_user_id as user_id from agora.library_assets union select tenant_id, user_id from agora.library_collections union select tenant_id, recipient_user_id from agora.library_installations) t"
 }

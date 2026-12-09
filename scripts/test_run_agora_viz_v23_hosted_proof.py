@@ -708,3 +708,119 @@ def test_without_admin_session_j7_fails_closed_but_cleanup_does_not_403():
 def test_workflow_wires_admin_dev_login():
     wf = (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
     assert "DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_SECRET" in wf and "pantheon-dev-admin-test" in wf
+
+
+# --------------------------------------------------------------------------- live workspace auto-discovery + committed fixtures
+
+EVIDENCE_DIR = Path(__file__).resolve().parents[1] / "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209"
+
+
+class DeskBff(ContractBff):
+    """ContractBff plus the real desk-workspace lookup, Data V2 version gate, and a status route that enforces context."""
+
+    def __init__(self, *, lookup_status=200, **kw):
+        super().__init__(**kw)
+        self.lookup_status = lookup_status
+
+    def __call__(self, method, url, headers, body):
+        path = url.replace(BFF_URL, "")
+        if path == "/bff/agora/trading-room/workspaces/lookup":
+            self.calls.append((method, path))
+            if self.lookup_status != 200:
+                return self.lookup_status, {}, {}
+            who = headers.get("Authorization", "").replace("Bearer tok-", "")
+            return 200, {"etag": f'"tr-workspace:ws-{who}:v1:abcd1234"'}, {"data": {"id": f"ws-{who}"}}
+        if path == "/bff/agora/trading-data/query":
+            self.calls.append((method, path))
+            return (422, {}, {}) if body.get("request_version") != "2.0" else (200, {}, {"data": {}})
+        if path == "/bff/agora/widget-runtime/status":
+            ctx = body.get("context") or {}
+            who = headers.get("Authorization", "").replace("Bearer tok-", "")
+            if ctx.get("id") != f"ws-{who}" or not str(ctx.get("revision", "")).startswith('"tr-workspace:'):
+                return 404, {}, {}
+        return super().__call__(method, url, headers, body)
+
+
+def _load(name):
+    return json.loads((EVIDENCE_DIR / name).read_text(encoding="utf-8"))
+
+
+def test_peer_workspace_and_plugin_context_are_auto_discovered_from_live_lookup():
+    bff = DeskBff()
+    fx = {**FULL_FX, "workspace_ids": {"peer": "auto"}, "plugin_widget_ids": ["w1"], "plugin_status_context": "auto"}
+    (evidence, _), ctx = run_execute(bff, fx)
+    assert ctx.fixtures["workspace_ids"]["peer"] == "ws-pantheon-dev-operator-b-v1"
+    assert ctx.fixtures["plugin_status_context"] == {
+        "kind": "workspace", "id": "ws-pantheon-dev-operator-a-v1",
+        "revision": '"tr-workspace:ws-pantheon-dev-operator-a-v1:v1:abcd1234"'}
+    assert evidence["areas"]["plugin_runtime"]["cases"]["lifecycle"]["passed"] is True
+    assert evidence["areas"]["version_lifecycle"]["journeys"]["journey_6"]["passed"] is True
+    assert ("GET", "/bff/agora/trading-room/workspaces/lookup") in bff.calls
+    assert not [c for c in bff.calls if c[0] == "POST" and c[1].endswith("/trading-room/workspaces")], "no fabricated create route"
+
+
+def test_absent_peer_workspace_is_discovered_but_explicit_value_is_kept():
+    fx = {k: v for k, v in FULL_FX.items() if k != "workspace_ids"}
+    _, ctx = run_execute(DeskBff(), fx)[0], run_execute(DeskBff(), fx)[1]
+    assert ctx.fixtures["workspace_ids"]["peer"].startswith("ws-")
+    (_, _), kept = run_execute(DeskBff(), FULL_FX)
+    assert kept.fixtures["workspace_ids"]["peer"] == "ws-peer"
+
+
+def test_failed_discovery_fails_closed_without_inventing_ids():
+    fx = {**FULL_FX, "workspace_ids": {"peer": "auto"}, "plugin_widget_ids": ["w1"], "plugin_status_context": "auto"}
+    (evidence, _), ctx = run_execute(DeskBff(lookup_status=500), fx)
+    assert "peer" not in ctx.fixtures["workspace_ids"] and "plugin_status_context" not in ctx.fixtures
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_3"] is False
+    assert evidence["areas"]["plugin_runtime"]["cases"]["lifecycle"] is False
+    assert any("discovery FAILED" in n for n in evidence["notes"])
+
+
+def test_committed_fixtures_are_well_formed_and_target_only_known_keys():
+    fx = _load("fixtures.json")
+    assert set(fx["writer_budget_sql"]) == set(verifier.WRITER_CEILINGS)
+    assert all(sql.strip().lower().startswith("select") and "agora." in sql or "agora.library" in sql or "agora.trading_room_idempotency" in sql
+               for sql in fx["writer_budget_sql"].values())
+    assert fx["workspace_ids"]["peer"] == "auto" and fx["plugin_status_context"] == "auto"
+    keys = set(runner.all_keys())
+    for probe in fx["probes"]:
+        assert probe["keys"] and set(probe["keys"]) <= keys, probe["id"]
+        assert probe["path"].startswith("/bff/"), probe["id"]
+    # Library payloads must be accepted by the strict contract double (shape: widget object / template with views).
+    assert fx["widget_payload"]["widgetType"] == "candidate_funnel"
+    assert fx["template_payload"]["views"][0]["widgets"]
+
+
+def test_committed_static_evidence_satisfies_verifier_static_checks():
+    static = _load("static-evidence.json")
+    prs = static["merged"]["pull_requests"]
+    assert len(prs) == 18 and {p["repo"] for p in prs} == {"ajoe734/pantheon", "ajoe734/execute-plans"}
+    assert all(p["merged"] is True and verifier.SHA40.fullmatch(p["merge_commit"]) for p in prs)
+    rep = verifier.Report()
+    verifier.check_retirement(rep, {"retirement_ledger": static["retirement_ledger"]})
+    assert rep.problems == []
+    assert len(set(static["strategy_lenses"])) >= 2
+
+
+def test_committed_fixtures_run_end_to_end_and_unproven_keys_are_exactly_the_documented_gaps(monkeypatch):
+    """Runs the real committed fixtures + static evidence through ContractBff.  The runner never fabricates, so keys
+    with no live HTTP observation stay unproven; this pins that list so it only ever shrinks with real probes."""
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    fx, static = _load("fixtures.json"), _load("static-evidence.json")
+    fx = {**fx, "plugin_widget_ids": ["w1"]}
+    ctx = make_ctx(DeskBff(), fx)
+    plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
+    ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))
+    evidence, report = runner.execute(ctx, fetch=fetch, raw=raw, static=static, creds=ADMIN_CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
+    assert evidence["merged"] == static["merged"] and evidence["retirement_ledger"] == static["retirement_ledger"]
+    assert evidence["writer_budget"]["measured"].keys() == verifier.WRITER_CEILINGS.keys()
+    assert evidence["areas"]["canonical_entry_points_retirement"]["result"] in ("passed", "failed")
+    ledger_rows = set(verifier.RETIREMENT_ROWS) | set(verifier.KEEP_ROWS)
+    assert not [p for p in report["problems"] if any(row in p for row in ledger_rows)
+                or "writer_budget" in p or "storage_manifest" in p or "storage-manifest" in p], report["problems"]
+    assert evidence["writer_budget"]["hosted_active_users"] == 1
+    gaps = set(evidence["unproven_keys"])
+    assert "canonical_contracts.checks.unsupported_version_explicit" not in gaps
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"] is False
+    assert report["overall_status"] == "failed", "acceptance must not be claimed while keys lack a live probe"
