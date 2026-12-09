@@ -1,43 +1,52 @@
-"""Tests for acceptance/persona_pool_refill_day.py (PROBE-PERSONA-POOL-REFILL-CHAIN-20261209)."""
-from datetime import datetime, timezone
+"""Tests for acceptance/persona_pool_refill_day.py (PROBE-PERSONA-POOL-REFILL-CHAIN-20261209).
 
-import pytest
+Packet and binding shapes follow what the owners write: services/persona/pool_autonomy_cycle.py
+(act.receipts, act.discovery[].actions with only action/match_id/status) and
+services/control-plane/bff/persona_pool_publisher.py (the runtime binding runs the envelope artifact).
+"""
+from datetime import date, datetime, timezone
 
 from acceptance import persona_pool_refill_day as probe
 from acceptance.discovery_pipeline_day import ReadFailed
 
 NOW = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
-DAYS = ["2026-12-07", "2026-12-08", "2026-12-09"]
 SEED = "partial_seed_read:5000_seeds_seen_no_match_yet"
+OK_SURFACE = {"status": "ok", "reason": None}
+DEAD = {"status": "consultation_failed", "reason": "consultation_dead_lettered", "request_id": "rq-1"}
 
 
-def packet(pid, day, *, demands=("rd-1",), count=0, short=("no_live_members",), decide=None, discovery=None,
-           publication=None, status="completed"):
+def packet(pid, day, *, version=18, demands=("rd-1",), count=0, short=("no_live_members",), decide=None,
+           discovery=None, publication=None, receipts=None, status="completed", members=0):
     ts = int(datetime.fromisoformat(day + "T10:00:00+00:00").timestamp() * 1000)
-    pool = {"status": status, "persona_id": pid, "observe": {"pool_version": 18, "members": 0},
+    pool = {"status": status, "persona_id": pid, "observe": {"pool_version": version, "members": members},
             "orient": {"short_measures": list(short), "open_demands": list(demands), "candidate_count": count},
             "decide": decide or {"kind": "no_action", "reason": "demand_already_open_waiting_for_candidate"},
             "act": {"discovery": discovery if discovery is not None else
                     [{"demand_id": d, "matched": 0, "reason": SEED, "actions": []} for d in demands],
-                    "publication": publication or {"status": "unchanged"}}}
+                    "receipts": receipts or [], "publication": publication or {"status": "unchanged"}}}
     return {"packet_id": f"{pid}-{day}", "persona_ids": [pid], "producer": {"cron_run_at_ms": ts}, "pool_autonomy": pool}
 
 
-def hosted(pid="青禾"):
-    dead = {"status": "consultation_failed", "reason": "consultation_dead_lettered", "request_id": "rq-1"}
-    return [packet(pid, d, publication=dead if d == DAYS[-1] else None) for d in DAYS + ["2026-12-10"][:0]]
+def body(packets, status=None):
+    return {"items": packets, "meta": {"surfaces": {"ooda_packets": status or OK_SURFACE}}}
 
 
-def fetcher(history=None, bindings=None, packets=None):
+def bindings_body(rows, status=None):
+    return {"data": rows, "meta": {"surfaces": {"runtime_binding_list": status or OK_SURFACE}}}
+
+
+def run(packets, history=None, bindings=None, decisions=None):
     def history_fn(pid):
         if isinstance(history, Exception):
             raise history
         return history if history is not None else {"data": {"published": {}}}
-    return history_fn
 
-
-def run(packets, history=None, bindings=None):
-    return probe.judge({"items": packets}, fetcher(history), bindings if bindings is not None else {"data": []}, NOW)
+    def decision_fn(did):
+        if isinstance(decisions, Exception):
+            raise decisions
+        return decisions if decisions is not None else {"decision_id": did, "status": "queued"}
+    return probe.judge(body(packets) if isinstance(packets, list) else packets, history_fn,
+                       bindings if bindings is not None else bindings_body([]), NOW, decision_fn)
 
 
 def stage(report, pid, name):
@@ -45,38 +54,104 @@ def stage(report, pid, name):
     return next(s for s in persona["stages"] if s["stage"] == name)
 
 
+def candidate_cycles(pid="p1", member="art-1"):
+    """A candidate appears 12-04; the persona consults, admits (applied) 12-08."""
+    consult = {"route": probe.CONSULT_ROUTE, "action": "admit", "artifact_ref": member, "status": "consultation_opened",
+               "request_id": "rq-1", "decision_id": "d-1"}
+    admit = {"route": probe.ADMIT_ROUTE, "action": "admit", "status": "applied", "pool_version": 19,
+             "consultation_memo_id": "memo-1"}
+    return [
+        packet(pid, "2026-12-04", count=1, receipts=[consult]),
+        packet(pid, "2026-12-08", count=1, receipts=[admit],
+               decide={"kind": "admit_trial", "candidate": {"artifact_ref": member}}),
+    ], {"data": {"published": {"19": {"pool_version": 19, "status": "published", "members": [{"artifact_ref": member}],
+                                      "envelope_artifact_id": "env-1", "envelope_version": "v7"}}}}
+
+
 def test_hosted_青禾_澄川_fails_on_stalled_stage():
-    packets = [packet(p, d, publication={"status": "consultation_failed", "reason": "consultation_dead_lettered"}
-                      if d == DAYS[-1] else None) for p in ("青禾", "澄川") for d in ["2026-12-03", "2026-12-04"] + DAYS]
+    # 2026-12-08 and 2026-12-09 recorded hosted packets: 青禾 pool v18, 澄川 pool v17, demand open,
+    # candidate_count 0, publication consultation dead-lettered on 12-09.
+    packets = [packet(pid, day, version=version, publication=DEAD if day == "2026-12-09" else None)
+               for pid, version in (("青禾", 18), ("澄川", 17)) for day in ("2026-12-08", "2026-12-09")]
     report = run(packets)
     assert report["verdict"] == "failed" and set(report["failed_personas"]) == {"青禾", "澄川"}
-    persona = report["personas"][0]
-    assert persona["first_stalled_stage"] == "candidate_visible"
-    assert SEED.split(":")[0] in persona["first_stalled_reason"]
-    assert persona["evidence_ref"].startswith("packet:")
-    assert stage(report, "青禾", "consultation")["status"] == "failed"
-    assert "dead_lettered" in stage(report, "青禾", "consultation")["reason"]
-    assert stage(report, "青禾", "published")["reason"] == "not_reached"
+    for pid in ("青禾", "澄川"):
+        persona = next(p for p in report["personas"] if p["persona_id"] == pid)
+        assert persona["first_stalled_stage"] == "consultation"
+        assert "consultation_dead_lettered" in persona["first_stalled_reason"]
+        assert persona["evidence_ref"] == f"packet:{pid}-2026-12-09"
+        assert stage(report, pid, "candidate_visible")["status"] == "pending"
+        assert stage(report, pid, "published")["reason"] == "not_reached"
+    assert probe.render(report).count("STALLED") == 2
 
 
 def test_full_refill_passes():
-    member = "art-1"
-    base = [packet("p1", "2026-12-03"), packet("p1", "2026-12-04", count=1)]
-    admit = packet("p1", "2026-12-07", count=1, decide={"kind": "admit_trial", "candidate_ref": member})
-    packets = base + [admit]
-    # the pool stays short in the packet that admitted; the next shows what runs
-    history = {"data": {"published": {"19": {"pool_version": 19, "status": "published",
-                                              "members": [{"artifact_ref": member}], "envelope_artifact_id": "env-1"}}}}
-    bindings = {"data": [{"runtime_id": "rt-1", "status": "running", "persona_id": "p1", "artifact_ref": member}]}
-    report = run(packets, history, bindings)
+    packets, history = candidate_cycles()
+    binding = {"runtime_id": "rt-1", "status": "active", "artifact_id": "env-1", "artifact_version": "v7",
+               "capital_pool_id": "cp-1", "deployment_mode": "paper"}
+    report = run(packets, history, bindings_body([binding]))
     assert report["verdict"] == "passed", report
-    assert [s["status"] for s in report["personas"][0]["stages"]] == ["passed"] * 8
+    persona = report["personas"][0]
+    assert [s["stage"] for s in persona["stages"]][5] == "operator_decision"
+    assert [s["status"] for s in persona["stages"]] == ["passed"] * 9
+
+
+def test_running_matches_envelope_binding_not_member_ref():
+    packets, history = candidate_cycles()
+    member_row = {"runtime_id": "rt-9", "status": "active", "artifact_id": "art-1", "artifact_version": "v7"}
+    report = run(packets, history, bindings_body([member_row]))
+    assert stage(report, "p1", "running")["status"] == "failed"
+    paused = {"runtime_id": "rt-1", "status": "paused", "artifact_id": "env-1", "artifact_version": "v7"}
+    assert stage(run(packets, history, bindings_body([paused])), "p1", "running")["status"] == "pending"
+
+
+def test_consultation_pending_receipt_is_not_admission():
+    consult = {"route": probe.CONSULT_ROUTE, "action": "admit", "status": "consultation_pending", "request_id": "rq-1"}
+    packets = [packet("p1", "2026-12-08", count=1, receipts=[consult],
+                      decide={"kind": "admit_trial", "candidate": {"artifact_ref": "a"}}),
+               packet("p1", "2026-12-09", count=1, receipts=[consult],
+                      decide={"kind": "admit_trial", "candidate": {"artifact_ref": "a"}})]
+    report = run(packets)
+    assert stage(report, "p1", "consultation")["status"] == "pending"
+    assert stage(report, "p1", "admitted")["status"] == "pending"
+    assert report["verdict"] == "pending"
+    stale = [packet("p1", d, count=1, receipts=[consult]) for d in ("2026-12-04", "2026-12-07", "2026-12-08", "2026-12-09")]
+    assert stage(run(stale), "p1", "consultation")["reason"].startswith("stalled:consultation_pending")
+
+
+def test_refused_and_unavailable_admissions_are_not_admitted():
+    for receipt in ({"route": probe.ADMIT_ROUTE, "action": "admit", "status": "refused", "reasons": ["candidate_correlated"]},
+                    {"route": probe.ADMIT_ROUTE, "action": "admit", "status": "not_attempted",
+                     "reason": "governed_dataset_unavailable:KeyError"}):
+        report = run([packet("p1", "2026-12-09", count=1, receipts=[receipt],
+                             decide={"kind": "admit_trial", "candidate": {"artifact_ref": "a"}})])
+        assert stage(report, "p1", "admitted")["status"] == "pending"
+        assert stage(report, "p1", "admitted")["reason"].startswith("admission_")
+        assert report["verdict"] != "passed"
+    days = ("2026-12-02", "2026-12-04", "2026-12-07", "2026-12-08")
+    refused = {"route": probe.ADMIT_ROUTE, "action": "admit", "status": "refused", "reasons": ["candidate_correlated"]}
+    report = run([packet("p1", d, count=1, receipts=[refused]) for d in days])
+    assert stage(report, "p1", "admitted")["status"] == "failed"
+
+
+def test_operator_state_needs_queued_decision_and_reads_it():
+    base = {"route": probe.CONSULT_ROUTE, "action": "admit", "status": "operator_decision_required", "reason": "consultation_rejected"}
+    queued = {**base, "operator_decision": {"decision_id": "op-1", "status": "queued"}}
+    report = run([packet("p1", "2026-12-09", count=1, receipts=[queued])])
+    assert stage(report, "p1", "consultation")["status"] == "passed"
+    assert stage(report, "p1", "operator_decision")["status"] == "pending"
+    assert stage(report, "p1", "operator_decision")["reason"] == "awaiting_operator"
+    assert stage(report, "p1", "admitted")["status"] == "pending"
+    queue_error = {**base, "queue_error": "ConnectError: down"}
+    report = run([packet("p1", "2026-12-09", count=1, receipts=[queue_error])])
+    assert stage(report, "p1", "operator_decision")["status"] == "failed"
+    assert report["personas"][0]["first_stalled_stage"] == "operator_decision"
+    unreadable = run([packet("p1", "2026-12-09", count=1, receipts=[queued])], decisions=ReadFailed("http_404"))
+    assert stage(unreadable, "p1", "operator_decision")["reason"] == "unreadable:operator_decision:http_404"
 
 
 def test_moving_chain_inside_budget_is_pending():
-    packets = [packet("p1", "2026-12-08", count=0), packet("p1", "2026-12-09", count=1,
-                                                              decide={"kind": "no_action", "reason": "x"})]
-    report = run(packets)
+    report = run([packet("p1", "2026-12-08", count=0), packet("p1", "2026-12-09", count=1)])
     assert report["verdict"] == "pending" and report["failed_personas"] == []
     assert stage(report, "p1", "consultation")["status"] == "pending"
 
@@ -86,64 +161,71 @@ def test_demand_without_search_fails_past_budget():
     report = run(ok)
     assert stage(report, "p1", "search_attempted")["reason"] == "stalled:no_search_attempt"
     assert report["verdict"] == "failed"
-    assert run(ok[-2:])["verdict"] == "pending"
+    assert run(ok[-3:])["verdict"] == "pending"
 
 
-def test_registration_failure_repeated_is_stalled():
+def test_registration_failure_repeated_is_stalled_without_reason_text():
     fail = [{"demand_id": "rd-1", "matched": 1, "reason": "m", "actions": [
-        {"action": "register", "status": "failed", "reason": "ConnectError: governance url missing"}]}]
-    packets = [packet("p1", d, discovery=fail) for d in ["2026-12-04", "2026-12-07", "2026-12-08"]]
-    report = run(packets)
-    st = stage(report, "p1", "registered")
-    assert st["status"] == "failed" and "stalled:registration_failure_ConnectError" in st["reason"]
-    assert run(packets[-2:])["verdict"] == "pending"
+        {"action": "register_candidate", "match_id": "m-1", "status": "failed"}]}]
+    days = ["2026-12-02", "2026-12-04", "2026-12-07", "2026-12-08"]
+    st = stage(run([packet("p1", d, discovery=fail) for d in days]), "p1", "registered")
+    assert st["status"] == "failed" and st["reason"].startswith("stalled:registration_failed:register_candidate")
+    assert st["values"]["reason_readable"] is False
+    assert stage(run([packet("p1", d, discovery=fail) for d in days[-3:]]), "p1", "registered")["status"] == "pending"
 
 
 def test_unreadable_stage_fails_never_skipped():
-    member = "art-1"
-    packets = [packet("p1", "2026-12-04", count=1),
-               packet("p1", "2026-12-07", count=1, decide={"kind": "admit_trial", "candidate_ref": member})]
+    packets, history = candidate_cycles()
     report = run(packets, history=ReadFailed("http_503"))
     st = stage(report, "p1", "published")
     assert st["status"] == "failed" and st["reason"] == "unreadable:publish_history:http_503"
-    published = {"data": {"published": {"19": {"pool_version": 19, "status": "published", "members": [{"artifact_ref": member}]}}}}
-    report = run(packets, published, {"data": [{"status": "running"}]})
+    report = run(packets, history, bindings_body([{"status": "active", "artifact_id": "other"}]))
     assert stage(report, "p1", "running")["status"] == "failed"
-    assert "unreadable" in stage(report, "p1", "running")["reason"]
+    degraded = bindings_body([], {"status": "unavailable", "reason": "store_down"})
+    assert "unreadable" in stage(run(packets, history, degraded), "p1", "running")["reason"]
 
 
-def test_operator_state_without_decision_read_fails():
-    pub = {"status": "operator_pending", "operator_decision_id": "od-1"}
-    report = run([packet("p1", "2026-12-09", count=1, publication=pub)])
-    assert stage(report, "p1", "consultation")["reason"].startswith("unreadable:no_bff_read")
-
-
-def test_unreadable_packets_fail():
-    report = probe.judge(ReadFailed("http_500"), fetcher(), {}, NOW)
-    assert report["verdict"] == "failed" and "unreadable:ooda_packets" in report["reason"]
+def test_degraded_or_empty_packet_reads_fail():
+    assert run(body([packet("p1", "2026-12-09")], {"status": "unavailable", "reason": "store_down"}))["verdict"] == "failed"
+    assert run({"items": [packet("p1", "2026-12-09")]})["verdict"] == "failed"  # surface missing
+    empty = run(body([]))
+    assert empty["verdict"] == "failed" and "no_pool_cycle_packets" in empty["reason"]
+    assert probe.judge(ReadFailed("http_500"), lambda p: {}, {}, NOW)["verdict"] == "failed"
 
 
 def test_pool_not_short_is_out_of_scope():
-    report = run([packet("p1", "2026-12-09", short=(), demands=())])
+    report = run([packet("p1", "2026-12-09", short=(), demands=(), members=2)])
     assert report["verdict"] == "passed" and report["out_of_scope"] == ["p1"] and report["personas"] == []
 
 
+def test_no_short_measures_key_falls_back_to_member_count():
+    def bare(members):
+        pk = packet("p1", "2026-12-09", members=members)
+        del pk["pool_autonomy"]["orient"]["short_measures"]
+        return pk
+    assert run([bare(0)])["personas"][0]["persona_id"] == "p1"
+    assert run([bare(3)])["out_of_scope"] == ["p1"]
+
+
 def test_weekday_cycles_skip_weekend():
-    from datetime import date
     assert probe.weekday_cycles(date(2026, 12, 4), date(2026, 12, 7)) == 1
 
 
 def test_check_reads_are_bounded():
     paths = []
+    consult = {"route": probe.CONSULT_ROUTE, "action": "admit", "status": "operator_decision_required",
+               "operator_decision": {"decision_id": "op-1"}}
 
     def fetch(path):
         paths.append(path)
-        return {"items": [packet("p1", "2026-12-09")]} if "packets" in path else {"data": []}
+        if "ooda/packets" in path:
+            return body([packet("p1", "2026-12-09", count=1, receipts=[consult])])
+        return bindings_body([]) if "runtime-bindings" in path else {"status": "queued"}
     probe.check(fetch, NOW)
-    assert len(paths) <= 3 and all(p.startswith(("/bff", "/api/v1/runtime-bindings")) for p in paths)
+    assert len(paths) <= 4 and any("evolution-decisions/op-1" in p for p in paths)
 
 
-def test_main_skips_without_env(monkeypatch, capsys):
+def test_main_skips_without_env(monkeypatch):
     for name in probe.REQUIRED:
         monkeypatch.delenv(name, raising=False)
     assert probe.main() == 77

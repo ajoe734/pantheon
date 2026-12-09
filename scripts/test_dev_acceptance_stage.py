@@ -201,6 +201,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:persona-member-book-admission",
         "probe:persona-member-book-official-open",
         "probe:persona-pool-member-rules",
+        "probe:persona-pool-refill",
         "probe:persona-research-authority-readback",
         "probe:persona-risk-profile-change",
         "probe:persona-tool-capability-request-readback",
