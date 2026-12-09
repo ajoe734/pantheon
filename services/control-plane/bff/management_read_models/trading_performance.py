@@ -257,11 +257,12 @@ def resolve_ledger_pnl_currency(
             if norm_curr:
                 constituent_currencies.add(norm_curr)
 
+    lineage = record_lineage_binding_ids(raw)
     for observation in raw.get("quarter_equity_observations") or []:
         if not isinstance(observation, Mapping) or observation.get("status") != "known":
             continue
         obs_bid = str(observation.get("binding_id") or "").strip()
-        if binding_id and obs_bid and obs_bid != str(binding_id):
+        if binding_id and obs_bid and obs_bid != str(binding_id) and obs_bid not in lineage:
             continue
         if raw.get("pnl_at") and observation.get("as_of") and observation.get("as_of") != raw.get("pnl_at"):
             continue
@@ -503,7 +504,7 @@ def _telemetry_is_explicitly_stale(raw: Mapping[str, Any]) -> bool:
 def record_lineage_binding_ids(record: Mapping[str, Any]) -> Set[str]:
     """Verified paper-account lineage binding ids published on a summary/record.
 
-    Shared rule (also used by the quarterly ranking): a non-list or any
+    Same rule as the quarterly ranking's _pm12_record_lineage_binding_ids (personas/service.py, not changed here): a non-list or any
     malformed (non-string / blank) entry invalidates the whole lineage.
     """
     raw = record.get("paper_account_lineage_binding_ids")
