@@ -213,6 +213,19 @@ WRITERS = {
         "persona-svc",
         "pantheon:dev-owner-write",
     ),
+    # Learning feedback bridge (evolution/incident -> memory learn-feedback) writes only as write_authority
+    # evolution-svc or incident-svc; no operator/admin/system/memory-writer, so no other writer is representable.
+    "LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN": (
+        "pantheon-dev-learning-feedback-bridge-memory-writer",
+        ("evolution-svc", "incident-svc"),
+        "pantheon:dev-owner-write",
+    ),
+    # Research orchestrator memory worker -> memory learn-feedback ONLY as write_authority research-svc.
+    "RESEARCH_MEMORY_WRITE_TOKEN": (
+        "pantheon-dev-research-memory-writer",
+        "research-svc",
+        "pantheon:dev-owner-write",
+    ),
     # Persona lesson-rule proposal publisher -> governance owner (propose-only, no decide).
     "LESSON_RULE_PROPOSER_TOKEN": (
         "persona-svc",
@@ -325,6 +338,7 @@ CONSUMER_FILES = {
         "RESEARCH_GOVERNANCE_PROPOSER_TOKEN",
         "RESEARCH_GOVERNANCE_GATE_TOKEN",
     ),
+    "learning-feedback-bridge": ("LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN",),
     "research-orchestrator-svc": (
         "RESEARCH_REGISTRY_SERVICE_TOKEN",
         "RESEARCH_TRAINING_SERVICE_TOKEN",
@@ -336,6 +350,7 @@ CONSUMER_FILES = {
         "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN",
         "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
+        "RESEARCH_MEMORY_WRITE_TOKEN",
     ),
     "persona-evaluator-agent": (
         "PERSONA_EVALUATOR_BFF_TOKEN",
