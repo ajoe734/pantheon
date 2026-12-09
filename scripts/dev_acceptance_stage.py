@@ -303,6 +303,41 @@ def discover_probes_in(directories) -> list[dict]:
     return sorted(found.values(), key=lambda e: e["id"])
 
 
+STATE_PROBES_PATH = Path("acceptance/state_probes.json")
+STATE_SCHEMA = "pantheon.dev-acceptance-state-verdict.v1"
+STATE_PROBES_SCHEMA = "pantheon.acceptance-state-probes.v1"
+
+
+def load_state_probes(path: Path = STATE_PROBES_PATH) -> dict[str, dict]:
+    """Classification of state probes by probe id (without the ``probe:`` prefix)."""
+    if not path.is_file():
+        return {}
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schemaVersion") != STATE_PROBES_SCHEMA:
+        raise ValueError(f"{path}: unexpected schemaVersion")
+    found: dict[str, dict] = {}
+    for item in document.get("probes", []):
+        if not (isinstance(item, dict) and isinstance(item.get("id"), str) and COMPOSE_SERVICE_RE.match(item["id"])
+                and isinstance(item.get("owner"), str) and OWNER_RE.match(item["owner"])
+                and isinstance(item.get("reason"), str) and item["reason"].strip()):
+            raise ValueError(f"invalid state probe declaration: {item!r}")
+        if item["id"] in found:
+            raise ValueError(f"duplicate state probe: {item['id']}")
+        found[item["id"]] = {"id": item["id"], "owner": item["owner"], "reason": item["reason"]}
+    return found
+
+
+def split_probes(probes: list[dict], state: dict[str, dict]) -> tuple[list[dict], list[dict]]:
+    """(release probes, state probes) by the classification file."""
+    release = [p for p in probes if p["id"].removeprefix("probe:") not in state]
+    listed = [p for p in probes if p["id"].removeprefix("probe:") in state]
+    return release, listed
+
+
+def state_probes_field(state: dict[str, dict]) -> list[dict]:
+    return [dict(state[key]) for key in sorted(state)]
+
+
 def load_checks(path: Path) -> list[dict]:
     if not path.is_file():
         return []
@@ -907,7 +942,8 @@ def verdict_status(results: list[dict]) -> str:
     return "passed"
 
 
-def build_verdict(*, status: str, results: list[dict], identity: dict, run: dict) -> dict:
+def build_verdict(*, status: str, results: list[dict], identity: dict, run: dict,
+                  state_probes: list[dict] | None = None) -> dict:
     failed = [{"id": item["id"], "kind": item["kind"], "owner": item["owner"], "detail": item["detail"]}
               for item in results if item["status"] == "failed"]
     return {
@@ -918,6 +954,65 @@ def build_verdict(*, status: str, results: list[dict], identity: dict, run: dict
         "evidenceRun": run,
         "failed": failed,
         "checks": results,
+        "stateProbes": state_probes or [],  # classified state probes: not executed by the release stage
+    }
+
+
+def read_served_identity(*, fe_url: str, bff_url: str, fetch=_fetch_json) -> dict:
+    """The pair hosted currently serves: /bff/version and the frontend deployment.json."""
+    manifest = fetch(f"{fe_url.rstrip('/')}/deployment.json")
+    version = fetch(f"{bff_url.rstrip('/')}/bff/version")
+    return {"backend_sha": str(version.get("source_commit_sha") or ""),
+            "frontend_sha": str(manifest.get("frontendSha") or ""),
+            "manifest_backend_sha": str(manifest.get("bffCommit") or "")}
+
+
+def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: dict, runner=_run,
+              container_transport=_ssh_exec, fetch=_fetch_json, clock=time.monotonic) -> dict:
+    """State mode: only the listed probes against the served pair. Returns the state verdict document."""
+    started = clock()
+    detail = ""
+    try:
+        before = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
+    except Exception as exc:
+        before, detail = None, f"served identity read failed: {exc}"
+    if before is None or not (SHA_RE.match(before["backend_sha"]) and SHA_RE.match(before["frontend_sha"])):
+        detail = detail or "served identity is not an exact backend/frontend pair"
+        return {"status": "pending", "served": before, "reason": "identity_unreadable", "detail": detail, "results": []}
+    identity = {"backend_sha": before["backend_sha"], "frontend_sha": before["frontend_sha"],
+                "fe_url": fe_url, "bff_url": bff_url}
+    results = run_stage(checks=[], probes=state_probes, identity=identity, base_env=base_env, lease_held=False,
+                        runner=runner, container_transport=container_transport,
+                        identity_fn=lambda **_: {"status": "passed", "detail": "served pair read before probes"},
+                        clock=clock)
+    try:
+        after = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
+    except Exception as exc:
+        after, detail = None, f"served identity re-read failed: {exc}"
+    if after is None or after != before:
+        return {"status": "pending", "served": before, "after": after, "reason": "identity_changed",
+                "detail": detail or "served pair changed while the state probes ran", "results": results}
+    return {"status": verdict_status(results), "served": before, "reason": "", "detail": "", "results": results}
+
+
+def build_state_verdict(outcome: dict, *, state: dict[str, dict], run: dict) -> dict:
+    served = outcome.get("served") or {}
+    rows = [{"id": item["id"], "owner": item["owner"], "status": item["status"],
+             "exit_code": item["exit_code"], "detail": item["detail"], "seconds": item["seconds"],
+             **({"reason": item["reason"]} if item.get("reason") else {})}
+            for item in outcome["results"] if item["id"] != "check:deployed-pair-identity"]
+    return {
+        "schemaVersion": STATE_SCHEMA,
+        "mode": "state",
+        "acceptance": outcome["status"],
+        "generatedAt": _now(),
+        "servedPair": {"backendSha": served.get("backend_sha", ""), "frontendSha": served.get("frontend_sha", "")},
+        "pendingReason": outcome.get("reason", ""),
+        "pendingDetail": outcome.get("detail", ""),
+        "evidenceRun": run,
+        "failed": [row for row in rows if row["status"] == "failed"],
+        "probes": rows,
+        "stateProbes": state_probes_field(state),
     }
 
 
@@ -990,7 +1085,7 @@ def _run_crawl(args, identity: dict, results: list[dict]) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("plan", "pending", "run"))
+    parser.add_argument("command", choices=("plan", "pending", "run", "state"))
     parser.add_argument("--checks", type=Path, default=Path("acceptance/checks.json"))
     parser.add_argument("--probes-dir", type=Path, action="append", default=None,
                         help="probe directory (repeatable); default: acceptance/probes and scripts/acceptance")
@@ -998,6 +1093,7 @@ def main(argv=None) -> int:
     parser.add_argument("--frontend-sha", default="")
     parser.add_argument("--fe-url", default="")
     parser.add_argument("--bff-url", default="")
+    parser.add_argument("--state-probes", type=Path, default=STATE_PROBES_PATH)
     parser.add_argument("--verdict-out", type=Path, default=Path("acceptance-verdict.json"))
     parser.add_argument("--lease-held", action="store_true")
     parser.add_argument("--deployed", default="success")
@@ -1009,8 +1105,14 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         checks, probes = load_checks(args.checks), discover_probes_in(args.probes_dir or DEFAULT_PROBE_DIRS)
+        state = load_state_probes(args.state_probes)
+        if args.command == "state":
+            probes = split_probes(probes, state)[1]
+            checks = []
+        else:
+            probes = split_probes(probes, state)[0]
     except Exception as exc:
-        checks, probes, load_error = [], [], str(exc)
+        checks, probes, state, load_error = [], [], {}, str(exc)
     else:
         load_error = ""
     if args.command == "plan":
@@ -1019,6 +1121,24 @@ def main(argv=None) -> int:
         _output("mutating", "true" if info["mutating"] else "false")
         _output("redacts_output", "true" if info["redacts_output"] else "false")
         return 0
+    if args.command == "state":
+        if not (args.fe_url and args.bff_url):
+            raise SystemExit("state mode needs --fe-url and --bff-url")
+        try:
+            if load_error:
+                raise ValueError(load_error)
+            outcome = run_state(state_probes=probes, fe_url=args.fe_url, bff_url=args.bff_url,
+                                base_env=dict(os.environ))
+        except Exception as exc:
+            outcome = {"status": "failed", "served": None, "reason": "", "detail": "",
+                       "results": [_result({"id": "check:stage-internal", "kind": "check", "owner": SELF_OWNER},
+                                           "failed", detail=f"acceptance stage error: {exc}")]}
+        document = build_state_verdict(outcome, state=state, run=_run_info())
+        _write(args.verdict_out, document)
+        _output("acceptance", document["acceptance"])
+        print(json.dumps({"acceptance": document["acceptance"], "servedPair": document["servedPair"],
+                          "probes": {row["id"]: row["status"] for row in document["probes"]}}, indent=2))
+        return 0  # advisory: the verdict artifact carries the result
     identity = _identity_from(args)
     if args.command == "pending":
         _write(args.verdict_out, build_verdict(status="pending", results=[], identity=identity, run=_run_info()))
@@ -1033,7 +1153,8 @@ def main(argv=None) -> int:
                            detail=f"acceptance stage error: {exc}")]
     if args.crawl_frontend_dir is not None:
         results.append(_run_crawl(args, identity, results))
-    verdict = build_verdict(status=verdict_status(results), results=results, identity=identity, run=_run_info())
+    verdict = build_verdict(status=verdict_status(results), results=results, identity=identity, run=_run_info(),
+                            state_probes=state_probes_field(state))
     _write(args.verdict_out, verdict)
     _output("acceptance", verdict["acceptance"])
     markdown = summary_markdown(verdict, args.deployed)

@@ -1,0 +1,341 @@
+{
+  "acceptance": "failed",
+  "checks": [
+    {
+      "detail": "",
+      "exit_code": null,
+      "id": "check:deployed-pair-identity",
+      "kind": "check",
+      "owner": "DEV-DEPLOY-ACCEPTANCE-STAGE-20261117",
+      "seconds": 1.05,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"overall_status\": \"pending\", \"reason\": \"No hosted run has produced per-area evidence for the exact FE/BFF/Registry/plugin identities yet. The probe is executable; acceptance stays 'no' (skipped, exit 77) until a real evidence document replaces this record. Merged/deployed/accepted are not claimed.\", \"delivery_states\": {\"merged\": \"unknown\", \"deployed\": \"unknown\", \"accepted\": \"no\"}}",
+      "exit_code": 77,
+      "id": "probe:agora-viz-v22-hosted-acceptance",
+      "kind": "probe",
+      "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207",
+      "seconds": 0.07,
+      "status": "skipped"
+    },
+    {
+      "detail": "{\"after\": \"2026-12-07T19:21:26+00:00\", \"after_source\": \"constant\", \"by_kind\": {\"daily_cycle\": 3, \"meeting\": 1}, \"case_files_citing_non_test_excerpt\": 0, \"case_files_composed_after_release\": 4, \"cited\": [], \"passed\": false, \"skipped\": false}",
+      "exit_code": 1,
+      "id": "probe:case-file-research-evidence",
+      "kind": "probe",
+      "owner": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207",
+      "seconds": 10.22,
+      "status": "failed"
+    },
+    {
+      "detail": "\":[\"capital_snapshot\"],\"incomplete_sections\":[],\"passed\":true,\"pulse_reason\":null,\"pulse_scope\":\"verified\",\"rankings_count\":3,\"read_set\":\"overview\",\"roster_personas\":3,\"roster_runtimes\":3,\"round\":3,\"runtime_health_status\":\"ok\",\"runtime_health_total\":3,\"system_health_status\":\"ok\",\"system_health_total\":3,\"today_persona_count\":3,\"today_status\":\"degraded\"}\n{\"cached_sections\":{\"attention\":10.367,\"capital_snapshot\":16.694,\"today\":8.897,\"trading_pulse\":10.405},\"capital_status\":\"degraded\",\"capital_total_nav\":317771.806634,\"cockpit_meta_view\":\"overview\",\"cockpit_view\":\"overview\",\"countdown_meta_view\":\"countdown\",\"countdown_view\":\"countdown\",\"failed\":[],\"fresh_sections\":[],\"incomplete_sections\":[],\"passed\":true,\"pulse_reason\":null,\"pulse_scope\":\"verified\",\"rankings_count\":3,\"read_set\":\"overview\",\"roster_personas\":3,\"roster_runtimes\":3,\"round\":4,\"runtime_health_status\":\"ok\",\"runtime_health_total\":3,\"system_health_status\":\"ok\",\"system_health_total\":3,\"today_persona_count\":3,\"today_status\":\"degraded\"}\n{\"cached_sections\":{\"attention\":9.932,\"today\":9.104,\"trading_pulse\":9.963},\"capital_status\":\"degraded\",\"capital_total_nav\":317771.806634,\"cockpit_meta_view\":\"overview\",\"cockpit_view\":\"overview\",\"countdown_meta_view\":\"countdown\",\"countdown_view\":\"countdown\",\"failed\":[],\"fresh_sections\":[\"capital_snapshot\"],\"incomplete_sections\":[],\"passed\":true,\"pulse_reason\":null,\"pulse_scope\":\"verified\",\"rankings_count\":3,\"read_set\":\"overview\",\"roster_personas\":3,\"roster_runtimes\":3,\"round\":5,\"runtime_health_status\":\"ok\",\"runtime_health_total\":3,\"system_health_status\":\"ok\",\"system_health_total\":3,\"today_persona_count\":3,\"today_status\":\"degraded\"}\n{\"cockpit_reason\":\"read_timeout\",\"cockpit_status\":\"degraded\",\"default_cockpit\":true,\"failed\":[],\"passed\":true,\"pulse_reason\":null,\"pulse_scope\":null,\"roster_personas\":null,\"roster_runtimes\":null,\"runtime_health_status\":\"ok\",\"runtime_health_total\":3,\"system_health_status\":\"ok\",\"system_health_total\":3,\"today_persona_count\":null,\"today_status\":\"unavailable\"}",
+      "exit_code": 0,
+      "id": "probe:cockpit-roster-under-concurrent-reads",
+      "kind": "probe",
+      "owner": "ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207",
+      "seconds": 88.77,
+      "status": "passed"
+    },
+    {
+      "detail": "passed: days over 5% null traded value: 0 (newer than 2026-11-26: 0); examined 505 of 505 stored days, unretained 0",
+      "exit_code": 0,
+      "id": "probe:daily-bars-volume",
+      "kind": "probe",
+      "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125",
+      "seconds": 10.86,
+      "status": "passed"
+    },
+    {
+      "detail": "last_success_at\": \"2026-12-08T18:29:54Z\", \"unresolved\": 0}}], \"strategies_passed\": 0, \"strategy_verdict\": \"no strategy passed\", \"verdict\": \"failed\"}\nPASSED external_records reason=external_records_last_24h values={\"by_source_family\": {\"news\": 407, \"paper\": 24, \"social\": 126}, \"last_24h\": 557}\nFAILED hypothesis_cards reason=llm_calls_per_source_over_limit values={\"calls_per_source\": 2.299, \"calls_per_source_basis\": \"extraction\", \"calls_today\": 400, \"cap\": 400, \"compile_calls\": 21, \"distinct_sources\": 174, \"extraction_calls_per_source\": 2.178, \"limit\": 1.5, \"unsent_calls_today\": 1}\nPASSED no_fallback_drafts reason=zero_new_fallback_drafts values={\"count\": 0, \"drafts_last_24h\": 2, \"examined\": \"newest owner card sample (at most 50)\"}\nPASSED governed_market_dataset reason=governed_snapshot_available values={\"day\": \"2026-12-04\", \"snapshot_id\": \"gmd-2026-12-04-6a16a38aa6f264a70988eccda2c933b2deda9990\"}\nPASSED template_search reason=last_search_answered values={\"attempts\": 38, \"demand_id\": \"rd-975bb89106f1c696a680\", \"excluded_by_reason\": {}, \"latest_at\": \"2026-12-08T10:10:28Z\", \"outcome\": \"completed\", \"owner_reason\": \"run_budget_exhausted\", \"reason_code\": \"run_budget_exhausted\", \"templates_attempted\": 1}\nPASSED templates_evaluated reason=templates_evaluated values={\"evaluated\": 171, \"newest_evaluation_day\": \"2026-12-04\", \"registered\": 182}\nPASSED gate_attempts reason=gate_answered:no_strategy_passed values={\"by_reason\": {\"search_completed\": 4}, \"passes\": 0, \"unavailable_or_unfinished\": 0, \"verdict\": \"no strategy passed\", \"window_days\": 7, \"working_results\": 4}\nPASSED distillation_dead_letters reason=no_unresolved_dead_letters values={\"checked_at\": \"2026-12-08T18:29:54Z\", \"last_failure_at\": \"2026-12-03T03:15:11.266123+00:00\", \"last_failure_reason\": \"desired_read: Failed to read source evidence repo: PostgreSQL evidence query failed: QueryCanceled\", \"last_success_at\": \"2026-12-08T18:29:54Z\", \"unresolved\": 0}\nSTRATEGIES no strategy passed\nVERDICT failed failed=hypothesis_cards",
+      "exit_code": 1,
+      "id": "probe:discovery-pipeline",
+      "kind": "probe",
+      "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125",
+      "seconds": 9.63,
+      "status": "failed"
+    },
+    {
+      "detail": "{\"denied\": [], \"failed\": [], \"m1\": null, \"m2\": null, \"passed\": false, \"pending\": true, \"pending_observations\": [\"m1_not_yet_observed\"], \"tickets\": [], \"unavailable\": [], \"verdict\": \"pending\"}",
+      "exit_code": 77,
+      "id": "probe:meeting-action-followthrough",
+      "kind": "probe",
+      "owner": "MEETING-ACTION-TWO-MEETING-PROOF-20261123",
+      "seconds": 0.07,
+      "status": "skipped"
+    },
+    {
+      "detail": "{\"failed\": [], \"inbox_meetings\": {\"failed_read\": null, \"last_known_at\": null, \"served_from\": \"fresh\"}, \"meetings_read\": 39, \"passed\": true, \"pending_review_count\": 2, \"results\": {\"mtg-2c016da5651a0dc4\": \"pending_review\", \"mtg-c7bc36c4e4522551\": \"pending_review\"}, \"review_meetings_checked\": 2, \"reviewed_count\": 0}",
+      "exit_code": 0,
+      "id": "probe:meeting-review-disposition",
+      "kind": "probe",
+      "owner": "MEETING-REVIEW-DISPOSITION-20261121",
+      "seconds": 5.56,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"failed\": [], \"journal_rows\": 104, \"passed\": true, \"pool_version_rows\": 51}",
+      "exit_code": 0,
+      "id": "probe:mgmt-evolution-pages-readable",
+      "kind": "probe",
+      "owner": "BFF-EVO-JOURNAL-POOL-VERSIONS-20261125",
+      "seconds": 5.32,
+      "status": "passed"
+    },
+    {
+      "detail": "INFO state=draft read took 1.474s (information only)\n{\"checks\": [{\"check\": \"strategy_state_totals\", \"failures\": [], \"info\": {\"state_draft_seconds\": 1.474}, \"owner\": \"REGISTRY-STRATEGY-LIST-OWNER-HIDE-20261125\", \"status\": \"passed\"}, {\"check\": \"strategy_default_view_counts\", \"failures\": [], \"info\": {}, \"owner\": \"BFF-STRATEGY-DEFAULT-VIEW-COUNTS-20261125\", \"status\": \"passed\"}, {\"check\": \"strategy_metrics_vs_pulse\", \"failures\": [], \"info\": {\"compared_strategies\": 3, \"strategy_rows\": 14}, \"owner\": \"BFF-STRATEGY-METRICS-RUNTIME-20261125\", \"status\": \"passed\"}, {\"check\": \"persona_artifact_scope\", \"failures\": [], \"info\": {\"artifact_rows\": 351, \"persona_rows\": 175}, \"owner\": \"BFF-PERSONA-ARTIFACT-LIST-SCOPE-20261125\", \"status\": \"passed\"}, {\"check\": \"lineage_node_names\", \"failures\": [], \"info\": {\"live_strategies\": 3}, \"owner\": \"REGISTRY-LINEAGE-NODE-NAMES-20261125\", \"status\": \"passed\"}, {\"check\": \"evidence_detail_paging\", \"failures\": [], \"info\": {\"evidence_total\": 89123}, \"owner\": \"BFF-EVIDENCE-DETAIL-AND-PAGING-20261125\", \"status\": \"passed\"}, {\"check\": \"cited_sources_visible\", \"failures\": [], \"info\": {\"cited_sources\": {\"evolution_proposals\": \"ok\", \"governance_approvals\": \"denied\", \"meeting_positions\": \"ok\", \"meeting_proposals\": \"ok\", \"persona_cycles\": \"ok\", \"research_demands\": \"ok\", \"research_tickets\": \"ok\"}}, \"owner\": \"BFF-EVIDENCE-CITED-LIST-20261125\", \"status\": \"passed\"}, {\"check\": \"postmortem_infra_hidden\", \"failures\": [], \"info\": {\"postmortem_rows\": 122}, \"owner\": \"POSTMORTEM-SKIP-INFRA-DRAFTS-20261125\", \"status\": \"passed\"}], \"failed\": [], \"passed\": true}",
+      "exit_code": 0,
+      "id": "probe:mgmt-registry-pages-readable",
+      "kind": "probe",
+      "owner": "REGISTRY-PAGES-ACCEPTANCE-PROBE-20261125",
+      "seconds": 27.93,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"failed\": [], \"meeting_rows\": 0, \"passed\": true, \"research_rows\": 4, \"strategy_rows\": 14}",
+      "exit_code": 0,
+      "id": "probe:mgmt-strategy-meeting-research-readable",
+      "kind": "probe",
+      "owner": "BFF-STRATEGY-SYNTHETIC-STUBS-20261120",
+      "seconds": 5.79,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"code\": \"no_held_or_parked_corporate_action_event_yet\", \"personas_checked\": [\"persona-2448c7053e33ea48da47\", \"persona-ee7112a829d38b9135ac\", \"persona-6507750312870d03a241\"], \"status\": \"pending\", \"symbols_checked\": [\"0050.TWSE\", \"2317.TWSE\", \"2330.TWSE\"]}",
+      "exit_code": 77,
+      "id": "probe:paper-corporate-action-quantity",
+      "kind": "probe",
+      "owner": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202",
+      "seconds": 9.01,
+      "status": "skipped"
+    },
+    {
+      "detail": "{\"status\": \"passed\", \"scope\": \"ledger_invariants\", \"accounts\": [{\"runtime_id\": \"rt-3b65a843\", \"binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"binding_status\": \"active\", \"fill_count\": 8, \"status\": \"passed\"}, {\"runtime_id\": \"rt-3252fa75\", \"binding_id\": \"rb-8d0d3156c98a40f58a3ebacdd4cd73ca\", \"binding_status\": \"active\", \"fill_count\": 6, \"status\": \"passed\"}, {\"runtime_id\": \"rt-ad81501b\", \"binding_id\": \"rb-4da67abc1e0c45479f24a02c7da86bdc\", \"binding_status\": \"active\", \"fill_count\": 8, \"status\": \"passed\"}]}",
+      "exit_code": 0,
+      "id": "probe:paper-ledger-carry-across-bindings",
+      "kind": "probe",
+      "owner": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+      "seconds": 4.97,
+      "status": "passed"
+    },
+    {
+      "detail": "59154a93902c209b0318d95c\", \"target_open_before_retirement\": true}, {\"decision_id\": \"dec-rb-2b0df30559154a93902c209b0318d95c-79524a8a691de1358e619f6c\", \"retired_binding_id\": \"rb-2b0df30559154a93902c209b0318d95c\", \"target_open_before_retirement\": true}], \"exit_code\": 0, \"failures\": [], \"replacement_settlements\": [{\"binding_id\": \"rb-8d0d3156c98a40f58a3ebacdd4cd73ca\", \"decision_id\": \"dec-rb-8d0d3156c98a40f58a3ebacdd4cd73ca-7d58416f7aceb5b301968e01\", \"target_day\": \"2026-12-07\"}, {\"binding_id\": \"rb-8d0d3156c98a40f58a3ebacdd4cd73ca\", \"decision_id\": \"dec-rb-8d0d3156c98a40f58a3ebacdd4cd73ca-8c8392279ca10acf4f043cbc\", \"target_day\": \"2026-12-04\"}, {\"binding_id\": \"rb-8d0d3156c98a40f58a3ebacdd4cd73ca\", \"decision_id\": \"dec-rb-8d0d3156c98a40f58a3ebacdd4cd73ca-9fef2f4fabf9ab02e008fd27\", \"target_day\": \"2026-12-03\"}, {\"binding_id\": \"rb-4da67abc1e0c45479f24a02c7da86bdc\", \"decision_id\": \"dec-rb-4da67abc1e0c45479f24a02c7da86bdc-ab8b5f7ad4788f32dcb864d9\", \"target_day\": \"2026-12-07\"}, {\"binding_id\": \"rb-4da67abc1e0c45479f24a02c7da86bdc\", \"decision_id\": \"dec-rb-4da67abc1e0c45479f24a02c7da86bdc-dfa465ac24462f48954fd36d\", \"target_day\": \"2026-12-04\"}, {\"binding_id\": \"rb-4da67abc1e0c45479f24a02c7da86bdc\", \"decision_id\": \"dec-rb-4da67abc1e0c45479f24a02c7da86bdc-a779c2931e7182709591dd1c\", \"target_day\": \"2026-12-03\"}, {\"binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"decision_id\": \"dec-rb-d2ad01c55c6b4d249260c1f93f74def5-87ce3cf1cd8098c98e1293be\", \"target_day\": \"2026-12-07\"}, {\"binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"decision_id\": \"dec-rb-d2ad01c55c6b4d249260c1f93f74def5-f78edfac3e9c3963cbd4db0d\", \"target_day\": \"2026-12-04\"}, {\"binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"decision_id\": \"dec-rb-d2ad01c55c6b4d249260c1f93f74def5-c596eb701625027457f804d6\", \"target_day\": \"2026-12-03\"}], \"retired_bindings\": [\"rb-23c9d71a91c5420dae77ca14eea9f988\", \"rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4\", \"rb-eb74118dd3ca4b169496b1c239087512\", \"rb-2b0df30559154a93902c209b0318d95c\"], \"waiting\": []}",
+      "exit_code": 0,
+      "id": "probe:paper-parked-decision-superseded",
+      "kind": "probe",
+      "owner": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130",
+      "seconds": 5.15,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"decisions\": [{\"binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"decision_id\": \"dec-rb-d2ad01c55c6b4d249260c1f93f74def5-3cbc0494bd12db1471b9744c\", \"operator_window_covers_target\": true, \"reason\": \"operator_paused\", \"successor_status\": \"active\", \"target_day\": \"2026-12-08\"}, {\"binding_id\": \"rb-2b0df30559154a93902c209b0318d95c\", \"decision_id\": \"dec-rb-2b0df30559154a93902c209b0318d95c-e0d47489e6c6aab193bd47eb\", \"operator_window_covers_target\": false, \"reason\": \"superseded_by_publication\", \"successor_status\": \"active\", \"target_day\": \"2026-12-03\"}, {\"binding_id\": \"rb-2b0df30559154a93902c209b0318d95c\", \"decision_id\": \"dec-rb-2b0df30559154a93902c209b0318d95c-a9536c2c0aa64c5aaee86912\", \"operator_window_covers_target\": false, \"reason\": \"target_session_not_reconciled_by_expiry\", \"successor_status\": \"active\", \"target_day\": \"2026-12-01\"}, {\"binding_id\": \"rb-2b0df30559154a93902c209b0318d95c\", \"decision_id\": \"dec-rb-2b0df30559154a93902c209b0318d95c-0474db5c8d22d121c7d6ed0f\", \"operator_window_covers_target\": false, \"reason\": \"target_session_not_reconciled_by_expiry\", \"successor_status\": \"active\", \"target_day\": \"2026-11-26\"}, {\"binding_id\": \"rb-2b0df30559154a93902c209b0318d95c\", \"decision_id\": \"dec-rb-2b0df30559154a93902c209b0318d95c-4b59138e5736f30c4a2384b7\", \"operator_window_covers_target\": false, \"reason\": \"target_session_not_reconciled_by_expiry\", \"successor_status\": \"active\", \"target_day\": \"2026-11-25\"}], \"exit_code\": 0, \"failures\": [], \"legacy\": [\"pre_r2_superseded:dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2\"], \"waiting\": []}",
+      "exit_code": 0,
+      "id": "probe:paper-parked-operator-pause",
+      "kind": "probe",
+      "owner": "PAPER-PAUSED-PARKED-RETENTION-20261203",
+      "seconds": 4.71,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"failed\": {}, \"pools\": 4, \"status\": \"passed\", \"unresolved\": {}}",
+      "exit_code": 0,
+      "id": "probe:paper-pool-drawdown-ladder",
+      "kind": "probe",
+      "owner": "PAPER-POOL-DRAWDOWN-LADDER-20261205",
+      "seconds": 2.7,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"exit_code\": 0, \"functional_status\": \"ok\"}",
+      "exit_code": 0,
+      "id": "probe:paper-producer-functional",
+      "kind": "probe",
+      "owner": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
+      "seconds": 2.03,
+      "status": "passed"
+    },
+    {
+      "detail": "ull, \"runtime_id\": \"rt-3252fa75\", \"tenant_id\": \"tenant-dev\"}, \"persona-ee7112a829d38b9135ac\": {\"artifact_id\": \"artifact-persona-pool-a81b4fd15944698341aa-v12\", \"artifact_version\": \"1.12.0\", \"binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"binding_status\": \"active\", \"effective_policy\": {\"allowed_asset_classes\": [\"equity\", \"future\"], \"allowed_stages\": [\"paper\"], \"drawdown_actions\": {\"risk_off\": 0.05, \"warn\": 0.025}, \"gross_limit\": 0.15, \"liquidity_constraints\": {\"max_order_pct_adv\": 0.001}, \"max_leverage\": 0.15, \"max_single_name_weight\": 0.15, \"metadata\": {\"risk_officer_draft\": {\"capital_pool_id\": \"pool-persona-paper-a81b4fd15944698341aa\", \"drafted_at\": \"2026-12-07T03:00:09.763213Z\", \"input_digest\": \"369fcf88f6b612b56131797694a13136e62161bca0da62cde13f9ce744cb7e6b\", \"model\": \"openclaw/persona-risk-officer\", \"model_used\": \"openclaw/persona-risk-officer\", \"omitted_limits\": {\"max_sector_exposure\": \"\u672a\u63d0\u4f9b 0050 \u7684\u6210\u5206\u80a1\u7522\u696d\u6b0a\u91cd\uff0c\u7121\u6cd5\u7a7f\u900f\u6838\u9a57\uff1b\u5148\u4ee5\u6574\u6a94 ETF \u7684 15% \u66dd\u96aa\u4e0a\u9650\u63a7\u7ba1\u3002\"}, \"provider\": \"\", \"rationale\": \"low \u98a8\u96aa\u8a2d\u5b9a\uff1bTWD 100,000 \u7684\u6a21\u64ec\u6c60\u50c5\u5217 0050.TWSE\u3002\u914d\u5408\u65e5\u7dda\u52d5\u80fd\u5b78\u7fd2\u4efb\u52d9\uff0c\u8349\u6848\u9650\u73fe\u8ca8\u591a\u982d\u3001\u4e0d\u878d\u8cc7\u3001\u4e0d\u7d0d\u5165\u672a\u5217\u540d\u671f\u8ca8\u3002\u8fd1\u671f\u7121\u6a21\u64ec\u6210\u4ea4\u6216\u62d2\u55ae\u7d00\u9304\u53ef\u4f9b\u6821\u6e96\uff0c\u6545\u5c07\u66dd\u96aa\u9650\u65bc\u6b0a\u76ca\u7684 15%\u3001\u4fdd\u7559\u81f3\u5c11 85% \u73fe\u91d1\uff0c\u63db\u624b\u984d\u5ea6\u5bb9\u8a31\u6eff\u5009\u90e8\u4f4d\u4e00\u8cb7\u4e00\u8ce3\u3002\u55ae\u7b46\u59d4\u8a17\u4e0d\u5f97\u8d85\u904e\u5df2\u6838\u9a57\u7684\u8fd1 20 \u65e5\u5747\u91cf\u7684 0.1%\uff1b\u7121\u6cd5\u6838\u9a57\u6642\u4e0d\u65b0\u589e\u66dd\u96aa\u3002\u81ea\u9ad8\u9ede\u56de\u64a4\u9054 2.5% \u6642\uff0c\u7e3d\u66dd\u96aa\u53ca\u69d3\u687f\u4e0a\u9650\u6e1b\u534a\uff1b\u9054 5% \u6642\u50c5\u53ef\u6e1b\u5009\u3002\", \"requested_profile\": \"low\", \"risk_persona_id\": \"persona-risk-officer\", \"source\": \"risk_officer_draft\", \"turn_digest\": \"134ba03c6a34e31d347ecaab7195a873e0f68e7ceee77be539af782825191245\", \"turns\": 1}}, \"min_cash_reserve_pct\": 0.85, \"net_limit\": 0.15, \"risk_policy_id\": \"rp-pool-persona-paper-a81b4fd15944698341aa\", \"status\": \"active\", \"turnover_limit\": 0.3, \"version\": \"3.0\"}, \"failed\": [], \"name\": \"\u8861\u5cb3\uff5c0050 \u53f0\u80a1 Paper \u5b78\u7fd2 R2\", \"persona_display_binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"policy_origin\": \"inline\", \"pool_id\": \"pool-persona-paper-a81b4fd15944698341aa\", \"profile_mapping_approval\": \"apv-risk-renew-5f106d711bf4a176c9a6\", \"requested_risk\": \"low\", \"risk_officer_draft\": \"active\", \"risk_policy_ref\": null, \"runtime_id\": \"rt-3b65a843\", \"tenant_id\": \"tenant-dev\"}}}, \"verdict\": \"pending\"}",
+      "exit_code": 77,
+      "id": "probe:paper-risk-journey",
+      "kind": "probe",
+      "owner": "PAPER-RISK-JOURNEY-HOSTED-PROOF-20261121",
+      "seconds": 25.95,
+      "status": "skipped"
+    },
+    {
+      "detail": "\", \"risk_policy_ref\": null, \"runtime_id\": \"rt-3252fa75\", \"tenant_id\": \"tenant-dev\"}, \"persona-ee7112a829d38b9135ac\": {\"artifact_id\": \"artifact-persona-pool-a81b4fd15944698341aa-v12\", \"artifact_version\": \"1.12.0\", \"binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"binding_status\": \"active\", \"effective_policy\": {\"allowed_asset_classes\": [\"equity\", \"future\"], \"allowed_stages\": [\"paper\"], \"drawdown_actions\": {\"risk_off\": 0.05, \"warn\": 0.025}, \"gross_limit\": 0.15, \"liquidity_constraints\": {\"max_order_pct_adv\": 0.001}, \"max_leverage\": 0.15, \"max_single_name_weight\": 0.15, \"metadata\": {\"risk_officer_draft\": {\"capital_pool_id\": \"pool-persona-paper-a81b4fd15944698341aa\", \"drafted_at\": \"2026-12-07T03:00:09.763213Z\", \"input_digest\": \"369fcf88f6b612b56131797694a13136e62161bca0da62cde13f9ce744cb7e6b\", \"model\": \"openclaw/persona-risk-officer\", \"model_used\": \"openclaw/persona-risk-officer\", \"omitted_limits\": {\"max_sector_exposure\": \"\u672a\u63d0\u4f9b 0050 \u7684\u6210\u5206\u80a1\u7522\u696d\u6b0a\u91cd\uff0c\u7121\u6cd5\u7a7f\u900f\u6838\u9a57\uff1b\u5148\u4ee5\u6574\u6a94 ETF \u7684 15% \u66dd\u96aa\u4e0a\u9650\u63a7\u7ba1\u3002\"}, \"provider\": \"\", \"rationale\": \"low \u98a8\u96aa\u8a2d\u5b9a\uff1bTWD 100,000 \u7684\u6a21\u64ec\u6c60\u50c5\u5217 0050.TWSE\u3002\u914d\u5408\u65e5\u7dda\u52d5\u80fd\u5b78\u7fd2\u4efb\u52d9\uff0c\u8349\u6848\u9650\u73fe\u8ca8\u591a\u982d\u3001\u4e0d\u878d\u8cc7\u3001\u4e0d\u7d0d\u5165\u672a\u5217\u540d\u671f\u8ca8\u3002\u8fd1\u671f\u7121\u6a21\u64ec\u6210\u4ea4\u6216\u62d2\u55ae\u7d00\u9304\u53ef\u4f9b\u6821\u6e96\uff0c\u6545\u5c07\u66dd\u96aa\u9650\u65bc\u6b0a\u76ca\u7684 15%\u3001\u4fdd\u7559\u81f3\u5c11 85% \u73fe\u91d1\uff0c\u63db\u624b\u984d\u5ea6\u5bb9\u8a31\u6eff\u5009\u90e8\u4f4d\u4e00\u8cb7\u4e00\u8ce3\u3002\u55ae\u7b46\u59d4\u8a17\u4e0d\u5f97\u8d85\u904e\u5df2\u6838\u9a57\u7684\u8fd1 20 \u65e5\u5747\u91cf\u7684 0.1%\uff1b\u7121\u6cd5\u6838\u9a57\u6642\u4e0d\u65b0\u589e\u66dd\u96aa\u3002\u81ea\u9ad8\u9ede\u56de\u64a4\u9054 2.5% \u6642\uff0c\u7e3d\u66dd\u96aa\u53ca\u69d3\u687f\u4e0a\u9650\u6e1b\u534a\uff1b\u9054 5% \u6642\u50c5\u53ef\u6e1b\u5009\u3002\", \"requested_profile\": \"low\", \"risk_persona_id\": \"persona-risk-officer\", \"source\": \"risk_officer_draft\", \"turn_digest\": \"134ba03c6a34e31d347ecaab7195a873e0f68e7ceee77be539af782825191245\", \"turns\": 1}}, \"min_cash_reserve_pct\": 0.85, \"net_limit\": 0.15, \"risk_policy_id\": \"rp-pool-persona-paper-a81b4fd15944698341aa\", \"status\": \"active\", \"turnover_limit\": 0.3, \"version\": \"3.0\"}, \"failed\": [], \"name\": \"\u8861\u5cb3\uff5c0050 \u53f0\u80a1 Paper \u5b78\u7fd2 R2\", \"persona_display_binding_id\": \"rb-d2ad01c55c6b4d249260c1f93f74def5\", \"policy_origin\": \"inline\", \"pool_id\": \"pool-persona-paper-a81b4fd15944698341aa\", \"profile_mapping_approval\": \"apv-risk-renew-5f106d711bf4a176c9a6\", \"requested_risk\": \"low\", \"risk_officer_draft\": \"active\", \"risk_policy_ref\": null, \"runtime_id\": \"rt-3b65a843\", \"tenant_id\": \"tenant-dev\"}}}",
+      "exit_code": 0,
+      "id": "probe:paper-risk-policy-binding",
+      "kind": "probe",
+      "owner": "PAPER-RISK-POLICY-PROVENANCE-20261121",
+      "seconds": 17.06,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"books_checked\": 1, \"failed\": {}, \"fixed_instant\": \"2026-11-27T04:33:30+00:00\", \"newest_mark\": \"2026-12-07T01:00:00+00:00\", \"passed\": true, \"personas_listed\": 175, \"personas_read\": 5, \"results\": {\"persona-ee7112a829d38b9135ac\": \"ok\"}, \"skipped\": false, \"stale\": []}",
+      "exit_code": 0,
+      "id": "probe:persona-member-book-admission",
+      "kind": "probe",
+      "owner": "POOL-MEMBER-JOINED-AT-CARRY-20261126",
+      "seconds": 15.78,
+      "status": "passed"
+    },
+    {
+      "detail": "98341aa:0050.TWSE:2026-11-24:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-11-27:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-11-30:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-12-02:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-12-03:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-12-04:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-12-07:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\"]}, \"fixed_instant\": \"2026-12-03T01:52:06+00:00\", \"latest_official_bar\": \"2026-12-07\", \"no_active_members\": [\"persona-2448c7053e33ea48da47\", \"persona-6507750312870d03a241\"], \"official_receipt\": {\"arrived_after_deploy\": true, \"connector_id\": \"tw-twse-tpex-official-market\", \"delivery_proof\": \"observed_last_run\", \"finished_at\": \"2026-12-08T07:50:12+00:00\", \"ingest_run_id\": \"ingest-3f3022b8680d\", \"qualifies\": true, \"reason\": null, \"receipt_session\": \"2026-12-07\", \"row_count\": 100, \"source_id\": \"tw-official:tw_price_daily:TWSE:2330:79c71cfa8608d4ef\", \"source_instance_id\": \"src-tw-twse-tpex-official-market\", \"source_timestamp\": \"2026-12-07T06:30:00Z\"}, \"open_mismatch\": [], \"passed\": false, \"pending\": {}, \"personas_listed\": 175, \"personas_read\": 5, \"results\": {\"persona-2448c7053e33ea48da47\": \"no_active_members\", \"persona-6507750312870d03a241\": \"no_active_members\", \"persona-ee7112a829d38b9135ac\": \"failed\"}, \"skipped\": false, \"target_official_bar\": \"2026-12-07\", \"trading_personas\": 3}",
+      "exit_code": 1,
+      "id": "probe:persona-member-book-official-open",
+      "kind": "probe",
+      "owner": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201",
+      "seconds": 23.11,
+      "status": "failed"
+    },
+    {
+      "detail": "{\"checked\": 3, \"failed\": {}, \"passed\": true, \"read\": 175, \"results\": {\"persona-2448c7053e33ea48da47\": \"ok\", \"persona-6507750312870d03a241\": \"ok\", \"persona-ee7112a829d38b9135ac\": \"ok\"}, \"skipped\": 172, \"skipped_no_pool\": 2, \"skipped_retired\": 170}",
+      "exit_code": 0,
+      "id": "probe:persona-pool-member-rules",
+      "kind": "probe",
+      "owner": "BFF-PERSONA-STRATEGY-VISIBILITY-20261119",
+      "seconds": 17.43,
+      "status": "passed"
+    },
+    {
+      "detail": "{\n  \"approved_path\": \"not_exercised\",\n  \"failures\": [],\n  \"forged_refused\": true,\n  \"passed\": true,\n  \"probe\": \"persona-research-authority-readback\"\n}",
+      "exit_code": 0,
+      "id": "probe:persona-research-authority-readback",
+      "kind": "probe",
+      "owner": "PERSONA-TOOL-P2-C-20261201",
+      "seconds": 5.11,
+      "status": "passed"
+    },
+    {
+      "detail": "skipped: ACCEPTANCE_EXPECTED_PERSONA_IDS must explicitly name isolated paper acceptance Personas",
+      "exit_code": 77,
+      "id": "probe:persona-risk-profile-change",
+      "kind": "probe",
+      "owner": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123",
+      "seconds": 0.08,
+      "status": "skipped"
+    },
+    {
+      "detail": "{\n  \"passed\": true,\n  \"probe\": \"persona-tool-capability-request-readback\",\n  \"reports\": [\n    {\n      \"capability_gap_type\": \"missing_mcp_facade\",\n      \"content_digest\": \"2323da56495bc30e629dd2bebf5a6091ca470cc0c8f2a09def6cdc0445443dcb\",\n      \"failures\": [],\n      \"governance_decision_id\": \"toolcap-bb0c769425894d48ff3a6cf8\",\n      \"governance_decision_state\": \"proposed\",\n      \"owner_status\": \"under_review\",\n      \"passed\": true,\n      \"persona_id\": \"persona-2448c7053e33ea48da47\",\n      \"probe\": \"persona-tool-capability-request-readback\",\n      \"request_id\": \"tcr-2ceffd54cf47d751d8176bde\",\n      \"tenant_id\": \"tenant-dev\"\n    },\n    {\n      \"not_applicable\": true,\n      \"persona_id\": \"persona-ee7112a829d38b9135ac\",\n      \"reason\": \"no_tool_capability_requests_found\"\n    },\n    {\n      \"capability_gap_type\": \"missing_mcp_facade\",\n      \"content_digest\": \"f9fe6dddaa115f7b5dde2addad243f4401165a60b42d86442fd452caf9a855b8\",\n      \"failures\": [],\n      \"governance_decision_id\": \"toolcap-fafc95986430553dd149f67e\",\n      \"governance_decision_state\": \"proposed\",\n      \"owner_status\": \"under_review\",\n      \"passed\": true,\n      \"persona_id\": \"persona-6507750312870d03a241\",\n      \"probe\": \"persona-tool-capability-request-readback\",\n      \"request_id\": \"tcr-0eab6deddebf7b59aeba001e\",\n      \"tenant_id\": \"tenant-dev\"\n    }\n  ]\n}",
+      "exit_code": 0,
+      "id": "probe:persona-tool-capability-request-readback",
+      "kind": "probe",
+      "owner": "PERSONA-TOOL-P1-A-20261201",
+      "seconds": 2.91,
+      "status": "passed"
+    },
+    {
+      "detail": "{\n  \"passed\": false,\n  \"probe\": \"persona-tool-gap-intake-readback\",\n  \"reports\": [\n    {\n      \"capability_gap_type\": \"missing_mcp_facade\",\n      \"engineering_eligible\": true,\n      \"failures\": [\n        \"engineering_gap_not_approved_by_governance\"\n      ],\n      \"governance_decision_state\": \"proposed\",\n      \"passed\": false,\n      \"persona_id\": \"persona-2448c7053e33ea48da47\",\n      \"probe\": \"persona-tool-gap-intake-readback\",\n      \"request_id\": \"tcr-2ceffd54cf47d751d8176bde\",\n      \"tenant_id\": \"tenant-dev\"\n    },\n    {\n      \"capability_gap_type\": null,\n      \"engineering_eligible\": null,\n      \"failures\": [],\n      \"not_applicable\": true,\n      \"passed\": false,\n      \"persona_id\": \"persona-ee7112a829d38b9135ac\",\n      \"probe\": \"persona-tool-gap-intake-readback\",\n      \"reason\": \"no_engineering_eligible_request\",\n      \"request_id\": null,\n      \"tenant_id\": \"tenant-dev\"\n    },\n    {\n      \"capability_gap_type\": \"missing_mcp_facade\",\n      \"engineering_eligible\": true,\n      \"failures\": [\n        \"engineering_gap_not_approved_by_governance\"\n      ],\n      \"governance_decision_state\": \"proposed\",\n      \"passed\": false,\n      \"persona_id\": \"persona-6507750312870d03a241\",\n      \"probe\": \"persona-tool-gap-intake-readback\",\n      \"request_id\": \"tcr-0eab6deddebf7b59aeba001e\",\n      \"tenant_id\": \"tenant-dev\"\n    }\n  ]\n}",
+      "exit_code": 1,
+      "id": "probe:persona-tool-gap-intake-readback",
+      "kind": "probe",
+      "owner": "PERSONA-TOOL-DEV-A-20261202",
+      "seconds": 2.67,
+      "status": "failed"
+    },
+    {
+      "detail": "{\n  \"desired_active\": {\n    \"pantheon-market-data-mcp\": false,\n    \"pantheon-research-authority-mcp\": false\n  },\n  \"failures\": [],\n  \"not_applicable\": true,\n  \"passed\": false,\n  \"probe\": \"persona-tool-mcp-registration-readback\",\n  \"reason\": \"no_mcp_server_activated\",\n  \"registered\": {},\n  \"status\": \"skipped\"\n}",
+      "exit_code": 77,
+      "id": "probe:persona-tool-mcp-registration-readback",
+      "kind": "probe",
+      "owner": "PERSONA-TOOL-DEV-B-20261202",
+      "seconds": 9.17,
+      "status": "skipped"
+    },
+    {
+      "detail": "{\n  \"probe\": \"persona-tool-profile-revision-readback\",\n  \"reason\": \"no_applicable_persona_evidence\",\n  \"reports\": [\n    {\n      \"active_revision\": \"persona-tool-profile-v3:ae7b25e09afd\",\n      \"decision_id\": null,\n      \"failures\": [],\n      \"gateway_checked\": true,\n      \"not_applicable\": true,\n      \"passed\": false,\n      \"pending_revision\": null,\n      \"persona_id\": \"persona-2448c7053e33ea48da47\",\n      \"probe\": \"persona-tool-profile-revision-readback\",\n      \"reason\": \"no_grant_bound_revision\",\n      \"request_id\": null,\n      \"snapshot_id\": null,\n      \"tenant_id\": \"tenant-dev\"\n    },\n    {\n      \"active_revision\": \"persona-tool-profile-v3:ae7b25e09afd\",\n      \"decision_id\": null,\n      \"failures\": [],\n      \"gateway_checked\": true,\n      \"not_applicable\": true,\n      \"passed\": false,\n      \"pending_revision\": null,\n      \"persona_id\": \"persona-ee7112a829d38b9135ac\",\n      \"probe\": \"persona-tool-profile-revision-readback\",\n      \"reason\": \"no_grant_bound_revision\",\n      \"request_id\": null,\n      \"snapshot_id\": null,\n      \"tenant_id\": \"tenant-dev\"\n    },\n    {\n      \"active_revision\": \"persona-tool-profile-v3:ae7b25e09afd\",\n      \"decision_id\": null,\n      \"failures\": [],\n      \"gateway_checked\": true,\n      \"not_applicable\": true,\n      \"passed\": false,\n      \"pending_revision\": null,\n      \"persona_id\": \"persona-6507750312870d03a241\",\n      \"probe\": \"persona-tool-profile-revision-readback\",\n      \"reason\": \"no_grant_bound_revision\",\n      \"request_id\": null,\n      \"snapshot_id\": null,\n      \"tenant_id\": \"tenant-dev\"\n    }\n  ],\n  \"status\": \"skipped\"\n}",
+      "exit_code": 77,
+      "id": "probe:persona-tool-profile-revision-readback",
+      "kind": "probe",
+      "owner": "PERSONA-TOOL-P1-B-20261201",
+      "seconds": 2.62,
+      "status": "skipped"
+    },
+    {
+      "detail": "{\"deployment_cutoff\": \"2026-12-08T18:15:13+00:00\", \"exit_code\": 0, \"expired\": [], \"failed\": [], \"live_pending\": [\"tj_3b393e83-08bb-5ee8-96f6-0de7a6f8be00\", \"tj_2dbceb79-090e-5408-9416-835ea4bf59d6\", \"tj_1b9b8398-1cc2-57b1-a39c-225974b0057a\", \"tj_ca533f3f-b2a8-57e9-bd4f-f2c4b0aa732f\", \"tj_bd3beb44-94b9-5628-ae90-3750507c7ef0\"], \"parked\": []}",
+      "exit_code": 0,
+      "id": "probe:trade-journey-parked-expired",
+      "kind": "probe",
+      "owner": "TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127",
+      "seconds": 5.01,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"checked\": [\"tj_e6eb7d82-395e-5d0d-95af-6c3b11db53b2\"], \"exit_code\": 0, \"failed\": []}",
+      "exit_code": 0,
+      "id": "probe:trade-journey-quantity-adjustment",
+      "kind": "probe",
+      "owner": "TRADE-JOURNEY-QUANTITY-ADJUSTMENT-REASON-20261128",
+      "seconds": 2.69,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"failed\": [], \"passed\": true, \"recon_mismatch_rows\": 50, \"recon_mismatch_total\": 190, \"rows\": 50, \"total\": 158083}",
+      "exit_code": 0,
+      "id": "probe:trade-journey-readable",
+      "kind": "probe",
+      "owner": "BFF-TRADE-JOURNEY-READABLE-20261120",
+      "seconds": 17.99,
+      "status": "passed"
+    },
+    {
+      "detail": "{\"failed\": [], \"passed\": true, \"persona_count\": 3, \"runtime_count\": 3}",
+      "exit_code": 0,
+      "id": "probe:trading-pulse-operator",
+      "kind": "probe",
+      "owner": "BFF-TRADING-PULSE-OPERATOR-FACTS-20261122",
+      "seconds": 22.98,
+      "status": "passed"
+    },
+    {
+      "detail": "113 routes crawled; overall warn",
+      "exit_code": 0,
+      "failedRoutes": [],
+      "id": "check:management-crawl",
+      "kind": "check",
+      "owner": "ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126",
+      "required": true,
+      "seconds": 275.6,
+      "status": "passed"
+    }
+  ],
+  "deployment": {
+    "backendSha": "9a8c0750491857ee43c8e599c934b04e47e0ac3a",
+    "frontendSha": "1f228445b71639d45729e6420c54a040d8726f6b"
+  },
+  "evidenceRun": {
+    "runAttempt": "1",
+    "runId": "48108108342",
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/48108108342"
+  },
+  "failed": [
+    {
+      "detail": "{\"after\": \"2026-12-07T19:21:26+00:00\", \"after_source\": \"constant\", \"by_kind\": {\"daily_cycle\": 3, \"meeting\": 1}, \"case_files_citing_non_test_excerpt\": 0, \"case_files_composed_after_release\": 4, \"cited\": [], \"passed\": false, \"skipped\": false}",
+      "id": "probe:case-file-research-evidence",
+      "kind": "probe",
+      "owner": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207"
+    },
+    {
+      "detail": "last_success_at\": \"2026-12-08T18:29:54Z\", \"unresolved\": 0}}], \"strategies_passed\": 0, \"strategy_verdict\": \"no strategy passed\", \"verdict\": \"failed\"}\nPASSED external_records reason=external_records_last_24h values={\"by_source_family\": {\"news\": 407, \"paper\": 24, \"social\": 126}, \"last_24h\": 557}\nFAILED hypothesis_cards reason=llm_calls_per_source_over_limit values={\"calls_per_source\": 2.299, \"calls_per_source_basis\": \"extraction\", \"calls_today\": 400, \"cap\": 400, \"compile_calls\": 21, \"distinct_sources\": 174, \"extraction_calls_per_source\": 2.178, \"limit\": 1.5, \"unsent_calls_today\": 1}\nPASSED no_fallback_drafts reason=zero_new_fallback_drafts values={\"count\": 0, \"drafts_last_24h\": 2, \"examined\": \"newest owner card sample (at most 50)\"}\nPASSED governed_market_dataset reason=governed_snapshot_available values={\"day\": \"2026-12-04\", \"snapshot_id\": \"gmd-2026-12-04-6a16a38aa6f264a70988eccda2c933b2deda9990\"}\nPASSED template_search reason=last_search_answered values={\"attempts\": 38, \"demand_id\": \"rd-975bb89106f1c696a680\", \"excluded_by_reason\": {}, \"latest_at\": \"2026-12-08T10:10:28Z\", \"outcome\": \"completed\", \"owner_reason\": \"run_budget_exhausted\", \"reason_code\": \"run_budget_exhausted\", \"templates_attempted\": 1}\nPASSED templates_evaluated reason=templates_evaluated values={\"evaluated\": 171, \"newest_evaluation_day\": \"2026-12-04\", \"registered\": 182}\nPASSED gate_attempts reason=gate_answered:no_strategy_passed values={\"by_reason\": {\"search_completed\": 4}, \"passes\": 0, \"unavailable_or_unfinished\": 0, \"verdict\": \"no strategy passed\", \"window_days\": 7, \"working_results\": 4}\nPASSED distillation_dead_letters reason=no_unresolved_dead_letters values={\"checked_at\": \"2026-12-08T18:29:54Z\", \"last_failure_at\": \"2026-12-03T03:15:11.266123+00:00\", \"last_failure_reason\": \"desired_read: Failed to read source evidence repo: PostgreSQL evidence query failed: QueryCanceled\", \"last_success_at\": \"2026-12-08T18:29:54Z\", \"unresolved\": 0}\nSTRATEGIES no strategy passed\nVERDICT failed failed=hypothesis_cards",
+      "id": "probe:discovery-pipeline",
+      "kind": "probe",
+      "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125"
+    },
+    {
+      "detail": "98341aa:0050.TWSE:2026-11-24:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-11-27:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-11-30:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-12-02:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-12-03:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-12-04:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\", \"settlement_unverified:artifact-persona-paper-a81b4fd15944698341aa:0050.TWSE:2026-12-07:target_session_missing:tj_4d75b61f-a721-5fce-8205-965d02af194e\"]}, \"fixed_instant\": \"2026-12-03T01:52:06+00:00\", \"latest_official_bar\": \"2026-12-07\", \"no_active_members\": [\"persona-2448c7053e33ea48da47\", \"persona-6507750312870d03a241\"], \"official_receipt\": {\"arrived_after_deploy\": true, \"connector_id\": \"tw-twse-tpex-official-market\", \"delivery_proof\": \"observed_last_run\", \"finished_at\": \"2026-12-08T07:50:12+00:00\", \"ingest_run_id\": \"ingest-3f3022b8680d\", \"qualifies\": true, \"reason\": null, \"receipt_session\": \"2026-12-07\", \"row_count\": 100, \"source_id\": \"tw-official:tw_price_daily:TWSE:2330:79c71cfa8608d4ef\", \"source_instance_id\": \"src-tw-twse-tpex-official-market\", \"source_timestamp\": \"2026-12-07T06:30:00Z\"}, \"open_mismatch\": [], \"passed\": false, \"pending\": {}, \"personas_listed\": 175, \"personas_read\": 5, \"results\": {\"persona-2448c7053e33ea48da47\": \"no_active_members\", \"persona-6507750312870d03a241\": \"no_active_members\", \"persona-ee7112a829d38b9135ac\": \"failed\"}, \"skipped\": false, \"target_official_bar\": \"2026-12-07\", \"trading_personas\": 3}",
+      "id": "probe:persona-member-book-official-open",
+      "kind": "probe",
+      "owner": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201"
+    },
+    {
+      "detail": "{\n  \"passed\": false,\n  \"probe\": \"persona-tool-gap-intake-readback\",\n  \"reports\": [\n    {\n      \"capability_gap_type\": \"missing_mcp_facade\",\n      \"engineering_eligible\": true,\n      \"failures\": [\n        \"engineering_gap_not_approved_by_governance\"\n      ],\n      \"governance_decision_state\": \"proposed\",\n      \"passed\": false,\n      \"persona_id\": \"persona-2448c7053e33ea48da47\",\n      \"probe\": \"persona-tool-gap-intake-readback\",\n      \"request_id\": \"tcr-2ceffd54cf47d751d8176bde\",\n      \"tenant_id\": \"tenant-dev\"\n    },\n    {\n      \"capability_gap_type\": null,\n      \"engineering_eligible\": null,\n      \"failures\": [],\n      \"not_applicable\": true,\n      \"passed\": false,\n      \"persona_id\": \"persona-ee7112a829d38b9135ac\",\n      \"probe\": \"persona-tool-gap-intake-readback\",\n      \"reason\": \"no_engineering_eligible_request\",\n      \"request_id\": null,\n      \"tenant_id\": \"tenant-dev\"\n    },\n    {\n      \"capability_gap_type\": \"missing_mcp_facade\",\n      \"engineering_eligible\": true,\n      \"failures\": [\n        \"engineering_gap_not_approved_by_governance\"\n      ],\n      \"governance_decision_state\": \"proposed\",\n      \"passed\": false,\n      \"persona_id\": \"persona-6507750312870d03a241\",\n      \"probe\": \"persona-tool-gap-intake-readback\",\n      \"request_id\": \"tcr-0eab6deddebf7b59aeba001e\",\n      \"tenant_id\": \"tenant-dev\"\n    }\n  ]\n}",
+      "id": "probe:persona-tool-gap-intake-readback",
+      "kind": "probe",
+      "owner": "PERSONA-TOOL-DEV-A-20261202"
+    }
+  ],
+  "generatedAt": "2026-12-08T18:38:42Z",
+  "schemaVersion": "pantheon.dev-acceptance-verdict.v1"
+}
