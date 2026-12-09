@@ -1,0 +1,4382 @@
+{
+  "case_id": "L-REPLAY-META-workspace_proposal",
+  "url": "/bff/agora/strategies/clock-check/trading-room/proposals",
+  "first_status": 201,
+  "replay_status": 201,
+  "first_body": {
+    "data": {
+      "strategyId": "clock-check",
+      "strategyVersion": "V4",
+      "proposalId": "trp_20d2db674884",
+      "generatedAt": "2026-06-22T10:00:00Z",
+      "status": "preview",
+      "views": [
+        {
+          "id": "strategy_overview",
+          "title": "Strategy overview",
+          "purpose": "Understand today's strategy state within ten seconds.",
+          "order": 1,
+          "layoutTemplate": "winner_branch_overview_grid",
+          "thumbnailRef": "winner_branch/overview",
+          "rationale": "Summarize candidates, strategy health, decision queues, events, and capital-migration alerts.",
+          "warnings": [
+            "Some branch relationships and migration data use inferred confidence."
+          ],
+          "widgets": [
+            {
+              "id": "overview_candidate_funnel",
+              "widgetType": "candidate_funnel",
+              "title": "Candidate Funnel",
+              "purpose": "Track new, pending, monitored, Shadow, positioned, and removed candidates.",
+              "whyIncluded": "V11 View A requires a candidate funnel for day-level status.",
+              "dataSource": "agora.candidate.members",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 250,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "sankey",
+                "encodings": {
+                  "source": {
+                    "field": "source",
+                    "type": "nominal"
+                  },
+                  "target": {
+                    "field": "target",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "flow",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 0,
+                "width": 4,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.overview_candidate_funnel.title",
+              "purposeKey": "agora.tradingRoom.widgets.overview_candidate_funnel.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.overview_candidate_funnel.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "overview_strategy_health",
+              "widgetType": "confidence_decomposition",
+              "title": "Strategy Health",
+              "purpose": "Show OOS stability, regime, data status, and today's risk.",
+              "whyIncluded": "V11 requires a strategy health widget in the overview.",
+              "dataSource": "winner_branch.score_breakdown",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "gauge",
+                "encodings": {
+                  "label": {
+                    "field": "metric",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 4,
+                "y": 0,
+                "width": 4,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.overview_strategy_health.title",
+              "purposeKey": "agora.tradingRoom.widgets.overview_strategy_health.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.overview_strategy_health.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "overview_candidate_ranking",
+              "widgetType": "candidate_ranking_table",
+              "title": "Top Candidate Ranking",
+              "purpose": "Rank candidates by Winner Branch Score, confidence, EV, and liquidity.",
+              "whyIncluded": "V11 View A requires top candidate and EV context.",
+              "dataSource": "agora.candidate.members",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "add_to_monitoring"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 3,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.overview_candidate_ranking.title",
+              "purposeKey": "agora.tradingRoom.widgets.overview_candidate_ranking.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.overview_candidate_ranking.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "overview_decision_queue",
+              "widgetType": "signal_decision_queue",
+              "title": "Decision Queue",
+              "purpose": "List entry, add, reduce, exit, and insufficient-data decisions.",
+              "whyIncluded": "V11 View A requires the pending decision queue.",
+              "dataSource": "agora.trading.events",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_strategy"
+                },
+                {
+                  "kind": "open_position"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_more_research"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 6,
+                "y": 3,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.overview_decision_queue.title",
+              "purposeKey": "agora.tradingRoom.widgets.overview_decision_queue.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.overview_decision_queue.whyIncluded",
+              "dataAvailability": "partial"
+            }
+          ],
+          "viewKind": "strategy_overview",
+          "titleKey": "agora.tradingRoom.views.strategy_overview.title",
+          "purposeKey": "agora.tradingRoom.views.strategy_overview.purpose",
+          "rationaleKey": "agora.tradingRoom.views.strategy_overview.rationale",
+          "warningCodes": [
+            "inferred_confidence"
+          ],
+          "widgetCount": 4,
+          "dataAvailability": "partial"
+        },
+        {
+          "id": "candidates_entry",
+          "title": "Candidates and entry",
+          "purpose": "Handle unpositioned candidates, approaching signals, and pending decisions.",
+          "order": 2,
+          "layoutTemplate": "winner_branch_candidate_entry_grid",
+          "thumbnailRef": "winner_branch/candidates-entry",
+          "rationale": "Place candidate ranking, entry readiness, probability/EV, and signal timelines on one page.",
+          "warnings": [],
+          "widgets": [
+            {
+              "id": "entry_candidate_table",
+              "widgetType": "candidate_ranking_table",
+              "title": "Candidate Ranking Table",
+              "purpose": "Show candidate rank, score, confidence, after-cost EV, and entry readiness.",
+              "whyIncluded": "V11 View B requires the primary candidate table.",
+              "dataSource": "agora.candidate.members",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "add_to_monitoring"
+                },
+                {
+                  "kind": "park_candidate"
+                },
+                {
+                  "kind": "request_more_research"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 0,
+                "width": 7,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.entry_candidate_table.title",
+              "purposeKey": "agora.tradingRoom.widgets.entry_candidate_table.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.entry_candidate_table.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "entry_probability_ev",
+              "widgetType": "expected_value_distribution",
+              "title": "Probability / EV Scatter",
+              "purpose": "Compare 20-day upside probability, after-cost EV, liquidity, and confidence.",
+              "whyIncluded": "V11 View B requires a probability x EV view.",
+              "dataSource": "winner_branch.score_breakdown",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "scatter",
+                "encodings": {
+                  "x": {
+                    "field": "probability",
+                    "type": "quantitative"
+                  },
+                  "y": {
+                    "field": "expected_value",
+                    "type": "quantitative"
+                  },
+                  "size": {
+                    "field": "liquidity",
+                    "type": "quantitative"
+                  },
+                  "color": {
+                    "field": "confidence",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 7,
+                "y": 0,
+                "width": 5,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.entry_probability_ev.title",
+              "purposeKey": "agora.tradingRoom.widgets.entry_probability_ev.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.entry_probability_ev.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "entry_signal_timeline",
+              "widgetType": "branch_flow_price_overlay",
+              "title": "Candidate Signal Timeline",
+              "purpose": "Present candidate signals, branch changes, price, and event changes.",
+              "whyIncluded": "V11 View B requires a candidate signal timeline.",
+              "dataSource": "winner_branch.branch_flow_daily",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "line",
+                "encodings": {
+                  "x": {
+                    "field": "trade_date",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "cross_highlight"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 4,
+                "width": 12,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.entry_signal_timeline.title",
+              "purposeKey": "agora.tradingRoom.widgets.entry_signal_timeline.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.entry_signal_timeline.whyIncluded",
+              "dataAvailability": "missing"
+            }
+          ],
+          "viewKind": "candidates_entry",
+          "titleKey": "agora.tradingRoom.views.candidates_entry.title",
+          "purposeKey": "agora.tradingRoom.views.candidates_entry.purpose",
+          "rationaleKey": "agora.tradingRoom.views.candidates_entry.rationale",
+          "warningCodes": [],
+          "widgetCount": 3,
+          "dataAvailability": "missing"
+        },
+        {
+          "id": "winner_branch_intelligence",
+          "title": "Winner branch intelligence",
+          "purpose": "Understand which branches are trustworthy, why, and when they fail.",
+          "order": 3,
+          "layoutTemplate": "winner_branch_intelligence_grid",
+          "thumbnailRef": "winner_branch/intelligence",
+          "rationale": "Expand branch rankings, score decomposition, historical horizons, and calibration reliability.",
+          "warnings": [],
+          "widgets": [
+            {
+              "id": "branch_leaderboard",
+              "widgetType": "winner_branch_scoreboard",
+              "title": "Winner Branch Leaderboard",
+              "purpose": "Rank winner branches and show recent availability.",
+              "whyIncluded": "V11 View C requires a winner branch leaderboard.",
+              "dataSource": "winner_branch.branch_profitability",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 0,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.branch_leaderboard.title",
+              "purposeKey": "agora.tradingRoom.widgets.branch_leaderboard.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.branch_leaderboard.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "branch_score_breakdown",
+              "widgetType": "winner_branch_score_breakdown",
+              "title": "Score Component Breakdown",
+              "purpose": "Break down profitability, consistency, timing, event lead, relationship alignment, and penalties.",
+              "whyIncluded": "V11 View C requires the Score Breakdown widget.",
+              "dataSource": "winner_branch.score_breakdown",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "bar",
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 6,
+                "y": 0,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.branch_score_breakdown.title",
+              "purposeKey": "agora.tradingRoom.widgets.branch_score_breakdown.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.branch_score_breakdown.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "branch_profitability_horizon",
+              "widgetType": "branch_profitability_table",
+              "title": "Historical Outcome by Horizon",
+              "purpose": "Compare historical outcomes over 5, 20, 60, and 120 days.",
+              "whyIncluded": "V11 View C requires horizon comparison.",
+              "dataSource": "winner_branch.branch_profitability",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 4,
+                "width": 6,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.branch_profitability_horizon.title",
+              "purposeKey": "agora.tradingRoom.widgets.branch_profitability_horizon.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.branch_profitability_horizon.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "branch_stability",
+              "widgetType": "confidence_decomposition",
+              "title": "Branch Stability / Regime View",
+              "purpose": "Observe branch stability and regime transitions.",
+              "whyIncluded": "V11 View C requires reliability and regime context.",
+              "dataSource": "winner_branch.score_breakdown",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "bar",
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 6,
+                "y": 4,
+                "width": 6,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.branch_stability.title",
+              "purposeKey": "agora.tradingRoom.widgets.branch_stability.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.branch_stability.whyIncluded",
+              "dataAvailability": "missing"
+            }
+          ],
+          "viewKind": "winner_branch_intelligence",
+          "titleKey": "agora.tradingRoom.views.winner_branch_intelligence.title",
+          "purposeKey": "agora.tradingRoom.views.winner_branch_intelligence.purpose",
+          "rationaleKey": "agora.tradingRoom.views.winner_branch_intelligence.rationale",
+          "warningCodes": [],
+          "widgetCount": 4,
+          "dataAvailability": "missing"
+        },
+        {
+          "id": "related_party_flow_migration",
+          "title": "Branch relationships and capital migration",
+          "purpose": "Handle sparse single-branch observations, migration, related-branch selling, and identity probability.",
+          "order": 4,
+          "layoutTemplate": "winner_branch_flow_migration_grid",
+          "thumbnailRef": "winner_branch/flow-migration",
+          "rationale": "Review related-party probability, branch clusters, capital migration, and counter-evidence together.",
+          "warnings": [
+            "Restricted relationship graph data is shown as evidence-strength context only."
+          ],
+          "widgets": [
+            {
+              "id": "migration_relationship_graph",
+              "widgetType": "insider_branch_probability_graph",
+              "title": "Relationship Probability Graph",
+              "purpose": "Show related-party and branch match probability with supporting and counter-evidence.",
+              "whyIncluded": "V11 View D requires relationship probability graph.",
+              "dataSource": "winner_branch.identity_probability",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 250,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "network",
+                "encodings": {
+                  "source": {
+                    "field": "source",
+                    "type": "nominal"
+                  },
+                  "target": {
+                    "field": "target",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "weight",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 0,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "restricted",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.migration_relationship_graph.title",
+              "purposeKey": "agora.tradingRoom.widgets.migration_relationship_graph.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.migration_relationship_graph.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "migration_branch_network",
+              "widgetType": "related_branch_network",
+              "title": "Branch Cluster Network",
+              "purpose": "Show same-broker, co-occurrence, same-symbol migration, and reverse flow.",
+              "whyIncluded": "V11 View D requires branch cluster network.",
+              "dataSource": "winner_branch.related_branch_flow",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 250,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "network",
+                "encodings": {
+                  "source": {
+                    "field": "source",
+                    "type": "nominal"
+                  },
+                  "target": {
+                    "field": "target",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "weight",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 6,
+                "y": 0,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "restricted",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.migration_branch_network.title",
+              "purposeKey": "agora.tradingRoom.widgets.migration_branch_network.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.migration_branch_network.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "migration_sankey",
+              "widgetType": "branch_migration_sankey",
+              "title": "Migration Alert Table",
+              "purpose": "Track branch-cluster capital migration and distribution alerts.",
+              "whyIncluded": "V11 View D requires migration alerts.",
+              "dataSource": "winner_branch.related_branch_flow",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 250,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "sankey",
+                "encodings": {
+                  "source": {
+                    "field": "source",
+                    "type": "nominal"
+                  },
+                  "target": {
+                    "field": "target",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "flow",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 4,
+                "width": 5,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "restricted",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.migration_sankey.title",
+              "purposeKey": "agora.tradingRoom.widgets.migration_sankey.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.migration_sankey.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "migration_unified_flow",
+              "widgetType": "branch_flow_price_overlay",
+              "title": "Unified Flow Timeline",
+              "purpose": "Compare single-branch net flow, cluster-adjusted net flow, price, and volume.",
+              "whyIncluded": "V11 View D requires unified flow timeline.",
+              "dataSource": "winner_branch.branch_flow_daily",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "line",
+                "encodings": {
+                  "x": {
+                    "field": "trade_date",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "cross_highlight"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 5,
+                "y": 4,
+                "width": 7,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.migration_unified_flow.title",
+              "purposeKey": "agora.tradingRoom.widgets.migration_unified_flow.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.migration_unified_flow.whyIncluded",
+              "dataAvailability": "missing"
+            }
+          ],
+          "viewKind": "related_party_flow_migration",
+          "titleKey": "agora.tradingRoom.views.related_party_flow_migration.title",
+          "purposeKey": "agora.tradingRoom.views.related_party_flow_migration.purpose",
+          "rationaleKey": "agora.tradingRoom.views.related_party_flow_migration.rationale",
+          "warningCodes": [
+            "restricted_relationship_context"
+          ],
+          "widgetCount": 4,
+          "dataAvailability": "missing"
+        },
+        {
+          "id": "event_lead",
+          "title": "Event lead",
+          "purpose": "Assess whether branch anomalies show pre-event information lead and credible evidence.",
+          "order": 5,
+          "layoutTemplate": "winner_branch_event_lead_grid",
+          "thumbnailRef": "winner_branch/event-lead",
+          "rationale": "Use information-lead proxies, statistical association, and evidence strength without alleging misconduct.",
+          "warnings": [
+            "Event lead views state statistical association only."
+          ],
+          "widgets": [
+            {
+              "id": "event_lead_distribution",
+              "widgetType": "event_lead_distribution",
+              "title": "Lead-Time Distribution",
+              "purpose": "Show the lead-time distribution from anomalous trading to events.",
+              "whyIncluded": "V11 View E requires lead-time distribution.",
+              "dataSource": "winner_branch.event_lead",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "bar",
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 0,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.event_lead_distribution.title",
+              "purposeKey": "agora.tradingRoom.widgets.event_lead_distribution.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.event_lead_distribution.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "event_lead_timeline",
+              "widgetType": "event_lead_timeline",
+              "title": "Upcoming / Historical Event Timeline",
+              "purpose": "Connect anomalous branch trading to events over the next three to six months.",
+              "whyIncluded": "V11 View E requires event timeline.",
+              "dataSource": "winner_branch.event_lead",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "timeline",
+                "encodings": {
+                  "time": {
+                    "field": "event_time",
+                    "type": "temporal"
+                  },
+                  "label": {
+                    "field": "event_label",
+                    "type": "nominal"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 6,
+                "y": 0,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.event_lead_timeline.title",
+              "purposeKey": "agora.tradingRoom.widgets.event_lead_timeline.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.event_lead_timeline.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "event_lead_confidence",
+              "widgetType": "confidence_decomposition",
+              "title": "Information Lead Confidence Summary",
+              "purpose": "Indicate information-lead proxies and evidence strength.",
+              "whyIncluded": "V11 View E requires confidence summary.",
+              "dataSource": "winner_branch.score_breakdown",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "gauge",
+                "encodings": {
+                  "label": {
+                    "field": "metric",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 4,
+                "width": 12,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.event_lead_confidence.title",
+              "purposeKey": "agora.tradingRoom.widgets.event_lead_confidence.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.event_lead_confidence.whyIncluded",
+              "dataAvailability": "missing"
+            }
+          ],
+          "viewKind": "event_lead",
+          "titleKey": "agora.tradingRoom.views.event_lead.title",
+          "purposeKey": "agora.tradingRoom.views.event_lead.purpose",
+          "rationaleKey": "agora.tradingRoom.views.event_lead.rationale",
+          "warningCodes": [
+            "statistical_association_only"
+          ],
+          "widgetCount": 3,
+          "dataAvailability": "missing"
+        },
+        {
+          "id": "positions_exit",
+          "title": "Positions, adds, reductions, and exits",
+          "purpose": "Present current positions alongside upcoming exit and adjustment trades.",
+          "order": 6,
+          "layoutTemplate": "winner_branch_positions_exit_grid",
+          "thumbnailRef": "winner_branch/positions-exit",
+          "rationale": "Present positions, action queues, thesis health, exposure, and invalidation conditions together.",
+          "warnings": [
+            "Position data is scoped to the current trader and remains decision-support only."
+          ],
+          "widgets": [
+            {
+              "id": "positions_current_table",
+              "widgetType": "position_action_queue",
+              "title": "Current Positions Table",
+              "purpose": "Show positions, cost, PnL, entry/current score, thesis health, and next action.",
+              "whyIncluded": "V11 View F requires current positions and next action context.",
+              "dataSource": "agora.positions.summary",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_position"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "create_journal_note"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 0,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "broker_sensitive",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.positions_current_table.title",
+              "purposeKey": "agora.tradingRoom.widgets.positions_current_table.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.positions_current_table.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "positions_action_queue",
+              "widgetType": "signal_decision_queue",
+              "title": "Add / Reduce / Exit Queue",
+              "purpose": "List recommended actions, triggers, adjustment size, deadlines, and confidence.",
+              "whyIncluded": "V11 View F requires add/reduce/exit queue.",
+              "dataSource": "agora.trading.events",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_strategy"
+                },
+                {
+                  "kind": "open_position"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_more_research"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 6,
+                "y": 0,
+                "width": 6,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.positions_action_queue.title",
+              "purposeKey": "agora.tradingRoom.widgets.positions_action_queue.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.positions_action_queue.whyIncluded",
+              "dataAvailability": "partial"
+            },
+            {
+              "id": "positions_pyramid_plan",
+              "widgetType": "position_pyramid_plan",
+              "title": "Portfolio Exposure & Correlation",
+              "purpose": "Present position exposure, cluster concentration, and correlation risk.",
+              "whyIncluded": "V11 View F requires portfolio exposure and risk context.",
+              "dataSource": "agora.strategy.summary",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_strategy"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 4,
+                "width": 6,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.positions_pyramid_plan.title",
+              "purposeKey": "agora.tradingRoom.widgets.positions_pyramid_plan.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.positions_pyramid_plan.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "positions_shadow_comparison",
+              "widgetType": "shadow_scoreboard",
+              "title": "Shadow Alternative Comparison",
+              "purpose": "Compare the primary version with its Shadow alternative.",
+              "whyIncluded": "V11 View F requires Shadow alternative comparison.",
+              "dataSource": "agora.shadow.outcomes",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "bar",
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_shadow_record"
+                },
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 6,
+                "y": 4,
+                "width": 6,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.positions_shadow_comparison.title",
+              "purposeKey": "agora.tradingRoom.widgets.positions_shadow_comparison.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.positions_shadow_comparison.whyIncluded",
+              "dataAvailability": "missing"
+            }
+          ],
+          "viewKind": "positions_exit",
+          "titleKey": "agora.tradingRoom.views.positions_exit.title",
+          "purposeKey": "agora.tradingRoom.views.positions_exit.purpose",
+          "rationaleKey": "agora.tradingRoom.views.positions_exit.rationale",
+          "warningCodes": [
+            "trader_scoped_decision_support"
+          ],
+          "widgetCount": 4,
+          "dataAvailability": "partial"
+        },
+        {
+          "id": "evidence_monitoring",
+          "title": "Evidence and monitoring rules",
+          "purpose": "Explain the strategy rules behind the workspace and its alerts.",
+          "order": 7,
+          "layoutTemplate": "winner_branch_evidence_monitoring_grid",
+          "thumbnailRef": "winner_branch/evidence-monitoring",
+          "rationale": "Retain the strategy-version summary, monitoring rules, data freshness, evidence, and recent rule changes.",
+          "warnings": [],
+          "widgets": [
+            {
+              "id": "evidence_trace",
+              "widgetType": "evidence_trace",
+              "title": "Evidence References",
+              "purpose": "Show strategy rules, research evidence, and data cutoff.",
+              "whyIncluded": "V11 View G requires evidence references.",
+              "dataSource": "agora.research.evidence_refs",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 0,
+                "width": 7,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.evidence_trace.title",
+              "purposeKey": "agora.tradingRoom.widgets.evidence_trace.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.evidence_trace.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "evidence_monitoring_rules",
+              "widgetType": "confidence_decomposition",
+              "title": "Active Monitoring Rules",
+              "purpose": "Present active monitoring thresholds and data freshness.",
+              "whyIncluded": "V11 View G requires active monitoring rules and data freshness.",
+              "dataSource": "winner_branch.score_breakdown",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "bar",
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 7,
+                "y": 0,
+                "width": 5,
+                "height": 4,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.evidence_monitoring_rules.title",
+              "purposeKey": "agora.tradingRoom.widgets.evidence_monitoring_rules.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.evidence_monitoring_rules.whyIncluded",
+              "dataAvailability": "missing"
+            },
+            {
+              "id": "evidence_recent_rule_changes",
+              "widgetType": "evidence_trace",
+              "title": "Recent Rule Changes",
+              "purpose": "Show recent rule changes and their reasons.",
+              "whyIncluded": "V11 View G requires dashboard change evidence context.",
+              "dataSource": "agora.research.evidence_refs",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "sort": {},
+                "limit": 500,
+                "window": "20d"
+              },
+              "chartSpec": {
+                "spec_version": "1.0",
+                "kind": "table",
+                "encodings": {},
+                "transforms": [],
+                "tooltip_fields": [],
+                "thresholds": [],
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "options": {}
+              },
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "placement": {
+                "x": 0,
+                "y": 4,
+                "width": 12,
+                "height": 3,
+                "minWidth": 3,
+                "minHeight": 2,
+                "maxWidth": 12,
+                "maxHeight": 8
+              },
+              "minSize": {
+                "width": 3,
+                "height": 2
+              },
+              "maxSize": {
+                "width": 12,
+                "height": 8
+              },
+              "sensitivity": "user_private",
+              "visible": true,
+              "titleKey": "agora.tradingRoom.widgets.evidence_recent_rule_changes.title",
+              "purposeKey": "agora.tradingRoom.widgets.evidence_recent_rule_changes.purpose",
+              "whyIncludedKey": "agora.tradingRoom.widgets.evidence_recent_rule_changes.whyIncluded",
+              "dataAvailability": "missing"
+            }
+          ],
+          "viewKind": "evidence_monitoring",
+          "titleKey": "agora.tradingRoom.views.evidence_monitoring.title",
+          "purposeKey": "agora.tradingRoom.views.evidence_monitoring.purpose",
+          "rationaleKey": "agora.tradingRoom.views.evidence_monitoring.rationale",
+          "warningCodes": [],
+          "widgetCount": 3,
+          "dataAvailability": "missing"
+        }
+      ],
+      "rationaleKey": "agora.tradingRoom.proposal.rationale",
+      "rationale": "Generated from the V11 Winner Branch Trading Room contract: seven strategy-specific views covering overview, entry, branch intelligence, migration, event lead, positions, and evidence.",
+      "dataAvailability": {
+        "status": "partial",
+        "sources": [
+          {
+            "dataSource": "agora.candidate.members",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source agora.candidate.members is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "winner_branch.score_breakdown",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source winner_branch.score_breakdown is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "agora.trading.events",
+            "status": "partial",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "scoped TradingRoomStore decision-event query; rowCount=0"
+          },
+          {
+            "dataSource": "winner_branch.branch_flow_daily",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source winner_branch.branch_flow_daily is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "winner_branch.branch_profitability",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source winner_branch.branch_profitability is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "winner_branch.identity_probability",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source winner_branch.identity_probability is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "winner_branch.related_branch_flow",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source winner_branch.related_branch_flow is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "winner_branch.event_lead",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source winner_branch.event_lead is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "agora.positions.summary",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source agora.positions.summary is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "agora.strategy.summary",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "workshop store not wired in current BFF deployment; readiness cannot be verified; rowCount=0"
+          },
+          {
+            "dataSource": "agora.shadow.outcomes",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "source agora.shadow.outcomes is not wired in current BFF deployment; rowCount=0"
+          },
+          {
+            "dataSource": "agora.research.evidence_refs",
+            "status": "missing",
+            "reasonCode": "strategy_projection_freshness",
+            "reason": "workshop store not wired in current BFF deployment; evidence refs cannot be verified; rowCount=0"
+          }
+        ]
+      },
+      "warningCodes": [
+        "decision_support_only",
+        "statistical_association_only"
+      ],
+      "warnings": [
+        "Workspace is decision-support only; it cannot route orders, bind capital, or mutate runtime bindings.",
+        "Relationship, migration, and event-lead widgets represent evidence strength and statistical association only."
+      ],
+      "personalizationApplied": {
+        "status": "not_applied",
+        "items": []
+      }
+    },
+    "meta": {
+      "snapshot_at": "2026-06-22T10:00:00Z",
+      "capability": "agora.trading.v1",
+      "etag": "\"tr-proposal:trp_20d2db674884:cfc2c2ba\"",
+      "strategy_id": "clock-check",
+      "generator": {
+        "skill": "agora-trading-room-workspace",
+        "status": "completed",
+        "sourceKind": "strategy_lens",
+        "strategyLens": "winner_branch",
+        "templateRef": null,
+        "registryVersion": "widget_registry.v2",
+        "registryChecksum": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+        "evidenceRefs": [],
+        "dataFreshness": {
+          "agora.trading.events": {
+            "wired": true,
+            "rowCount": 0,
+            "reason": "scoped TradingRoomStore decision-event query"
+          },
+          "agora.strategy.summary": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "workshop store not wired in current BFF deployment; readiness cannot be verified"
+          },
+          "agora.research.evidence_refs": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "workshop store not wired in current BFF deployment; evidence refs cannot be verified"
+          },
+          "winner_branch.score_breakdown": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source winner_branch.score_breakdown is not wired in current BFF deployment"
+          },
+          "industry.supply_chain": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source industry.supply_chain is not wired in current BFF deployment"
+          },
+          "market.relative_returns": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source market.relative_returns is not wired in current BFF deployment"
+          },
+          "market.news_catalysts": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source market.news_catalysts is not wired in current BFF deployment"
+          },
+          "agora.shadow.outcomes": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source agora.shadow.outcomes is not wired in current BFF deployment"
+          },
+          "agora.interventions.history": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source agora.interventions.history is not wired in current BFF deployment"
+          },
+          "agora.positions.summary": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source agora.positions.summary is not wired in current BFF deployment"
+          },
+          "options.vol_surface": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source options.vol_surface is not wired in current BFF deployment"
+          },
+          "market.liquidity": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source market.liquidity is not wired in current BFF deployment"
+          },
+          "winner_branch.event_lead": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source winner_branch.event_lead is not wired in current BFF deployment"
+          },
+          "agora.candidate.score_components": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source agora.candidate.score_components is not wired in current BFF deployment"
+          },
+          "winner_branch.branch_flow_daily": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source winner_branch.branch_flow_daily is not wired in current BFF deployment"
+          },
+          "execution.slippage_capacity": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source execution.slippage_capacity is not wired in current BFF deployment"
+          },
+          "winner_branch.branch_profitability": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source winner_branch.branch_profitability is not wired in current BFF deployment"
+          },
+          "winner_branch.identity_probability": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source winner_branch.identity_probability is not wired in current BFF deployment"
+          },
+          "stats.cointegration": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source stats.cointegration is not wired in current BFF deployment"
+          },
+          "agora.candidate.members": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source agora.candidate.members is not wired in current BFF deployment"
+          },
+          "stats.regime": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source stats.regime is not wired in current BFF deployment"
+          },
+          "agora.research.run_summary": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source agora.research.run_summary is not wired in current BFF deployment"
+          },
+          "market.corporate_events": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source market.corporate_events is not wired in current BFF deployment"
+          },
+          "market.ohlcv": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source market.ohlcv is not wired in current BFF deployment"
+          },
+          "agora.strategy.completeness": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source agora.strategy.completeness is not wired in current BFF deployment"
+          },
+          "winner_branch.related_branch_flow": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source winner_branch.related_branch_flow is not wired in current BFF deployment"
+          },
+          "options.greeks": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source options.greeks is not wired in current BFF deployment"
+          },
+          "industry.peer_metrics": {
+            "wired": false,
+            "rowCount": 0,
+            "reason": "source industry.peer_metrics is not wired in current BFF deployment"
+          }
+        },
+        "supportedFallbacks": [],
+        "componentTaskRequests": [],
+        "resolutionStates": [],
+        "validationWarnings": [],
+        "blockingReasons": [],
+        "trigger": "strategy_version_selected",
+        "proposer": "trading_servant",
+        "changeSummary": "v1 - trading servant initial workspace proposal (V4)",
+        "habitRefs": [],
+        "createdAt": "2026-06-22T10:00:00Z",
+        "acceptanceMode": "create",
+        "baseWorkspaceId": null,
+        "baseWorkspaceEtag": "\"tr-workspace:none\"",
+        "baseDashboardVersion": 0
+      }
+    }
+  },
+  "replay_body": {
+    "data": {
+      "dataAvailability": {
+        "sources": [
+          {
+            "dataSource": "agora.candidate.members",
+            "reason": "source agora.candidate.members is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "winner_branch.score_breakdown",
+            "reason": "source winner_branch.score_breakdown is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "agora.trading.events",
+            "reason": "scoped TradingRoomStore decision-event query; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "partial"
+          },
+          {
+            "dataSource": "winner_branch.branch_flow_daily",
+            "reason": "source winner_branch.branch_flow_daily is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "winner_branch.branch_profitability",
+            "reason": "source winner_branch.branch_profitability is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "winner_branch.identity_probability",
+            "reason": "source winner_branch.identity_probability is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "winner_branch.related_branch_flow",
+            "reason": "source winner_branch.related_branch_flow is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "winner_branch.event_lead",
+            "reason": "source winner_branch.event_lead is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "agora.positions.summary",
+            "reason": "source agora.positions.summary is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "agora.strategy.summary",
+            "reason": "workshop store not wired in current BFF deployment; readiness cannot be verified; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "agora.shadow.outcomes",
+            "reason": "source agora.shadow.outcomes is not wired in current BFF deployment; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          },
+          {
+            "dataSource": "agora.research.evidence_refs",
+            "reason": "workshop store not wired in current BFF deployment; evidence refs cannot be verified; rowCount=0",
+            "reasonCode": "strategy_projection_freshness",
+            "status": "missing"
+          }
+        ],
+        "status": "partial"
+      },
+      "generatedAt": "2026-06-22T10:00:00Z",
+      "personalizationApplied": {
+        "items": [],
+        "status": "not_applied"
+      },
+      "proposalId": "trp_20d2db674884",
+      "rationale": "Generated from the V11 Winner Branch Trading Room contract: seven strategy-specific views covering overview, entry, branch intelligence, migration, event lead, positions, and evidence.",
+      "rationaleKey": "agora.tradingRoom.proposal.rationale",
+      "status": "preview",
+      "strategyId": "clock-check",
+      "strategyVersion": "V4",
+      "views": [
+        {
+          "dataAvailability": "partial",
+          "id": "strategy_overview",
+          "layoutTemplate": "winner_branch_overview_grid",
+          "order": 1,
+          "purpose": "Understand today's strategy state within ten seconds.",
+          "purposeKey": "agora.tradingRoom.views.strategy_overview.purpose",
+          "rationale": "Summarize candidates, strategy health, decision queues, events, and capital-migration alerts.",
+          "rationaleKey": "agora.tradingRoom.views.strategy_overview.rationale",
+          "thumbnailRef": "winner_branch/overview",
+          "title": "Strategy overview",
+          "titleKey": "agora.tradingRoom.views.strategy_overview.title",
+          "viewKind": "strategy_overview",
+          "warningCodes": [
+            "inferred_confidence"
+          ],
+          "warnings": [
+            "Some branch relationships and migration data use inferred confidence."
+          ],
+          "widgetCount": 4,
+          "widgets": [
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "source": {
+                    "field": "source",
+                    "type": "nominal"
+                  },
+                  "target": {
+                    "field": "target",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "flow",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "sankey",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "agora.candidate.members",
+              "id": "overview_candidate_funnel",
+              "interactions": [
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 4,
+                "x": 0,
+                "y": 0
+              },
+              "purpose": "Track new, pending, monitored, Shadow, positioned, and removed candidates.",
+              "purposeKey": "agora.tradingRoom.widgets.overview_candidate_funnel.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 250,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Candidate Funnel",
+              "titleKey": "agora.tradingRoom.widgets.overview_candidate_funnel.title",
+              "visible": true,
+              "whyIncluded": "V11 View A requires a candidate funnel for day-level status.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.overview_candidate_funnel.whyIncluded",
+              "widgetType": "candidate_funnel"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "label": {
+                    "field": "metric",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "gauge",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.score_breakdown",
+              "id": "overview_strategy_health",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 4,
+                "x": 4,
+                "y": 0
+              },
+              "purpose": "Show OOS stability, regime, data status, and today's risk.",
+              "purposeKey": "agora.tradingRoom.widgets.overview_strategy_health.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Strategy Health",
+              "titleKey": "agora.tradingRoom.widgets.overview_strategy_health.title",
+              "visible": true,
+              "whyIncluded": "V11 requires a strategy health widget in the overview.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.overview_strategy_health.whyIncluded",
+              "widgetType": "confidence_decomposition"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "agora.candidate.members",
+              "id": "overview_candidate_ranking",
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "add_to_monitoring"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 0,
+                "y": 3
+              },
+              "purpose": "Rank candidates by Winner Branch Score, confidence, EV, and liquidity.",
+              "purposeKey": "agora.tradingRoom.widgets.overview_candidate_ranking.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Top Candidate Ranking",
+              "titleKey": "agora.tradingRoom.widgets.overview_candidate_ranking.title",
+              "visible": true,
+              "whyIncluded": "V11 View A requires top candidate and EV context.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.overview_candidate_ranking.whyIncluded",
+              "widgetType": "candidate_ranking_table"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "partial",
+              "dataSource": "agora.trading.events",
+              "id": "overview_decision_queue",
+              "interactions": [
+                {
+                  "kind": "open_strategy"
+                },
+                {
+                  "kind": "open_position"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_more_research"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 6,
+                "y": 3
+              },
+              "purpose": "List entry, add, reduce, exit, and insufficient-data decisions.",
+              "purposeKey": "agora.tradingRoom.widgets.overview_decision_queue.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Decision Queue",
+              "titleKey": "agora.tradingRoom.widgets.overview_decision_queue.title",
+              "visible": true,
+              "whyIncluded": "V11 View A requires the pending decision queue.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.overview_decision_queue.whyIncluded",
+              "widgetType": "signal_decision_queue"
+            }
+          ]
+        },
+        {
+          "dataAvailability": "missing",
+          "id": "candidates_entry",
+          "layoutTemplate": "winner_branch_candidate_entry_grid",
+          "order": 2,
+          "purpose": "Handle unpositioned candidates, approaching signals, and pending decisions.",
+          "purposeKey": "agora.tradingRoom.views.candidates_entry.purpose",
+          "rationale": "Place candidate ranking, entry readiness, probability/EV, and signal timelines on one page.",
+          "rationaleKey": "agora.tradingRoom.views.candidates_entry.rationale",
+          "thumbnailRef": "winner_branch/candidates-entry",
+          "title": "Candidates and entry",
+          "titleKey": "agora.tradingRoom.views.candidates_entry.title",
+          "viewKind": "candidates_entry",
+          "warningCodes": [],
+          "warnings": [],
+          "widgetCount": 3,
+          "widgets": [
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "agora.candidate.members",
+              "id": "entry_candidate_table",
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "add_to_monitoring"
+                },
+                {
+                  "kind": "park_candidate"
+                },
+                {
+                  "kind": "request_more_research"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 7,
+                "x": 0,
+                "y": 0
+              },
+              "purpose": "Show candidate rank, score, confidence, after-cost EV, and entry readiness.",
+              "purposeKey": "agora.tradingRoom.widgets.entry_candidate_table.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Candidate Ranking Table",
+              "titleKey": "agora.tradingRoom.widgets.entry_candidate_table.title",
+              "visible": true,
+              "whyIncluded": "V11 View B requires the primary candidate table.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.entry_candidate_table.whyIncluded",
+              "widgetType": "candidate_ranking_table"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "color": {
+                    "field": "confidence",
+                    "type": "quantitative"
+                  },
+                  "size": {
+                    "field": "liquidity",
+                    "type": "quantitative"
+                  },
+                  "x": {
+                    "field": "probability",
+                    "type": "quantitative"
+                  },
+                  "y": {
+                    "field": "expected_value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "scatter",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.score_breakdown",
+              "id": "entry_probability_ev",
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 5,
+                "x": 7,
+                "y": 0
+              },
+              "purpose": "Compare 20-day upside probability, after-cost EV, liquidity, and confidence.",
+              "purposeKey": "agora.tradingRoom.widgets.entry_probability_ev.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Probability / EV Scatter",
+              "titleKey": "agora.tradingRoom.widgets.entry_probability_ev.title",
+              "visible": true,
+              "whyIncluded": "V11 View B requires a probability x EV view.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.entry_probability_ev.whyIncluded",
+              "widgetType": "expected_value_distribution"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "x": {
+                    "field": "trade_date",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "line",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.branch_flow_daily",
+              "id": "entry_signal_timeline",
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "cross_highlight"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 12,
+                "x": 0,
+                "y": 4
+              },
+              "purpose": "Present candidate signals, branch changes, price, and event changes.",
+              "purposeKey": "agora.tradingRoom.widgets.entry_signal_timeline.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Candidate Signal Timeline",
+              "titleKey": "agora.tradingRoom.widgets.entry_signal_timeline.title",
+              "visible": true,
+              "whyIncluded": "V11 View B requires a candidate signal timeline.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.entry_signal_timeline.whyIncluded",
+              "widgetType": "branch_flow_price_overlay"
+            }
+          ]
+        },
+        {
+          "dataAvailability": "missing",
+          "id": "winner_branch_intelligence",
+          "layoutTemplate": "winner_branch_intelligence_grid",
+          "order": 3,
+          "purpose": "Understand which branches are trustworthy, why, and when they fail.",
+          "purposeKey": "agora.tradingRoom.views.winner_branch_intelligence.purpose",
+          "rationale": "Expand branch rankings, score decomposition, historical horizons, and calibration reliability.",
+          "rationaleKey": "agora.tradingRoom.views.winner_branch_intelligence.rationale",
+          "thumbnailRef": "winner_branch/intelligence",
+          "title": "Winner branch intelligence",
+          "titleKey": "agora.tradingRoom.views.winner_branch_intelligence.title",
+          "viewKind": "winner_branch_intelligence",
+          "warningCodes": [],
+          "warnings": [],
+          "widgetCount": 4,
+          "widgets": [
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.branch_profitability",
+              "id": "branch_leaderboard",
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 0,
+                "y": 0
+              },
+              "purpose": "Rank winner branches and show recent availability.",
+              "purposeKey": "agora.tradingRoom.widgets.branch_leaderboard.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Winner Branch Leaderboard",
+              "titleKey": "agora.tradingRoom.widgets.branch_leaderboard.title",
+              "visible": true,
+              "whyIncluded": "V11 View C requires a winner branch leaderboard.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.branch_leaderboard.whyIncluded",
+              "widgetType": "winner_branch_scoreboard"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "bar",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.score_breakdown",
+              "id": "branch_score_breakdown",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 6,
+                "y": 0
+              },
+              "purpose": "Break down profitability, consistency, timing, event lead, relationship alignment, and penalties.",
+              "purposeKey": "agora.tradingRoom.widgets.branch_score_breakdown.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Score Component Breakdown",
+              "titleKey": "agora.tradingRoom.widgets.branch_score_breakdown.title",
+              "visible": true,
+              "whyIncluded": "V11 View C requires the Score Breakdown widget.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.branch_score_breakdown.whyIncluded",
+              "widgetType": "winner_branch_score_breakdown"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.branch_profitability",
+              "id": "branch_profitability_horizon",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 0,
+                "y": 4
+              },
+              "purpose": "Compare historical outcomes over 5, 20, 60, and 120 days.",
+              "purposeKey": "agora.tradingRoom.widgets.branch_profitability_horizon.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Historical Outcome by Horizon",
+              "titleKey": "agora.tradingRoom.widgets.branch_profitability_horizon.title",
+              "visible": true,
+              "whyIncluded": "V11 View C requires horizon comparison.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.branch_profitability_horizon.whyIncluded",
+              "widgetType": "branch_profitability_table"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "bar",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.score_breakdown",
+              "id": "branch_stability",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 6,
+                "y": 4
+              },
+              "purpose": "Observe branch stability and regime transitions.",
+              "purposeKey": "agora.tradingRoom.widgets.branch_stability.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Branch Stability / Regime View",
+              "titleKey": "agora.tradingRoom.widgets.branch_stability.title",
+              "visible": true,
+              "whyIncluded": "V11 View C requires reliability and regime context.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.branch_stability.whyIncluded",
+              "widgetType": "confidence_decomposition"
+            }
+          ]
+        },
+        {
+          "dataAvailability": "missing",
+          "id": "related_party_flow_migration",
+          "layoutTemplate": "winner_branch_flow_migration_grid",
+          "order": 4,
+          "purpose": "Handle sparse single-branch observations, migration, related-branch selling, and identity probability.",
+          "purposeKey": "agora.tradingRoom.views.related_party_flow_migration.purpose",
+          "rationale": "Review related-party probability, branch clusters, capital migration, and counter-evidence together.",
+          "rationaleKey": "agora.tradingRoom.views.related_party_flow_migration.rationale",
+          "thumbnailRef": "winner_branch/flow-migration",
+          "title": "Branch relationships and capital migration",
+          "titleKey": "agora.tradingRoom.views.related_party_flow_migration.title",
+          "viewKind": "related_party_flow_migration",
+          "warningCodes": [
+            "restricted_relationship_context"
+          ],
+          "warnings": [
+            "Restricted relationship graph data is shown as evidence-strength context only."
+          ],
+          "widgetCount": 4,
+          "widgets": [
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "source": {
+                    "field": "source",
+                    "type": "nominal"
+                  },
+                  "target": {
+                    "field": "target",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "weight",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "network",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.identity_probability",
+              "id": "migration_relationship_graph",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 0,
+                "y": 0
+              },
+              "purpose": "Show related-party and branch match probability with supporting and counter-evidence.",
+              "purposeKey": "agora.tradingRoom.widgets.migration_relationship_graph.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 250,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "restricted",
+              "title": "Relationship Probability Graph",
+              "titleKey": "agora.tradingRoom.widgets.migration_relationship_graph.title",
+              "visible": true,
+              "whyIncluded": "V11 View D requires relationship probability graph.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.migration_relationship_graph.whyIncluded",
+              "widgetType": "insider_branch_probability_graph"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "source": {
+                    "field": "source",
+                    "type": "nominal"
+                  },
+                  "target": {
+                    "field": "target",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "weight",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "network",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.related_branch_flow",
+              "id": "migration_branch_network",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 6,
+                "y": 0
+              },
+              "purpose": "Show same-broker, co-occurrence, same-symbol migration, and reverse flow.",
+              "purposeKey": "agora.tradingRoom.widgets.migration_branch_network.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 250,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "restricted",
+              "title": "Branch Cluster Network",
+              "titleKey": "agora.tradingRoom.widgets.migration_branch_network.title",
+              "visible": true,
+              "whyIncluded": "V11 View D requires branch cluster network.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.migration_branch_network.whyIncluded",
+              "widgetType": "related_branch_network"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "source": {
+                    "field": "source",
+                    "type": "nominal"
+                  },
+                  "target": {
+                    "field": "target",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "flow",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "sankey",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.related_branch_flow",
+              "id": "migration_sankey",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 5,
+                "x": 0,
+                "y": 4
+              },
+              "purpose": "Track branch-cluster capital migration and distribution alerts.",
+              "purposeKey": "agora.tradingRoom.widgets.migration_sankey.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 250,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "restricted",
+              "title": "Migration Alert Table",
+              "titleKey": "agora.tradingRoom.widgets.migration_sankey.title",
+              "visible": true,
+              "whyIncluded": "V11 View D requires migration alerts.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.migration_sankey.whyIncluded",
+              "widgetType": "branch_migration_sankey"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "x": {
+                    "field": "trade_date",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "line",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.branch_flow_daily",
+              "id": "migration_unified_flow",
+              "interactions": [
+                {
+                  "kind": "open_candidate"
+                },
+                {
+                  "kind": "cross_highlight"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 7,
+                "x": 5,
+                "y": 4
+              },
+              "purpose": "Compare single-branch net flow, cluster-adjusted net flow, price, and volume.",
+              "purposeKey": "agora.tradingRoom.widgets.migration_unified_flow.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Unified Flow Timeline",
+              "titleKey": "agora.tradingRoom.widgets.migration_unified_flow.title",
+              "visible": true,
+              "whyIncluded": "V11 View D requires unified flow timeline.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.migration_unified_flow.whyIncluded",
+              "widgetType": "branch_flow_price_overlay"
+            }
+          ]
+        },
+        {
+          "dataAvailability": "missing",
+          "id": "event_lead",
+          "layoutTemplate": "winner_branch_event_lead_grid",
+          "order": 5,
+          "purpose": "Assess whether branch anomalies show pre-event information lead and credible evidence.",
+          "purposeKey": "agora.tradingRoom.views.event_lead.purpose",
+          "rationale": "Use information-lead proxies, statistical association, and evidence strength without alleging misconduct.",
+          "rationaleKey": "agora.tradingRoom.views.event_lead.rationale",
+          "thumbnailRef": "winner_branch/event-lead",
+          "title": "Event lead",
+          "titleKey": "agora.tradingRoom.views.event_lead.title",
+          "viewKind": "event_lead",
+          "warningCodes": [
+            "statistical_association_only"
+          ],
+          "warnings": [
+            "Event lead views state statistical association only."
+          ],
+          "widgetCount": 3,
+          "widgets": [
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "bar",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.event_lead",
+              "id": "event_lead_distribution",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 0,
+                "y": 0
+              },
+              "purpose": "Show the lead-time distribution from anomalous trading to events.",
+              "purposeKey": "agora.tradingRoom.widgets.event_lead_distribution.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Lead-Time Distribution",
+              "titleKey": "agora.tradingRoom.widgets.event_lead_distribution.title",
+              "visible": true,
+              "whyIncluded": "V11 View E requires lead-time distribution.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.event_lead_distribution.whyIncluded",
+              "widgetType": "event_lead_distribution"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "label": {
+                    "field": "event_label",
+                    "type": "nominal"
+                  },
+                  "time": {
+                    "field": "event_time",
+                    "type": "temporal"
+                  }
+                },
+                "kind": "timeline",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.event_lead",
+              "id": "event_lead_timeline",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "filter_workspace"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 6,
+                "y": 0
+              },
+              "purpose": "Connect anomalous branch trading to events over the next three to six months.",
+              "purposeKey": "agora.tradingRoom.widgets.event_lead_timeline.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Upcoming / Historical Event Timeline",
+              "titleKey": "agora.tradingRoom.widgets.event_lead_timeline.title",
+              "visible": true,
+              "whyIncluded": "V11 View E requires event timeline.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.event_lead_timeline.whyIncluded",
+              "widgetType": "event_lead_timeline"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "label": {
+                    "field": "metric",
+                    "type": "nominal"
+                  },
+                  "value": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "gauge",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.score_breakdown",
+              "id": "event_lead_confidence",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 12,
+                "x": 0,
+                "y": 4
+              },
+              "purpose": "Indicate information-lead proxies and evidence strength.",
+              "purposeKey": "agora.tradingRoom.widgets.event_lead_confidence.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Information Lead Confidence Summary",
+              "titleKey": "agora.tradingRoom.widgets.event_lead_confidence.title",
+              "visible": true,
+              "whyIncluded": "V11 View E requires confidence summary.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.event_lead_confidence.whyIncluded",
+              "widgetType": "confidence_decomposition"
+            }
+          ]
+        },
+        {
+          "dataAvailability": "partial",
+          "id": "positions_exit",
+          "layoutTemplate": "winner_branch_positions_exit_grid",
+          "order": 6,
+          "purpose": "Present current positions alongside upcoming exit and adjustment trades.",
+          "purposeKey": "agora.tradingRoom.views.positions_exit.purpose",
+          "rationale": "Present positions, action queues, thesis health, exposure, and invalidation conditions together.",
+          "rationaleKey": "agora.tradingRoom.views.positions_exit.rationale",
+          "thumbnailRef": "winner_branch/positions-exit",
+          "title": "Positions, adds, reductions, and exits",
+          "titleKey": "agora.tradingRoom.views.positions_exit.title",
+          "viewKind": "positions_exit",
+          "warningCodes": [
+            "trader_scoped_decision_support"
+          ],
+          "warnings": [
+            "Position data is scoped to the current trader and remains decision-support only."
+          ],
+          "widgetCount": 4,
+          "widgets": [
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "agora.positions.summary",
+              "id": "positions_current_table",
+              "interactions": [
+                {
+                  "kind": "open_position"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "create_journal_note"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 0,
+                "y": 0
+              },
+              "purpose": "Show positions, cost, PnL, entry/current score, thesis health, and next action.",
+              "purposeKey": "agora.tradingRoom.widgets.positions_current_table.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "broker_sensitive",
+              "title": "Current Positions Table",
+              "titleKey": "agora.tradingRoom.widgets.positions_current_table.title",
+              "visible": true,
+              "whyIncluded": "V11 View F requires current positions and next action context.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.positions_current_table.whyIncluded",
+              "widgetType": "position_action_queue"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "partial",
+              "dataSource": "agora.trading.events",
+              "id": "positions_action_queue",
+              "interactions": [
+                {
+                  "kind": "open_strategy"
+                },
+                {
+                  "kind": "open_position"
+                },
+                {
+                  "kind": "send_to_shadow"
+                },
+                {
+                  "kind": "request_more_research"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 6,
+                "y": 0
+              },
+              "purpose": "List recommended actions, triggers, adjustment size, deadlines, and confidence.",
+              "purposeKey": "agora.tradingRoom.widgets.positions_action_queue.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Add / Reduce / Exit Queue",
+              "titleKey": "agora.tradingRoom.widgets.positions_action_queue.title",
+              "visible": true,
+              "whyIncluded": "V11 View F requires add/reduce/exit queue.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.positions_action_queue.whyIncluded",
+              "widgetType": "signal_decision_queue"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "agora.strategy.summary",
+              "id": "positions_pyramid_plan",
+              "interactions": [
+                {
+                  "kind": "open_strategy"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 0,
+                "y": 4
+              },
+              "purpose": "Present position exposure, cluster concentration, and correlation risk.",
+              "purposeKey": "agora.tradingRoom.widgets.positions_pyramid_plan.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Portfolio Exposure & Correlation",
+              "titleKey": "agora.tradingRoom.widgets.positions_pyramid_plan.title",
+              "visible": true,
+              "whyIncluded": "V11 View F requires portfolio exposure and risk context.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.positions_pyramid_plan.whyIncluded",
+              "widgetType": "position_pyramid_plan"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "bar",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "agora.shadow.outcomes",
+              "id": "positions_shadow_comparison",
+              "interactions": [
+                {
+                  "kind": "open_shadow_record"
+                },
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 6,
+                "x": 6,
+                "y": 4
+              },
+              "purpose": "Compare the primary version with its Shadow alternative.",
+              "purposeKey": "agora.tradingRoom.widgets.positions_shadow_comparison.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Shadow Alternative Comparison",
+              "titleKey": "agora.tradingRoom.widgets.positions_shadow_comparison.title",
+              "visible": true,
+              "whyIncluded": "V11 View F requires Shadow alternative comparison.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.positions_shadow_comparison.whyIncluded",
+              "widgetType": "shadow_scoreboard"
+            }
+          ]
+        },
+        {
+          "dataAvailability": "missing",
+          "id": "evidence_monitoring",
+          "layoutTemplate": "winner_branch_evidence_monitoring_grid",
+          "order": 7,
+          "purpose": "Explain the strategy rules behind the workspace and its alerts.",
+          "purposeKey": "agora.tradingRoom.views.evidence_monitoring.purpose",
+          "rationale": "Retain the strategy-version summary, monitoring rules, data freshness, evidence, and recent rule changes.",
+          "rationaleKey": "agora.tradingRoom.views.evidence_monitoring.rationale",
+          "thumbnailRef": "winner_branch/evidence-monitoring",
+          "title": "Evidence and monitoring rules",
+          "titleKey": "agora.tradingRoom.views.evidence_monitoring.title",
+          "viewKind": "evidence_monitoring",
+          "warningCodes": [],
+          "warnings": [],
+          "widgetCount": 3,
+          "widgets": [
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "agora.research.evidence_refs",
+              "id": "evidence_trace",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 7,
+                "x": 0,
+                "y": 0
+              },
+              "purpose": "Show strategy rules, research evidence, and data cutoff.",
+              "purposeKey": "agora.tradingRoom.widgets.evidence_trace.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Evidence References",
+              "titleKey": "agora.tradingRoom.widgets.evidence_trace.title",
+              "visible": true,
+              "whyIncluded": "V11 View G requires evidence references.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.evidence_trace.whyIncluded",
+              "widgetType": "evidence_trace"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {
+                  "x": {
+                    "field": "label",
+                    "type": "nominal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                },
+                "kind": "bar",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "winner_branch.score_breakdown",
+              "id": "evidence_monitoring_rules",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 4,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 5,
+                "x": 7,
+                "y": 0
+              },
+              "purpose": "Present active monitoring thresholds and data freshness.",
+              "purposeKey": "agora.tradingRoom.widgets.evidence_monitoring_rules.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Active Monitoring Rules",
+              "titleKey": "agora.tradingRoom.widgets.evidence_monitoring_rules.title",
+              "visible": true,
+              "whyIncluded": "V11 View G requires active monitoring rules and data freshness.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.evidence_monitoring_rules.whyIncluded",
+              "widgetType": "confidence_decomposition"
+            },
+            {
+              "chartSpec": {
+                "click_action": {
+                  "kind": "request_widget_revision"
+                },
+                "encodings": {},
+                "kind": "table",
+                "options": {},
+                "spec_version": "1.0",
+                "thresholds": [],
+                "tooltip_fields": [],
+                "transforms": []
+              },
+              "dataAvailability": "missing",
+              "dataSource": "agora.research.evidence_refs",
+              "id": "evidence_recent_rule_changes",
+              "interactions": [
+                {
+                  "kind": "open_evidence"
+                },
+                {
+                  "kind": "request_widget_revision"
+                }
+              ],
+              "maxSize": {
+                "height": 8,
+                "width": 12
+              },
+              "minSize": {
+                "height": 2,
+                "width": 3
+              },
+              "placement": {
+                "height": 3,
+                "maxHeight": 8,
+                "maxWidth": 12,
+                "minHeight": 2,
+                "minWidth": 3,
+                "width": 12,
+                "x": 0,
+                "y": 4
+              },
+              "purpose": "Show recent rule changes and their reasons.",
+              "purposeKey": "agora.tradingRoom.widgets.evidence_recent_rule_changes.purpose",
+              "query": {
+                "filters": {
+                  "strategyId": "clock-check",
+                  "strategyVersion": "V4"
+                },
+                "limit": 500,
+                "sort": {},
+                "window": "20d"
+              },
+              "sensitivity": "user_private",
+              "title": "Recent Rule Changes",
+              "titleKey": "agora.tradingRoom.widgets.evidence_recent_rule_changes.title",
+              "visible": true,
+              "whyIncluded": "V11 View G requires dashboard change evidence context.",
+              "whyIncludedKey": "agora.tradingRoom.widgets.evidence_recent_rule_changes.whyIncluded",
+              "widgetType": "evidence_trace"
+            }
+          ]
+        }
+      ],
+      "warningCodes": [
+        "decision_support_only",
+        "statistical_association_only"
+      ],
+      "warnings": [
+        "Workspace is decision-support only; it cannot route orders, bind capital, or mutate runtime bindings.",
+        "Relationship, migration, and event-lead widgets represent evidence strength and statistical association only."
+      ]
+    },
+    "meta": {
+      "snapshot_at": "2026-06-22T10:00:01Z",
+      "capability": "agora.trading.v1",
+      "etag": "\"tr-proposal:trp_20d2db674884:cfc2c2ba\"",
+      "strategy_id": "clock-check",
+      "generator": {
+        "acceptanceMode": "create",
+        "baseDashboardVersion": 0,
+        "baseWorkspaceEtag": "\"tr-workspace:none\"",
+        "baseWorkspaceId": null,
+        "blockingReasons": [],
+        "changeSummary": "v1 - trading servant initial workspace proposal (V4)",
+        "componentTaskRequests": [],
+        "createdAt": "2026-06-22T10:00:00Z",
+        "dataFreshness": {
+          "agora.candidate.members": {
+            "reason": "source agora.candidate.members is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.candidate.score_components": {
+            "reason": "source agora.candidate.score_components is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.interventions.history": {
+            "reason": "source agora.interventions.history is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.positions.summary": {
+            "reason": "source agora.positions.summary is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.research.evidence_refs": {
+            "reason": "workshop store not wired in current BFF deployment; evidence refs cannot be verified",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.research.run_summary": {
+            "reason": "source agora.research.run_summary is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.shadow.outcomes": {
+            "reason": "source agora.shadow.outcomes is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.strategy.completeness": {
+            "reason": "source agora.strategy.completeness is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.strategy.summary": {
+            "reason": "workshop store not wired in current BFF deployment; readiness cannot be verified",
+            "rowCount": 0,
+            "wired": false
+          },
+          "agora.trading.events": {
+            "reason": "scoped TradingRoomStore decision-event query",
+            "rowCount": 0,
+            "wired": true
+          },
+          "execution.slippage_capacity": {
+            "reason": "source execution.slippage_capacity is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "industry.peer_metrics": {
+            "reason": "source industry.peer_metrics is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "industry.supply_chain": {
+            "reason": "source industry.supply_chain is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "market.corporate_events": {
+            "reason": "source market.corporate_events is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "market.liquidity": {
+            "reason": "source market.liquidity is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "market.news_catalysts": {
+            "reason": "source market.news_catalysts is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "market.ohlcv": {
+            "reason": "source market.ohlcv is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "market.relative_returns": {
+            "reason": "source market.relative_returns is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "options.greeks": {
+            "reason": "source options.greeks is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "options.vol_surface": {
+            "reason": "source options.vol_surface is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "stats.cointegration": {
+            "reason": "source stats.cointegration is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "stats.regime": {
+            "reason": "source stats.regime is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "winner_branch.branch_flow_daily": {
+            "reason": "source winner_branch.branch_flow_daily is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "winner_branch.branch_profitability": {
+            "reason": "source winner_branch.branch_profitability is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "winner_branch.event_lead": {
+            "reason": "source winner_branch.event_lead is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "winner_branch.identity_probability": {
+            "reason": "source winner_branch.identity_probability is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "winner_branch.related_branch_flow": {
+            "reason": "source winner_branch.related_branch_flow is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          },
+          "winner_branch.score_breakdown": {
+            "reason": "source winner_branch.score_breakdown is not wired in current BFF deployment",
+            "rowCount": 0,
+            "wired": false
+          }
+        },
+        "evidenceRefs": [],
+        "habitRefs": [],
+        "proposer": "trading_servant",
+        "registryChecksum": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+        "registryVersion": "widget_registry.v2",
+        "resolutionStates": [],
+        "skill": "agora-trading-room-workspace",
+        "sourceKind": "strategy_lens",
+        "status": "completed",
+        "strategyLens": "winner_branch",
+        "supportedFallbacks": [],
+        "templateRef": null,
+        "trigger": "strategy_version_selected",
+        "validationWarnings": []
+      }
+    }
+  },
+  "first_etag": "\"tr-proposal:trp_20d2db674884:cfc2c2ba\"",
+  "replay_etag": "\"tr-proposal:trp_20d2db674884:cfc2c2ba\"",
+  "idempotency_replayed": null,
+  "data_unchanged": true,
+  "entire_envelope_unchanged": false,
+  "spec_reference": "SD_FREEZE_LIBRARY_PERSISTENCE §1.6, line 230: persist original response metadata; never substitute a new clock value"
+}

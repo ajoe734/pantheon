@@ -1,0 +1,1877 @@
+{
+  "schema_version": "audit_final_freshness.v1",
+  "readback_started_at_utc": "2026-12-09 13:18:30 UTC",
+  "readback_completed_at_utc": "2026-12-09 13:19:57 UTC",
+  "scope": "Read-only GitHub freshness check. No suite rerun, product/TaskStore/PR edits, deployment or remote writes.",
+  "tested": {
+    "backend_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+    "frontend_sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d"
+  },
+  "dev": {
+    "backend": {
+      "sha": "5935f51b10b57fe8cd756ed3fecaa62dccfbc731",
+      "commit_date": "2026-12-09T13:02:27Z",
+      "url": "https://api.github.com/repos/ajoe734/pantheon/branches/dev"
+    },
+    "frontend": {
+      "sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "commit_date": "2026-12-09T10:50:16Z",
+      "url": "https://api.github.com/repos/ajoe734/execute-plans/branches/dev"
+    }
+  },
+  "delta_from_tested": {
+    "backend": {
+      "url": "https://github.com/ajoe734/pantheon/compare/341f2bc0f49400f1801c65a185bb80eef155e925...5935f51b10b57fe8cd756ed3fecaa62dccfbc731",
+      "status": "ahead",
+      "ahead_by": 1,
+      "total_commits": 1,
+      "commits": [
+        {
+          "sha": "5935f51b10b57fe8cd756ed3fecaa62dccfbc731",
+          "subject": "OPS-REMEDIATION-PROBLEM-REGISTER-20261117: OpenClaw Opus 5.5 (#8699)",
+          "url": "https://github.com/ajoe734/pantheon/commit/5935f51b10b57fe8cd756ed3fecaa62dccfbc731"
+        }
+      ],
+      "all_changed_files": [
+        {
+          "filename": "docs/operations/problem-register.md",
+          "status": "modified",
+          "changes": 2
+        }
+      ],
+      "scoped_product_changed_files": [],
+      "assessment": "Only docs/operations/problem-register.md changed; no Agora/Factor/Plugin/Library product or contract changes, so the pinned scoped audit remains applicable. No extra tests run."
+    },
+    "frontend": {
+      "same_as_tested": true,
+      "scoped_product_changed_files": []
+    }
+  },
+  "prs": {
+    "proof_runner_8696": {
+      "number": 8696,
+      "url": "https://github.com/ajoe734/pantheon/pull/8696",
+      "title": "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209: hosted proof runner and workflow",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_commit_sha": "894aca8f954dc86644ff221af9ffaf97feb83773",
+      "merge_commit_sha_is_not_proof_when_merged_false": true,
+      "head_sha": "73753ed1108a08967170f1de0bd9d745c6fb6fbe",
+      "base_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "updated_at": "2026-12-09T12:51:30Z"
+    },
+    "deployment_cleanup_8694": {
+      "number": 8694,
+      "url": "https://github.com/ajoe734/pantheon/pull/8694",
+      "title": "DEV-DEPLOY-SCRIPT-DEAD-PATH-DELETION-20261209: delete deploy script paths no caller reaches",
+      "state": "open",
+      "draft": false,
+      "merged": false,
+      "merged_at": null,
+      "merge_commit_sha": "443205d8a8a17f4b327799923f197ae860f2c123",
+      "merge_commit_sha_is_not_proof_when_merged_false": true,
+      "head_sha": "848d45e2d6453f32f781ae826b867ccb2627e467",
+      "base_sha": "6e504df9f0a543cc16aa328661a6fc26718fa809",
+      "updated_at": "2026-12-09T12:04:30Z"
+    }
+  },
+  "actions": {
+    "latest_backend_root_deploy": [
+      {
+        "id": 48302024943,
+        "name": "Dev release 2f234277416116e62a2f75894c827bad20a7d071 + 38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+        "path": ".github/workflows/nonprod-deploy.yml",
+        "event": "workflow_dispatch",
+        "head_branch": "dev",
+        "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+        "status": "completed",
+        "conclusion": "failure",
+        "created_at": "2026-12-09T12:28:57Z",
+        "updated_at": "2026-12-09T12:34:38Z",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48302024943",
+        "run_attempt": 1
+      },
+      {
+        "id": 48294388070,
+        "name": "Dev release 65ee68690f7b42377fb29e24e242d7dd0ae12934 + 38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+        "path": ".github/workflows/nonprod-deploy.yml",
+        "event": "workflow_dispatch",
+        "head_branch": "dev",
+        "head_sha": "65ee68690f7b42377fb29e24e242d7dd0ae12934",
+        "status": "completed",
+        "conclusion": "failure",
+        "created_at": "2026-12-09T11:44:08Z",
+        "updated_at": "2026-12-09T11:45:51Z",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48294388070",
+        "run_attempt": 1
+      }
+    ],
+    "latest_backend_branch_ci": {
+      "id": 48307946640,
+      "name": "Branch CI Gate",
+      "path": ".github/workflows/branch-ci.yml",
+      "event": "push",
+      "head_branch": "dev",
+      "head_sha": "5935f51b10b57fe8cd756ed3fecaa62dccfbc731",
+      "status": "queued",
+      "conclusion": null,
+      "created_at": "2026-12-09T13:02:31Z",
+      "updated_at": "2026-12-09T13:02:31Z",
+      "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48307946640",
+      "run_attempt": 1
+    },
+    "latest_frontend_branch_ci": {
+      "id": 48285224654,
+      "name": "Branch CI Gate",
+      "path": ".github/workflows/branch-ci.yml",
+      "event": "push",
+      "head_branch": "dev",
+      "head_sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-12-09T10:50:20Z",
+      "updated_at": "2026-12-09T11:03:18Z",
+      "html_url": "https://github.com/ajoe734/execute-plans/actions/runs/48285224654",
+      "run_attempt": 1
+    },
+    "fixed_backend_pin_branch_ci": {
+      "id": 48299483131,
+      "name": "Branch CI Gate",
+      "path": ".github/workflows/branch-ci.yml",
+      "event": "push",
+      "head_branch": "dev",
+      "head_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+      "status": "completed",
+      "conclusion": "failure",
+      "created_at": "2026-12-09T12:14:11Z",
+      "updated_at": "2026-12-09T13:01:03Z",
+      "html_url": "https://github.com/ajoe734/pantheon/actions/runs/48299483131",
+      "run_attempt": 1
+    },
+    "fixed_frontend_pin_branch_ci": {
+      "id": 48285224654,
+      "name": "Branch CI Gate",
+      "path": ".github/workflows/branch-ci.yml",
+      "event": "push",
+      "head_branch": "dev",
+      "head_sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-12-09T10:50:20Z",
+      "updated_at": "2026-12-09T11:03:18Z",
+      "html_url": "https://github.com/ajoe734/execute-plans/actions/runs/48285224654",
+      "run_attempt": 1
+    },
+    "frontend_root_deploy": {
+      "matching_runs_in_latest_100_dev_runs": [],
+      "note": "Paired FE/BFF Root deployment is reported from backend workflow; no matching root deploy run in the retrieved frontend dev page."
+    },
+    "other_fixed_pin_run_of_note": {
+      "id": 48305694384,
+      "name": "Publish Promote",
+      "path": ".github/workflows/publish-promote.yml",
+      "event": "schedule",
+      "head_branch": "dev",
+      "head_sha": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+      "status": "completed",
+      "conclusion": "failure",
+      "created_at": "2026-12-09T12:49:57Z",
+      "updated_at": "2026-12-09T12:54:22Z",
+      "html_url": "https://github.com/ajoe734/execute-plans/actions/runs/48305694384",
+      "run_attempt": 1
+    },
+    "job_readbacks": {
+      "48302024943": {
+        "jobs": [
+          {
+            "id": 148296565029,
+            "name": "Deploy dev under shared environment lease",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_id": 48302024943,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Checkout pinned lease controller",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Checkout requested payload",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Checkout accepted Agora gate controller",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Checkout accepted Agora frontend history",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Resolve and validate dev payload",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Resolve exact execute-plans dev payload",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 7
+              },
+              {
+                "name": "Generate immutable exact-pair admission before any dev switch",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 8
+              },
+              {
+                "name": "Capture exact hosted FE and BFF rollback baseline",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              },
+              {
+                "name": "Seal exact-pair admission artifact before any dev switch",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Enforce dev auth deployment floor",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              },
+              {
+                "name": "Prepare pinned direct SSH transport",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 12
+              },
+              {
+                "name": "Prepare fixed trusted command path",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              },
+              {
+                "name": "Acquire shared dev environment lease",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 14
+              },
+              {
+                "name": "Start identity-bound lease heartbeat",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 15
+              },
+              {
+                "name": "Capture actual prior artifacts under pinned dev lease",
+                "status": "completed",
+                "conclusion": "failure",
+                "number": 16
+              },
+              {
+                "name": "Upload sealed prior artifact metadata before candidate mutation",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 17
+              },
+              {
+                "name": "Deploy dev VM stack under lease",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 18
+              },
+              {
+                "name": "Validate retained candidate image seal for evidence upload",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 19
+              },
+              {
+                "name": "Upload candidate image admission receipt",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 20
+              },
+              {
+                "name": "Public dev BFF smoke and exact version proof under lease",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 21
+              },
+              {
+                "name": "Upload dev deployment posture evidence",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 22
+              },
+              {
+                "name": "Dev Agora restart persistence smoke under lease",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 23
+              },
+              {
+                "name": "Record advisory functional check results",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 24
+              },
+              {
+                "name": "Upload advisory functional check evidence",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 25
+              },
+              {
+                "name": "Steady stack restart-loop check (two samples, read-only)",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 26
+              },
+              {
+                "name": "Upload steady restart-loop evidence",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 27
+              },
+              {
+                "name": "Compensate dev deployment failure to exact hosted baseline",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 28
+              },
+              {
+                "name": "Upload validated dev compensation artifact readback",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 29
+              },
+              {
+                "name": "Stop heartbeat and release only after complete success",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 30
+              },
+              {
+                "name": "Summarize dev deployment",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 31
+              },
+              {
+                "name": "Post Checkout accepted Agora frontend history",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 59
+              },
+              {
+                "name": "Post Checkout accepted Agora gate controller",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 60
+              },
+              {
+                "name": "Post Checkout requested payload",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 61
+              },
+              {
+                "name": "Post Checkout pinned lease controller",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 62
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 63
+              }
+            ]
+          },
+          {
+            "id": 148300010552,
+            "name": "Admit and switch exact FE/BFF release",
+            "status": "completed",
+            "conclusion": "skipped",
+            "run_id": 48302024943,
+            "logs_url": null,
+            "steps": null
+          },
+          {
+            "id": 148300011565,
+            "name": "Post-deploy acceptance verdict",
+            "status": "completed",
+            "conclusion": "skipped",
+            "run_id": 48302024943,
+            "logs_url": null,
+            "steps": null
+          }
+        ]
+      },
+      "48294388070": {
+        "jobs": [
+          {
+            "id": 148269853217,
+            "name": "Deploy dev under shared environment lease",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_id": 48294388070,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Checkout pinned lease controller",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Checkout requested payload",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Checkout accepted Agora gate controller",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Checkout accepted Agora frontend history",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Resolve and validate dev payload",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Resolve exact execute-plans dev payload",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 7
+              },
+              {
+                "name": "Generate immutable exact-pair admission before any dev switch",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 8
+              },
+              {
+                "name": "Capture exact hosted FE and BFF rollback baseline",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              },
+              {
+                "name": "Seal exact-pair admission artifact before any dev switch",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Enforce dev auth deployment floor",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              },
+              {
+                "name": "Prepare pinned direct SSH transport",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 12
+              },
+              {
+                "name": "Prepare fixed trusted command path",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              },
+              {
+                "name": "Acquire shared dev environment lease",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 14
+              },
+              {
+                "name": "Start identity-bound lease heartbeat",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 15
+              },
+              {
+                "name": "Capture actual prior artifacts under pinned dev lease",
+                "status": "completed",
+                "conclusion": "failure",
+                "number": 16
+              },
+              {
+                "name": "Upload sealed prior artifact metadata before candidate mutation",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 17
+              },
+              {
+                "name": "Deploy dev VM stack under lease",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 18
+              },
+              {
+                "name": "Validate retained candidate image seal for evidence upload",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 19
+              },
+              {
+                "name": "Upload candidate image admission receipt",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 20
+              },
+              {
+                "name": "Public dev BFF smoke and exact version proof under lease",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 21
+              },
+              {
+                "name": "Upload dev deployment posture evidence",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 22
+              },
+              {
+                "name": "Dev Agora restart persistence smoke under lease",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 23
+              },
+              {
+                "name": "Record advisory functional check results",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 24
+              },
+              {
+                "name": "Upload advisory functional check evidence",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 25
+              },
+              {
+                "name": "Steady stack restart-loop check (two samples, read-only)",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 26
+              },
+              {
+                "name": "Upload steady restart-loop evidence",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 27
+              },
+              {
+                "name": "Compensate dev deployment failure to exact hosted baseline",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 28
+              },
+              {
+                "name": "Upload validated dev compensation artifact readback",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 29
+              },
+              {
+                "name": "Stop heartbeat and release only after complete success",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 30
+              },
+              {
+                "name": "Summarize dev deployment",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 31
+              },
+              {
+                "name": "Post Checkout accepted Agora frontend history",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 59
+              },
+              {
+                "name": "Post Checkout accepted Agora gate controller",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 60
+              },
+              {
+                "name": "Post Checkout requested payload",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 61
+              },
+              {
+                "name": "Post Checkout pinned lease controller",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 62
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 63
+              }
+            ]
+          },
+          {
+            "id": 148270846607,
+            "name": "Admit and switch exact FE/BFF release",
+            "status": "completed",
+            "conclusion": "skipped",
+            "run_id": 48294388070,
+            "logs_url": null,
+            "steps": null
+          },
+          {
+            "id": 148270847732,
+            "name": "Post-deploy acceptance verdict",
+            "status": "completed",
+            "conclusion": "skipped",
+            "run_id": 48294388070,
+            "logs_url": null,
+            "steps": null
+          }
+        ]
+      },
+      "48299483131": {
+        "jobs": [
+          {
+            "id": 148295052623,
+            "name": "Runtime mirror guard",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Validate explicit promote dispatch",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 2
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Diff against base",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Diff budget",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Reject embedded frontend mirror",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 7
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 14
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 15
+              }
+            ]
+          },
+          {
+            "id": 148295053193,
+            "name": "Commit trailers",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Validate explicit promote dispatch",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 2
+              },
+              {
+                "name": "Checkout",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Determine commit range",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Set up Python",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Check commit trailers",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Post Set up Python",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              },
+              {
+                "name": "Post Checkout",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 12
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              }
+            ]
+          },
+          {
+            "id": 148295053295,
+            "name": "Test inventory guard",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Guard tests and every test file is run or listed",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 7
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 8
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              }
+            ]
+          },
+          {
+            "id": 148295053539,
+            "name": "Python packaging provision",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Install test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Provision the repository distribution",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Packaging contract",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 12
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              }
+            ]
+          },
+          {
+            "id": 148295054891,
+            "name": "Classify docs-only change",
+            "status": "completed",
+            "conclusion": "skipped",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": null
+          },
+          {
+            "id": 148295732109,
+            "name": "Service suites (runtime)",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Install test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Run actions/setup-node@v4",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Run runtime service tests (parallel per service)",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Post Run actions/setup-node@v4",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 12
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              }
+            ]
+          },
+          {
+            "id": 148295732174,
+            "name": "Service suites (misc)",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Install test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Run misc service tests (parallel per service)",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              }
+            ]
+          },
+          {
+            "id": 148295732220,
+            "name": "Service suites (postgres)",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Initialize containers",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Install test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Create isolated test databases",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Run postgres service tests (parallel per isolated database)",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 7
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 12
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              },
+              {
+                "name": "Stop containers",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 14
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 15
+              }
+            ]
+          },
+          {
+            "id": 148295732232,
+            "name": "Service suites (heavy installs)",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Install test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Run heavy service tests (parallel per service)",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              }
+            ]
+          },
+          {
+            "id": 148295732263,
+            "name": "Research suite",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Install research dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Run research suite",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              }
+            ]
+          },
+          {
+            "id": 148295732375,
+            "name": "Test sweep (shard 1)",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Install test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Run sweep shard",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              }
+            ]
+          },
+          {
+            "id": 148295732469,
+            "name": "Smoke acceptance",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Initialize containers",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Classify docs-only change",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Provision real worker sandbox",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Install test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 7
+              },
+              {
+                "name": "BFF test architecture gate",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 8
+              },
+              {
+                "name": "BFF tenant fallback audit gate",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              },
+              {
+                "name": "Verify workflow contract",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Build-input reader inventory guard",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              },
+              {
+                "name": "Storage manifest check",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 12
+              },
+              {
+                "name": "Install source ingestion dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              },
+              {
+                "name": "Market data budget check",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 14
+              },
+              {
+                "name": "Run source ingestion tests",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 15
+              },
+              {
+                "name": "Run compose contract tests",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 16
+              },
+              {
+                "name": "Install service test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 17
+              },
+              {
+                "name": "Run lean runtime, reconciliation drift, and service tests (parallel per service)",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 18
+              },
+              {
+                "name": "Verify real worker sandbox boundaries",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 19
+              },
+              {
+                "name": "Classify changed components",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 20
+              },
+              {
+                "name": "Run tooling smoke gate",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 21
+              },
+              {
+                "name": "Run tooling integration-authority gate",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 22
+              },
+              {
+                "name": "Run delivery diagnostics and exit-status regressions",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 23
+              },
+              {
+                "name": "Run product or mixed smoke gate",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 24
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 46
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 47
+              },
+              {
+                "name": "Stop containers",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 48
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 49
+              }
+            ]
+          },
+          {
+            "id": 148295732474,
+            "name": "Test sweep (shard 0)",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Install test dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Run sweep shard",
+                "status": "completed",
+                "conclusion": "failure",
+                "number": 5
+              },
+              {
+                "name": "Post Run actions/setup-python@v6",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 9
+              },
+              {
+                "name": "Post Run actions/checkout@v6",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              }
+            ]
+          },
+          {
+            "id": 148310498637,
+            "name": "Service suites",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_id": 48299483131,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Require every leg to succeed",
+                "status": "completed",
+                "conclusion": "failure",
+                "number": 2
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              }
+            ]
+          }
+        ]
+      },
+      "48285224654": {
+        "jobs": [
+          {
+            "id": 148237974345,
+            "name": "Commit trailers",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48285224654,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Validate explicit promote dispatch",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 2
+              },
+              {
+                "name": "Checkout",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Determine commit range",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Check commit trailers",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Post Checkout",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              }
+            ]
+          },
+          {
+            "id": 148237974538,
+            "name": "Generated files guard",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48285224654,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Validate explicit promote dispatch",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 2
+              },
+              {
+                "name": "Run actions/checkout@v4",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Diff against base",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Post Run actions/checkout@v4",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 8
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              }
+            ]
+          },
+          {
+            "id": 148238180552,
+            "name": "Component merge gate",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48285224654,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@v4",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Publish promotion planner",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Setup Node",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Install",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 5
+              },
+              {
+                "name": "Lint",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 6
+              },
+              {
+                "name": "Validate Ubuntu APT preparation",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 7
+              },
+              {
+                "name": "Prepare official Ubuntu APT transport",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 8
+              },
+              {
+                "name": "Install Chromium for browser regression tests",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 9
+              },
+              {
+                "name": "Deploy safety contract",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 10
+              },
+              {
+                "name": "Release gate unit / integration tests",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 11
+              },
+              {
+                "name": "Checkout Pantheon contract bundle",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 12
+              },
+              {
+                "name": "BFF contract tests",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 13
+              },
+              {
+                "name": "Typecheck (full application)",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 14
+              },
+              {
+                "name": "Typecheck (Agora focused gate)",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 15
+              },
+              {
+                "name": "Build",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 16
+              },
+              {
+                "name": "Bundle credential scan",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 17
+              },
+              {
+                "name": "Release gate isolated fixture Playwright E2E",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 18
+              },
+              {
+                "name": "Post Checkout Pantheon contract bundle",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 34
+              },
+              {
+                "name": "Post Setup Node",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 35
+              },
+              {
+                "name": "Post Run actions/checkout@v4",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 36
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 37
+              }
+            ]
+          },
+          {
+            "id": 148245678533,
+            "name": "Smoke acceptance",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": 48285224654,
+            "logs_url": null,
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Preserve the protected main check context",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "coverage": {
+      "backend_dev_runs_retrieved": 100,
+      "frontend_dev_runs_retrieved": 100,
+      "note": "Newest first repository run collections queried with branch=dev; only relevant Root/Branch CI summarized. Workflow-collection-specific endpoints were unsupported by connector, so allowed repository run collection was used."
+    }
+  },
+  "publication_wording_correction": "48302024943 is still latest Root deploy failure. Intermediate failure 48294388070 exists between 48282927391 and 48302024943; do not describe the latter pair as the latest two. Both latest runs fail Capture actual prior artifacts under pinned dev lease; exact pair switch and acceptance jobs are skipped.",
+  "source_urls": [
+    "https://api.github.com/repos/ajoe734/pantheon/branches/dev",
+    "https://api.github.com/repos/ajoe734/execute-plans/branches/dev",
+    "https://api.github.com/repos/ajoe734/pantheon/pulls/8696",
+    "https://api.github.com/repos/ajoe734/pantheon/pulls/8694",
+    "https://api.github.com/repos/ajoe734/pantheon/actions/runs?head_sha=341f2bc0f49400f1801c65a185bb80eef155e925&per_page=100",
+    "https://api.github.com/repos/ajoe734/execute-plans/actions/runs?head_sha=38ec85d27e26dd28e8787d244fbac8c04ff3374d&per_page=100",
+    "https://api.github.com/repos/ajoe734/pantheon/actions/runs?branch=dev&per_page=100",
+    "https://api.github.com/repos/ajoe734/execute-plans/actions/runs?branch=dev&per_page=100"
+  ]
+}

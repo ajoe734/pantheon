@@ -21,6 +21,7 @@
 | [Design Corrections & Delivery Plan](./09_DESIGN_CORRECTIONS_AND_DELIVERY_PLAN.md) | Verified findings, corrections to prior assumptions, one resolution per disputed contract and implementation priorities |
 | [Implementation Verification — 2026-12-08](./10_IMPLEMENTATION_VERIFICATION_2026-12-08.md) | Fixed-source test results, reproduced defects, publication freshness and cross-repository evidence; not latest-head acceptance |
 | [Evening Progress Recheck — 2026-12-08](./11_IMPLEMENTATION_PROGRESS_RECHECK_2026-12-08.md) | New merged modules rechecked against v2.3; 776 selected product cases, verified repairs, remaining cross-layer defects, exact hosted/CI snapshots and existing-owner follow-through |
+| [Progress Recheck — 2026-12-09](./12_IMPLEMENTATION_PROGRESS_RECHECK_2026-12-09.md) | Latest R2 merges verified with true PG16, HTTP/ASGI, frontend modules and live read-only evidence; fixed foundations, remaining consumer/provider/plugin/replay/quota/search gaps, blocked deployment and unaccepted program |
 | [Schema / Registry Freeze](./SD_FREEZE_SCHEMA_REGISTRY.md) | Authoritative checksum, bundle, ChartSpec/WidgetSpec version and interaction representation |
 | [Data / Factor Freeze](./SD_FREEZE_DATA_FACTOR.md) | Authoritative source/query request, numerical validity, PIT and bounded execution contracts |
 | [Library Persistence Freeze](./SD_FREEZE_LIBRARY_PERSISTENCE.md) | Authoritative normalized Repository, same-database transaction, Library API and migration contracts |

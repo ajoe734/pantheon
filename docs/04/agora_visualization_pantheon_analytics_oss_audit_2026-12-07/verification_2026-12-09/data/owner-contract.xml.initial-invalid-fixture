@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="9" time="0.858" timestamp="2026-12-09T20:57:20.684998+08:00" hostname="7395fa9860f5"><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O01_actual_owner_http_serializes_real_snapshot_shape" time="0.082" /><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O02_default_reader_accepts_actual_source_owner_dataset_contract" time="0.052"><failure message="AssertionError: actual source owner returned a valid market snapshot but default Factor reader returned None&#10;assert (False)&#10; +  where False = isinstance(None, dict)">source_owner = (&lt;starlette.testclient.TestClient object at 0x7f667f8ffda0&gt;, LatestMarketSnapshot(symbol='2330', points=(MarketSnapsho...st_latest_market_snapshot.v1', calendar_evidence=None, market='TW', close_reconciliation=(), dataset='tw_price_daily'))
+
+    def test_O02_default_reader_accepts_actual_source_owner_dataset_contract(source_owner):
+        """Unmet activation assertion: present production producer cannot feed its new consumer."""
+        client, _ = source_owner
+        reader = factory.make_default_factor_dataset_reader(owner_fetch(client))
+        result = reader(
+            tenant_id="audit-tenant", user_id="audit-user", dataset_ref="tw_price_1d",
+            instrument="2330", frequency="1d", limit=3,
+            start="2026-11-01T00:00:00Z", end="2026-11-04T05:30:00Z",
+            cutoff="2026-11-04T06:00:00Z", warmup_bars=0,
+        )
+        OBSERVATIONS["O02"] = {"default_reader_result": result, "expected": "governed dated Factor dataset"}
+&gt;       assert isinstance(result, dict) and result.get("timestamps"), (
+            "actual source owner returned a valid market snapshot but default Factor reader returned None"
+        )
+E       AssertionError: actual source owner returned a valid market snapshot but default Factor reader returned None
+E       assert (False)
+E        +  where False = isinstance(None, dict)
+
+../audit5_evidence/data/test_owner_contract_probe.py:93: AssertionError</failure></testcase><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O03_required_source_query_identity_reaches_owner" time="0.000"><failure message="AssertionError: default reader drops dataset_ref/start/end/cutoff/warmup and clamps min_closes to 504&#10;assert False&#10; +  where False = all(&lt;generator object test_O03_required_source_query_identity_reaches_owner.&lt;locals&gt;.&lt;genexpr&gt; at 0x7f6681f862f0&gt;)">def test_O03_required_source_query_identity_reaches_owner():
+        """Unmet query-boundary assertion; isolated from missing owner response wrapper."""
+        seen = []
+        reader = factory.make_default_factor_dataset_reader(lambda path: seen.append(path) or {})
+        expected = {
+            "dataset_ref": "tw_price_1d", "start": "2026-11-01T00:00:00Z",
+            "end": "2026-11-04T05:30:00Z", "cutoff": "2026-11-04T06:00:00Z",
+            "warmup_bars": 3,
+        }
+        reader(tenant_id="t", user_id="u", instrument="2330", frequency="1d", limit=5504, **expected)
+        query = parse_qs(urlsplit(seen[0]).query)
+        OBSERVATIONS["O03"] = {"requested": expected, "requested_limit": 5504, "actual_owner_path": seen[0], "query": query}
+&gt;       assert all(query.get(k) == [str(v)] for k, v in expected.items()), (
+            "default reader drops dataset_ref/start/end/cutoff/warmup and clamps min_closes to 504"
+        )
+E       AssertionError: default reader drops dataset_ref/start/end/cutoff/warmup and clamps min_closes to 504
+E       assert False
+E        +  where False = all(&lt;generator object test_O03_required_source_query_identity_reaches_owner.&lt;locals&gt;.&lt;genexpr&gt; at 0x7f6681f862f0&gt;)
+
+../audit5_evidence/data/test_owner_contract_probe.py:110: AssertionError</failure></testcase><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O04_bare_snapshot_is_fail_closed_not_synthesized" time="0.000" /><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O05_fabricated_factor_dataset_wrapper_is_accepted_control" time="0.000" /><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O06_unknown_dataset_and_empty_principal_are_denied_control" time="0.000" /><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O07_catalogue_membership_is_not_an_authenticated_dataset_grant" time="0.001"><failure message="AssertionError: assert 'tw_price_1d' in {'STOCK_DAY_ALL', 'ohlcv', 'price_volume', 'taifex_market_positions', 'taifex_market_put_call', 'taifex_market_tx_daily', ...}">def test_O07_catalogue_membership_is_not_an_authenticated_dataset_grant():
+        """No auth context or grant owner exists; default callback nevertheless says entitled."""
+        check, scope = factory.make_default_factor_entitlement()
+        assert owner_reads.authorization.get() is None
+&gt;       assert "tw_price_1d" in {d.dataset for d in fr.list_feature_definitions()}
+E       AssertionError: assert 'tw_price_1d' in {'STOCK_DAY_ALL', 'ohlcv', 'price_volume', 'taifex_market_positions', 'taifex_market_put_call', 'taifex_market_tx_daily', ...}
+
+../audit5_evidence/data/test_owner_contract_probe.py:141: AssertionError</failure></testcase><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O08_real_grant_callback_revocation_is_enforced_control" time="0.001" /><testcase classname="audit5_evidence.data.test_owner_contract_probe" name="test_O09_provider_thread_keeps_request_authorization_context_control" time="0.006" /></testsuite></testsuites>

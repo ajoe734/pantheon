@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="7" time="0.250" timestamp="2026-12-09T20:58:51.982354+08:00" hostname="7395fa9860f5"><testcase classname="audit5_evidence.root.test_contract_and_acceptance_probe" name="test_historical_v2_bytes_and_old_widget_remain_valid" time="0.052" /><testcase classname="audit5_evidence.root.test_contract_and_acceptance_probe" name="test_new_widget_fixture_matches_published_successor_schema" time="0.003" /><testcase classname="audit5_evidence.root.test_contract_and_acceptance_probe" name="test_published_widget22_has_runtime_admission" time="0.004"><failure message="AssertionError: {'valid': False, 'errors': [{'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'spec_version', 'message': &quot;unsupported spec_version '2.2'&quot;}], 'warnings': [], 'registry_version': None, ...}&#10;assert False">def test_published_widget22_has_runtime_admission():
+        widget = successor_widget()
+        assert wr._schema_errors('widget_v2_2', widget) == []
+        result = wr.validate_widget_spec_any(widget)
+        _record('new_widget_runtime', result)
+&gt;       assert result['valid'], result
+E       AssertionError: {'valid': False, 'errors': [{'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'spec_version', 'message': "unsupported spec_version '2.2'"}], 'warnings': [], 'registry_version': None, ...}
+E       assert False
+
+../audit5_evidence/root/test_contract_and_acceptance_probe.py:65: AssertionError</failure></testcase><testcase classname="audit5_evidence.root.test_contract_and_acceptance_probe" name="test_published_chart21_has_runtime_admission" time="0.002"><failure message="AssertionError: [{'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'chart_spec.spec_version', 'message': &quot;unsupported chart spec_version '2.1'&quot;}]&#10;assert [{'code': 'SP...rsion '2.1'&quot;}] == []&#10;  &#10;  Left contains one more item: {'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'chart_spec.spec_version', 'message': &quot;unsupported chart spec_version '2.1'&quot;}&#10;  Use -v to get more diff">def test_published_chart21_has_runtime_admission():
+        chart = successor_widget()['chart_spec']
+        assert wr._schema_errors('chart_v2_1', chart) == []
+        errors = wr.validate_chart_spec_v2(chart)
+        _record('new_chart_runtime', errors)
+&gt;       assert errors == [], errors
+E       AssertionError: [{'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'chart_spec.spec_version', 'message': "unsupported chart spec_version '2.1'"}]
+E       assert [{'code': 'SP...rsion '2.1'"}] == []
+E         
+E         Left contains one more item: {'code': 'SPEC_VERSION_UNSUPPORTED', 'path': 'chart_spec.spec_version', 'message': "unsupported chart spec_version '2.1'"}
+E         Use -v to get more diff
+
+../audit5_evidence/root/test_contract_and_acceptance_probe.py:73: AssertionError</failure></testcase><testcase classname="audit5_evidence.root.test_contract_and_acceptance_probe" name="test_exact_identity_control_accepts_complete_synthetic_evidence" time="0.019" /><testcase classname="audit5_evidence.root.test_contract_and_acceptance_probe" name="test_exact_identity_control_rejects_changed_registry" time="0.011" /><testcase classname="audit5_evidence.root.test_contract_and_acceptance_probe" name="test_descendant_cannot_reuse_proof_for_a_different_registry" time="0.028"><failure message="AssertionError: {'schema_version': 'pantheon.agora.viz-v22-hosted-acceptance.v1', 'task_id': 'AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207', 'verified_at': '2026-12-09T12:58:52.228029Z', 'overall_status': 'passed', ...}&#10;assert 'passed' == 'failed'&#10;  &#10;  - failed&#10;  + passed">def test_descendant_cannot_reuse_proof_for_a_different_registry():
+        evidence, observed = make_evidence_and_observed()
+        current_be = subprocess.check_output(['git','-C',str(BE),'rev-parse','HEAD'], text=True).strip()
+        current_fe = subprocess.check_output(['git','-C',str(FE),'rev-parse','HEAD'], text=True).strip()
+        observed.update(backend_sha=current_be, bff_version_sha=current_be,
+                        frontend_sha=current_fe, registry_release='different-registry')
+        resolver = verifier.make_git_ancestry(BE, FE)
+        anchor = verifier.pair_anchor(evidence['exact_pair'], observed, resolver)
+        assert anchor['frontend_sha'] is True and anchor['backend_sha'] is True and anchor['exact'] is False
+        result = verifier.verify(evidence, observed, ancestry=resolver)
+        _record('descendant_registry_mismatch', {'anchor':anchor, 'result':result})
+&gt;       assert result['overall_status'] == 'failed', result
+E       AssertionError: {'schema_version': 'pantheon.agora.viz-v22-hosted-acceptance.v1', 'task_id': 'AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207', 'verified_at': '2026-12-09T12:58:52.228029Z', 'overall_status': 'passed', ...}
+E       assert 'passed' == 'failed'
+E         
+E         - failed
+E         + passed
+
+../audit5_evidence/root/test_contract_and_acceptance_probe.py:115: AssertionError</failure></testcase></testsuite></testsuites>

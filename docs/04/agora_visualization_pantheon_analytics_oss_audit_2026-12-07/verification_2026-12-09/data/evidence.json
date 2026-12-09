@@ -1,0 +1,66 @@
+{
+  "checked_at_utc": "2026-12-09T13:00:38.033724+00:00",
+  "be_sha": "341f2bc0f49400f1801c65a185bb80eef155e925",
+  "git_tracked_status": "",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.16",
+  "cpu_count": 9,
+  "tests": {
+    "baseline.xml": [
+      {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "0",
+        "skipped": "0",
+        "tests": "136",
+        "time": "18.552",
+        "timestamp": "2026-12-09T20:54:04.670047+08:00",
+        "hostname": "7395fa9860f5"
+      }
+    ],
+    "owner-contract.xml": [
+      {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "3",
+        "skipped": "0",
+        "tests": "9",
+        "time": "0.840",
+        "timestamp": "2026-12-09T20:57:42.734521+08:00",
+        "hostname": "7395fa9860f5"
+      }
+    ],
+    "http-cancel.xml": [
+      {
+        "name": "pytest",
+        "errors": "0",
+        "failures": "1",
+        "skipped": "0",
+        "tests": "2",
+        "time": "1.128",
+        "timestamp": "2026-12-09T20:59:13.374716+08:00",
+        "hostname": "7395fa9860f5"
+      }
+    ]
+  },
+  "sha256": {
+    "services/control-plane/bff/core/app_factory.py": "cbf527647f12f3b07313e1cbcf9a08b001ac87d9ffba5a978915891ac9a97e6b",
+    "services/control-plane/bff/agora/trading_data/router.py": "e0519507240c157ea59d06b957f61d772aa50abbf3d49cca22d7e69e8e7b2ab5",
+    "services/control-plane/bff/agora/trading_data/service.py": "295ed3d044932e415de542f4bc6f21c34d73ae4bbf07a32c521de3e552f28859",
+    "services/control-plane/bff/agora/trading_data/factor_series.py": "090aa7fa0bfe7dc63e89648b259d0b6bf5459e61e78d6e500d9d5cbed28b07fe",
+    "services/control-plane/bff/agora/trading_data/factor_executor.py": "b3fca41ffb638469e1c2fd3d33f0774d6fb1b70b4516723da5ee167368d16b72",
+    "services/control-plane/bff/agora/trading_data/factor_providers.py": "99f422c85dccb2c11503f3e806c26bcbd5bfb195ebc652fe9358c95fa30d6be7",
+    "services/registry/factor_rule.py": "68dbc2b1e9eda12b37e4728f368b632cc63e10d0729e4e5f0b749e671fde86a7",
+    "services/source_ingestion/routers/ingest_operations.py": "e08ed2547ab4c48abc1b3e6c09bfd111ec23418026826f3c41ae896f5f62e433",
+    "services/source_ingestion/requirement_state.py": "a70aac292f2dcdee4c17413fc906ed28ce2f8de1285c753f1c71485116905811"
+  },
+  "limits": {
+    "environment": "local disposable audit sandbox, no hosted credentials or data",
+    "not_measurements": [
+      "hosted resource capacity",
+      "deployed identity",
+      "accepted release",
+      "actual authorized production data"
+    ]
+  }
+}

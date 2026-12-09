@@ -1,0 +1,482 @@
+
+SOURCE services/control-plane/bff/core/app_factory.py:1674-1698 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+1674:     def _factor_owner(name: str) -> Any:
+1675:         # Governed Factor owners are injected explicitly (dependencies or main module);
+1676:         # never resolved through the default/fallback chain, so absence fails closed
+1677:         # (adapter reports unavailable) and no synthetic data is ever substituted.
+1678:         val = dependencies.get(name)
+1679:         if val is None and main_mod is not None:
+1680:             val = getattr(main_mod, name, None)
+1681:         return val if callable(val) else None
+1682: 
+1683:     _default_ent_check, _default_ent_scope = make_default_factor_entitlement()
+1684:     # Explicit injection (tests/overrides) wins; otherwise real governed owner callbacks
+1685:     # that fail closed. No synthetic fallback anywhere.
+1686:     _factor_rule_lookup = _factor_owner("factor_rule_lookup") or make_default_factor_rule_lookup()
+1687:     _factor_dataset_reader = _factor_owner("factor_dataset_reader") or make_default_factor_dataset_reader()
+1688:     _factor_ent_check = _factor_owner("factor_entitlement_check") or _default_ent_check
+1689:     _factor_ent_scope = _factor_owner("factor_entitlement_scope") or _default_ent_scope
+1690: 
+1691:     agora_router = create_agora_router(
+1692:         factor_rule_lookup=_factor_rule_lookup,
+1693:         factor_dataset_reader=_factor_dataset_reader,
+1694:         factor_entitlement_check=_factor_ent_check,
+1695:         factor_entitlement_scope=_factor_ent_scope,
+1696:         factor_dataset_metadata=_factor_owner("factor_dataset_metadata"),
+1697:         library_entitlement_provider=make_governed_library_entitlement_provider(_library_known_sources),
+1698:         extract_identity=_dep("_extract_identity"),
+
+SOURCE services/control-plane/bff/core/app_factory.py:2031-2115 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+2031: def make_default_factor_rule_lookup(
+2032:     read_entry: _Optional[_Callable[[str, str], _Any]] = None,
+2033: ) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+2034:     def lookup(*, tenant_id: str, user_id: str, rule_ref: str) -> _Optional[_Dict[str, _Any]]:
+2035:         if not tenant_id or not user_id or not rule_ref:
+2036:             return None
+2037:         reader = read_entry or _owner_reads().read_registry_entry
+2038:         entry = reader(rule_ref, tenant_id)
+2039:         if not isinstance(entry, dict) or not entry:
+2040:             return None
+2041:         tpl = (entry.get("metadata") or {}).get("alpha_template")
+2042:         if not isinstance(tpl, dict) or "expression" not in tpl:
+2043:             return None
+2044:         version = entry.get("version")
+2045:         if not isinstance(version, str) or not version.strip():
+2046:             return None
+2047:         return {
+2048:             "rule_version": version,
+2049:             "expression": tpl["expression"],
+2050:             "parameters": dict(tpl.get("parameters") or {}),
+2051:         }
+2052: 
+2053:     return lookup
+2054: 
+2055: 
+2056: def make_default_factor_entitlement(
+2057:     governed_datasets: _Optional[_Callable[[], _Any]] = None,
+2058: ) -> tuple[_Callable[..., _Any], _Callable[..., _Any]]:
+2059:     def _datasets() -> frozenset:
+2060:         if governed_datasets is not None:
+2061:             return frozenset(governed_datasets())
+2062:         from services.registry import factor_rule as fr
+2063:         return frozenset(d.dataset for d in fr.list_feature_definitions())
+2064: 
+2065:     def check(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
+2066:         if not tenant_id or not user_id or dataset_ref not in _datasets():
+2067:             return False
+2068:         return {"entitled": True, "scope": "governed_feature_catalogue:v1"}
+2069: 
+2070:     def scope(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
+2071:         import hashlib
+2072:         fields = sorted(
+2073:             f"{d.dataset}.{d.field}:{d.min_availability_lag}"
+2074:             for d in __import__("services.registry.factor_rule", fromlist=["x"]).list_feature_definitions()
+2075:             if d.dataset == dataset_ref
+2076:         ) if governed_datasets is None else []
+2077:         return {"catalogue_digest": hashlib.sha256("|".join(fields).encode()).hexdigest()}
+2078: 
+2079:     return check, scope
+2080: 
+2081: 
+2082: _REQUIRED_KEYS = ("timestamps", "inputs", "dataset_version", "unit", "adjustment")
+2083: 
+2084: 
+2085: def make_default_factor_dataset_reader(
+2086:     fetch_json: _Optional[_Callable[[str], _Any]] = None,
+2087: ) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+2088:     def reader(*, tenant_id: str, user_id: str, dataset_ref: str, instrument: str,
+2089:                frequency: str, limit: int = 504, **_kw: _Any) -> _Optional[_Dict[str, _Any]]:
+2090:         if not tenant_id or not user_id or not instrument:
+2091:             return None
+2092:         if fetch_json is not None:
+2093:             fetch = fetch_json
+2094:         else:
+2095:             orr = _owner_reads()
+2096:             auth = orr.authorization.get()
+2097:             if not auth:
+2098:                 return None
+2099:             base = orr.get_base_url("PANTHEON_SOURCE_INGEST_API_URL", "PANTHEON_SOURCE_INGEST_URL")
+2100:             token = auth.removeprefix("Bearer ")
+2101: 
+2102:             def fetch(path: str) -> _Any:
+2103:                 return orr.http_request_json(base + path, auth_token=token, tenant_id=tenant_id)
+2104: 
+2105:         qs = _urlencode({"symbol": instrument, "frequency": frequency,
+2106:                         "min_closes": max(1, min(int(limit), 504))})
+2107:         body = fetch(f"/api/source-ingest/snapshots/latest?{qs}")
+2108:         # Only an owner payload that already carries a complete dated PIT dataset is usable;
+2109:         # bare closes (no per-bar timestamps/PIT policy) are never reconstructed or guessed.
+2110:         ds = body.get("factor_dataset") if isinstance(body, dict) else None
+2111:         if not isinstance(ds, dict) or any(not ds.get(k) for k in _REQUIRED_KEYS):
+2112:             return None
+2113:         return ds
+2114: 
+2115:     return reader
+
+SOURCE services/control-plane/bff/agora/trading_data/router.py:35-93 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+35:     @router.post("/bff/agora/trading-data/query")
+36:     def query_trading_data(
+37:         body: Dict[str, Any] = Body(...),
+38:         authorization: Optional[str] = Header(default=None),
+39:         x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-Id"),
+40:         x_pantheon_tenant: Optional[str] = Header(default=None, alias="X-Pantheon-Tenant"),
+41:     ) -> Dict[str, Any]:
+42:         identity = extract_identity(authorization)
+43:         require_read_role(identity)
+44: 
+45:         try:
+46:             scope = resolve_agora_user_scope(
+47:                 identity,
+48:                 utc_now=utc_now,
+49:                 requested_tenant_id=x_tenant_id or x_pantheon_tenant,
+50:             )
+51:         except AgoraScopeResolutionError as exc:
+52:             raise bff_error(exc.status_code, "FORBIDDEN", exc.message, exc.reason)
+53: 
+54:         now_str = utc_now()
+55:         # One route, two readers: canonical Data V2 (request_version) and the bounded
+56:         # legacy reader. V2 failure never falls back to the legacy reader.
+57:         if "request_version" in body:
+58:             try:
+59:                 req_v2 = WidgetDataQueryRequestV2(**body)
+60:             except ValidationError as exc:
+61:                 raise bff_error(422, "VALIDATION_FAILED", "invalid Data V2 request", f"INVALID_REQUEST: {exc.errors()[0].get('loc')}")
+62:             try:
+63:                 res = data_service.query_widget_data_v2(
+64:                     req_v2,
+65:                     scope_tenant_id=scope.tenant_id,
+66:                     scope_user_id=scope.user_id,
+67:                     utc_now=now_str,
+68:                 )
+69:             except DataV2RequestError as exc:
+70:                 raise bff_error(422, "VALIDATION_FAILED", exc.message, exc.code)
+71:         else:
+72:             if body.get("data_source_id") is not None:
+73:                 raise bff_error(422, "VALIDATION_FAILED", "data_source_id requires request_version 2.0", "INVALID_REQUEST")
+74:             try:
+75:                 req = WidgetDataQueryRequest(**body)
+76:             except ValidationError as exc:
+77:                 raise bff_error(422, "VALIDATION_FAILED", "invalid trading-data request", f"INVALID_REQUEST: {exc.errors()[0].get('loc')}")
+78:             res = data_service.query_widget_data(
+79:                 req,
+80:                 scope_tenant_id=scope.tenant_id,
+81:                 scope_user_id=scope.user_id,
+82:                 utc_now=now_str,
+83:             )
+84: 
+85:         envelope = AgoraEnvelope(
+86:             data=res.model_dump(),
+87:             meta=AgoraMeta(
+88:                 snapshot_at=now_str,
+89:                 capability="agora.trading.v1",
+90:                 audience=f"tenant:{scope.tenant_id}:user:{scope.user_id}",
+91:             ),
+92:         )
+93:         return envelope.model_dump()
+
+SOURCE services/control-plane/bff/agora/trading_data/service.py:27-42 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+27: )
+28: 
+29: 
+30: def _propagate_request_context(executor: Any) -> None:
+31:     """Run provider I/O under the caller's contextvars so governed owner reads keep the
+32:     request principal (the executor's pool threads would otherwise start with an empty context)."""
+33:     import contextvars
+34: 
+35:     inner = executor.run_provider_call
+36: 
+37:     def run_provider_call(fn, **kw):
+38:         ctx = contextvars.copy_context()
+39:         return inner(lambda: ctx.run(fn), **kw)
+40: 
+41:     executor.run_provider_call = run_provider_call
+42: 
+
+SOURCE services/control-plane/bff/agora/trading_data/service.py:155-196 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+155:         now_str = utc_now or datetime.now(timezone.utc).isoformat()
+156:         try:
+157:             entries, _checksum = wr.resolve_registry_pin(request.registry_version, request.registry_checksum)
+158:         except wr.RegistryPinError as exc:
+159:             raise DataV2RequestError(exc.code, str(exc))
+160:         entry = entries.get(request.widget_type)
+161:         if entry is None:
+162:             raise DataV2RequestError("WIDGET_TYPE_NOT_IN_REGISTRY", f"{request.widget_type} not in {request.registry_version}")
+163:         if request.data_source_id not in (entry.get("allowed_data_sources") or []):
+164:             raise DataV2RequestError(
+165:                 "DATA_SOURCE_NOT_ALLOWED",
+166:                 f"{request.data_source_id} is not an allowed source of {request.widget_type}",
+167:             )
+168:         cutoff_str = request.cutoff or now_str
+169:         if request.cutoff is not None and wr_parse(request.cutoff) is None:
+170:             raise DataV2RequestError("INVALID_REQUEST", "cutoff must be an ISO-8601 instant")
+171: 
+172:         if request.data_source_id == "agora.factor.series":
+173:             try:
+174:                 fq = FactorSeriesQueryV2(**request.query)
+175:             except Exception as exc:
+176:                 raise DataV2RequestError("INVALID_REQUEST", f"invalid FactorSeriesQueryV2: {exc}")
+177:             params = fq.model_dump(exclude={"evaluator_semantics_version"})
+178:         else:
+179:             err = validate_ordinary_query(request.query, allow_filter=False)
+180:             if err is not None:
+181:                 raise DataV2RequestError("INVALID_REQUEST", err)
+182:             params = dict(request.query)
+183: 
+184:         internal = WidgetDataQueryRequest(
+185:             tenant_id=scope_tenant_id,
+186:             user_id=scope_user_id,
+187:             widget_type=request.widget_type,
+188:             # Preserve an omitted cutoff: the factor adapter treats None as a new effective
+189:             # server time and bypasses the result cache (SD §2.4).
+190:             cutoff=request.cutoff,
+191:             params=params,
+192:             data_source_id=request.data_source_id,
+193:         )
+194:         return _mark_denied(self.registry.query(
+195:             internal, is_live_profile=self.is_live_profile, utc_now=now_str,
+196:         ))
+
+SOURCE services/control-plane/bff/agora/trading_data/factor_series.py:562-585 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+562:         def _remaining_provider() -> float:
+563:             return min(provider_deadline, _remaining_total())
+564: 
+565:         # ------------------------------------------------------------------
+566:         # P0 F2 FIX: ALWAYS re-validate current principal entitlement BEFORE
+567:         # checking or serving ANY cached entry.
+568:         # ------------------------------------------------------------------
+569:         ent_status, entitlement_scope_hash, has_standalone_ent = self._recheck_entitlement(
+570:             tenant_id=request.tenant_id,
+571:             user_id=request.user_id,
+572:             dataset_ref=p.dataset_ref,
+573:             deadline_seconds=_remaining_provider(),
+574:             cancel_token=cancel_token,
+575:         )
+576:         if ent_status == "denied":
+577:             self._purge_principal_cache(request.tenant_id, request.user_id, p.dataset_ref)
+578:             return self._unavailable(now, cutoff, R.DATASET_NOT_ENTITLED)
+579:         if ent_status == "deadline":
+580:             return self._unavailable(now, cutoff, "COMPUTE_DEADLINE_EXCEEDED")
+581:         if ent_status in ("busy", "cancelled"):
+582:             return self._unavailable(now, cutoff, "COMPUTE_BUSY")
+583:         assert entitlement_scope_hash is not None
+584: 
+585:         # Resolve rule + verify digest before cache lookup (revoked/changed rules never hit cache)
+
+SOURCE services/control-plane/bff/agora/trading_data/factor_series.py:678-710 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+678:         # Fetch bounded dataset inputs under provider deadline.
+679:         ds_st, ds = self._executor.run_provider_call(
+680:             lambda: self._datasets.get_inputs(
+681:                 tenant_id=request.tenant_id,
+682:                 user_id=request.user_id,
+683:                 dataset_ref=p.dataset_ref,
+684:                 instrument=p.instrument,
+685:                 frequency=p.frequency,
+686:                 start=start_z,
+687:                 end=end_z,
+688:                 cutoff=cut_z,
+689:                 warmup_bars=warmup_bars,
+690:                 limit=self._max_points + warmup_bars + 1,
+691:             ),
+692:             deadline_seconds=_remaining_provider(),
+693:             cancel_token=cancel_token,
+694:         )
+695:         if ds_st == "permission_error":
+696:             self._purge_principal_cache(request.tenant_id, request.user_id, p.dataset_ref)
+697:             return self._unavailable(now, cutoff, R.DATASET_NOT_ENTITLED)
+698:         if ds_st == "deadline":
+699:             return self._unavailable(now, cutoff, "COMPUTE_DEADLINE_EXCEEDED")
+700:         if ds_st in ("busy", "cancelled"):
+701:             return self._unavailable(now, cutoff, "COMPUTE_BUSY")
+702:         if ds_st != "ok" or not isinstance(ds, Mapping) or not ds.get("timestamps"):
+703:             return self._unavailable(now, cutoff, R.DATASET_UNAVAILABLE)
+704: 
+705:         dataset_version = ds.get("dataset_version")
+706:         unit = ds.get("unit")
+707:         adjustment = ds.get("adjustment")
+708:         if (
+709:             not isinstance(dataset_version, str)
+710:             or not dataset_version.strip()
+
+SOURCE services/control-plane/bff/agora/trading_data/factor_series.py:864-906 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+864:                 "warmup_count": warmup_count,
+865:                 "missing_value_policy": "null",
+866:                 "truncated": False,
+867:             },
+868:         )
+869: 
+870:         if explicit_cutoff and (cancel_token is None or not cancel_token.cancelled):
+871:             self._cache_put(
+872:                 ckey,
+873:                 resp,
+874:                 tenant_id=request.tenant_id,
+875:                 user_id=request.user_id,
+876:                 dataset_ref=p.dataset_ref,
+877:             )
+878:         return resp
+879: 
+880:     async def query_async(
+881:         self,
+882:         request: WidgetDataQueryRequest,
+883:         is_live_profile: bool = False,
+884:         utc_now: Optional[str] = None,
+885:         *,
+886:         cancel_token: Optional[CancellationToken] = None,
+887:     ) -> WidgetDataQueryResponse:
+888:         """Execute ``query()`` off the asyncio event loop and cancel the worker on cancellation."""
+889:         token = cancel_token or CancellationToken()
+890:         loop = asyncio.get_running_loop()
+891:         fut = loop.run_in_executor(
+892:             None,
+893:             lambda: self.query(
+894:                 request,
+895:                 is_live_profile=is_live_profile,
+896:                 utc_now=utc_now,
+897:                 cancel_token=token,
+898:             ),
+899:         )
+900:         try:
+901:             return await fut
+902:         except asyncio.CancelledError:
+903:             token.cancel()
+904:             try:
+905:                 await asyncio.shield(fut)
+906:             except Exception:
+
+SOURCE services/source_ingestion/routers/ingest_operations.py:224-299 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+224:     @router.get("/api/source-ingest/snapshots/latest")
+225:     def get_latest_market_snapshot(
+226:         symbol: str, frequency: str = "1d", min_closes: int | None = Query(default=None, ge=1, le=504)
+227:     ) -> dict[str, Any]:
+228:         """Return the one Source-owned, already-stored normalized snapshot.
+229: 
+230:         This is intentionally a read-only projection lookup. It does not invoke
+231:         a connector, call any provider, or schedule ingestion work.
+232: 
+233:         ``frequency`` selects the dataset-isolated snapshot (default ``1d``, the
+234:         unchanged daily behaviour). Unknown values are rejected; a frequency with no
+235:         projected snapshot is a 404 and never falls back to another frequency.
+236:         """
+237:         try:
+238:             dataset = snapshot_dataset_for_frequency(frequency)
+239:         except MarketSnapshotStateError as exc:
+240:             raise HTTPException(
+241:                 status_code=422,
+242:                 detail={"code": "unsupported_snapshot_frequency", "frequency": frequency, "detail": str(exc)},
+243:             ) from exc
+244:         if dataset in DERIVED_ON_READ_SNAPSHOT_DATASETS:
+245:             # Aggregated frequencies are derived from tw_price_1m on read and never stored.
+246:             raise HTTPException(
+247:                 status_code=404,
+248:                 detail={
+249:                     "code": NOT_STORED_DERIVE_ON_READ,
+250:                     "symbol": str(symbol or "").strip().upper(),
+251:                     "frequency": frequency,
+252:                     "derive_from": MINUTE_SNAPSHOT_DATASET,
+253:                 },
+254:             )
+255:         try:
+256:             universe = getattr(runtime, "snapshot_universe", None)
+257:             if dataset == DAILY_SNAPSHOT_DATASET and universe is not None:
+258:                 snapshot = universe.snapshot_for_request(symbol)
+259:             else:
+260:                 snapshot = runtime.latest_market_snapshot_store.get(symbol, dataset)
+261:         except (MarketSnapshotStateError, RequirementStateError) as exc:
+262:             raise HTTPException(
+263:                 status_code=503,
+264:                 detail={
+265:                     "code": "market_snapshot_store_unavailable",
+266:                     "symbol": str(symbol or "").strip(),
+267:                     "detail": str(exc),
+268:                 },
+269:             ) from exc
+270:         if snapshot is None:
+271:             raise HTTPException(
+272:                 status_code=404,
+273:                 detail={
+274:                     "code": "market_snapshot_not_found",
+275:                     "symbol": str(symbol or "").strip().upper(),
+276:                     **({} if frequency == "1d" else {"frequency": frequency}),
+277:                 },
+278:             )
+279:         public = snapshot.to_public_dict(requested_symbol=symbol)
+280:         if min_closes is not None and min_closes > SNAPSHOT_CLOSES and dataset == DAILY_SNAPSHOT_DATASET:
+281:             # Older part from daily bars; the record itself is never enlarged. <=60 or absent: as before.
+282:             reader = getattr(runtime, "_min_closes_reader", None)
+283:             if reader is None:
+284:                 try:
+285:                     reader = DailyBarsReader(runtime.MARKET_DATA_STORAGE_ROOT)
+286:                 except Exception:  # noqa: BLE001 - e.g. pyarrow missing: reported as history_insufficient
+287:                     reader = None
+288:                 runtime._min_closes_reader = reader
+289:             points = [(_taipei_trade_date(p.event_time), p.close) for p in snapshot.points]
+290:             joined = join_snapshot_with_daily_bars(reader, snapshot.symbol, points, min_closes)
+291:             public["window_source"] = joined["window_source"]
+292:             if joined["closes"] is None:
+293:                 public.update(
+294:                     closes=[], reason=joined["reason"], requested=joined["requested"],
+295:                     available=joined["available"], first_available_date=joined["first_available_date"],
+296:                     detail=joined["detail"],
+297:                 )
+298:             else:
+299:                 public["closes"] = joined["closes"]
+
+SOURCE services/source_ingestion/requirement_state.py:796-844 @ 341f2bc0f49400f1801c65a185bb80eef155e925
+
+796:     def to_public_dict(self, *, requested_symbol: Any | None = None) -> dict[str, Any]:
+797:         public_symbol = self.symbol
+798:         if requested_symbol is not None:
+799:             public_symbol = _market_snapshot_symbol(requested_symbol)
+800:             if _market_snapshot_lookup_symbol(public_symbol) != self.symbol:
+801:                 raise MarketSnapshotStateError(
+802:                     f"requested symbol {public_symbol!r} does not resolve to "
+803:                     f"stored snapshot symbol {self.symbol!r}"
+804:                 )
+805:         public = {
+806:             "schema_version": self.schema_version,
+807:             "snapshot_id": self.snapshot_id,
+808:             "symbol": public_symbol,
+809:             "event_time": self.event_time,
+810:             "observed_at": self.observed_at,
+811:             "closes": list(self.closes),
+812:             "lineage": self.lineage,
+813:             "source_ref": f"source-ingest://snapshots/{self.snapshot_id}",
+814:         }
+815:         opens = [
+816:             {"event_time": point.event_time, "open": point.open}
+817:             for point in self.points
+818:             if point.open is not None
+819:         ]
+820:         if opens:
+821:             public["opens"] = opens
+822:         provisional_opens = [
+823:             {
+824:                 "event_time": point.event_time,
+825:                 "open": point.provisional_open,
+826:                 "source_id": point.collector_close["collector_source_id"],
+827:             }
+828:             for point in self.points
+829:             if point.provisional_open is not None and point.collector_close is not None
+830:         ]
+831:         if provisional_opens:
+832:             public["provisional_opens"] = provisional_opens
+833:         if self.calendar_evidence is not None:
+834:             public["calendar_evidence"] = _market_snapshot_calendar_evidence(self.calendar_evidence)
+835:         if self.market is not None:
+836:             public["market"] = self.market
+837:         if self.close_reconciliation:
+838:             from .tw_close_reconcile import reconciliation_readback
+839: 
+840:             public["close_reconciliation"] = reconciliation_readback(self.close_reconciliation)
+841:         if self.dataset != DAILY_SNAPSHOT_DATASET:
+842:             public["dataset"] = self.dataset
+843:         return public
+844: 

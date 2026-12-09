@@ -1,0 +1,266 @@
+"""Audit observations at fixed 341f2bc. Never loaded by or written into the product tree.
+
+Passing observational probes mean the recorded observation is reproducible; they
+do not mean a deliberately demonstrated unsupported capability is accepted.
+"""
+import copy
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+
+import psycopg
+import pytest
+
+from services.control_plane.bff.agora.trading_room.library_repository import (
+    AuthenticatedScope, LibrarySearchQuery, PostgresLibraryRepository,
+)
+from services.control_plane.bff.agora.trading_room.library_service import LibraryService
+from services.control_plane.bff.agora.trading_room.library_test_support import (
+    Clock, h, idem, make_app, make_workspace, sample_widget,
+)
+from services.control_plane.bff.agora.trading_room.store import PostgresTradingRoomStore
+
+OUT = Path('/workspace/scratch/cf851ce4a273/audit5_evidence/library')
+
+
+def test_observation_dependency_metadata_http_ingress():
+    """L-INGRESS: same valid legacy fixture before and after new helper fields."""
+    store = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema='audit_ingress_' + uuid.uuid4().hex[:10])
+    client = make_app(store, Clock())
+    ws = make_workspace(client)
+    baseline = sample_widget(ws['workspace'])
+    variants = {
+        'baseline_current_workspace_widget': {},
+        'vega_adapter_used_by_new_lock_helper': {'rendererAdapter': 'vega_lite'},
+        'vega_pins_used_by_new_lock_helper': {'dependencyPins': {'vega': {
+            'vega_lite': '5.21.0', 'vega': '5.30.0', 'vega_interpreter': '1.0.0'}}},
+        'plugin_pin_used_by_new_lock_helper': {'plugin': {'plugin_id': 'p', 'plugin_version': '1.2.3',
+            'artifact_digest': 'sha256:' + 'b' * 64, 'host_api_version': '1.0.0'}},
+    }
+    observations = []
+    for name, extra in variants.items():
+        payload = {**copy.deepcopy(baseline), **extra}
+        r = client.post('/bff/agora/library/assets', headers=h(**{'Idempotency-Key': idem()}),
+                        json={'assetKind': 'widget', 'title': name, 'payload': payload})
+        observations.append({'case_id': 'L-INGRESS-' + name, 'status': r.status_code, 'body': r.json()})
+    svc = LibraryService.__new__(LibraryService)
+    helper_widget = {**baseline, **variants['vega_adapter_used_by_new_lock_helper'],
+                     **variants['vega_pins_used_by_new_lock_helper']}
+    helper_lock = svc._vega_runtime([helper_widget])
+    report = {'observation_only': True,
+              'meaning': 'The baseline is accepted. New helper metadata is rejected at the current HTTP ingress; helper success alone is not end-to-end delivery.',
+              'baseline_widget_type': baseline['widgetType'], 'baseline_chart_spec_version': baseline['chartSpec'].get('version'),
+              'not_a_2_2_fixture': True, 'helper_lock_from_identical_metadata': helper_lock,
+              'observations': observations}
+    (OUT / 'dependency_ingress.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+    assert observations[0]['status'] == 201
+    assert all(x['status'] == 422 for x in observations[1:])
+    assert all('unsupported fields' in x['body']['detail']['message'] for x in observations[1:])
+    assert helper_lock['adapter_contract_version'] == '1.0.0'
+
+
+def test_observation_search_260k_plan():
+    """L-SEARCH-260K: metadata-only plan, not full 64 GiB capacity acceptance."""
+    schema = 'audit_search_' + uuid.uuid4().hex[:10]
+    store = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema=schema)
+    with store._connect() as conn:
+        conn.execute(f'''INSERT INTO "{schema}".library_search_index
+            (search_row_id,tenant_id,entry_kind,owner_scope_user_id,asset_id,release_id,visibility,
+             asset_kind,publisher_user_id,compatibility_status,search_vector,projection_json,updated_at,extra)
+            SELECT 'row-' || lpad(i::text,7,'0'), 'scale-tenant', 'shared_release', NULL,
+                   'asset-'||i, 'release-'||i, 'tenant_published', 'widget', 'publisher', 'compatible',
+                   to_tsvector('simple', CASE WHEN i%5000=0 THEN 'needle' ELSE 'ordinary' END),
+                   jsonb_build_object('id',i,'title', CASE WHEN i%5000=0 THEN 'needle' ELSE 'ordinary' END),
+                   timestamptz '2026-12-09 00:00:00+00' + (i * interval '1 millisecond'),
+                   jsonb_build_object('search_text', CASE WHEN i%5000=0 THEN 'needle' ELSE 'ordinary' END)
+              FROM generate_series(1,260000) i''')
+        conn.execute(f'ANALYZE "{schema}".library_search_index')
+        rows, table_bytes = conn.execute(f'SELECT count(*), pg_total_relation_size(\'"{schema}".library_search_index\') FROM "{schema}".library_search_index').fetchone()
+    statements = []
+    class Spy:
+        def __init__(self, conn): self.conn = conn
+        def __enter__(self): self.conn.__enter__(); return self
+        def __exit__(self, *args): return self.conn.__exit__(*args)
+        def execute(self, sql, params=None):
+            statements.append((sql, params))
+            return self.conn.execute(sql, params)
+    repo = PostgresLibraryRepository(schema, connect=lambda: Spy(store._connect()))
+    start = time.perf_counter()
+    page = repo.search(AuthenticatedScope('scale-tenant', 'reader'), LibrarySearchQuery(scope='tenant', q='needle', limit=20))
+    elapsed = (time.perf_counter() - start) * 1000
+    plans = []
+    with store._connect() as conn:
+        for sql, params in statements:
+            plan = conn.execute('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql, params).fetchone()[0]
+            plans.append({'sql': sql, 'params': params, 'plan': plan})
+    report = {'case_id': 'L-SEARCH-260K', 'source_pin': '341f2bc0f49400f1801c65a185bb80eef155e925',
+              'seed_rows': rows, 'table_and_index_bytes': table_bytes, 'page_size': len(page.items),
+              'acl_filtered_total': page.total, 'first_search_elapsed_ms': elapsed,
+              'next_cursor_present': bool(page.next_cursor), 'plans': plans,
+              'limits': ['synthetic narrow metadata rows only', 'one tenant, public tenant releases',
+                         'one reader, no concurrent write load', 'not a 64 GiB test',
+                         'warm EXPLAIN run after first search', 'not hosted acceptance']}
+    (OUT / 'search_260k_plan.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+    assert rows == 260000 and page.total == 52 and len(page.items) == 20 and page.next_cursor
+    assert all('strpos(' in sql and 'search_vector @@' not in sql for sql, _ in statements)
+
+
+def test_observation_canonical_vega_to_library_boundary():
+    """L-VEGA-21: use the maintained valid 2.1 fixture, never a synthetic 2.2 payload."""
+    from services.control_plane.bff.tests.test_agora_widget_contracts_v2_1 import _widget, V2
+    from services.control_plane.bff.agora import widget_registry as wr
+    canonical = _widget(V2)
+    canonical['renderer_adapter'] = 'vega_lite'
+    canonical['dependency_pins']['vega'] = {'vega_lite': '5.21.0', 'vega': '5.30.0', 'vega_interpreter': '1.1.1'}
+    positive = wr.validate_widget_spec_any(canonical)
+    assert positive['valid'], positive
+    unpinned = copy.deepcopy(canonical)
+    unpinned['dependency_pins']['vega']['vega'] = 'latest'
+    negative = wr.validate_widget_spec_any(unpinned)
+    wrong_checksum = copy.deepcopy(canonical)
+    wrong_checksum['registry_checksum'] = 'sha256:' + '0' * 64
+    checksum_negative = wr.validate_widget_spec_any(wrong_checksum)
+    assert not checksum_negative['valid']
+    store = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema='audit_vega_' + uuid.uuid4().hex[:10])
+    client = make_app(store, Clock())
+    ws = make_workspace(client)
+    runtime = sample_widget(ws['workspace'])
+    runtime.update(widgetType=canonical['widget_type'], dataSource=canonical['data_source_id'],
+                   query=canonical['query'], chartSpec=canonical['chart_spec'], interactions=canonical['interactions'],
+                   sensitivity=canonical['sensitivity'], rendererAdapter=canonical['renderer_adapter'],
+                   dependencyPins=canonical['dependency_pins'])
+    r = client.post('/bff/agora/library/assets', headers=h(**{'Idempotency-Key': idem()}),
+                    json={'assetKind': 'widget', 'title': 'Canonical Vega 2.1 boundary', 'payload': runtime})
+    report = {'case_id': 'L-VEGA-21', 'canonical_contract': 'WidgetSpec 2.1 / ChartSpec 2.0 / registry.v2',
+              'canonical_positive': positive, 'unpinned_negative': negative, 'checksum_negative': checksum_negative,
+              'translated_workspace_widget': runtime, 'library_http_status': r.status_code, 'library_body': r.json(),
+              'meaning': '2.1 canonical validator accepts the pinned Vega fixture, but the legacy Library Workspace-widget ingress has no supported route for these fields; this is an integration gap, not a 2.2 regression.'}
+    (OUT / 'canonical_vega_boundary.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+    assert r.status_code == 422
+    assert not negative['valid'], 'Canonical 2.1 validator accepted the mutable Vega version latest'
+
+
+def test_governed_entitlement_http_positive_negative_and_recheck():
+    """L-ENTITLEMENT: production provider function, real SQL, no allow-all test wrapper."""
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    from services.control_plane.bff.agora.trading_room.library_entitlement import make_governed_library_entitlement_provider
+    from services.control_plane.bff.agora.trading_room.router import create_trading_room_router
+    from services.control_plane.bff.agora.trading_room.test_library_persistence import published
+    from services.control_plane.bff.agora.widget_registry import REGISTRY_RELEASE_FILES, load_registry
+    known = {s for v in REGISTRY_RELEASE_FILES for e in load_registry(v)[0].values() for s in e.get('allowed_data_sources', [])}
+    claims = {'u1': sorted(known)}
+    def identity(auth, session_cookie=None):
+        user, tenant, _ = (auth.replace('Bearer ', '').split('|') + ['', ''])[:3]
+        return {'user_id': user, 'tenant_id': tenant, 'roles': [], 'claims': {'data_sources': claims.get(user, [])}}
+    def bff_error(status, code, message, reason, **extra):
+        return HTTPException(status, {'code': getattr(code,'value',code), 'message':message,'reason':reason, **extra})
+    store = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema='audit_ent_' + uuid.uuid4().hex[:10])
+    app = FastAPI()
+    app.include_router(create_trading_room_router(
+        extract_identity=identity, require_read_role=lambda i:None, require_write_role=lambda i:None,
+        bff_error=bff_error, utc_now=Clock(), trading_room_store=store,
+        library_entitlement_fn=make_governed_library_entitlement_provider(lambda: known)))
+    client = TestClient(app)
+    ws = make_workspace(client)
+    asset, rel, _ = published(client, ws)
+    ws2 = make_workspace(client,'u2')
+    source = rel['dependencyLock']['data_requirements'][0]['data_source_id']
+    body={'workspaceId':ws2['workspace']['id'],'releaseId':rel['releaseId']}
+    def preview():
+        return client.post('/bff/agora/library/installations/preview',headers=h('u2',**{'Idempotency-Key':idem()}),json=body)
+    def apply(prev):
+        return client.post('/bff/agora/library/installations/apply',headers=h('u2',**{'Idempotency-Key':idem(),'If-Match':ws2['etag']}),json={'previewId':prev.json()['data']['previewId']})
+    unclaimed = preview()
+    assert unclaimed.status_code==201 and not unclaimed.json()['data']['canActivate']
+    denied = apply(unclaimed)
+    assert denied.status_code==422
+    claims['u2']=[source]
+    allowed=preview()
+    assert allowed.status_code==201 and allowed.json()['data']['canActivate']
+    claims['u2']=[]
+    revoked=apply(allowed)
+    assert revoked.status_code==422
+    claims['u2']=[source]
+    active=apply(allowed)
+    assert active.status_code==200,active.text
+    report={'case_id':'L-ENTITLEMENT','source':source,'provider':'make_governed_library_entitlement_provider',
+            'verified':{'unclaimed_preview_cannot_activate':True,'unclaimed_apply_status':denied.status_code,
+                        'claimed_preview_can_activate':True,'claim_removed_between_preview_and_apply_status':revoked.status_code,
+                        'claim_restored_apply_status':active.status_code},
+            'limits':['verified-identity boundary injected in test; no real hosted JWT issuer or claim provisioning tested',
+                      'same provider function wired by app_factory; no allow-all entitlement wrapper']}
+    (OUT/'governed_entitlement_http.json').write_text(json.dumps(report,indent=2)+'\n')
+
+
+@pytest.mark.parametrize('surface', ['library_asset', 'workspace_proposal'])
+def test_exact_envelope_replay_when_clock_advances(surface):
+    """L-REPLAY-META: §1.6 freezes original metadata, not only data and ETag."""
+    store = PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'], schema='audit_replay_' + uuid.uuid4().hex[:10])
+    clock=Clock()
+    client=make_app(store,clock)
+    if surface=='library_asset':
+        ws=make_workspace(client)
+        url='/bff/agora/library/assets'
+        body={'assetKind':'widget','title':'clock advance','payload':sample_widget(ws['workspace'])}
+    else:
+        url='/bff/agora/strategies/clock-check/trading-room/proposals'
+        body={'strategyVersion':'V4'}
+    headers=h(**{'Idempotency-Key':idem()})
+    first=client.post(url,headers=headers,json=body)
+    assert first.status_code==201,first.text
+    clock.iso='2026-06-22T10:00:01Z'
+    replay=client.post(url,headers=headers,json=body)
+    assert replay.status_code==201,replay.text
+    report={'case_id':'L-REPLAY-META-'+surface,'url':url,'first_status':first.status_code,'replay_status':replay.status_code,
+            'first_body':first.json(),'replay_body':replay.json(),
+            'first_etag':first.headers.get('etag'),'replay_etag':replay.headers.get('etag'),
+            'idempotency_replayed':replay.headers.get('idempotency-replayed'),
+            'data_unchanged':first.json()['data']==replay.json()['data'],
+            'entire_envelope_unchanged':first.json()==replay.json(),
+            'spec_reference':'SD_FREEZE_LIBRARY_PERSISTENCE §1.6, line 230: persist original response metadata; never substitute a new clock value'}
+    (OUT/f'replay_metadata_{surface}.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+    assert report['data_unchanged'] and report['first_etag']==report['replay_etag']
+    assert report['entire_envelope_unchanged'], 'Idempotent replay substituted current meta.snapshot_at'
+
+
+@pytest.mark.parametrize('budget', ['user_bytes', 'tenant_bytes', 'daily_payload_writes'])
+def test_library_apply_replay_payload_respects_shared_budget(monkeypatch, budget):
+    """L-REPLAY-QUOTA: controlled small budget makes the real SQL admission boundary observable."""
+    from services.control_plane.bff.agora.trading_room import library_budgets as B
+    from services.control_plane.bff.agora.trading_room.test_library_persistence import published, install, apply
+    schema='audit_quota_'+uuid.uuid4().hex[:10]
+    store=PostgresTradingRoomStore(dsn=os.environ['TEST_DATABASE_URL'],schema=schema)
+    client=make_app(store,Clock())
+    ws=make_workspace(client)
+    _, rel, _ = published(client,ws)
+    preview=install(client,rel['releaseId'],ws).json()['data']
+    repo=PostgresLibraryRepository(schema,connect=store._connect)
+    def snapshot():
+        with store._connect() as conn:
+            artifacts=conn.execute(f'SELECT count(*),COALESCE(sum(payload_bytes),0) FROM "{schema}".trading_room_idempotency_payloads').fetchone()
+            counts=conn.execute(f'SELECT daily_mutations_count,daily_payload_writes_count FROM "{schema}".library_quota_usage WHERE scope_key=%s',('user:t1:u1',)).fetchone()
+            installations=conn.execute(f'SELECT count(*) FROM "{schema}".library_installations').fetchone()[0]
+        return {'user_bytes':repo.user_retained_payload_bytes('t1','u1'), 'tenant_bytes':repo.tenant_retained_bytes('t1'),
+                'artifact_count':artifacts[0], 'artifact_payload_bytes':artifacts[1],
+                'daily_mutations':counts[0],'daily_payload_writes':counts[1],'installations':installations}
+    before=snapshot()
+    if budget=='user_bytes':
+        limit=before['user_bytes']+1
+        monkeypatch.setattr(B,'LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER',limit)
+    elif budget=='tenant_bytes':
+        limit=before['tenant_bytes']+1
+        monkeypatch.setattr(B,'LIBRARY_TENANT_AGGREGATE_CAP_BYTES',limit)
+    else:
+        limit=before['daily_payload_writes']
+        monkeypatch.setattr(B,'LIBRARY_DAILY_PAYLOAD_WRITES_PER_USER',limit)
+    r=apply(client,preview['previewId'],ws['etag'])
+    after=snapshot()
+    report={'case_id':'L-REPLAY-QUOTA-'+budget,'budget':budget,'controlled_limit':limit,
+            'before':before,'after':after,'http_status':r.status_code,'body':r.json(),
+            'meaning':'Only the in-process test budget is changed. SQL data and actual HTTP Library apply path are real. A new immutable replay artifact must be admitted under shared retained-byte and daily payload-write limits.',
+            'expected_http_status':429}
+    (OUT/f'replay_quota_{budget}.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+    assert r.status_code==429, f'Library apply created a replay artifact beyond {budget} shared budget: {report["before"]} -> {report["after"]}'

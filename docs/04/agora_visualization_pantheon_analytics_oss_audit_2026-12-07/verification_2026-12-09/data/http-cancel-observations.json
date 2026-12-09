@@ -1,0 +1,90 @@
+{
+  "C01": {
+    "cache": {
+      "entries": 0,
+      "bytes": 0,
+      "max_entries": 256,
+      "max_bytes": 16777216,
+      "ttl_seconds": 15.0,
+      "hits": 0,
+      "misses": 1,
+      "purges": 0,
+      "keys": []
+    },
+    "executor": {
+      "profile_version": "factor_exec_profile.v1",
+      "max_workers": 2,
+      "live_worker_count": 0,
+      "live_worker_pids": [],
+      "idle_worker_count": 0,
+      "queued_count": 0,
+      "queued_bytes": 0,
+      "in_flight_count": 0,
+      "completed_count": 0,
+      "rejected_budget_count": 0,
+      "rejected_busy_count": 0,
+      "deadline_exceeded_count": 0,
+      "cancelled_count": 0,
+      "terminated_worker_count": 0,
+      "reaped_worker_count": 0,
+      "restarted_worker_count": 0,
+      "reaped_pids": [],
+      "fairness": {
+        "tenant_queued": {},
+        "user_queued": {},
+        "tenant_in_flight": {},
+        "user_in_flight": {}
+      }
+    }
+  },
+  "C02": {
+    "asgi_request_cancelled": true,
+    "response_messages": [],
+    "cache": {
+      "entries": 1,
+      "bytes": 1517,
+      "max_entries": 256,
+      "max_bytes": 16777216,
+      "ttl_seconds": 15.0,
+      "hits": 0,
+      "misses": 2,
+      "purges": 0,
+      "keys": [
+        [
+          "sha256:ds1",
+          "factor_rule_eval.v2",
+          "pit.v1",
+          "sha256:76ac8f5792a76edd987b687dfae3bded1b89de1e5e3af4e613addaf15955c8e2",
+          "{\"cutoff\":\"2026-11-12T00:00:00Z\",\"dataset_ref\":\"d\",\"evaluator_semantics_version\":\"factor_rule_eval.v2\",\"frequency\":\"1d\",\"instrument\":\"X\",\"rule_digest\":\"ea5ce9cbd7b8257b2c8c63c092aa14bf7870e38b04d89b9b014bf5c1c2da80f4\",\"rule_ref\":\"r1\",\"window\":{\"end\":\"2026-11-12T00:00:00Z\",\"start\":\"2026-11-01T00:00:00Z\"}}"
+        ]
+      ]
+    },
+    "executor": {
+      "profile_version": "factor_exec_profile.v1",
+      "max_workers": 2,
+      "live_worker_count": 1,
+      "live_worker_pids": [
+        11
+      ],
+      "idle_worker_count": 1,
+      "queued_count": 0,
+      "queued_bytes": 0,
+      "in_flight_count": 0,
+      "completed_count": 1,
+      "rejected_budget_count": 0,
+      "rejected_busy_count": 0,
+      "deadline_exceeded_count": 0,
+      "cancelled_count": 0,
+      "terminated_worker_count": 0,
+      "reaped_worker_count": 0,
+      "restarted_worker_count": 1,
+      "reaped_pids": [],
+      "fairness": {
+        "tenant_queued": {},
+        "user_queued": {},
+        "tenant_in_flight": {},
+        "user_in_flight": {}
+      }
+    }
+  }
+}

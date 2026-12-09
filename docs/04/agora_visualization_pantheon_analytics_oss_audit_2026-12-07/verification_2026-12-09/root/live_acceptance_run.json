@@ -1,0 +1,11 @@
+{
+  "command": "python3 scripts/verify_agora_viz_v22_hosted_acceptance.py --fe-url https://app.dev.mvl-cap.tw --bff-url https://api.dev.mvl-cap.tw --fe-repo /workspace/scratch/cf851ce4a273/audit5_fe --json",
+  "cwd": "/workspace/scratch/cf851ce4a273/audit5_be",
+  "backend_source": "341f2bc0f49400f1801c65a185bb80eef155e925",
+  "frontend_source": "38ec85d27e26dd28e8787d244fbac8c04ff3374d",
+  "exit_code": 1,
+  "scope": "Read-only live GET; no login, hosted mutation, fixture setup, secret use or remote SQL. The separate unmerged run_agora_viz_v23_hosted_proof.py was not run.",
+  "stdout": "live_acceptance_confirmed_readonly.json",
+  "stderr": "live_acceptance_confirmed_readonly.stderr.log",
+  "initial_transport_failure": "live_acceptance.stderr.log"
+}
