@@ -323,10 +323,9 @@ def test_memory_large_receipt_is_exact_not_truncated_and_oversize_fails_pre_comm
     stored = next(iter(store._idempotency_receipts.values()))["response_body"]
     assert "_truncated" not in stored and "proposal" in stored
     monkeypatch.setattr(B, "IDEMPOTENCY_MAX_REPLAY_PAYLOAD_BYTES", 64)
-    from .library_models import LibraryError
-    with pytest.raises(LibraryError):
-        client.post("/bff/agora/strategies/s-big2/trading-room/proposals", headers=h(**{"Idempotency-Key": idem()}),
-                    json={"strategyVersion": "V4"})
+    over = client.post("/bff/agora/strategies/s-big2/trading-room/proposals", headers=h(**{"Idempotency-Key": idem()}),
+                       json={"strategyVersion": "V4"})
+    assert over.status_code == 413  # LibraryError translated to HTTP (PR #8646 residual b)
     assert "s-big2" not in json_dump(store._workspace_proposals)
 
 

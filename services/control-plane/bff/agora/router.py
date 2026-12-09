@@ -121,16 +121,20 @@ def make_fail_closed_entitlement_fn(
 ) -> Callable[[str, str], Set[str]]:
     """Library data-source entitlement: no provider, None, or any provider error => empty allowlist (deny)."""
 
-    def entitlement_fn(tenant_id: str, user_id: str) -> Set[str]:
+    def entitlement_fn(tenant_id: str, user_id: str, *, claimed_sources: Any = ()) -> Set[str]:
         if provider is None:
             return set()
         try:
-            allowed = provider(tenant_id, user_id)
+            if getattr(provider, "accepts_claimed_sources", False):
+                allowed = provider(tenant_id, user_id, claimed_sources=claimed_sources)
+            else:
+                allowed = provider(tenant_id, user_id)
         except Exception:
             logging.getLogger(__name__).exception("library entitlement provider failed; denying")
             return set()
         return set(allowed) if allowed is not None else set()
 
+    entitlement_fn.accepts_claimed_sources = True  # type: ignore[attr-defined]
     return entitlement_fn
 
 

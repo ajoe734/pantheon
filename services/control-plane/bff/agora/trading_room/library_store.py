@@ -413,12 +413,24 @@ class LibraryStoreMixin:
             row["daily_payload_writes_count"] = 0
         return row
 
+    @staticmethod
+    def _receipt_bytes(r: Dict[str, Any]) -> int:
+        body = r.get("response_body") or {}
+        if body.get("__lazy_receipt_payload__"):
+            return json_bytes(r) + int(body.get("payload_bytes") or 0)
+        return json_bytes(r)
+
     def user_retained_payload_bytes(self, tenant_id: str, user_id: str) -> int:
-        return sum(
+        """Revision payloads plus the user's idempotency receipts/replay payloads (32 MiB/user cap)."""
+        total = sum(
             int(r["payload_bytes"])
             for r in self._lib_revisions.values()
             if r["tenant_id"] == tenant_id and r["owner_user_id"] == user_id
         )
+        prefix = f"{tenant_id}|{user_id}|"
+        merged = dict(self._idempotency_receipts) if not self._library_only else {}
+        merged.update(self._lib_receipts)
+        return total + sum(self._receipt_bytes(r) for k, r in merged.items() if k.startswith(prefix))
 
     def tenant_retained_bytes(self, tenant_id: str) -> int:
         total = sum(int(r["payload_bytes"]) for r in self._lib_revisions.values() if r["tenant_id"] == tenant_id)
@@ -959,6 +971,10 @@ class LibraryStoreMixin:
                 "dashboardVersion": workspace.get("dashboardVersion"),
                 "etag": etag,
                 **(built.get("body") or {}),
+                # immutable exact-response snapshot: replay never re-reads live Workspace/installation objects
+                "workspace": copy.deepcopy(workspace),
+                "version": copy.deepcopy(version),
+                "installation": copy.deepcopy(built.get("installation")),
             }
             self.previews.sync_status()
             self._record_receipt(

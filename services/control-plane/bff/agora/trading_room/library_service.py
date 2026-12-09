@@ -38,6 +38,10 @@ from .library_models import (
     sha256_hex,
     validation,
 )
+from .library_entitlement import claimed_data_sources
+from .library_repository import (
+    AuthenticatedScope, LibrarySearchQuery, MemoryLibraryRepository, PostgresLibraryRepository,
+)
 from ..identity.scope import AGORA_SECURITY_REVOKE_PERMISSION, agora_permissions_for_identity
 from .library_store import LibraryOpResult, _iso, _norm, _parse
 from .routes.common import (
@@ -203,6 +207,7 @@ class LibraryService:
             "roles": set(self.trs._identity_roles(identity)),
             "groups": {str(g) for g in (groups or [])},
             "permissions": set(agora_permissions_for_identity(identity)),
+            "claimed_sources": set(claimed_data_sources(identity)),
         }
 
     @staticmethod
@@ -442,8 +447,9 @@ class LibraryService:
                 "revision_id": revision_id,
                 "content_sha256": content_sha,
             },
-            "plugins": [],
-            "factor_rules": [],
+            "plugins": self._plugin_pins(widgets, entries),
+            "vega_runtime": self._vega_runtime(widgets),
+            "factor_rules": self._factor_rule_pins(widgets),
             "data_requirements": [
                 {"data_source_id": str(w.get("dataSource") or ""), "required_fields": [],
                  "query_param_schema_digest": sha256_hex(w.get("query") or {}),
@@ -459,12 +465,87 @@ class LibraryService:
         return lock
 
     @staticmethod
+    def _pick(node: Any, *names: str) -> Any:
+        if isinstance(node, dict):
+            for n in names:
+                if node.get(n) not in (None, ""):
+                    return node[n]
+        return None
+
+    def _plugin_pins(self, widgets: List[Dict[str, Any]], entries: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Exact plugin pins from the widget's declared plugin, falling back to the registry release descriptor."""
+        pins: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for w in widgets:
+            wtype = str(w.get("widgetType") or "")
+            declared = w.get("plugin") if isinstance(w.get("plugin"), dict) else None
+            desc = (entries.get(wtype) or {}).get("plugin")
+            src = declared or (desc if isinstance(desc, dict) else None)
+            if not src:
+                continue
+            pin = {"widget_type": wtype, **{k: str(src.get(k) or "") for k in
+                   ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")}}
+            if not all(pin[k] for k in ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")):
+                raise validation("library_unpinned_dependency_rejected", "Plugin pin is incomplete")
+            pins[(wtype, pin["plugin_id"])] = pin
+        return [pins[k] for k in sorted(pins)]
+
+    def _vega_runtime(self, widgets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Vega runtime pin required (and exact) whenever any widget uses the vega_lite adapter."""
+        merged: Dict[str, str] = {}
+        needs = False
+        for w in widgets:
+            adapter = self._pick(w, "renderer_adapter", "rendererAdapter") or self._pick(w.get("chartSpec"), "adapter")
+            pins = self._pick(w, "dependency_pins", "dependencyPins") or {}
+            vega = pins.get("vega") if isinstance(pins, dict) else None
+            if adapter != "vega_lite" and not vega:
+                continue
+            needs = True
+            if not isinstance(vega, dict) or not all(vega.get(k) for k in ("vega_lite", "vega", "vega_interpreter")):
+                raise validation("library_unpinned_dependency_rejected", "vega_lite widget requires exact vega pins")
+            for k in ("vega_lite", "vega", "vega_interpreter"):
+                if _has_unpinned(str(vega[k])):
+                    raise validation("library_unpinned_dependency_rejected", "Vega runtime pins must be exact versions")
+                if merged.setdefault(k, str(vega[k])) != str(vega[k]):
+                    raise validation("library_unpinned_dependency_rejected", "Widgets pin conflicting Vega runtimes")
+        if not needs:
+            return None
+        return {
+            "chart_spec_version": "2.1",
+            "adapter_contract_version": merged["vega_interpreter"],
+            "release_build_manifest_ref": f"vega-lite@{merged['vega_lite']}+vega@{merged['vega']}",
+        }
+
+    def _factor_rule_pins(self, widgets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Factor-rule pins from FactorSeriesQueryV2-style widget queries (rule digest is the exact identity)."""
+        rules: Dict[str, Dict[str, Any]] = {}
+        for w in widgets:
+            q = w.get("query")
+            ref = self._pick(q, "rule_ref")
+            if not ref:
+                continue
+            digest = str(self._pick(q, "rule_digest") or "")
+            if not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise validation("library_unpinned_dependency_rejected", "Factor rule requires a 64-hex rule_digest")
+            rules[str(ref)] = {
+                "rule_ref": str(ref),
+                "rule_version": str(self._pick(q, "rule_version") or digest),
+                "rule_digest": digest,
+                "evaluator_semantics_version": str(self._pick(q, "evaluator_semantics_version") or "factor_rule_eval.v2"),
+                "parameter_schema_digest": sha256_hex(self._pick(q, "parameters") or {}),
+            }
+        return [rules[k] for k in sorted(rules)]
+
+    @staticmethod
     def _assert_pinned(lock: Dict[str, Any]) -> None:
         candidates = [str((lock.get("registry") or {}).get("registry_version") or "")]
         for plugin in lock.get("plugins") or []:
             candidates += [str(plugin.get("plugin_version") or ""), str(plugin.get("host_api_version") or "")]
         for rule in lock.get("factor_rules") or []:
             candidates.append(str(rule.get("rule_version") or ""))
+        vega_rt = lock.get("vega_runtime")
+        if vega_rt:
+            candidates += [str(vega_rt.get("adapter_contract_version") or ""),
+                           str(vega_rt.get("release_build_manifest_ref") or "")]
         for value in candidates:
             if _has_unpinned(value):
                 raise validation("library_unpinned_dependency_rejected", "Dependencies must be exact immutable versions")
@@ -528,63 +609,31 @@ class LibraryService:
             "projection_json": projection, "updated_at": now,
         }
 
+    def _repository(self) -> Any:
+        """SQL repository on Postgres stores; the memory double (same semantics) on the in-memory test store."""
+        repo = getattr(self, "_repo", None)
+        if repo is None:
+            if getattr(self.store, "schema", None) and getattr(self.store, "_connect", None):
+                repo = PostgresLibraryRepository(self.store.schema, connect=self.store._connect)
+            else:
+                repo = MemoryLibraryRepository(self.store)
+            self._repo = repo
+        return repo
+
     def search_library(self, identity: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """ACL, filters, sort, count and keyset pagination all run inside the repository (SQL on Postgres)."""
         caller = self._caller(identity)
-        scope = str(params.get("scope") or "all")
-        if scope not in ("mine", "collection", "shared", "tenant", "all"):
-            raise validation("library_search_scope_invalid", "scope must be mine|collection|shared|tenant|all")
-        page_size = max(1, min(int(params.get("page_size") or 20), 50))
-        try:
-            offset = int(base64.urlsafe_b64decode(str(params["cursor"]).encode()).decode()) if params.get("cursor") else 0
-        except Exception:
-            raise validation("library_cursor_invalid", "cursor is invalid")
-        needle = str(params.get("q") or "").lower().split()
-
-        def run(tx: Any) -> List[Dict[str, Any]]:
-            rows = []
-            for row in tx.search_rows.values():
-                if row["tenant_id"] != caller["tenant_id"]:
-                    continue
-                if not self._row_visible(tx, row, caller):
-                    continue
-                if scope == "mine" and not (row["entry_kind"] == "private_asset" or row["publisher_user_id"] == caller["user_id"]):
-                    continue
-                if scope == "collection" and row["entry_kind"] != "collection_entry":
-                    continue
-                if scope == "shared" and not (row["entry_kind"] == "shared_release" and row["visibility"] == "shared"):
-                    continue
-                if scope == "tenant" and not (row["entry_kind"] == "shared_release" and row["visibility"] == "tenant_published"):
-                    continue
-                if scope == "all" and row["entry_kind"] == "collection_entry":
-                    continue
-                if params.get("kind") and row["asset_kind"] != params["kind"]:
-                    continue
-                if params.get("renderer") and params["renderer"] not in row["renderer_modes"]:
-                    continue
-                if params.get("data_source") and params["data_source"] not in row["required_data_sources"]:
-                    continue
-                if params.get("compatibility") and row["compatibility_status"] != params["compatibility"]:
-                    continue
-                if params.get("publisher") and row["publisher_user_id"] != params["publisher"]:
-                    continue
-                if params.get("category") and params["category"] not in row["categories"]:
-                    continue
-                if params.get("tag") and params["tag"] not in row["tags"]:
-                    continue
-                if any(tok not in row["search_text"] for tok in needle):
-                    continue
-                rows.append(row)
-            rows.sort(key=lambda r: (r["updated_at"], r["search_row_id"]), reverse=True)
-            return copy.deepcopy(rows)
-
-        rows = self.store.library_read(run, tenant_id=caller["tenant_id"])
-        page = rows[offset: offset + page_size]
-        nxt = offset + page_size
-        return {
-            "items": [r["projection_json"] for r in page],
-            "total": len(rows),  # counted AFTER the access predicate
-            "nextCursor": base64.urlsafe_b64encode(str(nxt).encode()).decode() if nxt < len(rows) else None,
-        }
+        scope = AuthenticatedScope(
+            tenant_id=caller["tenant_id"], user_id=caller["user_id"],
+            roles=tuple(sorted(caller["roles"])), groups=tuple(sorted(caller["groups"])))
+        query = LibrarySearchQuery(
+            scope=str(params.get("scope") or "all"), q=str(params.get("q") or ""), kind=params.get("kind"),
+            renderer=params.get("renderer"), data_source=params.get("data_source"),
+            compatibility=params.get("compatibility"), publisher=params.get("publisher"),
+            category=params.get("category"), tag=params.get("tag"),
+            limit=int(params.get("page_size") or 20), cursor=params.get("cursor"))
+        page = self._repository().search(scope, query)
+        return {"items": page.items, "total": page.total, "nextCursor": page.next_cursor}
 
     def _row_visible(self, tx: Any, row: Dict[str, Any], caller: Dict[str, Any]) -> bool:
         if row["owner_scope_user_id"] is not None:
@@ -1021,10 +1070,18 @@ class LibraryService:
         return {"status": status, "registryDrift": drift, "missingSources": missing}
 
     def _allowed_sources(self, caller: Dict[str, Any]) -> Optional[Set[str]]:
+        """Fail-closed: no provider / None / provider error => empty allowlist (never allow-all)."""
         if self.entitlement_fn is None:
-            return None
-        allowed = self.entitlement_fn(caller["tenant_id"], caller["user_id"])
-        return None if allowed is None else set(allowed)
+            return set()
+        try:
+            if getattr(self.entitlement_fn, "accepts_claimed_sources", False):
+                allowed = self.entitlement_fn(
+                    caller["tenant_id"], caller["user_id"], claimed_sources=caller.get("claimed_sources", ()))
+            else:
+                allowed = self.entitlement_fn(caller["tenant_id"], caller["user_id"])
+        except Exception:
+            return set()
+        return set() if allowed is None else allowed
 
     def _missing_source_widgets(self, caller: Dict[str, Any], lock: Dict[str, Any],
                                 deselected: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
@@ -1484,7 +1541,8 @@ class LibraryService:
             asset["current_draft_revision_id"] = rev["revision_id"]
             asset["etag"] = self._asset_etag(asset)
             self._reindex_asset(tx, asset, now)
-            return LibraryOpResult(status=201, etag=asset["etag"], body={"assetId": asset_id}, ref={"assetId": asset_id},
+            view = self._asset_view(asset, tx, caller, owner_view=True)
+            return LibraryOpResult(status=201, etag=asset["etag"], body={"asset": view}, ref={"assetId": asset_id},
                                    audit={"asset_id": asset_id, "revision_id": rev["revision_id"],
                                           "payload_bytes_delta": rev["payload_bytes"], "summary": {"verified": verified}})
 
@@ -1492,28 +1550,8 @@ class LibraryService:
                             metadata_bytes=json_bytes(meta))
 
     def render_result(self, result: AtomicCommitResult, identity: Any) -> Dict[str, Any]:
-        """Response body for a fresh or replayed commit (truncated receipts are rebuilt from refs)."""
-        body = result.response_body
-        if not body.get("_truncated") and not (set(body) == {"assetId"}):
-            return body
-        ref = body.get("_ref") or body
-        caller = self._caller(identity)
-        if "exportOf" in ref:
-            def run(tx: Any) -> Dict[str, Any]:
-                return self._build_package(tx, caller, asset_id=ref["exportOf"].get("assetId"),
-                                           release_id=ref["exportOf"].get("releaseId"))
-            return self.store.library_read(run, tenant_id=caller["tenant_id"])
-        if ref.get("assetId") and not ref.get("releaseId"):
-            return {"asset": self.get_asset(ref["assetId"], identity)[0]}
-        if ref.get("releaseId"):
-            return {"release": self.get_release(ref["releaseId"], identity)}
-        if ref.get("installationId"):
-            return {"installation": self.get_installation(ref["installationId"], identity)}
-        if ref.get("entryId"):
-            def run2(tx: Any) -> Dict[str, Any]:
-                return {"entry": self._collection_view(tx, self._own_collection(tx, ref["entryId"], caller), caller)}
-            return self.store.library_read(run2, tenant_id=caller["tenant_id"])
-        return body
+        """Response body for a fresh or replayed commit: always the exact immutable stored response."""
+        return result.response_body
 
     # ------------------------------------------------------------------
     # installations: preview / apply / upgrade / rollback / uninstall
@@ -1887,11 +1925,13 @@ class LibraryService:
         )
 
     def workspace_for_receipt(self, body: Dict[str, Any], identity: Any) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-        workspace, scope = self.trs.load_workspace_for_identity(
-            workspace_id=str(body.get("workspaceId")), identity=identity)
-        version = self.store.get_workspace_version_record(
-            workspace["id"], str(body.get("versionId")), tenant_id=scope["tenant_id"], user_id=scope["user_id"])
-        return workspace, version
+        """Replay of a Workspace commit: exact immutable snapshot from the receipt, after re-checking the caller's access."""
+        self.trs.load_workspace_for_identity(workspace_id=str(body.get("workspaceId")), identity=identity)  # 404 if no access
+        workspace = body.get("workspace")
+        if not isinstance(workspace, dict):
+            raise LibraryError(409, "RESOURCE_CONFLICT", "library_replay_snapshot_missing",
+                               "Idempotent receipt has no immutable response snapshot")
+        return copy.deepcopy(workspace), copy.deepcopy(body.get("version"))
 
     def _preview_workspace(self, preview_id: str, caller: Dict[str, Any]) -> str:
         def run(tx: Any) -> Optional[str]:

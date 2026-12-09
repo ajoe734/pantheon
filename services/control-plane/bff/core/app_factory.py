@@ -1651,7 +1651,18 @@ def mount_bff_routers(
             )
         return journal_owner
 
+    from ..agora.trading_room.library_entitlement import make_governed_library_entitlement_provider
+
+    def _library_known_sources() -> Any:
+        from ..agora.widget_registry import REGISTRY_RELEASE_FILES, load_registry
+        sources: set = set()
+        for version in REGISTRY_RELEASE_FILES:
+            entries, _checksum = load_registry(version)
+            sources.update(s for e in entries.values() for s in (e.get("allowed_data_sources") or []))
+        return sources
+
     agora_router = create_agora_router(
+        library_entitlement_provider=make_governed_library_entitlement_provider(_library_known_sources),
         extract_identity=_dep("_extract_identity"),
         require_read_role=_dep("_require_read_role"),
         require_write_role=_dep("_require_operator_role"),

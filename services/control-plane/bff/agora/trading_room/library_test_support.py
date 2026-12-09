@@ -22,6 +22,20 @@ class Clock:
         return self.iso
 
 
+class _AllowAllSources(set):
+    """TEST-ONLY allowlist that contains every source (production service is fail-closed)."""
+
+    def __contains__(self, item: object) -> bool:
+        return True
+
+
+def _test_entitlement(fn: Any) -> Any:
+    def wrapped(tenant_id: str, user_id: str, **_kw: Any) -> Any:
+        allowed = fn(tenant_id, user_id) if fn is not None else None
+        return _AllowAllSources() if allowed is None else allowed
+    return wrapped
+
+
 def make_app(store: TradingRoomStore, clock: Optional[Clock] = None, *, entitlement_fn: Any = None) -> TestClient:
     clock = clock or Clock()
 
@@ -41,7 +55,7 @@ def make_app(store: TradingRoomStore, clock: Optional[Clock] = None, *, entitlem
     app = FastAPI()
     app.include_router(create_trading_room_router(
         extract_identity=_extract, require_read_role=lambda _i: None, require_write_role=lambda _i: None,
-        bff_error=_bff_error, utc_now=clock, trading_room_store=store, library_entitlement_fn=entitlement_fn,
+        bff_error=_bff_error, utc_now=clock, trading_room_store=store, library_entitlement_fn=_test_entitlement(entitlement_fn),
     ))
     client = TestClient(app)
     client.clock = clock  # type: ignore[attr-defined]
