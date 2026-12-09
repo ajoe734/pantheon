@@ -1,0 +1,271 @@
+{
+ "schema_version": 1,
+ "area": "bff",
+ "rule": "docs/operations/test-wall-clock-baseline/README.md",
+ "entries": [
+  {
+   "path": "services/control-plane/bff/evolution/test_journal_phases.py",
+   "function": "test_independent_owner_phases_overlap",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_bff_downstream_health_monitor.py",
+   "function": "TestIncidentDeliveryRetryWindow.test_incident_backoff_hard_ceiling_is_sixty_seconds",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_bff_downstream_health_monitor.py",
+   "function": "TestIncidentDeliveryRetryWindow.test_incident_retry_window_is_capped_backoff_covering_fifteen_minutes",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_bff_downstream_health_monitor.py",
+   "function": "test_get_state_accelerates_prune_cadence_while_backlog_batch_is_full",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_bff_downstream_health_monitor.py",
+   "function": "test_maintenance_skips_instead_of_waiting_when_writer_holds_lock",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_bff_downstream_health_monitor.py",
+   "function": "test_request_thread_outcome_does_not_wait_on_health_write_lock",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_downstream_health_monitor.py",
+   "function": "TestBoundedHealthPruneAtHostedScale.test_500k_plus_outbox_and_870k_dead_letter_backlog_drain_under_500ms",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_alerts_timeout_returns_degraded_envelope_without_hanging",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_evidence_610ms_owner_read_completes_under_evidence_route_budget",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_evidence_slow_read_completes_without_hanging",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_evidence_timeout_returns_degraded_envelope_without_hanging",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_evolution_journal_preserves_synchronous_dispatch_filters_and_errors",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_health_and_auth_rejection_stay_responsive_while_evolution_journal_read_is_slow",
+   "count": 3,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_health_and_auth_rejection_stay_responsive_while_ranking_read_is_slow",
+   "count": 3,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_health_stays_fast_while_alerts_read_is_slow",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_human_inbox_slow_read_completes_without_hanging",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_human_inbox_timeout_returns_degraded_envelope_without_hanging",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_jobs_router_returns_narrow_port_records_without_legacy_reader",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_jobs_router_uses_narrow_port_without_delaying_health",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+   "function": "test_ranking_drilldown_and_recommendations_preserve_synchronous_dispatch_and_errors",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/test_tj_e2e_005_trade_journeys_read_api.py",
+   "function": "test_tj_e2e_005_list_pagination_handles_many_journeys_within_budget.scenario",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_agora_interaction_worker_runtime_wiring.py",
+   "function": "test_healthcheck_cold_start_under_5s_deadline",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_artifact_catalog_indexed_paging.py",
+   "function": "test_ten_times_population_keeps_per_page_rows_and_latency_flat",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_artifact_catalog_registry.py",
+   "function": "test_artifact_catalog_merges_251_registry_bundles_and_2_research_outputs_newest_first_and_pages_all",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_attribution_views.py",
+   "function": "test_reads_complete_within_management_gate_budget",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_evidence_source_backend.py",
+   "function": "test_hung_owner_is_unavailable_inside_route_budget_with_null_summary",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_human_inbox_governance_latency.py",
+   "function": "test_real_http_owner_readers_propagate_deadline_dedupe_sources_and_preserve_nonmanagement_defaults",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_human_inbox_governance_latency.py",
+   "function": "test_slow_governance_source_degrades_governance_review_queue_with_read_timeout_alone",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_human_inbox_governance_latency.py",
+   "function": "test_three_delayed_governance_sources_complete_within_one_second_budget_and_dedupe_approvals",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_human_inbox_truth.py",
+   "function": "test_a_stalled_contributor_degrades_alone_and_the_rest_are_returned",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_human_inbox_truth.py",
+   "function": "test_open_incidents_and_proposed_approvals_are_listed_with_one_filtered_owner_read",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_management_read_budget.py",
+   "function": "test_data_sources_times_out_as_typed_unavailable_not_a_healthy_cache",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_meetings_human_inbox.py",
+   "function": "test_common_owner_deadline_never_extends_parent",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209",
+   "allowed": true,
+   "reason": "asserts that a propagated deadline value equals the parent's deadline object; it reads the deadline, it does not bound elapsed time"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_meetings_views.py",
+   "function": "test_200_meetings_reads_complete_within_management_gate_budget",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_persona_fleet_current_latency.py",
+   "function": "test_delayed_defaults_league_and_pools_overlap_instead_of_serializing",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209",
+   "allowed": true,
+   "reason": "asserts only that the returned rows are non-empty; the elapsed value from the same helper is not asserted here"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_quarter_evidence_linked_filter.py",
+   "function": "test_real_postgres_owner_and_four_concurrent_bff_routes",
+   "count": 2,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py",
+   "function": "test_deadline_is_enforced_on_every_path",
+   "count": 3,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_shell_summary_jobs_read.py",
+   "function": "test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner_pages",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_shell_summary_jobs_read.py",
+   "function": "test_stalled_source_does_not_delay_beyond_budget_and_other_counts_hold",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_strategy_list_latency.py",
+   "function": "test_scale_7500_default_page_bounded_overlapped_reads_within_sla",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_strategy_operational_status.py",
+   "function": "test_default_list_pool_contention_fails_truthfully_within_request_deadline",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_strategy_registry_owner_prerequisite.py",
+   "function": "TestHttpRequestJsonMethodDispatch.test_timeout_raises_when_owner_does_not_respond",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209"
+  },
+  {
+   "path": "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py",
+   "function": "test_gen2_servant_paper_book_drawdown_actions_redraft_passes_gen2_binding_id_and_renews",
+   "count": 1,
+   "sweep_task": "TEST-WALL-CLOCK-SWEEP-BFF-20261209",
+   "allowed": true,
+   "reason": "asserts a scheduled next_check_at timestamp is more than ten hours after a captured now; it compares a stored timestamp, not measured elapsed time"
+  }
+ ]
+}
