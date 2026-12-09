@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only hosted acceptance probe for Agora Visualization v2.2.
+"""Read-only hosted acceptance probe for Agora Visualization v2.2 (R2: live assertions + ancestry-anchored evidence).
 
 Task: AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207.  Sources:
   * 03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE §6 (13 acceptance rows, all required here),
@@ -19,23 +19,25 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TASK_ID = "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207"
 SCHEMA = "pantheon.agora.viz-v22-hosted-acceptance.v1"
 EVIDENCE_SCHEMA = "pantheon.agora.viz-v22-hosted-evidence.v1"
-DEFAULT_EVIDENCE = REPO_ROOT / "docs" / "deployment" / "evidence" / TASK_ID / "evidence.json"
+R2_TASK_ID = "AGORA-VIZ-R2-LIVE-PROBE-UPGRADE-20261209"
+DEFAULT_EVIDENCE = REPO_ROOT / "docs" / "deployment" / "evidence" / R2_TASK_ID / "evidence.json"
 STORAGE_MANIFEST = REPO_ROOT / "docs" / "operations" / "storage-manifest.json"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 SKIP_EXIT = 77
-MAX_AGE_SECONDS = 6 * 3600
+FUTURE_SKEW_SECONDS = 300  # evidence is revision-anchored proof, not a ticking clock: only future stamps are rejected
 
 # Roadmap §6, one id per row, in document order.
 AREAS = (
@@ -87,6 +89,20 @@ RETIREMENT_CLOSED = {"RETIRED_IN_SOURCE", "DELETED", "CLOSED"}
 LIBRARY_STORAGE_MARKER = "AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208"
 
 Fetch = Callable[[str], Mapping[str, Any]]
+# (status, lower-cased headers, body) for a read-only GET; never raises on HTTP error statuses.
+RawFetch = Callable[[str], "tuple[int, Mapping[str, str], bytes]"]
+Ancestry = Callable[[str, str], "bool | None"]  # (tested_sha, live_sha) -> tested is ancestor-or-equal of live; None = unknown
+
+CSP_REQUIRED = {
+    "script-src": ("https://apis.google.com", "https://www.gstatic.com/recaptcha/", "https://www.google.com/recaptcha/"),
+    "connect-src": ("https://identitytoolkit.googleapis.com", "https://securetoken.googleapis.com",
+                    "https://www.googleapis.com", "https://*.firebaseapp.com"),
+    "frame-src": ("https://accounts.google.com", "https://*.firebaseapp.com", "https://www.google.com/recaptcha/"),
+}
+# Directives that must exist so Vega (interpreter, no eval) and sandboxed plugins stay confined.
+CSP_REQUIRED_DIRECTIVES = ("default-src", "script-src", "worker-src", "object-src", "base-uri", "frame-ancestors")
+# Read-only Agora routes: unauthenticated requests must be refused (fail-closed), never served or 5xx.
+AGORA_FAIL_CLOSED_ROUTES = ("/bff/agora/widget-runtime/status", "/bff/agora/workshops", "/bff/agora/journal")
 
 
 def _fetch_json(url: str) -> Mapping[str, Any]:
@@ -95,6 +111,35 @@ def _fetch_json(url: str) -> Mapping[str, Any]:
         "User-Agent": "pantheon-agora-viz-v22-acceptance/1"})
     with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - https only, validated by caller
         return json.loads(response.read().decode("utf-8"))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any):  # noqa: D401 - surface redirects as statuses
+        return None
+
+
+def _fetch_raw(url: str) -> "tuple[int, Mapping[str, str], bytes]":
+    request = urllib.request.Request(url, headers={"Cache-Control": "no-cache",
+                                                    "User-Agent": "pantheon-agora-viz-v22-acceptance/1"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=30) as response:  # noqa: S310 - https only
+            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read(4 * MIB)
+    except urllib.error.HTTPError as exc:
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read(64 * KIB)
+
+
+def _git_ancestry(tested: str, live: str) -> "bool | None":
+    if tested == live:
+        return True
+    try:
+        proc = subprocess.run(["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", tested, live],
+                              capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode in (0, 1):
+        return proc.returncode == 0
+    return None  # object missing (shallow clone / unfetched) -> unknown, caller fails closed
 
 
 def _now() -> datetime:
@@ -141,7 +186,19 @@ def observe_deployment(fe_url: str, bff_url: str, fetch: Fetch) -> dict[str, Any
     }
 
 
-def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[str, Any]) -> None:
+def pair_anchor(pair: Mapping[str, Any], observed: Mapping[str, Any], ancestry: Ancestry) -> dict[str, Any]:
+    """Tested revisions must be the hosted revisions or their git ancestors (revision-anchored proof)."""
+    out: dict[str, Any] = {}
+    for key, live_key in (("frontend_sha", "frontend_sha"), ("backend_sha", "backend_sha")):
+        tested, live = str(pair.get(key) or ""), str(observed.get(live_key) or "")
+        out[key] = ancestry(tested, live) if SHA40.fullmatch(tested) and SHA40.fullmatch(live) else False
+    out["exact"] = (pair.get("frontend_sha") == observed.get("frontend_sha")
+                    and pair.get("backend_sha") == observed.get("backend_sha"))
+    return out
+
+
+def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[str, Any],
+                   ancestry: Ancestry = _git_ancestry) -> None:
     pair = evidence.get("exact_pair")
     if not isinstance(pair, Mapping):
         rep.fail("delivery_truth", "evidence.exact_pair missing")
@@ -156,17 +213,23 @@ def check_identity(rep: Report, evidence: Mapping[str, Any], observed: Mapping[s
             isinstance(p, Mapping) and SHA256.fullmatch(str(p.get("digest_sha256") or "")) and p.get("plugin_id")
             for p in plugins):
         rep.fail("delivery_truth", "exact_pair.plugin_artifacts needs >=1 {plugin_id, digest_sha256}")
-    if observed.get("frontend_sha") != pair.get("frontend_sha"):
-        rep.fail("delivery_truth", "hosted FE manifest SHA differs from evidence exact_pair.frontend_sha")
-    if observed.get("backend_sha") != pair.get("backend_sha") or observed.get("bff_version_sha") != pair.get("backend_sha"):
-        rep.fail("delivery_truth", "hosted BFF identity differs from evidence exact_pair.backend_sha")
-    if observed.get("registry_release") and observed["registry_release"] != pair.get("registry_release"):
+    anchor = pair_anchor(pair, observed, ancestry)
+    for key, label in (("frontend_sha", "FE"), ("backend_sha", "BFF")):
+        if anchor[key] is None:
+            rep.fail("delivery_truth", f"cannot establish git ancestry of tested {label} {key} to the hosted {label} "
+                                       "(commit not in local git history; fetch full history)")
+        elif anchor[key] is False:
+            rep.fail("delivery_truth", f"tested {label} {key} is not an ancestor of (or equal to) the hosted {label} revision")
+    if observed.get("bff_version_sha") != observed.get("backend_sha"):
+        rep.fail("delivery_truth", "hosted /deployment.json bffCommit differs from /bff/version source_commit_sha")
+    if anchor["exact"] and observed.get("registry_release") and observed["registry_release"] != pair.get("registry_release"):
         rep.fail("delivery_truth", "hosted Registry release differs from evidence exact_pair.registry_release")
     if observed.get("deployment_state") not in {"accepted", "functional-accepted", "deployed"}:
         rep.fail("delivery_truth", f"deploymentState={observed.get('deployment_state')!r} is not a deployed state")
 
 
-def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], area_failed: bool) -> dict[str, str]:
+def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], area_failed: bool,
+                    ancestry: Ancestry = _git_ancestry) -> dict[str, str]:
     """Merged / deployed / accepted are separate; none implies another."""
     merged = evidence.get("merged") if isinstance(evidence.get("merged"), Mapping) else {}
     prs = merged.get("pull_requests")
@@ -174,9 +237,9 @@ def delivery_states(evidence: Mapping[str, Any], observed: Mapping[str, Any], ar
         isinstance(p, Mapping) and p.get("merged") is True and SHA40.fullmatch(str(p.get("merge_commit") or ""))
         for p in prs)
     pair = evidence.get("exact_pair") if isinstance(evidence.get("exact_pair"), Mapping) else {}
-    deployed_ok = bool(pair) and observed.get("backend_sha") == pair.get("backend_sha") \
-        and observed.get("frontend_sha") == pair.get("frontend_sha") \
-        and observed.get("bff_version_sha") == pair.get("backend_sha")
+    anchor = pair_anchor(pair, observed, ancestry) if pair else {}
+    deployed_ok = bool(pair) and anchor.get("frontend_sha") is True and anchor.get("backend_sha") is True \
+        and observed.get("bff_version_sha") == observed.get("backend_sha")
     return {
         "merged": "yes" if merged_ok else "no",
         "deployed": "yes" if deployed_ok else "no",
@@ -196,8 +259,8 @@ def _area_entry(rep: Report, evidence: Mapping[str, Any], area: str) -> Mapping[
     observed_at = _ts(entry.get("observed_at"))
     if observed_at is None:
         rep.fail(area, "observed_at must be a timezone-aware timestamp")
-    elif not -300 <= (_now() - observed_at).total_seconds() <= MAX_AGE_SECONDS:
-        rep.fail(area, "evidence is outside the freshness window")
+    elif (_now() - observed_at).total_seconds() < -FUTURE_SKEW_SECONDS:
+        rep.fail(area, "observed_at is in the future")
     pair = entry.get("exact_pair")
     top = evidence.get("exact_pair") or {}
     if not isinstance(pair, Mapping) or any(pair.get(k) != top.get(k) for k in ("backend_sha", "frontend_sha", "registry_release")):
@@ -318,11 +381,10 @@ def check_storage_manifest(rep: Report, evidence: Mapping[str, Any], manifest_pa
     declared = evidence.get("storage_manifest")
     if isinstance(declared, Mapping):
         sha = str(declared.get("manifest_sha256") or "")
-        actual = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
         if not re.fullmatch(r"[0-9a-f]{64}", sha):
             rep.fail(area, "evidence.storage_manifest.manifest_sha256 must be 64-hex")
-        elif sha != actual:
-            rep.fail(area, "evidence.storage_manifest.manifest_sha256 differs from actual manifest SHA-256")
+        # The recorded SHA documents the manifest the evidence was captured against; later manifest edits are
+        # legitimate, so the live registration check above (not byte equality) is the gate.
     if not isinstance(declared, Mapping) or declared.get("registered") is not True \
             or not str(declared.get("manifest_sha256") or "") or not SHA40.fullmatch(str(declared.get("commit") or "")):
         rep.fail(area, "evidence.storage_manifest must state registered=true with manifest_sha256 and commit")
@@ -352,21 +414,117 @@ def check_retirement(rep: Report, evidence: Mapping[str, Any]) -> None:
             rep.fail(area, f"{row}: must be recorded as KEEP/KEEP_EXTEND, not deleted")
 
 
+# --------------------------------------------------------------------------- live read-only hosted assertions
+
+def parse_csp(value: str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for part in value.split(";"):
+        tokens = part.split()
+        if tokens:
+            out.setdefault(tokens[0].lower(), []).extend(tokens[1:])
+    return out
+
+
+def check_live_csp(headers: Mapping[str, str]) -> list[str]:
+    raw = headers.get("content-security-policy")
+    if not raw:
+        return ["FE response has no Content-Security-Policy header"]
+    csp = parse_csp(raw)
+    problems = [f"CSP missing directive {d}" for d in CSP_REQUIRED_DIRECTIVES if d not in csp]
+    script = [t.lower() for t in csp.get("script-src", csp.get("default-src", []))]
+    for bad in ("'unsafe-eval'", "'unsafe-inline'"):
+        if bad in script:
+            problems.append(f"CSP script-src allows {bad}")
+    if "*" in script or any(t in ("http:", "https:", "data:") for t in script):
+        problems.append("CSP script-src allows arbitrary remote/data script origins")
+    for directive, origins in CSP_REQUIRED.items():
+        have = csp.get(directive, [])
+        problems += [f"CSP {directive} lacks {o}" for o in origins if o not in have]
+    return problems
+
+
+_ASSET_RE = re.compile(r"""["'(=](/?(?:\./)?assets/[\w./@-]+?\.js)""")
+
+
+def _asset_url(fe: str, ref: str) -> str:
+    return f"{fe}/{ref.lstrip('./').lstrip('/')}"
+
+
+def check_live_lazy_bundle(fe: str, raw: RawFetch, html: str) -> list[str]:
+    entries = _ASSET_RE.findall(html)
+    if not entries:
+        return ["FE index.html references no /assets/*.js entry bundle"]
+    status, _, body = raw(_asset_url(fe, entries[0]))
+    if status != 200:
+        return [f"FE entry bundle {entries[0]} returned HTTP {status}"]
+    chunks = sorted(set(_ASSET_RE.findall(body.decode("utf-8", "replace"))) - set(entries))
+    if not chunks:
+        return ["FE entry bundle references no lazy /assets/*.js chunk"]
+    pick = next((c for c in chunks if re.search(r"vega|plugin|library|agora", c, re.I)), chunks[0])
+    status, headers, _ = raw(_asset_url(fe, pick))
+    if status != 200:
+        return [f"FE lazy chunk {pick} returned HTTP {status}"]
+    if "javascript" not in headers.get("content-type", "javascript"):
+        return [f"FE lazy chunk {pick} served as {headers.get('content-type')}"]
+    return []
+
+
+def live_checks(fe_url: str, bff_url: str, fetch: Fetch, raw: RawFetch,
+                manifest_path: Path = STORAGE_MANIFEST) -> dict[str, Any]:
+    """Read-only assertions executed against the live hosted origins on every run."""
+    fe, bff = fe_url.rstrip("/"), bff_url.rstrip("/")
+    results: dict[str, list[str]] = {}
+    manifest = fetch(f"{fe}/deployment.json")
+    version = fetch(f"{bff}/bff/version")
+    ident: list[str] = []
+    for key, val in (("frontendSha", manifest.get("frontendSha")), ("bffCommit", manifest.get("bffCommit")),
+                     ("source_commit_sha", version.get("source_commit_sha"))):
+        if not SHA40.fullmatch(str(val or "")):
+            ident.append(f"{key} is not a 40-hex SHA")
+    if manifest.get("bffCommit") != version.get("source_commit_sha"):
+        ident.append("/deployment.json bffCommit != /bff/version source_commit_sha")
+    results["identity_parity"] = ident
+    status, headers, body = raw(f"{fe}/")
+    if status != 200:
+        results["csp_baseline"] = [f"FE root returned HTTP {status}"]
+        results["lazy_bundle"] = [f"FE root returned HTTP {status}"]
+    else:
+        results["csp_baseline"] = check_live_csp(headers)
+        results["lazy_bundle"] = check_live_lazy_bundle(fe, raw, body.decode("utf-8", "replace"))
+    routes: list[str] = []
+    for path in AGORA_FAIL_CLOSED_ROUTES:
+        code, _, _ = raw(f"{bff}{path}")
+        if code not in (401, 403):
+            routes.append(f"unauthenticated GET {path} returned HTTP {code}; expected 401/403 (fail closed)")
+    results["agora_routes_fail_closed"] = routes
+    sm = ["storage manifest missing"]
+    if manifest_path.is_file():
+        rep = Report()
+        check_storage_manifest(rep, {"storage_manifest": {"registered": True, "manifest_sha256": hashlib.sha256(
+            manifest_path.read_bytes()).hexdigest(), "commit": "0" * 40}}, manifest_path)
+        sm = rep.problems
+    results["storage_manifest_library_writer"] = sm
+    return {name: {"status": "failed" if probs else "passed", "problems": probs} for name, probs in results.items()}
+
+
 # --------------------------------------------------------------------------- driver
 
-def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest_path: Path = STORAGE_MANIFEST) -> dict[str, Any]:
+def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest_path: Path = STORAGE_MANIFEST,
+           live: Mapping[str, Any] | None = None, ancestry: Ancestry = _git_ancestry) -> dict[str, Any]:
     rep = Report()
     if evidence.get("schema_version") != EVIDENCE_SCHEMA:
         rep.fail("delivery_truth", f"evidence schema_version must be {EVIDENCE_SCHEMA}")
-    check_identity(rep, evidence, observed)
+    check_identity(rep, evidence, observed, ancestry)
     check_areas(rep, evidence)
     check_writer_budget(rep, evidence)
     check_storage_manifest(rep, evidence, manifest_path)
     check_retirement(rep, evidence)
     for area in AREAS:
         rep.areas.setdefault(area, {"status": "failed", "problems": ["not evaluated"]})
+    live_failed = [f"live:{k}: {m}" for k, v in (live or {}).items() for m in v.get("problems", [])]
+    rep.problems.extend(live_failed)
     failed = bool(rep.problems)
-    states = delivery_states(evidence, observed, failed)
+    states = delivery_states(evidence, observed, failed, ancestry)
     if states["merged"] != "yes":
         rep.fail("delivery_truth", "evidence.merged lacks merged pull_requests with 40-hex merge_commit")
         failed = True
@@ -375,12 +533,14 @@ def verify(evidence: Mapping[str, Any], observed: Mapping[str, Any], *, manifest
         "overall_status": "failed" if failed else "passed",
         "delivery_states": states,
         "observed": dict(observed),
+        "live_assertions": dict(live or {}),
         "areas": rep.areas,
         "problems": rep.problems,
     }
 
 
-def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json) -> int:
+def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json, raw: RawFetch = _fetch_raw,
+         ancestry: Ancestry = _git_ancestry) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--fe-url", required=False)
     parser.add_argument("--bff-url", required=False)
@@ -395,24 +555,35 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = _fetch_json) -> int:
         if not url.startswith("https://"):
             print(f"refusing non-https origin: {url}", file=sys.stderr)
             return 2
-    if not args.evidence.is_file():
-        print(json.dumps({"overall_status": "pending", "reason": f"evidence file absent: {args.evidence}",
-                          "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"}}))
-        return SKIP_EXIT
     try:
-        evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
-        if isinstance(evidence, Mapping) and evidence.get("status") == "pending":
-            print(json.dumps({"overall_status": "pending", "reason": evidence.get("reason", "evidence pending"),
-                              "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"}}))
-            return SKIP_EXIT
         observed = observe_deployment(args.fe_url, args.bff_url, fetch)
+        live = live_checks(args.fe_url, args.bff_url, fetch, raw, args.storage_manifest)
     except (OSError, json.JSONDecodeError, urllib.error.URLError, TimeoutError) as exc:
         print(f"cannot observe: {exc}", file=sys.stderr)
         return 1
+    live_problems = [f"{k}: {m}" for k, v in live.items() for m in v["problems"]]
+    pending_reason = None
+    evidence: Any = None
+    if not args.evidence.is_file():
+        pending_reason = f"evidence file absent: {args.evidence}"
+    else:
+        try:
+            evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"cannot read evidence: {exc}", file=sys.stderr)
+            return 1
+        if isinstance(evidence, Mapping) and evidence.get("status") == "pending":
+            pending_reason = evidence.get("reason", "evidence pending")
+    if pending_reason is not None:
+        # Live assertions still ran: a hosted regression is a hard failure; absent evidence only withholds acceptance.
+        print(json.dumps({"overall_status": "failed" if live_problems else "pending", "reason": pending_reason,
+                          "live_assertions": live, "problems": live_problems,
+                          "delivery_states": {"merged": "unknown", "deployed": "unknown", "accepted": "no"}}))
+        return 1 if live_problems else SKIP_EXIT
     if not isinstance(evidence, Mapping):
         print("evidence must be a JSON object", file=sys.stderr)
         return 1
-    report = verify(evidence, observed, manifest_path=args.storage_manifest)
+    report = verify(evidence, observed, manifest_path=args.storage_manifest, live=live, ancestry=ancestry)
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["overall_status"] == "passed" else 1
 

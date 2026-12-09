@@ -2,7 +2,8 @@
 # acceptance-owner: AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207
 """Read-only release probe: Agora Visualization v2.2 program acceptance (Roadmap §6, 13 rows).
 
-Runs scripts/verify_agora_viz_v22_hosted_acceptance.py against the deployed pair. Exit 0 passed,
+Runs scripts/verify_agora_viz_v22_hosted_acceptance.py against the deployed pair. Every run executes live read-only
+assertions (identity parity, CSP baseline, lazy bundle, Agora fail-closed routes, storage manifest) regardless of evidence. Exit 0 passed,
 77 skipped (no real evidence document yet: acceptance is NOT claimed), 1 failed. Never mutates hosted state.
 """
 import os

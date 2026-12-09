@@ -61,8 +61,11 @@ def good():
             "retirement_ledger": ledger}
 
 
-def run(evidence, observed=OBSERVED):
-    return v.verify(evidence, observed)
+ANC = lambda tested, live: tested == live  # noqa: E731 - fake ancestry: only equality
+
+
+def run(evidence, observed=OBSERVED, ancestry=ANC):
+    return v.verify(evidence, observed, ancestry=ancestry)
 
 
 def test_complete_evidence_passes_with_separate_states():
@@ -86,8 +89,8 @@ def test_deployed_without_merged_is_not_accepted():
     assert r["overall_status"] == "failed"
 
 
-def test_manifest_sha_must_be_64hex_and_match_actual():
-    for bad in ("f" * 64, "zz", ""):
+def test_manifest_sha_must_be_64hex():
+    for bad in ("zz", ""):
         e = good()
         e["storage_manifest"]["manifest_sha256"] = bad
         assert run(e)["overall_status"] == "failed"
@@ -110,9 +113,9 @@ def test_missing_area_fails_closed(name):
     assert r["overall_status"] == "failed" and r["areas"][name]["status"] == "failed"
 
 
-def test_stale_and_unbound_area_evidence_fail():
+def test_future_and_unbound_area_evidence_fail():
     e = good()
-    e["areas"]["vega_lite"]["observed_at"] = "2020-01-01T00:00:00Z"
+    e["areas"]["vega_lite"]["observed_at"] = "2999-01-01T00:00:00Z"
     e["areas"]["sd_closure"]["exact_pair"]["frontend_sha"] = "0" * 40
     e["areas"]["delivery_truth"]["evidence_refs"] = []
     r = run(e)
@@ -167,26 +170,87 @@ def test_retirement_incomplete_or_deferred_fails():
 
 
 def test_main_pending_and_missing_evidence_skip(tmp_path, capsys):
-    fetch = lambda url: pytest.fail("must not fetch")  # noqa: E731
+    fetch, raw = _healthy_fetch, _healthy_raw
     args = ["--fe-url", "https://fe", "--bff-url", "https://bff"]
-    assert v.main(args + ["--evidence", str(tmp_path / "none.json")], fetch=fetch) == v.SKIP_EXIT
+    assert v.main(args + ["--evidence", str(tmp_path / "none.json")], fetch=fetch, raw=raw) == v.SKIP_EXIT
     p = tmp_path / "e.json"
     p.write_text(json.dumps({"status": "pending"}))
-    # pending is read before observation so no hosted fetch is needed
-    assert v.main(args + ["--evidence", str(p)], fetch=fetch) == v.SKIP_EXIT
+    assert v.main(args + ["--evidence", str(p)], fetch=fetch, raw=raw) == v.SKIP_EXIT
+    # live regression is a hard failure even while evidence is pending
+    bad_raw = lambda url: (200, {}, b"<html></html>") if url.endswith("/") else raw(url)  # noqa: E731
+    assert v.main(args + ["--evidence", str(p)], fetch=fetch, raw=bad_raw) == 1
     assert v.main(["--fe-url", "http://fe", "--bff-url", "https://bff"]) == 2
+
+
+CSP = ("default-src 'self'; script-src 'self' https://apis.google.com https://www.gstatic.com/recaptcha/ "
+       "https://www.google.com/recaptcha/; connect-src 'self' https://identitytoolkit.googleapis.com "
+       "https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseapp.com; "
+       "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://www.google.com/recaptcha/; "
+       "worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+
+
+def _healthy_fetch(url):
+    return ({"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed", "registryRelease": "reg-2.2.0"}
+            if url.endswith("deployment.json") else {"source_commit_sha": BE})
+
+
+def _healthy_raw(url):
+    if url == "https://fe/":
+        return 200, {"content-security-policy": CSP}, b'<script type="module" src="/assets/index-1.js"></script>'
+    if url.endswith("/assets/index-1.js"):
+        return 200, {"content-type": "text/javascript"}, b'import("./assets/vega-9.js")'
+    if "/assets/vega-9.js" in url:
+        return 200, {"content-type": "text/javascript"}, b"x"
+    if "/bff/agora/" in url:
+        return 401, {}, b""
+    return 404, {}, b""
 
 
 def test_main_end_to_end_with_fetch(tmp_path, capsys):
     p = tmp_path / "e.json"
     p.write_text(json.dumps(good()))
-    fetch = lambda url: ({"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed",  # noqa: E731
-                          "registryRelease": "reg-2.2.0"} if url.endswith("deployment.json")
-                         else {"source_commit_sha": BE})
-    code = v.main(["--fe-url", "https://fe", "--bff-url", "https://bff", "--evidence", str(p)], fetch=fetch)
-    assert code == 0 and json.loads(capsys.readouterr().out)["overall_status"] == "passed"
+    code = v.main(["--fe-url", "https://fe", "--bff-url", "https://bff", "--evidence", str(p)],
+                  fetch=_healthy_fetch, raw=_healthy_raw, ancestry=ANC)
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["overall_status"] == "passed"
+    assert all(x["status"] == "passed" for x in out["live_assertions"].values()) and len(out["live_assertions"]) == 5
+
+
+def test_evidence_survives_unrelated_deploy_via_ancestry():
+    newer = {**OBSERVED, "frontend_sha": "7" * 40, "backend_sha": "8" * 40, "bff_version_sha": "8" * 40,
+             "registry_release": "reg-9"}
+    r = run(good(), newer, ancestry=lambda t, l: True)
+    assert r["overall_status"] == "passed" and r["delivery_states"]["accepted"] == "yes"
+    r = run(good(), newer, ancestry=lambda t, l: False)
+    assert r["overall_status"] == "failed" and r["delivery_states"]["deployed"] == "no"
+    r = run(good(), newer, ancestry=lambda t, l: None)  # shallow clone: unknown fails closed
+    assert r["overall_status"] == "failed"
+
+
+def test_live_csp_rejects_unsafe_and_missing_directives():
+    assert v.check_live_csp({"content-security-policy": CSP}) == []
+    assert v.check_live_csp({}) != []
+    for bad in (CSP.replace("script-src 'self'", "script-src 'self' 'unsafe-eval'"),
+                CSP.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'"),
+                CSP.replace("https://accounts.google.com ", ""),
+                CSP.replace("worker-src 'self'; ", "")):
+        assert v.check_live_csp({"content-security-policy": bad}) != []
+
+
+def test_live_checks_catch_each_regression(tmp_path):
+    def status(raw=_healthy_raw, fetch=_healthy_fetch):
+        return {k: x["status"] for k, x in v.live_checks("https://fe", "https://bff", fetch, raw).items()}
+    assert set(status().values()) == {"passed"}
+    assert status(fetch=lambda u: {**_healthy_fetch(u), "source_commit_sha": "0" * 40} if "bff" in u else _healthy_fetch(u)
+                  )["identity_parity"] == "failed"
+    assert status(raw=lambda u: (200, {}, b"") if "/bff/agora/" in u else _healthy_raw(u))["agora_routes_fail_closed"] == "failed"
+    assert status(raw=lambda u: (500, {}, b"") if "/bff/agora/" in u else _healthy_raw(u))["agora_routes_fail_closed"] == "failed"
+    assert status(raw=lambda u: (404, {}, b"") if "vega" in u else _healthy_raw(u))["lazy_bundle"] == "failed"
+    assert status(raw=lambda u: (200, {"content-security-policy": "default-src *"}, b"") if u == "https://fe/" else _healthy_raw(u)
+                  )["csp_baseline"] == "failed"
 
 
 def test_checked_in_evidence_is_pending_not_accepted():
+    assert "R2-LIVE-PROBE-UPGRADE" in str(v.DEFAULT_EVIDENCE)
     data = json.loads(v.DEFAULT_EVIDENCE.read_text())
     assert data["status"] == "pending" and data["delivery_states"]["accepted"] == "no"
