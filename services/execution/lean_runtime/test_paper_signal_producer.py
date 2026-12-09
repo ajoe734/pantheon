@@ -6632,3 +6632,66 @@ def test_r2_post_retirement_terminal_preserves_paused_successor(pause_reason):
     assert producer.degraded_bindings == {}
     producer._daily_bar_reader.assert_not_called()
     producer._produce_current.assert_not_called()
+
+
+# --- decision mark session open (PAPER-DECISION-MARK-SESSION-OPEN-R1-20261209) ----------------------
+def _session_open_input(**opens):
+    return {"event_time": "2026-12-09T05:30:00Z", "session_opens": opens}
+
+
+def test_decision_session_open_prefers_official_opens_entry_of_the_session():
+    from services.execution.lean_runtime.paper_signal_producer import _decision_session_open
+
+    got = _decision_session_open(_session_open_input(
+        opens=[{"event_time": "2026-12-08T05:30:00Z", "open": 80.0},
+               {"event_time": "2026-12-09T05:30:00Z", "open": 90.0}],
+        provisional_opens=[{"event_time": "2026-12-09T05:30:00Z", "open": 91.0}]))
+    assert got == (90.0, "official")
+
+
+def test_decision_session_open_falls_back_to_provisional_then_null():
+    from services.execution.lean_runtime.paper_signal_producer import _decision_session_open
+
+    assert _decision_session_open(_session_open_input(
+        opens=[{"event_time": "2026-12-08T05:30:00Z", "open": 80.0}],
+        provisional_opens=[{"event_time": "2026-12-09T05:30:00Z", "open": 91.0}])) == (91.0, "collector_provisional")
+    assert _decision_session_open(_session_open_input(
+        opens=[{"event_time": "2026-12-08T05:30:00Z", "open": 80.0}])) == (None, None)
+    assert _decision_session_open({"event_time": "2026-12-09T05:30:00Z"}) == (None, None)
+    assert _decision_session_open(_session_open_input(
+        provisional_opens=[{"event_time": "2026-12-09T05:30:00Z", "open": -1}])) == (None, None)
+
+
+def _inline_snapshot():
+    return {
+        "closes": [100.0, 101.0, 102.0],
+        "symbol": "AAA",
+        "event_time": "2026-12-09T05:30:00Z",
+        "opens": [{"event_time": "2026-12-08T05:30:00Z", "open": 80.0}],
+        "provisional_opens": [{"event_time": "2026-12-09T05:30:00Z", "open": 100.5}],
+    }
+
+
+def test_market_input_for_binding_keeps_session_opens_and_features_unchanged():
+    from services.execution.lean_runtime.paper_signal_producer import (
+        _decision_session_open, _market_input_for_binding)
+
+    first = _market_input_for_binding({"market_input": _inline_snapshot()}, {}, now_iso=_NOW)
+    assert _decision_session_open(first) == (100.5, "collector_provisional")
+    assert "opens" not in first["features"] and "provisional_opens" not in first["features"]
+    assert "session_opens" not in first["features"]
+    # re-entry with an already resolved market input must not wipe the session opens
+    second = _market_input_for_binding({"market_input": first}, {}, now_iso=_NOW)
+    assert _decision_session_open(second) == (100.5, "collector_provisional")
+    assert second["features"] == first["features"]
+
+
+def test_target_portfolio_path_resolves_market_input_twice_and_keeps_session_open():
+    from services.execution.lean_runtime.paper_signal_producer import (
+        _decision_session_open, _market_input_for_binding)
+
+    once = _market_input_for_binding({"market_input": _inline_snapshot()}, {}, now_iso=_NOW)
+    twice = _market_input_for_binding({"market_input": once}, {}, now_iso=_NOW)
+    thrice = _market_input_for_binding({"market_input": twice}, {}, now_iso=_NOW)
+    assert _decision_session_open(thrice) == (100.5, "collector_provisional")
+    assert thrice["session_opens"] == once["session_opens"]

@@ -1651,3 +1651,126 @@ def test_member_virtual_book_truncated_reverse_split_00632r_exact_ratio(tmp_path
     assert gate["max_drawdown"] < 0.01
 
 
+
+
+# --- decision mark open lineage (PAPER-DECISION-MARK-SESSION-OPEN-R1-20261209) ---------------------------
+def _pmark(books, day, close, open_price=None, open_source=None, direction="LONG", symbol="2330.TW"):
+    member = {"artifact_id": "a", "version": "1.0.0", "checksum": "sha256:member", "virtual_only": True,
+              "view": {"direction": direction, "strength": 1}}
+    return books.observe(binding_id="b", envelope_checksum="e", symbol=symbol,
+                         event_time=f"{day}T05:30:00Z", price=close, open_price=open_price,
+                         open_source=open_source, source_ref="collector-close",
+                         members={"m": member}, bar_frequency="1d")
+
+
+def _rows(path):
+    [book] = _stored(path)["books"].values()
+    return book
+
+
+def test_provisional_open_fills_at_observe_and_is_replaced_by_official_in_one_pass(tmp_path):
+    path = tmp_path / "p.json"
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _pmark(books, "2026-12-08", 100.0, 99.0, "collector_provisional")
+    [summary] = _pmark(books, "2026-12-09", 110.0, 101.0, "collector_provisional")
+    assert [f["price"] for f in summary["fills"]] == [101.0]  # filled without waiting a day
+    book = _rows(path)
+    assert [(r["open"], r["open_source"]) for r in book["observations"]] == \
+        [(99.0, "collector_provisional"), (101.0, "collector_provisional")]
+    # never completed nor compared while provisional
+    assert "completed" not in book.get("official_open", {}) and "open_mismatch" not in book.get("official_open", {})
+    source.official("2330.TW", "2026-12-08", 99.0)
+    source.official("2330.TW", "2026-12-09", 102.0)
+    assert MemberVirtualBooks(path, official_open_source=source).complete_official_opens() == 2
+    book = _rows(path)
+    assert [(r["open"], r["open_source"]) for r in book["observations"]] == [(99.0, "official"), (102.0, "official")]
+    record = book["official_open"]
+    assert record["latest_official_bar"] == "2026-12-09"
+    assert record["provisional_replaced"]["2026-12-09T05:30:00Z"]["collector_open"] == 101.0
+    assert record["provisional_replaced"]["2026-12-09T05:30:00Z"]["official_open"] == 102.0
+    assert "open_mismatch" not in record and "completed" not in record
+    [summary] = MemberVirtualBooks(path).snapshot()
+    assert [f["price"] for f in summary["fills"]] == [102.0]  # fill recomputed with the watermark
+    assert summary["open_mismatch"] == [] and len(summary["official_open"]["provisional_replaced"]) == 2
+    assert summary["official_open"]["unresolved"] == []
+
+
+def test_provisional_row_is_revisited_after_a_pass_without_the_official_bar(tmp_path):
+    path = tmp_path / "p.json"
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _pmark(books, "2026-12-08", 100.0, 99.0, "collector_provisional")
+    assert books.complete_official_opens() == 0
+    assert books.complete_official_opens() == 0
+    assert [c[1] for c in source.calls].count(["2026-12-08"]) >= 2  # asked on every pass
+    source.official("2330.TW", "2026-12-08", 98.0)
+    assert MemberVirtualBooks(path, official_open_source=source).complete_official_opens() == 1
+    assert _rows(path)["observations"][0]["open"] == 98.0
+
+
+def test_replacement_changes_max_drawdown_and_official_row_is_never_overwritten(tmp_path):
+    path = tmp_path / "p.json"
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _pmark(books, "2026-12-08", 100.0, 100.0, "collector_provisional")
+    _pmark(books, "2026-12-09", 100.0, 100.0, "collector_provisional")
+    [before] = _pmark(books, "2026-12-10", 80.0, 100.0, "collector_provisional")
+    source.official("2330.TW", "2026-12-08", 100.0)
+    source.official("2330.TW", "2026-12-09", 90.0)
+    source.official("2330.TW", "2026-12-10", 120.0)
+    books = MemberVirtualBooks(path, official_open_source=source)
+    books.complete_official_opens()
+    [after] = books.snapshot()
+    assert after["max_drawdown"] != before["max_drawdown"] and after["max_drawdown"] > 0
+    assert after["total_return"] != before["total_return"]
+    # an official open is never overwritten, a differing one is an open_mismatch
+    _pmark(books, "2026-12-11", 100.0, 100.0, "official")
+    source.official("2330.TW", "2026-12-11", 105.0)
+    books.complete_official_opens()
+    book = _rows(path)
+    assert book["observations"][-1]["open"] == 100.0
+    assert book["official_open"]["open_mismatch"]["2026-12-11T05:30:00Z"]["official_open"] == 105.0
+    assert "2026-12-11T05:30:00Z" not in book["official_open"]["provisional_replaced"]
+
+
+def test_provisional_row_older_than_latest_official_bar_is_unresolved(tmp_path):
+    path = tmp_path / "p.json"
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _pmark(books, "2026-12-08", 100.0, 99.0, "collector_provisional")
+    _pmark(books, "2026-12-09", 100.0, 99.0, "collector_provisional")
+    source.official("2330.TW", "2026-12-09", 99.5)  # 12-08 has no official row; the watermark moves past it
+    books.complete_official_opens()
+    [summary] = books.snapshot()
+    assert [(u["session"], u["reason"]) for u in summary["official_open"]["unresolved"]] == \
+        [("2026-12-08", "provisional_open_not_confirmed")]
+    assert _rows(path)["observations"][0]["open_source"] == "collector_provisional"
+
+
+def test_legacy_rows_without_open_source_keep_todays_behaviour(tmp_path):
+    path = tmp_path / "p.json"
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _pmark(books, "2026-12-08", 100.0)
+    _pmark(books, "2026-12-09", 100.0, 99.0)  # recorded open without a source: compared, not replaced
+    source.official("2330.TW", "2026-12-08", 98.0)
+    source.official("2330.TW", "2026-12-09", 97.0)
+    MemberVirtualBooks(path, official_open_source=source).complete_official_opens()
+    book = _rows(path)
+    assert [r["open"] for r in book["observations"]] == [98.0, 99.0]
+    assert all("open_source" not in r for r in book["observations"])
+    assert list(book["official_open"]["completed"]) == ["2026-12-08T05:30:00Z"]
+    assert "2026-12-09T05:30:00Z" in book["official_open"]["open_mismatch"]
+    assert "provisional_replaced" not in book["official_open"]
+
+
+def test_reobserving_a_replaced_mark_with_its_provisional_open_is_the_same_mark(tmp_path):
+    path = tmp_path / "p.json"
+    source = _OfficialOpens()
+    books = MemberVirtualBooks(path, official_open_source=source)
+    _pmark(books, "2026-12-09", 100.0, 99.0, "collector_provisional")
+    source.official("2330.TW", "2026-12-09", 98.0)
+    books.complete_official_opens()
+    _pmark(books, "2026-12-09", 100.0, 99.0, "collector_provisional")
+    assert _rows(path)["observations"][0]["open"] == 98.0
