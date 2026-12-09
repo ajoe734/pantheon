@@ -561,7 +561,7 @@ jobs:
               force_arg=()
               [[ "${FORCE_REFRESH}" == "true" ]] && force_arg=(--force)
               run_args=(--bounded-runtime-run --run-hosts "${PANTHEON_RUN_HOSTS}" --run-max-records "${PANTHEON_RUN_MAX_RECORDS}" --run-finmind)
-              ./scripts/deploy_nonprod_vm.sh --refresh-only --non-blocking "${force_arg[@]}" "${run_args[@]}" --connector-id tw-finmind-kbar-1m --allowed-hosts api.finmindtrade.com --dataset tw_price_1m --output "${REFRESH_OUTPUT_PATH}" || exit 0
+              ./scripts/deploy_nonprod_vm.sh --refresh-only --non-blocking "${force_arg[@]}" "${run_args[@]}" --connector-id tw-finmind-kbar-1m --allowed-hosts api.finmindtrade.com --dataset tw_price_1m --output "${REFRESH_OUTPUT_PATH}"
             ' || refresh_rc=$?
           if [[ ! -s "${REFRESH_OUTPUT_PATH}" ]]; then
             printf '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","log":"","reason":"exit_%s","status":"failed"}\n' "${refresh_rc}" > "${REFRESH_OUTPUT_PATH}"

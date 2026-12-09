@@ -5400,3 +5400,108 @@ def test_kbar_1m_post_close_gate_is_1550_taipei(now, status, reason):
     assert out["status"] == status and out["connector_id"] == "tw-finmind-kbar-1m" and out["dataset"] == "tw_price_1m"
     if reason:
         assert out["reason"] == reason
+
+
+def _run_kbar_py_against_runtime(code, client, token, symbols="2330,2317", run_scheduled=None):
+    """Executes KBAR_RUN_PY verbatim; HTTP is routed into the real SourceIngestionRuntime app.
+
+    Only /run-scheduled is stubbed (it would call the live FinMind provider); every connector,
+    lifecycle, schedule and active-universe call hits the real runtime and its real auth fences.
+    """
+    import contextlib as _cl
+    import io as _io
+    import json as _json
+    import urllib.error as _ue
+    from unittest import mock as _mock
+
+    class _Resp:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self._raw
+
+    def fake_urlopen(req, timeout=None):
+        path = req.full_url.split("://", 1)[1].split("/", 1)[1]
+        path = "/" + path
+        if path == "/api/source-ingest/run-scheduled" and run_scheduled is not None:
+            return _Resp(_json.dumps(run_scheduled).encode())
+        resp = client.request(req.get_method(), path, content=req.data, headers=dict(req.header_items()))
+        if resp.status_code >= 400:
+            raise _ue.HTTPError(req.full_url, resp.status_code, "err", {}, _io.BytesIO(resp.content))
+        return _Resp(resp.content)
+
+    env = {"SOURCE_INGEST_API_URL": "http://runtime.test", "SOURCE_INGEST_CONTROLLER_TOKEN": token,
+           "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": symbols, "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "5"}
+    out = _io.StringIO()
+    with _mock.patch.dict(os.environ, env), _mock.patch("urllib.request.urlopen", fake_urlopen), _cl.redirect_stdout(out):
+        with pytest.raises(SystemExit) as ei:
+            exec(compile(code, "KBAR_RUN_PY", "exec"), {"__name__": "__kbar__"})
+        assert ei.value.code == 0
+    return _json.loads(out.getvalue().strip().splitlines()[-1])
+
+
+def test_kbar_1m_run_py_real_runtime_day1_steady_reconcile_day2(tmp_path, monkeypatch):
+    import importlib
+    import sys as _sys
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", "source-test-secret")
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    monkeypatch.delitem(_sys.modules, "services.source_ingestion.main", raising=False)
+    module = importlib.reload(importlib.import_module("services.source_ingestion.main"))
+    client = TestClient(module.app)
+    runtime = module.runtime
+    token = runtime.controller_token
+    auth = {"Authorization": f"Bearer {token}"}
+    script = _kbar_deploy_script()
+    start = script.index("<<'KBAR_RUN_PY'\n") + len("<<'KBAR_RUN_PY'\n")
+    code = script[start:script.index("\nKBAR_RUN_PY\n", start)]
+    cid = "tw-finmind-kbar-1m"
+    ran_ok = {"ran": [{"connector_id": cid, "status": "completed"}], "failed": []}
+
+    day1 = _run_kbar_py_against_runtime(code, client, token, run_scheduled=ran_ok)
+    assert day1["status"] == "completed", day1
+    got = client.get(f"/api/source-ingest/connectors/{cid}").json()["connector"]
+    assert got["status"] == "enabled"
+
+    # steady authoritative reconcile retires the controller-owned connector (not in desired state)
+    runtime._retire_removed_requirement_bindings(current_bindings={})
+    got = client.get(f"/api/source-ingest/connectors/{cid}").json()["connector"]
+    assert got["status"] == "disabled"
+    assert got["metadata"]["persona_source_reconciliation"]["retired_by_authoritative_snapshot"] is True
+
+    day2 = _run_kbar_py_against_runtime(code, client, token, run_scheduled=ran_ok)
+    assert day2["status"] == "completed", day2
+    assert client.get(f"/api/source-ingest/connectors/{cid}").json()["connector"]["status"] == "enabled"
+
+    # run-scheduled ran nothing (e.g. cooling) must not look refreshed
+    day3 = _run_kbar_py_against_runtime(code, client, token, run_scheduled={"ran": [], "failed": []})
+    assert day3["status"] == "skipped" and day3["reason"] != "refreshed"
+
+    # explicit operator stop is respected
+    client.put(f"/api/source-ingest/connectors/{cid}/lifecycle", headers=auth,
+               json={"status": "disabled", "reason": "operator", "actor_id": "op"})
+    runtime._retire_removed_requirement_bindings(current_bindings={})
+    stored = runtime.connector_store.get_config(cid)
+    meta = dict(stored.connector.metadata)
+    meta["operator_stop"] = True
+    from services.source_ingestion.runtime import SourceConnector
+    payload = stored.connector.to_dict()
+    payload["metadata"] = meta
+    runtime.connector_store.upsert_config(SourceConnector.from_dict(payload), stored.fetch)
+    day4 = _run_kbar_py_against_runtime(code, client, token, run_scheduled=ran_ok)
+    assert day4["status"] == "skipped" and day4["reason"] == "operator_stopped"
+
+
+def test_kbar_1m_workflow_fallback_preserves_real_exit_code():
+    wf = (ROOT / ".github/workflows/dev-tw-market-refresh.yml").read_text(encoding="utf-8")
+    line = next(l for l in wf.splitlines() if "--dataset tw_price_1m --output" in l)
+    assert "|| exit 0" not in line

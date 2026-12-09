@@ -6,7 +6,12 @@
   "branch": "task/TW-REFRESH-FINMIND-KBAR-1M-ENABLE-20261209",
   "base_ref": "origin/dev",
   "delivery_state": "source_review_pending",
-  "delivery_truth": {"merged": false, "deployed": false, "accepted": false, "live_provider_calls_made": 0},
+  "delivery_truth": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "live_provider_calls_made": 0
+  },
   "summary": "Registers tw-finmind-kbar-1m (tw_price_1m, host api.finmindtrade.com) as a non-blocking step of the existing Dev Taiwan Market Daily Refresh lane, reusing the INTRADAY-EXISTING-OWNER-WRITER-20261204 owner path (connector config upsert, POST /api/source-ingest/active-universe/schedule, POST /api/source-ingest/run-scheduled -> run_post_close_session K1-K4).",
   "scoped_artifacts": [
     "scripts/deploy_nonprod_vm.sh",
@@ -21,12 +26,19 @@
     "slots": "workflow step runs on 10:30Z / 12:30Z crons and manual workflow_dispatch (plan marks FinMind hosts+token for those); not on 07:00Z/08:00Z morning crons or broker_window. 08:00Z is not enabled because the run plan (scripts/tw_refresh_outcome_summary.py, out of this task's scope) excludes FinMind hosts/token on morning crons.",
     "non_blocking": "step continue-on-error, always exit 0; --non-blocking regex extended so pre-mutation, transport and restore-ok failures exit 0; missing FINMIND_API_TOKEN records skipped/missing_credential without touching the stack; HTTP 402 / run failure recorded as failed receipt (provider_402_quota_stop). Outcome is not wired into the official-close steady/summary gating.",
     "caps_preserved": "<=200 symbols/session (INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION), max_attempts=1 and shared 4500 req/h / 402 fail-closed / disk guard enforced by the already merged owner path; tw_price_daily untouched",
-    "runtime_budget": {"new_cron_schedules": 0, "new_daemons": 0, "new_tables": 0, "new_writers": 0}
+    "runtime_budget": {
+      "new_cron_schedules": 0,
+      "new_daemons": 0,
+      "new_tables": 0,
+      "new_writers": 0
+    },
+    "rework_pr_8697": "KBAR_RUN_PY now POSTs the connector with the persona_source_reconciliation controller marker only when GET /connectors/{cid} is 404; disabled+retired_by_authoritative_snapshot (no operator_stop) -> PUT /lifecycle enabled; enabled -> no re-POST; then PUT /schedule. ran=[] -> skipped (never 'refreshed'); state.intraday_outcome.status surfaced and failed status -> failed. Workflow no longer swallows the real exit code with '|| exit 0' before the fallback outcome."
   },
   "verification": {
     "scripts/test_dev_tw_market_refresh.py": "230 passed",
     "scripts/test_dev_tw_market_refresh_workflow.py": "93 passed (92 existing + 1 new) ",
     "bash -n scripts/deploy_nonprod_vm.sh": "ok",
-    "live_hosted_run": "not performed; first live evidence comes from the next post-close dev run"
+    "live_hosted_run": "not performed; first live evidence comes from the next post-close dev run",
+    "scripts/test_dev_tw_market_refresh.py + _workflow.py": "325 passed (includes real SourceIngestionRuntime TestClient Day1 -> steady reconcile -> Day2 -> ran=[] -> operator_stop regression)"
   }
 }

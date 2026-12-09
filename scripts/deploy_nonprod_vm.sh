@@ -4672,8 +4672,27 @@ conn = adapter.connector().to_dict()
 conn.pop("schema_version", None)
 raw_fetch = dict(adapter.fetch_config())
 fetch = {k: raw_fetch[k] for k in ("mode", "adapter", "max_records", "adapter_config", "request", "next_watermark") if k in raw_fetch}
+RECON_KEY = "persona_source_reconciliation"
+conn.setdefault("metadata", {})[RECON_KEY] = {"managed_by": "persona_source_provisioning_reconciler"}
 try:
-    call("/api/source-ingest/connectors", method="POST", payload={"connector": conn, "fetch": fetch})
+    try:
+        existing = call(f"/api/source-ingest/connectors/{cid}")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        existing = None
+    if existing is None:
+        call("/api/source-ingest/connectors", method="POST", payload={"connector": conn, "fetch": fetch})
+    else:
+        econn = existing.get("connector") or {}
+        emeta = econn.get("metadata") or {}
+        if str(econn.get("status") or "").lower() == "disabled":
+            retired = (emeta.get(RECON_KEY) or {}).get("retired_by_authoritative_snapshot") is True
+            if emeta.get("operator_stop") or not retired:
+                done("skipped", "operator_stopped", requests_made=0, symbols=len(symbols))
+            call(f"/api/source-ingest/connectors/{cid}/lifecycle", method="PUT", payload={
+                "status": "enabled", "reason": "dev_tw_market_refresh_kbar_1m_reenable",
+                "actor_id": "dev-tw-market-refresh"})
     call(f"/api/source-ingest/connectors/{cid}/schedule", method="PUT", payload={"interval_seconds": 86400, "enabled": True})
     sched = call("/api/source-ingest/active-universe/schedule", method="POST", payload={
         "members": [{"symbol": s, "tier": "core_universe", "market": "TW", "reason": "paper_active",
@@ -4686,6 +4705,10 @@ try:
         done("skipped", ",".join(reasons) or "kbar_not_enqueued", requests_made=0, symbols=len(symbols))
     ran = call("/api/source-ingest/run-scheduled", method="POST", limit=timeout, payload={
         "max_concurrency": 1, "force_connector_ids": [cid], "exclusive_connector_ids": [cid]})
+    try:
+        final = call(f"/api/source-ingest/connectors/{cid}")
+    except Exception:  # noqa: BLE001
+        final = {}
 except urllib.error.HTTPError as exc:
     body = exc.read().decode("utf-8", errors="replace")[:300]
     reason = "provider_402_quota_stop" if exc.code == 402 else f"http_{exc.code}"
@@ -4699,8 +4722,18 @@ if bad:
     text = json.dumps(bad, default=str)
     done("failed", "provider_402_quota_stop" if "402" in text or "FinMindQuotaError" in text else "kbar_run_failed",
          detail=text[:300], symbols=len(symbols))
+intraday = ((final.get("state") or {}).get("intraday_outcome") or {}) if isinstance(final, dict) else {}
+istatus = str(intraday.get("status") or "")
+ran_mine = [r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("connector_id") == cid]
+if not ran_mine:
+    reasons = [str(s.get("reason")) for s in (ran.get("skipped") or []) if isinstance(s, dict) and s.get("connector_id") == cid]
+    done("skipped", ",".join(reasons) or "kbar_not_run", requests_made=0, symbols=len(symbols),
+         intraday_status=istatus or None)
+if istatus.lower() in {"failed", "error"}:
+    done("failed", "kbar_intraday_outcome_failed", detail=json.dumps(intraday, default=str)[:300],
+         symbols=len(symbols), intraday_status=istatus)
 done("completed", "refreshed", session_date=run_date, symbols=len(symbols), enqueued=len(enqueued),
-     ran=len([r for r in (ran.get("ran") or []) if isinstance(r, dict) and r.get("connector_id") == cid]))
+     ran=len(ran_mine), intraday_status=istatus or None)
 KBAR_RUN_PY
   )" || rc=$?
   out="$(printf '%s\n' "${out}" | tail -n1)"
