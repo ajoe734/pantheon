@@ -604,3 +604,92 @@ def test_wrapper_forwards_distinct_source_probe_reason(fake_transport, capsys, r
     assert observed["source_compatibility"] == {"reason": reason, "line": None}
     assert observed["failure_stage"] == "restore"
     assert not list(evidence.iterdir()) and not output.exists()
+
+
+def test_mixed_served_bff_and_fe_manifest_backend_remote_script_and_seal(tmp_path):
+    served_sha = "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c"
+    manifest_sha = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+    mixed_identity = {
+        **IDENTITY,
+        "previous_backend_sha": served_sha,
+        "previous_frontend_sha": fe_sha,
+    }
+    env_agree = {
+        **environment(mixed_identity),
+        "PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA": served_sha,
+    }
+    agree_script = c.remote_script(
+        mixed_identity,
+        {name: b"# fixture\n" for name in c.IMPLEMENTATIONS},
+        env_agree,
+        GUARD_ID,
+    )
+    agree_args = shlex.split(agree_script.splitlines()[-1])[1:]
+    assert "--previous-fe-manifest-backend-sha" not in agree_args
+
+    env_mixed = {
+        **environment(mixed_identity),
+        "PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA": manifest_sha,
+    }
+    mixed_script = c.remote_script(
+        mixed_identity,
+        {name: b"# fixture\n" for name in c.IMPLEMENTATIONS},
+        env_mixed,
+        GUARD_ID,
+    )
+    mixed_args = shlex.split(mixed_script.splitlines()[-1])[1:]
+    assert mixed_args[mixed_args.index("--previous-backend-sha") + 1] == served_sha
+    assert mixed_args[mixed_args.index("--previous-fe-manifest-backend-sha") + 1] == manifest_sha
+    assert mixed_args[mixed_args.index("--compose-file") + 1] == str(
+        c.ARTIFACT_ROOT / "compose" / served_sha / "docker-compose.yml"
+    )
+    path = tmp_path / "capture-mixed.sh"
+    path.write_text(mixed_script)
+    assert subprocess.run(["bash", "-n", str(path)], capture_output=True).returncode == 0
+
+    emitted = result(mixed_identity)
+    emitted["manifest"]["frontend"]["backend_sha"] = manifest_sha
+    emitted["manifest_sha256"] = c.digest(c.encoded(emitted["manifest"]))
+    raw, outputs = c.seal_result(
+        json.dumps(emitted).encode(),
+        mixed_identity,
+        expected_lease_id=GUARD_ID,
+        expected_fe_manifest_backend_sha=manifest_sha,
+    )
+    assert json.loads(raw)["image_bundle"]["source_sha"] == served_sha
+    assert json.loads(raw)["frontend"]["backend_sha"] == manifest_sha
+    assert outputs["manifest_sha256"] == emitted["manifest_sha256"]
+
+    # Without the admitted FE manifest backend SHA, mixed FE manifest fails closed.
+    with pytest.raises(c.CaptureError, match="capture FE differs from admitted prior pair"):
+        c.seal_result(json.dumps(emitted).encode(), mixed_identity, expected_lease_id=GUARD_ID)
+
+    # Malformed FE manifest backend SHA fails closed in env, remote_script, and seal_result.
+    bad_env = {**env_mixed, "PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA": "$(evil)"}
+    with pytest.raises(c.CaptureError):
+        c.previous_fe_manifest_backend_sha(bad_env, mixed_identity)
+    with pytest.raises(c.CaptureError):
+        c.remote_script(mixed_identity, {name: b"# fixture\n" for name in c.IMPLEMENTATIONS}, bad_env, GUARD_ID)
+    with pytest.raises(c.CaptureError):
+        c.seal_result(
+            json.dumps(emitted).encode(),
+            mixed_identity,
+            expected_lease_id=GUARD_ID,
+            expected_fe_manifest_backend_sha="not-a-sha",
+        )
+
+
+def test_main_seals_mixed_served_bff_baseline_via_fake_transport(fake_transport, monkeypatch):
+    _, identity, emitted, _, evidence, output, transport = fake_transport
+    manifest_sha = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    emitted["manifest"]["frontend"]["backend_sha"] = manifest_sha
+    emitted["manifest_sha256"] = c.digest(c.encoded(emitted["manifest"]))
+    transport.write_text(f"print({json.dumps(emitted)!r})\n")
+    monkeypatch.setenv("PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA", manifest_sha)
+    assert c.main() == 0
+    sealed = json.loads((evidence / "artifact-baseline.json").read_text())
+    assert sealed["image_bundle"]["source_sha"] == identity["previous_backend_sha"]
+    assert sealed["frontend"]["backend_sha"] == manifest_sha
+    assert (evidence / "SHA256SUMS").read_text() == emitted["manifest_sha256"] + "  artifact-baseline.json\n"
+    assert output.exists()

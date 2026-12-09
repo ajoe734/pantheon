@@ -2762,3 +2762,93 @@ def test_ordinary_release_scope_images_without_roundtrip_flag_never_reads_or_sea
     assert execute(case, "verify")["image_readback_verified"] is True
     assert case.docker.memory_health_reads == 0
     assert not (folder / d.ROUNDTRIP_CANDIDATE_STACK).exists()
+
+
+def test_reproduces_root_48282927391_public_bff_mismatch_then_passes_with_served_baseline(case):
+    """Reproduce Root 48282927391: hosted BFF serves 9e2fdd15d (from deployed_not_accepted
+    Root 48203338889) while FE deployment.json keeps bffCommit e0ac8851c."""
+    manifest_backend_sha = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    served_bff_sha = case.args.previous_backend_sha  # git commit backing baseline compose & running images
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+
+    # Point the live FE deployment.json at the unchanged accepted FE pair (bffCommit = e0ac8851c).
+    manifest_path = case.release / "deployment.json"
+    manifest_path.write_text(json.dumps({
+        "schemaVersion": 1,
+        "repository": "ajoe734/execute-plans",
+        "app": "execute-plans",
+        "sourceBranch": "dev",
+        "bffCommitEvidence": True,
+        "deploymentState": "accepted",
+        "frontendSha": fe_sha,
+        "commit": fe_sha,
+        "frontend": {"repository": "ajoe734/execute-plans", "commitSha": fe_sha},
+        "bffCommit": manifest_backend_sha,
+        "bffSourceCommitSha": manifest_backend_sha,
+        "bff": {"baseUrl": "https://api.dev.mvl-cap.tw", "sourceCommitSha": manifest_backend_sha, "sourceCommitKnown": True},
+        "artifactDigestSha256": d.a.frontend_dist_digest(case.release),
+    }))
+    case.args.previous_frontend_sha = fe_sha
+
+    # 1. Exact reproduction of Root 48282927391: before the fix, rollback_baseline
+    # passed the FE manifest backend (e0ac8851c) as previous_backend_sha while
+    # /bff/version served 9e2fdd15d, failing at dev_release_artifact_driver.py _public.
+    case.http.source = "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c"
+    fe_only = d.a.capture_frontend(
+        release_store=case.args.fe_release_store,
+        live_link=case.args.fe_live_link,
+        frontend_sha=fe_sha,
+        backend_sha=manifest_backend_sha,
+    )
+    old_args = SimpleNamespace(**vars(case.args))
+    old_args.previous_backend_sha = manifest_backend_sha
+    with pytest.raises(d.a.ArtifactError, match="public BFF source readback mismatch"):
+        d._public(old_args, fe_only, case.http, case.barrier)
+    assert not list(d.ROOT.rglob("manifest.json"))
+
+    # 2. Without previous_fe_manifest_backend_sha, using served_bff_sha as
+    # previous_backend_sha fails FE capture against the unchanged deployment.json.
+    case.http.source = served_bff_sha
+    with pytest.raises(d.a.ArtifactError, match="FE manifest source pair mismatch"):
+        execute(case)
+    assert not list(d.ROOT.rglob("manifest.json"))
+
+    # 3. With the split baseline (previous_backend_sha = served BFF,
+    # previous_fe_manifest_backend_sha = FE manifest bffCommit), capture ->
+    # seal-candidate -> verify -> restore all pass cleanly without forging FE bytes.
+    case.args.previous_fe_manifest_backend_sha = manifest_backend_sha
+    captured = seal(case)
+    assert captured["manifest"]["identity"]["previous_backend_sha"] == served_bff_sha
+    assert captured["manifest"]["image_bundle"]["source_sha"] == served_bff_sha
+    assert captured["manifest"]["frontend"]["backend_sha"] == manifest_backend_sha
+    assert captured["manifest"]["frontend"]["frontend_sha"] == fe_sha
+
+    verified = execute(case, "verify")
+    assert verified["public"]["source_sha"] == served_bff_sha
+    assert verified["frontend"]["backend_sha"] == manifest_backend_sha
+
+    # Simulate candidate rollout then rollback to the served baseline.
+    for service, row in case.docker.built.items():
+        case.docker.containers[service]["image_id"] = row["image_id"]
+    case.http.source = case.args.candidate_backend_sha
+    restored = execute(case, "restore")
+    assert restored["image_readback_verified"] is True
+    assert restored["public"]["source_sha"] == served_bff_sha
+    assert restored["frontend"]["backend_sha"] == manifest_backend_sha
+
+
+def test_previous_fe_manifest_backend_sha_invalid_or_mismatched_fails_closed(case):
+    case.args.previous_fe_manifest_backend_sha = "not-a-sha"
+    with pytest.raises(d.a.ArtifactError, match="invalid previous_fe_manifest_backend_sha"):
+        execute(case)
+
+    case.args.previous_fe_manifest_backend_sha = "1" * 40
+    with pytest.raises(d.a.ArtifactError, match="FE manifest source pair mismatch"):
+        execute(case)
+
+    # Capture with valid matching baseline, then load with a mismatched FE manifest SHA.
+    case.args.previous_fe_manifest_backend_sha = case.args.previous_backend_sha
+    seal(case)
+    case.args.previous_fe_manifest_backend_sha = "2" * 40
+    with pytest.raises(d.a.ArtifactError, match="FE source pair is not the admitted baseline"):
+        execute(case, "verify")
