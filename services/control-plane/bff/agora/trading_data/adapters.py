@@ -560,6 +560,25 @@ class SignalDecisionQueueWidgetAdapter(BaseWidgetDataAdapter):
         )
 
 
+def _pool_mutated_after(pool: Dict[str, Any], cutoff_dt: Any, want_scores: bool) -> bool:
+    """True if any owner mutation marker on the pool or its candidates is after the cutoff
+    (or present but unparseable, which cannot be proven earlier)."""
+    meta = pool.get("metadata") if isinstance(pool.get("metadata"), dict) else {}
+    stamps: List[Any] = [pool.get("updated_at"), meta.get("last_reviewed_at")]
+    if want_scores:
+        stamps.append(meta.get("last_score_run_at"))
+    for c in pool.get("candidates") or []:
+        if isinstance(c, dict):
+            stamps.extend([c.get("_updated_at"), c.get("updated_at")])
+    for s in stamps:
+        if s in (None, ""):
+            continue
+        dt = _parse_iso(str(s))
+        if dt is None or cutoff_dt is None or dt > cutoff_dt:
+            return True
+    return False
+
+
 class _CandidateReadMixin:
     """Shared owner read for candidate pool state with true as-of selection.
 
@@ -615,9 +634,8 @@ class _CandidateReadMixin:
                     if snap > cutoff_dt:
                         newer_known = True
                         continue
-                    upd = _parse_iso(cand.get("updated_at") or "")
-                    if upd is not None and upd > cutoff_dt:
-                        # Pool membership changed after the cutoff; prior state not retained.
+                    if _pool_mutated_after(cand, cutoff_dt, want_scores):
+                        # Pool/candidate state changed after the cutoff; prior state not retained.
                         return None, R.HISTORICAL_CUTOFF_UNSUPPORTED
                     pool = cand
                     break
@@ -708,13 +726,16 @@ class CandidateFunnelWidgetAdapter(_CandidateReadMixin, BaseWidgetDataAdapter):
         if not candidates and is_live_profile:
             return self._unavailable(request, now_str, cutoff_str, WidgetUnavailableReason.DATA_MISSING)
 
-        rows = _apply_filter_limit(candidates, opts)
+        # Filter candidates, aggregate true counts, then apply limit to the funnel rows.
+        rows = _apply_filter_limit(candidates, {**opts, "limit": None})
         counts: Dict[str, int] = {}
         for c in rows:
             st = str(c.get("lifecycle_state") or "discovered")
             counts[st] = counts.get(st, 0) + 1
         # Registry candidate_funnel required_fields: status, count (not stage/count).
         funnel = [{"status": k, "count": v} for k, v in counts.items()]
+        if opts.get("limit") is not None:
+            funnel = funnel[: opts["limit"]]
         return WidgetDataQueryResponse(
             widget_type=self.widget_type,
             status=WidgetDataStatus.OK.value,

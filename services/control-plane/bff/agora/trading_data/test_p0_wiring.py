@@ -163,7 +163,7 @@ def _store():
     return st
 
 
-def _client(store, deny=False):
+def _client(store):
     svc = TradingDataService(research_store=store, is_live_profile=False)
     app = FastAPI()
     app.include_router(create_trading_data_router(
@@ -283,12 +283,70 @@ def test_funnel_rows_are_status_count_not_stage_count():
     assert {r["status"]: r["count"] for r in funnel} == {"discovered": 2, "shortlisted": 1}
 
 
-def test_dataset_not_entitled_maps_to_denied_status():
-    from .models import WidgetDataQueryResponse, WidgetDataStatus
-    from .service import _mark_denied
+def _factor_query(**over):
+    q = {"rule_ref": "r1", "rule_digest": "d1", "evaluator_semantics_version": "factor_rule_eval.v2",
+         "dataset_ref": "ds1", "instrument": "2330", "frequency": "1d",
+         "window": {"start": "2026-11-01T00:00:00Z", "end": "2026-11-10T00:00:00Z"}}
+    q.update(over)
+    return q
 
-    r = WidgetDataQueryResponse(widget_type="factor_series", status="unavailable", source="s", as_of="a", cutoff="c",
-                                unavailable_reason="DATASET_NOT_ENTITLED")
-    assert _mark_denied(r).status == WidgetDataStatus.DENIED.value
-    r2 = r.model_copy(update={"unavailable_reason": "DATASET_UNAVAILABLE"})
-    assert _mark_denied(r2).status == "unavailable"
+
+def test_dataset_not_entitled_maps_to_denied_status_over_http():
+    class Rules:
+        def get_rule(self, **kw):
+            return {"rule_version": "1", "expression": {"ref": "close"}, "parameters": {}}
+
+    class Datasets:
+        def get_inputs(self, **kw):
+            raise PermissionError("not entitled")
+
+    svc = TradingDataService(research_store=_store(), is_live_profile=False,
+                             factor_rule_provider=Rules(), factor_dataset_provider=Datasets())
+    app = FastAPI()
+    app.include_router(create_trading_data_router(
+        extract_identity=lambda a: {"user_id": "u1", "tenant_id": "t1", "roles": ["operator"]},
+        require_read_role=lambda _i: None,
+        bff_error=lambda st, _c, m, r, **_k: HTTPException(st, detail={"message": m, "reason": r}),
+        utc_now=lambda: NOW, service=svc))
+    c = TestClient(app)
+    from services.registry.factor_rule import factor_rule_digest
+    q = _factor_query(rule_digest=factor_rule_digest({"ref": "close"}, {}))
+    r, d = _post(c, _v2("factor_series", "agora.factor.series", q, cutoff="2026-12-08T00:00:00Z"))
+    assert r.status_code == 200
+    assert d["unavailable_reason"] == "DATASET_NOT_ENTITLED", d
+    assert d["status"] == "denied"
+
+
+def test_malformed_factor_query_is_422_not_200_unavailable():
+    c = _client(_store())
+    for over in ({"frequency": "2h"}, {"window": {"start": "2026-11-01T00:00:00Z"}},
+                 {"window": {"start": "2026-11-01T00:00:00Z", "end": "2026-11-10T00:00:00Z", "x": "y"}},
+                 {"window": {"start": "yesterday", "end": "today"}}):
+        r = c.post(URL, headers=HDR, json=_v2("factor_series", "agora.factor.series", _factor_query(**over)))
+        assert r.status_code == 422, over
+
+
+def test_historical_cutoff_fails_closed_on_post_cutoff_pool_mutation():
+    kw = dict(tenant_id="t1", user_id="u1")
+    cut = "2026-12-03T00:00:00+00:00"
+    late = "2026-12-08T00:00:00+00:00"
+    # Real owner mutation path: member update (_updated_at) + pool update.
+    st = _store()
+    st.update_candidate_member("p-old", "c1", {"lifecycle_state": "shortlisted", "_updated_at": late}, **kw)
+    _, d = _post(_client(st), _v2("candidate_funnel", "agora.candidate.members", cutoff=cut))
+    assert d["status"] == "unavailable" and d["unavailable_reason"] == "HISTORICAL_CUTOFF_UNSUPPORTED"
+    # Review marker on pool metadata only.
+    st = _store()
+    st.update_candidate_pool("p-old", {"metadata": {"last_reviewed_at": late}}, **kw)
+    _, d = _post(_client(st), _v2("candidate_funnel", "agora.candidate.members", cutoff=cut))
+    assert d["status"] == "unavailable" and d["unavailable_reason"] == "HISTORICAL_CUTOFF_UNSUPPORTED"
+    # Untouched pool still serves true as-of data.
+    _, d = _post(_client(_store()), _v2("candidate_funnel", "agora.candidate.members", cutoff=cut))
+    assert d["status"] == "ok"
+
+
+def test_funnel_limit_applies_to_rows_not_counts():
+    c = _client(_store())
+    _, d = _post(c, _v2("candidate_funnel", "agora.candidate.members", {"limit": 1}))
+    f = d["data"]["funnel"]
+    assert len(f) == 1 and f[0] == {"status": "discovered", "count": 2}

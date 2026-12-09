@@ -85,6 +85,18 @@ class TradingSourceQueryV2(BaseModel):
     limit: Optional[int] = Field(default=None, ge=1, le=10000)
 
 
+_UTC_INSTANT = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$"
+
+
+class FactorWindowV2(BaseModel):
+    """Closed {start,end} window (data_v2.schema.json FactorSeriesQueryV2.window)."""
+
+    model_config = {"extra": "forbid"}
+
+    start: str = Field(pattern=_UTC_INSTANT)
+    end: str = Field(pattern=_UTC_INSTANT)
+
+
 class FactorSeriesQueryV2(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -93,8 +105,8 @@ class FactorSeriesQueryV2(BaseModel):
     evaluator_semantics_version: Literal["factor_rule_eval.v2"]
     dataset_ref: str = Field(min_length=1)
     instrument: str = Field(min_length=1)
-    frequency: str
-    window: Dict[str, str]
+    frequency: Literal["1d", "1m", "5m", "15m", "30m", "60m"]
+    window: FactorWindowV2
 
 
 class WidgetDataQueryRequestV2(BaseModel):
