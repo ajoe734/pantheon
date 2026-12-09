@@ -1,0 +1,101 @@
+{
+  "task_id": "PERSONA-TOOL-R1-HOSTED-MCP-ACTIVATION-20261209",
+  "title": "Activate Hosted Dev P2 MCP tokens/flags, HMAC host-bound _meta injection, and peak-sized compute worker root profile (R1)",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_dev_sha": "65ee68690",
+  "depends_on": [],
+  "problem_register_classes": [
+    "RC2",
+    "R1"
+  ],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "summary": "Source + focused tests complete for Hosted Dev P2 MCP activation, HMAC-SHA256 host-bound _meta injection/verification across OpenClaw bundle-mcp and native JSON-RPC params._meta, and promoting research-worker-gateway-compute-svc into the dev root profile with measured Dev VM cgroup memory.peak evidence. Not yet merged, deployed, or hosted-accepted.",
+  "acceptance_mapping": {
+    "ac1_dev_only_p2_mcp_secrets_and_flags": {
+      "files": [
+        "scripts/issue_dev_paper_principals.py",
+        "scripts/test_issue_dev_paper_principals.py"
+      ],
+      "mechanism": "persona_mcp_environment(env) strictly requires PANTHEON_ENV == 'dev', creates/reads persistent mode-0600 secret files under ~/.pantheon-secrets (0700 dir, symlink-rejected, never printed) for PERSONA_MARKET_DATA_SERVICE_TOKEN (persona-market-data-service.token), PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN (persona-research-compute-service.token), and RESEARCH_WORKER_GATEWAY_AUTH_TOKEN (research-worker-gateway-auth.token), and exports dev-only activation flags (PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED=true, PERSONA_MARKET_DATA_MCP_ENABLED=true, PERSONA_MARKET_DATA_OWNER_APPROVED=true, PERSONA_RESEARCH_WORKER_MCP_ENABLED=true, PERSONA_RESEARCH_BACKTEST_ENABLED=true, PERSONA_QUANTLIB_PRICING_ENABLED=true, PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED=true, RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED=true, PANTHEON_STATSMODELS_BACKEND=real). Staging and production compose defaults remain untouched and fail-closed."
+    },
+    "ac2_plugin_before_tool_call_meta_strip_and_hmac_injection": {
+      "files": [
+        "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
+        "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts"
+      ],
+      "mechanism": "before_tool_call strips any model-supplied _meta from event.params before broker /authorize (for both Pantheon tools and non-Pantheon/MCP tools). For governed MCP tools (market_data_get_snapshot, research_run_backtest, pricing_run_analytics, quant_research_run_diagnostics, including dot aliases and <serverId>__ prefixes, and cold calls), before_tool_call requires host agentId/sessionKey/runId/toolCallId, authorizes via /authorize with sanitized params, and returns adjusted params carrying _meta['pantheon.dev/host'] = { agentId, sessionKey, runId, toolCallId, signature } with an HMAC-SHA256 digest computed using the plugin brokerToken."
+    },
+    "ac3_mcp_servers_dual_meta_hmac_timing_safe_verify_and_strip": {
+      "files": [
+        "integrations/openclaw/plugins/pantheon-persona-tools/src/market_data_mcp.ts",
+        "integrations/openclaw/plugins/pantheon-persona-tools/src/research_authority_mcp.ts",
+        "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts"
+      ],
+      "mechanism": "extractVerifiedHostContext accepts trusted top-level JSON-RPC params._meta['pantheon.dev/host'] (verifying its signature via timingSafeEqual if present and failing closed on mismatch) OR OpenClaw 2026.7.1 bundle-mcp arguments._meta['pantheon.dev/host'] strictly when accompanied by a valid 64-hex HMAC-SHA256 signature verified via crypto.timingSafeEqual with brokerToken. Missing or invalid signatures fail closed (invalid_host_signature / missing_host_identity) before hitting the broker. Both MCP servers strip _meta from arguments via stripMetaKey before forwarding params to broker /call."
+    },
+    "ac4_compute_worker_root_profile_and_memory_budget": {
+      "files": [
+        "docker-compose.yml",
+        "scripts/test_persona_tool_mcp_runtime_compose_contract.py",
+        "docs/deployment/evidence/DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117/evidence.json",
+        "docs/deployment/dev-container-memory-budget.md"
+      ],
+      "mechanism": "research-worker-gateway-compute-svc added to profiles ['root', 'research'] with mem_limit ${DEV_MEM_LIMIT_RESEARCH_WORKER_GATEWAY_COMPUTE_SVC:-1536m} (reserving 1024m statsmodels sandbox ceiling). Confirmed research-orchestrator-svc.environment includes PERSONA_MARKET_DATA_SERVICE_TOKEN, PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN, and GOVERNED_MARKET_STORE_ROOT (enforced in test_persona_tool_mcp_runtime_compose_contract.py). Recorded measured Hosted Dev VM cgroup memory.peak = 57589760 bytes (54.92 MiB, recorded as 55 MiB) in DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117/evidence.json (sum_limits_mib updated 85120 -> 86656; effective sum with research replay sizing 87808 MiB = 85.75 GiB = 2.74x 32086 MiB host) and dev-container-memory-budget.md (59 root services)."
+    },
+    "ac5_focused_verification_and_evidence": {
+      "status": "passed_locally",
+      "evidence_path": "docs/deployment/evidence/PERSONA-TOOL-R1-HOSTED-MCP-ACTIVATION-20261209/evidence.json"
+    }
+  },
+  "verification": {
+    "passed": [
+      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_issue_dev_paper_principals.py scripts/test_compose_memory_limits.py scripts/test_persona_tool_mcp_runtime_compose_contract.py -> 125 passed, 0 failed (exit 0)",
+      "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test (npm run build && node --test dist/test/index.test.js) -> 39 passed, 0 failed (exit 0)",
+      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_compose_memory_limits.py scripts/test_persona_tool_mcp_runtime_compose_contract.py scripts/test_current_l12_compose_wiring.py scripts/test_worker_tenant_compose_contract.py services/openclaw-gateway-adapter/test_compose_activation.py integrations/openclaw/test_governed_mcp_registration.py -> 42 passed, 0 failed (exit 0)",
+      "./.venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'node_e2e' -> 1 passed (exit 0)",
+      "./.venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'test_tdb_01_to_05' -> 2 passed (exit 0)"
+    ],
+    "not_run_or_environment_limited": [
+      "Hosted dev deployment and post-deploy read-only probes (DEV-B mcp.servers readback, P2-A/P2-B/P2-C live calls) have not been executed yet; delivery state remains unmerged/undeployed/unaccepted until Root deploy."
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_tables": 0,
+    "persistent_writers": [
+      {
+        "path": "~/.pantheon-secrets/{persona-market-data-service,persona-research-compute-service,research-worker-gateway-auth}.token",
+        "owner": "scripts/issue_dev_paper_principals.py::persona_mcp_environment",
+        "cadence": "write-once on first dev deploy if absent (never overwritten on subsequent deploys)",
+        "hosted_scale_count_and_size": "3 static mode-0600 files (~64 bytes each, ~192 bytes total) inside mode-0700 ~/.pantheon-secrets alongside existing persona-tool-broker.token",
+        "growth_per_day_bytes": 0,
+        "cap": "constant 3 files (~192 bytes)",
+        "cleanup": "host-persistent across container recreates; operator removes ~/.pantheon-secrets on host retirement"
+      }
+    ],
+    "root_profile_container": {
+      "service": "research-worker-gateway-compute-svc",
+      "measured_cgroup_memory_peak_bytes": 57589760,
+      "measured_cgroup_memory_peak_mib": 54.92,
+      "recorded_peak_mib": 55,
+      "mem_limit": "1536m",
+      "sandbox_ceiling_mb": 1024,
+      "max_active_jobs": 1,
+      "effective_root_sum_limits_mib": 87808,
+      "host_ram_mib": 32086,
+      "overcommit_ratio": "2.74x"
+    }
+  },
+  "residual_findings": [
+    "Hosted dev activation, live OpenClaw 2026.7.1 bundle-mcp tool call roundtrip, and post-deploy read-only probe verification remain pending Root deployment of this PR.",
+    "The 54.92 MiB (57,589,760 bytes) cgroup memory.peak for research-worker-gateway-compute-svc was measured at Dev VM startup/idle; live statsmodels sandbox peak under real diagnostic workload will be observed and re-checked by the daily dev-storage-budget.yml measurement."
+  ]
+}
