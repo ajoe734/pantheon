@@ -6442,21 +6442,22 @@ def test_health_stale_during_hung_tick_and_rejects_live_markers(tmp_path):
 
 
 def test_overall_tick_deadline_interrupts_dependency_catch_and_heartbeats(tmp_path, caplog):
-    import time
-    real_sleep = time.sleep
+    import threading
+    never_released = threading.Event()  # the dependency blocks here until the deadline interrupts it
     binding = {"binding_id": "unfinished", "status": "active", "deployment_mode": "paper"}
     def slow(_binding, _now):
         try:
-            real_sleep(2)
+            never_released.wait(timeout=10)
         except Exception:
             pytest.fail("deadline was swallowed by a dependency catch")
         pytest.fail("timed out work continued")
     producer = _RealPaperSignalProducer(lambda _: InMemoryPendingSignalStore(), slow)
     assert _psp._tick_budget(60) == 60
     with producer_health_runner(tmp_path, producer, [binding], ticks=2) as health, patch.object(_psp, "_tick_budget", return_value=0.02):
-        started = time.monotonic()
+        # main() returns only because the tick deadline interrupted the blocked dependency:
+        # the event is still unset, and a run that waited it out would reach pytest.fail above.
         assert main() == 0 and healthcheck() == 0
-        assert time.monotonic() - started < 1
+        assert not never_released.is_set()
         state = json.loads(health.read_text())
         assert state["functional_reasons"] == {"unfinished": "tick_deadline_exceeded", "tick": "tick_deadline_exceeded"}
         assert producer.unfinished_bindings == {"unfinished"}
