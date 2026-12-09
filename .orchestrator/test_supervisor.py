@@ -2273,12 +2273,13 @@ class RuntimeConfigurationContractTests(unittest.TestCase):
     def test_repo_claude_dispatch_uses_separate_account_caps(self) -> None:
         config = json.loads(Path(__file__).with_name("config.json").read_text())
         # Operator 2026-11-27: each Claude lane has its own login and account cap.
+        # Operator 2026-12-09: Claude2 moved to a separate Max account; raise its cap to 4.
         accounts = {name: supervisor.agent_account_id(config, name) for name in ("claude", "claude2")}
         self.assertTrue(all(accounts.values()))
         self.assertNotEqual(accounts["claude"], accounts["claude2"])
         caps = config["ready_dispatcher"]["max_concurrent_per_account"]
-        self.assertEqual([caps[accounts["claude"]], caps[accounts["claude2"]]], [6, 3])
-        expected_capacity = {"claude": 3, "claude2": 3}
+        self.assertEqual([caps[accounts["claude"]], caps[accounts["claude2"]]], [6, 4])
+        expected_capacity = {"claude": 3, "claude2": 4}
         for agent_id, capacity in expected_capacity.items():
             account = accounts[agent_id]
             with self.subTest(agent_id=agent_id, capacity=capacity):
