@@ -38,7 +38,7 @@ class FakeDocker:
         if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
             service = artifacts.SERVICES[int(args[-1], 16) - 1]
             row = self.containers[service]
-            return json.dumps({"service": service, "oneoff": "False", "image_id": row["image_id"],
+            return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
                                "status": row["status"], "exit_code": 0, "health_test": ["CMD", "true"],
                                "health": row["health"]})
         if args[0] == "inspect" and args[2] == artifacts.STACK_ENV_FORMAT:
@@ -650,7 +650,7 @@ class StackDocker:
             if args[2] == "{{json .State.OOMKilled}}":
                 return json.dumps(service in self.oom)
             if args[2] == artifacts.STACK_FORMAT:
-                return json.dumps({"service": service, "oneoff": "False", "image_id": row["image_id"],
+                return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
                                    "status": row["status"], "exit_code": row["exit_code"],
                                    "health_test": row["health_test"], "health": row["health"]})
             if args[2] == artifacts.STACK_ENV_FORMAT:
@@ -1837,7 +1837,7 @@ class LeftoverDocker:
             return "".join(cid + "\n" for cid in self.containers)
         if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
             row = self.containers[args[-1]]
-            return json.dumps({"service": "worker", "oneoff": "False", "image_id": self.image,
+            return json.dumps({"service": "worker", "oneoff": "False", "container_number": "1", "image_id": self.image,
                                "status": row["status"], "exit_code": row.get("exit_code", 0),
                                "started_at": row["started_at"], "health_test": ["CMD", "true"],
                                "health": "healthy" if row["status"] == "running" else None})
@@ -2140,3 +2140,46 @@ def test_multiple_failed_ups_keep_all_diagnostics_and_wrong_image_is_hard(stack_
     assert len(failed_names) == 3
     assert artifacts.remote_failure_record(json.dumps(record).encode()) == record
     assert all(docker.tags['pantheon-' + s] == row['image_id'] for s, row in stack['services'].items())
+
+
+class LabelledDocker(LeftoverDocker):
+    """Containers of one service with explicit oneoff / container-number labels."""
+
+    def __init__(self, labels):
+        super().__init__({cid: {"status": "running", "started_at": STARTED} for cid in labels})
+        self.labels = labels
+
+    def call(self, *args, **kwargs):
+        if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
+            row = json.loads(super().call(*args, **kwargs))
+            oneoff, number = self.labels[args[-1]]
+            row.update(oneoff=oneoff, container_number=number, name="/" + args[-1] + "-activity",
+                       image="worker:img")
+            return json.dumps(row)
+        return super().call(*args, **kwargs)
+
+
+def test_docker_run_container_with_inherited_labels_is_ignored_and_listed(capsys):
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("", "")})
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+    assert stack["services"]["worker"]["state"] == "running" and docker.removed == []
+    out = capsys.readouterr().out
+    assert out.count(f"ignored container {NEW}-activity service worker image worker:img") == 1
+    assert "no container-number" not in out or "oneoff label is not False" in out
+
+
+def test_compose_run_one_off_is_ignored():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("True", "1")})
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+    assert stack["services"]["worker"]["state"] == "running"
+
+
+def test_oneoff_false_without_container_number_is_ignored():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("False", "")})
+    artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+
+
+def test_two_real_compose_containers_still_raise():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("False", "2")})
+    with pytest.raises(artifacts.StackError, match="worker: expected exactly one"):
+        artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)

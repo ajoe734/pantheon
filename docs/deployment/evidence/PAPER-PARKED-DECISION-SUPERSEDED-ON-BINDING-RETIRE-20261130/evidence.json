@@ -1,8 +1,8 @@
 {
   "task_id": "PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130",
   "status": "source_ready_for_fresh_exact_head_review",
-  "owner": "Codex2",
-  "reviewer": "Claude",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
   "register": {
     "class": "RC2",
     "domain_owner": "persona-loop 77b586b6",
@@ -98,9 +98,9 @@
   "validated_source_sha256": {
     "services/execution/lean_runtime/paper_signal_producer.py": "c5ad1d19f3e9a085c30ec410db60bc05eb938032bfeb9aa8886d75b7feb9cc7e",
     "services/execution/lean_runtime/intraday_settlement.py": "a2107ccdc15b004e01b160fc8dc907fd8231c8f5706d797c65fa6c5895271562",
-    "services/execution/lean_runtime/test_paper_signal_producer.py": "5c44f42856a2e19e07cc5b42d49bbb172328461ec60a1bffb59b33d0a61d0a83",
+    "services/execution/lean_runtime/test_paper_signal_producer.py": "d0f084274ae9b463ed666b2afa6a515174a4caf878ed3e36df4f4e7edf5e7c20",
     "services/execution/lean_runtime/test_intraday_settlement.py": "3de72de5d92c8b231693ffe225b821167807815c5b20a1d75491a9c6610b366e",
-    "acceptance/probes/paper-parked-decision-superseded": "7743bd161faeafbc083071c1119b9ed2b1e7c37a58e7b15b8c6490eb43ff765f",
+    "acceptance/probes/paper-parked-decision-superseded": "cd8c087de1440208ebe57bcbdb165282338af29185509d0e133d2b0cc776da13",
     "services/runtime-manager/fleet_desired_state.py": "d8c6669594353f9cf79ceab0a13708d85f635419d65d60d0a36bba0e629f8e91",
     "services/runtime-manager/test_fleet_desired_state.py": "0374021ea9ffb3f4b0ff5f69823c0979ebc7af67c8abfa67b56aa5483f26f832",
     "services/execution/lean_runtime/test_agora_paper_intent_consumer.py": "2352bb520405c390d488f59dc8f0dfb9d217a58cb765e3be807efa53f72559d4",
@@ -120,9 +120,9 @@
     "probe": "acceptance/probes/paper-parked-decision-superseded",
     "mode": "Read-only runtime-manager desired-state/detail GET; signal-store decision-record GET; exact accepted lifecycle event GET from telemetry. Never runs producer, mutates Redis, consults queues or mints credentials.",
     "configuration": "Existing producer service environment plus ACCEPTANCE_TELEMETRY_READ_TOKEN with existing tenant-scoped read authority. No new principal or gate. Default ACCEPTANCE_RETIREMENTS_SINCE=2026-12-01T00:00:00Z.",
-    "proof": "Lists retired binding, each decision id, unmarked target day, replacement identity; checks expiry settlement and exact owner-accepted lifecycle event, no enqueue marker; separately reads replacement indexes for normal settled fills. Settlements already terminal at cutover are exempt.",
+    "proof": "Lists retired binding, each decision id, unmarked target day, replacement identity (or null for standalone no-replacement retirements); checks expiry settlement and exact owner-accepted lifecycle event, no enqueue marker; separately reads replacement indexes for normal settled fills on publication retirements. Standalone retirements validate no-fill terminal/accepted expiry without requiring a successor, but cannot by themselves satisfy exit 0. Settlements already terminal before cutover are exempt.",
     "bounds": "45 date indexes and max 2000 indexed decisions per binding; excess fails. No output files or persistent probe writer.",
-    "outcome": "Pending deployment and first qualifying publication. Exit 77 waits for retirement/pending sample/normal replacement settlement. Missing or wrong retirement settlement/event fails (exit 1); pass is exit 0 only with all proof."
+    "outcome": "Pending merge, deployment, and separate hosted verification. Exit 77 waits for a genuine publication retirement, superseded publication sample, or normal replacement settlement. Missing or malformed retirement settlement/event (including on standalone no-replacement retirements) or invalid replacement_binding_id fails (exit 1); pass is exit 0 only with all proof."
   },
   "residual_findings": [
     {
@@ -298,5 +298,42 @@
     "base_sha": "f5ac1848cea773b18bd97c9ddf898e96c80cabd7",
     "base_refresh": "Clean merge of current dev; all incoming changes preserved. Original validated product source, probe and runtime-manager hashes are unchanged. Post-merge batch includes the changed deployment health test plus both full repaired test files.",
     "other_checks": "git diff --check passed; storage manifest passed (382 entries, 4 waivers, no failures); original validated source/probe hashes unchanged; dev ancestor verified."
+  },
+  "orphan_retirement_probe_repair_20261204": {
+    "trigger": "DEC04_PROBE_VALID_ORPHAN_RETIREMENT_ONLY_WAIT on Root 47182018543 / BFF 8090f759484aee1559fc1ffd09168edc09dbe10d at 2026-12-03T23:38:22Z using probe blob 004b9427f75da5d7f381e65e412a2072a4b355ac. Publication retirements met terminal and accepted event checks and all three real successors settled with zero failures; the sole wait was replacement_not_named:rb-23c9d71a91c5420dae77ca14eea9f988, which was intentionally retired with no successor and accepted under PR #8299.",
+    "trigger_evidence": [
+      "/tmp/pantheon-delivery-audit-20261201/retirement-probe-original-orphan-20261203/actual-only-wait.json",
+      "https://github.com/ajoe734/pantheon/pull/8299"
+    ],
+    "scope": "Only acceptance/probes/paper-parked-decision-superseded, focused probe tests in services/execution/lean_runtime/test_paper_signal_producer.py, and this evidence manifest. Zero production/runtime code changes; #8399 approval and separate hosted verification remain intact.",
+    "probe_fix": "Explicit replacement_binding_id=null retirements continue to validate terminal expired_no_price, fill=null, reason=superseded_by_publication, explicit replacement_binding_id=null in both settlement and telemetry reason_detail, no intraday-enqueued marker, journey/lifecycle marker presence, and accepted telemetry event (decision_status=expired_no_price, reason_code=superseded_by_publication, created_at=retired_at) without emitting replacement_not_named or opening a replacement store. Genuine publication retirements retain all superseded-decision and normal successor settlement checks; exit 0 requires at least one publication retirement with at least one verified superseded decision and normal replacement settlements, so a standalone retirement alone or paired with an empty publication binding waits (exit 77: publication_retirement_pending or publication_supersession_pending). Absent/malformed pending/settlement/lifecycle/event payloads, illegal post-cutover fills, or non-null/empty/whitespace/non-string replacement_binding_id fail closed (exit 1).",
+    "anchor_commit": "71681898134bb4cc2e12a8611342e89fbc378011",
+    "base_sha": "d15c577e6360b4cf77e5e045173b1293781240f9",
+    "changed_files_sha256": {
+      "acceptance/probes/paper-parked-decision-superseded": "cd8c087de1440208ebe57bcbdb165282338af29185509d0e133d2b0cc776da13",
+      "services/execution/lean_runtime/test_paper_signal_producer.py": "d0f084274ae9b463ed666b2afa6a515174a4caf878ed3e36df4f4e7edf5e7c20"
+    },
+    "validation": [
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_parked_operator_pause.py scripts/test_dev_acceptance_stage.py",
+        "exit_code": 0,
+        "result": "293 passed, 3 warnings, 15 subtests passed in 38.50s (post-rebase onto d15c577e6360b4cf77e5e045173b1293781240f9)",
+        "log_path": "/tmp/paper-retire-dec04-rebased-pytest.log",
+        "log_sha256": "f02cea11140b4deca78cfc2812d1d30cf3d46070f3baa08caa7156959bb89785"
+      },
+      {
+        "command": "python3 -m py_compile acceptance/probes/paper-parked-decision-superseded && git diff --check origin/dev..HEAD && python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "compile and whitespace checks passed; storage manifest passed (389 entries, 4 waivers, 0 failures)"
+      },
+      {
+        "command": "python3 acceptance/probes/paper-parked-decision-superseded",
+        "exit_code": 77,
+        "result": "missing read-only probe configuration; skipped, not passed"
+      }
+    ],
+    "runtime_budget": "No new recurring job, emitter, persistent writer, queue, or extra read path; explicit no-replacement retirements skip replacement store lookup while preserving the existing 45-day / 2000-decision read bounds.",
+    "residual_findings": "Existing RC6 BFF journey reason/probe compatibility and RC2 official target-open lateness remain recorded in residual_findings above; no new out-of-scope defect found.",
+    "delivery_boundary": "Source probe repair ready for independent Codex exact-head review on a fresh PR into dev. Not merged, deployed, or accepted; separate hosted readback verification remains required after merge and deploy."
   }
 }

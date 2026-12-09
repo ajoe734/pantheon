@@ -244,14 +244,24 @@ class SourceManagementClient:
         *,
         source_kind: Optional[str] = None,
         lifecycle_state: Optional[str] = None,
+        include_state: bool = False,
     ) -> Dict[str, Any]:
-        """GET /api/source-ingest/management/sources"""
+        """GET /api/source-ingest/management/sources; optional latest state map."""
         params: Dict[str, Any] = {}
         if source_kind:
             params["source_kind"] = source_kind
         if lifecycle_state:
             params["lifecycle_state"] = lifecycle_state
-        return self._http_request("GET", "/api/source-ingest/management/sources", params=params)
+        if include_state:
+            params["include_state"] = "true"
+        try:
+            return self._http_request("GET", "/api/source-ingest/management/sources", params=params)
+        except SourceManagementClientError:
+            if not include_state:
+                raise
+            # A rolling deployment may reject the new option or fail its batch read.
+            params.pop("include_state")
+            return self._http_request("GET", "/api/source-ingest/management/sources", params=params)
 
     def get_source(self, source_instance_id: str) -> Dict[str, Any]:
         """GET /api/source-ingest/management/sources/{source_instance_id}"""

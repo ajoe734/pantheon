@@ -802,7 +802,7 @@ def _create_proposal(client: TestClient) -> dict:
 def _accept_workspace(client: TestClient, proposal: dict) -> tuple[dict, str]:
     resp = client.post(
         f"/bff/agora/strategies/strat-wb/trading-room/proposals/{proposal['proposalId']}/accept",
-        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-accept-{uuid.uuid4()}"},
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-accept-{uuid.uuid4()}", "If-Match": '"tr-workspace:none"'},
         json={"expectedStatus": "preview"},
     )
     assert resp.status_code == 200, resp.text
@@ -1457,7 +1457,7 @@ def test_workspace_view_and_widget_mutations_are_registry_validated():
         json={"viewId": "custom_evidence", "widgetSpec": bad_widget},
     )
     assert bad.status_code == 422, bad.text
-    assert "not found in widget_registry.v1" in bad.text
+    assert "not found in widget_registry.v2" in bad.text
     print("✅ workspace view/widget mutation: add routes and registry validation")
 
 
@@ -2678,3 +2678,413 @@ def test_decision_changed_during_write_returns_412_without_orphan_intent():
     assert result.status_code == 412
     assert not store._intents
     assert not store._trader_decisions
+
+
+# ---------------------------------------------------------------------------
+# AGORA-VIZ-WP3-PROPOSAL-FACTORY-20261207: Generalized strategy-lens & template
+# proposal factory validated against pinned widget_registry.v2
+# ---------------------------------------------------------------------------
+
+def test_wp3_proposal_factory_supports_multiple_strategy_lenses_pinned_to_v2():
+    from integrations.openclaw.skills.agora.trading_room_workspace import (
+        STRATEGY_LENS_CONFIGS,
+        list_strategy_lenses,
+    )
+    from services.control_plane.bff.agora.trading_room.routes.common import (
+        WorkspaceCompiler,
+        _build_strategy_lens_views,
+        _build_winner_branch_views,
+        _generate_workspace_proposal,
+        _validate_view,
+    )
+    from services.control_plane.bff.agora.widget_registry import (
+        DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS,
+        registry_file_checksum,
+    )
+
+    assert DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS == "widget_registry.v2"
+    # WorkspaceCompiler remains a function alias, never a separate compiler service.
+    assert WorkspaceCompiler is _generate_workspace_proposal
+    assert not isinstance(WorkspaceCompiler, type)
+
+    expected_checksum = registry_file_checksum("widget_registry.v2")
+    lenses = list_strategy_lenses()
+    assert len(lenses) >= 2
+    assert {"winner_branch", "breakout_momentum", "statistical_arbitrage"} <= set(lenses)
+
+    # _build_winner_branch_views delegates to the common strategy-lens factory.
+    assert _build_winner_branch_views("strat-compat", "V4") == _build_strategy_lens_views(
+        "winner_branch", "strat-compat", "V4"
+    )
+
+    for lens_id in lenses:
+        gen = _generate_workspace_proposal(
+            strategy_id=f"strat-{lens_id}",
+            strategy_version="V4",
+            proposal_id=f"trp_{lens_id}",
+            now="2026-12-07T18:00:00Z",
+            personalization_hints={"density": "compact"},
+            evidence_refs=["ev-wp3-001"],
+            data_freshness={},
+            trading_room_ready=True,
+            strategy_lens=lens_id,
+        )
+        assert gen.status == "completed", (lens_id, gen.validation_errors)
+        assert gen.proposal is not None
+        assert gen.proposal["status"] == "preview"
+        assert gen.meta()["registryVersion"] == "widget_registry.v2"
+        assert gen.meta()["registryChecksum"] == expected_checksum
+        assert gen.meta()["sourceKind"] == "strategy_lens"
+        assert gen.meta()["strategyLens"] == lens_id
+        assert tuple(v["id"] for v in gen.proposal["views"]) == STRATEGY_LENS_CONFIGS[lens_id].required_view_ids
+
+        _workspace_schema_validate(gen.proposal)
+        for idx, view in enumerate(gen.proposal["views"]):
+            errs = _validate_view(view, now="2026-12-07T18:00:00Z", path=f"views[{idx}]")
+            assert errs == [], (lens_id, errs)
+
+
+def test_wp3_proposal_factory_rejects_unpinned_or_drifted_registry():
+    from services.control_plane.bff.agora.trading_room.routes.common import (
+        _generate_workspace_proposal,
+    )
+
+    latest_res = _generate_workspace_proposal(
+        strategy_id="strat-latest",
+        strategy_version="V1",
+        proposal_id="trp_latest",
+        now="2026-12-07T18:00:00Z",
+        personalization_hints={},
+        evidence_refs=[],
+        data_freshness={},
+        trading_room_ready=True,
+        strategy_lens="breakout_momentum",
+        registry_version="latest",
+    )
+    assert latest_res.status == "blocked"
+    assert latest_res.proposal is None
+    assert any(r["state"] == "incompatible_registry" for r in latest_res.resolution_states)
+
+    drifted_res = _generate_workspace_proposal(
+        strategy_id="strat-drift",
+        strategy_version="V1",
+        proposal_id="trp_drift",
+        now="2026-12-07T18:00:00Z",
+        personalization_hints={},
+        evidence_refs=[],
+        data_freshness={},
+        trading_room_ready=True,
+        strategy_lens="breakout_momentum",
+        registry_version="widget_registry.v2",
+        registry_checksum="sha256:" + "f" * 64,
+    )
+    assert drifted_res.status == "blocked"
+    assert drifted_res.proposal is None
+    assert any(r["state"] == "incompatible_registry" for r in drifted_res.resolution_states)
+
+
+def test_wp3_second_lens_and_installed_template_reuse_canonical_preview_accept_rollback_lifecycle():
+    from integrations.openclaw.skills.agora.trading_room_workspace import (
+        InstalledWorkspaceTemplateInput,
+    )
+    from services.control_plane.bff.agora.trading_room.routes.common import (
+        _generate_workspace_proposal,
+        _placement,
+        _widget,
+    )
+    from services.control_plane.bff.agora.widget_registry import registry_file_checksum
+
+    store = make_trading_room_store()
+    client = _client(store)
+    scope = {"tenant_id": "tenant-001", "user_id": "user-001"}
+    checksum_v2 = registry_file_checksum("widget_registry.v2")
+
+    # 1. Second strategy lens (breakout_momentum) enters canonical preview -> accept -> layout -> rollback.
+    lens_gen = _generate_workspace_proposal(
+        strategy_id="strat-mom",
+        strategy_version="V2",
+        proposal_id="trp_mom_001",
+        now="2026-12-07T18:00:00Z",
+        personalization_hints={},
+        evidence_refs=["ev-mom-001"],
+        data_freshness={},
+        trading_room_ready=True,
+        strategy_lens="breakout_momentum",
+    )
+    assert lens_gen.status == "completed" and lens_gen.proposal is not None
+    _workspace_schema_validate(lens_gen.proposal)
+    store.upsert_workspace_proposal(
+        lens_gen.proposal,
+        tenant_id=scope["tenant_id"],
+        user_id=scope["user_id"],
+        generation_meta=lens_gen.meta(),
+    )
+
+    # Preview proposal must NOT materialize an active workspace before accept.
+    assert store.get_workspace_for_strategy("strat-mom", **scope) is None
+
+    get_resp = client.get(
+        "/bff/agora/strategies/strat-mom/trading-room/proposals/trp_mom_001",
+        headers={"Authorization": "Bearer test"},
+    )
+    assert get_resp.status_code == 200, get_resp.text
+    assert get_resp.json()["meta"]["generator"]["strategyLens"] == "breakout_momentum"
+    assert get_resp.json()["meta"]["generator"]["registryVersion"] == "widget_registry.v2"
+
+    accept_resp = client.post(
+        "/bff/agora/strategies/strat-mom/trading-room/proposals/trp_mom_001/accept",
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-{uuid.uuid4()}", "If-Match": '"tr-workspace:none"'},
+        json={"expectedStatus": "preview"},
+    )
+    assert accept_resp.status_code == 200, accept_resp.text
+    ws_v1 = accept_resp.json()["data"]["workspace"]
+    ws_id = ws_v1["id"]
+    etag_v1 = accept_resp.headers["etag"]
+    assert ws_v1["dashboardVersion"] == 1
+    assert ws_v1["activeViewId"] == "strategy_overview"
+    assert [v["id"] for v in ws_v1["views"]] == [
+        "strategy_overview",
+        "breakout_setups",
+        "positions_execution",
+        "evidence_monitoring",
+    ]
+    _workspace_schema_validate(ws_v1)
+
+    # 2. Installed Library Workspace Template enters the exact same preview -> accept -> rollback lifecycle.
+    template = InstalledWorkspaceTemplateInput(
+        template_id="tmpl-stat-arb-desk",
+        release_id="librel_stat_arb_1_0_0",
+        release_version="1.0.0",
+        registry_version="widget_registry.v2",
+        registry_checksum=checksum_v2,
+        publication_state="published",
+        parameter_slots={"window": {"default": "30d", "required": False}},
+        views=(
+            {
+                "id": "installed_spread_desk",
+                "title": "Installed Spread Desk",
+                "purpose": "Monitor spread z-score and pending decisions from an installed template.",
+                "order": 1,
+                "layoutTemplate": "installed_spread_grid",
+                "rationale": "Installed Library template view.",
+                "widgets": [
+                    _widget(
+                        wid="tpl_spread_zscore",
+                        widget_type="spread_zscore",
+                        title="Spread Z-Score",
+                        purpose="Track standardized pair spreads.",
+                        why_included="Core template widget.",
+                        data_source="stats.cointegration",
+                        chart_kind="line",
+                        placement=_placement(0, 0, 6, 4),
+                        interactions=["open_strategy", "request_widget_revision"],
+                        query_filters={"strategyId": "author-old-strat", "strategyVersion": "V0"},
+                    ),
+                    _widget(
+                        wid="tpl_decision_queue",
+                        widget_type="signal_decision_queue",
+                        title="Signal Decision Queue",
+                        purpose="Review triggered pair decisions.",
+                        why_included="Core template decision queue.",
+                        data_source="agora.trading.events",
+                        chart_kind="table",
+                        placement=_placement(6, 0, 6, 4),
+                        interactions=["open_strategy", "request_widget_revision"],
+                        query_filters={"strategyId": "author-old-strat", "strategyVersion": "V0"},
+                    ),
+                ],
+            },
+        ),
+    )
+
+    tpl_gen = _generate_workspace_proposal(
+        strategy_id="strat-mom",
+        strategy_version="V3",
+        proposal_id="trp_tpl_001",
+        now="2026-12-07T18:05:00Z",
+        personalization_hints={},
+        evidence_refs=["ev-tpl-001"],
+        data_freshness={},
+        trading_room_ready=True,
+        installed_template=template,
+        recipient_bindings={"window": "45d"},
+    )
+    assert tpl_gen.status == "completed" and tpl_gen.proposal is not None
+    _workspace_schema_validate(tpl_gen.proposal)
+    assert tpl_gen.meta()["sourceKind"] == "library_template"
+    assert tpl_gen.meta()["templateRef"]["releaseId"] == "librel_stat_arb_1_0_0"
+    tpl_widget = tpl_gen.proposal["views"][0]["widgets"][0]
+    assert tpl_widget["query"]["filters"]["strategyId"] == "strat-mom"
+    assert tpl_widget["query"]["filters"]["strategyVersion"] == "V3"
+    assert tpl_widget["query"]["window"] == "45d"
+
+    store.upsert_workspace_proposal(
+        tpl_gen.proposal,
+        tenant_id=scope["tenant_id"],
+        user_id=scope["user_id"],
+        generation_meta={**tpl_gen.meta(), "workspaceId": ws_id},
+    )
+
+    # Generating & storing the template preview must NOT mutate active workspace v1!
+    ws_before_accept = client.get(
+        f"/bff/agora/trading-room/workspaces/{ws_id}",
+        headers={"Authorization": "Bearer test"},
+    )
+    assert ws_before_accept.status_code == 200
+    assert ws_before_accept.headers["etag"] == etag_v1
+    assert ws_before_accept.json()["data"]["dashboardVersion"] == 1
+    assert [v["id"] for v in ws_before_accept.json()["data"]["views"]] == [
+        "strategy_overview",
+        "breakout_setups",
+        "positions_execution",
+        "evidence_monitoring",
+    ]
+
+    # Explicit accept applies template proposal as dashboardVersion 2.
+    accept_tpl = client.post(
+        "/bff/agora/strategies/strat-mom/trading-room/proposals/trp_tpl_001/accept",
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-{uuid.uuid4()}", "If-Match": etag_v1},
+        json={"expectedStatus": "preview"},
+    )
+    assert accept_tpl.status_code == 200, accept_tpl.text
+    ws_v2 = accept_tpl.json()["data"]["workspace"]
+    etag_v2 = accept_tpl.headers["etag"]
+    assert ws_v2["dashboardVersion"] == 2
+    assert [v["id"] for v in ws_v2["views"]] == ["installed_spread_desk"]
+    _workspace_schema_validate(ws_v2)
+
+    # Versions list contains v1 and v2; rollback restores breakout_momentum v1 cleanly as v3.
+    versions_resp = client.get(
+        f"/bff/agora/trading-room/workspaces/{ws_id}/versions",
+        headers={"Authorization": "Bearer test"},
+    )
+    assert versions_resp.status_code == 200
+    versions = versions_resp.json()["data"]
+    assert len(versions) == 2
+    v1_id = versions[0]["id"]
+
+    rollback_resp = client.post(
+        f"/bff/agora/trading-room/workspaces/{ws_id}/versions/{v1_id}/rollback",
+        headers={
+            "Authorization": "Bearer test",
+            "If-Match": etag_v2,
+            "Idempotency-Key": f"idem-{uuid.uuid4()}",
+        },
+        json={"reason": "restore breakout_momentum workspace"},
+    )
+    assert rollback_resp.status_code == 200, rollback_resp.text
+    ws_v3 = rollback_resp.json()["data"]["workspace"]
+    assert ws_v3["dashboardVersion"] == 3
+    assert [v["id"] for v in ws_v3["views"]] == [
+        "strategy_overview",
+        "breakout_setups",
+        "positions_execution",
+        "evidence_monitoring",
+    ]
+
+
+def test_wp3_proposal_generation_never_mutates_active_workspace_and_blocks_denied_access():
+    from services.control_plane.bff.agora.trading_room.routes.common import (
+        _generate_workspace_proposal,
+        _workspace_data_freshness,
+    )
+
+    store = make_trading_room_store()
+    client = _client(store)
+
+    # Materialize active Winner Branch workspace v1.
+    initial_proposal = _create_proposal(client)
+    ws_v1, etag_v1 = _accept_workspace(client, initial_proposal)
+    ws_id = ws_v1["id"]
+
+    # Generating another HTTP preview proposal must not mutate active workspace v1.
+    second_proposal = _create_proposal(client)
+    assert second_proposal["status"] == "preview"
+    ws_check = client.get(
+        f"/bff/agora/trading-room/workspaces/{ws_id}",
+        headers={"Authorization": "Bearer test"},
+    )
+    assert ws_check.status_code == 200
+    assert ws_check.headers["etag"] == etag_v1
+    assert ws_check.json()["data"]["dashboardVersion"] == 1
+    assert len(
+        client.get(
+            f"/bff/agora/trading-room/workspaces/{ws_id}/versions",
+            headers={"Authorization": "Bearer test"},
+        ).json()["data"]
+    ) == 1
+
+    # Access-context denial blocks proposal before apply with clear resolution states.
+    denied = _generate_workspace_proposal(
+        strategy_id="strat-wb",
+        strategy_version="V5",
+        proposal_id="trp_denied",
+        now="2026-12-07T18:10:00Z",
+        personalization_hints={},
+        evidence_refs=[],
+        data_freshness={},
+        trading_room_ready=True,
+        strategy_lens="statistical_arbitrage",
+        allowed_data_sources=["agora.strategy.summary", "agora.trading.events"],
+    )
+    assert denied.status == "blocked"
+    assert denied.proposal is None
+    assert any(r["state"] == "denied_data_source" for r in denied.resolution_states)
+
+    # Caller-forged dataFreshness for non-Winner-Branch v2 sources is forced to wired=False.
+    freshness = _workspace_data_freshness(
+        store=store,
+        strategy_id="strat-wb",
+        evidence_refs=[],
+        reported={
+            "market.ohlcv": {"status": "full", "wired": True, "rowCount": 500},
+            "stats.cointegration": {"status": "full", "wired": True, "rowCount": 500},
+            "stats.regime": {"status": "full", "wired": True, "rowCount": 500},
+        },
+        tenant_id="tenant-001",
+        user_id="user-001",
+    )
+    for src in ("market.ohlcv", "stats.cointegration", "stats.regime"):
+        assert freshness[src]["wired"] is False
+        assert freshness[src]["rowCount"] == 0
+
+
+def test_workspace_proposal_rejects_string_installed_template_with_400():
+    client = _client(make_trading_room_store())
+    resp = client.post(
+        "/bff/agora/strategies/strat-tpl-str-001/trading-room/proposals",
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-proposal-{uuid.uuid4()}"},
+        json={"strategyVersion": "V4", "installedTemplate": "tpl-123"},
+    )
+    assert resp.status_code == 400, resp.text
+
+
+def test_workspace_proposal_forwards_lens_template_and_bindings(monkeypatch):
+    import sys
+
+    from bff.agora.trading_room.service import TradingRoomService
+
+    svc_mod = sys.modules[TradingRoomService.__module__]
+    captured: dict = {}
+    real = svc_mod._generate_workspace_proposal
+
+    def spy(**kw):
+        captured.update(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(svc_mod, "_generate_workspace_proposal", spy)
+    client = _client(make_trading_room_store())
+    resp = client.post(
+        "/bff/agora/strategies/strat-fwd-001/trading-room/proposals",
+        headers={"Authorization": "Bearer test", "Idempotency-Key": f"idem-proposal-{uuid.uuid4()}"},
+        json={
+            "strategyVersion": "V4",
+            "strategyLens": "risk",
+            "installedTemplate": {"template_id": "tpl-1"},
+            "recipientBindings": {"slot": "x"},
+        },
+    )
+    assert captured, resp.text
+    assert captured["strategy_lens"] == "risk"
+    assert captured["installed_template"] == {"template_id": "tpl-1"}
+    assert captured["recipient_bindings"] == {"slot": "x"}

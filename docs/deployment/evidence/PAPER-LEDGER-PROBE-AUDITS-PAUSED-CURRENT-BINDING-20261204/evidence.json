@@ -1,0 +1,84 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204",
+  "title": "Ledger probe audits the current paper binding while it is paused after the close",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "generated_at": "2026-12-04T07:03:00Z",
+  "base_commit_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
+  "delivery_state": "source_ready_for_review",
+  "ci_return_resolution": {
+    "prior_head_sha": "dba7465eb2569e4a318083706019746303f50f38",
+    "prior_failed_check": "Service suites (misc) (run 47280355643, job 144867703242)",
+    "root_cause": "Pre-existing origin/dev (7c845cfea47ca094e447eb54e378443f94f2d47a) failure in services/persona/test_meeting_action_execution.py::test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets (turn_input_budget_exceeded); all other PR #8428 checks including Smoke acceptance, Service suites (postgres/heavy installs/runtime), Test sweep shards 0/1, Commit trailers, and Runtime mirror guard passed.",
+    "resolution": "Merged origin/dev a5df7cc136bdc0180a6113a5b60b0b5f90caa169 (which landed PR #8427 / PERSONA-MEETING-ACTION-PROMPT-BUDGET-FOLLOWTHROUGH-20261204) into task/PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204 without changing any file outside task scope, and re-verified both the task suite and the previously failing base test."
+  },
+  "register_class": {
+    "class": "RC2",
+    "row": "RC2 binding-replacement / paper account reset row (owner 77b586b6; registered PR #8403; chain PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202)",
+    "register_modified": false
+  },
+  "changed_files": [
+    "acceptance/probes/paper-ledger-carry-across-bindings",
+    "scripts/test_dev_acceptance_stage.py",
+    "docs/deployment/evidence/PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204/evidence.json"
+  ],
+  "implemented": [
+    "Added select_current_paper_binding(catalog, runtime_id) in acceptance/probes/paper-ledger-carry-across-bindings and routed both owner_snapshot() and audit() through it so binding selection is identical in live-owner and snapshot modes.",
+    "Selected current paper binding is the single binding for runtime_id with deployment_mode == 'paper' and status in {'active', 'paused'} (CURRENT_BINDING_STATUSES); every other binding for that runtime_id must have a terminal status already used by runtime-manager ({'retired', 'failed'}, matching services/runtime_manager/runtime_binding.py:RuntimeBinding.is_terminal()).",
+    "Zero or more than one active/paused paper binding, or any non-terminal sibling binding for that runtime (including pending_pause, non-paper active, or unknown status), still fails closed with ValueError('paper_account_probe_active_binding_ambiguous') and exits 1 with {'status': 'failed', 'code': 'paper_account_ledger_audit_failed'} without leaking payloads, paths, tokens, or exception text.",
+    "Audit behavior is unchanged: same two owner GET reads (GET /api/runtime-bindings and GET /api/telemetry/paper-accounts/<runtime_id>/history?binding_id=<selected>), same ledger invariants (cash, initial_cash, realized_pnl, total_costs, recorded fee/tax costs, fill_count, holdings), same exit codes (0 passed, 1 failed, 77 inputs unavailable), zero new network targets, and zero writes.",
+    "Added one string field ('binding_status': 'active' | 'paused') per account in the existing stdout JSON result so release verdicts show when a paused current account was audited.",
+    "Added focused tests in scripts/test_dev_acceptance_stage.py covering runtime-manager terminal-status parity, active current binding (with retired predecessor and failed terminal sibling), paused current bindings for all three default runtimes with retired predecessors via stdin bootstrap with no CLI args and reconciler env vars, paused+active ambiguous failure, two-paused ambiguous failure, only-retired failure, non-terminal sibling failures (pending_pause, non-paper active, unknown status), byte-for-byte read-only behavior, secret/path/exception non-leakage, and tampered-ledger failure on a paused current binding."
+  ],
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "stdout_delta": "One extra string field ('binding_status': 'active' or 'paused') per account entry in the existing single-line stdout JSON report."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
+      "exit_code": 0,
+      "result": "Verified checkout-scoped .venv-pantheon from $PANTHEON_DEPENDENCY_PYTHON with foreign-cwd imports and no PYTHONPATH."
+    },
+    {
+      "command": "test -x acceptance/probes/paper-ledger-carry-across-bindings && .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help",
+      "exit_code": 0,
+      "result": "Probe remains executable and prints CLI help cleanly."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest",
+      "exit_code": 0,
+      "result": "96 passed, 1 warning, 47 subtests passed in 25.90s (bounded foreground batch; terminal output and exit status collected)."
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py::test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets",
+      "exit_code": 0,
+      "result": "1 passed, 1 warning in 4.31s after merging origin/dev a5df7cc136bdc0180a6113a5b60b0b5f90caa169 (PR #8427)."
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto --task-id PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204 && git diff --check origin/dev...HEAD && python3 -m json.tool docs/deployment/evidence/PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204/evidence.json >/dev/null",
+      "exit_code": 0,
+      "result": "Valid trailers, clean diff formatting, and valid JSON manifest."
+    }
+  ],
+  "hosted_acceptance": {
+    "claimed": false,
+    "status": "pending_merge_deploy_and_hosted_post_close_pause_acceptance",
+    "deployed_criterion": "Hosted pantheon-paper-fleet-reconciler-1 image contains this updated probe commit.",
+    "accepted_criteria": [
+      "Run acceptance/probes/paper-ledger-carry-across-bindings inside pantheon-paper-fleet-reconciler-1 with its own environment and no arguments during a weekday post-close pause (05:30Z until official close arrives) and observe exit 0 with the three accounts reported as binding_status='paused'.",
+      "Observe a Root acceptance verdict whose acceptance stage ran in that post-close pause window reporting probe:paper-ledger-carry-across-bindings passed."
+    ],
+    "note": "Source-only worker delivery on task branch; no deployment, SSH, or hosted container execution was performed. Both hosted acceptance receipts must be recorded after merge and Root deployment before this chain is reported accepted."
+  },
+  "residual_findings": [
+    {
+      "scope": "outside_task_scope",
+      "check": "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "base_commit_sha": "7c845cfea47ca094e447eb54e378443f94f2d47a",
+      "detail": "Pre-existing build-input inventory guard failure on origin/dev for three unrelated files outside this task's artifacts: deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, and services/source_ingestion/survivorship_attestation.py:371. None of the files modified by PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204 triggered any inventory error."
+    }
+  ]
+}
