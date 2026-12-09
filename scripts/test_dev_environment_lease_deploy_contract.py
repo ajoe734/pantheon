@@ -3444,7 +3444,7 @@ def test_acceptance_stage_is_advisory_and_lease_scoped():
     acquire = steps["Acquire qualification lease and start identity-bound heartbeat"]
     assert acquire["if"] == "${{ steps.plan.outputs.mutating == 'true' }}"
     assert "--mode qualification" in acquire["run"]
-    body = workflow.split("  dev-acceptance-stage:\n", 1)[1].split("  isolated-l12-provider-qualification:\n", 1)[0]
+    body = workflow.split("  dev-acceptance-stage:\n", 1)[1]
     assert ".lease-controller/scripts/run_with_dev_environment_lease.sh\"" not in body
     assert "exec \"${controller}/scripts/run_with_dev_environment_lease.sh\"" not in body
     run = steps["Run acceptance checks and probes"]
