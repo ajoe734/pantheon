@@ -1535,6 +1535,16 @@ def _taipei_day(now_iso: str) -> str:
     return stamp.astimezone(timezone(timedelta(hours=8))).date().isoformat()
 
 
+def _session_opens_of(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Session opens of a snapshot, preserved when ``raw`` is an already-resolved market input."""
+    carried = raw.get("session_opens")
+    out = dict(carried) if isinstance(carried, Mapping) else {}
+    for key in ("opens", "provisional_opens"):
+        if raw.get(key):
+            out[key] = raw.get(key)
+    return {k: v for k, v in out.items() if v}
+
+
 def _market_input_for_binding(
     binding: Mapping[str, Any],
     metadata: Mapping[str, Any],
@@ -1742,7 +1752,7 @@ def _market_input_for_binding(
         "event_time": raw.get("event_time"),
         # Session opens of the snapshot (official ``opens``, collector ``provisional_opens``): read only
         # for the decision mark's own open, never fed to the strategy.
-        "session_opens": {k: raw.get(k) for k in ("opens", "provisional_opens") if raw.get(k)},
+        "session_opens": _session_opens_of(raw),
         "lineage": raw.get("lineage"),
         "market": raw.get("market"),
         "venue": raw.get("venue"),
