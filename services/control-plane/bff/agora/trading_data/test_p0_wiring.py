@@ -350,3 +350,53 @@ def test_funnel_limit_applies_to_rows_not_counts():
     _, d = _post(c, _v2("candidate_funnel", "agora.candidate.members", {"limit": 1}))
     f = d["data"]["funnel"]
     assert len(f) == 1 and f[0] == {"status": "discovered", "count": 2}
+
+
+# ---- production app_factory Factor provider wiring (FACTOR-PROVIDER-WIRE-BE) ----
+
+def _capture_agora_router_kwargs(**deps):
+    import pytest
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from services.control_plane.bff.agora import router as agora_router_mod
+    from services.control_plane.bff.tests.bff_compose_stand_ins import resolve_with_stand_ins
+    from services.control_plane.bff.core.app_factory import mount_bff_routers
+
+    class _Captured(Exception):
+        pass
+
+    _deps = MagicMock()
+    _deps.decision_journal_write_owner = None
+    captured = {}
+    original = agora_router_mod.create_agora_router
+
+    def capture(**kw):
+        captured.update(kw)
+        raise _Captured()
+
+    agora_router_mod.create_agora_router = capture
+    try:
+        with pytest.raises(_Captured):
+            mount_bff_routers(FastAPI(), dependency_resolver=resolve_with_stand_ins,
+                              app_deps=_deps,
+                              **deps)
+    finally:
+        agora_router_mod.create_agora_router = original
+    return captured
+
+
+def test_app_factory_wires_governed_factor_callbacks():
+    def rule(**kw): return None
+    def reader(**kw): return None
+    def ent(**kw): return True
+    kw = _capture_agora_router_kwargs(factor_rule_lookup=rule, factor_dataset_reader=reader,
+                                      factor_entitlement_check=ent)
+    assert kw["factor_rule_lookup"] is rule
+    assert kw["factor_dataset_reader"] is reader
+    assert kw["factor_entitlement_check"] is ent
+
+
+def test_app_factory_fails_closed_without_governed_factor_owners():
+    kw = _capture_agora_router_kwargs()
+    for k in ("factor_rule_lookup", "factor_dataset_reader", "factor_entitlement_check"):
+        assert kw[k] is None  # no synthetic fallback injected

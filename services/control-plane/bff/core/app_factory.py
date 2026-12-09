@@ -1671,7 +1671,21 @@ def mount_bff_routers(
             sources.update(s for e in entries.values() for s in (e.get("allowed_data_sources") or []))
         return sources
 
+    def _factor_owner(name: str) -> Any:
+        # Governed Factor owners are injected explicitly (dependencies or main module);
+        # never resolved through the default/fallback chain, so absence fails closed
+        # (adapter reports unavailable) and no synthetic data is ever substituted.
+        val = dependencies.get(name)
+        if val is None and main_mod is not None:
+            val = getattr(main_mod, name, None)
+        return val if callable(val) else None
+
     agora_router = create_agora_router(
+        factor_rule_lookup=_factor_owner("factor_rule_lookup"),
+        factor_dataset_reader=_factor_owner("factor_dataset_reader"),
+        factor_entitlement_check=_factor_owner("factor_entitlement_check"),
+        factor_entitlement_scope=_factor_owner("factor_entitlement_scope"),
+        factor_dataset_metadata=_factor_owner("factor_dataset_metadata"),
         library_entitlement_provider=make_governed_library_entitlement_provider(_library_known_sources),
         extract_identity=_dep("_extract_identity"),
         require_read_role=_dep("_require_read_role"),

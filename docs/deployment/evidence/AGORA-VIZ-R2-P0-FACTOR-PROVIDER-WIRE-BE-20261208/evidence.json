@@ -1,0 +1,21 @@
+{
+  "task_id": "AGORA-VIZ-R2-P0-FACTOR-PROVIDER-WIRE-BE-20261208",
+  "owner": "Claude",
+  "reviewer": "Antigravity",
+  "delivery_state": "source_ready_for_review",
+  "completed": {
+    "app_factory_wiring": "mount_bff_routers now passes factor_rule_lookup, factor_dataset_reader, factor_entitlement_check (plus optional factor_entitlement_scope / factor_dataset_metadata) from explicitly injected governed owners (dependencies or main module) into create_agora_router. Owners are never resolved through the default/stand-in chain: absence yields None, the router wires no provider, and the FactorSeriesWidgetAdapter returns unavailable (fail closed). No synthetic fallback data is injected.",
+    "router": "create_agora_router accepts factor_entitlement_scope and factor_dataset_metadata and hands them to GovernedFactorDatasetProvider so the entitlement_scope_hash and dataset snapshot identity are bound.",
+    "data_v2_dispatch": "Pre-existing: TradingDataService registers FactorSeriesWidgetAdapter (bounded executor, factor_rule_eval.v2) and dispatches agora.factor.series; now reachable in production through the wired providers."
+  },
+  "limitations": "No concrete governed rule-registry / market-data reader implementation exists in the repo; production must inject the owners. Until then Factor queries return unavailable.",
+  "artifacts": [
+    "services/control-plane/bff/core/app_factory.py",
+    "services/control-plane/bff/agora/router.py",
+    "services/control-plane/bff/agora/trading_data/test_p0_wiring.py"
+  ],
+  "verification": {
+    "pytest": "agora/trading_data + tests/test_agora_router.py: all passed incl. 2 new app_factory wiring tests (wired / fail-closed)",
+    "known_unrelated_failure": "test_main_composition_seam_extraction_003::test_compose_bff_app_matches_main_route_set fails identically on base (evolution-decisions execution-approval-request route)"
+  }
+}
