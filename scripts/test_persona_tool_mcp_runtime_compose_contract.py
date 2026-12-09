@@ -53,6 +53,7 @@ class PersonaToolMcpRuntimeCompose(unittest.TestCase):
         orch = self.services["research-orchestrator-svc"]
         self.assertIn("PERSONA_MARKET_DATA_SERVICE_TOKEN", orch["environment"])
         self.assertIn("PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN", orch["environment"])
+        self.assertIn("GOVERNED_MARKET_STORE_ROOT", orch["environment"])
         # persona-research-authority-readback needs the tenant; without it the probe skips forever.
         self.assertIn("PANTHEON_TENANT_ID", orch["environment"])
         self.assertTrue(any(str(v).startswith("source-ingest-data:/data/source-ingest:ro") for v in orch["volumes"]))
@@ -67,8 +68,10 @@ class PersonaToolMcpRuntimeCompose(unittest.TestCase):
         jobs = int(re.search(r":-(\d+)\}", svc["environment"]["RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS"]).group(1))
         self.assertGreaterEqual(jobs, 1)
         # Worst case: every active job reaches its sandbox ceiling at once; that must still fit under mem_limit.
+        self.assertEqual(limit_mib, 1536)
         self.assertLess(jobs * sandbox_mib, limit_mib)
-        self.assertNotIn("root", svc["profiles"])  # needs measured memory evidence before joining root
+        self.assertIn("root", svc["profiles"])
+        self.assertIn("research", svc["profiles"])
         self.assertRegex(str(svc["environment"]["RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED"]), r":-false\}$")
         # The stock gateway image has no statsmodels lock: the broker must not point at it.
         stock = self.services["research-worker-gateway-svc"]

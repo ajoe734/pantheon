@@ -15,7 +15,7 @@
  * authority.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -197,7 +197,7 @@ export interface MarketDataMcpDeps {
   fetchImpl?: MarketFetchLike;
 }
 
-/** Per-request host binding key inside JSON-RPC ``params._meta`` (set by the host hook, never by the model). */
+/** Per-request host binding key inside JSON-RPC ``params._meta`` or HMAC-signed ``arguments._meta`` (set by the host hook, never by the model). */
 export const MARKET_DATA_HOST_META_KEY = "pantheon.dev/host";
 
 export interface MarketDataHostContextWithCall extends MarketDataHostContext {
@@ -205,19 +205,158 @@ export interface MarketDataHostContextWithCall extends MarketDataHostContext {
   toolCallId: string;
 }
 
-function marketHostContextFromRequestMeta(params: Json): MarketDataHostContextWithCall {
-  const meta = params["_meta"];
-  const host =
-    meta && typeof meta === "object" && !Array.isArray(meta)
-      ? ((meta as Json)[MARKET_DATA_HOST_META_KEY] as unknown)
-      : undefined;
-  const h = host && typeof host === "object" && !Array.isArray(host) ? (host as Json) : {};
-  const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+export interface SignedHostMetaPayload extends MarketDataHostContextWithCall {
+  /** Hex-encoded HMAC-SHA256 digest computed with the shared broker token. */
+  signature: string;
+}
+
+export type VerifiedHostContextResult =
+  | { ok: true; context: MarketDataHostContextWithCall; source: "params._meta" | "arguments._meta" }
+  | { ok: false; reason: "missing_host_identity" | "invalid_host_signature"; message: string };
+
+export function computeHostMetaSignature(
+  brokerToken: string,
+  ctx: MarketDataHostContextWithCall,
+): string {
+  const cleanToken = brokerToken.trim();
+  const payload = JSON.stringify([
+    `${MARKET_DATA_HOST_META_KEY}:v1`,
+    ctx.agentId.trim(),
+    ctx.sessionKey.trim(),
+    ctx.runId.trim(),
+    ctx.toolCallId.trim(),
+  ]);
+  return createHmac("sha256", cleanToken).update(payload, "utf8").digest("hex");
+}
+
+export function verifyHostMetaSignature(
+  brokerToken: string,
+  ctx: MarketDataHostContextWithCall,
+  signature: string,
+): boolean {
+  const cleanToken = brokerToken.trim();
+  const cleanSig = signature.trim().toLowerCase();
+  if (!cleanToken || !/^[0-9a-f]{64}$/.test(cleanSig)) {
+    return false;
+  }
+  const expected = computeHostMetaSignature(cleanToken, ctx);
+  const actualBuf = Buffer.from(cleanSig, "hex");
+  const expectedBuf = Buffer.from(expected, "hex");
+  if (actualBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
+export function buildSignedHostMeta(
+  brokerToken: string,
+  ctx: MarketDataHostContextWithCall,
+): { [MARKET_DATA_HOST_META_KEY]: SignedHostMetaPayload } {
+  const normalized: MarketDataHostContextWithCall = {
+    agentId: ctx.agentId.trim(),
+    sessionKey: ctx.sessionKey.trim(),
+    runId: ctx.runId.trim(),
+    toolCallId: ctx.toolCallId.trim(),
+  };
   return {
+    [MARKET_DATA_HOST_META_KEY]: {
+      ...normalized,
+      signature: computeHostMetaSignature(brokerToken, normalized),
+    },
+  };
+}
+
+export function stripMetaKey(raw: Json): Json {
+  const clean: Json = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "_meta") continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+function extractHostMetaRecord(container: Json): Json | null {
+  const meta = container["_meta"];
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+    return null;
+  }
+  const host = (meta as Json)[MARKET_DATA_HOST_META_KEY];
+  if (!host || typeof host !== "object" || Array.isArray(host)) {
+    return null;
+  }
+  return host as Json;
+}
+
+export function extractVerifiedHostContext(
+  params: Json,
+  args: Json,
+  brokerToken: string,
+): VerifiedHostContextResult {
+  const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  const parseFields = (h: Json): MarketDataHostContextWithCall => ({
     agentId: text(h["agentId"]),
     sessionKey: text(h["sessionKey"]),
     runId: text(h["runId"]),
     toolCallId: text(h["toolCallId"]),
+  });
+  const isComplete = (c: MarketDataHostContextWithCall): boolean =>
+    Boolean(c.agentId && c.sessionKey && c.runId && c.toolCallId);
+
+  // 1. Trusted top-level JSON-RPC params._meta (MCP transport metadata).
+  // If a signature is present, verify it via timingSafeEqual and fail closed on mismatch.
+  const topHost = extractHostMetaRecord(params);
+  if (topHost !== null) {
+    const ctx = parseFields(topHost);
+    if (!isComplete(ctx)) {
+      return {
+        ok: false,
+        reason: "missing_host_identity",
+        message:
+          "host-authenticated per-turn identity (agentId, sessionKey, runId, authorized toolCallId) is required in params._meta",
+      };
+    }
+    if (topHost["signature"] !== undefined) {
+      const sig = text(topHost["signature"]);
+      if (!sig || !verifyHostMetaSignature(brokerToken, ctx, sig)) {
+        return {
+          ok: false,
+          reason: "invalid_host_signature",
+          message: "params._meta host identity HMAC-SHA256 signature is invalid",
+        };
+      }
+    }
+    return { ok: true, context: ctx, source: "params._meta" };
+  }
+
+  // 2. OpenClaw 2026.7.1 bundle-mcp arguments._meta: model-reachable bag, so a valid
+  // timingSafeEqual HMAC-SHA256 signature computed with brokerToken is mandatory.
+  const argHost = extractHostMetaRecord(args);
+  if (argHost !== null) {
+    const ctx = parseFields(argHost);
+    if (!isComplete(ctx)) {
+      return {
+        ok: false,
+        reason: "missing_host_identity",
+        message:
+          "host-authenticated per-turn identity (agentId, sessionKey, runId, authorized toolCallId) is required in signed arguments._meta",
+      };
+    }
+    const sig = text(argHost["signature"]);
+    if (!sig || !verifyHostMetaSignature(brokerToken, ctx, sig)) {
+      return {
+        ok: false,
+        reason: "invalid_host_signature",
+        message: "arguments._meta host identity requires a valid host HMAC-SHA256 signature",
+      };
+    }
+    return { ok: true, context: ctx, source: "arguments._meta" };
+  }
+
+  return {
+    ok: false,
+    reason: "missing_host_identity",
+    message:
+      "host-authenticated per-turn identity (agentId, sessionKey, runId, authorized toolCallId) is required in params._meta or signed arguments._meta",
   };
 }
 
@@ -459,7 +598,8 @@ export function createMarketDataMcpServer(
         };
       }
       const args = rawArgs as Json;
-      const forgedKey = findForbiddenMarketParamKey(args);
+      const cleanArgs = stripMetaKey(args);
+      const forgedKey = findForbiddenMarketParamKey(cleanArgs);
       if (forgedKey) {
         return {
           jsonrpc: "2.0",
@@ -472,9 +612,9 @@ export function createMarketDataMcpServer(
         };
       }
 
-      // Identity is per turn (host hook binds it into this request's _meta), never fixed at server start.
-      const { agentId, sessionKey, runId, toolCallId } = marketHostContextFromRequestMeta(params);
-      if (!brokerUrl || !brokerToken || !agentId || !sessionKey || !runId || !toolCallId) {
+      // Identity is per turn (host hook binds it into params._meta or HMAC-signed arguments._meta),
+      // never fixed at server start.
+      if (!brokerUrl || !brokerToken) {
         return {
           jsonrpc: "2.0",
           id,
@@ -482,17 +622,30 @@ export function createMarketDataMcpServer(
             error: "refused",
             reason: "missing_host_identity",
             message:
-              "host-authenticated broker config and per-turn identity (agentId, sessionKey, runId, authorized toolCallId) are required in params._meta",
+              "host-authenticated broker config and per-turn identity (agentId, sessionKey, runId, authorized toolCallId) are required in params._meta or signed arguments._meta",
           }),
         };
       }
+      const hostBinding = extractVerifiedHostContext(params, args, brokerToken);
+      if (!hostBinding.ok) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: makeToolErrorResult({
+            error: "refused",
+            reason: hostBinding.reason,
+            message: hostBinding.message,
+          }),
+        };
+      }
+      const { agentId, sessionKey, toolCallId } = hostBinding.context;
       try {
         // No self-authorization: /call consumes the authorization recorded by the host's hook for toolCallId.
         const callRes = await postBroker(
           "call",
           {
             tool: TOOL_MARKET_DATA_SNAPSHOT,
-            params: args,
+            params: cleanArgs,
             agent_id: agentId,
             session_key: sessionKey,
             tool_call_id: toolCallId,

@@ -2,6 +2,7 @@
   "schemaVersion": "pantheon.acceptance-state-probes.v1",
   "criterion": "A release probe is answered by the release itself right after the switch from data that existed before it. A probe whose answer waits for or depends on the daily cycle, a daily ledger, a natural market or meeting event, data accumulated after the deploy, or an operator decision is a state probe.",
   "probes": [
+    {"id": "persona-pool-refill", "owner": "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209", "reason": "judges whether an emptied persona pool reaches a new running member; answer depends on daily pool cycles and operator decisions"},
     {"id": "discovery-pipeline", "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125", "reason": "judges the latest discovery daily-cycle outcome (strategies passed, last success); answer comes from the daily cycle, not the release"},
     {"id": "case-file-research-evidence", "owner": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207", "reason": "needs case files created by daily cycles or meetings after a fixed instant citing research excerpts; accumulates after the deploy"},
     {"id": "case-file-research-demand-evidence", "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208", "reason": "waits for a natural research-demand citation after a fixed instant"},
