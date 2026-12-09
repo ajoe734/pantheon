@@ -436,11 +436,7 @@ def test_auth_gate_checks_all_dedicated_identities_and_distinct_subjects() -> No
     ]
     deploy_step = workflow[
         workflow.index("- name: Deploy dev VM stack under lease") :
-        workflow.index("- name: Ensure governed dev paper baseline under lease")
-    ]
-    hosted_probe = workflow[
-        workflow.index("- name: Dev canonical paper lifecycle hosted probe") :
-        workflow.index("- name: Upload canonical paper lifecycle hosted evidence")
+        workflow.index("- name: Validate retained candidate image seal for evidence upload")
     ]
     artifact_capture = workflow[
         workflow.index("- name: Capture actual prior artifacts under pinned dev lease") :
@@ -470,33 +466,16 @@ def test_auth_gate_checks_all_dedicated_identities_and_distinct_subjects() -> No
         assert auth_floor.count(secret_ref) == 1
         assert deploy_step.count(secret_ref) == 1
         if identity == "OPERATOR_A":
-            assert hosted_probe.count(secret_ref) == 1
-            assert (
-                "DEV_BFF_OIDC_CLIENT_SECRET: "
-                "${{ secrets.DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET }}"
-                in hosted_probe
-            )
-            # The strict bootstrap predecessor deploy also needs the dedicated
-            # operator credential, in addition to the regular deploy and
-            # hosted probe wiring, and the all-12 hosted chain phase job
-            # authenticates its segment driver with the same credential. The
-            # chain phase job selects it through an indexed secrets[...]
-            # expression (E_close uses the admin-test principal), so that
-            # site is not a literal secrets.<NAME> reference.
-            assert workflow.count(secret_ref) == 6
+            assert workflow.count(secret_ref) == 4
         elif identity == "VIEWER":
             # Exact artifact readback uses only the dedicated viewer login to
             # prove strict authenticated tenant/session behavior after restore;
             # it must not receive any write-capable identity.
             assert artifact_capture.count(secret_ref) == 1
-            assert workflow.count(secret_ref) == 7  # +1: dev acceptance stage probe step
+            assert workflow.count(secret_ref) == 6  # includes the dev acceptance stage probe step
         else:
-            assert secret_ref not in hosted_probe
             assert secret_ref not in artifact_capture
-            # Bootstrap runs the same strict identity gate before the
-            # candidate switch, so each non-operator secret is wired once
-            # there as well.
-            assert workflow.count(secret_ref) == 5
+            assert workflow.count(secret_ref) == 4
 
 
 def test_dev_deploy_plumbs_product_oidc_and_fail_closed_role_mapping() -> None:

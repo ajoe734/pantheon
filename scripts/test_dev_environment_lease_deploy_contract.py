@@ -269,7 +269,6 @@ def test_all_dev_mutations_and_public_proofs_use_pinned_wrapper() -> None:
 
     for step_name in (
         "Deploy dev VM stack under lease",
-        "Ensure governed dev paper baseline under lease",
         "Public dev BFF smoke and exact version proof under lease",
         "Dev Agora restart persistence smoke under lease",
     ):
@@ -281,7 +280,7 @@ def test_all_dev_mutations_and_public_proofs_use_pinned_wrapper() -> None:
 
     assert '${DEV_BFF_URL}/bff/version' in dev
     assert '[[ "${actual}" == "${TARGET_SHA}" ]]' in dev
-    assert "FUNCTIONAL_GATE_OUTCOME: ${{ steps.functional_gate.outcome }}" in dev
+    assert "FUNCTIONAL_GATE_OUTCOME: skipped" in dev
     assert "PAPER_BOOTSTRAP_OUTCOME" not in dev and "AGORA_OUTCOME" not in dev
     assert '"${HEARTBEAT_OUTCOME}:${DEPLOY_OUTCOME}' in dev
     assert '[[ "${complete_success}" != "true" || -e "${LEASE_FAILURE_FILE}" ]]' in dev
@@ -593,10 +592,8 @@ def test_dev_deploy_job_has_explicit_timeout_and_command_deadline() -> None:
     assert deadline_match is not None, "DEV_DEPLOY_DEADLINE_SECONDS default must be explicit"
     initial_deadline_seconds = int(deadline_match.group(1))
 
-    # Root paper baseline bootstrap timeout
-    bootstrap_match = re.search(r"id:\s*paper_bootstrap[\s\S]*?--timeout-seconds\s+(\d+)", dev)
-    assert bootstrap_match is not None, "paper_bootstrap step must specify --timeout-seconds"
-    paper_bootstrap_timeout_seconds = int(bootstrap_match.group(1))
+    # The paper baseline bootstrap step never ran and was removed.
+    assert "id: paper_bootstrap" not in dev
 
     # Public smoke step deadline and curl bounds
     public_smoke_match = re.search(r"id:\s*public_smoke[\s\S]*?timeout-minutes:\s*(\d+)", dev)
@@ -658,7 +655,6 @@ def test_dev_deploy_job_has_explicit_timeout_and_command_deadline() -> None:
     min_required_compensation_budget = (
         initial_lease_wait_seconds
         + initial_deadline_seconds
-        + paper_bootstrap_timeout_seconds
         + public_smoke_timeout_seconds
         + rollback_lease_wait_seconds
         + rollback_deadline_seconds
@@ -666,7 +662,7 @@ def test_dev_deploy_job_has_explicit_timeout_and_command_deadline() -> None:
 
     assert job_timeout_seconds >= min_required_compensation_budget, (
         f"deploy-dev job timeout ({job_timeout_seconds}s) must accommodate initial lease wait ({initial_lease_wait_seconds}s) "
-        f"+ initial deploy deadline ({initial_deadline_seconds}s) + paper bootstrap timeout ({paper_bootstrap_timeout_seconds}s) "
+        f"+ initial deploy deadline ({initial_deadline_seconds}s)"
         f"+ public smoke timeout ({public_smoke_timeout_seconds}s) "
         f"+ rollback lease wait ({rollback_lease_wait_seconds}s) + rollback compensation deadline ({rollback_deadline_seconds}s) = {min_required_compensation_budget}s"
     )
@@ -1421,7 +1417,7 @@ def test_dev_root_post_up_failure_rolls_back_to_captured_baseline_negative(tmp_p
     assert "PANTHEON_ROLLBACK_FRONTEND_SHA: ${{ steps.rollback_baseline.outputs.frontend_sha }}" in dev_job
     condition = _extract_deploy_compensation_condition()
     assert "steps.paper_bootstrap" not in condition and "steps.agora" not in condition
-    assert "steps.functional_gate.outcome == 'failure'" in condition
+    assert "steps.functional_gate" not in condition
     for component in ("root", "auto"):
         for requested in (True, False):
             context = {
@@ -1438,9 +1434,6 @@ def test_dev_root_post_up_failure_rolls_back_to_captured_baseline_negative(tmp_p
             assert not _evaluate_github_actions_condition(condition, context)  # advisory
             context["steps"]["agora"]["outcome"] = "failure"
             assert not _evaluate_github_actions_condition(condition, context)  # advisory
-            context["steps"]["functional_gate"] = {"outcome": "failure"}  # strict dispatch only
-            assert _evaluate_github_actions_condition(condition, context)
-            context["steps"]["functional_gate"] = {"outcome": "skipped"}
             context["steps"]["public_smoke"]["outcome"] = "failure"
             assert _evaluate_github_actions_condition(condition, context)
 
@@ -3354,43 +3347,6 @@ def _step_text(name: str, next_name: str) -> str:
     return text[start:end]
 
 
-def test_release_case_retirement_precedes_restore_and_accepted_cleanup_follows_verification() -> None:
-    import yaml
-
-    deploy = _dev_steps()
-    coordinate = yaml.safe_load(_workflow())["jobs"]["coordinate-dev-release"]["steps"]
-    retirements = []
-    for steps, retire_id, restore_id in (
-        (deploy, "retire_release_cases", "deploy_compensation"),
-        (coordinate, "roundtrip_retire_release_case", "roundtrip_baseline_restore"),
-        (coordinate, "rollback_retire_release_case", "compensation"),
-    ):
-        ids = [step.get("id") for step in steps]
-        assert ids.index(retire_id) < ids.index(restore_id)
-        retire = steps[ids.index(retire_id)]
-        assert retire["env"]["RELEASE_OUTCOME"] == "pre_restore"
-        assert "paper_bootstrap_requested == 'true'" in retire["if"].lower()
-        assert f"steps.{restore_id}.outcome" not in retire["if"]
-        assert '"preparation_only":true' in retire["run"]
-        retirements.append(retire)
-
-    ids = [step.get("id") for step in coordinate]
-    accepted = coordinate[ids.index("retire_release_cases")]
-    assert ids.index("final_artifact_verify") < ids.index("retire_release_cases")
-    assert accepted["env"]["RELEASE_OUTCOME"] == "accepted"
-    assert "steps.frontend_release.outcome == 'success'" in accepted["if"]
-    assert "steps.final_artifact_verify.outcome == 'success'" in accepted["if"]
-    assert "paper_bootstrap_requested == 'true'" in accepted["if"]
-    assert "!inputs.run_exact_artifact_roundtrip" in accepted["if"]
-    assert "steps.compensation.outcome" not in accepted["if"]
-    for step in (*retirements, accepted):
-        assert step["continue-on-error"] is True
-        assert "--new-case-key" in step["run"]
-        assert "dev-paper-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" in step["run"]
-        assert "dev-paper-release-case-retire.json" in step["run"]
-        assert "timeout --kill-after" in step["run"]
-
-
 @pytest.mark.parametrize("outcome", ["accepted", "pre_restore", "compensated"])
 def test_release_case_retirement_uses_only_the_provisioning_coordinator(outcome: str) -> None:
     from scripts.test_retire_dev_paper_release_cases import Coordinator, KEYS, Rec, _run, _store
@@ -3440,99 +3396,16 @@ def _step_index(steps: list[dict], name: str) -> int:
     return [step.get("name") for step in steps].index(name)
 
 
-def test_market_refresh_runs_under_held_lease_after_candidate_stack_deploy() -> None:
-    steps = _dev_steps()
-    refresh = _step_index(steps, MARKET_REFRESH_STEP)
-    # After the heartbeat and the candidate stack switch, before the paper baseline.
-    assert _step_index(steps, "Start identity-bound lease heartbeat") < refresh
-    for earlier in (
-        "Deploy bootstrap predecessor pair in strict live read-only mode under lease",
-        "Capture actual prior artifacts under pinned dev lease",
-        "Upload sealed prior artifact metadata before candidate mutation",
-        "Deploy dev VM stack under lease",
-    ):
-        assert _step_index(steps, earlier) < refresh, earlier
-    assert refresh < _step_index(steps, "Ensure governed dev paper baseline under lease")
-    assert steps[refresh]["id"] == "market_refresh"
-
-    text = steps[refresh]["run"]
-    # Existing refresh-only path under the pinned wrapper (through guarded_advisory,
-    # which is the only caller of the wrapper); no second lease or implementation.
-    assert "guarded_advisory() {" in text
-    assert text.count("guarded_advisory ") == 2  # the two refresh-only calls
-    assert text.count('run_with_dev_environment_lease.sh" "$@"') == 1  # strict path
-    assert text.count('bash -c \'rcfile=') == 1  # advisory path wraps the guarded child so it exits 0
-    assert text.count('bash "${deploy_script}"') == 2
-    assert '--refresh-only --output "${outcome_dir}/refresh.json"' in text
-    assert '--refresh-only --preflight-only --output "${outcome_dir}/preflight.json"' in text
-    assert text.index("refresh.json") < text.index("preflight.json")
-    assert '"${DEV_LEASE_CLI_SHA256}"' in text and '"${DEV_LEASE_WRAPPER_SHA256}"' in text
-    assert "dev_environment_lease.py acquire" not in text and " acquire " not in text
-    assert "--force" not in text
-    # Passing outcomes are exactly the proven-session ones; every other outcome fails by name.
-    for allowed in ('("noop", "already_fresh")', '("skipped", "weekend")',
-                    '("skipped", "holiday")', '("skipped", "session_not_closed")'):
-        assert allowed in text
-    assert "no_active_taiwan_symbols" not in text.split("ALLOWED = {", 1)[1].split("}", 1)[0]
-    assert "status={status!r} reason={reason!r}" in text
-
-
-def test_market_refresh_failure_is_a_post_switch_failure_handled_by_compensation() -> None:
-    steps = _dev_steps()
-    names = [step.get("name") for step in steps]
-    # The artifact baseline exists before the refresh runs, so compensation is eligible.
-    assert names.index("Capture actual prior artifacts under pinned dev lease") < names.index(MARKET_REFRESH_STEP)
-    assert names.index("Deploy dev VM stack under lease") < names.index(MARKET_REFRESH_STEP)
-    refresh = steps[names.index(MARKET_REFRESH_STEP)]
-    # continue-on-error is not enough for a lease-guarded step; the step itself
-    # exits 0 in advisory mode (see guarded_advisory) and records its result.
-    assert "continue-on-error" not in refresh
-    assert "guarded_advisory" in refresh["run"]
-    # The baseline and lifecycle steps are not `always()` steps: they never run after this failure.
-    for later in ("Ensure governed dev paper baseline under lease",):
-        assert "always()" not in str(steps[names.index(later)].get("if", ""))
-    compensation = next(step for step in steps if step.get("id") == "deploy_compensation")
-    assert "steps.artifact_baseline.outcome == 'success'" in compensation["if"]
-    # Functional checks are advisory: neither market refresh nor the paper
-    # baseline nor the Agora smoke is a compensation trigger any more.
-    assert "steps.market_refresh" not in compensation["if"]
-    assert "steps.functional_gate.outcome == 'failure'" in compensation["if"]
-
-
-def test_market_refresh_skips_for_refresh_bootstrap_and_non_paper_modes() -> None:
-    steps = _dev_steps()
-    condition = steps[_step_index(steps, MARKET_REFRESH_STEP)]["if"]
-    assert "env.PAPER_BOOTSTRAP_REQUESTED == 'true'" in condition
-    assert "env.BOUNDED_SOURCE_REFRESH_ENABLED != 'true'" in condition
-    assert "env.BOOTSTRAP_EMPTY_HOST != 'true'" in condition
-
-    workflow = _workflow()
-    paper_line = next(line for line in workflow.splitlines() if line.strip().startswith("PAPER_BOOTSTRAP_REQUESTED:"))
-    assert "(inputs.component == 'auto' || inputs.component == 'root')" in paper_line
-
-    def evaluate(paper: bool, refresh: bool, bootstrap: bool) -> bool:
-        return paper and not refresh and not bootstrap
-
-    assert evaluate(True, False, False)
-    assert not evaluate(True, True, False)   # run_bounded_source_refresh
-    assert not evaluate(True, False, True)   # empty bootstrap host
-    assert not evaluate(False, False, False)  # modes that do not run the paper baseline
-    # run_bounded_source_refresh input and its profile wiring are unchanged.
-    assert "BOUNDED_SOURCE_REFRESH_ENABLED: ${{ inputs.run_bounded_source_refresh }}" in workflow
-
-
 # --- Whole-stack compensation contract -------------------------------------
 
-def test_whole_stack_scope_is_forwarded_and_only_the_roundtrip_keeps_three_images() -> None:
+def test_whole_stack_scope_is_forwarded_and_no_workflow_step_pins_three_images() -> None:
     workflow, deploy = _workflow(), DEPLOY.read_text(encoding="utf-8")
     # The deploy shell forwards a validated scope and carries it to the remote.
     assert '--scope "${artifact_scope}"' in deploy
     assert "PANTHEON_DEV_ARTIFACT_SCOPE \\" in deploy
     assert "mixed-summary" in deploy
-    # Only the roundtrip baseline restore pins the three-image scope.
-    assert workflow.count("PANTHEON_DEV_ARTIFACT_SCOPE: images") == 1
-    roundtrip = workflow.split("id: roundtrip_baseline_restore", 1)[1].split("- name:", 1)[0]
-    assert "PANTHEON_DEV_ARTIFACT_SCOPE: images" in roundtrip
+    # The roundtrip (the only three-image scope user) was removed: nothing pins it.
+    assert "PANTHEON_DEV_ARTIFACT_SCOPE: images" not in workflow
     for step in ("id: deploy_compensation", "id: compensation"):
         assert "PANTHEON_DEV_ARTIFACT_SCOPE" not in workflow.split(step, 1)[1].split("\n      - name:", 1)[0]
     compensation = workflow.split("id: compensation\n", 1)[1].split("- name:", 1)[0]
@@ -3555,66 +3428,6 @@ def test_prior_images_are_held_before_any_prune_and_compose_containers_survive_i
     # Pruning happens before the candidate build/mutation in the root flow.
     flow = deploy[deploy.index("prune_dev_release_artifacts_for_build\n"):]
     assert flow.index("prune_dev_docker_storage_for_build") < flow.index("compose", flow.index("prune_dev_docker_storage_for_build"))
-
-
-def test_compensation_drill_input_defaults_false_and_is_rejected_with_incompatible_modes() -> None:
-    workflow = _workflow()
-    inputs = workflow.split("compensation_drill:\n", 1)[1].split("\n      chain_id:", 1)[0]
-    assert "default: false" in inputs and "type: boolean" in inputs
-    deploy = _job(workflow, "deploy-dev", "isolated-l12-provider-qualification")
-    target = deploy.split("id: target", 1)[1].split("- name:", 1)[0]
-    guard = target.split('case "${COMPENSATION_DRILL}" in', 1)[1].split("echo \"sha=", 1)[0]
-    for term in ("DRILL_ISOLATED", "DRILL_HOSTED_CHAIN", "DRILL_ROUNDTRIP",
-                 "BOOTSTRAP_EMPTY_HOST", 'DEV_AUTH_PROFILE}" != "strict"'):
-        assert term in guard
-    isolated = _job(workflow, "isolated-l12-provider-qualification", "hosted-all12-chain-phase")
-    assert "compensation_drill is rejected together with the isolated gate" in isolated
-    assert "compensation_drill is rejected together with the hosted chain" in workflow.split("  hosted-all12-chain-phase:\n", 1)[1]
-
-
-def test_compensation_drill_refuses_the_served_pair_before_the_lease() -> None:
-    deploy = _job(_workflow(), "deploy-dev", "isolated-l12-provider-qualification")
-    names = re.findall(r"^      - name: (.+)$", deploy, re.M)
-    refuse = "Refuse compensation drill when the pair is already served"
-    assert names.index("Capture exact hosted FE and BFF rollback baseline") < names.index(refuse)
-    assert names.index(refuse) < names.index("Acquire shared dev environment lease")
-    step = deploy.split(f"- name: {refuse}", 1)[1].split("\n      - name:", 1)[0]
-    assert "steps.rollback_baseline.outputs.sha" in step and "steps.rollback_baseline.outputs.frontend_sha" in step
-    assert "steps.target.outputs.sha" in step and "steps.frontend.outputs.sha" in step
-    assert "exit 1" in step and "ssh" not in step.lower()
-
-
-def test_compensation_drill_step_runs_after_candidate_seal_and_before_paper_baseline() -> None:
-    deploy = _job(_workflow(), "deploy-dev", "isolated-l12-provider-qualification")
-    names = re.findall(r"^      - name: (.+)$", deploy, re.M)
-    drill = "Intentional compensation drill failure after candidate stack is up"
-    order = ["Deploy dev VM stack under lease", "Validate retained candidate image seal for evidence upload",
-             "Upload candidate image admission receipt", drill, "Ensure governed dev paper baseline under lease",
-             "Compensate dev deployment failure to exact hosted baseline"]
-    assert [names.index(n) for n in order] == sorted(names.index(n) for n in order)
-    step = deploy.split(f"- name: {drill}", 1)[1].split("\n      - name:", 1)[0]
-    assert "if: ${{ env.COMPENSATION_DRILL == 'true' }}" in step
-    assert "INTENTIONAL COMPENSATION DRILL" in step and "exit 1" in step
-    assert "continue-on-error" not in step and "ssh" not in step.lower()
-
-
-def test_compensation_drill_feeds_the_existing_compensation_step_only() -> None:
-    workflow = _workflow()
-    deploy = _job(workflow, "deploy-dev", "isolated-l12-provider-qualification")
-    comp = deploy.split("id: deploy_compensation", 1)[1].split("- name:", 1)[0]
-    assert "steps.compensation_drill.outcome == 'failure'" in comp
-    assert "steps.deploy.outcome != 'success'" in comp and "steps.agora" not in comp
-    assert "COMPENSATION DRILL" in comp and "compensation-drill.json" in comp
-    assert deploy.count("Compensate dev deployment failure") == 1
-    assert workflow.count("--artifact-${PANTHEON_DEV_ARTIFACT_OPERATION}") == 1
-    assert "id: deploy_compensation_drill" not in workflow
-
-
-def test_compensation_drill_has_its_own_run_name() -> None:
-    head = _workflow().split("\non:\n", 1)[0]
-    assert "format('Dev compensation drill {0} + {1}'" in head
-    assert "inputs.compensation_drill &&" in head
-    assert "format('Dev release {0} + {1}'" in head
 
 
 def test_acceptance_stage_is_advisory_and_lease_scoped():

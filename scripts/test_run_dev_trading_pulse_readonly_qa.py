@@ -612,7 +612,7 @@ def test_check_origin_rejects_non_canonical_origin(url):
 
 
 def _eval_gh_qa_expr(expr: str, *, frontend_release_ok: bool, final_artifact_verify_ok: bool,
-                     roundtrip: bool, prepare_ok: bool) -> bool:
+                     prepare_ok: bool) -> bool:
     """Evaluate the exact GitHub Actions boolean terms used by the supplementary QA steps."""
     raw = expr.strip()
     assert raw.startswith("${{") and raw.endswith("}}")
@@ -622,7 +622,6 @@ def _eval_gh_qa_expr(expr: str, *, frontend_release_ok: bool, final_artifact_ver
         "always()": True,
         "steps.frontend_release.outcome == 'success'": frontend_release_ok,
         "steps.final_artifact_verify.outcome == 'success'": final_artifact_verify_ok,
-        "!inputs.run_exact_artifact_roundtrip": not roundtrip,
         "steps.original_qa_prepare.outcome == 'success'": prepare_ok,
     }
     assert all(t in mapping for t in terms), f"unexpected condition term in {expr!r}"
@@ -660,8 +659,7 @@ def test_workflow_retires_original_paired_qa_and_keeps_trading_pulse_contract():
     assert fe_step["with"]["ref"] == "${{ needs.deploy-dev.outputs.frontend_sha }}"
     assert fe_step["if"] == (
         "${{ always() && steps.frontend_release.outcome == 'success' "
-        "&& steps.final_artifact_verify.outcome == 'success' "
-        "&& !inputs.run_exact_artifact_roundtrip }}"
+        "&& steps.final_artifact_verify.outcome == 'success' }}"
     )
 
     prep = by_id["original_qa_prepare"]
@@ -678,17 +676,18 @@ def test_workflow_retires_original_paired_qa_and_keeps_trading_pulse_contract():
     assert pulse["if"] == (
         "${{ always() && steps.frontend_release.outcome == 'success' "
         "&& steps.final_artifact_verify.outcome == 'success' "
-        "&& !inputs.run_exact_artifact_roundtrip "
         "&& steps.original_qa_prepare.outcome == 'success' }}"
     )
-    for fe_ok, verify_ok, rt, prep_ok in itertools.product((False, True), repeat=4):
-        prior_removed_step_ran = fe_ok and verify_ok and (not rt)
+    # The exact artifact roundtrip input was removed (it never ran), so the old
+    # `!inputs.run_exact_artifact_roundtrip` term was always true.
+    assert "run_exact_artifact_roundtrip" not in wf_text
+    for fe_ok, verify_ok, prep_ok in itertools.product((False, True), repeat=3):
+        prior_removed_step_ran = fe_ok and verify_ok
         prior_pulse_ran = prep_ok and prior_removed_step_ran
         new_pulse_ran = _eval_gh_qa_expr(
             pulse["if"],
             frontend_release_ok=fe_ok,
             final_artifact_verify_ok=verify_ok,
-            roundtrip=rt,
             prepare_ok=prep_ok,
         )
         assert new_pulse_ran is prior_pulse_ran

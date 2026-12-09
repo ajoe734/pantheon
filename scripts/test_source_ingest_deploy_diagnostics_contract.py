@@ -495,29 +495,21 @@ def test_bounded_source_refresh_profile_is_fail_closed() -> None:
     assert "source-ingest-scheduler" not in default_profiles
 
 
-def test_nonprod_workflow_exposes_only_fixed_bounded_source_refresh() -> None:
+def test_nonprod_workflow_has_no_bounded_source_refresh_switch() -> None:
     workflow = DEPLOY_WORKFLOW.read_text(encoding="utf-8")
 
-    assert "run_bounded_source_refresh:" in workflow
-    assert "Bounded source refresh requires an isolated clean dev/root deploy with strict auth." in workflow
-    assert (
-        "PANTHEON_DEV_COMPOSE_PROFILES: ${{ env.BOUNDED_SOURCE_REFRESH_ENABLED == 'true' "
-        "&& 'root,source-ingest-scheduler' || 'root' }}"
-    ) in workflow
+    # The dispatch switch and every step it enabled never ran in any release
+    # run, so they were removed; the steady dev posture is the only one left.
+    assert "run_bounded_source_refresh" not in workflow
+    assert "BOUNDED_SOURCE_REFRESH_ENABLED" not in workflow
+    assert "PANTHEON_DEV_COMPOSE_PROFILES: root\n" in workflow
     # The steady posture is allowlist with exactly the collector host when one is
-    # configured (deny otherwise); the bounded switch only widens it to the fixed hosts.
+    # configured (deny otherwise).
     assert (
-        "PANTHEON_EXTERNAL_EGRESS: ${{ (env.BOUNDED_SOURCE_REFRESH_ENABLED == 'true' "
-        "|| vars.PANTHEON_COLLECTOR_HOST != '') && 'allowlist' || 'deny' }}"
+        "PANTHEON_EXTERNAL_EGRESS: ${{ vars.PANTHEON_COLLECTOR_HOST != '' "
+        "&& 'allowlist' || 'deny' }}"
     ) in workflow
-    assert (
-        "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS: ${{ env.BOUNDED_SOURCE_REFRESH_ENABLED == 'true' "
-        "&& 'openapi.twse.com.tw,www.tpex.org.tw' || vars.PANTHEON_COLLECTOR_HOST }}"
-    ) in workflow
-    assert "SOURCE_INGEST_BOUNDED_CONNECTOR_ID: tw-twse-tpex-official-market" in workflow
-    assert 'SOURCE_INGEST_CONTROLLER_MAX_TICKS: "1"' in workflow
-    assert 'SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY: "1"' in workflow
-    assert 'SOURCE_INGEST_MAX_RECORDS: "100"' in workflow
+    assert "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS: ${{ vars.PANTHEON_COLLECTOR_HOST }}" in workflow
 
 
 def test_default_source_owner_is_unbounded_reconcile_only() -> None:
@@ -903,48 +895,12 @@ def test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_t
 
     deploy_wf = yaml.safe_load(DEPLOY_WORKFLOW.read_text(encoding="utf-8"))
     deploy_steps = deploy_wf["jobs"]["deploy-dev"]["steps"]
-    deploy_by_id = {s.get("id"): (idx, s) for idx, s in enumerate(deploy_steps) if s.get("id")}
+    deploy_by_id = {s.get("id"): s for s in deploy_steps if s.get("id")}
 
-    assert "market_refresh" in deploy_by_id
-    assert "deploy" in deploy_by_id
-    assert "taifex_market_refresh" in deploy_by_id
-    assert "bounded_taifex_refresh" in deploy_by_id
-    assert "taifex_market_refresh_upload" in deploy_by_id
-    assert "paper_bootstrap" in deploy_by_id
-    m_twse_idx, m_twse_step = deploy_by_id["market_refresh"]
-    d_twse_idx, d_twse_step = deploy_by_id["deploy"]
-    m_taifex_idx, m_taifex_step = deploy_by_id["taifex_market_refresh"]
-    d_taifex_idx, d_taifex_step = deploy_by_id["bounded_taifex_refresh"]
-    taifex_upload_idx, taifex_upload_step = deploy_by_id["taifex_market_refresh_upload"]
-    paper_idx, _ = deploy_by_id["paper_bootstrap"]
-    assert d_twse_idx < m_twse_idx < m_taifex_idx < d_taifex_idx < taifex_upload_idx < paper_idx, (
-        "TWSE market_refresh and TAIFEX refresh must both run after the candidate stack deploy and before the paper baseline"
-    )
-    assert m_twse_step["env"]["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-twse-tpex-official-market"
-    assert m_twse_step["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "tw_price_daily"
-    assert m_twse_step["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "openapi.twse.com.tw,www.tpex.org.tw"
-    assert m_taifex_step["env"]["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-taifex-futures-options-chip"
-    assert m_taifex_step["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "taifex_ssf_contracts"
-    assert m_taifex_step["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "openapi.taifex.com.tw,www.taifex.com.tw"
-    assert m_taifex_step.get("continue-on-error") is True
-    assert "--non-blocking" in m_taifex_step["run"]
-    assert "taifex-market-refresh.json" in m_taifex_step["run"]
-    assert "if log_text:\n    print(log_text)" in m_taifex_step["run"]
-
-    assert d_twse_step["env"]["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-twse-tpex-official-market"
-    assert d_twse_step["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "tw_price_daily"
-    assert d_taifex_step["env"]["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-taifex-futures-options-chip"
-    assert d_taifex_step["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "taifex_ssf_contracts"
-    assert "openapi.taifex.com.tw,www.taifex.com.tw" in d_taifex_step["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"]
-    assert d_taifex_step.get("continue-on-error") is True
-    assert "--force" in d_taifex_step["run"]
-    assert "--non-blocking" in d_taifex_step["run"]
-    assert "if log_text:\n    print(log_text)" in d_taifex_step["run"]
-    assert "always()" in taifex_upload_step["if"]
-    assert taifex_upload_step["with"]["path"].endswith("/taifex-market-refresh.json")
-    assert taifex_step.get("continue-on-error") is True
-    assert "--non-blocking" in taifex_step["run"]
-    assert "if log_text:\n    print(log_text)" in taifex_step["run"]
+    # The deploy workflow no longer refreshes TWSE/TPEx or TAIFEX data; the
+    # refresh workflow above is the only owner of those bounded runs.
+    for removed in ("market_refresh", "taifex_market_refresh", "bounded_taifex_refresh", "taifex_market_refresh_upload", "paper_bootstrap"):
+        assert removed not in deploy_by_id
 
     # Every workflow step with SOURCE_INGEST_BOUNDED_CONNECTOR_ID must use a single fixed value per run
     for wf_steps in (refresh_steps, deploy_steps):
