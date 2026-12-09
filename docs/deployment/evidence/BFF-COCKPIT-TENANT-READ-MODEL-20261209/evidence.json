@@ -122,6 +122,11 @@
       "file": "tests/test_cockpit_directory_timeout_roster.py::test_successful_directory_keeps_all_three_sections_byte_identical",
       "change": "trading_pulse digest 512200b0...bbaa04 -> 2721137e...cedc0e85",
       "why": "the only difference is the new last_fill_at key on each rankings row (acceptance 8); with that key removed the old digest is reproduced exactly"
+    },
+    {
+      "file": "tests/test_bff_b3_trading_pulse.py",
+      "change": "test_crawl_reads_match_frozen_before_payload_and_do_not_scale_with_history strips last_fill_at (rankings rows only) before the frozen-payload comparison and requires it on every rankings row",
+      "why": "AC 8 adds last_fill_at to rankings rows as a new additive field; every pre-existing baseline field is still compared by full recursive equality, so nothing is weakened (CI Test sweep shard 0 failure on PR 8693)."
     }
   ],
   "verification": {
