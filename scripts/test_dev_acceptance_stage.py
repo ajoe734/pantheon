@@ -3337,7 +3337,8 @@ def test_release_mode_does_not_execute_state_probes_and_names_them(tmp_path):
 
 @pytest.mark.parametrize("run_id", VERDICT_FIXTURES)
 def test_recorded_release_verdicts_pass_once_state_probes_are_classified(run_id):
-    recorded = json.loads((REPO / "acceptance" / "fixtures" / f"dev_acceptance_verdict_{run_id}.json").read_text())
+    evidence = json.loads((REPO / "docs/deployment/evidence/DEV-ACCEPTANCE-RELEASE-VS-STATE-PROBES-20261209/evidence.json").read_text())
+    recorded = evidence["recordedVerdicts"][run_id]
     assert recorded["acceptance"] == "failed"
     state = _state()
     failed_ids = {c["id"].removeprefix("probe:") for c in recorded["checks"] if c["status"] == "failed"}
