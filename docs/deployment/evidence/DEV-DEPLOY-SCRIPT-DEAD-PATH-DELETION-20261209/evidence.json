@@ -609,7 +609,8 @@
    "test_nonprod_dev_artifact_workflow.py and test_dev_environment_lease_deploy_contract.py: strict parametrisation and FUNCTIONAL_CHECKS_STRICT removed; completion string asserts skipped",
    "deadline tests in test_dev_environment_lease_deploy_contract.py now dry-run --environment dev --component root",
    "component-block slicing (bff to refresh-only) in artifact_restore, bff_strict_auth, env_parity, lease contract tests",
-   "test_deploy_nonprod_env_parity.py: dropped the control-case assertion"
+   "test_deploy_nonprod_env_parity.py: dropped the control-case assertion",
+   "test_dev_environment_lease_deploy_contract.py: the post-up functional-check test now asserts the strict rollback call rollback_dev_bff_on_failure \"${rollback_stage}\" is gone"
   ],
   "weakened_assertions_on_kept_paths": "none",
   "ci_test_inventory": "docs/operations/ci-test-inventory.json names no deleted test; unchanged. Its listed known-failing ids are all pre-existing failures and still fail identically."
@@ -637,9 +638,10 @@
    "test_ppl_alloc_009_deploy_proof_gate.py: 2 tests",
    "test_source_ingest_deploy_diagnostics_contract.py: 2 taifex preflight tests",
    "test_evolution_daily_sweep_deploy_contract.py::test_dev_root_deploy_proves_evolution_scheduler_tick",
-   "test_auto_deploy_dev_pair.py: 2 tests"
+   "test_auto_deploy_dev_pair.py: 2 tests",
+   "test_dev_environment_lease_deploy_contract.py::test_dev_root_phase_failure_prevents_release_admission_and_switch"
   ],
-  "passing_after": "test_cross_repo_release_controller 102, test_deploy_nonprod_vm 302 (all), test_dev_environment_lease_deploy_contract all, test_nonprod_dev_artifact_workflow all, test_deploy_nonprod_bff_strict_auth_default_contract 33, test_bootstrap_dev_paper_baseline 31, test_check_bff_live_evidence_secret_inventory 4, test_dev_tw_market_refresh 223, test_dev_tw_market_refresh_workflow 92, plus every other test file that references the deploy script, workflow or controller",
+  "passing_after": "test_cross_repo_release_controller 102, test_deploy_nonprod_vm 302 (all), test_dev_environment_lease_deploy_contract 267 of 268 (the one failure is pre-existing), test_nonprod_dev_artifact_workflow all, test_deploy_nonprod_bff_strict_auth_default_contract 33, test_bootstrap_dev_paper_baseline 31, test_check_bff_live_evidence_secret_inventory 4, test_dev_tw_market_refresh 223, test_dev_tw_market_refresh_workflow 92, plus every other test file that references the deploy script, workflow or controller",
   "workflow_yaml": "parses; bash -n scripts/deploy_nonprod_vm.sh ok"
  },
  "criterion_9_delivery": {

@@ -1354,8 +1354,8 @@ def test_dev_root_post_up_failure_rolls_back_to_captured_baseline_negative(tmp_p
         assert post_up_gate in root_section, f"Missing {post_up_gate} in root deploy path"
 
     # The four in-script functional checks are advisory: they run through
-    # run_dev_advisory_check and no longer roll back directly. Only a strict
-    # dispatch maps a failure to the named rollback stage.
+    # run_dev_advisory_check and never roll back (the strict dispatch that mapped
+    # a failure to the named rollback stage was deleted 2026-12-09).
     for check, stage, command in (
         ("bounded_source_refresh_readback", "source_refresh_readback", "verify_bounded_source_refresh_readback"),
         ("dev_paper_fleet", "paper_fleet", "verify_dev_paper_fleet"),
@@ -1366,7 +1366,7 @@ def test_dev_root_post_up_failure_rolls_back_to_captured_baseline_negative(tmp_p
         assert command in root_section.split(f"run_dev_advisory_check {check} {stage}", 1)[1].split("\n    ", 3)[0] \
             or command in root_section.split(f"run_dev_advisory_check {check} {stage}", 1)[1][:200]
         assert f'rollback_dev_bff_on_failure "{stage}"' not in root_section
-    assert 'rollback_dev_bff_on_failure "${rollback_stage}"' in deploy_script
+    assert 'rollback_dev_bff_on_failure "${rollback_stage}"' not in deploy_script
     assert 'run_dev_advisory_check bounded_source_refresh_readback' not in bff_section
     # The stack-safety gates stay blocking in the root path.
     assert 'rollback_dev_bff_on_failure "exact_component_deployment"' in root_section
