@@ -66,6 +66,8 @@ from .operational_readiness import (
     AgoraOperationalReadinessService,
     create_operational_readiness_router,
 )
+from .widget_runtime_records import make_plugin_runtime_record_store
+from .widget_runtime_status import create_widget_runtime_status_router
 from .service import AgoraService
 
 
@@ -114,6 +116,16 @@ def _default_decision_lock_owner() -> Optional[Any]:
 
 
 _UNSET_DECISION_LOCK_OWNER = object()
+_UNSET_PLUGIN_RECORD_STORE = object()
+
+
+def _default_plugin_record_store() -> Optional[Any]:
+    """Build the configured canonical plugin record store; return None (fail closed) on init error."""
+    try:
+        return make_plugin_runtime_record_store()
+    except Exception:
+        logging.getLogger(__name__).exception("agora plugin runtime record store unavailable")
+        return None
 
 
 def make_fail_closed_entitlement_fn(
@@ -174,6 +186,10 @@ def create_agora_router(
     journal_write_owner: Optional[Any] = None,
     get_journal_write_owner: Optional[Callable[[], Any]] = None,
     dataset_store: Optional[Any] = None,
+    trading_room_store: Optional[Any] = None,
+    plugin_record_store: Optional[Any] = _UNSET_PLUGIN_RECORD_STORE,
+    plugin_registry_pin_resolver: Optional[Callable[[Any, Any], Any]] = None,
+    plugin_status_rate_limiter: Optional[Any] = None,
     library_entitlement_provider: Optional[Callable[[str, str], Any]] = None,
     factor_rule_lookup: Optional[Callable[..., Any]] = None,
     factor_dataset_reader: Optional[Callable[..., Any]] = None,
@@ -212,7 +228,13 @@ def create_agora_router(
     proposal_store = ProposalStore()
     interaction_lifecycle = InteractionLifecycleStore.from_governance_store(proposal_store)
     candidate_store = CandidateDecisionStore.from_governance_store(proposal_store)
-    trading_room_store = make_trading_room_store()
+    trading_room_store = trading_room_store if trading_room_store is not None else make_trading_room_store()
+    if plugin_record_store is _UNSET_PLUGIN_RECORD_STORE:
+        resolved_plugin_record_store = _default_plugin_record_store()
+    elif callable(plugin_record_store):
+        resolved_plugin_record_store = plugin_record_store()
+    else:
+        resolved_plugin_record_store = plugin_record_store
     candidate_service = CandidateDecisionService(
         candidate_store,
         interaction_store=interaction_lifecycle,
@@ -497,6 +519,13 @@ def create_agora_router(
         surfaces_reader=_operational_surface_readback,
         workshop_store=workshop_store,
     ))
+    router.include_router(create_widget_runtime_status_router(
+        **_kw,
+        trading_room_store=trading_room_store,
+        plugin_record_store=resolved_plugin_record_store,
+        registry_pin_resolver=plugin_registry_pin_resolver,
+        rate_limiter=plugin_status_rate_limiter,
+    ))
     # ------------------------------------------------------------------ #
     # Migrated Agora Route Handlers (40 decorators, 38 endpoints/aliases)
     # ------------------------------------------------------------------ #
@@ -624,6 +653,7 @@ def create_agora_router(
     router.dataset_store = ds_store
     router.proposal_store = proposal_store
     router.trading_room_store = trading_room_store
+    router.plugin_record_store = resolved_plugin_record_store
     router.decision_lock_owner = resolved_decision_lock_owner
     router.agora_service = agora_service
 
