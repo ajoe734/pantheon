@@ -27,6 +27,20 @@ from .models import (
 )
 
 
+def _propagate_request_context(executor: Any) -> None:
+    """Run provider I/O under the caller's contextvars so governed owner reads keep the
+    request principal (the executor's pool threads would otherwise start with an empty context)."""
+    import contextvars
+
+    inner = executor.run_provider_call
+
+    def run_provider_call(fn, **kw):
+        ctx = contextvars.copy_context()
+        return inner(lambda: ctx.run(fn), **kw)
+
+    executor.run_provider_call = run_provider_call
+
+
 from .adapters import _parse_iso as wr_parse
 
 
@@ -67,7 +81,9 @@ class TradingDataService:
             registry.register(CandidateFunnelWidgetAdapter(research_store=research_store))
             registry.register(CandidateRankingWidgetAdapter(research_store=research_store))
             registry.register(EvidenceTraceWidgetAdapter(research_store=research_store))
-            registry.register(FactorSeriesWidgetAdapter(factor_rule_provider, factor_dataset_provider))
+            factor_adapter = FactorSeriesWidgetAdapter(factor_rule_provider, factor_dataset_provider)
+            _propagate_request_context(factor_adapter.executor)
+            registry.register(factor_adapter)
         self.registry = registry
 
         if is_live_profile is None:
@@ -169,7 +185,9 @@ class TradingDataService:
             tenant_id=scope_tenant_id,
             user_id=scope_user_id,
             widget_type=request.widget_type,
-            cutoff=cutoff_str,
+            # Preserve an omitted cutoff: the factor adapter treats None as a new effective
+            # server time and bypasses the result cache (SD §2.4).
+            cutoff=request.cutoff,
             params=params,
             data_source_id=request.data_source_id,
         )

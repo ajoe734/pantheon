@@ -194,6 +194,8 @@ def create_agora_router(
     factor_rule_lookup: Optional[Callable[..., Any]] = None,
     factor_dataset_reader: Optional[Callable[..., Any]] = None,
     factor_entitlement_check: Optional[Callable[..., bool]] = None,
+    factor_entitlement_scope: Optional[Callable[..., Any]] = None,
+    factor_dataset_metadata: Optional[Callable[..., Any]] = None,
 ) -> APIRouter:
     """Return the Agora top-level APIRouter.
 
@@ -508,7 +510,11 @@ def create_agora_router(
             GovernedFactorRuleProvider(factor_rule_lookup) if factor_rule_lookup else None
         ),
         factor_dataset_provider=(
-            GovernedFactorDatasetProvider(factor_dataset_reader, factor_entitlement_check)
+            GovernedFactorDatasetProvider(
+                factor_dataset_reader, factor_entitlement_check,
+                entitlement_scope=factor_entitlement_scope,
+                dataset_metadata=factor_dataset_metadata,
+            )
             if factor_dataset_reader and factor_entitlement_check else None
         ),
     ))
