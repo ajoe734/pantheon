@@ -5477,12 +5477,16 @@ def test_kbar_1m_run_py_real_runtime_day1_steady_reconcile_day2(tmp_path, monkey
     assert day1["status"] == "completed", day1
     got = client.get(f"/api/source-ingest/connectors/{cid}").json()["connector"]
     assert got["status"] == "enabled"
+    # the bounded run must not leave the 86400s connector schedule enabled on exit
+    assert client.get(f"/api/source-ingest/connectors/{cid}/schedule").json()["schedule"]["enabled"] is False
 
     # steady authoritative reconcile retires the controller-owned connector (not in desired state)
     runtime._retire_removed_requirement_bindings(current_bindings={})
     got = client.get(f"/api/source-ingest/connectors/{cid}").json()["connector"]
     assert got["status"] == "disabled"
     assert got["metadata"]["persona_source_reconciliation"]["retired_by_authoritative_snapshot"] is True
+    sched = client.get(f"/api/source-ingest/connectors/{cid}/schedule")
+    assert sched.status_code == 404 or sched.json()["schedule"]["enabled"] is False
 
     day2 = _run_kbar_py_against_runtime(code, client, token, run_scheduled=ran_ok)
     assert day2["status"] == "completed", day2
@@ -5531,3 +5535,27 @@ def test_kbar_1m_run_py_receipt_detail_surfaces_error_before_truncation(tmp_path
     start = script.index("<<'KBAR_RUN_PY'\n") + len("<<'KBAR_RUN_PY'\n")
     code = script[start:script.index("\nKBAR_RUN_PY\n", start)]
     assert code.index('errors = "; ".join') < code.index("detail=detail[:300]")
+
+
+def test_kbar_1m_run_py_truncates_frontier_error_detail_to_300_chars(tmp_path, monkeypatch):
+    import importlib
+    import sys as _sys
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", "source-test-secret")
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    monkeypatch.delitem(_sys.modules, "services.source_ingestion.main", raising=False)
+    module = importlib.reload(importlib.import_module("services.source_ingestion.main"))
+    client = TestClient(module.app)
+    script = _kbar_deploy_script()
+    start = script.index("<<'KBAR_RUN_PY'\n") + len("<<'KBAR_RUN_PY'\n")
+    code = script[start:script.index("\nKBAR_RUN_PY\n", start)]
+    cid = "tw-finmind-kbar-1m"
+    long_error = "frontier_boom " + "x" * 600
+    failed = {"ran": [], "failed": [{"connector_id": cid, "error": long_error}]}
+    out = _run_kbar_py_against_runtime(code, client, module.runtime.controller_token, run_scheduled=failed)
+    assert out["status"] == "failed" and out["reason"] == "kbar_run_failed"
+    assert len(out["detail"]) == 300 and out["detail"].startswith("frontier_boom ")
+    # schedule is still disabled on a failed run
+    assert client.get(f"/api/source-ingest/connectors/{cid}/schedule").json()["schedule"]["enabled"] is False

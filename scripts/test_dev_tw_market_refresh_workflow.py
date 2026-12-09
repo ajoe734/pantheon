@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -2259,7 +2260,8 @@ def test_kbar_1m_step_is_non_blocking_post_close_and_reuses_the_bounded_lane():
     for slot in ("'0 7 * * 1-5'", "'0 8 * * 1-5'", "'broker_window'"):
         assert f"env.REFRESH_SLOT != {slot}" in cond
     # layout: after the official refresh and the fundamentals step, before re-arm and the steady restore
-    assert ids.index("refresh") < ids.index("finmind_fundamentals_refresh") < ids.index("finmind_kbar_1m_refresh")
+    assert ids.index("refresh") < ids.index("taifex_refresh") < ids.index("finmind_kbar_1m_refresh")
+    assert ids.index("finmind_kbar_1m_refresh") < ids.index("finmind_refresh") < ids.index("finmind_fundamentals_refresh")
     assert ids.index("finmind_kbar_1m_refresh") < ids.index("steady_check")
     # 0 new cron schedules, 0 new jobs
     wf = _load_workflow()
@@ -2275,6 +2277,40 @@ def test_kbar_1m_step_distinguishes_skip_reasons_and_writes_summary_line():
     step = next(st for st in next(iter(wf["jobs"].values()))["steps"] if st.get("id") == "finmind_kbar_1m_refresh")
     run = step["run"]
     assert "run_plan_has_no_finmind" in run and "missing_credential" in run
-    assert run.index("run_plan_has_no_finmind") < run.index('skip_reason="missing_credential"')
+    assert run.index('skip_reason="missing_credential"') < run.index('skip_reason="run_plan_has_no_finmind"')
     assert run.count("GITHUB_STEP_SUMMARY") >= 2 and "FinMind KBar 1m (non-blocking)" in run
     assert step["continue-on-error"] is True and run.rstrip().endswith("exit 0")
+
+
+def test_kbar_1m_step_pre_ssh_clock_skip_and_rc_file_lease_isolation():
+    wf = _load_workflow()
+    step = next(st for st in wf["jobs"]["refresh"]["steps"] if st.get("id") == "finmind_kbar_1m_refresh")
+    run = step["run"]
+    guard = run.index(".lease-controller/scripts/run_with_dev_environment_lease.sh")
+    # cheap local Taipei clock skip happens before any SSH/lease work
+    clock = run.index("TZ=Asia/Taipei date +%H%M")
+    assert clock < guard and 'skip_reason="not_yet_published_before_1550_taipei"' in run
+    assert run.index('skip_reason="not_yet_published_before_1550_taipei"') < guard
+    # RC_FILE pattern: the guarded bash -c always exits 0 so a KBar failure never quarantines the lease
+    assert 'export RC_FILE="${rc_file}"' in run
+    inner = run[guard:]
+    assert 'echo "${rc}" > "${RC_FILE}"' in inner
+    assert inner.index('echo "${rc}" > "${RC_FILE}"') < inner.index("exit 0\n  '")
+    assert "|| rc=$?" in inner and '< "${rc_file}"' in run
+
+
+def test_kbar_1m_runs_before_the_broker_window_imminent_guard():
+    import subprocess
+    text = (ROOT / "scripts/deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+    assert "broker_window_imminent" in text
+    # routine 10:50Z dispatch: preflight starts ~10:56Z after taifex_refresh -> proceeds; 11:09Z -> skip
+    start = text.index("check_finmind_kbar_1m_preflight() {")
+    body = text[start:text.index("KBAR_PREFLIGHT_PY\n}", start)]
+    py = body.split("<<'KBAR_PREFLIGHT_PY'\n", 1)[1]
+    def verdict(now):
+        env = {**os.environ, "PANTHEON_REFRESH_PREFLIGHT_NOW": now, "PYTHONPATH": str(ROOT)}
+        out = subprocess.run([sys.executable, "-c", py], env=env, capture_output=True, text=True, cwd=ROOT).stdout
+        return json.loads(out.strip().splitlines()[-1])
+    assert verdict("2026-12-09T10:56:00Z")["status"] == "proceed"
+    late = verdict("2026-12-09T11:09:00Z")
+    assert (late["status"], late["reason"]) == ("skipped", "broker_window_imminent")

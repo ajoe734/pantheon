@@ -23,30 +23,33 @@
   "behavior": {
     "profile_validation": "exact host set {api.finmindtrade.com}; dataset must be tw_price_1m",
     "post_close_gate": "check_finmind_kbar_1m_preflight skips weekend/holiday and anything before 15:50 Asia/Taipei (no network, no provider call), even with --force",
-    "slots": "workflow step runs on 10:30Z / 12:30Z crons and manual workflow_dispatch (plan marks FinMind hosts+token for those); not on 07:00Z/08:00Z morning crons or broker_window. 08:00Z is not enabled because the run plan (scripts/tw_refresh_outcome_summary.py, out of this task's scope) excludes FinMind hosts/token on morning crons.",
+    "slots": "Real triggers: dev-host workflow_dispatch at 06:40/07:40/10:50/23:30/00:25Z (REFRESH_SLOT='') plus the late GitHub crons '30 10 * * 1-5' and '30 12 * * 1-5'. Not run on '0 7'/'0 8' crons or broker_window. A cheap local pre-SSH Taipei clock check (<15:50 -> skipped/not_yet_published_before_1550_taipei, step summary, exit 0) means the 06:40Z/07:40Z/23:30Z/00:25Z dispatches add no SSH/lease time.",
     "non_blocking": "step continue-on-error, always exit 0; --non-blocking regex extended so pre-mutation, transport and restore-ok failures exit 0; missing FINMIND_API_TOKEN records skipped/missing_credential without touching the stack; HTTP 402 / run failure recorded as failed receipt (provider_402_quota_stop). Outcome is not wired into the official-close steady/summary gating.",
     "caps_preserved": "<=200 symbols/session (INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION), max_attempts=1 and shared 4500 req/h / 402 fail-closed / disk guard enforced by the already merged owner path; tw_price_daily untouched",
     "runtime_budget": {
       "new_cron_schedules": 0,
       "new_daemons": 0,
       "new_tables": 0,
-      "new_writers": 0
+      "new_writers": 0,
+      "schedule_cleanup": "KBAR_RUN_PY best-effort PUT /connectors/{cid}/schedule {interval_seconds:86400, enabled:false} on every exit path after enabling (never masks the receipt); asserted schedule.enabled is False right after KBAR_RUN_PY and after steady authoritative reconcile",
+      "steady_reconcile": "source-ingest-scheduler reconcile_only/collector_steady_pull retires the controller-owned connector afterwards; no standing schedule remains"
     },
-    "rework_pr_8697": "KBAR_RUN_PY now POSTs the connector with the persona_source_reconciliation controller marker only when GET /connectors/{cid} is 404; disabled+retired_by_authoritative_snapshot (no operator_stop) -> PUT /lifecycle enabled; enabled -> no re-POST; then PUT /schedule. ran=[] -> skipped (never 'refreshed'); state.intraday_outcome.status surfaced and failed status -> failed. Workflow no longer swallows the real exit code with '|| exit 0' before the fallback outcome."
+    "rework_pr_8697": "KBAR_RUN_PY now POSTs the connector with the persona_source_reconciliation controller marker only when GET /connectors/{cid} is 404; disabled+retired_by_authoritative_snapshot (no operator_stop) -> PUT /lifecycle enabled; enabled -> no re-POST; then PUT /schedule. ran=[] -> skipped (never 'refreshed'); state.intraday_outcome.status surfaced and failed status -> failed. Workflow no longer swallows the real exit code with '|| exit 0' before the fallback outcome.",
+    "step_order": "finmind_kbar_1m_refresh runs right after taifex_refresh (preflight ~10:56Z on the 10:50Z dispatch) so it is ahead of the 11:05Z-11:30Z broker_window_imminent guard (25-min guard kept); 11:09Z start is skipped broker_window_imminent. The guarded bash -c uses the RC_FILE pattern and always exits 0, so a KBar failure keeps its real exit code for the fallback outcome without quarantining the dev lease for finmind_refresh/chip_refresh/finmind_fundamentals_refresh.",
+    "skip_reasons": "missing_credential is checked first (-z FINMIND_API_TOKEN), then run_plan_has_no_finmind, then not_yet_published_before_1550_taipei; the missing_credential branch is now reachable."
   },
   "verification": {
-    "scripts/test_dev_tw_market_refresh.py": "230 passed",
-    "scripts/test_dev_tw_market_refresh_workflow.py": "93 passed (92 existing + 1 new) ",
+    "scripts/test_dev_tw_market_refresh.py + scripts/test_dev_tw_market_refresh_workflow.py": "336 passed (full run, 480s)",
     "bash -n scripts/deploy_nonprod_vm.sh": "ok",
-    "live_hosted_run": "not performed; first live evidence comes from the next post-close dev run",
-    "scripts/test_dev_tw_market_refresh.py + _workflow.py": "325 passed (includes real SourceIngestionRuntime TestClient Day1 -> steady reconcile -> Day2 -> ran=[] -> operator_stop regression)"
+    "new_tests": "step order after taifex_refresh, pre-SSH clock skip, RC_FILE lease isolation, 10:56Z proceed vs 11:09Z broker_window_imminent skip, missing_credential-first order, schedule disabled after run/steady reconcile, >300-char frontier error truncation",
+    "live_hosted_run": "not performed; first live evidence comes from the next post-close dev run"
   },
   "domain_owner_review_fixes": {
     "broker_window_guard": "preflight skips broker_window_imminent within 25 min before 11:30Z/13:30Z",
     "step_summary": "KBar non-blocking status/reason/intraday_status line appended to GITHUB_STEP_SUMMARY; tw_refresh_outcome_summary.py STEP_PROFILES/PROFILE_HOSTS sync is an explicit follow-up (outside scoped artifacts)",
-    "skip_reason": "run_plan_has_no_finmind emitted when PANTHEON_RUN_FINMIND != true",
+    "skip_reason": "missing_credential first, then run_plan_has_no_finmind",
     "calendar_clock": "calendar_unavailable fail-closed; preflight session_date passed via KBAR_SESSION_DATE (no datetime.now in KBAR_RUN_PY)",
     "receipt_detail": "error strings / intraday reason precede JSON dump before 300-char truncation",
-    "pytest": "333 passed (test_dev_tw_market_refresh.py + _workflow.py); bash -n ok"
+    "pytest": "336 passed; bash -n ok"
   }
 }

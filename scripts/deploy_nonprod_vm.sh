@@ -4651,7 +4651,20 @@ cid = INTRADAY_MINUTE_CONNECTOR_ID
 base = {"connector_id": cid, "dataset": INTRADAY_MINUTE_DATASET}
 
 
+schedule_enabled = False
+
+
 def done(status, reason, **kw):
+    # Best-effort cleanup: the steady source-ingest-scheduler reconcile owns the long-lived schedule, so do
+    # not leave the 86400s connector schedule enabled after this bounded run. Never masks the receipt.
+    global schedule_enabled
+    if schedule_enabled:
+        schedule_enabled = False
+        try:
+            call(f"/api/source-ingest/connectors/{cid}/schedule", method="PUT",
+                 payload={"interval_seconds": 86400, "enabled": False}, limit=15.0)
+        except BaseException:  # noqa: BLE001
+            pass
     print(json.dumps({**base, "status": status, "reason": reason, **kw}, sort_keys=True))
     raise SystemExit(0)
 
@@ -4705,6 +4718,7 @@ try:
                 "status": "enabled", "reason": "dev_tw_market_refresh_kbar_1m_reenable",
                 "actor_id": "dev-tw-market-refresh"})
     call(f"/api/source-ingest/connectors/{cid}/schedule", method="PUT", payload={"interval_seconds": 86400, "enabled": True})
+    schedule_enabled = True
     sched = call("/api/source-ingest/active-universe/schedule", method="POST", payload={
         "members": [{"symbol": s, "tier": "core_universe", "market": "TW", "reason": "paper_active",
                      "metadata": {"mode": "paper", "status": "active"}} for s in symbols],
