@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-# acceptance-owner: ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207
+# acceptance-owner: ACCEPTANCE-COCKPIT-READ-MODEL-20261209
 """Read-only stage viewer probe: 0 pass, 1 defect, 77 unverifiable.
 
 One login POST, /bff/me GET, then 1..5 rounds of four concurrent GETs
 (cockpit overview, quarterly-ranking countdown, shell-summary,
-data-sources/summary), 20 seconds between round starts, followed by one
-standalone default cockpit GET checked for wrong data only. Round 1 is the
-cold round for this caller (incomplete sections are reported as
-cold_round_incomplete without failing); rounds 2..5 require every overview
-section to be fresh or a valid last-good cached value within
-ACCEPTANCE_COCKPIT_MAX_AGE_SECONDS (default 300). 30s/request, 5 MiB/response.
-No files, recurring jobs or persistent writers; daily storage growth zero.
-Existing stage stdout retention owns the bounded verdict, with no new storage
-cap.
+data-sources/summary), 20 seconds between round starts, followed by a second
+login POST of the same account reading the overview once and one standalone
+default cockpit GET checked for wrong data only. Round 1 may answer
+meta.read_model.status=building and is reported as cold; from round 2 every
+overview must be current or refreshing with every overview section present,
+no section unavailable with reason read_model_building or read_timeout,
+built_at <= probe clock + 5 s and age <= refresh_after_seconds + 60 s,
+no section built_at > meta.read_model.built_at, section last_refresh_error
+printed with its reason and failing only when its built_at is older than
+10 minutes, and overview wall time <= 1.5 s (>1 slow round in rounds 2..5
+fails). The second login overview read must not answer building.
+30s/request, 5 MiB/response. No files, recurring jobs or persistent writers;
+daily storage growth zero. Existing stage stdout retention owns the bounded
+verdict, with no new storage cap.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -33,11 +38,28 @@ PATHS = (
     "/bff/management/shell-summary",
     "/bff/management/data-sources/summary?page_size=200",
 )
-OVERVIEW_SECTIONS = ("trading_pulse", "today", "attention", "capital_snapshot")
-HEALTH_SECTIONS = ("runtime_health", "system_health", "health_status")
+OVERVIEW_DATA_SECTIONS = (
+    "trading_pulse",
+    "today",
+    "attention",
+    "portfolio_book_summary",
+    "system_health",
+    "runtime_health",
+)
+OVERVIEW_SURFACE_SECTIONS = (
+    "trading_pulse",
+    "today",
+    "attention",
+    "capital_snapshot",
+    "runtime_health",
+)
 DEGRADED = {"unavailable", "partial", "degraded"}
+FORBIDDEN_UNAVAILABLE_REASONS = ("read_model_building", "read_timeout")
 MAX_BYTES = 5 * 1024 * 1024
-DEFAULT_MAX_AGE_SECONDS = 300.0
+MAX_CLOCK_SKEW_SECONDS = 5.0
+MAX_AGE_SLACK_SECONDS = 60.0
+SECTION_ERROR_MAX_AGE_SECONDS = 600.0
+OVERVIEW_WALL_LIMIT_SECONDS = 1.5
 
 
 class Unverifiable(Exception):
@@ -71,23 +93,9 @@ def _parse_ts(value):
     return dt.astimezone(timezone.utc)
 
 
-def _has_cache_staleness(obj):
-    if not isinstance(obj, dict):
-        return False
-    staleness = obj.get("staleness")
-    return isinstance(staleness, dict) and staleness.get("served_from") == "cache"
-
-
-def _meta_section_surface(meta, name):
-    surfaces = meta.get("surfaces") if isinstance(meta.get("surfaces"), dict) else {}
-    if name == "trading_pulse":
-        surf = surfaces.get("trading_pulse")
-        if isinstance(surf, dict):
-            return surf
-        surf = surfaces.get("management_trading_pulse")
-        return surf if isinstance(surf, dict) else None
-    surf = surfaces.get(name)
-    return surf if isinstance(surf, dict) else None
+def _add_failure(failures, label):
+    if label not in failures:
+        failures.append(label)
 
 
 def _section_surfaces(data, meta, name):
@@ -98,8 +106,8 @@ def _section_surfaces(data, meta, name):
         tp_surfaces = (tp.get("meta") or {}).get("surfaces") if isinstance(tp.get("meta"), dict) else {}
         tp_surfaces = tp_surfaces if isinstance(tp_surfaces, dict) else {}
         candidates.extend((
-            meta_surfaces.get("trading_pulse"),
             meta_surfaces.get("management_trading_pulse"),
+            meta_surfaces.get("trading_pulse"),
             tp_surfaces.get("management_trading_pulse"),
             tp_surfaces.get("trading_pulse"),
         ))
@@ -110,34 +118,17 @@ def _section_surfaces(data, meta, name):
         candidates.extend((meta_surfaces.get(name), sec_surfaces.get(name)))
     elif name == "capital_snapshot":
         candidates.append(meta_surfaces.get("capital_snapshot"))
+    elif name == "runtime_health":
+        rt = data.get("runtime_health") if isinstance(data.get("runtime_health"), dict) else {}
+        rt_surfaces = (rt.get("meta") or {}).get("surfaces") if isinstance(rt.get("meta"), dict) else {}
+        rt_surfaces = rt_surfaces if isinstance(rt_surfaces, dict) else {}
+        candidates.extend((
+            meta_surfaces.get("runtime_health"),
+            meta_surfaces.get("health_status"),
+            rt_surfaces.get("health_status"),
+            rt_surfaces.get("runtime_health"),
+        ))
     return [surf for surf in candidates if isinstance(surf, dict)]
-
-
-def _health_has_cache_marker(data, meta, last_good):
-    if any(name in last_good for name in HEALTH_SECTIONS):
-        return True
-    meta_surfaces = meta.get("surfaces") if isinstance(meta.get("surfaces"), dict) else {}
-    rt = data.get("runtime_health") if isinstance(data.get("runtime_health"), dict) else {}
-    rt_surfaces = (rt.get("meta") or {}).get("surfaces") if isinstance(rt.get("meta"), dict) else {}
-    rt_surfaces = rt_surfaces if isinstance(rt_surfaces, dict) else {}
-    sh = data.get("system_health") if isinstance(data.get("system_health"), dict) else {}
-    sh_surfaces = (sh.get("meta") or {}).get("surfaces") if isinstance(sh.get("meta"), dict) else {}
-    sh_surfaces = sh_surfaces if isinstance(sh_surfaces, dict) else {}
-    candidates = [
-        meta_surfaces.get("runtime_health"),
-        meta_surfaces.get("system_health"),
-        meta_surfaces.get("health_status"),
-        rt,
-        rt_surfaces.get("health_status"),
-        rt_surfaces.get("runtime_health"),
-        sh,
-        sh_surfaces.get("system_health"),
-        sh_surfaces.get("health_status"),
-    ]
-    groups = rt.get("groups")
-    if isinstance(groups, list):
-        candidates.extend(groups)
-    return any(_has_cache_staleness(obj) for obj in candidates)
 
 
 def _rankings_valid(raw_rankings, runtime_count, *, required):
@@ -170,152 +161,292 @@ def _error_label(exc):
     return type(exc).__name__
 
 
-def check(body, *, max_age_seconds=DEFAULT_MAX_AGE_SECONDS):
+def _extract_refresh_error(surfs, section_errors_meta, name):
+    for surf in surfs:
+        err = surf.get("last_refresh_error")
+        if isinstance(err, dict):
+            return err
+        if _nonempty_str(err):
+            return {"reason": err.strip(), "at": None}
+    meta_err = section_errors_meta.get(name)
+    if isinstance(meta_err, dict):
+        return meta_err
+    if _nonempty_str(meta_err):
+        return {"reason": meta_err.strip(), "at": None}
+    return None
+
+
+def check(body, *, allow_building=False, now=None):
     data = body.get("data") or {}
     meta = body.get("meta") or {}
-    pulse = data.get("trading_pulse") or {}
+    now_utc = now.astimezone(timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc)
+
+    pulse = data.get("trading_pulse") if isinstance(data.get("trading_pulse"), dict) else {}
     scope = (pulse.get("summary") or {}).get("operator_scope") or {}
-    today = data.get("today") or {}
-    surface = (
+    today = data.get("today") if isinstance(data.get("today"), dict) else {}
+    today_surface = (
         ((today.get("meta") or {}).get("surfaces") or {}).get("today")
         or ((meta.get("surfaces") or {}).get("today"))
         or {}
     )
-    health = data.get("system_health") or {}
-    runtime = next((g for g in (data.get("runtime_health") or {}).get("groups", [])
-                    if g.get("group_id") == "runtime"), {})
+    health = data.get("system_health") if isinstance(data.get("system_health"), dict) else {}
+    rt_obj = data.get("runtime_health") if isinstance(data.get("runtime_health"), dict) else {}
+    runtime = next((g for g in rt_obj.get("groups", []) if isinstance(g, dict) and g.get("group_id") == "runtime"), {})
     capital_surface = ((meta.get("surfaces") or {}).get("capital_snapshot") or {})
     capital_status = capital_surface.get("status")
-    capital_summary = data.get("portfolio_book_summary") or {}
+    capital_summary = data.get("portfolio_book_summary") if isinstance(data.get("portfolio_book_summary"), dict) else {}
     total_nav = capital_summary.get("totalNav")
     raw_rankings = pulse.get("rankings")
+    meta_surfaces = meta.get("surfaces") if isinstance(meta.get("surfaces"), dict) else {}
+    mc_surface = meta_surfaces.get("management_cockpit") if isinstance(meta_surfaces.get("management_cockpit"), dict) else {}
+
     failures = []
     if data.get("view") != "overview" or meta.get("view") != "overview":
-        failures.append("cockpit_view_not_overview")
+        _add_failure(failures, "cockpit_view_not_overview")
 
-    raw_incomplete = set()
-    for container in (data, meta):
-        items = container.get("incomplete_sections")
-        if isinstance(items, (list, tuple, set)):
-            raw_incomplete.update(items)
-    incomplete_sections = [
-        name for name in OVERVIEW_SECTIONS
-        if name in raw_incomplete
-        or any(s.get("source") == "incomplete_read" for s in _section_surfaces(data, meta, name))
-    ]
-    incomplete_set = set(incomplete_sections)
-    for name in incomplete_sections:
-        failures.append(f"{name}_incomplete_read")
+    read_model = meta.get("read_model")
+    rm_status = read_model.get("status") if isinstance(read_model, dict) else None
+    rm_built_raw = read_model.get("built_at") if isinstance(read_model, dict) else None
+    rm_refresh_after = read_model.get("refresh_after_seconds") if isinstance(read_model, dict) else None
+    rm_age_reported = None
+    section_refresh_errors = {}
+    section_built_at = {}
 
-    raw_last_good_val = meta.get("last_good_sections")
-    if raw_last_good_val is not None and not isinstance(raw_last_good_val, list):
-        failures.append("last_good_sections_invalid")
-        raw_last_good = []
-    else:
-        raw_last_good = list(raw_last_good_val or [])
-    last_good_set = set(raw_last_good)
+    verified = scope.get("status") == "verified"
+    persona_count = scope.get("persona_count")
+    runtime_count = scope.get("runtime_count")
+    verified_runtime_count = scope.get("verified_runtime_count")
+    today_status = today_surface.get("status")
+    today_count = (today.get("summary") or {}).get("persona_count")
 
-    if _health_has_cache_marker(data, meta, last_good_set):
-        failures.append("health_served_from_cache")
-
-    snap_dt = _parse_ts(meta.get("snapshot_at") or data.get("snapshot_at"))
-    cached_sections = {}
-    for name in OVERVIEW_SECTIONS:
-        if name in last_good_set:
-            surf = _meta_section_surface(meta, name)
-            staleness = surf.get("staleness") if isinstance(surf, dict) else None
-            if (not isinstance(surf, dict)
-                    or surf.get("status") != "degraded"
-                    or not isinstance(staleness, dict)
-                    or staleness.get("served_from") != "cache"):
-                cached_sections[name] = None
-                failures.append(f"{name}_last_good_marker_invalid")
-            else:
-                known_dt = _parse_ts(staleness.get("last_known_at"))
-                if known_dt is None or snap_dt is None:
-                    cached_sections[name] = None
-                    failures.append(f"{name}_last_good_timestamp_invalid")
-                else:
-                    age = (snap_dt - known_dt).total_seconds()
-                    cached_sections[name] = round(age, 3)
-                    if age < 0:
-                        failures.append(f"{name}_last_good_future_timestamp")
-                    elif age > max_age_seconds:
-                        failures.append(f"{name}_last_good_age_exceeded")
-        elif any(_has_cache_staleness(s) for s in _section_surfaces(data, meta, name)):
-            failures.append(f"{name}_last_good_unlisted")
-
-    fresh_sections = [
-        name for name in OVERVIEW_SECTIONS
-        if name not in incomplete_set and name not in cached_sections
-    ]
-
-    if "capital_snapshot" in incomplete_set:
-        if capital_status == "ok" and not _is_number(total_nav):
-            failures.append("capital_snapshot_total_nav_not_numeric")
-    elif "capital_snapshot" in cached_sections:
+    # Round 1 cold building response: report as cold, still reject read_timeout or wrong data.
+    if allow_building and isinstance(read_model, dict) and rm_status == "building":
+        if mc_surface.get("reason") == "read_timeout":
+            _add_failure(failures, "management_cockpit_read_timeout")
+        for name in OVERVIEW_SURFACE_SECTIONS:
+            for surf in _section_surfaces(data, meta, name):
+                if surf.get("status") == "unavailable" and surf.get("reason") == "read_timeout":
+                    _add_failure(failures, f"{name}_unavailable_read_timeout")
         unavail_reasons = (
             capital_summary.get("unavailable_reasons")
             if isinstance(capital_summary.get("unavailable_reasons"), dict)
             else {}
         )
-        if "totalNav" not in unavail_reasons and not _is_number(total_nav):
-            failures.append("capital_snapshot_total_nav_not_numeric")
+        if unavail_reasons.get("capital_snapshot") == "read_timeout":
+            _add_failure(failures, "capital_snapshot_unavailable_read_timeout")
+
+        if capital_status == "ok" and not _is_number(total_nav):
+            _add_failure(failures, "capital_snapshot_total_nav_not_numeric")
+        if verified and (
+            not _pos_int(persona_count)
+            or not _pos_int(runtime_count)
+            or not _pos_int(verified_runtime_count)
+            or runtime_count != verified_runtime_count
+            or not _rankings_valid(raw_rankings, runtime_count, required=True)
+        ):
+            _add_failure(failures, "pulse_verified_roster_invalid_or_empty")
+        if today_status == "ok" and (
+            not verified or not _pos_int(today_count) or not _pos_int(persona_count) or today_count != persona_count
+        ):
+            _add_failure(failures, "today_healthy_roster_unverified_or_mismatched")
+        if runtime.get("status") == "ok":
+            rt_total = (runtime.get("details") or {}).get("total_runtimes")
+            if verified:
+                if not _pos_int(rt_total) or not _pos_int(runtime_count) or rt_total != runtime_count:
+                    _add_failure(failures, "runtime_health_healthy_roster_unverified_or_mismatched")
+            elif not _pos_int(rt_total):
+                _add_failure(failures, "runtime_health_healthy_roster_unverified_or_mismatched")
+        if health.get("status") == "ok" and health.get("trading_runtimes_total") is not None:
+            sh_total = health.get("trading_runtimes_total")
+            if verified:
+                if not _pos_int(sh_total) or not _pos_int(runtime_count) or sh_total != runtime_count:
+                    _add_failure(failures, "system_health_healthy_roster_unverified_or_mismatched")
+            elif not _pos_int(sh_total):
+                _add_failure(failures, "system_health_healthy_roster_unverified_or_mismatched")
+
+        return {
+            "passed": not failures,
+            "failed": failures,
+            "cold": True,
+            "read_model_status": rm_status,
+            "read_model_built_at": rm_built_raw,
+            "read_model_age_seconds": None,
+            "read_model_refresh_after_seconds": rm_refresh_after if _is_number(rm_refresh_after) else None,
+            "section_built_at": section_built_at,
+            "section_refresh_errors": section_refresh_errors,
+            "cockpit_view": data.get("view"),
+            "cockpit_meta_view": meta.get("view"),
+            "capital_status": capital_status,
+            "capital_total_nav": total_nav if _is_number(total_nav) else None,
+            "rankings_count": len(raw_rankings) if isinstance(raw_rankings, list) else None,
+            "pulse_scope": scope.get("status"),
+            "pulse_reason": scope.get("reason"),
+            "roster_personas": persona_count if verified and _pos_int(persona_count) else None,
+            "roster_runtimes": runtime_count if verified and _pos_int(runtime_count) else None,
+            "today_status": today_status,
+            "today_persona_count": today_count,
+            "system_health_status": health.get("status"),
+            "system_health_total": health.get("trading_runtimes_total"),
+            "runtime_health_status": runtime.get("status"),
+            "runtime_health_total": (runtime.get("details") or {}).get("total_runtimes"),
+        }
+
+    # Warm / round 2+ / second-login read model rules.
+    rm_built_dt = None
+    if not isinstance(read_model, dict):
+        _add_failure(failures, "read_model_missing")
+    elif rm_status == "building":
+        _add_failure(failures, "read_model_status_building")
+    elif rm_status not in ("current", "refreshing"):
+        _add_failure(failures, "read_model_status_invalid")
+    else:
+        rm_built_dt = _parse_ts(rm_built_raw)
+        if rm_built_dt is None:
+            _add_failure(failures, "read_model_built_at_invalid")
+        else:
+            skew = (rm_built_dt - now_utc).total_seconds()
+            raw_age = (now_utc - rm_built_dt).total_seconds()
+            rm_age_reported = round(max(0.0, raw_age), 3)
+            if skew > MAX_CLOCK_SKEW_SECONDS:
+                _add_failure(failures, "read_model_built_at_in_future")
+            if not _is_number(rm_refresh_after) or rm_refresh_after < 0:
+                _add_failure(failures, "read_model_refresh_after_invalid")
+            elif raw_age > rm_refresh_after + MAX_AGE_SLACK_SECONDS:
+                _add_failure(failures, "read_model_age_exceeded")
+
+    for sec_key in OVERVIEW_DATA_SECTIONS:
+        val = data.get(sec_key)
+        if not isinstance(val, dict) or not val:
+            _add_failure(failures, f"{sec_key}_section_missing")
+
+    if mc_surface.get("reason") == "read_timeout":
+        _add_failure(failures, "management_cockpit_read_timeout")
+    elif mc_surface.get("status") == "unavailable" and mc_surface.get("reason") == "read_model_building":
+        _add_failure(failures, "management_cockpit_read_model_building")
+
+    section_errors_meta = (
+        read_model.get("section_errors")
+        if isinstance(read_model, dict) and isinstance(read_model.get("section_errors"), dict)
+        else {}
+    )
+    unavailable_forbidden = set()
+    for name in OVERVIEW_SURFACE_SECTIONS:
+        surfs = _section_surfaces(data, meta, name)
+        for surf in surfs:
+            if surf.get("status") == "unavailable":
+                reason = surf.get("reason")
+                if reason in FORBIDDEN_UNAVAILABLE_REASONS:
+                    unavailable_forbidden.add(name)
+                    _add_failure(failures, f"{name}_unavailable_{reason}")
+
+        if name == "capital_snapshot":
+            unavail_reasons = (
+                capital_summary.get("unavailable_reasons")
+                if isinstance(capital_summary.get("unavailable_reasons"), dict)
+                else {}
+            )
+            cap_reason = unavail_reasons.get("capital_snapshot")
+            if cap_reason in FORBIDDEN_UNAVAILABLE_REASONS:
+                unavailable_forbidden.add(name)
+                _add_failure(failures, f"capital_snapshot_unavailable_{cap_reason}")
+
+        primary_surf = surfs[0] if surfs else {}
+        primary_built_raw = primary_surf.get("built_at")
+        sec_built_dt = None
+        if primary_built_raw is not None:
+            sec_built_dt = _parse_ts(primary_built_raw)
+            if sec_built_dt is None:
+                _add_failure(failures, f"{name}_built_at_invalid")
+            else:
+                section_built_at[name] = primary_built_raw
+                if rm_built_dt is not None and sec_built_dt > rm_built_dt:
+                    _add_failure(failures, f"{name}_built_at_after_read_model")
+
+        for extra_surf in surfs[1:]:
+            extra_raw = extra_surf.get("built_at")
+            if extra_raw is None:
+                continue
+            extra_dt = _parse_ts(extra_raw)
+            if extra_dt is None:
+                _add_failure(failures, f"{name}_built_at_invalid")
+            else:
+                if sec_built_dt is None:
+                    sec_built_dt = extra_dt
+                    primary_built_raw = extra_raw
+                    section_built_at[name] = extra_raw
+                if rm_built_dt is not None and extra_dt > rm_built_dt:
+                    _add_failure(failures, f"{name}_built_at_after_read_model")
+
+        refresh_err = _extract_refresh_error(surfs, section_errors_meta, name)
+        if refresh_err is not None:
+            err_reason = refresh_err.get("reason")
+            err_at = refresh_err.get("at")
+            sec_age = round((now_utc - sec_built_dt).total_seconds(), 3) if sec_built_dt is not None else None
+            section_refresh_errors[name] = {
+                "reason": err_reason,
+                "at": err_at,
+                "built_at": primary_built_raw,
+                "age_seconds": sec_age,
+            }
+            if sec_built_dt is not None and (now_utc - sec_built_dt).total_seconds() > SECTION_ERROR_MAX_AGE_SECONDS:
+                _add_failure(failures, f"{name}_refresh_error_stale")
+
+    # Roster and wrong-data checks (unchanged rules).
+    if "capital_snapshot" in unavailable_forbidden:
+        if capital_status == "ok" and not _is_number(total_nav):
+            _add_failure(failures, "capital_snapshot_total_nav_not_numeric")
     elif capital_status == "ok":
         if not _is_number(total_nav):
-            failures.append("capital_snapshot_total_nav_not_numeric")
+            _add_failure(failures, "capital_snapshot_total_nav_not_numeric")
     elif capital_status not in DEGRADED:
-        failures.append("capital_snapshot_availability_not_explicit")
+        _add_failure(failures, "capital_snapshot_availability_not_explicit")
 
-    verified = scope.get("status") == "verified"
-    pulse_incomplete = "trading_pulse" in incomplete_set
-    persona_count = scope.get("persona_count")
-    runtime_count = scope.get("runtime_count")
-    verified_runtime_count = scope.get("verified_runtime_count")
+    pulse_forbidden = "trading_pulse" in unavailable_forbidden
     if verified:
-        if (not _pos_int(persona_count)
-                or not _pos_int(runtime_count)
-                or not _pos_int(verified_runtime_count)
-                or runtime_count != verified_runtime_count
-                or not _rankings_valid(raw_rankings, runtime_count, required=True)):
-            failures.append("pulse_verified_roster_invalid_or_empty")
-    elif not pulse_incomplete and scope.get("status") not in DEGRADED:
-        failures.append("pulse_scope_not_explicit")
+        if (
+            not _pos_int(persona_count)
+            or not _pos_int(runtime_count)
+            or not _pos_int(verified_runtime_count)
+            or runtime_count != verified_runtime_count
+            or not _rankings_valid(raw_rankings, runtime_count, required=True)
+        ):
+            _add_failure(failures, "pulse_verified_roster_invalid_or_empty")
+    elif not pulse_forbidden and scope.get("status") not in DEGRADED:
+        _add_failure(failures, "pulse_scope_not_explicit")
 
-    today_status = surface.get("status")
-    today_count = (today.get("summary") or {}).get("persona_count")
-    today_incomplete = "today" in incomplete_set
-    if "today" in cached_sections:
-        if verified:
-            if not _pos_int(today_count) or not _pos_int(persona_count) or today_count != persona_count:
-                failures.append("today_healthy_roster_unverified_or_mismatched")
-        elif not _pos_int(today_count) or (not pulse_incomplete and scope.get("status") in DEGRADED):
-            failures.append("today_healthy_roster_unverified_or_mismatched")
-    elif today_status == "ok":
+    today_forbidden = "today" in unavailable_forbidden
+    if today_status == "ok":
         if not verified or not _pos_int(today_count) or not _pos_int(persona_count) or today_count != persona_count:
-            failures.append("today_healthy_roster_unverified_or_mismatched")
-    elif not today_incomplete and today_status not in DEGRADED:
-        failures.append("today_availability_not_explicit")
+            _add_failure(failures, "today_healthy_roster_unverified_or_mismatched")
+    elif not today_forbidden and today_status not in DEGRADED:
+        _add_failure(failures, "today_availability_not_explicit")
 
+    runtime_forbidden = "runtime_health" in unavailable_forbidden
     for name, status, total, expected in (
         ("system_health", health.get("status"), health.get("trading_runtimes_total"), runtime_count),
         ("runtime_health", runtime.get("status"), (runtime.get("details") or {}).get("total_runtimes"), runtime_count),
     ):
         if status == "ok":
+            if name == "system_health" and runtime_forbidden and total is None:
+                continue
             if verified:
                 if not _pos_int(total) or not _pos_int(expected) or total != expected:
-                    failures.append(name + "_healthy_roster_unverified_or_mismatched")
-            elif not _pos_int(total) or (not pulse_incomplete and scope.get("status") in DEGRADED):
-                failures.append(name + "_healthy_roster_unverified_or_mismatched")
-        elif status not in DEGRADED:
-            failures.append(name + "_availability_not_explicit")
+                    _add_failure(failures, name + "_healthy_roster_unverified_or_mismatched")
+            elif not _pos_int(total) or (not pulse_forbidden and scope.get("status") in DEGRADED):
+                _add_failure(failures, name + "_healthy_roster_unverified_or_mismatched")
+        elif not runtime_forbidden and status not in DEGRADED:
+            _add_failure(failures, name + "_availability_not_explicit")
 
     return {
         "passed": not failures,
         "failed": failures,
-        "fresh_sections": fresh_sections,
-        "cached_sections": cached_sections,
-        "incomplete_sections": incomplete_sections,
+        "cold": False,
+        "read_model_status": rm_status,
+        "read_model_built_at": rm_built_raw,
+        "read_model_age_seconds": rm_age_reported,
+        "read_model_refresh_after_seconds": rm_refresh_after if _is_number(rm_refresh_after) else None,
+        "section_built_at": section_built_at,
+        "section_refresh_errors": section_refresh_errors,
         "cockpit_view": data.get("view"),
         "cockpit_meta_view": meta.get("view"),
         "capital_status": capital_status,
@@ -360,7 +491,7 @@ def check_default_cockpit(body):
     surface = ((today.get("meta") or {}).get("surfaces") or {}).get("today") or {}
     health = data.get("system_health") or {}
     runtime = next((g for g in (data.get("runtime_health") or {}).get("groups", [])
-                    if g.get("group_id") == "runtime"), {})
+                    if isinstance(g, dict) and g.get("group_id") == "runtime"), {})
     raw_rankings = pulse.get("rankings")
     incomplete = set(data.get("incomplete_sections") or []) | set(meta.get("incomplete_sections") or [])
     pulse_timed_out = (
@@ -374,16 +505,14 @@ def check_default_cockpit(body):
     runtime_count = scope.get("runtime_count")
     verified_runtime_count = scope.get("verified_runtime_count")
     failures = []
-    raw_last_good = meta.get("last_good_sections")
-    last_good_set = set(raw_last_good) if isinstance(raw_last_good, list) else set()
-    if _health_has_cache_marker(data, meta, last_good_set):
-        failures.append("health_served_from_cache")
     if verified:
-        if (not _pos_int(persona_count)
-                or not _pos_int(runtime_count)
-                or not _pos_int(verified_runtime_count)
-                or runtime_count != verified_runtime_count
-                or not _rankings_valid(raw_rankings, runtime_count, required=False)):
+        if (
+            not _pos_int(persona_count)
+            or not _pos_int(runtime_count)
+            or not _pos_int(verified_runtime_count)
+            or runtime_count != verified_runtime_count
+            or not _rankings_valid(raw_rankings, runtime_count, required=False)
+        ):
             failures.append("pulse_verified_roster_invalid_or_empty")
     for name, status, total, expected in (
         ("today", surface.get("status"), (today.get("summary") or {}).get("persona_count"), persona_count),
@@ -414,53 +543,84 @@ def check_default_cockpit(body):
     }
 
 
-def run(fetch, *, rounds=5, max_age_seconds=DEFAULT_MAX_AGE_SECONDS, clock=time.monotonic, sleep=time.sleep, emit=print):
+def run(
+    fetch,
+    *,
+    fetch_second_login=None,
+    rounds=5,
+    clock=time.monotonic,
+    utc_now=None,
+    sleep=time.sleep,
+    emit=print,
+):
     if type(rounds) is not int or not 1 <= rounds <= 5:
         raise Unverifiable("round_count_must_be_1_to_5")
-    if not _is_number(max_age_seconds) or max_age_seconds < 0:
-        raise Unverifiable("max_age_seconds_invalid")
+    now_fn = utc_now or (lambda: datetime.now(timezone.utc))
     defect, unverifiable = False, False
     previous_start = None
+    slow_rounds = []
+
+    def timed_fetch(path):
+        started = clock()
+        try:
+            body = fetch(path)
+        except (Unverifiable, OSError, ValueError, KeyError, TypeError) as exc:
+            return path, None, _error_label(exc), max(0.0, clock() - started)
+        return path, body, None, max(0.0, clock() - started)
+
     for number in range(1, rounds + 1):
         if previous_start is not None:
             sleep(max(0.0, 20.0 - (clock() - previous_start)))
         previous_start = clock()
-        bodies, errors = {}, {}
+        bodies, errors, wall_times, raw_wall_times = {}, {}, {}, {}
         with ThreadPoolExecutor(max_workers=len(PATHS)) as pool:
-            futures = {path: pool.submit(fetch, path) for path in PATHS}
-            for path, future in futures.items():
-                try:
-                    bodies[path] = future.result()
-                except (Unverifiable, OSError, ValueError, KeyError, TypeError) as exc:
-                    errors[path] = _error_label(exc)
+            futures = [pool.submit(timed_fetch, path) for path in PATHS]
+            for future in futures:
+                path, body, err_label, raw_elapsed = future.result()
+                raw_wall_times[path] = raw_elapsed
+                wall_times[path] = round(raw_elapsed, 3)
+                if err_label is not None:
+                    errors[path] = err_label
+                else:
+                    bodies[path] = body
+
+        overview_wall = wall_times.get(OVERVIEW_PATH)
+        overview_raw_wall = raw_wall_times.get(OVERVIEW_PATH)
         if OVERVIEW_PATH in bodies:
             try:
-                report = check(bodies[OVERVIEW_PATH], max_age_seconds=max_age_seconds)
+                report = check(bodies[OVERVIEW_PATH], allow_building=(number == 1), now=now_fn())
             except (ValueError, KeyError, TypeError, AttributeError):
                 report = {
                     "passed": False,
                     "failed": ["cockpit_shape_invalid"],
-                    "fresh_sections": [],
-                    "cached_sections": {},
-                    "incomplete_sections": [],
+                    "cold": False,
+                    "section_built_at": {},
+                    "section_refresh_errors": {},
                 }
-            if number == 1 and report.get("incomplete_sections"):
-                incomplete_labels = {f"{name}_incomplete_read" for name in report["incomplete_sections"]}
-                cold_incomplete = [item for item in report["failed"] if item in incomplete_labels]
-                if cold_incomplete:
-                    remaining = [item for item in report["failed"] if item not in incomplete_labels]
-                    report["cold_round_incomplete"] = cold_incomplete
-                    report["failed"] = remaining
-                    report["passed"] = not remaining
             defect |= not report["passed"]
         else:
             report = {
                 "passed": False,
                 "failed": [],
-                "fresh_sections": [],
-                "cached_sections": {},
-                "incomplete_sections": [],
+                "cold": False,
+                "section_built_at": {},
+                "section_refresh_errors": {},
             }
+
+        report["wall_times"] = wall_times
+        report["overview_wall_seconds"] = overview_wall
+        if number >= 2 and OVERVIEW_PATH in bodies and overview_raw_wall is not None:
+            is_slow = overview_raw_wall > OVERVIEW_WALL_LIMIT_SECONDS
+            report["overview_slow"] = is_slow
+            if is_slow:
+                slow_rounds.append(number)
+                report["slow_rounds"] = list(slow_rounds)
+                if len(slow_rounds) > 1:
+                    report["failed"] = list(report.get("failed") or [])
+                    _add_failure(report["failed"], "overview_slow_rounds_exceeded")
+                    report["passed"] = False
+                    defect = True
+
         if COUNTDOWN_PATH in bodies:
             try:
                 countdown_report = check_countdown(bodies[COUNTDOWN_PATH])
@@ -481,6 +641,35 @@ def run(fetch, *, rounds=5, max_age_seconds=DEFAULT_MAX_AGE_SECONDS, clock=time.
             report.update(passed=False, unverifiable=errors)
             unverifiable = True
         emit(json.dumps({"round": number, "read_set": "overview", **report}, sort_keys=True, separators=(",", ":")))
+
+    if fetch_second_login is not None:
+        started = clock()
+        try:
+            second_body = fetch_second_login()
+        except (Unverifiable, OSError, ValueError, KeyError, TypeError) as exc:
+            second_report = {
+                "passed": False,
+                "failed": [],
+                "unverifiable": _error_label(exc),
+                "wall_seconds": round(max(0.0, clock() - started), 3),
+            }
+            unverifiable = True
+        else:
+            elapsed = round(max(0.0, clock() - started), 3)
+            try:
+                second_report = check(second_body, allow_building=False, now=now_fn())
+            except (ValueError, KeyError, TypeError, AttributeError):
+                second_report = {
+                    "passed": False,
+                    "failed": ["cockpit_shape_invalid"],
+                    "cold": False,
+                    "section_built_at": {},
+                    "section_refresh_errors": {},
+                }
+            second_report["wall_seconds"] = elapsed
+            defect |= not second_report["passed"]
+        emit(json.dumps({"second_login": True, "read_set": "overview", **second_report}, sort_keys=True, separators=(",", ":")))
+
     try:
         default_body = fetch(DEFAULT_COCKPIT_PATH)
     except (Unverifiable, OSError, ValueError, KeyError, TypeError) as exc:
@@ -511,9 +700,12 @@ def main():
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
-        req = urllib.request.Request(base + path, headers=headers,
-                                     data=json.dumps(payload).encode() if payload is not None else None,
-                                     method="POST" if payload is not None else "GET")
+        req = urllib.request.Request(
+            base + path,
+            headers=headers,
+            data=json.dumps(payload).encode() if payload is not None else None,
+            method="POST" if payload is not None else "GET",
+        )
         try:
             with urllib.request.urlopen(req, timeout=30) as response:
                 raw = response.read(MAX_BYTES + 1)
@@ -523,24 +715,35 @@ def main():
         except urllib.error.HTTPError as exc:
             raise Unverifiable(f"http_{exc.code}") from None
 
-    try:
-        rounds = int(os.getenv("ACCEPTANCE_COCKPIT_ROUNDS", "5"))
-        if not 1 <= rounds <= 5:
-            raise Unverifiable("round_count_must_be_1_to_5")
-        max_age_seconds = float(os.getenv("ACCEPTANCE_COCKPIT_MAX_AGE_SECONDS", str(int(DEFAULT_MAX_AGE_SECONDS))))
-        if not _is_number(max_age_seconds) or max_age_seconds < 0:
-            raise Unverifiable("max_age_seconds_invalid")
+    def dev_login(label):
         login = request("/bff/auth/dev-login", {
-            "grant_type": "client_credentials", "client_id": os.environ[required[1]],
+            "grant_type": "client_credentials",
+            "client_id": os.environ[required[1]],
             "client_secret": os.environ[required[2]],
         })
         token = login.get("access_token")
         if not token:
-            raise Unverifiable("login_token_missing")
+            raise Unverifiable(label)
+        return token
+
+    try:
+        rounds = int(os.getenv("ACCEPTANCE_COCKPIT_ROUNDS", "5"))
+        if not 1 <= rounds <= 5:
+            raise Unverifiable("round_count_must_be_1_to_5")
+        token = dev_login("login_token_missing")
         me = request("/bff/me", token=token).get("data") or {}
         if not me.get("tenant_id") or me["tenant_id"] not in (me.get("allowed_tenants") or []):
             raise Unverifiable("viewer_tenant_unverified")
-        return run(lambda path: request(path, token=token), rounds=rounds, max_age_seconds=max_age_seconds)
+
+        def second_login_overview():
+            second_token = dev_login("second_login_token_missing")
+            return request(OVERVIEW_PATH, token=second_token)
+
+        return run(
+            lambda path: request(path, token=token),
+            fetch_second_login=second_login_overview,
+            rounds=rounds,
+        )
     except (Unverifiable, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(json.dumps({"passed": False, "unverifiable": str(exc) if isinstance(exc, Unverifiable) else type(exc).__name__}))
         return 77
