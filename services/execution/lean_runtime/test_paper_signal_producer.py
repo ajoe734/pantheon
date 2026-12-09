@@ -5855,6 +5855,95 @@ def test_retirement_hosted_probe_fails_absent_or_malformed_no_replacement_eviden
     assert res["exit_code"] == 1 and f"malformed_pending:{did}" in res["failures"]
 
 
+def _chained_retirement_world():
+    """Recorded A -> B -> C chain: B's 2026-12-10 decision is superseded by B's own retirement."""
+    from services.execution.lean_runtime.intraday_settlement import index_slot_id
+    a_id = "rb-2b0df30559154a93902c209b0318d95c"
+    b_id = "rb-d2ad01c55c6b4d249260c1f93f74def5"
+    c_id = "rb-2a0ee9b30df6470685761d85511e188f"
+    did = f"dec-{b_id}-efe835fd743204694ae173d6"
+    a = {"binding_id": a_id, "status": "retired", "retired_at": "2026-12-02T10:12:43Z",
+         "replacement_binding_id": b_id}
+    b = {"binding_id": b_id, "status": "retired", "retired_at": "2026-12-09T10:07:41Z",
+         "replacement_binding_id": c_id}
+    stores = {bid: InMemoryPendingSignalStore() for bid in (a_id, b_id, c_id)}
+    events = {}
+
+    def add(bid, decision_id, decision_day, target_day, settlement):
+        store = stores[bid]
+        slot = 0
+        while store.get_decision_record(index_slot_id(bid, decision_day, slot)) is not None:
+            slot += 1
+        store.put_decision_record(index_slot_id(bid, decision_day, slot), {"decision_id": decision_id})
+        store.put_decision_record(decision_id + "#intraday-pending", {"plan": {
+            "target_day": target_day, "execution_target_bar_start": target_day + "T01:00:00Z"}})
+        store.put_decision_record(decision_id + "#intraday-settlement", settlement)
+
+    def add_superseded(binding, decision_id, decision_day, target_day):
+        bid = binding["binding_id"]
+        detail = {"retired_at": binding["retired_at"], "retired_binding_id": bid,
+                  "replacement_binding_id": binding["replacement_binding_id"], "target_day": target_day}
+        add(bid, decision_id, decision_day, target_day,
+            {"status": "expired_no_price", "fill": None, "reason": "superseded_by_publication", **detail})
+        stores[bid].put_decision_record(decision_id + "#journey", {"journey_id": "journey-" + decision_id})
+        stores[bid].put_decision_record(decision_id + "#lifecycle-sent:expired_no_price",
+                                        {"event_id": "event-" + decision_id})
+        events["event-" + decision_id] = {
+            "binding_id": bid, "journey_id": "journey-" + decision_id, "created_at": binding["retired_at"],
+            "metadata": {"decision_id": decision_id, "decision_status": "expired_no_price",
+                         "reason_code": "superseded_by_publication", "reason_detail": detail}}
+
+    filled = {"status": "settled", "fill": {"price": 220}}
+    add_superseded(a, f"dec-{a_id}-superseded", "2026-12-02", "2026-12-03")
+    add(b_id, f"dec-{b_id}-filled", "2026-12-08", "2026-12-09",
+        {"status": "settled", "fill": {"price": 220, "price_observed_at": "2026-12-09T01:00:00Z"}})
+    add_superseded(b, did, "2026-12-09", "2026-12-10")
+    add(c_id, f"dec-{c_id}-filled", "2026-12-09", "2026-12-10", filled)
+    return a, b, stores, events, did
+
+
+def _run_chained_probe(bindings, stores, events, since="2026-12-01T00:00:00Z"):
+    import runpy
+    probe = runpy.run_path(str(Path(__file__).resolve().parents[3] / "acceptance/probes/paper-parked-decision-superseded"))
+    return probe["check"](bindings, stores.__getitem__, events.get,
+                          now=_psp.parse_ts("2026-12-10T12:00:00Z"), since=_psp.parse_ts(since))
+
+
+def test_retirement_hosted_probe_accepts_successor_superseded_by_its_own_later_retirement():
+    a, b, stores, events, did = _chained_retirement_world()
+    report = _run_chained_probe([a, b], stores, events)
+    assert report["failures"] == []
+    assert report["waiting"] == []
+    assert report["exit_code"] == 0
+    assert did in [d["decision_id"] for d in report["decisions"]]
+    # B's fill before its own retirement still counts as A's replacement settlement.
+    b_id = b["binding_id"]
+    assert {"binding_id": b_id, "decision_id": f"dec-{b_id}-filled",
+            "target_day": "2026-12-09"} in report["replacement_settlements"]
+
+
+def test_retirement_hosted_probe_fails_successor_superseded_not_by_its_own_retirement():
+    for named in ("predecessor", "missing"):
+        a, b, stores, events, did = _chained_retirement_world()
+        settlement = stores[b["binding_id"]]._decision_records[did + "#intraday-settlement"]
+        if named == "predecessor":
+            settlement["retired_binding_id"] = a["binding_id"]
+        else:
+            del settlement["retired_binding_id"]
+        report = _run_chained_probe([a, b], stores, events)
+        assert report["exit_code"] == 1, named
+        assert f"replacement_superseded:{did}" in report["failures"], named
+
+
+def test_retirement_hosted_probe_fails_successor_superseded_when_successor_outside_retired_set():
+    a, b, stores, events, did = _chained_retirement_world()
+    b["retired_at"] = "2026-11-30T10:07:41Z"  # before since: B's retirement segment never runs
+    report = _run_chained_probe([a, b], stores, events)
+    assert report["retired_bindings"] == [a["binding_id"]]
+    assert report["exit_code"] == 1
+    assert report["failures"] == [f"replacement_superseded:{did}"]
+
+
 def test_retirement_expiry_passes_real_telemetry_binding_admission_at_cutover():
     from types import SimpleNamespace
     from services.telemetry.ingest_svc import TelemetryIngestService
