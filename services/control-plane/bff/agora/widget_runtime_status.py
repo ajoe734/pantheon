@@ -38,7 +38,13 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 
 from ..models import ErrorCode
 from .identity.scope import AgoraScopeResolutionError, resolve_agora_user_scope
+from .trading_room.library_repository import (
+    LibraryRepository,
+    MemoryLibraryRepository,
+    PostgresLibraryRepository,
+)
 from .trading_room.library_store import is_library_preview_record
+from .trading_room.transaction import postgres_transaction
 from .trading_room.routes.common import (
     _proposal_etag,
     _revision_proposal_etag,
@@ -331,6 +337,8 @@ class WidgetRuntimeStatusService:
         supported_host_api_version: str = CURRENT_PLUGIN_HOST_API_VERSION,
         lease_seconds: int = PLUGIN_STATUS_LEASE_SECONDS,
         execution_deadline_seconds: float = STATUS_EXECUTION_DEADLINE_SECONDS,
+        library_repository: Optional[LibraryRepository] = None,
+        uow_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._trading_room_store = trading_room_store
         self._plugin_record_store = plugin_record_store
@@ -340,6 +348,8 @@ class WidgetRuntimeStatusService:
         self._supported_host_api_version = supported_host_api_version
         self._lease_seconds = min(int(lease_seconds), PLUGIN_STATUS_LEASE_SECONDS)
         self._execution_deadline_seconds = float(execution_deadline_seconds)
+        self._library_repository = library_repository
+        self._uow_factory = uow_factory
 
     def _require_authorities(self) -> Tuple[Any, PluginRuntimeRecordStore]:
         if self._trading_room_store is None or self._plugin_record_store is None:
@@ -364,18 +374,107 @@ class WidgetRuntimeStatusService:
                 headers={"Retry-After": str(retry_after)},
             )
 
-    def _read_library_snapshot(self, store: Any, tenant_id: str) -> Dict[str, Any]:
+    def _resolve_library_access(self, store: Any) -> Tuple[LibraryRepository, Callable[[], Any]]:
+        is_pg = bool(getattr(store, "schema", None) and getattr(store, "_connect", None))
+        if self._library_repository is not None:
+            repo = self._library_repository
+        elif is_pg:
+            repo = PostgresLibraryRepository(store.schema, connect=store._connect)
+        else:
+            repo = MemoryLibraryRepository(store)
+
+        if self._uow_factory is not None:
+            uow_factory = self._uow_factory
+        elif is_pg:
+            uow_factory = lambda _c=store._connect: postgres_transaction(_c)
+        else:
+            uow_factory = store.transaction
+        return repo, uow_factory
+
+    def _read_library_snapshot(
+        self,
+        store: Any,
+        tenant_id: str,
+        *,
+        user_id: Optional[str] = None,
+        release_ids: Iterable[str] = (),
+        revision_ids: Iterable[str] = (),
+        include_user_installations: bool = False,
+        include_release_revisions: Iterable[str] = (),
+        include_release_access: Optional[str] = None,
+    ) -> Dict[str, Any]:
         try:
-            return store.library_read(
-                lambda tx: {
-                    "assets": copy.deepcopy(tx.assets),
-                    "revisions": copy.deepcopy(tx.revisions),
-                    "releases": copy.deepcopy(tx.releases),
-                    "grants": copy.deepcopy(tx.grants),
-                    "installations": copy.deepcopy(tx.installations),
-                },
-                tenant_id=tenant_id,
-            )
+            repo, uow_factory = self._resolve_library_access(store)
+            with uow_factory():
+                installations: Dict[str, Dict[str, Any]] = {}
+                target_release_ids: Set[str] = {
+                    str(rid).strip() for rid in release_ids if str(rid).strip()
+                }
+                access_release_id = str(include_release_access or "").strip()
+                if access_release_id:
+                    target_release_ids.add(access_release_id)
+
+                if include_user_installations and user_id:
+                    for ins in repo.list_installations_for_user(tenant_id, user_id):
+                        if str(ins.get("tenant_id") or "") != tenant_id:
+                            continue
+                        ins_id = str(ins.get("installation_id") or "").strip()
+                        if ins_id:
+                            installations[ins_id] = ins
+                        if ins.get("status") not in ("uninstalled", "retired"):
+                            rid = str(ins.get("release_id") or "").strip()
+                            if rid:
+                                target_release_ids.add(rid)
+
+                releases: Dict[str, Dict[str, Any]] = {}
+                for rid in sorted(target_release_ids):
+                    rel = repo.get_release(rid)
+                    if rel is not None and str(rel.get("tenant_id") or "") == tenant_id:
+                        releases[rid] = rel
+
+                target_revision_ids: Set[str] = {
+                    str(rev_id).strip() for rev_id in revision_ids if str(rev_id).strip()
+                }
+                revision_release_ids: Set[str] = {
+                    str(rid).strip() for rid in include_release_revisions if str(rid).strip()
+                }
+                if access_release_id:
+                    revision_release_ids.add(access_release_id)
+                for rid in sorted(revision_release_ids):
+                    rel = releases.get(rid)
+                    if rel is not None:
+                        rev_id = str(rel.get("revision_id") or "").strip()
+                        if rev_id:
+                            target_revision_ids.add(rev_id)
+
+                revisions: Dict[str, Dict[str, Any]] = {}
+                for rev_id in sorted(target_revision_ids):
+                    rev = repo.get_revision(rev_id)
+                    if rev is not None and str(rev.get("tenant_id") or "") == tenant_id:
+                        revisions[rev_id] = rev
+
+                assets: Dict[str, Dict[str, Any]] = {}
+                grants: Dict[str, Dict[str, Any]] = {}
+                if access_release_id and access_release_id in releases:
+                    asset_id = str(releases[access_release_id].get("asset_id") or "").strip()
+                    if asset_id:
+                        asset = repo.get_asset(asset_id)
+                        if asset is not None and str(asset.get("tenant_id") or "") == tenant_id:
+                            assets[asset_id] = asset
+                        for g in repo.list_grants_for_asset(asset_id):
+                            if str(g.get("tenant_id") or "") != tenant_id:
+                                continue
+                            gid = str(g.get("grant_id") or "").strip()
+                            if gid:
+                                grants[gid] = g
+
+                return {
+                    "assets": assets,
+                    "revisions": revisions,
+                    "releases": releases,
+                    "grants": grants,
+                    "installations": installations,
+                }
         except Exception as exc:
             _logger.exception("widget_runtime_status failed to read Library authority")
             raise WidgetRuntimeStatusError(
@@ -402,17 +501,10 @@ class WidgetRuntimeStatusService:
 
         Returns ``(canonical_revision, widgets_by_id, widget_release_ids, widget_revoked_install, library_releases)``.
         """
-        lib_snap = self._read_library_snapshot(store, tenant_id)
-        lib_releases: Dict[str, Dict[str, Any]] = lib_snap["releases"]
-        lib_installations: Dict[str, Dict[str, Any]] = lib_snap["installations"]
-        lib_revisions: Dict[str, Dict[str, Any]] = lib_snap["revisions"]
-        lib_assets: Dict[str, Dict[str, Any]] = lib_snap["assets"]
-        lib_grants: Dict[str, Dict[str, Any]] = lib_snap["grants"]
-
         widget_release_ids: Dict[str, Set[str]] = {}
         widget_revoked_install: Dict[str, bool] = {}
 
-        def _collect_workspace_install_lineage(ws_id: str) -> None:
+        def _collect_workspace_install_lineage(ws_id: str, lib_installations: Dict[str, Dict[str, Any]]) -> None:
             for ins in lib_installations.values():
                 if (
                     str(ins.get("tenant_id") or "") != tenant_id
@@ -466,12 +558,21 @@ class WidgetRuntimeStatusService:
                     details_extra={"current_revision": current_rev},
                 )
             widgets = _extract_widgets_from_views(workspace.get("views"))
-            _collect_workspace_install_lineage(context_id)
+            inline_release_ids: Set[str] = set()
             for wid, wspec in widgets.items():
                 refs = _widget_library_refs(wspec)
                 if refs:
                     widget_release_ids.setdefault(wid, set()).update(refs)
-            return current_rev, widgets, widget_release_ids, widget_revoked_install, lib_releases
+                    inline_release_ids.update(refs)
+            lib_snap = self._read_library_snapshot(
+                store,
+                tenant_id,
+                user_id=user_id,
+                release_ids=inline_release_ids,
+                include_user_installations=True,
+            )
+            _collect_workspace_install_lineage(context_id, lib_snap["installations"])
+            return current_rev, widgets, widget_release_ids, widget_revoked_install, lib_snap["releases"]
 
         if context_kind == "workspace_proposal":
             try:
@@ -508,12 +609,38 @@ class WidgetRuntimeStatusService:
             widgets = _extract_widgets_from_views(proposal.get("views"))
             gmeta = rec.get("generation_meta") or {}
             ws_id = str(gmeta.get("workspaceId") or proposal.get("workspaceId") or "").strip()
-            if ws_id:
-                _collect_workspace_install_lineage(ws_id)
-            if is_library_preview_record(rec):
+            target_release_ids: Set[str] = set()
+            target_revision_ids: Set[str] = set()
+            include_release_revisions: List[str] = []
+            for wspec in widgets.values():
+                target_release_ids.update(_widget_library_refs(wspec))
+            is_preview = is_library_preview_record(rec)
+            preview_rid = ""
+            preview_rev_id = ""
+            if is_preview:
                 preview = gmeta.get("library_preview") or {}
                 preview_rid = str(preview.get("release_id") or "").strip()
                 preview_rev_id = str(preview.get("revision_id") or "").strip()
+                if preview_rid:
+                    target_release_ids.add(preview_rid)
+                if preview_rev_id:
+                    target_revision_ids.add(preview_rev_id)
+                elif preview_rid:
+                    include_release_revisions.append(preview_rid)
+            lib_snap = self._read_library_snapshot(
+                store,
+                tenant_id,
+                user_id=user_id,
+                release_ids=target_release_ids,
+                revision_ids=target_revision_ids,
+                include_user_installations=bool(ws_id),
+                include_release_revisions=include_release_revisions,
+            )
+            lib_releases: Dict[str, Dict[str, Any]] = lib_snap["releases"]
+            lib_revisions: Dict[str, Dict[str, Any]] = lib_snap["revisions"]
+            if ws_id:
+                _collect_workspace_install_lineage(ws_id, lib_snap["installations"])
+            if is_preview:
                 if not preview_rev_id and preview_rid and preview_rid in lib_releases:
                     preview_rev_id = str(lib_releases[preview_rid].get("revision_id") or "")
                 rev_obj = lib_revisions.get(preview_rev_id) if preview_rev_id else None
@@ -523,10 +650,15 @@ class WidgetRuntimeStatusService:
                 if preview_rid:
                     for wid in widgets:
                         widget_release_ids.setdefault(wid, set()).add(preview_rid)
+            extra_release_ids: Set[str] = set()
             for wid, wspec in widgets.items():
                 refs = _widget_library_refs(wspec)
                 if refs:
                     widget_release_ids.setdefault(wid, set()).update(refs)
+                    extra_release_ids.update(r for r in refs if r not in lib_releases)
+            if extra_release_ids:
+                extra_snap = self._read_library_snapshot(store, tenant_id, release_ids=extra_release_ids)
+                lib_releases.update(extra_snap["releases"])
             return current_rev, widgets, widget_release_ids, widget_revoked_install, lib_releases
 
         if context_kind == "widget_revision_proposal":
@@ -563,15 +695,33 @@ class WidgetRuntimeStatusService:
                 )
             widgets = _extract_widget_from_revision_proposal(proposal)
             ws_id = str(proposal.get("workspaceId") or "").strip()
-            if ws_id:
-                _collect_workspace_install_lineage(ws_id)
+            inline_release_ids = set()
             for wid, wspec in widgets.items():
                 refs = _widget_library_refs(wspec)
                 if refs:
                     widget_release_ids.setdefault(wid, set()).update(refs)
-            return current_rev, widgets, widget_release_ids, widget_revoked_install, lib_releases
+                    inline_release_ids.update(refs)
+            lib_snap = self._read_library_snapshot(
+                store,
+                tenant_id,
+                user_id=user_id,
+                release_ids=inline_release_ids,
+                include_user_installations=bool(ws_id),
+            )
+            if ws_id:
+                _collect_workspace_install_lineage(ws_id, lib_snap["installations"])
+            return current_rev, widgets, widget_release_ids, widget_revoked_install, lib_snap["releases"]
 
         if context_kind == "library_release":
+            lib_snap = self._read_library_snapshot(
+                store,
+                tenant_id,
+                include_release_access=context_id,
+            )
+            lib_releases = lib_snap["releases"]
+            lib_assets = lib_snap["assets"]
+            lib_grants = lib_snap["grants"]
+            lib_revisions = lib_snap["revisions"]
             rel = lib_releases.get(context_id)
             asset = lib_assets.get(str(rel.get("asset_id") or "")) if rel else None
             if rel is None or not _library_release_readable(
@@ -1242,6 +1392,8 @@ def create_widget_runtime_status_router(
     supported_host_api_version: str = CURRENT_PLUGIN_HOST_API_VERSION,
     lease_seconds: int = PLUGIN_STATUS_LEASE_SECONDS,
     execution_deadline_seconds: float = STATUS_EXECUTION_DEADLINE_SECONDS,
+    library_repository: Optional[LibraryRepository] = None,
+    uow_factory: Optional[Callable[[], Any]] = None,
 ) -> APIRouter:
     """Create the thin FastAPI router for ``/bff/agora/widget-runtime/status``."""
     service = WidgetRuntimeStatusService(
@@ -1253,6 +1405,8 @@ def create_widget_runtime_status_router(
         supported_host_api_version=supported_host_api_version,
         lease_seconds=lease_seconds,
         execution_deadline_seconds=execution_deadline_seconds,
+        library_repository=library_repository,
+        uow_factory=uow_factory,
     )
     router = APIRouter(tags=["agora-widget-runtime"])
 
