@@ -30,8 +30,16 @@ class _CapturingConn:
 
     def execute(self, sql, *args, **kwargs):
         self._log.append(" ".join(str(sql).split()))
+        text = " ".join(str(sql).split())
+        if text.upper().startswith("SET LOCK_TIMEOUT"):
+            self._state["current_lock_timeout_ms"] = int(text.split("'")[1].removesuffix("ms"))
         if self._state.get("fail_alter", 0) > 0 and str(sql).lstrip().upper().startswith("ALTER TABLE"):
             self._state["fail_alter"] -= 1
+            clock = self._state.get("fake_clock")
+            if clock is not None:  # a held lock: the attempt waits its whole lock_timeout, on the fake clock
+                waited_ms = self._state["current_lock_timeout_ms"]
+                self._state.setdefault("lock_timeouts_ms", []).append(waited_ms)
+                clock[0] += waited_ms / 1000.0
             import psycopg.errors
 
             raise psycopg.errors.LockNotAvailable("injected lock timeout")
@@ -59,6 +67,30 @@ def capture(monkeypatch):
 
 def _ddl(log: list[str]) -> list[str]:
     return [s for s in log if s.upper().startswith(("ALTER TABLE", "COMMENT ON", "CREATE INDEX IF NOT EXISTS"))]
+
+
+def _fake_lock_clock(monkeypatch, state: dict[str, Any]) -> tuple[list[float], list[float]]:
+    """Fake pg_store clock; a sleep advances it. An ALTER fails after waiting its lock_timeout on this clock."""
+    clock = [1000.0]
+    sleeps: list[float] = []
+
+    class _Time:
+        monotonic = staticmethod(lambda: clock[0])
+
+        @staticmethod
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        def __getattr__(self, name):
+            import time as real_time
+
+            return getattr(real_time, name)
+
+    monkeypatch.setattr(pg_store, "time", _Time())
+    state["fake_clock"] = clock
+    state["fail_alter"] = 10**6
+    return clock, sleeps
 
 
 def _hold_row_exclusive(dsn: str, table: str):
@@ -146,7 +178,7 @@ def test_lock_not_available_on_first_attempt_is_retried(real_pg_tables, capture,
     assert "ddl_lock_wait_s" in repo.startup_facts
 
 
-def test_lock_held_past_budget_fails_with_typed_error(real_pg_tables, monkeypatch):
+def test_lock_held_past_budget_fails_with_typed_error(real_pg_tables, capture, monkeypatch):
     dsn, table = real_pg_tables
     PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
     import psycopg
@@ -155,19 +187,19 @@ def test_lock_held_past_budget_fails_with_typed_error(real_pg_tables, monkeypatc
         conn.execute(f"ALTER TABLE {table} DROP COLUMN evidence_link_type")
     monkeypatch.setenv(pg_store.DDL_LOCK_TIMEOUT_ENV, "0.2")
     monkeypatch.setenv(pg_store.DDL_LOCK_BUDGET_ENV, "1.5")
-    holder = _hold_row_exclusive(dsn, table)
-    started = time.monotonic()
-    try:
-        with pytest.raises(EvidenceBootstrapLockTimeout) as excinfo:
-            PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
-    finally:
-        holder.rollback()
-        holder.close()
-    elapsed = time.monotonic() - started
+    _, state = capture
+    clock, sleeps = _fake_lock_clock(monkeypatch, state)  # the lock is held for the whole budget
+    start = clock[0]
+    with pytest.raises(EvidenceBootstrapLockTimeout) as excinfo:
+        PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
     err = excinfo.value
     assert err.attempts >= 2
     assert err.budget_s == 1.5
-    assert 0.5 <= elapsed < 1.5 + 3  # stops inside the stated budget (plus one attempt), never the old unbounded wait
+    # Stops inside the stated budget (never the old unbounded wait): every simulated lock wait and backoff together
+    # stay within it, and every attempt's lock_timeout was clamped to the 0.2 s configured value.
+    assert clock[0] - start <= 1.5 + 1e-9
+    assert max(state["lock_timeouts_ms"]) <= 200
+    assert len(state["lock_timeouts_ms"]) == err.attempts
     assert "1.5s bootstrap budget" in str(err)
 
 
@@ -207,7 +239,7 @@ def test_expression_drift_is_reported_from_the_catalog_without_ddl(real_pg_table
     assert not any("TEMP TABLE" in s.upper() or s.upper().startswith(("DROP TABLE", "ALTER TABLE")) for s in log)
 
 
-def test_budget_shorter_than_one_lock_timeout_bounds_the_wait(real_pg_tables, monkeypatch):
+def test_budget_shorter_than_one_lock_timeout_bounds_the_wait(real_pg_tables, capture, monkeypatch):
     """Review repro: lock_timeout 0.8 s with a 0.2 s budget used to wait the full 0.8 s."""
     dsn, table = real_pg_tables
     PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
@@ -217,18 +249,17 @@ def test_budget_shorter_than_one_lock_timeout_bounds_the_wait(real_pg_tables, mo
         conn.execute(f"ALTER TABLE {table} DROP COLUMN evidence_link_type")
     monkeypatch.setenv(pg_store.DDL_LOCK_TIMEOUT_ENV, "0.8")
     monkeypatch.setenv(pg_store.DDL_LOCK_BUDGET_ENV, "0.2")
-    holder = _hold_row_exclusive(dsn, table)
-    started = time.monotonic()
-    try:
-        with pytest.raises(EvidenceBootstrapLockTimeout) as excinfo:
-            PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
-    finally:
-        elapsed = time.monotonic() - started
-        holder.rollback()
-        holder.close()
+    _, state = capture
+    clock, sleeps = _fake_lock_clock(monkeypatch, state)
+    start = clock[0]
+    with pytest.raises(EvidenceBootstrapLockTimeout) as excinfo:
+        PostgresSourceEvidenceRepository(dsn=dsn, table=table, bootstrap=True, startup_replay=False)
     assert excinfo.value.attempts == 1
-    assert excinfo.value.waited_s < 0.35
-    assert elapsed < 0.6  # construction overhead + a budget of 0.2 s, never the 0.8 s lock_timeout
+    assert excinfo.value.waited_s == pytest.approx(0.2)
+    # The one attempt's lock_timeout was clamped to the 0.2 s budget, never the 0.8 s lock_timeout, and no backoff slept.
+    assert state["lock_timeouts_ms"] == [200]
+    assert sleeps == []
+    assert clock[0] - start == pytest.approx(0.2)
 
 
 def test_late_attempt_is_clamped_to_the_remaining_budget(real_pg_tables, monkeypatch):

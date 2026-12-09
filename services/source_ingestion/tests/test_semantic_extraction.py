@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import http.server
 import json
+import select
 import threading
 import time
 from typing import Any, Dict
 import uuid
 import pytest
+
+import services.source_ingestion.semantic_extraction_client as client_module
 
 from services.source_ingestion.interaction_intent_classifier import (
     InteractionPrimaryIntent,
@@ -185,6 +188,62 @@ class TestDeterministicBaselineExtractor:
         assert "tw" in res.strategy_seed.market_scope
         assert "ohlcv" in res.strategy_seed.required_data
         assert "strategy_seed.hypothesis" in res.supported_fields
+
+
+class _FakeClock:
+    """Injected monotonic clock + recording sleep for ``semantic_extraction_client.time``.
+
+    Time only moves when the test (or a fake server/provider) advances it, so deadline behaviour is
+    proved by what the client does at a given clock value, never by how long the host took.
+    """
+
+    def __init__(self) -> None:
+        self._now = 1000.0
+        self._lock = threading.Lock()
+        self.sleeps: list[float] = []
+        self.observations = 0  # how many times the code under test read the clock
+
+    def monotonic(self) -> float:
+        with self._lock:
+            self.observations += 1
+            return self._now
+
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            self._now += seconds
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.advance(seconds)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+def _trickle_in_lockstep(handler: Any, clock: _FakeClock, total_bytes: int) -> int:
+    """Write ``total_bytes`` one at a time, each costing 10 ms of injected time.
+
+    The next byte is sent only after the client has read the clock again (or hung up), so how far the
+    trickle gets depends on the client's deadline handling and not on host speed.  The bounded polling
+    loop is only a hang guard.
+    """
+    written = 0
+    for _ in range(total_bytes):
+        seen = clock.observations
+        clock.advance(0.01)
+        try:
+            handler.wfile.write(b" ")
+            handler.wfile.flush()
+        except OSError:
+            break
+        written += 1
+        for _ in range(500):
+            if clock.observations > seen:
+                break
+            readable, _, _ = select.select([handler.connection], [], [], 0.01)
+            if readable:  # the client closed the connection
+                return written
+    return written
 
 
 class TestSemanticExtractionClientBoundedFailures:
@@ -464,21 +523,23 @@ class TestSemanticExtractionClientBoundedFailures:
         assert res.usage is None
         assert res.cost_usd is None
 
-    def test_loopback_http_slow_trickle_wall_clock_timeout(self):
+    def test_loopback_http_slow_trickle_wall_clock_timeout(self, monkeypatch):
+        clock = _FakeClock()
+        monkeypatch.setattr(client_module, "time", clock)
+        trickled: list[int] = []
+
         class SlowTrickleHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))  # an unread request would look like a hang-up
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                for _ in range(20):
-                    time.sleep(0.01)
-                    try:
-                        self.wfile.write(b" ")
-                        self.wfile.flush()
-                    except Exception:
-                        break
-                self.wfile.write(b"{}")
-                self.wfile.flush()
+                trickled.append(_trickle_in_lockstep(self, clock, 20))
+                try:
+                    self.wfile.write(b"{}")
+                    self.wfile.flush()
+                except OSError:
+                    pass
 
             def log_message(self, format, *args):
                 pass
@@ -494,15 +555,15 @@ class TestSemanticExtractionClientBoundedFailures:
             max_deadline_seconds=0.08,
         )
         req = _base_req(timeout_seconds=0.04, max_retries=0)
-        t0 = time.monotonic()
         res = client.extract(req)
-        elapsed = time.monotonic() - t0
         server.shutdown()
 
+        # The trickle would finish at +0.20 on the injected clock; the 0.04 s budget must cut it off
+        # long before the server has written all 20 bytes.
+        assert trickled and trickled[0] < 20, trickled
         assert res.is_abstained is True
         assert res.abstention_reason == AbstentionReason.TIMEOUT.value
         assert res.failure_code == ExtractionFailureCode.TIMEOUT.value
-        assert elapsed < 0.2
 
     def test_always_abstain_client_known_answer_eval_metrics(self, tmp_path):
         from services.source_ingestion.evaluation.run_semantic_extraction_eval import run_evaluation
@@ -532,6 +593,7 @@ class TestSemanticExtractionClientBoundedFailures:
         assert metrics["source_validity_pct"] == 0.0
 
     def test_loopback_http_keepalive_content_length_does_not_stall(self):
+        release_connection = threading.Event()
         payload_data = {
             "status": "completed",
             "output": {
@@ -555,8 +617,8 @@ class TestSemanticExtractionClientBoundedFailures:
                 self.end_headers()
                 self.wfile.write(raw_bytes)
                 self.wfile.flush()
-                # Server keeps connection open and sleeps without closing
-                time.sleep(0.8)
+                # Server keeps the connection open, without closing, until the test releases it
+                release_connection.wait(30)
                 self.close_connection = True
 
             def log_message(self, format, *args):
@@ -568,14 +630,14 @@ class TestSemanticExtractionClientBoundedFailures:
         try:
             client = SemanticExtractionClient(adapter_url=f"http://127.0.0.1:{server.server_port}")
             req = _base_req(timeout_seconds=1.0)
-            t0 = time.monotonic()
             res = client.extract(req)
-            elapsed = time.monotonic() - t0
+            # Event proof: the response was parsed from Content-Length while the server still
+            # holds the keep-alive connection open (it is only released below).
+            assert not release_connection.is_set()
             assert res.status == "abstained"
             assert res.failure_code is None
-            # Must complete well under the 0.8s keep-alive sleep
-            assert elapsed < 0.4
         finally:
+            release_connection.set()
             server.shutdown()
             t.join()
             server.server_close()
@@ -625,7 +687,11 @@ class TestSemanticExtractionClientBoundedFailures:
             t.join()
             server.server_close()
 
-    def test_loopback_http_error_trickle_deadline_timeout(self):
+    def test_loopback_http_error_trickle_deadline_timeout(self, monkeypatch):
+        clock = _FakeClock()
+        monkeypatch.setattr(client_module, "time", clock)
+        trickled: list[int] = []
+
         class TrickleErrorHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
@@ -634,13 +700,7 @@ class TestSemanticExtractionClientBoundedFailures:
                 self.send_response(500)
                 self.send_header("Content-Length", "20")
                 self.end_headers()
-                try:
-                    for _ in range(20):
-                        self.wfile.write(b" ")
-                        self.wfile.flush()
-                        time.sleep(0.01)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                trickled.append(_trickle_in_lockstep(self, clock, 20))
 
             def log_message(self, format, *args):
                 pass
@@ -651,29 +711,30 @@ class TestSemanticExtractionClientBoundedFailures:
         try:
             client = SemanticExtractionClient(adapter_url=f"http://127.0.0.1:{server.server_port}")
             req = _base_req(timeout_seconds=0.05, max_retries=0)
-            t0 = time.monotonic()
             res = client.extract(req)
-            elapsed = time.monotonic() - t0
             assert res.is_abstained is True
+            # The error body would finish at +0.20 on the injected clock; the 0.05 s budget cuts it off
+            # before the server has written all 20 bytes.
             assert res.failure_code == ExtractionFailureCode.TIMEOUT.value
-            # Must timeout near 0.05s rather than taking >= 0.20s
-            assert elapsed < 0.15
         finally:
             server.shutdown()
             t.join()
-            server.server_close()
+            server.server_close()  # joins the handler thread, so ``trickled`` is complete
+        assert trickled and trickled[0] < 20, trickled
 
-    def test_provider_remaining_timeout_and_deadline_enforcement(self):
+    def test_provider_remaining_timeout_and_deadline_enforcement(self, monkeypatch):
+        clock = _FakeClock()
+        monkeypatch.setattr(client_module, "time", clock)
         passed_timeouts = []
 
         class MockProvider:
             def _gateway_call(self, *args, **kw):
-                time.sleep(0.06)
+                clock.sleep(0.06)
                 return {"valid": True, "config": {"agents": {"list": [{"id": "main", "tools": {"deny": ["*"]}}]}}}
 
             def invoke_structured(self, *args, **kw):
                 passed_timeouts.append(kw.get("timeout_seconds"))
-                time.sleep(0.06)
+                clock.sleep(0.06)
                 return type("R", (), {
                     "to_dict": lambda _: {
                         "status": "completed",
@@ -690,9 +751,7 @@ class TestSemanticExtractionClientBoundedFailures:
         provider = MockProvider()
         client = SemanticExtractionClient(provider=provider)
         req = _base_req(timeout_seconds=0.1, max_retries=0)
-        t0 = time.monotonic()
         res = client.extract(req)
-        elapsed = time.monotonic() - t0
 
         # invoke_structured must have received remaining budget (~0.04s), not the original 0.1s
         assert len(passed_timeouts) == 1
@@ -700,7 +759,8 @@ class TestSemanticExtractionClientBoundedFailures:
         # Since policy (0.06s) + invoke (0.06s) = 0.12s > 0.1s budget, result must be timeout
         assert res.is_abstained is True
         assert res.failure_code == ExtractionFailureCode.TIMEOUT.value
-        assert elapsed < 0.25
+        # Both provider calls ran on the injected clock: policy (0.06) then invoke (0.06).
+        assert clock.sleeps == [0.06, 0.06]
 
     def test_strict_support_validation_rejects_non_canonical_and_invalid_spans(self):
         client = SemanticExtractionClient(
