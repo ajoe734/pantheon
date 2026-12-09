@@ -1,7 +1,7 @@
 {
  "task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209",
  "host": "same host, same session; docker postgres:16-alpine for the trade_journey fixtures",
- "summary": "Every pending, non-allowed baseline entry whose file is in the task artifact list is rewritten and removed from other.json. Two entries remain because their files are outside the artifact list (artifact-contract gap, see residual_findings). scripts/check_test_wall_clock.py check passes.",
+ "summary": "Every pending, non-allowed baseline entry for this task is rewritten and removed from other.json, including the two research files added later. The allowed entries stay. scripts/check_test_wall_clock.py check passes.",
  "replacements": {
   "services/trade_journey/test_projection_store.py": "blocked connectors wait on an Event the test sets afterwards (no real sleep); the caller's TimeoutError is shown while the Event is still unset; the unreachable-host test records connect_timeout through a connector instead of dialling 192.0.2.1; DB timeouts are proven by QueryCanceled / LockNotAvailable with the lock still held (no elapsed bound)",
   "services/trade_journey/tests/test_projection_bootstrap_no_index_churn.py": "the bootstrap's own lock_timeout=1 raises LockNotAvailable if a blocking lock were taken; the elapsed bound was redundant",
@@ -18,7 +18,9 @@
   "services/runtime-manager/test_runtime_manager.py": "timing bound replaced by a structural check: no I/O or sleep on dispatch, calls per dispatch <= 150 (about 100 today) and flat while the audit log grows to FAST_PATH_BENCHMARK_ITERATIONS",
   "services/control-plane/cron/test_exact_run_wait.py": "child sleeps 60 s; only the forwarded subprocess timeout can end it; asserts the timeout kwarg is forwarded",
   "services/control-plane/persona/tests/test_pool_artifact_lister_real_registry.py": "elapsed bound dropped; the registry call count == 3 independent of catalogue size remains",
-  "services/research/tests/test_template_demand_search.py": "reconcile must return while the persona owner is still held and before the owner's 90 s guard expires (guard_expired list)"
+  "services/research/tests/test_template_demand_search.py": "reconcile must return while the persona owner is still held and before the owner's 90 s guard expires (guard_expired list)",
+  "services/research/tests/test_research_single_owner_routes.py": "wait_until helper: pytest.fail after the loop instead of assert on time.monotonic()",
+  "services/research/tests/test_retrain_executor_real_auth.py": "_settle helper: pytest.fail after the loop instead of assert on time.monotonic()"
  },
  "injections_not_committed": [
   {
@@ -110,6 +112,16 @@
    "file": "services/research/tests/test_template_demand_search.py",
    "injection": "research/main.py: caller joins the retrain executor thread",
    "result": "guard_expired assertion failed; pass after revert"
+  },
+  {
+   "file": "services/research/tests/test_retrain_executor_real_auth.py",
+   "injection": "research/main.py: _retrain_active_runs.discard removed so the executor never reports exit",
+   "result": "_settle failed with 'executor thread never exited'; pass after revert (22 passed, vectorbt 1.2.2 installed in the venv)"
+  },
+  {
+   "file": "services/research/tests/test_research_single_owner_routes.py",
+   "injection": "stage completion never recorded (completion_order.append dropped in the test's stage double, simulating a stage that never finishes)",
+   "result": "wait_until failed with 'condition not reached'; pass after revert"
   }
  ],
  "before_after_seconds_pytest_junit_sum_per_file": {
@@ -147,7 +159,17 @@
    "run 3 exit=0 204s",
    "run 4 exit=0 216s",
    "run 5 exit=0 224s"
-  ]
+  ],
+  "research_followup": {
+   "command": "nproc busy loops; per run: test_retrain_executor_real_auth.py -k 'startup or settle or repair' then test_research_single_owner_routes.py -k fan_in_progression",
+   "results": [
+    "run 1 exit=0/0 58s",
+    "run 2 exit=0/0 62s",
+    "run 3 exit=0/0 65s",
+    "run 4 exit=0/0 63s",
+    "run 5 exit=0/0 64s"
+   ]
+  }
  },
  "polling_and_ordering_waits_left_for_next_stage": {
   "note": "real sleeps and polling deadlines that are not assertions on elapsed time were left unchanged",
@@ -168,10 +190,6 @@
   "total_sleep_calls": 35
  },
  "residual_findings": [
-  {
-   "item": "services/research/tests/test_research_single_owner_routes.py test_research_dag_fan_in_progression.wait_until (1) and services/research/tests/test_retrain_executor_real_auth.py _settle (1)",
-   "reason": "other.json names these files with this sweep_task but they are not in the task artifact list; the brief says to ask the coordinator to add them instead of editing. Both are `assert time.monotonic() < deadline` in a poll loop; the fix is pytest.fail after the loop. The two entries stay in other.json and the area file is therefore not deleted."
-  },
   {
    "item": "tests/deployment/test_production_release.py and test_staging_release.py",
    "reason": "listed as scoped, but they hold no entry in any baseline and the check flags nothing there; RPO/RTO values are env inputs to shell scripts, not measured durations. Unchanged."
