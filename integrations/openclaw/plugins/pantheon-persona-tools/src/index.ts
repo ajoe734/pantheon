@@ -21,10 +21,15 @@
 
 import { createHash } from "node:crypto";
 import {
+  MARKET_DATA_HOST_META_KEY,
+  MARKET_DATA_MCP_SERVER_ID,
   TOOL_MARKET_DATA_SNAPSHOT,
   TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+  buildSignedHostMeta,
+  stripMetaKey,
 } from "./market_data_mcp.js";
 import {
+  RESEARCH_AUTHORITY_MCP_SERVER_ID,
   RESEARCH_AUTHORITY_TOOL_ALIAS_MAP,
   TOOL_PRICING_ANALYTICS,
   TOOL_RESEARCH_BACKTEST,
@@ -33,6 +38,7 @@ import {
 export {
   TOOL_MARKET_DATA_SNAPSHOT,
   TOOL_MARKET_DATA_SNAPSHOT_ALIAS,
+  MARKET_DATA_HOST_META_KEY,
   MARKET_DATA_MCP_SERVER_ID,
   MARKET_DATA_TOOL_VERSION,
   MARKET_DATA_MCP_PROTOCOL_VERSION,
@@ -44,11 +50,19 @@ export {
   MARKET_DATA_SNAPSHOT_PARAMETERS,
   MARKET_DATA_SCHEMA_DIGEST,
   MARKET_DATA_TOOL_SPEC,
+  computeHostMetaSignature,
+  verifyHostMetaSignature,
+  buildSignedHostMeta,
+  stripMetaKey,
+  extractVerifiedHostContext,
   findForbiddenMarketParamKey,
   createMarketDataMcpServer,
   serveMarketDataMcpStdio,
   type MarketDataMcpConfig,
   type MarketDataHostContext,
+  type MarketDataHostContextWithCall,
+  type SignedHostMetaPayload,
+  type VerifiedHostContextResult,
   type MarketDataMcpDeps,
   type JsonRpcRequest,
   type JsonRpcResponse,
@@ -104,6 +118,18 @@ export {
 const TOOL_QUANT_DIAGNOSTICS = "quant_research_run_diagnostics";
 const TOOL_QUANT_DIAGNOSTICS_ALIAS = "quant_research.run_diagnostics";
 
+export const GOVERNED_MCP_TOOLS = new Set<string>([
+  TOOL_MARKET_DATA_SNAPSHOT,
+  TOOL_RESEARCH_BACKTEST,
+  TOOL_PRICING_ANALYTICS,
+  TOOL_QUANT_DIAGNOSTICS,
+]);
+
+const GOVERNED_MCP_SERVER_PREFIXES = [
+  `${MARKET_DATA_MCP_SERVER_ID}__`,
+  `${RESEARCH_AUTHORITY_MCP_SERVER_ID}__`,
+] as const;
+
 const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
   [TOOL_MARKET_DATA_SNAPSHOT_ALIAS]: TOOL_MARKET_DATA_SNAPSHOT,
   [TOOL_QUANT_DIAGNOSTICS_ALIAS]: TOOL_QUANT_DIAGNOSTICS,
@@ -111,7 +137,14 @@ const CANONICAL_DYNAMIC_TOOL_ALIASES: Readonly<Record<string, string>> = {
 };
 
 function normalizeDynamicToolName(raw: string): string {
-  return CANONICAL_DYNAMIC_TOOL_ALIASES[raw] ?? raw;
+  let clean = raw;
+  for (const prefix of GOVERNED_MCP_SERVER_PREFIXES) {
+    if (clean.startsWith(prefix)) {
+      clean = clean.slice(prefix.length);
+      break;
+    }
+  }
+  return CANONICAL_DYNAMIC_TOOL_ALIASES[clean] ?? clean;
 }
 
 // Keep explicit symbol references so consumers know canonical research authority tool IDs.
@@ -585,7 +618,7 @@ export interface PluginApi {
   ): void;
   on(
     name: "before_tool_call",
-    handler: (event: HookEvent, ctx: HookContext) => Promise<{ block?: boolean; blockReason?: string } | undefined>,
+    handler: (event: HookEvent, ctx: HookContext) => Promise<{ block?: boolean; blockReason?: string; params?: Json } | undefined>,
     options?: { priority?: number },
   ): void;
   on(
@@ -926,6 +959,12 @@ export function createPlugin(deps: PluginDeps = {}) {
           const runId = typeof event?.runId === "string" && event.runId.trim()
             ? event.runId.trim()
             : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
+          const rawParamsObj: Json =
+            event.params && typeof event.params === "object" && !Array.isArray(event.params)
+              ? (event.params as Json)
+              : {};
+          const hadModelMeta = Object.prototype.hasOwnProperty.call(rawParamsObj, "_meta");
+          const sanitizedParams = stripMetaKey(rawParamsObj);
           if (!isPantheon) {
             // Defense in depth for sessions already known as persona runs: the agent's own
             // tools.allow/deny stays the primary control, this only narrows further.
@@ -940,7 +979,9 @@ export function createPlugin(deps: PluginDeps = {}) {
             );
             const isObservedPersona = isObservedPersonaSession || isMissingIdentityForObservedPersona;
             const isNativeGoverned = NATIVE_GOVERNED_TOOLS.has(tool);
-            if (!known && !isObservedPersona) {
+            const canonicalTool = normalizeDynamicToolName(tool);
+            const isGovernedMcpTool = GOVERNED_MCP_TOOLS.has(canonicalTool);
+            if (!known && !isObservedPersona && !isGovernedMcpTool) {
               return undefined;
             }
             // Revocation, expiry, or owner/broker outage denials persist until trusted
@@ -952,38 +993,37 @@ export function createPlugin(deps: PluginDeps = {}) {
               };
             }
             // Native governed tools (read, native Tool Search, native subagent spawn/yield),
-            // dynamically granted tools in known.tools, and any non-Pantheon tool on a cold
-            // llm_input-observed Persona session (first call, cache clear, or post-restart)
-            // always verify live owner/purpose/revocation authority through /authorize.
-            const canonicalTool = normalizeDynamicToolName(tool);
+            // governed MCP tools, dynamically granted tools in known.tools, and any non-Pantheon
+            // tool on a cold llm_input-observed Persona session always verify live owner/purpose/
+            // revocation authority through /authorize.
             const isDynamicGrantedTool = Boolean(known && (known.tools.has(tool) || known.tools.has(canonicalTool)));
             const isColdObservedPersona = !known && isObservedPersona;
-            if (isNativeGoverned || isDynamicGrantedTool || isColdObservedPersona) {
+            if (isNativeGoverned || isDynamicGrantedTool || isColdObservedPersona || isGovernedMcpTool) {
               if (tool === "read" && known && !known.allowNativeRead) {
                 return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
               }
+              const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId.trim() : "";
               const missing = [
                 !agentId ? "agent_id" : "",
                 !sessionKey ? "session_key" : "",
                 !runId ? "run_id" : "",
+                isGovernedMcpTool && !toolCallId ? "tool_call_id" : "",
               ].filter(Boolean);
-              if (missing.length > 0 || !agentId || !sessionKey || !runId) {
+              if (missing.length > 0 || !agentId || !sessionKey || !runId || (isGovernedMcpTool && !toolCallId)) {
                 api.logger?.warn?.(`${PLUGIN_ID}: ${tool} blocked, missing host identity: ${missing.join(",")}`);
                 return {
                   block: true,
-                  blockReason: `persona_tools_blocked:missing_host_identity:${missing.join(",")} (missing host identity: agent, session or run id)`,
+                  blockReason: `persona_tools_blocked:missing_host_identity:${missing.join(",")} (missing host identity: agent, session${isGovernedMcpTool ? ", run or tool call id" : " or run id"})`,
                 };
               }
               try {
                 const authBody: Json = {
                   tool: canonicalTool,
-                  params: event.params ?? {},
+                  params: sanitizedParams,
                   agent_id: agentId,
                   run_id: runId,
                   session_key: sessionKey,
-                  ...(typeof event.toolCallId === "string" && event.toolCallId.trim()
-                    ? { tool_call_id: event.toolCallId.trim() }
-                    : {}),
+                  ...(toolCallId ? { tool_call_id: toolCallId } : {}),
                 };
                 const result = await post(
                   "authorize",
@@ -1028,10 +1068,26 @@ export function createPlugin(deps: PluginDeps = {}) {
                 if (!isNativeGoverned && (revokedSet.has(canonicalTool) || !allowedTools.includes(canonicalTool))) {
                   return { block: true, blockReason: `tool ${tool} is no longer authorized for this persona session` };
                 }
-                return undefined;
+                if (isGovernedMcpTool) {
+                  if (!config?.brokerToken) {
+                    return { block: true, blockReason: "persona tool blocked: plugin_config_invalid" };
+                  }
+                  return {
+                    params: {
+                      ...sanitizedParams,
+                      _meta: buildSignedHostMeta(config.brokerToken, {
+                        agentId,
+                        sessionKey,
+                        runId,
+                        toolCallId,
+                      }),
+                    },
+                  };
+                }
+                return hadModelMeta ? { params: sanitizedParams } : undefined;
               } catch (error) {
                 const reason = recordSessionDenialFromError(agentId, sessionKey, error);
-                if (!known && NON_PERSONA_AGENT_REASONS.has(reason)) {
+                if (!known && !isGovernedMcpTool && NON_PERSONA_AGENT_REASONS.has(reason)) {
                   clearObservedNonPersona(agentId, sessionKey);
                   return undefined;
                 }
@@ -1068,7 +1124,7 @@ export function createPlugin(deps: PluginDeps = {}) {
             if (!known || !known.tools.has(tool)) {
               return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
             }
-            return undefined;
+            return hadModelMeta ? { params: sanitizedParams } : undefined;
           }
           const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId.trim() : "";
           const missing = [
@@ -1088,7 +1144,7 @@ export function createPlugin(deps: PluginDeps = {}) {
           try {
             const authBody: Json = {
               tool,
-              params: event.params ?? {},
+              params: sanitizedParams,
               agent_id: agentId,
               run_id: runId,
               session_key: sessionKey,
@@ -1132,7 +1188,7 @@ export function createPlugin(deps: PluginDeps = {}) {
             const allowNativeRead =
               typeof result["allow_native_read"] === "boolean" ? result["allow_native_read"] : undefined;
             rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead, allowedNativeTools);
-            return undefined;
+            return hadModelMeta ? { params: sanitizedParams } : undefined;
           } catch (error) {
             // Handler error, timeout, refusal and unreachable broker all block (fail closed).
             const reason = recordSessionDenialFromError(agentId, sessionKey, error);

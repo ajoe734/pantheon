@@ -27,6 +27,10 @@ import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import {
+  extractVerifiedHostContext,
+  stripMetaKey,
+} from "./market_data_mcp.js";
 
 export const RESEARCH_AUTHORITY_MCP_SERVER_ID = "pantheon-research-authority-mcp";
 export const RESEARCH_AUTHORITY_MCP_SERVER_VERSION = "1.0.0";
@@ -475,28 +479,12 @@ export interface ResearchAuthorityMcpDeps {
   fetchImpl?: ResearchAuthorityFetchLike;
 }
 
-/** Per-request host binding key inside JSON-RPC ``params._meta`` (set by the host hook, never by the model). */
+/** Per-request host binding key inside JSON-RPC ``params._meta`` or HMAC-signed ``arguments._meta`` (set by the host hook, never by the model). */
 export const RESEARCH_AUTHORITY_HOST_META_KEY = "pantheon.dev/host";
 
 export interface ResearchAuthorityHostContextWithCall extends ResearchAuthorityHostContext {
   /** The tool_call_id the host's before_tool_call hook already authorized at the broker. */
   toolCallId: string;
-}
-
-function hostContextFromRequestMeta(params: Json): ResearchAuthorityHostContextWithCall {
-  const meta = params["_meta"];
-  const host =
-    meta && typeof meta === "object" && !Array.isArray(meta)
-      ? ((meta as Json)[RESEARCH_AUTHORITY_HOST_META_KEY] as unknown)
-      : undefined;
-  const h = host && typeof host === "object" && !Array.isArray(host) ? (host as Json) : {};
-  const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
-  return {
-    agentId: text(h["agentId"]),
-    sessionKey: text(h["sessionKey"]),
-    runId: text(h["runId"]),
-    toolCallId: text(h["toolCallId"]),
-  };
 }
 
 export interface ResearchAuthorityJsonRpcRequest {
@@ -842,7 +830,8 @@ export function createResearchAuthorityMcpServer(
         };
       }
       const args = rawArgs as Json;
-      const forbidden = findForbiddenResearchParamKey(args);
+      const cleanArgs = stripMetaKey(args);
+      const forbidden = findForbiddenResearchParamKey(cleanArgs);
       if (forbidden) {
         return {
           jsonrpc: "2.0",
@@ -856,8 +845,8 @@ export function createResearchAuthorityMcpServer(
         };
       }
       // Reject deferred or stub worker argument values before hitting the broker.
-      if (typeof args["worker"] === "string" && args["worker"].trim()) {
-        const w = args["worker"].trim().toLowerCase();
+      if (typeof cleanArgs["worker"] === "string" && cleanArgs["worker"].trim()) {
+        const w = cleanArgs["worker"].trim().toLowerCase();
         if (STUB_RESEARCH_WORKERS.has(w)) {
           return {
             jsonrpc: "2.0",
@@ -900,22 +889,22 @@ export function createResearchAuthorityMcpServer(
           }),
         };
       }
-      // Identity is per turn: the host hook binds it into this request's _meta. A server-start identity
-      // would let one long-lived MCP process act for whichever session it was launched with.
-      const { agentId, sessionKey, runId, toolCallId } = hostContextFromRequestMeta(params);
-      if (!agentId || !sessionKey || !runId || !toolCallId) {
+      // Identity is per turn: the host hook binds it into params._meta or HMAC-signed arguments._meta.
+      // A server-start identity would let one long-lived MCP process act for whichever session it was launched with.
+      const hostBinding = extractVerifiedHostContext(params, args, brokerToken);
+      if (!hostBinding.ok) {
         return {
           jsonrpc: "2.0",
           id,
           result: makeToolErrorResult({
             error: "refused",
             status_code: 403,
-            reason: "missing_host_identity",
-            message:
-              "host-authenticated per-turn identity (agentId, sessionKey, runId, authorized toolCallId) is required in params._meta",
+            reason: hostBinding.reason,
+            message: hostBinding.message,
           }),
         };
       }
+      const { agentId, sessionKey, toolCallId } = hostBinding.context;
 
       const expectedDigest =
         canonicalName === TOOL_RESEARCH_BACKTEST ? RESEARCH_BACKTEST_SCHEMA_DIGEST : PRICING_ANALYTICS_SCHEMA_DIGEST;
@@ -929,7 +918,7 @@ export function createResearchAuthorityMcpServer(
           "call",
           {
             tool: canonicalName,
-            params: args,
+            params: cleanArgs,
             agent_id: agentId,
             session_key: sessionKey,
             tool_call_id: toolCallId,
