@@ -1,0 +1,860 @@
+#!/usr/bin/env python3
+"""Executable hosted proof runner for Agora Visualization v2.3 (R2).
+
+Task: AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209.
+
+Runs live, non-production checks against the served FE/BFF pair and writes a redacted
+``evidence.json`` in the ``pantheon.agora.viz-v22-hosted-evidence.v1`` schema that
+``scripts/verify_agora_viz_v22_hosted_acceptance.py`` validates (imported, never modified).
+
+Fail-closed contract
+--------------------
+* A boolean is ``true`` in the evidence only when a probe observed it on the live system.
+* A probe that raised, returned the wrong status/shape, or could not run is a failure.
+* A key with no probe bound to it is *unproven* and is written as ``false``.
+* An area is ``passed`` only if every required key is proven; otherwise ``failed``.
+* Exit code is 0 only when the verifier accepts the generated evidence; otherwise 1.
+* Static, human-reviewed inputs (merged PRs, retirement ledger) come only from
+  ``--static-evidence``; when absent they are omitted and the verifier fails them.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify_agora_viz_v22_hosted_acceptance as verifier  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TASK_ID = "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209"
+DEFAULT_OUTPUT = REPO_ROOT / "docs" / "deployment" / "evidence" / TASK_ID / "evidence.json"
+LIB = "/bff/agora/library"
+PROOF_PREFIX = "v23-proof"
+SHA40 = verifier.SHA40
+SECRET_KEYS = re.compile(r"(secret|token|authorization|password|cookie|private_key)", re.I)
+SSH_SCRIPT = REPO_ROOT / "scripts" / "dev_vm_ssh.sh"
+
+# (status, headers, parsed-json-or-None)
+Reply = "tuple[int, Mapping[str, str], Any]"
+Transport = Callable[[str, str, Mapping[str, str], "Any | None"], "tuple[int, Mapping[str, str], Any]"]
+ShellRunner = Callable[[str], "tuple[int, str]"]
+BrowserCheck = Callable[[str], "list[str]"]
+
+
+class ProofError(Exception):
+    """A probe observed a contradiction (or could not observe at all): always a failure."""
+
+
+# --------------------------------------------------------------------------- required evidence shape
+
+def _journeys(*numbers: int) -> tuple[str, ...]:
+    return tuple(f"journey_{n}" for n in numbers)
+
+
+# area -> ((field, keys), ...) — mirrors verifier.check_areas exactly.
+REQUIRED: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    area: (("checks", ("complete",)),) for area in verifier.AREAS
+}
+REQUIRED.update({
+    "plugin_runtime": (("d1_trace", verifier.PLUGIN_TRACE),
+                       ("cases", ("lifecycle", "data", "cleanup", "private_access", "pinned_artifacts"))),
+    "library_experience": (("assets", verifier.LIBRARY_ASSET_KINDS), ("journeys", _journeys(1, 2, 3, 4, 5)),
+                           ("flows", ("personal_collection", "search", "save_reuse", "share_publish", "install",
+                                      "export_import", "recipient_binding"))),
+    "version_lifecycle": (("journeys", _journeys(6, 7)),
+                          ("flows", ("immutable_pins", "no_silent_upgrade", "upgrade_preview_apply", "rollback",
+                                     "deprecation", "access_withdrawal", "revocation"))),
+    "workspace_lifecycle": (("flows", ("library_template_same_path", "no_unsolicited_mutation")),),
+    "product_boundaries": (("negative_controls", (
+        "no_refresh_via_openclaw_mcp", "no_source_access_escalation", "no_internal_identity_leak_ui",
+        "no_internal_identity_leak_errors", "no_internal_identity_leak_plugins",
+        "no_internal_identity_leak_shared_recipes")), ("journeys", _journeys(2, 3, 8))),
+    "canonical_contracts": (("checks", ("checksum_agreement_fe_bff_openclaw", "old_recipe_compat",
+                                        "unsupported_version_explicit")),),
+    "data_and_calculation": (("checks", ("source_query_identity_fe_be_cache", "per_bar_pit", "null_vs_zero",
+                                         "factor_parity_versioned", "cold_request_bounds")),),
+    "vega_lite": (("checks", ("adapter", "composition_selection_widgets", "csp_allowlist", "resize_cleanup",
+                              "measured_budget")),),
+    "resource_operation": (("checks", ("normalized_sql_index_counts", "indexed_plans", "concurrent_tenants",
+                                       "migration_backfill", "cleanup_quota", "factor_cpu_queue_bounds",
+                                       "per_route_renderer_build_costs")), ("journeys", _journeys(9, 10))),
+})
+
+
+def all_keys() -> list[str]:
+    return [f"{area}.{fld}.{key}" for area, blocks in REQUIRED.items() for fld, keys in blocks for key in keys]
+
+
+@dataclass
+class Outcome:
+    passed: bool
+    detail: str
+
+
+@dataclass
+class Ledger:
+    """key -> list of outcomes.  A key is proven only if it has >=1 outcome and all passed."""
+
+    outcomes: dict[str, list[Outcome]] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+    def record(self, keys: Sequence[str], passed: bool, detail: str) -> None:
+        for key in keys:
+            self.outcomes.setdefault(key, []).append(Outcome(bool(passed), detail))
+
+    def proven(self, key: str) -> bool:
+        items = self.outcomes.get(key, [])
+        return bool(items) and all(o.passed for o in items)
+
+    def refs(self, key: str) -> list[str]:
+        return [o.detail for o in self.outcomes.get(key, [])]
+
+
+# --------------------------------------------------------------------------- redaction
+
+def redact(value: Any, secrets: Sequence[str] = ()) -> Any:
+    if isinstance(value, Mapping):
+        return {k: ("[REDACTED]" if SECRET_KEYS.search(str(k)) else redact(v, secrets)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v, secrets) for v in value]
+    if isinstance(value, str):
+        out = value
+        for secret in secrets:
+            if secret and len(secret) >= 6:
+                out = out.replace(secret, "[REDACTED]")
+        return re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer [REDACTED]", out)
+    return value
+
+
+# --------------------------------------------------------------------------- transport
+
+def default_transport(method: str, url: str, headers: Mapping[str, str], body: Any | None,
+                      timeout: float = 30.0) -> "tuple[int, Mapping[str, str], Any]":
+    if not url.startswith("https://"):
+        raise ProofError(f"refusing non-https URL {url.split('?')[0]}")
+    data = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+    hdrs = {"Accept": "application/json", "Cache-Control": "no-store", **headers}
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - https enforced above
+            status, raw, rh = int(response.status), response.read(4 * 1024 * 1024), dict(response.headers.items())
+    except urllib.error.HTTPError as exc:
+        status, raw, rh = int(exc.code), exc.read(256 * 1024), dict(exc.headers.items()) if exc.headers else {}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise ProofError(f"{method} {url.split('?')[0]} failed: {exc}") from exc
+    try:
+        parsed = json.loads(raw.decode("utf-8")) if raw else None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed = None
+    return status, {k.lower(): v for k, v in rh.items()}, parsed
+
+
+def find(obj: Any, key: str) -> Any:
+    """First value for ``key`` anywhere in a nested JSON value (response envelopes vary by route)."""
+    if isinstance(obj, Mapping):
+        if key in obj and obj[key] not in (None, ""):
+            return obj[key]
+        for value in obj.values():
+            hit = find(value, key)
+            if hit is not None:
+                return hit
+    elif isinstance(obj, list):
+        for value in obj:
+            hit = find(value, key)
+            if hit is not None:
+                return hit
+    return None
+
+
+def dig(obj: Any, path: str) -> Any:
+    cur = obj
+    for part in path.split("."):
+        if isinstance(cur, list) and part.isdigit():
+            cur = cur[int(part)] if int(part) < len(cur) else None
+        elif isinstance(cur, Mapping):
+            cur = cur.get(part)
+        else:
+            return None
+    return cur
+
+
+@dataclass
+class Actor:
+    name: str
+    token: str
+    tenant: str
+
+
+class Client:
+    def __init__(self, bff: str, transport: Transport, requests_log: list[str] | None = None):
+        self.bff = bff.rstrip("/")
+        self.transport = transport
+        self.log = requests_log if requests_log is not None else []
+
+    def call(self, actor: Actor | None, method: str, path: str, body: Any | None = None, *,
+             headers: Mapping[str, str] | None = None, tenant: str | None = None) -> "tuple[int, Mapping[str, str], Any]":
+        hdrs: dict[str, str] = {}
+        if actor is not None:
+            hdrs["Authorization"] = f"Bearer {actor.token}"
+            hdrs["X-Tenant-Id"] = tenant or actor.tenant
+        hdrs.update(headers or {})
+        reply = self.transport(method, f"{self.bff}{path}", hdrs, body)
+        self.log.append(f"{method} {path.split('?')[0]} -> {reply[0]}")
+        return reply
+
+    def write(self, actor: Actor, method: str, path: str, body: Any | None = None, *, etag: str | None = None,
+              key: str | None = None, tenant: str | None = None) -> "tuple[int, Mapping[str, str], Any]":
+        hdrs = {"Idempotency-Key": key or f"{PROOF_PREFIX}-{uuid.uuid4().hex}"}
+        if etag:
+            hdrs["If-Match"] = etag
+        return self.call(actor, method, path, body, headers=hdrs, tenant=tenant)
+
+
+def expect(reply: "tuple[int, Mapping[str, str], Any]", allowed: Sequence[int], label: str) -> Any:
+    if reply[0] not in allowed:
+        err = json.dumps(redact(reply[2]), sort_keys=True)[:240] if reply[2] is not None else ""
+        raise ProofError(f"{label}: HTTP {reply[0]} (expected {list(allowed)}) {err}".strip())
+    return reply[2]
+
+
+def denied(reply: "tuple[int, Mapping[str, str], Any]") -> bool:
+    return reply[0] in (403, 404)
+
+
+# --------------------------------------------------------------------------- run context
+
+@dataclass
+class Context:
+    bff: str
+    fe: str
+    expected_bff_sha: str
+    expected_fe_sha: str
+    tenant_id: str
+    foreign_tenant_id: str
+    client: Client
+    operator: Actor | None = None
+    peer: Actor | None = None
+    viewer: Actor | None = None
+    fixtures: Mapping[str, Any] = field(default_factory=dict)
+    created_assets: list[str] = field(default_factory=list)
+    created_releases: list[tuple[str, str]] = field(default_factory=list)  # (owner key, release id)
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+    shell: ShellRunner | None = None
+    browser: BrowserCheck | None = None
+
+
+def login(ctx: Context, name: str, client_id: str, secret: str) -> Actor:
+    reply = ctx.client.call(None, "POST", "/bff/auth/dev-login", {
+        "grant_type": "client_credentials", "client_id": client_id, "client_secret": secret})
+    token = str(dig(expect(reply, (200,), f"{name} dev-login") or {}, "access_token") or "")
+    if not token:
+        raise ProofError(f"{name} dev-login returned no access_token")
+    actor = Actor(name, token, ctx.tenant_id)
+    me = expect(ctx.client.call(actor, "GET", "/bff/agora/me"), (200,), f"{name} /me")
+    data = dig(me, "data") or {}
+    subject = str(data.get("user_id") or data.get("operator_id") or "")
+    if not subject or data.get("tenant_id") != ctx.tenant_id:
+        raise ProofError(f"{name} identity did not resolve tenant {ctx.tenant_id}")
+    actor.subject = subject  # type: ignore[attr-defined]
+    return actor
+
+
+# --------------------------------------------------------------------------- live checks
+
+def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
+    problems: list[str] = []
+    manifest = fetch(f"{ctx.fe}/deployment.json")
+    version = fetch(f"{ctx.bff}/bff/version")
+    observed = verifier.observe_deployment(ctx.fe, ctx.bff, fetch, manifest=manifest, version=version)
+    for label, got, want in (("FE", observed["frontend_sha"], ctx.expected_fe_sha),
+                             ("BFF /deployment.json", observed["backend_sha"], ctx.expected_bff_sha),
+                             ("BFF /bff/version", observed["bff_version_sha"], ctx.expected_bff_sha)):
+        if got != want:
+            problems.append(f"{label} SHA {got!r} != expected {want!r}")
+    if not str(observed.get("registry_release") or "").strip():
+        problems.append("no registry release published by FE manifest or /bff/version")
+    plugins = manifest.get("pluginArtifacts") or version.get("plugin_artifacts") or []
+    observed["plugin_artifacts"] = [
+        {"plugin_id": p.get("plugin_id") or p.get("pluginId"),
+         "digest_sha256": p.get("digest_sha256") or p.get("digestSha256")}
+        for p in plugins if isinstance(p, Mapping)]
+    if not observed["plugin_artifacts"]:
+        problems.append("no plugin artifact identities published (pluginArtifacts / plugin_artifacts)")
+    return observed, problems
+
+
+def check_library(ctx: Context, ledger: Ledger) -> None:
+    """Library §11 journeys 1-10 against the live BFF.  Each step either observes or raises."""
+    fx, op, peer, viewer, c = ctx.fixtures, ctx.operator, ctx.peer, ctx.viewer, ctx.client
+    if not (op and peer and viewer):
+        raise ProofError("operator/peer/viewer sessions not established")
+    title = f"{PROOF_PREFIX}-{ctx.run_id}"
+
+    def create(kind: str, payload: Mapping[str, Any], name: str) -> tuple[str, str]:
+        reply = c.write(op, "POST", f"{LIB}/assets", {"assetKind": kind, "title": f"{title}-{name}", "payload": payload})
+        body = expect(reply, (201,), f"create {kind}")
+        asset_id = str(find(body, "assetId") or "")
+        if not asset_id:
+            raise ProofError(f"create {kind}: no assetId in response")
+        ctx.created_assets.append(asset_id)
+        return asset_id, str(reply[1].get("etag") or "")
+
+    def publish(asset_id: str, etag: str, visibility: str = "tenant_published", **extra: Any) -> str:
+        pre = expect(c.call(op, "POST", f"{LIB}/assets/{asset_id}/publish-preview", {"targetVisibility": visibility}),
+                     (200,), "publish-preview")
+        data = pre.get("data", pre)
+        body = {"targetVisibility": visibility, "confirmationToken": data.get("confirmationToken"),
+                "previewDigest": data.get("previewDigest"), **extra}
+        reply = c.write(op, "POST", f"{LIB}/assets/{asset_id}/releases", body, etag=etag)
+        release_id = str(find(expect(reply, (201,), "publish release"), "releaseId") or "")
+        if not release_id:
+            raise ProofError("publish: no releaseId")
+        ctx.created_releases.append(("operator", release_id))
+        return release_id
+
+    def current_etag(actor: Actor, asset_id: str) -> str:
+        return str(c.call(actor, "GET", f"{LIB}/assets/{asset_id}")[1].get("etag") or "")
+
+    def step(keys: Sequence[str], label: str, fn: Callable[[], str]) -> None:
+        try:
+            ledger.record(keys, True, f"{label}: {fn()}")
+        except (ProofError, KeyError, TypeError, ValueError) as exc:
+            ledger.record(keys, False, f"{label} FAILED: {exc}")
+
+    widget, template = fx.get("widget_payload"), fx.get("template_payload")
+    wsid = fx.get("workspace_ids") or {}
+    state: dict[str, Any] = {}
+
+    # ---- journey 1: save widget + template, collect, search, reuse
+    def j1() -> str:
+        if not isinstance(widget, Mapping) or not isinstance(template, Mapping):
+            raise ProofError("fixtures.widget_payload / template_payload missing (cannot author proof assets)")
+        state["w"], state["w_etag"] = create("widget", widget, "widget")
+        state["t"], state["t_etag"] = create("workspace_template", template, "template")
+        expect(c.write(op, "POST", f"{LIB}/collections", {"assetId": state["w"]}), (201,), "collect")
+        hits = json.dumps(expect(c.call(op, "GET", f"{LIB}/search?q={title}&scope=mine"), (200,), "search"))
+        if state["w"] not in hits or state["t"] not in hits:
+            raise ProofError("search did not return both saved assets")
+        expect(c.call(op, "GET", f"{LIB}/assets/{state['w']}"), (200,), "reuse read")
+        return "widget+template saved, collected, searchable"
+    step(("library_experience.journeys.journey_1", "library_experience.assets.widget",
+          "library_experience.assets.workspace_template", "library_experience.flows.personal_collection",
+          "library_experience.flows.search", "library_experience.flows.save_reuse"), "journey_1", j1)
+
+    # ---- journey 2: private names/counts/payloads are not discoverable
+    def j2() -> str:
+        w = state.get("w")
+        if not w:
+            raise ProofError("journey_1 produced no asset to attack")
+        for actor in (peer, viewer):
+            if not denied(c.call(actor, "GET", f"{LIB}/assets/{w}")):
+                raise ProofError(f"{actor.name} could read a private asset by id")
+            if title in json.dumps(expect(c.call(actor, "GET", f"{LIB}/search?q={title}&scope=all"), (200,), "peer search")):
+                raise ProofError(f"{actor.name} search leaked a private title")
+        cross = c.call(op, "GET", f"{LIB}/assets/{w}", tenant=ctx.foreign_tenant_id)
+        if not denied(cross):
+            raise ProofError(f"foreign-tenant header returned HTTP {cross[0]} for a private asset")
+        return "peer/viewer/foreign-tenant denied by id and search"
+    step(("library_experience.journeys.journey_2", "product_boundaries.journeys.journey_2"), "journey_2", j2)
+
+    # ---- journey 3 + 6 + 7: publish, install as peer, pins, upgrade, rollback, unlist, deprecate, revoke
+    def install_preview(release_id: str) -> tuple[str, str, str]:
+        reply = c.write(peer, "POST", f"{LIB}/installations/preview",
+                        {"releaseId": release_id, "workspaceId": str(wsid.get("peer") or "")})
+        body = expect(reply, (201,), "install preview")
+        preview_id, inst = str(find(body, "previewId") or ""), str(find(body, "installationId") or "")
+        if not preview_id:
+            raise ProofError("install preview: no previewId")
+        return preview_id, inst, str(reply[1].get("etag") or "")
+
+    def j3() -> str:
+        if not wsid.get("peer") or not state.get("t"):
+            raise ProofError("fixtures.workspace_ids.peer or journey_1 template missing")
+        state["rel1"] = publish(state["t"], state["t_etag"])
+        preview_id, _inst, etag = install_preview(state["rel1"])
+        body = expect(c.write(peer, "POST", f"{LIB}/installations/apply", {"previewId": preview_id}, etag=etag or None),
+                      (200, 201), "install apply")
+        state["inst"] = str(find(body, "installationId") or "")
+        if not state["inst"]:
+            raise ProofError("install apply: no installationId")
+        blob = json.dumps(body)
+        if getattr(op, "subject", "\0") in blob:
+            raise ProofError("author identity present in recipient install result")
+        return "tenant-published release installed by peer with peer binding"
+    step(("library_experience.journeys.journey_3", "product_boundaries.journeys.journey_3",
+          "library_experience.flows.share_publish", "library_experience.flows.install",
+          "library_experience.flows.recipient_binding"), "journey_3", j3)
+
+    def j4() -> str:
+        w = state.get("w")
+        if not w:
+            raise ProofError("no asset to export")
+        pkg = find(expect(c.write(op, "POST", f"{LIB}/assets/{w}/export"), (200, 201), "export"), "package")
+        if not isinstance(pkg, Mapping):
+            raise ProofError("export returned no package")
+        imp = expect(c.write(op, "POST", f"{LIB}/import", {"package": pkg}), (201,), "import")
+        imported = str(find(imp, "assetId") or "")
+        if imported:
+            ctx.created_assets.append(imported)
+        forged = dict(pkg, title=f"{title}-forged", payload_digest="0" * 64, dependency_lock={"forged": True})
+        if c.write(op, "POST", f"{LIB}/import", {"package": forged})[0] < 400:
+            raise ProofError("import accepted a forged/mismatched package")
+        evil = dict(pkg, title=f"{title}-evil", script="alert(1)")
+        if c.write(op, "POST", f"{LIB}/import", {"package": evil})[0] < 400:
+            raise ProofError("import accepted unsupported executable content")
+        return "export->private import ok; forged/executable packages rejected"
+    step(("library_experience.journeys.journey_4", "library_experience.flows.export_import"), "journey_4", j4)
+
+    def j5() -> str:
+        vega, plugin = fx.get("vega_widget_payload"), fx.get("plugin_widget_payload")
+        if not isinstance(vega, Mapping) or not isinstance(plugin, Mapping):
+            raise ProofError("fixtures.vega_widget_payload / plugin_widget_payload missing")
+        for name, payload in (("vega", vega), ("plugin", plugin)):
+            aid, etag = create("widget", payload, name)
+            rel = publish(aid, etag)
+            expect(c.call(op, "GET", f"{LIB}/releases/{rel}"), (200,), f"{name} release readback")
+        return "vega and plugin definitions saved and published through the Library authority"
+    step(("library_experience.journeys.journey_5",), "journey_5", j5)
+
+    def j6() -> str:
+        inst, w_t = state.get("inst"), state.get("t")
+        if not inst or not w_t:
+            raise ProofError("journey_3 installation missing")
+        pinned = find(expect(c.call(peer, "GET", f"{LIB}/installations/{inst}"), (200,), "pin"), "releaseId")
+        updated = expect(c.write(op, "PATCH", f"{LIB}/assets/{w_t}", {"description": f"v2 {ctx.run_id}"},
+                                 etag=current_etag(op, w_t)), (200,), "edit draft")
+        del updated
+        state["rel2"] = publish(w_t, current_etag(op, w_t))
+        after = find(expect(c.call(peer, "GET", f"{LIB}/installations/{inst}"), (200,), "pin after"), "releaseId")
+        if pinned != after or after != state["rel1"]:
+            raise ProofError("publishing v2 changed an existing installation pin")
+        prev = c.write(peer, "POST", f"{LIB}/installations/{inst}/upgrade-preview", {"releaseId": state["rel2"]})
+        pid = str(find(expect(prev, (201,), "upgrade preview"), "previewId") or "")
+        expect(c.write(peer, "POST", f"{LIB}/installations/{inst}/upgrade-apply", {"previewId": pid},
+                       etag=str(prev[1].get("etag") or "") or None), (200, 201), "upgrade apply")
+        rprev = c.write(peer, "POST", f"{LIB}/installations/{inst}/rollback-preview", {})
+        rid = str(find(expect(rprev, (201,), "rollback preview"), "previewId") or "")
+        expect(c.write(peer, "POST", f"{LIB}/installations/{inst}/rollback-apply", {"previewId": rid},
+                       etag=str(rprev[1].get("etag") or "") or None), (200, 201), "rollback apply")
+        return "pin stable across publish; explicit upgrade and rollback applied"
+    step(("version_lifecycle.journeys.journey_6", "version_lifecycle.flows.immutable_pins",
+          "version_lifecycle.flows.no_silent_upgrade", "version_lifecycle.flows.upgrade_preview_apply",
+          "version_lifecycle.flows.rollback"), "journey_6", j6)
+
+    def j7() -> str:
+        rel, inst = state.get("rel2") or state.get("rel1"), state.get("inst")
+        if not rel or not inst or not wsid.get("peer"):
+            raise ProofError("prerequisite release/installation missing")
+        pending, _i, etag = install_preview(rel)
+        expect(c.write(op, "POST", f"{LIB}/releases/{rel}/unlist"), (200, 201), "unlist")
+        if c.write(peer, "POST", f"{LIB}/installations/apply", {"previewId": pending}, etag=etag or None)[0] < 400:
+            raise ProofError("apply succeeded after unlist between preview and apply")
+        if c.write(peer, "POST", f"{LIB}/installations/preview",
+                   {"releaseId": rel, "workspaceId": str(wsid["peer"])})[0] < 400:
+            raise ProofError("preview succeeded for an unlisted release by direct id")
+        expect(c.call(peer, "GET", f"{LIB}/installations/{inst}"), (200,), "existing installation survives unlist")
+        expect(c.write(op, "POST", f"{LIB}/releases/{state['rel1']}/deprecate", {"reason": "v23 proof"}),
+               (200, 201), "deprecate")
+        expect(c.write(op, "POST", f"{LIB}/releases/{state['rel1']}/revoke", {"reason": "v23 proof"}),
+               (200, 201), "revoke")
+        return "unlist/deprecate/revoke enforced; existing installation preserved"
+    step(("version_lifecycle.journeys.journey_7", "version_lifecycle.flows.deprecation",
+          "version_lifecycle.flows.access_withdrawal", "version_lifecycle.flows.revocation"), "journey_7", j7)
+
+    def j8() -> str:
+        w = state.get("w")
+        if not w:
+            raise ProofError("no asset")
+        if c.write(viewer, "POST", f"{LIB}/assets", {"assetKind": "widget", "title": f"{title}-viewer",
+                                                       "payload": widget or {}})[0] not in (401, 403):
+            raise ProofError("viewer role could create a Library asset")
+        if c.write(peer, "PATCH", f"{LIB}/assets/{w}", {"description": "x"}, etag=state.get("w_etag"))[0] < 400:
+            raise ProofError("peer could mutate another user's private asset")
+        return "viewer write and peer cross-user mutation refused"
+    step(("product_boundaries.journeys.journey_8", "product_boundaries.negative_controls.no_source_access_escalation"),
+         "journey_8", j8)
+
+    def j9() -> str:
+        key = f"{PROOF_PREFIX}-{ctx.run_id}-replay"
+        body = {"assetKind": "widget", "title": f"{title}-replay", "payload": widget or {}}
+        first = c.write(op, "POST", f"{LIB}/assets", body, key=key)
+        second = c.write(op, "POST", f"{LIB}/assets", body, key=key)
+        a, b = find(expect(first, (201,), "first"), "assetId"), find(expect(second, (200, 201), "replay"), "assetId")
+        if a:
+            ctx.created_assets.append(str(a))
+        if a != b or str(second[1].get("idempotency-replayed", "")).lower() != "true":
+            raise ProofError("idempotent replay did not return the original result with Idempotency-Replayed")
+
+        def racer(i: int) -> int:
+            return c.write(op, "PATCH", f"{LIB}/assets/{state['w']}", {"description": f"race {i}"},
+                           etag=state["w_etag"])[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            codes = list(pool.map(racer, range(4)))
+        if any(code >= 500 for code in codes) or sum(1 for code in codes if code == 200) > 1:
+            raise ProofError(f"concurrent writes with one If-Match produced {codes}")
+        return f"replay deduplicated; concurrent same-etag writes {codes}"
+    step(("resource_operation.journeys.journey_9",), "journey_9", j9)
+
+
+def cleanup(ctx: Context, ledger: Ledger) -> None:
+    """Delete only proof-created data; revoke proof releases.  Failure here fails cleanup keys."""
+    c, op = ctx.client, ctx.operator
+    keys = ("resource_operation.checks.cleanup_quota", "plugin_runtime.cases.cleanup")
+    if op is None:
+        ledger.record(keys, False, "cleanup could not run: no operator session")
+        return
+    failures: list[str] = []
+    for _, rel in ctx.created_releases:
+        reply = c.write(op, "POST", f"{LIB}/releases/{rel}/revoke", {"reason": "v23 proof cleanup"})
+        if reply[0] >= 400 and reply[0] != 409:
+            failures.append(f"revoke {rel}: HTTP {reply[0]}")
+    for asset in ctx.created_assets:
+        etag = str(c.call(op, "GET", f"{LIB}/assets/{asset}")[1].get("etag") or "")
+        reply = c.write(op, "DELETE", f"{LIB}/assets/{asset}", etag=etag or None)
+        if reply[0] >= 400 and reply[0] != 404:
+            failures.append(f"delete {asset}: HTTP {reply[0]}")
+    if not ctx.created_assets and not ctx.created_releases:
+        ledger.record(keys, False, "cleanup: nothing proof-owned was created, so removal is unobserved")
+    elif failures:
+        ledger.record(keys, False, "cleanup FAILED: " + "; ".join(failures))
+    else:
+        ledger.record(keys, True, f"cleanup removed {len(ctx.created_assets)} assets, revoked {len(ctx.created_releases)} releases")
+
+
+def check_concurrent_tenants(ctx: Context, ledger: Ledger) -> None:
+    keys = ("resource_operation.checks.concurrent_tenants",)
+    c, op = ctx.client, ctx.operator
+    try:
+        if op is None:
+            raise ProofError("no operator session")
+
+        def read(tenant: str) -> int:
+            return c.call(op, "GET", f"{LIB}/search?q={PROOF_PREFIX}", tenant=tenant)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            own = list(pool.map(read, [ctx.tenant_id] * 3))
+            foreign = list(pool.map(read, [ctx.foreign_tenant_id] * 3))
+        if any(code != 200 for code in own) or any(code < 400 or code >= 500 for code in foreign):
+            raise ProofError(f"own tenant {own}, foreign tenant {foreign}")
+        ledger.record(keys, True, f"concurrent own={own} foreign-denied={foreign}")
+    except (ProofError, OSError) as exc:
+        ledger.record(keys, False, f"concurrent_tenants FAILED: {exc}")
+
+
+def check_plugin_status_lease(ctx: Context, ledger: Ledger) -> None:
+    keys = ("plugin_runtime.cases.lifecycle",)
+    ids = ctx.fixtures.get("plugin_widget_ids")
+    try:
+        if not ids or ctx.operator is None:
+            raise ProofError("fixtures.plugin_widget_ids missing")
+        body = expect(ctx.client.call(ctx.operator, "POST", "/bff/agora/widget-runtime/status",
+                                      {"widget_ids": ids}), (200,), "widget-runtime status")
+        data = body.get("data", body)
+        checked, valid = verifier._ts(data.get("checked_at")), verifier._ts(data.get("valid_until"))
+        if not checked or not valid or int((valid - checked).total_seconds()) != 120:
+            raise ProofError(f"status lease is not 120s: {data.get('checked_at')}..{data.get('valid_until')}")
+        ledger.record(keys, True, "plugin status lease is exactly 120s")
+    except (ProofError, AttributeError) as exc:
+        ledger.record(keys, False, f"plugin status lease FAILED: {exc}")
+
+
+def check_postgres(ctx: Context, ledger: Ledger) -> None:
+    """SQL index counts, EXPLAIN plans and storage-budget readback via SSH/compose (no hosted mutation)."""
+    idx_keys = ("resource_operation.checks.normalized_sql_index_counts",)
+    plan_keys = ("resource_operation.checks.indexed_plans",)
+    if ctx.shell is None:
+        ledger.record(idx_keys + plan_keys, False, "no SSH/compose transport configured; Postgres unobserved")
+        return
+    psql = str(ctx.fixtures.get("psql_command") or os.environ.get("AGORA_PSQL_COMMAND") or
+               "docker compose -p pantheon -f docker-compose.yml exec -T postgres psql -U pantheon -d pantheon -At")
+
+    def run(sql: str) -> str:
+        rc, out = ctx.shell(f"cd \"$DEV_REMOTE_DIR\" && {psql} -c {json.dumps(sql)}")  # type: ignore[misc]
+        if rc != 0:
+            raise ProofError(f"psql exited {rc}")
+        return out.strip()
+    try:
+        count = int(run("select count(*) from pg_indexes where tablename like 'library\\_%'").splitlines()[-1])
+        if count < 1:
+            raise ProofError("no library_* indexes found")
+        ledger.record(idx_keys, True, f"{count} library_* indexes observed")
+    except (ProofError, ValueError, IndexError) as exc:
+        ledger.record(idx_keys, False, f"index count FAILED: {exc}")
+    try:
+        sql = str(ctx.fixtures.get("explain_sql") or
+                  "select search_row_id from library_search_index where tenant_id = 'x' limit 1")
+        plan = run(f"set enable_seqscan=off; explain (format json) {sql}")
+        text = plan[plan.index("["):] if "[" in plan else plan
+        node = json.dumps(json.loads(text))
+        if "Index" not in node or "Seq Scan" in node:
+            raise ProofError("plan is not index-driven")
+        ledger.record(plan_keys, True, "EXPLAIN of search ACL query is index-driven")
+    except (ProofError, ValueError) as exc:
+        ledger.record(plan_keys, False, f"EXPLAIN FAILED: {exc}")
+
+
+def run_fixture_probes(ctx: Context, ledger: Ledger) -> None:
+    """Data-driven HTTP probes: each declares the evidence key it proves and the assertions to observe."""
+    for probe in ctx.fixtures.get("probes") or []:
+        keys = [k for k in probe.get("keys", []) if k in all_keys()]
+        label = str(probe.get("id") or probe.get("path"))
+        if not keys:
+            ledger.notes.append(f"probe {label} declares no valid evidence keys; ignored")
+            continue
+        actor = {"operator": ctx.operator, "peer": ctx.peer, "viewer": ctx.viewer, "anonymous": None}.get(
+            probe.get("actor", "operator"))
+        try:
+            if actor is None and probe.get("actor") != "anonymous":
+                raise ProofError("actor session unavailable")
+            reply = ctx.client.call(actor, probe.get("method", "GET"), str(probe["path"]), probe.get("body"))
+            if reply[0] != int(probe.get("expect_status", 200)):
+                raise ProofError(f"HTTP {reply[0]} != {probe.get('expect_status', 200)}")
+            for assertion in probe.get("assert", []):
+                got = dig(reply[2], assertion["path"])
+                if "equals" in assertion and got != assertion["equals"]:
+                    raise ProofError(f"{assertion['path']}={got!r} != {assertion['equals']!r}")
+                if assertion.get("exists") and got in (None, "", [], {}):
+                    raise ProofError(f"{assertion['path']} missing")
+                if "lte" in assertion and not (isinstance(got, (int, float)) and got <= assertion["lte"]):
+                    raise ProofError(f"{assertion['path']}={got!r} > {assertion['lte']}")
+                if "gte" in assertion and not (isinstance(got, (int, float)) and got >= assertion["gte"]):
+                    raise ProofError(f"{assertion['path']}={got!r} < {assertion['gte']}")
+            ledger.record(keys, True, f"probe {label}")
+        except (ProofError, KeyError, TypeError, ValueError) as exc:
+            ledger.record(keys, False, f"probe {label} FAILED: {exc}")
+
+
+def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
+    measured: dict[str, float] = {}
+    for key, sql in (ctx.fixtures.get("writer_budget_sql") or {}).items():
+        if key not in verifier.WRITER_CEILINGS or ctx.shell is None:
+            continue
+        psql = str(ctx.fixtures.get("psql_command") or os.environ.get("AGORA_PSQL_COMMAND") or
+                   "docker compose -p pantheon -f docker-compose.yml exec -T postgres psql -U pantheon -d pantheon -At")
+        rc, out = ctx.shell(f"cd \"$DEV_REMOTE_DIR\" && {psql} -c {json.dumps(sql)}")
+        try:
+            if rc != 0:
+                raise ValueError("psql failed")
+            measured[key] = float(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            ledger.notes.append(f"writer_budget.{key} not measurable")
+    users = ctx.fixtures.get("hosted_active_users")
+    return {"hosted_active_users": users if isinstance(users, int) and not isinstance(users, bool) else None,
+            "measured": measured}
+
+
+def check_edge(ctx: Context, ledger: Ledger, fetch: Callable[[str], Mapping[str, Any]],
+               raw: verifier.RawFetch) -> dict[str, Any]:
+    """Reuse the verifier's live read-only assertions, then add a real-browser CSP check (fail closed)."""
+    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, verifier.STORAGE_MANIFEST)
+    for name, result in live.items():
+        ledger.record(("delivery_truth.checks.complete",), result["status"] == "passed",
+                      f"live:{name} {'; '.join(result['problems'])}".strip())
+    csp = live.get("csp_baseline", {})
+    ledger.record(("vega_lite.checks.csp_allowlist",), csp.get("status") == "passed", "live Caddy CSP baseline")
+    ledger.record(("vega_lite.checks.csp_allowlist",), live.get("lazy_bundle", {}).get("status") == "passed",
+                  "FE lazy bundle served")
+    if ctx.browser is None:
+        ledger.record(("vega_lite.checks.csp_allowlist",), False, "no headless browser available; fail closed")
+    else:
+        try:
+            violations = ctx.browser(ctx.fe)
+            ledger.record(("vega_lite.checks.csp_allowlist",), not violations,
+                          "browser: " + ("no CSP violations" if not violations else "; ".join(violations[:3])))
+        except (ProofError, OSError, RuntimeError) as exc:
+            ledger.record(("vega_lite.checks.csp_allowlist",), False, f"browser check FAILED: {exc}")
+    return live
+
+
+def playwright_browser_check(fe_url: str) -> list[str]:
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ProofError("playwright is not installed") from exc
+    violations: list[str] = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.on("console", lambda m: violations.append(m.text[:200])
+                if "content security policy" in m.text.lower() else None)
+        page.goto(fe_url, wait_until="networkidle", timeout=45_000)
+        browser.close()
+    return violations
+
+
+# --------------------------------------------------------------------------- evidence assembly
+
+def build_evidence(ledger: Ledger, observed: Mapping[str, Any], *, static: Mapping[str, Any],
+                   writer_budget: Mapping[str, Any], manifest_path: Path, head_sha: str) -> dict[str, Any]:
+    now = verifier._now().isoformat().replace("+00:00", "Z")
+    pair = {"backend_sha": observed.get("backend_sha"), "frontend_sha": observed.get("frontend_sha"),
+            "registry_release": observed.get("registry_release"), "plugin_artifacts": observed.get("plugin_artifacts") or []}
+    areas: dict[str, Any] = {}
+    unproven: list[str] = []
+    for area, blocks in REQUIRED.items():
+        entry: dict[str, Any] = {"observed_at": now, "exact_pair": dict(pair), "evidence_refs": []}
+        area_ok = True
+        for fld, keys in blocks:
+            block: dict[str, Any] = {}
+            for key in keys:
+                full = f"{area}.{fld}.{key}"
+                if ledger.proven(full):
+                    block[key] = {"passed": True, "observed_by": ledger.refs(full)}
+                else:
+                    block[key] = False
+                    area_ok = False
+                    if full not in ledger.outcomes:
+                        unproven.append(full)
+                entry["evidence_refs"].extend(ledger.refs(full))
+            entry[fld] = block
+        attest = (static.get("area_attestations") or {}).get(area) if isinstance(static, Mapping) else None
+        if area == "workspace_lifecycle":
+            entry["strategy_lenses"] = (static.get("strategy_lenses") if isinstance(static, Mapping) else None) or []
+        if isinstance(attest, Mapping) and attest.get("evidence_refs") and area_ok is False:
+            entry["attested_not_observed"] = True  # recorded for reviewers; never flips a false key to true
+        entry["evidence_refs"] = sorted(set(entry["evidence_refs"])) or [f"{TASK_ID}:no-observation"]
+        entry["result"] = "passed" if area_ok else "failed"
+        areas[area] = entry
+    rep = verifier.Report()
+    verifier.check_storage_manifest(rep, {"storage_manifest": {
+        "registered": True, "manifest_sha256": "0" * 64, "commit": "0" * 40}}, manifest_path)
+    registered = not rep.problems
+    manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest() if manifest_path.is_file() else ""
+    evidence: dict[str, Any] = {
+        "schema_version": verifier.EVIDENCE_SCHEMA, "generated_by": TASK_ID, "generated_at": now,
+        "exact_pair": pair, "areas": areas, "unproven_keys": sorted(unproven),
+        "storage_manifest": {"registered": registered, "manifest_sha256": manifest_sha, "commit": head_sha},
+        "writer_budget": {k: v for k, v in writer_budget.items() if v is not None},
+        "notes": ledger.notes,
+    }
+    for static_key in ("merged", "retirement_ledger"):
+        if isinstance(static, Mapping) and static_key in static:
+            evidence[static_key] = static[static_key]
+    return evidence
+
+
+def make_ssh_shell() -> ShellRunner | None:
+    if not SSH_SCRIPT.is_file() or not os.environ.get("DEV_DEPLOY_SSH_HOST"):
+        return None
+
+    def run(command: str) -> tuple[int, str]:
+        proc = subprocess.run([str(SSH_SCRIPT), "exec", command], capture_output=True, text=True, timeout=120,
+                              check=False, env=os.environ.copy())
+        return proc.returncode, proc.stdout
+    return run
+
+
+def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: verifier.RawFetch,
+            static: Mapping[str, Any], creds: Mapping[str, tuple[str, str]], manifest_path: Path,
+            head_sha: str, ancestry: verifier.Ancestry) -> tuple[dict[str, Any], dict[str, Any]]:
+    ledger = Ledger()
+    try:
+        observed, problems = check_identity(ctx, fetch)
+    except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        observed, problems = {}, [f"cannot observe deployment: {exc}"]
+    ledger.record(("delivery_truth.checks.complete",), not problems,
+                  "identity parity: " + ("exact FE/BFF/Registry/plugin identities match" if not problems else "; ".join(problems)))
+    if not problems:
+        try:
+            for name, (cid, secret) in creds.items():
+                setattr(ctx, name, login(ctx, name, cid, secret))
+            if len({getattr(ctx, n).subject for n in creds}) != len(creds):  # type: ignore[attr-defined]
+                raise ProofError("operator/peer/viewer dev-login identities must be distinct")
+            check_edge(ctx, ledger, fetch, raw)
+            check_library(ctx, ledger)
+            check_concurrent_tenants(ctx, ledger)
+            check_plugin_status_lease(ctx, ledger)
+            check_postgres(ctx, ledger)
+            run_fixture_probes(ctx, ledger)
+        except (ProofError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            ledger.notes.append(f"run aborted: {exc}")
+        finally:
+            cleanup(ctx, ledger)
+    budget = run_writer_budget(ctx, ledger) if not problems else {}
+    evidence = build_evidence(ledger, observed, static=static, writer_budget=budget,
+                              manifest_path=manifest_path, head_sha=head_sha)
+    live = verifier.live_checks(ctx.fe, ctx.bff, fetch, raw, manifest_path) if observed else {}
+    report = verifier.verify(evidence, observed, manifest_path=manifest_path, live=live, ancestry=ancestry) \
+        if observed else {"overall_status": "failed", "problems": problems}
+    return evidence, report
+
+
+def _load_json(path: str | None) -> Mapping[str, Any]:
+    if not path:
+        return {}
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def main(argv: Sequence[str] | None = None, *, transport: Transport | None = None,
+         fetch: Callable[[str], Mapping[str, Any]] | None = None, raw: verifier.RawFetch | None = None,
+         shell: ShellRunner | None = None, browser: BrowserCheck | None = None,
+         ancestry: verifier.Ancestry | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--bff-base-url", required=True)
+    p.add_argument("--fe-base-url", required=True)
+    p.add_argument("--expected-bff-sha", required=True)
+    p.add_argument("--expected-fe-sha", required=True)
+    p.add_argument("--tenant-id", default="tenant-dev")
+    p.add_argument("--foreign-tenant-id", default="tenant-dev-forbidden-proof")
+    p.add_argument("--fixtures", help="JSON fixtures (assets, workspaces, probes, SQL)")
+    p.add_argument("--static-evidence", help="reviewed JSON with merged / retirement_ledger / strategy_lenses")
+    p.add_argument("--fe-repo", type=Path, default=Path(os.environ["ACCEPTANCE_FE_REPO"])
+                   if os.environ.get("ACCEPTANCE_FE_REPO") else None)
+    p.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    args = p.parse_args(argv)
+    for url in (args.bff_base_url, args.fe_base_url):
+        if not url.startswith("https://"):
+            print(f"refusing non-https origin: {url}", file=sys.stderr)
+            return 2
+    for label, sha in (("BFF", args.expected_bff_sha), ("FE", args.expected_fe_sha)):
+        if not SHA40.fullmatch(sha):
+            print(f"expected {label} SHA must be 40-hex", file=sys.stderr)
+            return 2
+    env = os.environ
+    creds = {"operator": (env.get("AGORA_HOSTED_OPERATOR_CLIENT_ID", "pantheon-dev-operator-a-v1"),
+                          env.get("AGORA_HOSTED_OPERATOR_CLIENT_SECRET", "")),
+             "peer": (env.get("AGORA_HOSTED_PEER_CLIENT_ID", "pantheon-dev-operator-b-v1"),
+                      env.get("AGORA_HOSTED_PEER_CLIENT_SECRET", "")),
+             "viewer": (env.get("AGORA_HOSTED_VIEWER_CLIENT_ID", "pantheon-dev-viewer-v1"),
+                        env.get("AGORA_HOSTED_VIEWER_CLIENT_SECRET", ""))}
+    if not all(secret for _, secret in creds.values()):
+        print("operator, peer and viewer client secrets are all required", file=sys.stderr)
+        return 2
+    secrets = [s for _, s in creds.values()]
+    client = Client(args.bff_base_url, transport or default_transport)
+    ctx = Context(bff=args.bff_base_url.rstrip("/"), fe=args.fe_base_url.rstrip("/"),
+                  expected_bff_sha=args.expected_bff_sha, expected_fe_sha=args.expected_fe_sha,
+                  tenant_id=args.tenant_id, foreign_tenant_id=args.foreign_tenant_id, client=client,
+                  fixtures=_load_json(args.fixtures), shell=shell if shell is not None else make_ssh_shell(),
+                  browser=browser if browser is not None else playwright_browser_check)
+    head = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=False).stdout.strip()
+    evidence, report = execute(
+        ctx, fetch=fetch or verifier._fetch_json, raw=raw or verifier._fetch_raw, static=_load_json(args.static_evidence),
+        creds=creds, manifest_path=verifier.STORAGE_MANIFEST, head_sha=head if SHA40.fullmatch(head) else "0" * 40,
+        ancestry=ancestry or verifier.make_git_ancestry(REPO_ROOT, args.fe_repo))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(redact(evidence, secrets), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps(redact({"overall_status": report.get("overall_status"),
+                              "problems": report.get("problems", [])[:40],
+                              "unproven_keys": evidence["unproven_keys"]}, secrets), indent=2))
+    return 0 if report.get("overall_status") == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
