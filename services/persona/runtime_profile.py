@@ -60,6 +60,15 @@ API_ROUTES = (
 AMBIENT_OPENAI_KEY_ENV_NAMES = ("OPENAI_API_KEY", "CODEX_API_KEY")
 
 
+def _api_route_model_entry(mid: str, api: str) -> dict:
+    entry: dict = {"id": mid, "name": mid, "input": ["text", "image"], "reasoning": True}
+    if api == ANTHROPIC_API_ROUTE_API:
+        # Pinned Gateway 2026.7.1 sends thinking.type.disabled for reasoning:true and omits
+        # max_tokens when unset; claude-opus-5-5 rejects both (HTTP 400).
+        entry.update({"reasoning": False, "contextWindow": 1000000, "maxTokens": 64000})
+    return entry
+
+
 def api_route_provider_value(
     env_name: str, model_ids: Iterable[str], provider: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
@@ -81,7 +90,7 @@ def api_route_provider_value(
         "baseUrl": route["baseUrl"],
         "api": route["api"],
         "apiKey": {"source": "env", "provider": "default", "id": env_name},
-        "models": [{"id": mid, "name": mid, "input": ["text", "image"], "reasoning": True} for mid in ids],
+        "models": [_api_route_model_entry(mid, route["api"]) for mid in ids],
     }
     ws_env = route.get("workspace_env")
     if ws_env:

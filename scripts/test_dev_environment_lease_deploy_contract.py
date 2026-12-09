@@ -365,10 +365,10 @@ def test_dev_release_admission_requires_complete_backend_and_lease_success() -> 
 
 
 def test_rollback_baseline_uses_the_accepted_frontend_pair_manifest() -> None:
-    """A failed BFF cannot erase the last accepted or standby release identity needed to
-    repair it. The immutable frontend deployment manifest carries that pair;
-    a known dev-ancestor live BFF drift is recorded, never promoted to the
-    rollback baseline."""
+    """Dev rollback returns to the served BFF after a verified deployed_not_accepted
+    Root with the frontend unchanged, while keeping the FE manifest backend as the
+    frontend controller's predecessor identity. Every other drift fails closed
+    before the lease."""
     dev = _job(_workflow(), "deploy-dev")
     start = dev.index("      - name: Capture exact hosted FE and BFF rollback baseline")
     end = dev.index("      - name: Seal exact-pair admission artifact", start)
@@ -379,18 +379,22 @@ def test_rollback_baseline_uses_the_accepted_frontend_pair_manifest() -> None:
     )
     assert 'baseline_source="${deployment_state}_frontend_pair_manifest"' in baseline
     assert 'baseline_source="${deployment_state}_frontend_pair_manifest+live_bff_match"' in baseline
-    assert 'baseline_source="${deployment_state}_frontend_pair_manifest+live_bff_drift_recovery"' in baseline
+    assert 'baseline_source="${deployment_state}_frontend_pair_manifest+served_bff_after_deployed_not_accepted"' in baseline
+    assert 'live_bff_drift_recovery' not in baseline
     assert '[[ "${observed_previous}" =~ ^[0-9a-f]{40}$ ]]' in baseline
     assert '"${observed_previous}" refs/remotes/origin/dev' in baseline
     assert "Hosted BFF drift identity is not an exact commit SHA." in baseline
     assert "Hosted BFF drift identity is not contained in Pantheon dev." in baseline
-    assert 'retaining the ${deployment_state} pair as rollback authority' in baseline
+    assert 'previous="${observed_previous}"' in baseline
+    assert 'echo "manifest_backend_sha=${manifest_backend}" >> "${GITHUB_OUTPUT}"' in baseline
     assert 'recovering from the ${deployment_state} frontend pair manifest' in baseline
     assert 'deployment_state not in ("accepted", "standby")' in baseline
     assert 'bff_commit_evidence is not True' in baseline
     assert 'bff.get("baseUrl", "").rstrip("/") != expected_bff_url' in baseline
     assert '"baseline_source": sys.argv[7]' in baseline
     assert '"observed_live_bff_sha": sys.argv[8] or None' in baseline
+    assert '"previous_fe_manifest_backend_sha": sys.argv[9]' in baseline
+    assert '"deployed_not_accepted_run_id": sys.argv[10] or None' in baseline
 
 
 def test_token_steps_use_a_fixed_sanitized_path_and_clear_shell_git_injection() -> None:
@@ -3772,3 +3776,388 @@ def test_compensate_script_verifies_workflow_supplied_pin_and_hashes_and_seals_a
     wrong_wrapper = run_comp({**base_env, "PANTHEON_LEASE_WRAPPER_SHA256": "0" * 64})
     assert wrong_wrapper.returncode == 75
     assert "file hashes do not match" in wrong_wrapper.stderr
+
+
+def _run_rollback_baseline_step(
+    tmp_path: Path,
+    *,
+    manifest_backend: str,
+    served_backend: str,
+    frontend_sha: str,
+    backend_commits_on_dev: tuple[str, ...],
+    frontend_commits_on_dev: tuple[str, ...],
+    runs: list[dict],
+    jobs_by_run: dict[int, list[dict]],
+    artifacts_by_run: dict[int, list[dict]],
+    artifact_zips: dict[int, bytes],
+    current_run_id: str = "48282927391",
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str], dict | None, list[str]]:
+    """Execute the real rollback_baseline step from nonprod-deploy.yml against local
+    HTTP fixtures (FE, BFF, GitHub API) and real local git repos."""
+    import http.server
+    import threading
+    import yaml
+
+    doc = yaml.safe_load(_workflow())
+    step = next(s for s in doc["jobs"]["deploy-dev"]["steps"] if s.get("id") == "rollback_baseline")
+    rendered = (
+        step["run"]
+        .replace("${{ steps.target.outputs.sha }}", "8" * 40)
+        .replace("${{ steps.frontend.outputs.sha }}", frontend_sha)
+        .replace("${{ steps.release_admission.outputs.release_candidate_id }}", "c" * 64)
+    )
+
+    api_calls: list[str] = []
+    server_holder: dict[str, str] = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path == "/deployment.json":
+                payload = _sample_accepted_manifest(
+                    backend_sha=manifest_backend,
+                    frontend_sha=frontend_sha,
+                    bff_url=server_holder["base"],
+                )
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/bff/version":
+                body = json.dumps({"source_commit_sha": served_backend}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            api_calls.append(self.path)
+            if path == "/repos/ajoe734/pantheon/actions/workflows/nonprod-deploy.yml/runs":
+                body = json.dumps({"workflow_runs": runs}).encode("utf-8")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            m = re.fullmatch(r"/repos/ajoe734/pantheon/actions/runs/(\d+)/jobs", path)
+            if m:
+                body = json.dumps({"jobs": jobs_by_run.get(int(m.group(1)), [])}).encode("utf-8")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            m = re.fullmatch(r"/repos/ajoe734/pantheon/actions/runs/(\d+)/artifacts", path)
+            if m:
+                body = json.dumps({"artifacts": artifacts_by_run.get(int(m.group(1)), [])}).encode("utf-8")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            m = re.fullmatch(r"/repos/ajoe734/pantheon/actions/artifacts/(\d+)/zip", path)
+            if m:
+                self.send_response(302)
+                self.send_header("Location", f"{server_holder['base']}/blob/{m.group(1)}.zip")
+                self.end_headers()
+                return
+            m = re.fullmatch(r"/blob/(\d+)\.zip", path)
+            if m and int(m.group(1)) in artifact_zips:
+                body = artifact_zips[int(m.group(1))]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_holder["base"] = f"http://127.0.0.1:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        ev = tmp_path / "evidence"
+        ev.mkdir()
+        gh_out = tmp_path / "github_output.txt"
+        gh_out.write_text("", encoding="utf-8")
+
+        # Create a fake git shim only for merge-base --is-ancestor so tests can
+        # use real historical 40-hex SHAs like 9e2fdd15d... and e0ac8851c...
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (ws / ".agora-gate-controller").mkdir()
+        (ws / ".agora-frontend").mkdir()
+        be_set = json.dumps(list(backend_commits_on_dev))
+        fe_set = json.dumps(list(frontend_commits_on_dev))
+        git_shim = bin_dir / "git"
+        git_shim.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"be = set(json.loads({be_set!r}))\n"
+            f"fe = set(json.loads({fe_set!r}))\n"
+            "args = sys.argv[1:]\n"
+            "repo = args[1] if len(args) >= 2 and args[0] == '-C' else ''\n"
+            "commit = args[-2]\n"
+            "allowed = be if repo == '.agora-gate-controller' else fe\n"
+            "sys.exit(0 if commit in allowed else 1)\n",
+            encoding="utf-8",
+        )
+        git_shim.chmod(0o755)
+
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "DEV_BFF_URL": server_holder["base"],
+            "DEV_FE_URL": server_holder["base"],
+            "EVIDENCE_DIR": str(ev),
+            "GITHUB_OUTPUT": str(gh_out),
+            "GITHUB_REPOSITORY": "ajoe734/pantheon",
+            "GITHUB_RUN_ID": current_run_id,
+            "GITHUB_API_URL": server_holder["base"],
+            "GH_TOKEN": "fixture-token",
+        }
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", rendered],
+            cwd=ws,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        outputs: dict[str, str] = {}
+        for line in gh_out.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                outputs[k] = v
+        baseline_file = ev / "rollback-baseline.json"
+        baseline_doc = json.loads(baseline_file.read_text(encoding="utf-8")) if baseline_file.exists() else None
+        return proc, outputs, baseline_doc, api_calls
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _make_release_artifact_zip(evidence: dict) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("release-controller-accepted.json", json.dumps(evidence))
+    return buf.getvalue()
+
+
+def _root_48203338889_fixtures(
+    *,
+    served_bff: str = "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+    manifest_bff: str = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+    fe_sha: str = "0568a17c4b2a23deef8da1df801a819bca151c0f",
+    outcome: str = "deployed_not_accepted",
+    fe_deploy_run_id: str | None = None,
+) -> tuple[list[dict], dict[int, list[dict]], dict[int, list[dict]], dict[int, bytes]]:
+    runs = [
+        {"id": 48282927391, "run_attempt": 1, "status": "completed", "conclusion": "failure"},
+        {"id": 48203338889, "run_attempt": 1, "status": "completed", "conclusion": "success"},
+    ]
+    jobs_by_run = {
+        48282927391: [
+            {
+                "name": "Deploy dev under shared environment lease",
+                "conclusion": "failure",
+                "steps": [
+                    {"name": "Capture actual prior artifacts under pinned dev lease", "status": "completed", "conclusion": "failure"},
+                    {"name": "Deploy dev VM stack under lease", "status": "completed", "conclusion": "skipped"},
+                ],
+            },
+        ],
+        48203338889: [
+            {
+                "name": "Deploy dev under shared environment lease",
+                "conclusion": "success",
+                "steps": [
+                    {"name": "Deploy dev VM stack under lease", "status": "completed", "conclusion": "success"},
+                ],
+            },
+            {
+                "name": "Admit and switch exact FE/BFF release",
+                "conclusion": "success",
+                "steps": [],
+            },
+        ],
+    }
+    artifacts_by_run = {
+        48203338889: [
+            {"id": 16241377299, "name": "pantheon-cross-repo-release-48203338889-1", "expired": False},
+        ],
+    }
+    evidence = {
+        "outcome": outcome,
+        "controller": {"repository": "ajoe734/pantheon", "workflow": "nonprod-deploy.yml", "run_id": "48203338889"},
+        "backend": {"repository": "ajoe734/pantheon", "branch": "dev", "commit": served_bff},
+        "frontend": {"repository": "ajoe734/execute-plans", "branch": "dev", "commit": fe_sha},
+        "acceptance": {"deployed": True, "accepted": outcome == "accepted", "failed_gates": ["integration-gate"]},
+        "frontend_deploy": {"run_id": fe_deploy_run_id, "conclusion": "success" if fe_deploy_run_id else None},
+        "pre_dispatch_verification": {
+            "status": "verified",
+            "observed_bff_sha": served_bff,
+            "observed_fe_sha": fe_sha,
+            "served_manifest": {
+                "bffCommit": manifest_bff,
+                "bffSourceCommitSha": manifest_bff,
+                "bff": {"sourceCommitSha": manifest_bff},
+                "frontendSha": fe_sha,
+                "commit": fe_sha,
+                "frontend": {"commitSha": fe_sha},
+            },
+        },
+    }
+    return runs, jobs_by_run, artifacts_by_run, {16241377299: _make_release_artifact_zip(evidence)}
+
+
+def test_rollback_baseline_step_agree_matches_existing_behavior_without_api_calls(tmp_path: Path) -> None:
+    """Dry replay of Root 48203338889 inputs (agree): served BFF == FE manifest backend."""
+    manifest_bff = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+    proc, outputs, baseline, api_calls = _run_rollback_baseline_step(
+        tmp_path,
+        manifest_backend=manifest_bff,
+        served_backend=manifest_bff,
+        frontend_sha=fe_sha,
+        backend_commits_on_dev=(manifest_bff,),
+        frontend_commits_on_dev=(fe_sha,),
+        runs=[],
+        jobs_by_run={},
+        artifacts_by_run={},
+        artifact_zips={},
+        current_run_id="48203338889",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert api_calls == []
+    assert outputs["sha"] == manifest_bff
+    assert outputs["manifest_backend_sha"] == manifest_bff
+    assert outputs["frontend_sha"] == fe_sha
+    assert baseline is not None
+    assert baseline["previous_backend_sha"] == manifest_bff
+    assert baseline["previous_fe_manifest_backend_sha"] == manifest_bff
+    assert baseline["observed_live_bff_sha"] == manifest_bff
+    assert baseline["deployed_not_accepted_run_id"] is None
+    assert baseline["baseline_source"] == "accepted_frontend_pair_manifest+live_bff_match"
+
+
+def test_rollback_baseline_step_accepts_served_bff_after_deployed_not_accepted_root(tmp_path: Path) -> None:
+    """Dry replay of Root 48282927391 inputs (drift after deployed-not-accepted Root 48203338889)."""
+    served_bff = "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c"
+    manifest_bff = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+    runs, jobs_by_run, artifacts_by_run, zips = _root_48203338889_fixtures()
+    proc, outputs, baseline, api_calls = _run_rollback_baseline_step(
+        tmp_path,
+        manifest_backend=manifest_bff,
+        served_backend=served_bff,
+        frontend_sha=fe_sha,
+        backend_commits_on_dev=(manifest_bff, served_bff),
+        frontend_commits_on_dev=(fe_sha,),
+        runs=runs,
+        jobs_by_run=jobs_by_run,
+        artifacts_by_run=artifacts_by_run,
+        artifact_zips=zips,
+        current_run_id="48299999999",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert api_calls
+    assert outputs["sha"] == served_bff
+    assert outputs["manifest_backend_sha"] == manifest_bff
+    assert outputs["frontend_sha"] == fe_sha
+    assert baseline is not None
+    assert baseline["previous_backend_sha"] == served_bff
+    assert baseline["previous_fe_manifest_backend_sha"] == manifest_bff
+    assert baseline["observed_live_bff_sha"] == served_bff
+    assert baseline["deployed_not_accepted_run_id"] == "48203338889"
+    assert baseline["baseline_source"] == "accepted_frontend_pair_manifest+served_bff_after_deployed_not_accepted"
+
+
+def test_rollback_baseline_step_fails_closed_on_unexplained_drift_on_dev(tmp_path: Path) -> None:
+    """A served BFF that is on dev but does not match a deployed_not_accepted Root fails closed."""
+    served_bff = "1" * 40
+    manifest_bff = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+    runs, jobs_by_run, artifacts_by_run, zips = _root_48203338889_fixtures()
+    proc, outputs, baseline, _ = _run_rollback_baseline_step(
+        tmp_path,
+        manifest_backend=manifest_bff,
+        served_backend=served_bff,
+        frontend_sha=fe_sha,
+        backend_commits_on_dev=(manifest_bff, served_bff),
+        frontend_commits_on_dev=(fe_sha,),
+        runs=runs,
+        jobs_by_run=jobs_by_run,
+        artifacts_by_run=artifacts_by_run,
+        artifact_zips=zips,
+        current_run_id="48299999999",
+    )
+    assert proc.returncode != 0
+    assert "fails closed" in proc.stderr
+    assert outputs == {}
+    assert baseline is None
+
+
+def test_rollback_baseline_step_fails_closed_when_drift_sha_is_not_on_dev(tmp_path: Path) -> None:
+    """A drifted live BFF SHA that is not an ancestor of origin/dev fails closed before API calls."""
+    served_bff = "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c"
+    manifest_bff = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+    runs, jobs_by_run, artifacts_by_run, zips = _root_48203338889_fixtures()
+    proc, outputs, baseline, api_calls = _run_rollback_baseline_step(
+        tmp_path,
+        manifest_backend=manifest_bff,
+        served_backend=served_bff,
+        frontend_sha=fe_sha,
+        backend_commits_on_dev=(manifest_bff,),  # served_bff intentionally NOT on dev
+        frontend_commits_on_dev=(fe_sha,),
+        runs=runs,
+        jobs_by_run=jobs_by_run,
+        artifacts_by_run=artifacts_by_run,
+        artifact_zips=zips,
+        current_run_id="48299999999",
+    )
+    assert proc.returncode != 0
+    assert "not contained in Pantheon dev" in proc.stderr
+    assert api_calls == []
+    assert outputs == {}
+    assert baseline is None
+
+
+def test_rollback_baseline_step_fails_closed_when_latest_root_was_not_deployed_not_accepted_or_switched_fe(
+    tmp_path: Path,
+) -> None:
+    """If the latest backend-switching Root ended accepted or ran a frontend deploy, drift fails closed."""
+    served_bff = "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c"
+    manifest_bff = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+    for label, kwargs in (
+        ("accepted_outcome", {"outcome": "accepted"}),
+        ("frontend_switched", {"outcome": "deployed_not_accepted", "fe_deploy_run_id": "999999"}),
+    ):
+        sub = tmp_path / label
+        sub.mkdir()
+        runs, jobs_by_run, artifacts_by_run, zips = _root_48203338889_fixtures(**kwargs)
+        proc, outputs, baseline, _ = _run_rollback_baseline_step(
+            sub,
+            manifest_backend=manifest_bff,
+            served_backend=served_bff,
+            frontend_sha=fe_sha,
+            backend_commits_on_dev=(manifest_bff, served_bff),
+            frontend_commits_on_dev=(fe_sha,),
+            runs=runs,
+            jobs_by_run=jobs_by_run,
+            artifacts_by_run=artifacts_by_run,
+            artifact_zips=zips,
+            current_run_id="48299999999",
+        )
+        assert proc.returncode != 0, label
+        assert "fails closed" in proc.stderr, label
+        assert outputs == {} and baseline is None

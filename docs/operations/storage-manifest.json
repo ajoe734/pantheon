@@ -8087,6 +8087,29 @@
    "size": "service|reference|image_id lines, about 31 lines, a few KB",
    "task": "DEV-COMPENSATION-RETAG-BASELINE-20261208",
    "writer": "scripts/deploy_nonprod_vm.sh record_dev_compose_image_refs inside the existing baseline folder, atomic mv, mode 0600; no new scheduler or recurring writer"
+  },
+  {
+   "bound_proof": {
+    "contains": "doc[\"agents\"][spec.persona_id] = desired_record",
+    "file": "integrations/openclaw/persona_agent_sync.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "rewritten only when a persona's governed tool profile, revision, tenant or grants change (sync, grant, revoke, rollback) or an ensure finds the stored record differs; an unchanged ensure writes 0 bytes",
+   "cap": "one record keyed by agent id per persona agent; records are replaced in place, never appended",
+   "cleanup": "overwrite in place; a persona's record is replaced on its next sync; no history is kept",
+   "count_at_hosted_scale": "1 file in the OpenClaw state dir plus one transient same-directory .tmp sibling during replace",
+   "growth_per_day": "0 net bytes per day without a grant change; overwrite only, no history",
+   "kind": "atomic_json_sidecar",
+   "name": "pantheon-agent-governance-metadata.json",
+   "owner": "persona tool profile / PERSONA-TOOL-R1 P1-B",
+   "readers": [
+    "services/openclaw-gateway-adapter/main.py _persona_agent_registry_lookup and the tool-profile and governed-servers GET routes",
+    "integrations/openclaw/persona_agent_sync.py readback_agent_tool_profile"
+   ],
+   "register_class": "R1",
+   "size": "one record per ordinary persona agent (about 3 on Dev hosted, tens at most), each under 4 KB with grants and a 64 hex digest; the file stays under 256 KB",
+   "task": "PERSONA-TOOL-R1-P1B-OPENCLAW-SCHEMA-AND-V3-20261209",
+   "writer": "integrations/openclaw/persona_agent_sync.py _reconcile_agent_model_policy via _write_governance_metadata, only under agent_registry_lock, tmp file + fsync + os.replace in the OpenClaw state dir; no scheduler or recurring writer"
   }
  ]
 }
