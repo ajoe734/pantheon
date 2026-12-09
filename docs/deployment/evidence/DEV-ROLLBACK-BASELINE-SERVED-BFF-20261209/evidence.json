@@ -8,7 +8,7 @@
   },
   "owner": "Antigravity",
   "reviewer": "Claude",
-  "generated_at_utc": "2026-12-09T13:36:00Z",
+  "generated_at_utc": "2026-12-09T14:15:00Z",
   "delivery_state": {
     "current": "pre_merge_pr_candidate",
     "merged": "when the PR merges into ajoe734/pantheon dev",
@@ -216,14 +216,44 @@
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py",
         "result": "wall-clock check ok; 18 passed in 0.93s (exit 0)"
+      },
+      {
+        "command": "bash -n scripts/deploy_nonprod_vm.sh && .venv-pantheon/bin/python3 -m pytest -q scripts/test_fetch_dev_artifact_evidence.py",
+        "result": "119 passed (exit 0); fixes Persona provisioning owner contracts failure on bare optional env var in run_dev_artifact_driver"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_shared_deploy_workflow_disabled.py scripts/test_deploy_nonprod_bff_source_sha_contract.py scripts/test_deploy_nonprod_caddy_bootstrap_contract.py scripts/test_deploy_nonprod_telemetry_prune.py scripts/test_deploy_planning_runtime_paths.py scripts/test_deploy_runtime_state_contract.py scripts/test_dev_artifact_compensation_evidence.py scripts/test_dev_deployment_tenant.py scripts/test_dev_green_commit_deploy_trigger.py scripts/test_dev_release_artifact_retention.py scripts/test_fetch_dev_artifact_evidence.py scripts/test_l2_extraction_deploy_switch_contract.py scripts/test_memory_llm_bridge_deploy_switch_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_openclaw_gateway_plugin_rollback_contract.py scripts/test_verify_bff_live_evidence_artifact.py scripts/test_verify_e2e_deployment_lifecycle.py",
+        "result": "543 passed, 18 skipped in 36.94s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_dev_deploy_worktree_isolation_contract.py scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_deploy_nonprod_vm.py::test_paper_fleet_large_monitoring_response_preserves_readiness_gate",
+        "result": "21 passed in 21.65s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_dev_environment_lease_deploy_contract.py -k 'not test_dev_environment_lease_deploy_contract or rollback_baseline'",
+        "result": "332 passed, 226 deselected in 25.68s (exit 0)"
       }
     ]
   },
+  "ci_repair_history": [
+    {
+      "prior_pr_head": "b82e875f4fc888284bfa427d74abf318998b60a5",
+      "failing_check": "Persona provisioning owner contracts (run 48315329993)",
+      "failing_test": "scripts/test_fetch_dev_artifact_evidence.py::test_build_restore_remote_script_exports_all_shell_and_runtime_vars_and_executes_under_env_i",
+      "root_cause": "run_dev_artifact_driver in scripts/deploy_nonprod_vm.sh expanded optional PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA without :- inside non-empty guards, failing the static bash -u export parity check for build_restore_remote_script.",
+      "fix": "Use ${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-} consistently in scripts/deploy_nonprod_vm.sh (and update the matching static assertion in scripts/test_nonprod_dev_artifact_workflow.py) so optional mixed-baseline env vars remain safe under set -u when unexported."
+    }
+  ],
   "residual_findings": [
     {
       "finding": "scripts/test_dev_environment_lease_deploy_contract.py::test_dev_root_phase_failure_prevents_release_admission_and_switch (line 1358) fails on origin/dev because PR #8617 (8c4e02f69, DEV-COMPENSATION-RETAG-BASELINE-20261208) added `repoint_dev_compose_image_refs || true;` to scripts/deploy_nonprod_vm.sh:9647 without updating that exact-string assertion.",
       "scope_relation": "outside_task_scope_preexisting_on_origin_dev",
       "recommended_register_class": "RC1 (dev deployment test contract sync for DEV-COMPENSATION-RETAG-BASELINE-20261208)"
+    },
+    {
+      "finding": "scripts/test_deploy_nonprod_bootstrap_contract.py (not part of CI test inventory; also has 2 pre-existing stale budget=120 vs 300 failures on origin/dev) still asserts `PREVIOUS_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_backend_sha }}` in test_workflow_coordinate_release_passes_predecessor_pair_shas (line 223), whereas coordinate-dev-release.frontend_release now passes needs.deploy-dev.outputs.previous_fe_manifest_backend_sha.",
+      "scope_relation": "outside_declared_task_artifact_contract",
+      "recommended_register_class": "RC1 (dev deployment legacy non-CI test contract sync)"
     }
   ]
 }

@@ -626,7 +626,7 @@ def test_deploy_nonprod_vm_forwards_and_validates_previous_fe_manifest_backend_s
     text = deploy_script.read_text(encoding="utf-8")
     assert subprocess.run(["bash", "-n", str(deploy_script)], capture_output=True).returncode == 0
     assert "PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA" in text
-    assert '--previous-fe-manifest-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}"' in text
+    assert '--previous-fe-manifest-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}"' in text
     assert 'artifact restore requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA' in text
     assert 'sealed artifact operation requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA' in text
 

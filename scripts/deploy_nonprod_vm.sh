@@ -236,7 +236,7 @@ validate_artifact_restore_request() {
       || error "artifact restore requires ${variable}"
   done
   if [[ -n "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" ]]; then
-    [[ "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}" =~ ^[0-9a-f]{40}$ ]] \
+    [[ "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
       || error "artifact restore requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"
   fi
   for name in MANIFEST_PATH DRIVER_PATH COMPOSE_FILE; do
@@ -8648,7 +8648,7 @@ run_dev_artifact_driver() {
   [[ -z "${PANTHEON_DEV_ROLLBACK_BACKEND_SHA:-}" || "${PANTHEON_DEV_ROLLBACK_BACKEND_SHA}" == "${PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA}" ]] \
     || error "requested rollback SHA differs from the sealed previous backend"
   if [[ -n "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" ]]; then
-    [[ "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}" =~ ^[0-9a-f]{40}$ ]] \
+    [[ "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
       || error "sealed artifact operation requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"
   fi
 
@@ -8750,8 +8750,8 @@ ARTIFACT_PY
   local -a roundtrip_args=()
   [[ "${PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY:-}" == "true" ]] && roundtrip_args=(--roundtrip-steady)
   local -a fe_manifest_backend_args=()
-  if [[ -n "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" && "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}" != "${PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA}" ]]; then
-    fe_manifest_backend_args=(--previous-fe-manifest-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}")
+  if [[ -n "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" && "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" != "${PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA}" ]]; then
+    fe_manifest_backend_args=(--previous-fe-manifest-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}")
   fi
   with_dev_bff_runtime_env "${runtime_sha}" false \
     python3 "${PANTHEON_DEV_ARTIFACT_DRIVER_PATH}" "${operation}" \
