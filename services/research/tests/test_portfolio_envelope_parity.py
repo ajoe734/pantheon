@@ -52,6 +52,9 @@ def recorded_binding(artifact, prepared, index):
         symbol = instrument.replace(".TWSE", ".TW")
         snapshots[symbol] = {"symbol": symbol, "closes": features["close"], "features": features,
             "event_time": date + "T05:30:00Z", "observed_at": date + "T06:00:00Z",
+            # The Source snapshot publishes the session's official open in ``opens``; the decision mark
+            # reads its own session open only from there (PAPER-DECISION-MARK-SESSION-OPEN-R1-20261209).
+            "opens": [{"event_time": date + "T00:00:00Z", "open": features["open"][-1]}],
             "source_ref": "recorded:twse:STOCK_DAY:202410-202411:" + symbol}
     binding.pop("market_input", None)
     binding["market_inputs"] = snapshots
