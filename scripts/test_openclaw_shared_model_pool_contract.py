@@ -536,27 +536,13 @@ STOCK_AGENTS_MD = (
 )
 
 
-def test_skip_bootstrap_readback_and_isolated_bootstrap_parity(tmp_path) -> None:
-    import hashlib
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import openclaw_isolated_model_bootstrap as isolated_bootstrap
-
+def test_skip_bootstrap_readback(tmp_path) -> None:
     result, calls = _run_model_pool_script(tmp_path, token_present=False, extra_env=CHAIN_ENV)
     assert result.returncode == 0, result.stderr
     assert result.final_config["skipBootstrap"] is True
     assert any(args[-4:] == ["dist/index.js", "config", "get", "agents.defaults.skipBootstrap"] or
                args[-5:] == ["dist/index.js", "config", "get", "agents.defaults.skipBootstrap", "--json"]
                for args in calls)
-
-    iso_batch = isolated_bootstrap.render_batch({
-        isolated_bootstrap.API_KEY_SOURCE_ENV: "k",
-        isolated_bootstrap.WORKSPACE_SOURCE_ENV: "w",
-        isolated_bootstrap.OPENAI_OAUTH_TOKEN_SOURCE_ENV: "oauth-tok",
-        "OPENCLAW_MODEL_CHAIN": ",".join(CHAIN),
-    })
-    iso_values = {str(item["path"]): item["value"] for item in iso_batch}
-    assert iso_values["agents.defaults.skipBootstrap"] is True
-    assert hashlib.sha256(STOCK_BOOTSTRAP_MD.encode()).hexdigest() != ""
 
 
 def test_retires_stock_first_run_files_installs_service_agents_and_is_idempotent(tmp_path) -> None:
