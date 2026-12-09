@@ -1,0 +1,12 @@
+{
+  "task_id": "BFF-TRADING-PERFORMANCE-ACCOUNT-LINEAGE-SAMPLES-20261209",
+  "status": "merged_pending",
+  "change": "extract_known_ledger_observations accepts samples whose binding_id is in the summary's verified paper_account_lineage_binding_ids (shared helper record_lineage_binding_ids, also used by quarterly ranking).",
+  "tests": {
+    "new": "services/control-plane/bff/tests/test_trading_performance_account_lineage.py (5 passed)",
+    "green": ["test_bff_b3_trading_pulse.py", "test_bff_management_cockpit.py", "portfolio book / quarterly / lineage BFF tests"],
+    "preexisting_failures_identical_on_dev": "10 failures in test_ppl_alloc_012_ranking_projection, test_strategy_ranking_router, test_persona_evaluator_mounted_ranking (same before/after this change)"
+  },
+  "hosted_check": {"status": "pending", "note": "Requires a Root to serve this change; then read GET /bff/management/trading-pulse and cockpit ranking for 衡岳 (rt-3b65a843) read-only and record here."},
+  "delivery": {"merged": false, "deployed": false, "accepted": false}
+}

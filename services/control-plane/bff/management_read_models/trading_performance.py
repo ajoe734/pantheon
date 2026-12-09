@@ -500,6 +500,19 @@ def _telemetry_is_explicitly_stale(raw: Mapping[str, Any]) -> bool:
     return False
 
 
+def record_lineage_binding_ids(record: Mapping[str, Any]) -> Set[str]:
+    """Verified paper-account lineage binding ids published on a summary/record.
+
+    Shared rule (also used by the quarterly ranking): a non-list or any
+    malformed (non-string / blank) entry invalidates the whole lineage.
+    """
+    raw = record.get("paper_account_lineage_binding_ids")
+    if not isinstance(raw, list):
+        return set()
+    ids = [item for item in raw if isinstance(item, str) and item.strip()]
+    return set(ids) if len(ids) == len(raw) else set()
+
+
 def _extract_known_ledger_observations(
     raw: Mapping[str, Any],
     *,
@@ -514,6 +527,7 @@ def _extract_known_ledger_observations(
     """
     samples_by_at: Dict[datetime, Dict[str, Any]] = {}
     post_close_failure: Optional[str] = None
+    lineage = record_lineage_binding_ids(raw)
     for obs in raw.get("quarter_equity_observations") or []:
         if not isinstance(obs, Mapping):
             continue
@@ -521,7 +535,7 @@ def _extract_known_ledger_observations(
         obs_bid = str(obs.get("binding_id") or "").strip()
         if obs_rid and runtime_id and obs_rid != runtime_id:
             continue
-        if binding_id and obs_bid and obs_bid != binding_id:
+        if binding_id and obs_bid and obs_bid != binding_id and obs_bid not in lineage:
             continue
         if obs.get("status") != "known":
             reason = str(obs.get("reason") or "").strip()
