@@ -1070,6 +1070,9 @@ def hosted_scale_client(monkeypatch, tmp_path, _saved_evaluator_result_stub):
                 assert client.get(route, headers={"Authorization": source._make_auth_header()}).status_code == 200
             monkeypatch.setattr(ps, "_pm12_attach_ranking_snapshot", closure_vars["attach"])
 
+    from services.control_plane.bff.management_read_models.cockpit_read_model import COCKPIT_READ_MODEL
+
+    COCKPIT_READ_MODEL.clear()
     reads.cockpit_snapshots.clear()
     ps._pm12_league_rows_cache_clear()
     ps._persona_fleet_shared_cache_clear()

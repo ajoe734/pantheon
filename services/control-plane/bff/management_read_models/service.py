@@ -76,13 +76,12 @@ from services.control_plane.bff.models import (
 )
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as _FuturesTimeoutError, wait as _futures_wait
 from services.control_plane.bff.core.owner_reads import (
-    ReadGrace,
     ReadSnapshots,
     authorization,
     cached_owner_call,
     capture_narrow_port_unavailable,
     management_read_deadline,
-    management_read_grace,
+    referenced_personas_only,
     remaining_management_read_budget,
     request_read_scope,
     selected_tenant,
@@ -104,6 +103,14 @@ from services.control_plane.bff.governance.human_inbox import (
     read_pending_approval_queue_items,
 )
 from services.control_plane.bff.governance.service import human_inbox_surface_timeout_seconds
+from services.control_plane.bff.management_read_models.cockpit_read_model import (
+    BUILD_DEADLINE_SECONDS,
+    COCKPIT_READ_MODEL,
+    SECTION_SURFACES,
+    cockpit_key,
+    section_failure,
+    unavailable_section,
+)
 from services.control_plane.bff.management_read_models.models import ManagementObservation
 from services.control_plane.bff.management_read_models.trading_performance import (
     _ISO_CURRENCY_PLACEHOLDERS,
@@ -194,230 +201,6 @@ _COCKPIT_SECTION_EXECUTOR = ThreadPoolExecutor(
 _MANAGEMENT_STORE_OVERRIDE: ContextVar[Optional[Any]] = ContextVar(
     "bff_management_store_override", default=None
 )
-
-
-# Per-section last complete value for the overview cockpit. Failure-only reuse
-# (same ReadSnapshots pattern as meetings/client.py _INBOX_MEETING_SNAPSHOTS):
-# consulted only when a section missed the read budget or timed out. In-process,
-# keyed by a digest of the caller credential, never the credential itself.
-_COCKPIT_LAST_GOOD_SECTIONS = {
-    "trading_pulse": "management_trading_pulse",
-    "today": "today",
-    "attention": "attention",
-    "capital_snapshot": "capital_snapshot",
-}
-_COCKPIT_LAST_GOOD_MAX_AGE_ENV = "PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS"
-_COCKPIT_LAST_GOOD_DEFAULT_MAX_AGE_SECONDS = 300.0
-_COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS = 600.0
-_COCKPIT_SECTION_LAST_GOOD = ReadSnapshots(
-    entries=256, bytes_limit=16 * 1024 * 1024,
-    ttl=_COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS, ttl_limit=_COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS,
-)
-_COCKPIT_LAST_GOOD_BAD_REASONS = frozenset({"read_timeout", "section_error", "capital_read_error"})
-
-
-# Late completion (BFF-COCKPIT-LATE-SECTION-COMPLETION-20261208): when the
-# response deadline passes with last-good sections unfinished or unsubmitted,
-# they continue on the existing section executor until the grace deadline and
-# remember each completed value through the one last-good store above.
-_COCKPIT_GRACE_ENV = "PANTHEON_BFF_COCKPIT_LATE_COMPLETION_GRACE_SECONDS"
-_COCKPIT_GRACE_DEFAULT_SECONDS = 20.0
-_COCKPIT_GRACE_CAP_SECONDS = 30.0
-_COCKPIT_CONTINUATION_CAP = 4
-_COCKPIT_CONTINUATIONS: Dict[tuple, "_CockpitContinuation"] = {}
-_COCKPIT_CONTINUATIONS_LOCK = threading.Lock()
-
-
-def _cockpit_grace_seconds() -> float:
-    raw = os.getenv(_COCKPIT_GRACE_ENV)
-    try:
-        value = float(raw) if raw is not None and raw.strip() else _COCKPIT_GRACE_DEFAULT_SECONDS
-    except (TypeError, ValueError):
-        value = _COCKPIT_GRACE_DEFAULT_SECONDS
-    return max(0.0, min(value, _COCKPIT_GRACE_CAP_SECONDS))
-
-
-def _cockpit_continuation_key(view: Optional[str]) -> Optional[tuple]:
-    auth = authorization.get()
-    if view != "overview" or not auth:
-        return None
-    return (hashlib.sha256(auth.encode()).digest(), selected_tenant.get(), view)
-
-
-class _CockpitContinuation:
-    """Bookkeeping of one caller's background completion; holds no data and no thread."""
-
-    def __init__(self, key: tuple) -> None:
-        self.key = key
-        self.outstanding = 0
-        self.closed = False
-        self.lock = threading.Lock()
-
-    def track(self, future: Any, on_done: Optional[Callable[[Any], None]] = None) -> None:
-        with self.lock:
-            self.outstanding += 1
-
-        def _finished(fut: Any) -> None:
-            try:
-                if on_done is not None and not fut.cancelled():
-                    on_done(fut)
-            except Exception as exc:
-                log.warning("bff.cockpit continuation step failed: %s", type(exc).__name__)
-            finally:
-                with self.lock:
-                    self.outstanding -= 1
-                    release = self.outstanding <= 0 and self.closed
-                if release:
-                    self.release()
-
-        future.add_done_callback(_finished)
-
-    def close(self) -> None:
-        """No more futures will be added by the coordinator; release when idle."""
-        with self.lock:
-            self.closed = True
-            release = self.outstanding <= 0
-        if release:
-            self.release()
-
-    def release(self) -> None:
-        with _COCKPIT_CONTINUATIONS_LOCK:
-            if _COCKPIT_CONTINUATIONS.get(self.key) is self:
-                del _COCKPIT_CONTINUATIONS[self.key]
-
-
-def _cockpit_begin_continuation(view: Optional[str]) -> Optional[_CockpitContinuation]:
-    """One continuation per caller digest, tenant and view; a process-wide cap."""
-    key = _cockpit_continuation_key(view)
-    if key is None:
-        return None
-    with _COCKPIT_CONTINUATIONS_LOCK:
-        if key in _COCKPIT_CONTINUATIONS or len(_COCKPIT_CONTINUATIONS) >= _COCKPIT_CONTINUATION_CAP:
-            return None
-        cont = _CockpitContinuation(key)
-        _COCKPIT_CONTINUATIONS[key] = cont
-        return cont
-
-
-def _cockpit_last_good_max_age() -> float:
-    raw = os.getenv(_COCKPIT_LAST_GOOD_MAX_AGE_ENV)
-    try:
-        value = float(raw) if raw is not None and raw.strip() else _COCKPIT_LAST_GOOD_DEFAULT_MAX_AGE_SECONDS
-    except (TypeError, ValueError):
-        value = _COCKPIT_LAST_GOOD_DEFAULT_MAX_AGE_SECONDS
-    return max(0.0, min(value, _COCKPIT_LAST_GOOD_MAX_AGE_CAP_SECONDS))
-
-
-def _cockpit_last_good_key(view: Optional[str], name: str) -> Optional[tuple]:
-    auth = authorization.get()
-    if view != "overview" or not auth or name not in _COCKPIT_LAST_GOOD_SECTIONS:
-        return None
-    return (hashlib.sha256(auth.encode()).digest(), selected_tenant.get(), view, name)
-
-
-def _cockpit_section_surface(name: str, value: Any) -> Optional[Dict[str, Any]]:
-    surfaces = ((value.get("meta") or {}).get("surfaces") or {}) if isinstance(value, dict) else {}
-    surf = surfaces.get(_COCKPIT_LAST_GOOD_SECTIONS[name])
-    if surf is None and name == "trading_pulse":
-        surf = surfaces.get("trading_pulse")
-    return surf if isinstance(surf, dict) else None
-
-
-def _cockpit_value_rememberable(name: str, value: Any) -> bool:
-    """True for a complete, non-failed section value of a last-good section."""
-    if not isinstance(value, dict):
-        return False
-    surf = _cockpit_section_surface(name, value)
-    if not isinstance(surf, dict):
-        return False
-    if (
-        surf.get("status") == "unavailable" or surf.get("reason") in _COCKPIT_LAST_GOOD_BAD_REASONS
-        or surf.get("source") in {"incomplete_read", "management_read_timeout", "error"}
-    ):
-        return False
-    if name == "trading_pulse":
-        inner = value.get("data") if isinstance(value.get("data"), dict) else value
-        scope = (inner.get("summary") or {}).get("operator_scope") if isinstance(inner, dict) else None
-        if not isinstance(scope, dict) and isinstance(value.get("operator_scope"), dict):
-            scope = value["operator_scope"]
-        if isinstance(scope, dict) and scope.get("status") in {"unavailable", "partial"}:
-            return False
-        roster = ((value.get("meta") or {}).get("surfaces") or {}).get("runtime_roster")
-        if isinstance(roster, dict) and roster.get("status") == "unavailable":
-            return False
-    return True
-
-
-def _cockpit_health_usable(value: Any) -> bool:
-    if not isinstance(value, dict):
-        return False
-    surf = ((value.get("meta") or {}).get("surfaces") or {}).get("health_status")
-    return not (isinstance(surf, dict) and surf.get("status") == "unavailable")
-
-
-def _cockpit_remember_section(view: Optional[str], name: str, value: Any) -> None:
-    """Remember a completed, non-failed section value; failures never replace it."""
-    key = _cockpit_last_good_key(view, name)
-    if key is None or not isinstance(value, dict):
-        return
-    if not _cockpit_value_rememberable(name, value):
-        return
-    try:
-        stored = {
-            "value": deepcopy(value),
-            "last_known_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "stored_at": _COCKPIT_SECTION_LAST_GOOD.clock(),
-        }
-    except Exception:
-        return
-    _COCKPIT_SECTION_LAST_GOOD.remember(key, stored)
-
-
-def _cockpit_parse_utc(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
-
-
-def _cockpit_last_good_section(
-    view: Optional[str], name: str, snapshot_at: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-    """A private copy of the last complete section value, labelled, or None.
-
-    A remembered value completed after ``snapshot_at`` is the section's
-    completed value for this response: returned unlabelled (no cache marker).
-    """
-    key = _cockpit_last_good_key(view, name)
-    max_age = _cockpit_last_good_max_age()
-    if key is None or max_age <= 0.0:
-        return None
-    cached = _COCKPIT_SECTION_LAST_GOOD.lookup(key)
-    if cached is None or _COCKPIT_SECTION_LAST_GOOD.clock() - cached["stored_at"] > max_age:
-        return None
-    value = deepcopy(cached["value"])
-    if snapshot_at is not None:
-        known_dt = _cockpit_parse_utc(cached["last_known_at"])
-        snap_dt = _cockpit_parse_utc(snapshot_at)
-        if known_dt is not None and snap_dt is not None and known_dt > snap_dt:
-            value.pop("_cockpit_last_good_newer", None)
-            value["_cockpit_last_good_newer"] = True
-            return value
-    surfaces = value.setdefault("meta", {}).setdefault("surfaces", {})
-    surface_key = _COCKPIT_LAST_GOOD_SECTIONS[name]
-    if surface_key not in surfaces and name == "trading_pulse" and "trading_pulse" in surfaces:
-        surface_key = "trading_pulse"
-    surfaces[surface_key] = dict(surfaces.get(surface_key) or {"source": "last_good"}, status="degraded", staleness={
-        "served_from": "cache", "last_known_at": cached["last_known_at"],
-    })
-    return value
-
 
 
 def _cockpit_shared_runtime_bindings(store: Any) -> List[Dict[str, Any]]:
@@ -2137,7 +1920,7 @@ def _pulse_operator_scope(store: Any, bindings: List[Dict[str, Any]], directory:
                     raise RuntimeError("operator roster owner unavailable")
         if directory is None:
             with capture_narrow_port_unavailable() as dir_unavailable:
-                directory = shared_persona_directory_list(store, lambda: store.list_personas())
+                directory = shared_persona_directory_list(store, lambda: store.list_personas(), bindings)
             if dir_unavailable:
                 raise RuntimeError("persona directory owner unavailable")
         if not isinstance(directory, list):
@@ -4384,7 +4167,7 @@ class ManagementService:
             persona_directory_unavailable = False
             if has_persona_runtime_scope:
                 try:
-                    fetched = shared_persona_directory_list(store, lambda: store.list_personas())
+                    fetched = shared_persona_directory_list(store, lambda: store.list_personas(), runtime_bindings)
                     if isinstance(fetched, list):
                         raw_personas_for_health = [p for p in fetched if isinstance(p, dict)]
                 except Exception:
@@ -6454,8 +6237,120 @@ class ManagementService:
     # -----------------------------------------------------------------------
     # 7. Cockpit Aggregate
     # -----------------------------------------------------------------------
-    @read_model_snapshot
     def get_management_cockpit(
+        self,
+        snapshot_at: Optional[str] = None,
+        human_inbox: Optional[Dict[str, Any]] = None,
+        completed_sections: Optional[Dict[str, Any]] = None,
+        view: Optional[str] = None,
+        read_model_key: Optional[Tuple[str, Tuple[str, ...], str]] = None,
+    ) -> Dict[str, Any]:
+        """``view=overview`` is served from the tenant read model; the default view composes per request."""
+        if view == "overview":
+            return self.get_cockpit_overview_read_model(read_model_key)
+        return self._compose_management_cockpit(
+            snapshot_at=snapshot_at, human_inbox=human_inbox, completed_sections=completed_sections, view=view,
+        )
+
+    def get_cockpit_overview_read_model(
+        self, key: Optional[Tuple[str, Tuple[str, ...], str]] = None,
+    ) -> Dict[str, Any]:
+        """The stored overview for ``key``; reads never compose sections on this path."""
+        key = key or cockpit_key(selected_tenant.get(), (), "overview")
+        return COCKPIT_READ_MODEL.read(
+            key, executor=_COCKPIT_SECTION_EXECUTOR,
+            build=self._build_cockpit_overview_sections,
+            compose=lambda sections, built_at: self.compose_management_cockpit_sections(
+                dict(sections), snapshot_at=built_at, view="overview",
+            ),
+        )
+
+    def _build_cockpit_overview_sections(self, snap: str) -> Dict[str, Dict[str, Any]]:
+        """One rebuild: the existing section builders under the build deadline (not a response deadline).
+
+        Runs on the cockpit section executor in a copy of the reading caller's
+        context. A failed or late section is reported as a failure value and the
+        read model keeps that section's previous value.
+        """
+        from ..pm12.service import _control_room_capital_snapshot
+
+        deadline_token = management_read_deadline.set(time.monotonic() + BUILD_DEADLINE_SECONDS)
+        referenced_token = referenced_personas_only.set(True)
+        try:
+            store = self._resolve_store()
+            results: Dict[str, Dict[str, Any]] = {}
+            pending: Dict[Any, str] = {}
+            coordinator_context = copy_context()
+            deadline_reason = "build_deadline_exceeded"
+
+            def failure(name: str, reason: str) -> Dict[str, Any]:
+                return unavailable_section(name, reason, snapshot_at=snap, source="error")
+
+            def run(name: str, fn: Any) -> Dict[str, Any]:
+                if (remaining_management_read_budget() or 0.0) <= 0.0:
+                    return failure(name, deadline_reason)
+                try:
+                    value = fn()
+                    if not isinstance(value, dict):
+                        raise TypeError("Cockpit section must return an object")
+                    return value
+                except Exception as exc:
+                    log.warning("bff.cockpit section %s unavailable: %s", name, type(exc).__name__)
+                    return failure(name, deadline_reason if isinstance(exc, TimeoutError) else (
+                        "capital_read_error" if name == "capital_snapshot" else "section_error"))
+
+            def submit(name: str, fn: Any) -> None:
+                ctx = coordinator_context.copy()
+                pending[_COCKPIT_SECTION_EXECUTOR.submit(ctx.run, run, name, fn)] = name
+
+            def usable(name: str) -> bool:
+                return name in results and section_failure(name, results[name]) is None
+
+            with request_read_scope():
+                submit("runtime_health", lambda: self.get_operator_health_status(snapshot_at=snap))
+                submit("trading_pulse", lambda: self.get_trading_pulse(
+                    snapshot_at=snap, include_outcomes=True))
+                submit("capital_snapshot", lambda: _control_room_capital_snapshot(store, snapshot_at=snap))
+                today_submitted = attention_submitted = False
+                try:
+                    while pending:
+                        done, _ = _futures_wait(
+                            pending, timeout=remaining_management_read_budget(), return_when=FIRST_COMPLETED,
+                        )
+                        if not done:
+                            break
+                        for future in done:
+                            name = pending.pop(future)
+                            results[name] = future.result()
+                        # Dependents start only after their upstream sections finished.
+                        if not today_submitted and "trading_pulse" in results:
+                            today_submitted = True
+                            if usable("trading_pulse"):
+                                submit("today", lambda: self._build_cockpit_today_section(
+                                    trading_pulse=results["trading_pulse"], snapshot_at=snap))
+                            else:
+                                results["today"] = failure("today", "dependency_unavailable")
+                        if not attention_submitted and {"runtime_health", "trading_pulse"} <= results.keys():
+                            attention_submitted = True
+                            if usable("trading_pulse") and usable("runtime_health"):
+                                submit("attention", lambda: self._build_cockpit_attention_section(
+                                    runtime_health=results["runtime_health"],
+                                    trading_pulse=results["trading_pulse"], snapshot_at=snap))
+                            else:
+                                results["attention"] = failure("attention", "dependency_unavailable")
+                finally:
+                    for future, name in pending.items():
+                        future.cancel()
+                        results.setdefault(name, failure(name, deadline_reason))
+            for name in SECTION_SURFACES:
+                results.setdefault(name, failure(name, deadline_reason))
+            return results
+        finally:
+            referenced_personas_only.reset(referenced_token)
+            management_read_deadline.reset(deadline_token)
+
+    @read_model_snapshot
+    def _compose_management_cockpit(
         self,
         snapshot_at: Optional[str] = None,
         human_inbox: Optional[Dict[str, Any]] = None,
@@ -6481,28 +6376,9 @@ class ManagementService:
             except Exception as exc:
                 log.warning("bff.cockpit section %s unavailable: %s", name, type(exc).__name__)
                 value = {"meta": {"surfaces": {surface_key: {
-                    "status": "unavailable", "source": "error",
-                    "reason": ("read_timeout" if isinstance(exc, TimeoutError) else "capital_read_error")
-                    if name == "capital_snapshot" else (
-                        "read_timeout" if isinstance(exc, TimeoutError) and name in _COCKPIT_LAST_GOOD_SECTIONS
-                        else "section_error"),
+                    "status": "unavailable", "source": "error", "reason": "section_error",
                 }}}}
-            # A computation that finishes after the deadline is still remembered
-            # for the next read; failures are filtered out inside. A section
-            # holding a grace window is not remembered past its grace deadline.
-            grace = management_read_grace.get()
-            inputs_ok = True
-            if name in ("today", "attention"):
-                # A dependent built from a failed upstream must never replace the last good value.
-                inputs_ok = _cockpit_value_rememberable("trading_pulse", results.get("trading_pulse")) and (
-                    name == "today" or _cockpit_health_usable(results.get("runtime_health")))
-            if inputs_ok and (grace is None or grace.denied or time.monotonic() <= grace.grace_deadline):
-                _cockpit_remember_section(view, name, value)
-            if grace is not None and management_read_deadline.get() is not None:
-                # Response-side publication stays bound to the response deadline.
-                after_remaining = management_read_deadline.get() - time.monotonic()
-            else:
-                after_remaining = remaining_management_read_budget()
+            after_remaining = remaining_management_read_budget()
             if after_remaining is None or after_remaining > 0.0 or name in ("runtime_health", "operator_home"):
                 sections[name] = value
             return value
@@ -6511,8 +6387,7 @@ class ManagementService:
             cockpit_warm_futures: List[Any] = []
             store = self._resolve_store()
             if (
-                view != "overview"
-                and human_inbox is None
+                human_inbox is None
                 and store is not None
                 and _is_unpatched_port_method(store, "list_personas")
                 and _is_unpatched_port_method(store, "list_persona_league")
@@ -6525,85 +6400,11 @@ class ManagementService:
                             cockpit_warm_futures.append(_warm)
             pending: Dict[Any, str] = {}
             results: Dict[str, Dict[str, Any]] = {}
-
-            response_deadline = management_read_deadline.get()
-            grace: Optional[ReadGrace] = None
-            if view == "overview" and response_deadline is not None and _cockpit_continuation_key(view) is not None:
-                grace_seconds = _cockpit_grace_seconds()
-                if grace_seconds > 0.0:
-                    grace = ReadGrace(response_deadline, response_deadline + grace_seconds)
-            continuation: List[Optional[_CockpitContinuation]] = [None]
-
-            # Dependents spawned from a completion callback run on a worker
-            # thread whose own context lacks the caller's credential, request
-            # cache and deadline, so every spawn copies the coordinator's.
             coordinator_context = copy_context()
 
-            def spawn(name: str, surface: str, fn: Any) -> Any:
-                ctx = coordinator_context.copy()
-                if grace is not None and name in _COCKPIT_LAST_GOOD_SECTIONS:
-                    ctx.run(management_read_grace.set, grace)
-                return _COCKPIT_SECTION_EXECUTOR.submit(ctx.run, _section, name, surface, fn)
-
             def submit(name: str, surface: str, fn: Any) -> None:
-                pending[spawn(name, surface, fn)] = name
-
-            def build_today() -> Dict[str, Any]:
-                return self._build_cockpit_today_section(trading_pulse=results["trading_pulse"], snapshot_at=snap)
-
-            def build_attention() -> Dict[str, Any]:
-                return self._build_cockpit_attention_section(
-                    runtime_health=results["runtime_health"], trading_pulse=results["trading_pulse"], snapshot_at=snap,
-                )
-
-            background_lock = threading.RLock()
-            background_submitted: Set[str] = set()
-
-            def background_ready() -> List[Any]:
-                """Dependents whose inputs are valid and whose grace has not expired."""
-                if grace is None or grace.denied or time.monotonic() > grace.grace_deadline:
-                    return []
-                ready = []
-                pulse_ok = "trading_pulse" in results and _cockpit_value_rememberable("trading_pulse", results["trading_pulse"])
-                if pulse_ok and "today" not in background_submitted:
-                    background_submitted.add("today")
-                    ready.append(("today", build_today))
-                if (
-                    pulse_ok and "runtime_health" in results and _cockpit_health_usable(results["runtime_health"])
-                    and "attention" not in background_submitted
-                ):
-                    background_submitted.add("attention")
-                    ready.append(("attention", build_attention))
-                return ready
-
-            def background_step(cont: _CockpitContinuation, name: str, future: Any) -> None:
-                """Runs on the thread that finished ``future``; only submits."""
-                with background_lock:
-                    results[name] = future.result()
-                    for dep, builder in background_ready():
-                        cont.track(spawn(dep, dep, builder), partial(background_step, cont, dep))
-
-            def hand_off_to_background() -> bool:
-                """Keep unfinished last-good sections running past the response."""
-                if grace is None:
-                    return False
-                cont = _cockpit_begin_continuation(view)
-                if cont is None:
-                    grace.denied = True
-                    return False
-                continuation[0] = cont
-                with background_lock:
-                    # Sections already submitted by the coordinator loop.
-                    background_submitted.update(
-                        n for n in ("today", "attention") if n in pending.values() or n in results
-                    )
-                    for fut, fname in list(pending.items()):
-                        cont.track(fut, partial(background_step, cont, fname))
-                    pending.clear()
-                    for dep, builder in background_ready():
-                        cont.track(spawn(dep, dep, builder), partial(background_step, cont, dep))
-                cont.close()
-                return True
+                ctx = coordinator_context.copy()
+                pending[_COCKPIT_SECTION_EXECUTOR.submit(ctx.run, _section, name, surface, fn)] = name
 
             def read_inbox() -> Dict[str, Any]:
                 fn = self.get_human_inbox
@@ -6620,16 +6421,12 @@ class ManagementService:
                 # sections reuse their upstream payloads as soon as ready.
                 submit("runtime_health", "health_status", lambda: self.get_operator_health_status(snapshot_at=snap))
                 submit("trading_pulse", "management_trading_pulse", lambda: self.get_trading_pulse(snapshot_at=snap, include_outcomes=True))
-                if view == "overview":
-                    from ..pm12.service import _control_room_capital_snapshot
-                    submit("capital_snapshot", "capital_snapshot", lambda: _control_room_capital_snapshot(store, snapshot_at=snap))
-                elif human_inbox is None:
+                if human_inbox is None:
                     submit("human_inbox", "human_inbox", read_inbox)
                 else:
                     sections["human_inbox"] = human_inbox
-                if view != "overview":
-                    submit("alerts", "alerts", lambda: self.get_operator_alerts(snapshot_at=snap))
-                    submit("anomalies", "management_anomalies", lambda: self.get_management_anomalies(snapshot_at=snap))
+                submit("alerts", "alerts", lambda: self.get_operator_alerts(snapshot_at=snap))
+                submit("anomalies", "management_anomalies", lambda: self.get_management_anomalies(snapshot_at=snap))
                 attention_submitted = False
                 while pending:
                     done, _ = _futures_wait(
@@ -6637,12 +6434,11 @@ class ManagementService:
                         return_when=FIRST_COMPLETED,
                     )
                     if not done:
-                        hand_off_to_background()
                         raise TimeoutError("cockpit section read budget exhausted")
                     for future in done:
                         name = pending.pop(future)
                         results[name] = future.result()
-                        if name == "runtime_health" and view != "overview":
+                        if name == "runtime_health":
                             health = results[name]
                             submit(
                                 "operator_home", "operator_home",
@@ -6659,7 +6455,7 @@ class ManagementService:
                             runtime_health=results["runtime_health"],
                             trading_pulse=results["trading_pulse"], snapshot_at=snap,
                         ))
-                if len(sections) < (5 if view == "overview" else 8):
+                if len(sections) < 8:
                     # A queued section may have noticed expiry before the
                     # coordinator's wait did. Preserve the same partial timeout
                     # response rather than labelling it a completed cockpit.
@@ -6680,28 +6476,12 @@ class ManagementService:
         """Format completed reads; missing sections remain explicitly unavailable."""
         snap = snapshot_at
         incomplete_sections: List[str] = []
-        last_good_sections: List[str] = []
 
         omitted = {"operator_home", "human_inbox", "alerts", "anomalies"} if view == "overview" else set()
 
         def section(name: str, surface_key: str) -> Dict[str, Any]:
             if name in omitted:
                 return {"meta": {"surfaces": {surface_key: {"status": "not_requested", "source": "view_selection"}}}}
-            if view == "overview" and name in _COCKPIT_LAST_GOOD_SECTIONS:
-                present = sections.get(name)
-                psurf = _cockpit_section_surface(name, present) if present is not None else None
-                missing = (present is None and incomplete_reason in (None, "read_timeout")) or (
-                    isinstance(psurf, dict) and psurf.get("status") == "unavailable"
-                    and (psurf.get("reason") == "read_timeout"
-                         or psurf.get("source") in {"incomplete_read", "management_read_timeout"})
-                )
-                if missing:
-                    good = _cockpit_last_good_section(view, name, snap)
-                    if good is not None:
-                        if good.pop("_cockpit_last_good_newer", False):
-                            return good
-                        last_good_sections.append(name)
-                        return good
             if name in sections:
                 val = sections[name]
                 surf = ((val.get("meta") or {}).get("surfaces") or {}).get(surface_key)
@@ -6892,7 +6672,6 @@ class ManagementService:
             capital = section("capital_snapshot", "capital_snapshot")
             surface = capital["meta"]["surfaces"]["capital_snapshot"]
             payload["meta"]["surfaces"]["capital_snapshot"] = surface
-            payload["meta"]["last_good_sections"] = list(last_good_sections)
             payload["data"]["portfolio_book_summary"] = capital.get("data") or {
                 **{key: None for key in ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl", "currency", "as_of")},
                 "persona_breakdown": [], "unavailable_reasons": {"capital_snapshot": surface.get("reason", "capital_unavailable")},

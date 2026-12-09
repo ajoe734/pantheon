@@ -53,6 +53,7 @@ import contextvars
 from services.control_plane.bff.core.owner_reads import management_read_deadline, remaining_management_read_budget
 from .service import ManagementService, _MANAGEMENT_STORE_OVERRIDE, _human_inbox_contributors_for_source_type
 
+from services.control_plane.bff.management_read_models.cockpit_read_model import cockpit_key
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.operations_read_model import OperationsReadModelEnvelope
 
@@ -179,7 +180,6 @@ def _get_management_cockpit_degraded_payload(
     snapshot_at: Optional[str] = None,
     reason: str = "read_timeout",
     completed_sections: Optional[Dict[str, Any]] = None,
-    view: Optional[str] = None,
 ) -> Dict[str, Any]:
     snap = snapshot_at or _utc_now_rfc3339()
     source, message = _COCKPIT_DEGRADED_REASONS.get(reason, _COCKPIT_DEGRADED_REASONS["read_error"])
@@ -190,9 +190,9 @@ def _get_management_cockpit_degraded_payload(
         "message": message,
         "snapshot_at": snap,
     }
-    if completed_sections or view == "overview":
+    if completed_sections:
         payload = self.compose_management_cockpit_sections(
-            completed_sections or {}, snapshot_at=snap, incomplete_reason=cockpit_surface["reason"], view=view,
+            completed_sections, snapshot_at=snap, incomplete_reason=cockpit_surface["reason"],
         )
         cockpit_surface.update(source="partial_composition", message="Cockpit read did not complete; completed owner sections are returned.")
         payload["meta"].update(partial=True)
@@ -1723,12 +1723,22 @@ def create_management_router(
         cockpit_composer = _resolve_cockpit_composer()
         completed_sections: Dict[str, Any] = {}
         composer_kwargs: Dict[str, Any] = {"snapshot_at": snap}
-        if view == "overview":
-            composer_kwargs["view"] = view
         # Keep injected legacy composers compatible; production forwards kwargs
         # to ManagementService, which records per-request completed sections.
         params = inspect.signature(cockpit_composer).parameters
-        if "completed_sections" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        accepts_any = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if view == "overview":
+            # The overview is served from the tenant read model: the caller was
+            # checked above (read role) and the tenant is verified here; the
+            # stored copy is keyed by verified tenant and exact role set. No
+            # section is composed on this path and no response deadline applies.
+            composer_kwargs["view"] = view
+            if "read_model_key" in params or accepts_any:
+                composer_kwargs["read_model_key"] = cockpit_key(
+                    _extract_tenant_id(identity, tenant_payload_fn), getattr(identity, "roles", ()), "overview",
+                )
+            return await asyncio.to_thread(cockpit_composer, **composer_kwargs)
+        if "completed_sections" in params or accepts_any:
             composer_kwargs["completed_sections"] = completed_sections
 
         if run_management_read is not None:
@@ -1748,7 +1758,7 @@ def create_management_router(
                     reason = "read_error"
                     logging.getLogger(__name__).warning("bff.management_cockpit composer failed: %s", type(exc).__name__)
                 return svc.get_management_cockpit_degraded_payload(
-                    snapshot_at=snap, reason=reason, completed_sections=dict(completed_sections), view=view,
+                    snapshot_at=snap, reason=reason, completed_sections=dict(completed_sections),
                 )
         return await asyncio.to_thread(cockpit_composer, **composer_kwargs)
 

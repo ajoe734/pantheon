@@ -2047,8 +2047,8 @@ def _control_room_capital_snapshot(read_store: Any, *, snapshot_at: str) -> Dict
     from ..core.owner_reads import (
         shared_persona_directory_list, selected_tenant, authorization, verified_caller_tenant,
     )
-    personas = shared_persona_directory_list(read_store, lambda: read_store.list_personas())
     runtimes = read_store.list_runtime_bindings() or []
+    personas = shared_persona_directory_list(read_store, lambda: read_store.list_personas(), runtimes)
     if not personas and runtimes:
         raise ValueError("persona_directory_unavailable")
     telemetry, raw = _management_portfolio_telemetry_snapshot_with_raw(read_store, runtimes)
