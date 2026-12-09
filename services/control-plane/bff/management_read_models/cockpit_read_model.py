@@ -173,6 +173,7 @@ class CockpitReadModel:
         """Drop every stored overview (tests and process reset); in-flight builds finish unobserved."""
         with self.cond:
             self.entries.clear()
+            self.rebuilds_started = 0
             self.cond.notify_all()
 
     def stats(self) -> Dict[str, Any]:

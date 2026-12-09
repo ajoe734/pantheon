@@ -115,6 +115,11 @@ from services.control_plane.bff.management_read_models.models import ManagementO
 from services.control_plane.bff.management_read_models.trading_performance import (
     _ISO_CURRENCY_PLACEHOLDERS,
     admit_trading_scope,
+    binding_id_of,
+    extract_incident_ids_and_component,
+    raw_last_fill_at,
+    runtime_id_of,
+    trading_scope_bindings,
     build_cockpit_attention,
     extract_binding_ledger_performance,
     normalize_iso_currency as _normalize_iso_currency,
@@ -201,6 +206,26 @@ _COCKPIT_SECTION_EXECUTOR = ThreadPoolExecutor(
 _MANAGEMENT_STORE_OVERRIDE: ContextVar[Optional[Any]] = ContextVar(
     "bff_management_store_override", default=None
 )
+
+
+def _attention_persona_bindings(
+    all_bindings: List[Dict[str, Any]], incidents: List[Dict[str, Any]],
+) -> List[Mapping[str, Any]]:
+    """Bindings whose personas the attention section names: trading bindings plus the
+    (possibly retired) bindings that its open incidents point at."""
+    by_binding = {str(binding_id_of(b)): b for b in all_bindings if binding_id_of(b)}
+    by_runtime = {str(runtime_id_of(b)): b for b in all_bindings if runtime_id_of(b)}
+    chosen = {id(b): b for b in trading_scope_bindings(all_bindings)}
+    for incident in incidents or []:
+        if not isinstance(incident, dict):
+            continue
+        persona_id, binding_id, runtime_id, _ = extract_incident_ids_and_component(incident)
+        match = by_binding.get(binding_id or "") or by_runtime.get(runtime_id or "")
+        if match is None and persona_id:
+            match = next((b for b in all_bindings if str(b.get("persona_id") or "") == persona_id), None)
+        if match is not None:
+            chosen.setdefault(id(match), match)
+    return list(chosen.values())
 
 
 def _cockpit_shared_runtime_bindings(store: Any) -> List[Dict[str, Any]]:
@@ -1915,12 +1940,17 @@ def _pulse_operator_scope(store: Any, bindings: List[Dict[str, Any]], directory:
         pcr = getattr(store, "persona_capital_runtime", None)
         for method, port_name in (("list_personas", "persona"), ("list_runtime_bindings", "runtime")):
             port = getattr(pcr, port_name, None)
+            if port_name == "persona" and directory is None and referenced_personas_only.get():
+                # The persona port's status check reads the whole directory;
+                # the overview rebuild reads only the referenced personas, and
+                # an owner failure on one of them fails the read below.
+                continue
             if port is not None and _is_unpatched_port_method(store, method):
                 if port.get_surface_status().get("status") != "ok":
                     raise RuntimeError("operator roster owner unavailable")
         if directory is None:
             with capture_narrow_port_unavailable() as dir_unavailable:
-                directory = shared_persona_directory_list(store, lambda: store.list_personas(), bindings)
+                directory = shared_persona_directory_list(store, lambda: store.list_personas(), trading_scope_bindings(bindings))
             if dir_unavailable:
                 raise RuntimeError("persona directory owner unavailable")
         if not isinstance(directory, list):
@@ -2096,7 +2126,7 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
         "pnl_currency_status": currency_status,
         "pnl_currency_reason": currency_reason,
         "metric_reasons": reasons, "latest_report_at": raw.get("last_event_at") or raw.get("collected_at"),
-        "last_fill_at": (raw.get("last_fill") or {}).get("at") or (raw.get("last_fill") or {}).get("occurred_at") or (raw.get("last_fill") or {}).get("created_at"),
+        "last_fill_at": raw_last_fill_at(raw),
         "snapshot_at": snap, "source_status": "unavailable" if not raw else "stale" if isinstance(stale, dict) and (stale.get("is_stale") or stale.get("status") == "stale" or stale.get("age_seconds", 0) > stale.get("threshold_seconds", float("inf"))) else "available",
     }
     ctx = row["performance_context"]
@@ -4167,7 +4197,7 @@ class ManagementService:
             persona_directory_unavailable = False
             if has_persona_runtime_scope:
                 try:
-                    fetched = shared_persona_directory_list(store, lambda: store.list_personas(), runtime_bindings)
+                    fetched = shared_persona_directory_list(store, lambda: store.list_personas(), trading_scope_bindings(runtime_bindings))
                     if isinstance(fetched, list):
                         raw_personas_for_health = [p for p in fetched if isinstance(p, dict)]
                 except Exception:
@@ -4805,6 +4835,8 @@ class ManagementService:
                     "runtime_binding_id": row.get("runtime_binding_id"),
                     "deployment_stage": row.get("deployment_stage"),
                     "status": row.get("status"),
+                    # The last fill's time, kept apart from as_of (the valuation time).
+                    "last_fill_at": (row.get("performance_context") or {}).get("last_fill_at"),
                     "pnl": metrics.get("pnl"),
                     "drawdown": metrics.get("drawdown"),
                     "sharpe_ratio": metrics.get("sharpe_ratio"),
@@ -6174,7 +6206,7 @@ class ManagementService:
                 all_bindings = []
             try:
                 if hasattr(store, "list_personas"):
-                    fetched = shared_persona_directory_list(store, lambda: store.list_personas())
+                    fetched = shared_persona_directory_list(store, lambda: store.list_personas(), _attention_persona_bindings(all_bindings, incidents))
                     if isinstance(fetched, list):
                         raw_personas = [p for p in fetched if isinstance(p, dict)]
             except Exception:
@@ -6673,7 +6705,7 @@ class ManagementService:
             surface = capital["meta"]["surfaces"]["capital_snapshot"]
             payload["meta"]["surfaces"]["capital_snapshot"] = surface
             payload["data"]["portfolio_book_summary"] = capital.get("data") or {
-                **{key: None for key in ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl", "currency", "as_of")},
+                **{key: None for key in ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl", "currency", "as_of", "last_fill_at")},
                 "persona_breakdown": [], "unavailable_reasons": {"capital_snapshot": surface.get("reason", "capital_unavailable")},
             }
         return payload
