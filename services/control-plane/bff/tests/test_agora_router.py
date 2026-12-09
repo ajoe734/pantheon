@@ -917,3 +917,58 @@ def test_agora_service_imports_ports_package_interfaces():
     assert agora_service.ReadSurfacePorts is ReadSurfacePorts
 
 
+# --------------------------------------------------------------------------- #
+# WP-7: /bff/agora/widget-runtime/status mounted via create_agora_router
+# --------------------------------------------------------------------------- #
+
+def test_agora_router_mounts_widget_runtime_status_auth_and_fail_closed(monkeypatch):
+    client = _client(monkeypatch)
+    # Unauthenticated calls fail closed with 401
+    assert client.get("/bff/agora/widget-runtime/status").status_code == 401
+    assert client.post("/bff/agora/widget-runtime/status", json={}).status_code == 401
+    # Authenticated call without required context fails closed with 422
+    resp = client.get(
+        "/bff/agora/widget-runtime/status",
+        headers={"Authorization": _OPERATOR_AUTH},
+    )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["error"]["details"]["reason"] == "plugin_status_invalid_request"
+
+    # Explicit missing plugin_record_store authority fails closed with 503
+    router_no_auth = create_agora_router(
+        extract_identity=_extract_identity,
+        require_read_role=_require_read_role,
+        require_write_role=_require_operator_role,
+        require_operator_role=_require_operator_role,
+        require_journal_write_role=_require_operator_role,
+        bff_error=_bff_error,
+        utc_now=_utc_now_rfc3339,
+        get_read_store=_create_test_agora_store,
+        get_persona_write_owner=_create_test_agora_store,
+        sync_servant_agent=lambda _p: {},
+        plugin_record_store=None,
+    )
+    app_no_auth = FastAPI()
+
+    @app_no_auth.exception_handler(HTTPException)
+    @app_no_auth.exception_handler(StarletteHTTPException)
+    async def _http_exception_handler(request, exc):
+        if isinstance(exc.detail, dict) and "error" in exc.detail:
+            return JSONResponse(status_code=exc.status_code, content=exc.detail)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": "HTTP_ERROR", "message": str(exc.detail)}},
+        )
+
+    app_no_auth.include_router(router_no_auth)
+    c_no = TestClient(app_no_auth, raise_server_exceptions=False)
+    r503 = c_no.get(
+        "/bff/agora/widget-runtime/status",
+        headers={"Authorization": _OPERATOR_AUTH},
+        params={"context_kind": "workspace", "context_id": "ws-x", "context_revision": "rev-1"},
+    )
+    assert r503.status_code == 503, r503.text
+    assert r503.json()["error"]["details"]["reason"] == "plugin_status_authority_unavailable"
+
+
+

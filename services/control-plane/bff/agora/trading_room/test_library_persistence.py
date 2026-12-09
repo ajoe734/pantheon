@@ -548,13 +548,13 @@ def test_daily_payload_write_budget(env):
 def test_user_payload_cap_tenant_cap_release_cap_and_asset_cap(env, monkeypatch):
     client, store, _c, ws = env
     one = len(json.dumps(sample_widget(ws["workspace"]), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
-    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", one + 10)
+    baseline_user_bytes = store.user_retained_payload_bytes("t1", "u1")
+    monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", baseline_user_bytes + one + 10)
     create_widget(client, ws)
     r = client.post(f"{A}/assets", headers=h(**K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
     assert r.status_code == 429 and r.json()["detail"]["reason"] == "library_quota_reached"
     monkeypatch.setattr(B, "LIBRARY_MAX_RETAINED_PAYLOAD_BYTES_PER_USER", 32 * 1024 * 1024)
-    with store._library_only_scope():  # Library operations account Library-owned bytes (exact receipts are no longer stubs)
-        retained_now = store.tenant_retained_bytes("t1")
+    retained_now = store.tenant_retained_bytes("t1")
     monkeypatch.setattr(B, "LIBRARY_TENANT_AGGREGATE_CAP_BYTES", retained_now + 5)
     r = client.post(f"{A}/assets", headers=h("u2", **K()), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
     assert r.status_code == 429 and "tenant aggregate" in r.json()["detail"]["message"]
@@ -621,10 +621,10 @@ def test_failed_library_mutation_rolls_back_quota_receipt_and_audit(env):
     assert bad.status_code == 422
     assert (store.assets, store.revisions, store._idempotency_receipts, store._lib_audit) == (snap[0], snap[1], snap[3], snap[4])
     # force a mid-commit failure after quota admission + writes
-    store._append_audit = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    store._append_audit_row = lambda row: (_ for _ in ()).throw(RuntimeError("boom"))
     with pytest.raises(RuntimeError):
         client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k}), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
-    del store._append_audit
+    del store._append_audit_row
     assert store.assets == snap[0] and store.revisions == snap[1] and store._idempotency_receipts == snap[3]
     assert store._lib_quota.get("user:t1:u1") == snap[2].get("user:t1:u1")
     ok = client.post(f"{A}/assets", headers=h(**{"Idempotency-Key": k}), json={"assetKind": "widget", "title": "t", "payload": sample_widget(ws["workspace"])})
@@ -971,3 +971,121 @@ def test_single_v1_15_bundle_unifies_v3_1_members_and_extends_v1_14():
         assert hashlib.sha256((root.parent.parent / "specs/agora" / rel.split("specs/agora/")[1]).read_bytes()).hexdigest() == digest
     mounted = {f"{m} {p}" for r in [__import__("re").findall(r'"(GET|POST|PUT|PATCH|DELETE) (/bff/agora/library[^"]*)"', json.dumps(idx))] for m, p in r}
     assert "POST /bff/agora/library/releases/{release_id}/revoke" in mounted and len(mounted) >= 25
+
+
+# ------------------------------------------------------------------ R2 P0 codec retirement, DI & LibraryPreviewView
+
+
+def test_retired_whole_tenant_codec_and_library_service_port_injection(env):
+    from . import library_pg, library_store, store as store_module
+    from .library_repository import MemoryLibraryRepository
+    from .routes.common import TradingRoomRouteContext
+    from .routes.library import build_library_router
+    from .workspace_revision_port import StoreWorkspaceRevisionPort
+
+    # Whole-tenant _lib_* codec and closure plumbing are retired
+    assert not hasattr(library_pg, "LibraryRelationalCodec")
+    assert not hasattr(library_store, "LIBRARY_MUTATORS")
+    assert not hasattr(library_store, "library_commit")
+    assert not hasattr(store_module.PostgresTradingRoomStore, "library_commit")
+    assert not hasattr(store_module.PostgresTradingRoomStore, "library_read")
+
+    # TradingRoomRouteContext injects narrow ports into LibraryService (no TradingRoomService.store coupling)
+    _, store, clock, _ws = env
+    ctx = TradingRoomRouteContext(
+        extract_identity=lambda *a, **k: {}, require_read_role=lambda _i: None,
+        bff_error=lambda *a, **k: RuntimeError("err"), utc_now=clock, trading_room_store=store,
+    )
+    build_library_router(ctx)
+    lib = ctx.library
+    assert isinstance(lib.repo, MemoryLibraryRepository)
+    assert isinstance(lib.workspace_port, StoreWorkspaceRevisionPort)
+    assert callable(lib.uow_factory)
+    assert not hasattr(lib, "store")
+    assert not hasattr(lib, "trs")
+
+
+def test_library_preview_view_aligns_with_canonical_versioned_workspace_proposal_validation(env):
+    import jsonschema
+    from .library_models import LibraryError
+
+    client, store, _c, ws = env
+    _a, rel, _e = published(client, ws)
+    pv = install(client, rel["releaseId"], ws).json()["data"]
+    rec = store.get_workspace_proposal_record(pv["previewId"])
+    prop = rec["proposal"]
+    gen_meta = rec["generation_meta"]
+
+    # Validates against canonical TradingRoomWorkspaceProposal (v8/trading_room_workspace_v1_7.schema.json)
+    ws_schema_path = Path(__file__).parents[3] / "specs/agora/v8/trading_room_workspace_v1_7.schema.json"
+    ws_schema = json.loads(ws_schema_path.read_text())
+    core_prop = {k: v for k, v in prop.items() if k not in ("sourceKind", "workspaceId", "expiresAt")}
+    assert len(core_prop["views"]) >= 1
+    assert core_prop["dataAvailability"]["status"] in ("full", "partial", "missing")
+    assert isinstance(core_prop["dataAvailability"]["sources"], list)
+    assert core_prop["personalizationApplied"]["status"] in ("applied", "not_applied")
+    assert isinstance(core_prop["personalizationApplied"]["items"], list)
+    # Check required fields & canonical DataAvailabilitySummary / PersonalizationSummary / views
+    for req in ws_schema["definitions"]["TradingRoomWorkspaceProposal"]["required"]:
+        assert req in core_prop, f"missing required field {req}"
+    jsonschema.Draft7Validator({
+        "$schema": ws_schema["$schema"], "definitions": ws_schema["definitions"],
+        "$ref": "#/definitions/DataAvailabilitySummary",
+    }).validate(core_prop["dataAvailability"])
+    jsonschema.Draft7Validator({
+        "$schema": ws_schema["$schema"], "definitions": ws_schema["definitions"],
+        "$ref": "#/definitions/PersonalizationSummary",
+    }).validate(core_prop["personalizationApplied"])
+    # Canonical generation_meta mirrors Workspace proposal fields
+    assert gen_meta["acceptanceMode"] == "replace"
+    assert gen_meta["baseWorkspaceId"] == ws["workspace"]["id"]
+    assert gen_meta["baseWorkspaceEtag"] == ws["etag"]
+    assert gen_meta["baseDashboardVersion"] == ws["workspace"]["dashboardVersion"]
+    assert gen_meta["libraryReleaseId"] == rel["releaseId"]
+    assert gen_meta["sourceKind"] == "library_install"
+
+    # Negative: malformed views fail canonical versioned validation in LibraryPreviewView
+    with pytest.raises(LibraryError) as exc:
+        store.previews.put(
+            "libprev_bad000000001",
+            {"preview_id": "libprev_bad000000001", "tenant_id": "t1", "user_id": "u1", "kind": "install",
+             "release_id": rel["releaseId"], "workspace_id": ws["workspace"]["id"],
+             "base_workspace_etag": ws["etag"], "status": "preview", "created_at": "2026-06-22T10:00:00Z"},
+            workspace=ws["workspace"],
+            proposal_views=[{"id": "broken_view"}],
+        )
+    assert exc.value.status == 422 and exc.value.detail_type == "library_schema_or_registry_incompatible"
+
+
+def test_memory_large_export_replay_rechecks_caller_permissions_after_grant_change(env):
+    client, store, _c, ws = env
+    big_widget = sample_widget(ws["workspace"])
+    big_widget["purpose"] = "detailed analysis " + ("x" * 4500)
+    asset, etag = create_widget(client, ws, canExport=True, payload=big_widget, description="large widget")
+    rel = publish(client, asset, etag, "shared").json()["data"]["release"]
+    e2 = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    g = client.put(f"{A}/assets/{asset['assetId']}/grants", headers=h(**{**K(), "If-Match": e2}),
+                   json={"principalType": "user", "principalId": "u2", "permission": "export"}).json()["data"]["grant"]
+    key = idem()
+    first = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": key}))
+    assert first.status_code == 200 and len(first.content) > 4096
+    # Replay while still granted returns exact original >4 KiB body
+    replayed = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": key}))
+    assert replayed.status_code == 200 and replayed.headers["Idempotency-Replayed"] == "true"
+    assert replayed.json()["data"] == first.json()["data"]
+    # Downgrade grant to view -> replay denied 403, zero new audit rows
+    audits_before = len(store.list_library_audit("t1"))
+    e3 = client.get(f"{A}/assets/{asset['assetId']}", headers=h()).headers["etag"]
+    client.put(f"{A}/assets/{asset['assetId']}/grants", headers=h(**{**K(), "If-Match": e3}),
+               json={"principalType": "user", "principalId": "u2", "permission": "view"})
+    audits_after_downgrade = len(store.list_library_audit("t1"))
+    denied = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": key}))
+    assert denied.status_code == 403 and denied.json()["detail"]["reason"] == "library_export_permission_required"
+    assert len(store.list_library_audit("t1")) == audits_after_downgrade
+    # Revoke grant -> replay masked 404, zero new audit rows
+    client.delete(f"{A}/assets/{asset['assetId']}/grants/{g['grantId']}", headers=h(**K()))
+    audits_after_revoke = len(store.list_library_audit("t1"))
+    masked = client.post(f"{A}/releases/{rel['releaseId']}/export", headers=h("u2", **{"Idempotency-Key": key}))
+    assert masked.status_code == 404 and masked.json()["detail"]["reason"] == "library_resource_not_found"
+    assert len(store.list_library_audit("t1")) == audits_after_revoke and audits_before >= 1
+

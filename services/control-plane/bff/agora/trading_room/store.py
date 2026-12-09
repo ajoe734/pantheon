@@ -16,13 +16,18 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .library_pg import LibraryRelationalCodec, run_migrations
+from .library_pg import (
+    backfill_legacy_jsonb,
+    count_user_receipts,
+    get_receipt,
+    run_migrations,
+    save_receipt,
+)
 from .transaction import current_uow, postgres_transaction
 from .library_store import (
-    LIBRARY_ATTRS, LIBRARY_ONLY_METHODS, is_library_preview_record,
-    LIBRARY_MUTATORS,
-    LIBRARY_READERS,
     LibraryStoreMixin,
+    build_library_preview_proposal_record,
+    is_library_preview_record,
 )
 
 
@@ -919,14 +924,14 @@ class TradingRoomStore(LibraryStoreMixin):
 
 
 class PostgresTradingRoomStore(TradingRoomStore):
-    """Durable trading-room store.
+    """Durable trading-room Workspace store + single-key SQL idempotency receipt access.
 
-    Workspace/intent/decision state stays one transaction-locked JSONB row (``trading-room-v1``, legacy
-    Workspace adapter). Library state, Library audit/quota and **all** idempotency receipts (Workspace and
-    Library) live in the normalized ``agora.library_*`` / ``agora.trading_room_idempotency`` tables created by
-    ``migrations/001_agora_library_and_idempotency.sql`` (SD_FREEZE_LIBRARY_PERSISTENCE v2.3 §2.2). The mixin's
-    method bodies run unchanged against a tenant-scoped hydrated working set; only changed rows are written back
-    in the same transaction, so there is no single-cell size ceiling.
+    Workspace / intent / decision / proposal state lives in one transaction-locked JSONB row
+    (``trading-room-v1``, legacy Workspace adapter).  All Library domain tables are owned directly by
+    :class:`PostgresLibraryRepository` in the normalized ``agora.library_*`` tables created by
+    ``migrations/001_agora_library_and_idempotency.sql`` (SD_FREEZE_LIBRARY_PERSISTENCE v2.3 §2.2),
+    and shared Workspace/Library receipts use single-key SQL in ``library_pg.py`` — no whole-tenant
+    ``_lib_*`` dict codec remains.
     """
 
     _STATE_ID = "trading-room-v1"
@@ -940,13 +945,8 @@ class PostgresTradingRoomStore(TradingRoomStore):
     # and then renamed to ``library-v1.retired`` (kept as the backup/rollback source).
     _LEGACY_LIBRARY_STATE_ID = "library-v1"
     _RETIRED_LIBRARY_STATE_ID = "library-v1.retired"
-    _LIBRARY_ATTRS = LIBRARY_ATTRS
     # The 64 GiB business cap is physically reachable in the normalized tables: no artificial ceiling.
     LIBRARY_PHYSICAL_CEILING_BYTES = None
-    _RECEIPT_METHODS = frozenset({
-        "commit_workspace_mutation", "idempotency_replay", "idempotency_receipt_count",
-        "record_idempotency_receipt",
-    })
 
     def __init__(self, *, dsn: str, schema: str = DEFAULT_SCHEMA) -> None:
         if not dsn:
@@ -995,12 +995,7 @@ class PostgresTradingRoomStore(TradingRoomStore):
             self._backfill_legacy(conn)
 
     def _new_working_store(self) -> "TradingRoomStore":
-        """A fresh, private in-memory working copy for ONE call/transaction.
-
-        The Postgres store never hydrates mutable state into ``self`` (shared across threads/requests): every
-        call builds its own working copy from the connection's snapshot, runs the unchanged method body on it,
-        writes it back through the same connection and drops it.
-        """
+        """A fresh, private in-memory working copy for ONE Workspace call/transaction."""
         work = TradingRoomStore()
         work._db_transaction_scoped = True  # rollback is the DB transaction's job, not a snapshot's
         return work
@@ -1014,7 +1009,7 @@ class PostgresTradingRoomStore(TradingRoomStore):
         return {attr: copy.deepcopy(getattr(work, attr)) for attr in self._STATE_ATTRS}
 
     def transaction(self) -> Any:
-        """Request-scoped unit of work: every store call inside shares one connection and one COMMIT."""
+        """Request-scoped unit of work: every store/repo call inside shares one connection and one COMMIT."""
         return postgres_transaction(self._connect)
 
     def lock_idempotency(
@@ -1024,12 +1019,123 @@ class PostgresTradingRoomStore(TradingRoomStore):
         if uow is not None:
             uow.lock_idempotency(tenant_id, user_id, operation_id, resource_scope_id, idempotency_key)
 
+    def _with_conn(self, fn: Any) -> Any:
+        uow = current_uow()
+        if uow is not None:
+            return fn(uow.connection)
+        with self._connect() as conn:
+            return fn(conn)
+
+    # ---- single-key SQL idempotency receipts ----
+
+    def idempotency_replay(
+        self, tenant_id: str, user_id: str, ctx: Any, now: str
+    ) -> Any:
+        return self._with_conn(lambda conn: get_receipt(conn, self.schema, tenant_id, user_id, ctx, now))
+
+    def record_idempotency_receipt(
+        self, tenant_id: str, user_id: str, ctx: Any, *, status: int,
+        etag: Optional[str], body: Dict[str, Any], ref: Dict[str, Any], now: str,
+    ) -> None:
+        self._with_conn(
+            lambda conn: save_receipt(
+                conn, self.schema, tenant_id, user_id, ctx, status=status, etag=etag, body=body, now=now
+            )
+        )
+
+    def idempotency_receipt_count(self, tenant_id: str, user_id: str) -> int:
+        return self._with_conn(lambda conn: count_user_receipts(conn, self.schema, tenant_id, user_id))
+
+    def commit_workspace_mutation(self, **kwargs: Any) -> Any:
+        """Advisory key lock -> single-key replay -> Workspace CAS/commit -> single-key receipt in ONE UoW."""
+        idempotency = kwargs.get("idempotency")
+        tenant_id = kwargs["tenant_id"]
+        user_id = kwargs["user_id"]
+        now = kwargs["now"]
+        with self.transaction():
+            if idempotency is not None:
+                self.lock_idempotency(
+                    tenant_id, user_id, idempotency.operation_id,
+                    idempotency.resource_scope_id, idempotency.idempotency_key,
+                )
+                replay = self.idempotency_replay(tenant_id, user_id, idempotency, now)
+                if replay is not None:
+                    return replay
+            result = self._call("commit_workspace_mutation", write=True, **{**kwargs, "idempotency": None})
+            if idempotency is not None:
+                ws = result.workspace or kwargs["workspace"]
+                ver = result.version or {}
+                self.record_idempotency_receipt(
+                    tenant_id, user_id, idempotency,
+                    status=result.status_code, etag=result.etag, body=result.response_body,
+                    ref={"workspaceId": ws["id"], "versionId": ver.get("id")}, now=now,
+                )
+            return result
+
+    def commit_library_workspace_operation(self, **kwargs: Any) -> Any:
+        """Workspace-side CAS/version/decision/preview commit joining the ambient UoW (no _lib_* hydration)."""
+        idempotency = kwargs.get("idempotency")
+        tenant_id = kwargs["tenant_id"]
+        user_id = kwargs["user_id"]
+        now = kwargs["now"]
+        with self.transaction():
+            if idempotency is not None:
+                self.lock_idempotency(
+                    tenant_id, user_id, idempotency.operation_id,
+                    idempotency.resource_scope_id, idempotency.idempotency_key,
+                )
+                replay = self.idempotency_replay(tenant_id, user_id, idempotency, now)
+                if replay is not None:
+                    return replay
+            result = self._call("commit_library_workspace_operation", write=True, **{**kwargs, "idempotency": None})
+            if idempotency is not None:
+                ws = result.workspace or {}
+                self.record_idempotency_receipt(
+                    tenant_id, user_id, idempotency,
+                    status=result.status_code, etag=result.etag, body=result.response_body,
+                    ref={"workspaceId": ws.get("id")}, now=now,
+                )
+            return result
+
+    def library_cleanup(self, *, now: str, tenant_id: Optional[str] = None, workspace_scope: bool = True) -> Dict[str, int]:
+        from .library_repository import PostgresLibraryRepository
+
+        repo = PostgresLibraryRepository(self.schema, connect=self._connect)
+        with self.transaction():
+            removed_previews, active_ins_ids = (
+                self.prune_library_previews(now, tenant_id=tenant_id) if workspace_scope else (0, [])
+            )
+            removed = repo.prune(now, tenant_id=tenant_id, active_preview_installation_ids=active_ins_ids)
+            removed["previews"] = removed_previews
+            return removed
+
+    def list_library_audit(self, tenant_id: str, *, asset_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        from .library_repository import PostgresLibraryRepository
+
+        return PostgresLibraryRepository(self.schema, connect=self._connect).list_audit(tenant_id, asset_id=asset_id)
+
+    def library_quota_snapshot(self, tenant_id: str, user_id: str, now: str) -> Dict[str, Any]:
+        from .library_repository import PostgresLibraryRepository
+
+        return PostgresLibraryRepository(self.schema, connect=self._connect).quota_snapshot(tenant_id, user_id, now)
+
+    def user_retained_payload_bytes(self, tenant_id: str, user_id: str) -> int:
+        from .library_repository import PostgresLibraryRepository
+
+        return PostgresLibraryRepository(self.schema, connect=self._connect).user_retained_payload_bytes(
+            tenant_id, user_id
+        )
+
+    def tenant_retained_bytes(self, tenant_id: str) -> int:
+        from .library_repository import PostgresLibraryRepository
+
+        return PostgresLibraryRepository(self.schema, connect=self._connect).tenant_retained_bytes(tenant_id)
+
     def _backfill_legacy(self, conn: Any) -> None:
-        """One-time, restartable cutover of ``library-v1`` + legacy receipts into the normalized tables.
+        """One-time, restartable cutover of ``library-v1`` + legacy receipts into the normalized SQL tables.
 
         Lock order matches the freeze: ``trading-room-v1 FOR UPDATE`` first, then the legacy ``library-v1`` row.
-        Runs in the bootstrap transaction; success renames the legacy row (backup), failure rolls everything back
-        so the legacy row remains the authority.
+        Runs directly via SQL in the bootstrap transaction (no ``_lib_*`` working-store hydration).
         """
         from psycopg.types.json import Jsonb  # type: ignore[import]
 
@@ -1044,38 +1150,14 @@ class PostgresTradingRoomStore(TradingRoomStore):
         legacy_ws_receipts = ws_payload.get("_idempotency_receipts") or {}
         if not lib_row and not legacy_ws_receipts:
             return
-        work = self._new_working_store()
-        codec = LibraryRelationalCodec(self.schema)
-        codec.lock_tenant(conn, None)
-        codec.load(conn, work, None, with_library=True, with_receipts=True)
-        for attr in self._LIBRARY_ATTRS:
-            if attr in ("_lib_previews", "_lib_receipts"):
-                continue
-            legacy = lib_payload.get(attr)
-            if not legacy:
-                continue
-            if attr == "_lib_audit":
-                known = {a["audit_id"] for a in work._lib_audit}
-                work._lib_audit.extend(a for a in legacy if a["audit_id"] not in known)
-            else:
-                getattr(work, attr).update(copy.deepcopy(legacy))
-        for incoming in (lib_payload.get("_lib_receipts") or {}, legacy_ws_receipts):
-            for rkey, rval in incoming.items():
-                existing = work._lib_receipts.get(rkey) or work._idempotency_receipts.get(rkey)
-                if existing is not None and existing != rval:
-                    raise RuntimeError(f"legacy receipt backfill conflict for {rkey!r}; refusing to overwrite")
-        work._lib_receipts.update(copy.deepcopy(lib_payload.get("_lib_receipts") or {}))
-        work._idempotency_receipts.update(copy.deepcopy(legacy_ws_receipts))
-        # libprev_* -> canonical Workspace proposals (same IDs, bases, bindings, expiry preserved)
-        self._load_into(work, ws_payload)
-        for row in (lib_payload.get("_lib_previews") or {}).values():
-            work.previews[row["preview_id"]] = copy.deepcopy(row)
-        work.previews.sync_status()
-        codec.save(conn, work, with_library=True, with_receipts=True)
-        ws_out = self._payload_of(work)
+        ws_out = backfill_legacy_jsonb(
+            conn, self.schema, ws_payload, lib_payload,
+            build_preview_record=build_library_preview_proposal_record,
+        )
+        ws_clean = {attr: copy.deepcopy(ws_out.get(attr, {})) for attr in self._STATE_ATTRS}
         conn.execute(
             f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
-            (Jsonb(ws_out), self._STATE_ID),
+            (Jsonb(ws_clean), self._STATE_ID),
         )
         if lib_row:
             conn.execute(
@@ -1084,52 +1166,28 @@ class PostgresTradingRoomStore(TradingRoomStore):
             )
 
     def _call(self, method: str, *args: Any, write: bool = False, **kwargs: Any) -> Any:
-        """Run one store method on a private working copy inside the ambient (or a fresh) transaction."""
+        """Run one Workspace store method on a private working copy inside the ambient (or fresh) TX."""
         uow = current_uow()
         if uow is not None:
-            return self._run(uow.connection, method, args, kwargs, write, own_connection=False)
+            return self._run(uow.connection, method, args, kwargs, write)
         with self._connect() as conn:
-            return self._run(conn, method, args, kwargs, write, own_connection=True)
+            return self._run(conn, method, args, kwargs, write)
 
-    def _run(self, conn: Any, method: str, args: Tuple[Any, ...], kwargs: Dict[str, Any], write: bool,
-             *, own_connection: bool) -> Any:
-        uses_library = method in LIBRARY_MUTATORS or method in LIBRARY_READERS
-        uses_receipts = uses_library or method in self._RECEIPT_METHODS
-        workspace_scope = bool(kwargs.get("workspace_scope", method == "library_cleanup"))
-        # Library-only operations never touch the trading-room-v1 row (no lock, no rewrite); operations that also
-        # write Workspace-owned records (workspace_scope, Workspace commits) lock trading-room-v1 first.
-        library_only = method in LIBRARY_ONLY_METHODS and not workspace_scope
-        tenant_id = kwargs.get("tenant_id")
-        if tenant_id is None and method in {
-                "idempotency_replay", "idempotency_receipt_count", "record_idempotency_receipt"} and args:
-            tenant_id = args[0]
+    def _run(self, conn: Any, method: str, args: Tuple[Any, ...], kwargs: Dict[str, Any], write: bool) -> Any:
         work = self._new_working_store()
-        codec = LibraryRelationalCodec(self.schema)
-        if uses_receipts and not write and own_connection:
-            import psycopg  # type: ignore[import]
-            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         suffix = " FOR UPDATE" if write else ""
-        if not library_only:
-            row = conn.execute(
-                f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
-                (self._STATE_ID,),
-            ).fetchone()
-            self._load_into(work, row[0] if row else {})
-        if uses_receipts:
-            if write:
-                codec.lock_tenant(conn, tenant_id)
-            codec.load(conn, work, tenant_id, with_library=uses_library, with_receipts=True)
-            work._receipt_payload_loader = lambda key: codec.load_receipt_payload(conn, key)
+        row = conn.execute(
+            f"SELECT payload FROM {self._table} WHERE state_id = %s{suffix}",
+            (self._STATE_ID,),
+        ).fetchone()
+        self._load_into(work, row[0] if row else {})
         result = getattr(work, method)(*args, **kwargs)
         if write:
             from psycopg.types.json import Jsonb  # type: ignore[import]
-            if not library_only:
-                conn.execute(
-                    f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
-                    (Jsonb(self._payload_of(work)), self._STATE_ID),
-                )
-            if uses_receipts:
-                codec.save(conn, work, with_library=uses_library, with_receipts=True)
+            conn.execute(
+                f"UPDATE {self._table} SET payload = %s, updated_at = now() WHERE state_id = %s",
+                (Jsonb(self._payload_of(work)), self._STATE_ID),
+            )
         return copy.deepcopy(result)
 
 
@@ -1141,8 +1199,8 @@ _DELEGATED_MUTATORS = frozenset({
     "upsert_workspace", "upsert_widget_revision_proposal",
     "record_workspace_version", "supersede_pending_proposals_for_workspace",
     "record_workspace_revision_decision",
-    "commit_workspace_mutation", "idempotency_replay", "record_idempotency_receipt",
-}) | LIBRARY_MUTATORS
+    "put_library_preview", "update_library_preview_status", "prune_library_previews",
+})
 _DELEGATED_READERS = frozenset({
     "get_decision_event", "list_decision_events", "get_intent",
     "get_intent_state", "get_handoff", "list_handoffs_for_intent",
@@ -1152,8 +1210,8 @@ _DELEGATED_READERS = frozenset({
     "get_widget_revision_proposal_record",
     "list_workspace_version_records", "get_workspace_version_record",
     "list_workspace_revision_decisions", "list_workspace_revision_proposals",
-    "idempotency_receipt_count",
-}) | LIBRARY_READERS
+    "get_library_preview", "list_library_previews",
+})
 
 
 def _make_delegate(name: str, write: bool) -> Any:
