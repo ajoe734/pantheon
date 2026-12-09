@@ -7,7 +7,6 @@ import hashlib
 import json
 import io
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -508,13 +507,16 @@ def test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial(
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     owner_calls = []
     entered, release = threading.Event(), threading.Event()
+    guard_expired = []
 
     def owners(**kw):
         owner_calls.append(kw)
         assert kw['tenant_id'] == TENANT
         if kw['service'] == 'persona':
             entered.set()
-            assert release.wait(90), 'test did not release the slow owner'
+            if not release.wait(90):
+                guard_expired.append(True)
+                raise AssertionError('test did not release the slow owner')
             return {**HOSTED_PERSONA, 'tenant_id': TENANT}
         return entries('qlib_alpha158:KMID')
 
@@ -539,10 +541,12 @@ def test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial(
     ports = HttpPoolCyclePorts(env={'PERSONA_RESEARCH_SERVICE_TOKEN': token,
                                     'RESEARCH_API_URL': 'http://testserver'})
     demand = ports.open_demand(persona, BODY)
-    started = time.monotonic()
     try:
+        # The call must return while the persona owner is still held: the worker is blocked
+        # in `owners` (entered set, release unset). A caller that waited for the worker could
+        # only return after release, and would fail the owner's own 90 s guard instead.
         response_row = ports.reconcile_demands(persona, [])[0]
-        assert time.monotonic() - started < 15
+        assert not release.is_set() and not guard_expired
         assert entered.wait(5), 'existing Research worker did not start'
         assert 'template_search' not in (response_row.get('discovery') or {})
         assert not (tmp_path / 'alpha' / 'backtest_runs.json').exists()

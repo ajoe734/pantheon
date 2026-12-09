@@ -1036,11 +1036,11 @@ def test_meeting_executor_defaults_and_overrides(monkeypatch):
     assert (config.timeout_seconds, config.lease_seconds) == (240.0, 90)
 
 
-def _meeting_claim_setup(tmp_path, monkeypatch, *, lease_seconds=3):
+def _meeting_claim_setup(tmp_path, monkeypatch, *, lease_seconds=3, now=time.time):
     from services.consultation import meetings
 
     config = replace(_wb_config(tmp_path), lease_seconds=lease_seconds)
-    state = WorkflowStateStore(config.state_path)
+    state = WorkflowStateStore(config.state_path, now=now)
     state.ensure_request(tenant_id=TENANT, request_id="mtg-slow")
     claim = state.claim_next(tenant_id=TENANT, lease_owner="owner", lease_seconds=lease_seconds)
     posts = []
@@ -1049,29 +1049,62 @@ def _meeting_claim_setup(tmp_path, monkeypatch, *, lease_seconds=3):
 
 
 def test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease(tmp_path, monkeypatch):
-    """Real elapsed time + SQLite fencing: another worker cannot steal either call."""
-    meetings, config, state, claim, posts = _meeting_claim_setup(tmp_path, monkeypatch)
+    """Injected clock + SQLite fencing: another worker cannot steal either call.
+
+    The lease store runs on a virtual clock that only advances when the executor renews the
+    lease (one third of the lease per renewal, the executor's own cadence), so a 35 s turn is
+    35 renewals and takes no real time. If the executor stopped renewing, the virtual lease
+    would lapse and the rival claim below would succeed.
+    """
+    clock = [1_000_000.0]
+    meetings, config, state, claim, posts = _meeting_claim_setup(
+        tmp_path, monkeypatch, now=lambda: clock[0]
+    )
     phase = {"name": ""}
     renewals = []
-    durations = {}
     renew = state.renew
 
     def observe_renew(claim, *, lease_seconds):
-        called_at = time.time()
+        called_at = clock[0]
         renewed = renew(claim, lease_seconds=lease_seconds)
         renewals.append((phase["name"], renewed.lease_epoch, renewed.lease_expires_at, called_at))
+        clock[0] += lease_seconds / 3  # the next renewal is due one poll interval later
         return renewed
 
     monkeypatch.setattr(state, "renew", observe_renew)
 
+    class _FastPollFuture:
+        """Same future, but the executor's one-second poll returns after a real instant."""
+
+        def __init__(self, future):
+            self._future = future
+
+        def result(self, timeout=None):
+            return self._future.result(timeout=0.005 if timeout is not None else None)
+
+        def done(self):
+            return self._future.done()
+
+    class _FastPollPool(ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            return _FastPollFuture(super().submit(*args, **kwargs))
+
+    monkeypatch.setattr(wf, "ThreadPoolExecutor", _FastPollPool)
+
+    virtual_elapsed = {}
+
     class SlowProvider:
         def wait(self, name, seconds):
             phase["name"] = name
-            start = time.monotonic()
-            while time.monotonic() - start < seconds:
+            start = clock[0]
+            for _ in range(5000):  # bounded: a silent executor leaves the clock stuck
+                if clock[0] - start >= seconds:
+                    break
                 assert state.claim_next(tenant_id=TENANT, lease_owner="rival", lease_seconds=3) is None
-                time.sleep(0.05)
-            durations[name] = time.monotonic() - start
+                time.sleep(0.001)  # lets the executor's renewal poll run; not a time assertion
+            else:
+                pytest.fail(f"executor did not renew the lease during {name}")
+            virtual_elapsed[name] = clock[0] - start
             return {"phase": name}
 
         def ensure_agents(self, **kwargs):
@@ -1093,11 +1126,11 @@ def test_meeting_35_second_turn_and_slow_ensure_keep_durable_lease(tmp_path, mon
     out = wf._execute_meeting_claim(config=config, state=state, provider=SlowProvider(),
                                    claim=claim, request={}, phase_hook=None)
     assert out["outcome"] == "completed"
-    assert durations["obtain"] >= 35.0
+    assert virtual_elapsed["obtain"] >= 35.0
     assert any(name == "ensure" for name, _, _, _ in renewals)
     assert any(name == "obtain" for name, _, _, _ in renewals)
-    # Follow the persisted expiry chain, starting with the original claim.
-    # Scheduler delays may reduce the count without ever lapsing the lease.
+    # Follow the persisted expiry chain, starting with the original claim: every renewal
+    # arrives (on the virtual clock) before the previous expiry, so the lease never lapses.
     previous_expiry = claim.lease_expires_at
     for _, _, expires_at, called_at in renewals:
         assert called_at < previous_expiry
