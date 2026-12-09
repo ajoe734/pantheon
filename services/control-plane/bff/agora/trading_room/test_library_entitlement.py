@@ -426,3 +426,25 @@ def test_bff_version_publishes_registry_release_matching_manifest():
         assert body["registry_release"] == latest["registry_version"] == _V4
         assert body["registry_release_sha256"] == latest["sha256"] == _checksum(_V4)
         assert body["service"] == "operator-bff" and body["version"] == "0.2.0"
+
+
+def test_v4_plugin_and_vega_widgets_install_into_a_workspace_and_revalidate():
+    from .library_test_support import h, idem, make_workspace
+    client = _client()
+    ws = make_workspace(client)
+    for payload in (_plugin_widget(), _vega_widget()):
+        release = _publish(client, _create(client, payload))
+        assert release.status_code == 201, release.text
+        release_id = release.json()["data"]["release"]["releaseId"]
+        preview = client.post(f"{_LIB}/installations/preview", headers=h(**{"Idempotency-Key": idem()}),
+                              json={"releaseId": release_id, "workspaceId": ws["workspace"]["id"]})
+        assert preview.status_code == 201, preview.text
+        assert preview.json()["data"]["canActivate"] is True
+        applied = client.post(f"{_LIB}/installations/apply",
+                              headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}),
+                              json={"previewId": preview.json()["data"]["previewId"]})
+        assert applied.status_code == 200, applied.text
+        data = applied.json()["data"]
+        installed = [w for v in data["workspace"]["views"] for w in v["widgets"] if w["id"].startswith(payload["id"])]
+        assert len(installed) == 1 and installed[0]["registryVersion"] == _V4
+        ws = {"workspace": data["workspace"], "etag": applied.headers["etag"]}
