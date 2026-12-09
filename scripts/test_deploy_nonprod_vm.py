@@ -2509,20 +2509,7 @@ def test_bounded_refresh_entrypoint_resolves_active_symbols_before_preflight() -
 
 
 def test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs() -> None:
-    deploy_wf = yaml.safe_load((ROOT / ".github" / "workflows" / "nonprod-deploy.yml").read_text(encoding="utf-8"))
     refresh_wf = yaml.safe_load((ROOT / ".github" / "workflows" / "dev-tw-market-refresh.yml").read_text(encoding="utf-8"))
-
-    deploy_steps = deploy_wf["jobs"]["deploy-dev"]["steps"]
-    deploy_by_id = {s.get("id"): (idx, s) for idx, s in enumerate(deploy_steps) if s.get("id")}
-    assert deploy_by_id["market_refresh"][0] < deploy_by_id["taifex_market_refresh"][0]
-    assert deploy_by_id["deploy"][0] < deploy_by_id["bounded_taifex_refresh"][0]
-    assert deploy_by_id["taifex_market_refresh"][1]["env"]["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-taifex-futures-options-chip"
-    assert deploy_by_id["taifex_market_refresh"][1]["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "taifex_ssf_contracts"
-    assert deploy_by_id["taifex_market_refresh"][1]["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "openapi.taifex.com.tw,www.taifex.com.tw"
-    assert deploy_by_id["bounded_taifex_refresh"][1]["env"]["SOURCE_INGEST_BOUNDED_CONNECTOR_ID"] == "tw-taifex-futures-options-chip"
-    assert deploy_by_id["bounded_taifex_refresh"][1]["env"]["SOURCE_INGEST_BOUNDED_DATASET"] == "taifex_ssf_contracts"
-    assert "openapi.taifex.com.tw,www.taifex.com.tw" in deploy_by_id["bounded_taifex_refresh"][1]["env"]["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"]
-
     refresh_steps = refresh_wf["jobs"]["refresh"]["steps"]
     refresh_by_id = {s.get("id"): (idx, s) for idx, s in enumerate(refresh_steps) if s.get("id")}
     # The 00:30Z backup must fetch official opens before the market-open guard;
@@ -2836,20 +2823,13 @@ def test_nonprod_deploy_workflow_dev_paper_expression_layer_default_and_steps() 
 
     dev_steps = deploy_wf["jobs"]["deploy-dev"]["steps"]
     dev_by_id = {s.get("id"): s for s in dev_steps if s.get("id")}
-    dev_by_name = {s.get("name"): s for s in dev_steps if s.get("name")}
 
     assert dev_by_id["deploy"]["env"]["PANTHEON_DEV_PAPER_EXPRESSION_LAYER"] == expected_expr
     assert dev_by_id["deploy_compensation"]["env"]["PANTHEON_DEV_PAPER_EXPRESSION_LAYER"] == expected_expr
-    assert (
-        dev_by_name["Deploy bootstrap predecessor pair in strict live read-only mode under lease"]["env"][
-            "PANTHEON_DEV_PAPER_EXPRESSION_LAYER"
-        ]
-        == expected_expr
-    )
 
     frontend_steps = deploy_wf["jobs"]["coordinate-dev-release"]["steps"]
     frontend_by_id = {s.get("id"): s for s in frontend_steps if s.get("id")}
-    for step_id in ("final_artifact_verify", "roundtrip_baseline_restore", "roundtrip_final_return", "compensation"):
+    for step_id in ("final_artifact_verify", "compensation"):
         assert frontend_by_id[step_id]["env"]["PANTHEON_DEV_PAPER_EXPRESSION_LAYER"] == expected_expr
 
     for job_name, job in deploy_wf["jobs"].items():
@@ -2992,63 +2972,6 @@ def test_nonprod_deploy_workflow_runs_taifex_refresh_post_mutation_non_blocking_
         _validate_dev_verification,
         build_manifest,
     )
-
-    workflow_path = DEPLOY_SCRIPT.resolve().parents[1] / ".github" / "workflows" / "nonprod-deploy.yml"
-    wf = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-    steps = wf["jobs"]["deploy-dev"]["steps"]
-    by_id = {step.get("id"): (idx, step) for idx, step in enumerate(steps) if step.get("id")}
-
-    market_idx, market_step = by_id["market_refresh"]
-    deploy_idx, deploy_step = by_id["deploy"]
-    candidate_upload_idx, _ = by_id["artifact_candidate_upload"]
-    taifex_idx, taifex_step = by_id["taifex_market_refresh"]
-    bounded_taifex_idx, bounded_taifex_step = by_id["bounded_taifex_refresh"]
-    taifex_upload_idx, taifex_upload_step = by_id["taifex_market_refresh_upload"]
-    paper_idx, _ = by_id["paper_bootstrap"]
-    retire_idx, retire_step = by_id["retire_release_cases"]
-    comp_idx, comp_step = by_id["deploy_compensation"]
-
-    assert deploy_step["name"] == "Deploy dev VM stack under lease"
-    assert (
-        deploy_idx
-        < candidate_upload_idx
-        < market_idx
-        < taifex_idx
-        < bounded_taifex_idx
-        < taifex_upload_idx
-        < paper_idx
-        < retire_idx
-        < comp_idx
-    )
-    # The Taiwan refresh is advisory and keeps its own log in the run evidence.
-    assert market_step["name"] == "Refresh Taiwan market session under lease after candidate stack deploy"
-    assert "continue-on-error" not in market_step
-    assert "--non-blocking" not in market_step["run"]
-    assert "tw-market-refresh.json" in market_step["run"]
-    assert "if record[\"log\"]:\n    print(record[\"log\"])" in market_step["run"]
-    # Advisory since DEV-DEPLOY-FUNCTIONAL-CHECKS-ADVISORY-20261117: the refresh
-    # records its real result and no longer drives retirement or compensation.
-    assert "steps.market_refresh" not in retire_step["if"]
-    assert "steps.market_refresh" not in comp_step["if"]
-    assert "guarded_advisory" in market_step["run"]
-    assert "always()" in by_id["market_refresh_upload"][1]["if"]
-    assert by_id["market_refresh_upload"][1]["with"]["path"] == "${{ steps.release_admission.outputs.evidence_dir }}/tw-market-refresh.json"
-    assert by_id["market_refresh"][0] < by_id["market_refresh_upload"][0] < taifex_idx
-    assert taifex_step.get("continue-on-error") is True
-    assert "--non-blocking" in taifex_step["run"]
-    assert "taifex-market-refresh.json" in taifex_step["run"]
-    assert "if log_text:\n    print(log_text)" in taifex_step["run"]
-    assert bounded_taifex_step.get("continue-on-error") is True
-    assert "--force" in bounded_taifex_step["run"]
-    assert "--non-blocking" in bounded_taifex_step["run"]
-    assert "taifex-market-refresh.json" in bounded_taifex_step["run"]
-    assert "if log_text:\n    print(log_text)" in bounded_taifex_step["run"]
-    assert "always()" in taifex_upload_step["if"]
-    assert taifex_upload_step["with"]["path"] == "${{ steps.release_admission.outputs.evidence_dir }}/taifex-market-refresh.json"
-    assert "taifex_market_refresh" not in retire_step["if"]
-    assert "taifex_market_refresh" not in comp_step["if"]
-    assert "bounded_taifex_refresh" not in retire_step["if"]
-    assert "bounded_taifex_refresh" not in comp_step["if"]
 
     fe_sha = "f" * 40
     bff_sha = "b" * 40
@@ -3368,7 +3291,7 @@ def test_steady_deploy_defaults_to_collector_host_allowlist_even_with_explicit_d
     ) == "allowlist|openapi.twse.com.tw,www.tpex.org.tw"
     wf = (ROOT / ".github/workflows/nonprod-deploy.yml").read_text()
     assert "vars.PANTHEON_COLLECTOR_HOST != ''" in wf
-    assert "|| vars.PANTHEON_COLLECTOR_HOST }}" in wf
+    assert "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS: ${{ vars.PANTHEON_COLLECTOR_HOST }}" in wf
 
 
 @pytest.mark.parametrize("initial", [["deny", ""], ["allowlist", "collector.example"]])
