@@ -1650,11 +1650,51 @@ def _try_materialize_memory(
     report.memory_materialized.append(spec.persona_id)
 
 
+def readback_agent_tool_profile_from_agents(
+    agents: Any,
+    persona_id: str,
+    *,
+    metadata_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the readback for one persona from an already-read ``agents.list`` + verified sidecar."""
+    clean_id = str(persona_id or "").strip()
+    if not clean_id:
+        raise ValueError("persona_id_required")
+    if not isinstance(agents, list):
+        raise RuntimeError("gateway_readback_not_list")
+    target = next(
+        (item for item in agents if isinstance(item, Mapping) and str(item.get("id") or "") == clean_id),
+        None,
+    )
+    if target is None:
+        raise RuntimeError(f"gateway_readback_agent_missing:{clean_id}")
+    if not isinstance(target.get("tools"), Mapping):
+        raise RuntimeError(f"gateway_readback_tools_missing:{clean_id}")
+    target, drift = merge_agent_governance_metadata(target, path=metadata_path)
+    if drift:
+        raise RuntimeError(f"gateway_readback_{drift}:{clean_id}")
+    tools_copy = json.loads(json.dumps(dict(target["tools"])))
+    grants = (
+        json.loads(json.dumps(dict(target.get("pantheon_tool_grants"))))
+        if isinstance(target.get("pantheon_tool_grants"), Mapping)
+        else {}
+    )
+    return {
+        "agent_id": clean_id,
+        "tenant_id": str(target.get("tenant_id") or "").strip() or None,
+        "profile_revision": str(target.get("profile_revision") or "").strip() or persona_tool_profile_revision(tools_copy),
+        "computed_revision": persona_tool_profile_revision(tools_copy),
+        "config_digest": persona_tool_profile_config_digest(tools_copy),
+        "tools": tools_copy,
+        "pantheon_tool_grants": grants,
+    }
+
+
 def readback_agent_tool_profile(
     runner: Optional[CliRunner],
     persona_id: str,
 ) -> Dict[str, Any]:
-    """Read back a persona agent's persisted tool profile and revision from Gateway agents.list."""
+    """Read back a persona agent's persisted tool profile and revision (agents.list + governance sidecar)."""
     run = runner or _default_runner
     clean_id = str(persona_id or "").strip()
     if not clean_id:
@@ -1669,39 +1709,7 @@ def readback_agent_tool_profile(
             agents = json.loads((proc.stdout or "").strip())
         except (TypeError, ValueError) as exc:
             raise RuntimeError("gateway_readback_invalid_json") from exc
-        if not isinstance(agents, list):
-            raise RuntimeError("gateway_readback_not_list")
-        target = next(
-            (
-                item
-                for item in agents
-                if isinstance(item, Mapping) and str(item.get("id") or "") == clean_id
-            ),
-            None,
-        )
-        if target is None:
-            raise RuntimeError(f"gateway_readback_agent_missing:{clean_id}")
-        if not isinstance(target.get("tools"), Mapping):
-            raise RuntimeError(f"gateway_readback_tools_missing:{clean_id}")
-        target, drift = merge_agent_governance_metadata(target)
-        if drift:
-            raise RuntimeError(f"gateway_readback_{drift}:{clean_id}")
-        tools = target["tools"]
-        tools_copy = json.loads(json.dumps(dict(tools)))
-        grants = (
-            json.loads(json.dumps(dict(target.get("pantheon_tool_grants"))))
-            if isinstance(target.get("pantheon_tool_grants"), Mapping)
-            else {}
-        )
-        return {
-            "agent_id": clean_id,
-            "tenant_id": str(target.get("tenant_id") or "").strip() or None,
-            "profile_revision": str(target.get("profile_revision") or "").strip() or persona_tool_profile_revision(tools_copy),
-            "computed_revision": persona_tool_profile_revision(tools_copy),
-            "config_digest": persona_tool_profile_config_digest(tools_copy),
-            "tools": tools_copy,
-            "pantheon_tool_grants": grants,
-        }
+        return readback_agent_tool_profile_from_agents(agents, clean_id)
 
 
 def sync_and_verify_persona_tool_profile(

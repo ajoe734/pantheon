@@ -146,7 +146,10 @@ from integrations.openclaw.persona_agent_sync import (
     persona_research_child_runtime_policy,
     persona_research_readonly_runtime_policy,
     persona_tool_profile_revision,
+    GOVERNANCE_METADATA_FILENAME,
+    merge_agent_governance_metadata,
     readback_agent_tool_profile,
+    readback_agent_tool_profile_from_agents,
     research_child_agent_id,
     resolve_persona_ensure_runtime_policy,
     sync_and_verify_persona_tool_profile,
@@ -2040,6 +2043,21 @@ def _config_requires_openclaw_cli(value: Any) -> bool:
     return False
 
 
+def _gateway_governance_metadata_path() -> str:
+    return str(_OPENCLAW_AGENT_STATE_DIR / GOVERNANCE_METADATA_FILENAME)
+
+
+def _read_gateway_state_config_direct() -> Optional[Dict[str, Any]]:
+    """Plain-JSON mounted openclaw.json, or None when absent/unparseable/uses $include."""
+    try:
+        parsed = json.loads((_OPENCLAW_AGENT_STATE_DIR / "openclaw.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or "$include" in parsed:
+        return None
+    return parsed
+
+
 def _read_gateway_state_agents_list_direct() -> Optional[List[Dict[str, Any]]]:
     """Read agents.list directly from the mounted Gateway openclaw.json (~1 ms vs 4-12 s CLI spawn).
 
@@ -2082,7 +2100,12 @@ def _persona_agent_registry_lookup(agent_id: str) -> Optional[Dict[str, Any]]:
         agents = json.loads(proc.stdout or "[]")
         if not isinstance(agents, list):
             raise RuntimeError("OpenClaw agent config is not a JSON list")
-    return next((a for a in agents if isinstance(a, dict) and str(a.get("id") or "") == agent_id), None)
+    entry = next((a for a in agents if isinstance(a, dict) and str(a.get("id") or "") == agent_id), None)
+    if entry is None:
+        return None
+    # Strict-schema governance fields live in the verified sidecar; drift restores nothing (fail closed).
+    merged, _drift = merge_agent_governance_metadata(entry, path=_gateway_governance_metadata_path())
+    return merged
 
 
 def _gateway_str_list(raw: Any) -> List[str]:
@@ -4749,13 +4772,33 @@ def ensure_governed_mcp_servers_http() -> JSONResponse:
 def readback_governed_mcp_servers_http() -> JSONResponse:
     """Live Gateway registration vs the owner activation policy (the DEV-B parity readback)."""
     try:
-        run = _gateway_state_agent_runner
-        servers_proc = run(["openclaw", "config", "get", "mcp.servers", "--json"])
-        servers = json.loads((servers_proc.stdout or "").strip() or "{}") if servers_proc.returncode == 0 else {}
-        agents_proc = run(["openclaw", "config", "get", "agents.list", "--json"])
-        if agents_proc.returncode != 0:
-            raise RuntimeError("agents_list_unreadable")
-        agents = json.loads((agents_proc.stdout or "").strip() or "[]")
+        direct = (
+            _read_gateway_state_config_direct()
+            if _gateway_state_agent_runner is _DEFAULT_GATEWAY_STATE_AGENT_RUNNER
+            else None
+        )
+        direct_agents = (
+            (direct.get("agents") or {}).get("list")
+            if isinstance(direct, dict) and isinstance(direct.get("agents"), dict)
+            else None
+        )
+        direct_servers = (direct.get("mcp") or {}).get("servers") if isinstance(direct, dict) and isinstance(direct.get("mcp"), dict) else {}
+        if (
+            direct is not None
+            and isinstance(direct_agents, list)
+            and not _config_requires_openclaw_cli(direct_agents)
+            and not _config_requires_openclaw_cli(direct_servers)
+        ):
+            servers = direct_servers if direct_servers is not None else {}
+            agents = direct_agents
+        else:
+            run = _gateway_state_agent_runner
+            servers_proc = run(["openclaw", "config", "get", "mcp.servers", "--json"])
+            servers = json.loads((servers_proc.stdout or "").strip() or "{}") if servers_proc.returncode == 0 else {}
+            agents_proc = run(["openclaw", "config", "get", "agents.list", "--json"])
+            if agents_proc.returncode != 0:
+                raise RuntimeError("agents_list_unreadable")
+            agents = json.loads((agents_proc.stdout or "").strip() or "[]")
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(
             status_code=503,
@@ -4780,7 +4823,18 @@ def readback_persona_tool_profile_http(persona_id: str) -> JSONResponse:
             content={"status": "invalid_request", "error_code": "INVALID_PERSONA_ID"},
         )
     try:
-        profile = readback_agent_tool_profile(_gateway_state_agent_runner, persona_id.strip())
+        direct_agents = (
+            _read_gateway_state_agents_list_direct()
+            if _gateway_state_agent_runner is _DEFAULT_GATEWAY_STATE_AGENT_RUNNER
+            else None
+        )
+        if direct_agents is not None:
+            with agent_registry_lock():
+                profile = readback_agent_tool_profile_from_agents(
+                    direct_agents, persona_id.strip(), metadata_path=_gateway_governance_metadata_path(),
+                )
+        else:
+            profile = readback_agent_tool_profile(_gateway_state_agent_runner, persona_id.strip())
     except RuntimeError as exc:
         msg = str(exc)
         status_code = 404 if "agent_missing" in msg else 503
