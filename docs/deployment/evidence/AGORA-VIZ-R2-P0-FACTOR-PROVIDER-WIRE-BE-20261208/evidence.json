@@ -4,18 +4,22 @@
   "reviewer": "Antigravity",
   "delivery_state": "source_ready_for_review",
   "completed": {
-    "app_factory_wiring": "mount_bff_routers now passes factor_rule_lookup, factor_dataset_reader, factor_entitlement_check (plus optional factor_entitlement_scope / factor_dataset_metadata) from explicitly injected governed owners (dependencies or main module) into create_agora_router. Owners are never resolved through the default/stand-in chain: absence yields None, the router wires no provider, and the FactorSeriesWidgetAdapter returns unavailable (fail closed). No synthetic fallback data is injected.",
+    "app_factory_wiring": "mount_bff_routers now wires real fail-closed default Factor callbacks (agora/trading_data/factor_owner_wiring.py): rule lookup via Registry owner /api/registry/entries (alpha_template metadata) as the caller; entitlement via the governed factor_rule feature catalogue; dataset reader via source-ingest PANTHEON_SOURCE_INGEST_API_URL snapshots/latest. Explicit injection (dependencies/main module) overrides. Errors deny/return None; no synthetic fallback.",
     "router": "create_agora_router accepts factor_entitlement_scope and factor_dataset_metadata and hands them to GovernedFactorDatasetProvider so the entitlement_scope_hash and dataset snapshot identity are bound.",
-    "data_v2_dispatch": "Pre-existing: TradingDataService registers FactorSeriesWidgetAdapter (bounded executor, factor_rule_eval.v2) and dispatches agora.factor.series; now reachable in production through the wired providers."
+    "data_v2_dispatch": "Pre-existing: TradingDataService registers FactorSeriesWidgetAdapter (bounded executor, factor_rule_eval.v2) and dispatches agora.factor.series; now reachable in production through the wired providers.",
+    "data_v2_cutoff": "query_widget_data_v2 now preserves an omitted request.cutoff (None) into the factor adapter so the SD 2.4 cache-bypass invariant holds; factor_executor.run_provider_call propagates contextvars so owner reads keep the caller authorization."
   },
-  "limitations": "No concrete governed rule-registry / market-data reader implementation exists in the repo; production must inject the owners. Until then Factor queries return unavailable.",
+  "limitations": "source-ingest snapshots/latest currently returns bare closes without per-bar timestamps/PIT metadata; the default dataset reader refuses to reconstruct them, so live Factor queries return unavailable until the owner exposes a complete PIT dataset (payload key factor_dataset).",
   "artifacts": [
     "services/control-plane/bff/core/app_factory.py",
     "services/control-plane/bff/agora/router.py",
-    "services/control-plane/bff/agora/trading_data/test_p0_wiring.py"
+    "services/control-plane/bff/agora/trading_data/test_p0_wiring.py",
+    "services/control-plane/bff/agora/trading_data/factor_owner_wiring.py",
+    "services/control-plane/bff/agora/trading_data/service.py",
+    "services/control-plane/bff/agora/trading_data/factor_executor.py"
   ],
   "verification": {
-    "pytest": "agora/trading_data + tests/test_agora_router.py: all passed incl. 2 new app_factory wiring tests (wired / fail-closed)",
+    "pytest": "agora/trading_data + tests/test_agora_router.py: 104 passed, incl. Data V2 agora.factor.series HTTP 200 ok, denied/not-found/digest-mismatch/unwired fail-closed, omitted-cutoff preservation, app_factory default wiring.",
     "known_unrelated_failure": "test_main_composition_seam_extraction_003::test_compose_bff_app_matches_main_route_set fails identically on base (evolution-decisions execution-approval-request route)"
   }
 }

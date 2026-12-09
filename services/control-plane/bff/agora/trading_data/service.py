@@ -169,7 +169,9 @@ class TradingDataService:
             tenant_id=scope_tenant_id,
             user_id=scope_user_id,
             widget_type=request.widget_type,
-            cutoff=cutoff_str,
+            # Preserve an omitted cutoff: the factor adapter treats None as a new effective
+            # server time and bypasses the result cache (SD §2.4).
+            cutoff=request.cutoff,
             params=params,
             data_source_id=request.data_source_id,
         )

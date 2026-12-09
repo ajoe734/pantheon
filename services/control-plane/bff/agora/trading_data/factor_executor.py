@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
@@ -888,10 +889,12 @@ class BoundedFactorExecutor:
 
         done = threading.Event()
         box: Dict[str, Any] = {}
+        # Propagate the caller's request context (authorization/tenant for governed owner reads).
+        _ctx = contextvars.copy_context()
 
         def _runner() -> None:
             try:
-                box["value"] = fn()
+                box["value"] = _ctx.run(fn)
                 box["status"] = "ok"
             except PermissionError as exc:
                 box["exc"] = exc

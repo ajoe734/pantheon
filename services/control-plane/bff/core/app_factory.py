@@ -1680,11 +1680,24 @@ def mount_bff_routers(
             val = getattr(main_mod, name, None)
         return val if callable(val) else None
 
+    from ..agora.trading_data.factor_owner_wiring import (
+        make_default_factor_dataset_reader,
+        make_default_factor_entitlement,
+        make_default_factor_rule_lookup,
+    )
+    _default_ent_check, _default_ent_scope = make_default_factor_entitlement()
+    # Explicit injection (tests/overrides) wins; otherwise real governed owner callbacks
+    # that fail closed. No synthetic fallback anywhere.
+    _factor_rule_lookup = _factor_owner("factor_rule_lookup") or make_default_factor_rule_lookup()
+    _factor_dataset_reader = _factor_owner("factor_dataset_reader") or make_default_factor_dataset_reader()
+    _factor_ent_check = _factor_owner("factor_entitlement_check") or _default_ent_check
+    _factor_ent_scope = _factor_owner("factor_entitlement_scope") or _default_ent_scope
+
     agora_router = create_agora_router(
-        factor_rule_lookup=_factor_owner("factor_rule_lookup"),
-        factor_dataset_reader=_factor_owner("factor_dataset_reader"),
-        factor_entitlement_check=_factor_owner("factor_entitlement_check"),
-        factor_entitlement_scope=_factor_owner("factor_entitlement_scope"),
+        factor_rule_lookup=_factor_rule_lookup,
+        factor_dataset_reader=_factor_dataset_reader,
+        factor_entitlement_check=_factor_ent_check,
+        factor_entitlement_scope=_factor_ent_scope,
         factor_dataset_metadata=_factor_owner("factor_dataset_metadata"),
         library_entitlement_provider=make_governed_library_entitlement_provider(_library_known_sources),
         extract_identity=_dep("_extract_identity"),

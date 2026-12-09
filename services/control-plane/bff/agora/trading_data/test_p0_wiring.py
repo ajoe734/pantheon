@@ -356,7 +356,6 @@ def test_funnel_limit_applies_to_rows_not_counts():
 
 def _capture_agora_router_kwargs(**deps):
     import pytest
-    from types import SimpleNamespace
     from unittest.mock import MagicMock
     from services.control_plane.bff.agora import router as agora_router_mod
     from services.control_plane.bff.tests.bff_compose_stand_ins import resolve_with_stand_ins
@@ -389,14 +388,118 @@ def test_app_factory_wires_governed_factor_callbacks():
     def rule(**kw): return None
     def reader(**kw): return None
     def ent(**kw): return True
+    def scope(**kw): return "s"
     kw = _capture_agora_router_kwargs(factor_rule_lookup=rule, factor_dataset_reader=reader,
-                                      factor_entitlement_check=ent)
+                                      factor_entitlement_check=ent, factor_entitlement_scope=scope)
     assert kw["factor_rule_lookup"] is rule
     assert kw["factor_dataset_reader"] is reader
     assert kw["factor_entitlement_check"] is ent
+    assert kw["factor_entitlement_scope"] is scope
 
 
-def test_app_factory_fails_closed_without_governed_factor_owners():
+def test_app_factory_defaults_are_real_governed_fail_closed_callbacks():
     kw = _capture_agora_router_kwargs()
-    for k in ("factor_rule_lookup", "factor_dataset_reader", "factor_entitlement_check"):
-        assert kw[k] is None  # no synthetic fallback injected
+    for k in ("factor_rule_lookup", "factor_dataset_reader", "factor_entitlement_check",
+              "factor_entitlement_scope"):
+        assert callable(kw[k])
+    # No caller authorization / owner reachable in this context => fail closed, never synthetic.
+    import pytest
+    with pytest.raises(Exception):
+        kw["factor_rule_lookup"](tenant_id="t", user_id="u", rule_ref="r")
+    assert kw["factor_dataset_reader"](tenant_id="t", user_id="u", dataset_ref="tw_price_1d",
+                                       instrument="2330", frequency="1d") is None
+    assert kw["factor_entitlement_check"](tenant_id="t", user_id="u", dataset_ref="not-governed") is False
+    assert kw["factor_entitlement_check"](tenant_id="", user_id="u", dataset_ref="tw_price_1d") is False
+
+
+def test_default_rule_lookup_maps_registry_alpha_template_entry():
+    from .factor_owner_wiring import make_default_factor_rule_lookup as mk
+    entry = {"registry_id": "r1", "version": "1.0.0",
+             "metadata": {"alpha_template": {"expression": {"op": "x"}, "parameters": {"n": 3}}}}
+    look = mk(lambda rid, tid: entry if rid == "r1" else {})
+    assert look(tenant_id="t", user_id="u", rule_ref="r1") == {
+        "rule_version": "1.0.0", "expression": {"op": "x"}, "parameters": {"n": 3}}
+    assert look(tenant_id="t", user_id="u", rule_ref="nope") is None
+
+
+def test_default_dataset_reader_never_synthesises_from_bare_closes():
+    from .factor_owner_wiring import make_default_factor_dataset_reader as mk
+    r = mk(lambda path: {"symbol": "2330", "closes": [1.0, 2.0, 3.0]})
+    assert r(tenant_id="t", user_id="u", dataset_ref="d", instrument="2330", frequency="1d") is None
+    full = {"timestamps": ["2026-11-02T00:00:00Z"], "inputs": {"close": [1.0]},
+            "dataset_version": "v", "unit": "price", "adjustment": "none"}
+    r2 = mk(lambda path: {"factor_dataset": full})
+    assert r2(tenant_id="t", user_id="u", dataset_ref="d", instrument="2330", frequency="1d") == full
+
+
+# ---- Data V2 agora.factor.series HTTP (Factor F1-F4) ----
+
+def _factor_client(rules, data):
+    svc = TradingDataService(factor_rule_provider=rules, factor_dataset_provider=data,
+                             is_live_profile=False)
+    app = FastAPI()
+    app.include_router(create_trading_data_router(
+        extract_identity=lambda a: {"user_id": "u1", "tenant_id": "t1", "roles": ["operator"]},
+        require_read_role=lambda _i: None,
+        bff_error=lambda st, _c, m, r, **_k: HTTPException(st, detail={"message": m, "reason": r}),
+        utc_now=lambda: NOW, service=svc))
+    return TestClient(app), svc
+
+
+def _factor_body(case, cutoff="2026-11-12T00:00:00+00:00", **q):
+    from services.registry import factor_rule as fr
+    query = {"rule_ref": "r1", "rule_digest": fr.factor_rule_digest(case["expression"], case["parameters"]),
+             "evaluator_semantics_version": fr.EVALUATOR_SEMANTICS_V2, "dataset_ref": "d",
+             "instrument": "X", "frequency": "1d",
+             "window": {"start": "2026-11-01T00:00:00Z", "end": "2026-11-12T00:00:00Z"}}
+    query.update(q)
+    return _v2("factor_series", "agora.factor.series", query, cutoff=cutoff)
+
+
+def _case():
+    from .test_factor_series import _FIX
+    return _FIX["cases"]["real_ts_mean_3"]
+
+
+def test_data_v2_factor_series_http_200_ok():
+    from .test_factor_series import Data, Rules
+    case = _case()
+    c, svc = _factor_client(Rules(case), Data())
+    r, d = _post(c, _factor_body(case))
+    assert r.status_code == 200 and d["status"] == "ok", d
+    assert d["data"]["evaluator_semantics_version"] == "factor_rule_eval.v2"
+    assert d["data"]["points"]
+
+
+def test_data_v2_factor_denied_missing_and_unwired_fail_closed():
+    from .test_factor_series import Data, Rules
+    case = _case()
+    c, _ = _factor_client(Rules(case), Data(deny=True))
+    _, d = _post(c, _factor_body(case))
+    assert d["status"] == "denied" and d["unavailable_reason"] == "DATASET_NOT_ENTITLED"
+    c, _ = _factor_client(Rules(case), Data())
+    _, d = _post(c, _factor_body(case, rule_ref="missing"))
+    assert d["status"] == "unavailable" and d["unavailable_reason"] == "RULE_NOT_FOUND"
+    _, d = _post(c, _factor_body(case, rule_digest="sha256:bad"))
+    assert d["status"] == "unavailable" and d["unavailable_reason"] == "RULE_DIGEST_MISMATCH"
+    c, _ = _factor_client(None, None)
+    _, d = _post(c, _factor_body(case))
+    assert d["status"] == "unavailable"  # no synthetic fallback when owners are unwired
+
+
+def test_data_v2_factor_preserves_omitted_cutoff_for_cache_bypass(monkeypatch):
+    from .test_factor_series import Data, Rules
+    from .factor_series import FactorSeriesWidgetAdapter
+    seen = []
+    orig = FactorSeriesWidgetAdapter.query
+
+    def spy(self, request, *a, **kw):
+        seen.append(request.cutoff)
+        return orig(self, request, *a, **kw)
+
+    monkeypatch.setattr(FactorSeriesWidgetAdapter, "query", spy)
+    case = _case()
+    c, _ = _factor_client(Rules(case), Data())
+    _post(c, _factor_body(case, cutoff=None))
+    _post(c, _factor_body(case, cutoff="2026-11-12T00:00:00+00:00"))
+    assert seen == [None, "2026-11-12T00:00:00+00:00"]
