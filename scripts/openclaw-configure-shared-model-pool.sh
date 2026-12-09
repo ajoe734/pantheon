@@ -91,7 +91,7 @@ else
   chain_source=default
 fi
 
-# OpenAI API route (per-token billing): one provider per key, each reading its
+# API routes (Anthropic + OpenAI, per-token billing): one provider per key, each reading its
 # key through an env SecretRef (container variables OPENCLAW_API_ROUTE_KEY_1/_2,
 # never the ambient OpenAI/Codex key names). A key that is missing or empty drops its
 # provider and its refs from the shipped default chain, so the gateway still
@@ -106,14 +106,20 @@ while IFS= read -r route; do
     present_routes="$(jq -c --arg p "$route_provider" '. + [$p]' <<<"$present_routes")"
     route_models="$( (printf '%s\n' "$requested_chain" "$default_chain") | jq -s -c --arg p "$route_provider" \
       '[.[][] | select(startswith($p + "/")) | .[($p | length) + 1:]] | unique')"
+    # Per-route non-secret workspace id is read from the container (not the host).
+    route_ws_env="$(jq -r '.workspace_env // empty' <<<"$route")"
+    route_ws=""
+    if [[ -n "$route_ws_env" ]]; then
+      route_ws="$(cfg_node -e 'process.stdout.write((process.env[process.argv[1]] || "").trim())' "$route_ws_env" || true)"
+    fi
     route_value="$(PYTHONPATH="$REPO_ROOT" python3 -c '
 import json, sys
 from services.persona.runtime_profile import api_route_provider_value
-print(json.dumps(api_route_provider_value(sys.argv[1], json.loads(sys.argv[2])), separators=(",", ":")))
-' "$route_env" "$route_models")"
+print(json.dumps(api_route_provider_value(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], {sys.argv[4]: sys.argv[5]} if sys.argv[4] else {}), separators=(",", ":")))
+' "$route_env" "$route_models" "$route_provider" "$route_ws_env" "$route_ws")"
     openclaw config set --batch-json "$(jq -n -c --arg p "models.providers.$route_provider" --argjson v "$route_value" '[{"path":$p,"value":$v}]')" >/dev/null
   else
-    printf 'OpenAI API route %s: %s is empty; provider not registered.\n' "$route_provider" "$route_env" >&2
+    printf 'API route %s: %s is empty; provider not registered.\n' "$route_provider" "$route_env" >&2
     openclaw config unset "models.providers.$route_provider" >/dev/null 2>&1 || true
   fi
 done < <(jq -c '.[]' <<<"$api_routes")

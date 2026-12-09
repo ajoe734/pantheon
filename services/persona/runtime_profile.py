@@ -22,11 +22,11 @@ CHAIN_ENV = "OPENCLAW_MODEL_CHAIN"
 # variable existed. `python3 -m services.persona.runtime_profile default-chain`
 # prints it for the configure script.
 DEFAULT_MODEL_CHAIN = (
-    "anthropic/claude-opus-4-8",
+    "anthropic-api/claude-opus-5-5",
+    "anthropic-api-2/claude-opus-5-5",
     "openai-api/gpt-6.2-sol",
     "openai-api-2/gpt-6.2-sol",
     "openai/gpt-5.6-sol",
-    "openai/gpt-5.5",
 )
 GATEWAY_NATIVE_RUNTIME = "openclaw"
 
@@ -39,25 +39,56 @@ GATEWAY_NATIVE_RUNTIME = "openclaw"
 # models.providers.<id>.apiKey as an env SecretRef: no key value is ever stored.
 API_ROUTE_BASE_URL = "https://api.openai.com/v1"
 API_ROUTE_API = "openai-responses"
+ANTHROPIC_API_ROUTE_BASE_URL = "https://api.anthropic.com"
+ANTHROPIC_API_ROUTE_API = "anthropic-messages"
+# Anthropic routes run Gateway-native (anthropic-messages) with the same env
+# SecretRef scheme. ``workspace_env`` names an optional non-secret container
+# variable whose literal value becomes that route's anthropic-workspace-id
+# header (per route: Account 1's workspace is never applied to Account 2).
 API_ROUTES = (
-    {"provider": "openai-api", "env": "OPENCLAW_API_ROUTE_KEY_1"},
-    {"provider": "openai-api-2", "env": "OPENCLAW_API_ROUTE_KEY_2"},
+    {"provider": "anthropic-api", "env": "OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1",
+     "baseUrl": ANTHROPIC_API_ROUTE_BASE_URL, "api": ANTHROPIC_API_ROUTE_API,
+     "workspace_env": "ANTHROPIC_WORKSPACE_ID"},
+    {"provider": "anthropic-api-2", "env": "OPENCLAW_ANTHROPIC_API_ROUTE_KEY_2",
+     "baseUrl": ANTHROPIC_API_ROUTE_BASE_URL, "api": ANTHROPIC_API_ROUTE_API,
+     "workspace_env": "ANTHROPIC_WORKSPACE_ID_2"},
+    {"provider": "openai-api", "env": "OPENCLAW_API_ROUTE_KEY_1",
+     "baseUrl": API_ROUTE_BASE_URL, "api": API_ROUTE_API},
+    {"provider": "openai-api-2", "env": "OPENCLAW_API_ROUTE_KEY_2",
+     "baseUrl": API_ROUTE_BASE_URL, "api": API_ROUTE_API},
 )
 AMBIENT_OPENAI_KEY_ENV_NAMES = ("OPENAI_API_KEY", "CODEX_API_KEY")
 
 
-def api_route_provider_value(env_name: str, model_ids: Iterable[str]) -> dict:
-    """models.providers.<id> value: endpoint, env SecretRef, model catalog."""
+def api_route_provider_value(
+    env_name: str, model_ids: Iterable[str], provider: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> dict:
+    """models.providers.<id> value: endpoint, env SecretRef, model catalog.
+
+    ``provider`` selects the route (default: the route owning ``env_name``).
+    A literal anthropic-workspace-id header is added only when that route's
+    ``workspace_env`` is non-empty in ``environ``; no env reference is written.
+    """
+    route = next((r for r in API_ROUTES
+                  if (provider and r["provider"] == provider) or (not provider and r["env"] == env_name)),
+                 {"baseUrl": API_ROUTE_BASE_URL, "api": API_ROUTE_API})
     ids: List[str] = []
     for mid in model_ids:
         if mid and mid not in ids:
             ids.append(mid)
-    return {
-        "baseUrl": API_ROUTE_BASE_URL,
-        "api": API_ROUTE_API,
+    value: dict = {
+        "baseUrl": route["baseUrl"],
+        "api": route["api"],
         "apiKey": {"source": "env", "provider": "default", "id": env_name},
-        "models": [{"id": mid, "name": mid} for mid in ids],
+        "models": [{"id": mid, "name": mid, "input": ["text", "image"], "reasoning": True} for mid in ids],
     }
+    ws_env = route.get("workspace_env")
+    if ws_env:
+        ws = str((os.environ if environ is None else environ).get(ws_env) or "").strip()
+        if ws:
+            value["headers"] = {"anthropic-workspace-id": ws}
+    return value
 
 
 def api_route_models(chain: Iterable[str], provider: str) -> List[str]:
