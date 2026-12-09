@@ -457,6 +457,13 @@ def daily_cap_from_env(default: int = DEFAULT_DAILY_CALL_CAP) -> int:
 # article, so a per-version count would reset every hour.
 MAX_RECORD_ATTEMPTS_PER_DAY = 3
 MAX_RECORD_ATTEMPTS_TOTAL = 6
+# When a compiler shares this per-source budget, keep one lifetime call
+# available for compilation so extraction retries cannot spend the final (6th)
+# call and permanently strand a newly acquired testable card.
+COMPILE_LIFETIME_RESERVE_CALLS = 1
+MAX_EXTRACTION_ATTEMPTS_WITH_COMPILER = (
+    MAX_RECORD_ATTEMPTS_TOTAL - COMPILE_LIFETIME_RESERVE_CALLS
+)
 # Ledger outcomes of a paid call that are reused for the same source and an
 # identical extraction input (the worker closes them as ``card``,
 # ``no_hypothesis`` and ``hypothesis_rejected``). ``failed`` is never reused, so
@@ -609,10 +616,12 @@ class ExtractionLedger:
         *,
         daily_cap: int | None = None,
         now: Callable[[], Any] | None = None,
+        reserve_compile_slot: bool = False,
     ) -> None:
         self._path = str(path) if path else ":memory:"
         self._daily_cap = DEFAULT_DAILY_CALL_CAP if daily_cap is None else max(0, int(daily_cap))
         self._now = now
+        self._reserve_compile_slot = bool(reserve_compile_slot)
         self._lock = threading.Lock()
         self._keeper: Optional[sqlite3.Connection] = None
         if self._path == ":memory:":
@@ -697,6 +706,25 @@ class ExtractionLedger:
     def daily_cap(self) -> int:
         return self._daily_cap
 
+    @property
+    def reserve_compile_slot(self) -> bool:
+        return self._reserve_compile_slot
+
+    def enable_compile_reserve(self, enabled: bool = True) -> None:
+        """Reserve one lifetime call per source for ``step='compile'``."""
+        with self._lock:
+            self._reserve_compile_slot = bool(enabled)
+
+    def _total_limit_for_step(
+        self,
+        step: str,
+        reserve_compile_slot: bool | None = None,
+    ) -> int:
+        reserve = self._reserve_compile_slot if reserve_compile_slot is None else bool(reserve_compile_slot)
+        if step == "extraction" and reserve:
+            return MAX_EXTRACTION_ATTEMPTS_WITH_COMPILER
+        return MAX_RECORD_ATTEMPTS_TOTAL
+
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
         if self._keeper is not None:
@@ -715,15 +743,22 @@ class ExtractionLedger:
         return _today()
 
     def reserve_attempt(
-        self, source_id: str = "", digest: str = "", *, day: str | None = None, step: str = "extraction",
+        self,
+        source_id: str = "",
+        digest: str = "",
+        *,
+        day: str | None = None,
+        step: str = "extraction",
+        reserve_compile_slot: bool | None = None,
     ) -> str:
         """Atomically reserve one model call; returns ``RESERVED`` or why not.
 
         Refusals: ``daily_cap`` (all records), ``record_daily_limit`` (this
         source already had 3 calls today, over all its versions) and
-        ``record_total_limit`` (6 calls in total). A refusal consumes nothing.
-        ``digest`` is accepted for callers that pass the version digest; the
-        limits no longer depend on it.
+        ``record_total_limit`` (6 calls in total, or 5 for ``step="extraction"``
+        when a compiler reserves the final lifetime call). A refusal consumes
+        nothing. ``digest`` is accepted for callers that pass the version
+        digest; the limits no longer depend on it.
         """
         del digest
         if step not in ("extraction", "compile"):
@@ -733,10 +768,11 @@ class ExtractionLedger:
             # production ledger, not only threads in this extractor instance.
             c.execute("BEGIN IMMEDIATE")
             day = day or _today()
+            total_limit = self._total_limit_for_step(step, reserve_compile_slot)
             today_n = 0
             if source_id:
                 total, today_n = self._source_attempts(c, source_id, day)
-                if total >= MAX_RECORD_ATTEMPTS_TOTAL:
+                if total >= total_limit:
                     return RECORD_TOTAL_LIMIT
                 if today_n >= MAX_RECORD_ATTEMPTS_PER_DAY:
                     return RECORD_DAILY_LIMIT
@@ -775,14 +811,24 @@ class ExtractionLedger:
         ).fetchone()
         return int(row[0] or 0), int(row[1] or 0)
 
-    def can_attempt(self, source_id: str = "", digest: str = "") -> str:
+    def can_attempt(
+        self,
+        source_id: str = "",
+        digest: str = "",
+        *,
+        step: str = "extraction",
+        reserve_compile_slot: bool | None = None,
+    ) -> str:
         """Read-only check whether one call may be reserved now for this source (any version)."""
         del digest
+        if step not in ("extraction", "compile"):
+            raise ValueError(f"Unknown model call step: {step}")
         with self._lock, self._conn() as c:
             day = _today()
+            total_limit = self._total_limit_for_step(step, reserve_compile_slot)
             if source_id:
                 total, today_n = self._source_attempts(c, source_id, day)
-                if total >= MAX_RECORD_ATTEMPTS_TOTAL:
+                if total >= total_limit:
                     return RECORD_TOTAL_LIMIT
                 if today_n >= MAX_RECORD_ATTEMPTS_PER_DAY:
                     return RECORD_DAILY_LIMIT
@@ -1621,10 +1667,14 @@ class HypothesisExtractor:
                     sid, "attempts_deferred",
                     f"{MAX_RECORD_ATTEMPTS_PER_DAY} calls today; last: {attempts['last_reason'] or 'unknown'}",
                 )
-            return self._done(
-                sid, "attempts_exhausted",
-                f"{attempts['total']} calls; last: {attempts['last_reason'] or 'unknown'}",
-            )
+            if attempts["total"] < MAX_RECORD_ATTEMPTS_TOTAL:
+                detail = (
+                    f"{attempts['total']} calls ({COMPILE_LIFETIME_RESERVE_CALLS} reserved for compile);"
+                    f" last: {attempts['last_reason'] or 'unknown'}"
+                )
+            else:
+                detail = f"{attempts['total']} calls; last: {attempts['last_reason'] or 'unknown'}"
+            return self._done(sid, "attempts_exhausted", detail)
         try:
             result = self._client.extract(request)
         except Exception as exc:  # noqa: BLE001 - an unreachable adapter is not "no hypothesis"
@@ -1719,6 +1769,7 @@ def extractor_from_env(client: Any | None = None, ledger_path: str | Path | None
 
 __all__ = [
     "ABSTENTION_REASON_MAX_CHARS",
+    "COMPILE_LIFETIME_RESERVE_CALLS",
     "CardRejected",
     "DAILY_CAP_REACHED",
     "DEFAULT_DAILY_CALL_CAP",
@@ -1732,6 +1783,7 @@ __all__ = [
     "HOSTED_DEFECT_REATTEMPT_EXPECTED_CALLS",
     "HOSTED_DEFECT_REATTEMPT_EXPECTED_DAYS",
     "HypothesisExtractor",
+    "MAX_EXTRACTION_ATTEMPTS_WITH_COMPILER",
     "MAX_RECORD_ATTEMPTS_PER_DAY",
     "MAX_RECORD_ATTEMPTS_TOTAL",
     "RECORD_DAILY_LIMIT",

@@ -54,6 +54,8 @@ class TargetType(str, Enum):
     EVOLUTION_EXECUTE = "evolution_execute"
     LESSON_GATE_CHECK_PROPOSAL = "lesson_gate_check_proposal"
     POOL_POLICY_PARAMETER_PROPOSAL = "pool_policy_parameter_proposal"
+    TRADE_LESSON_CANDIDATE = "trade_lesson_candidate"
+    TOOL_CAPABILITY_REQUEST = "tool_capability_request"
 
 
 class RiskLevel(str, Enum):
@@ -119,6 +121,7 @@ class DecideRequest(ApprovalCommand):
     candidate_digest: Optional[str] = None
     proof_digest: Optional[str] = None
     expires_at: Optional[str] = None
+    grant_scope: Optional[Dict[str, Any]] = Field(default=None, exclude=True)
 
 
 class RevokeRequest(ApprovalCommand):

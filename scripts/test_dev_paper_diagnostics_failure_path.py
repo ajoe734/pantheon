@@ -42,17 +42,29 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "nonprod-deploy.yml"
 GUARD_SCRIPT = REPO_ROOT / "scripts" / "run_with_dev_environment_lease.sh"
 WRAPPER_SCRIPT = REPO_ROOT / "scripts" / "run_dev_paper_baseline_with_diagnostics.sh"
 COLLECTOR_SCRIPT = REPO_ROOT / "scripts" / "collect_dev_paper_diagnostics.py"
 COMPENSATION_SCRIPT = REPO_ROOT / "scripts" / "compensate_cross_repo_release.sh"
+
+_SCRIPTS_DIR = str(REPO_ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from auto_deploy_dev_pair import parse_workflow_top_level_env
+
+_WORKFLOW_LEASE_ENV = parse_workflow_top_level_env(
+    WORKFLOW_PATH.read_text(encoding="utf-8")
+)
 
 TOKEN_ENV = "PANTHEON_ENVIRONMENT_LEASE_TOKEN"
 TEST_TOKEN = "guard-adjacent-cli-test-token"
 TEST_LEASE_ID = "11111111-1111-4111-8111-111111111111"
 TEST_BFF_SHA = "a" * 40
 TEST_FE_SHA = "b" * 40
-PINNED_LEASE_CONTROLLER_SHA = "a4b0cdca261b714c386341534b07fc43badd1a7e"
+PINNED_LEASE_CONTROLLER_SHA = _WORKFLOW_LEASE_ENV["DEV_LEASE_CONTROLLER_SHA"]
+PINNED_LEASE_CLI_SHA256 = _WORKFLOW_LEASE_ENV["DEV_LEASE_CLI_SHA256"]
+PINNED_LEASE_WRAPPER_SHA256 = _WORKFLOW_LEASE_ENV["DEV_LEASE_WRAPPER_SHA256"]
 
 
 FAKE_ADJACENT_CLI = r"""#!/usr/bin/env python3
@@ -1319,6 +1331,9 @@ def execute_fresh_lease_compensation(
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "compensation-test-token",
         "PANTHEON_LEASE_CONTROLLER_ROOT": str(lease_ctrl),
+        "PANTHEON_LEASE_CONTROLLER_SHA": PINNED_LEASE_CONTROLLER_SHA,
+        "PANTHEON_LEASE_CLI_SHA256": PINNED_LEASE_CLI_SHA256,
+        "PANTHEON_LEASE_WRAPPER_SHA256": PINNED_LEASE_WRAPPER_SHA256,
         "PANTHEON_RELEASE_REPO_ROOT": str(release_root),
         "PANTHEON_ROLLBACK_BACKEND_SHA": rollback_bff,
         "PANTHEON_ROLLBACK_FRONTEND_SHA": rollback_fe,

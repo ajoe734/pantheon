@@ -1,0 +1,24 @@
+{
+  "task": "PROBE-MEMBER-BOOK-UNOBSERVED-MEMBER-PENDING-20261207",
+  "owner": "Claude",
+  "reviewer": "Antigravity",
+  "incident": {
+    "root_run": "47880246529",
+    "failed": ["persona-2448c7053e33ea48da47", "persona-6507750312870d03a241"],
+    "reason": "member_virtual_books_unavailable:cycle_pool_snapshot_mismatch (cycle observed pool v15/v14, then its own reweight wrote a newer version removing the member)"
+  },
+  "solution": {
+    "current_shape": "cycle_pool_snapshot_mismatch with int observed_pool_version < current pool_version, observed version in strategyPool.versions and non-removed members differing on artifact_ref/checksum/stage/risk_weight -> persona pending pool_changed_after_observation:observed_v<n>:current_v<m>, no book judged or counted",
+    "post_fix_shape": "memberVirtualBooks row reason member_not_in_latest_observation for a member absent from the observed version -> pending <ref>:not_in_latest_observation:observed_v<n>:current_v<m>; other ok rows judged; member_books_incomplete not a failure when every non-ok row is such a pending member. The reason name was taken from the task brief; BFF-POOL-MEMBER-BOOKS-SURVIVE-MEMBERSHIP-CHANGE-20261207 was not merged when this was written, so the reviewer should confirm the name against the merged contract.",
+    "still_failing": "false mismatch (member_virtual_books_false_mismatch:observed_v<n>); missing/unknown/not-lower observed version (member_virtual_books_unavailable:cycle_pool_snapshot_mismatch:observed_pool_version_invalid); not-observed row whose member is in the observed version; all other unavailable reasons unchanged",
+    "no_active_members": "trading persona with no non-removed current member and ok surfaces: result no_active_members, listed in no_active_members, not failed/pending/counted",
+    "exit_77": "qualifying receipt, nothing failed or pending, books_checked 0 -> skipped, reason no_member_books_to_check",
+    "unchanged": "no clock threshold; pending never passes; GET only; pre-arrival skip and receipt/book checks unchanged"
+  },
+  "tests": {
+    "command": "python -m pytest -q scripts/test_dev_acceptance_stage.py",
+    "result": "93 passed (85 existing, 8 added); exit 0",
+    "assertion_changes": "none; no existing test weakened or deleted. Failure-list order for unavailable surfaces is preserved (surface failure before row failures)."
+  },
+  "hosted_acceptance": "pending: the first release acceptance stage after deploy must show no cycle_pool_snapshot_mismatch / member_not_in_latest_observation failure; cite dev-acceptance-verdict-<run>-*/acceptance-verdict.json per-persona results then."
+}

@@ -1,6 +1,11 @@
+import base64
+import hashlib
+import hmac
 import http.server
 import json
 import threading
+import time
+from typing import Any, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,11 +20,37 @@ from scripts.project_market_data_to_bff_agora_surfaces import (
     project,
     write_projection,
 )
-from scripts.run_isolated_l12_runtime_e2e import _mint_projector_service_jwt
 from services.source_ingestion.routers.ingest_operations import _source_read_tenant
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _mint_projector_service_jwt(
+    secret: str,
+    *,
+    tenant_id: str,
+    issuer: str | None = None,
+    audience: str | None = None,
+    subject: str = "agora-market-projector",
+    roles: tuple[str, ...] = ("source_ingest_reader",),
+    ttl_seconds: int | None = None,
+    extra_claims: Mapping[str, Any] | None = None,
+) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims: dict[str, Any] = {"sub": subject, "roles": list(roles), "tenant_id": tenant_id}
+    claims.update(extra_claims or {})
+    if issuer:
+        claims["iss"] = issuer
+    if audience:
+        claims["aud"] = audience
+    if ttl_seconds is not None:
+        claims["exp"] = int(time.time()) + ttl_seconds
+    b64 = lambda d: base64.urlsafe_b64encode(d).rstrip(b"=").decode("ascii")
+    h = b64(json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    c = b64(json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = hmac.new(secret.encode("utf-8"), f"{h}.{c}".encode("ascii"), hashlib.sha256).digest()
+    return f"{h}.{c}.{b64(sig)}"
 
 
 def _record(source_id: str, symbol: str, date: str, close: float) -> dict:

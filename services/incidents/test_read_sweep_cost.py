@@ -985,3 +985,79 @@ def test_json_stale_temp_files_swept_and_at_most_one_temp_left(tmp_path):
     store.create_incident(_json_inc(1))
     assert not list(tmp_path.glob(".incidents.json.*tmp"))
     assert json.loads(path.read_text())["incidents"]
+
+
+# ---------------------------------------------------------------------------
+# BFF-EVO-JOURNAL-CONCURRENT-PHASES-20261208: per-GET cost of the single
+# incident read used 58 times per cold evolution-journal class pass.
+# ---------------------------------------------------------------------------
+
+
+def test_single_incident_get_cost_sequential_vs_eight_threads(large_json_store, monkeypatch, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, _, _ = large_json_store
+    client = TestClient(app)
+    ids = [inc.incident_id for inc in list(store._incidents.values())[:58]]
+    assert len(ids) == 58
+
+    def get(incident_id: str) -> float:
+        t0 = time.perf_counter()
+        resp = client.get(f"/api/incidents/{incident_id}")
+        assert resp.status_code == 200
+        return (time.perf_counter() - t0) * 1000.0
+
+    with _count_store_ops(store, monkeypatch) as counts:
+        t0 = time.perf_counter()
+        sequential = [get(i) for i in ids]
+        sequential_wall = (time.perf_counter() - t0) * 1000.0
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            parallel = list(pool.map(get, ids))
+        parallel_wall = (time.perf_counter() - t0) * 1000.0
+    # No stale finding: reads never enter the write guard, reload or deepcopy.
+    assert counts["write_guard"] == 0 and counts["load"] == 0 and counts["deepcopy"] == 0
+    with capsys.disabled():
+        print(
+            f"\nGET-INCIDENT-COST median_seq_ms={statistics.median(sequential):.2f} "
+            f"seq_wall_ms={sequential_wall:.1f} par8_median_ms={statistics.median(parallel):.2f} "
+            f"par8_wall_ms={parallel_wall:.1f}"
+        )
+
+
+def test_single_incident_get_runs_stale_pass_once_per_interval(tmp_path, monkeypatch):
+    store = IncidentStore(path=tmp_path / "incidents.json")
+    monkeypatch.setattr(incidents_main, "store", store)
+    now_dt = datetime(2026, 11, 4, 3, 30, 0, tzinfo=timezone.utc)
+    inc = _build_real_incident_dict(2594, now_dt=now_dt)
+    inc["incident_id"] = "infra-single-read-0000"
+    store.create_incident(IncidentCase.from_dict(inc))
+    sweeps: List[int] = []
+    real = incidents_main.resolve_stale_agent_finding_incidents
+    monkeypatch.setattr(
+        incidents_main, "resolve_stale_agent_finding_incidents",
+        lambda **kw: sweeps.append(1) or real(**kw),
+    )
+    clock = [1000.0]
+    monkeypatch.setattr(incidents_main.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(incidents_main, "_single_read_sweep_last", None)
+    monkeypatch.setenv("INCIDENTS_SINGLE_READ_SWEEP_INTERVAL_SECONDS", "5")
+    client = TestClient(app)
+    for _ in range(58):
+        assert client.get("/api/incidents/infra-single-read-0000").status_code == 200
+    assert len(sweeps) == 1
+    clock[0] += 4.9
+    client.get("/api/incidents/infra-single-read-0000")
+    assert len(sweeps) == 1
+    clock[0] += 0.2  # past the documented maximum delay
+    client.get("/api/incidents/infra-single-read-0000")
+    assert len(sweeps) == 2
+    # List reads are not throttled; interval 0 restores a sweep on every single GET.
+    client.get("/api/incidents?open_only=true")
+    assert len(sweeps) == 3
+    monkeypatch.setenv("INCIDENTS_SINGLE_READ_SWEEP_INTERVAL_SECONDS", "0")
+    client.get("/api/incidents/infra-single-read-0000")
+    client.get("/api/incidents/infra-single-read-0000")
+    assert len(sweeps) == 5
+    # An unknown id still 404s.
+    assert client.get("/api/incidents/missing").status_code == 404

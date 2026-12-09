@@ -11,7 +11,7 @@ import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -114,6 +114,7 @@ def env(monkeypatch) -> Iterator[Dict[str, Any]]:
     monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", _ISS)
     monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", _AUD)
     monkeypatch.setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "2.0")
+    monkeypatch.setenv("RESEARCH_WORKER_GATEWAY_AUTH_TOKEN", "shell-summary-gateway-token")
     for name in _ALL_ENVS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("BFF_READ_SURFACE_STATE", raising=False)
@@ -133,7 +134,17 @@ def env(monkeypatch) -> Iterator[Dict[str, Any]]:
 
 def _serve(env: Dict[str, Any], name: str, rows: Any) -> _Source:
     envvar, path = _SOURCE_ENVS[name]
-    src = _Source(path, rows if callable(rows) else (lambda _q: rows))
+    def filtered(q):
+        if callable(rows):
+            return rows(q)
+        records = rows if isinstance(rows, list) else next(v for v in rows.values() if isinstance(v, list))
+        state = (q.get("status") or [""])[0]
+        if state:
+            records = [r for r in records if str(r.get("status") or "").lower() == state.lower()]
+        if name in {"training_session", "research_orchestrator"} and "limit" in q:
+            records = records[:int(q["limit"][0])]
+        return records
+    src = _Source(path, filtered)
     env["closers"].append(src.close)
     env["monkeypatch"].setenv(envvar, src.url)
     return src
@@ -224,17 +235,30 @@ def test_failed_read_is_not_served_healthy_to_another_caller(env) -> None:
 
 def test_stalled_source_does_not_delay_beyond_budget_and_other_counts_hold(env) -> None:
     _healthy_all(env)
-    _stall(env, "training_session")
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def held_training(_q: Dict[str, List[str]]) -> List[Dict[str, Any]]:
+        entered.set()
+        try:
+            release.wait(timeout=10.0)
+            return [{"job_id": "t-late", "status": "in_progress"}]
+        finally:
+            finished.set()
+
+    _serve(env, "training_session", held_training)
+    env["monkeypatch"].setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "10.0")
     env["monkeypatch"].setenv("PANTHEON_BFF_SHELL_SUMMARY_JOBS_BUDGET_SECONDS", "0.6")
-    started = time.monotonic()
-    payload = _summary()
-    elapsed = time.monotonic() - started
-    assert elapsed < 1.2, elapsed
+    try:
+        payload = _summary()
+        # Summary cut off at the shell-summary budget while training_session was still blocked.
+        assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(timeout=10.0)
     surface = payload["surfaces"]["running_jobs"]
     assert surface["status"] == "degraded"
     assert surface["degraded_sources"] == {"training_session": "timeout"}
     assert payload["counts"]["running_jobs"] == 3
-    print(f"STALL_EVIDENCE elapsed_s={elapsed:.3f} budget_s=0.6")
 
 
 def test_shell_summary_requests_only_bounded_active_ingest_pages(env) -> None:
@@ -281,13 +305,15 @@ def _serve_real_source_ingestion(env: Dict[str, Any], runs: int):
 
 def test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner_pages(env) -> None:
     runs = 9000  # ~19.8 MB unbounded body, the hosted measured size (19.6 MB)
-    _serve_real_source_ingestion(env, runs)
+    # Non-asserted localhost socket/read budgets so 9000-row real-uvicorn paging stays
+    # deterministic under host CPU load; boundedness is proven structurally below.
+    env["monkeypatch"].setenv("PANTHEON_BFF_SERVICE_TIMEOUT_SECONDS", "15.0")
+    env["monkeypatch"].setenv("PANTHEON_BFF_SHELL_SUMMARY_JOBS_BUDGET_SECONDS", "15.0")
+    module = _serve_real_source_ingestion(env, runs)
     store = create_read_surface_ports()
 
     diagnostics: Dict[str, Any] = {}
-    started = time.monotonic()
     jobs = store.list_jobs_bff(diagnostics=diagnostics)
-    full_elapsed = time.monotonic() - started
     assert diagnostics["degraded_sources"] == {"research_worker_gateway": "unconfigured",
                                                "research_orchestrator": "unconfigured",
                                                "training_session": "unconfigured",
@@ -295,12 +321,89 @@ def test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner
     assert diagnostics["healthy_sources"] == ["source_ingestion"]
     assert len(jobs) == len({j["job_id"] for j in jobs}) == runs  # every owner page, no loss, no dupes
 
-    started = time.monotonic()
+    shell_page_calls: List[Tuple[Any, int]] = []
+    orig_list_runs_page = module.runtime.store.list_runs_page
+
+    def _spy_list_runs_page(*args: Any, **kwargs: Any):
+        result = orig_list_runs_page(*args, **kwargs)
+        items = result[0] if isinstance(result, tuple) else getattr(result, "items", result)
+        shell_page_calls.append((kwargs.get("statuses"), len(items)))
+        return result
+
+    env["monkeypatch"].setattr(module.runtime.store, "list_runs_page", _spy_list_runs_page)
     payload = _summary()
-    shell_elapsed = time.monotonic() - started
     surface = payload["surfaces"]["running_jobs"]
     assert surface["source"] in _LIVE and surface["status"] == "degraded"  # only the four unconfigured sources
     assert "source_ingestion" not in surface["degraded_sources"]
     assert payload["counts"]["running_jobs"] == 18  # the seeded queued runs, found without paging the 9000
-    assert shell_elapsed < 2.0
-    print(f"SHELL_EVIDENCE full_list_s={full_elapsed:.3f} jobs={len(jobs)} shell_s={shell_elapsed:.3f}")
+    assert len(shell_page_calls) == 1 and shell_page_calls[0][1] == 18, shell_page_calls
+
+
+def _historical_jobs(name, terminal_count=5000, active_count=3):
+    from services.control_plane.bff.tests.test_bff_jobs_newest_first import (
+        _real_worker_gateway_row, _real_orchestrator_run_row, _real_policy_learning_row,
+    )
+    def record(index, status):
+        key = f"{name}-{index:05d}"
+        if name == "research_worker_gateway":
+            return _real_worker_gateway_row(key, created_at="2026-12-04T01:00:00Z", status=status)
+        if name == "research_orchestrator":
+            return _real_orchestrator_run_row(key, created_at="2026-12-04T01:00:00Z", status=status)
+        if name == "policy_learning":
+            return _real_policy_learning_row(key, created_at="2026-12-04T01:00:00Z", status=status)
+        # Training preview-job durable row, including its actual requested_at sort key.
+        return {"job_id": key, "session_id": "ts-1", "tenant_id": "tenant-dev", "eval_id": f"teval-{index:05d}",
+                "status": status, "mode": "preview", "terminalize_session": False, "requested_by": "op-jobs-order",
+                "requested_at": "2026-11-01T00:00:00Z" if status == "completed" else "2026-12-04T01:00:00Z",
+                "client_requested_at": None, "attempt_count": 1, "max_attempts": 3, "retryable": True,
+                "idempotency_key": f"idem-{key}", "request_hash": f"request-hash-{key}",
+                "admission_evidence": {"sequence": index + 1, "checksum": f"admission-{key}"}}
+    return [record(i, "completed") for i in range(terminal_count)] + [
+        record(terminal_count + i, ("running", "in_progress", "queued")[i % 3]) for i in range(active_count)]
+
+
+def test_active_owner_queries_decode_no_terminal_history_and_repair_training_default_limit(env, monkeypatch):
+    from services.control_plane.bff.ports import job_read
+    decoded = []
+    extract = job_read._extract_list
+    monkeypatch.setattr(job_read, "_extract_list", lambda p: (decoded.extend(extract(p)), extract(p))[1])
+    servers = {}
+    old_counts = {}
+    for name in ("research_worker_gateway", "research_orchestrator", "training_session", "policy_learning"):
+        records = _historical_jobs(name)
+        def respond(q, records=records, name=name):
+            state = (q.get("status") or [""])[0]
+            result = [r for r in records if not state or r["status"] == state]
+            if name == "training_session":
+                result = sorted(result, key=lambda r: r["requested_at"])[:int((q.get("limit") or [50])[0])]
+            elif name == "research_orchestrator" and "limit" in q:
+                result = result[:int(q["limit"][0])]
+            return result
+        servers[name] = _serve(env, name, respond)
+        old_counts[name] = sum(r["status"] in {"running", "queued", "in_progress"} for r in respond({}))
+    _serve(env, "source_ingestion", lambda q: {"runs": [], "page_info": {"total": 0, "next_page_token": None}})
+    payload = _summary()
+    assert old_counts == {"research_worker_gateway": 3, "research_orchestrator": 3, "training_session": 0, "policy_learning": 3}
+    assert payload["counts"]["running_jobs"] == 12  # old 9; training's 3 new active rows were hidden by the oldest 50
+    assert payload["surfaces"]["running_jobs"]["status"] == "ok"
+    assert len(decoded) == 12 and all(r["status"] in {"running", "queued", "in_progress"} for r in decoded)
+    for name, src in servers.items():
+        queries = [parse_qs(urlparse(path).query) for path in src.requests]
+        assert {q["status"][0] for q in queries} == {"running", "in_progress", "queued"}
+        if name in {"training_session", "research_orchestrator"}:
+            assert all(q["limit"] == ["200"] for q in queries)
+
+
+@pytest.mark.parametrize("source", ["training_session", "research_orchestrator"])
+@pytest.mark.parametrize("active_count", [200, 201])
+def test_owner_at_limit_reports_partial_count(env, source, active_count):
+    _healthy_all(env)
+    records = _historical_jobs(source, terminal_count=5000, active_count=active_count)
+    for record in records[5000:]:
+        record["status"] = "running"
+    src = _serve(env, source, records)
+    payload = _summary()
+    surface = payload["surfaces"]["running_jobs"]
+    assert surface["status"] == "degraded"
+    assert surface["degraded_sources"][source] == "partial"
+    assert len(src.requests) == 3

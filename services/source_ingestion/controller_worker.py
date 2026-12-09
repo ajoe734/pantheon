@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
@@ -33,6 +33,7 @@ from .chip_publication_schedule import (
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
+    latest_closed_trading_session,
 )
 from .connectors.collector_bundle import (
     COLLECTOR_REQUEST_READ_BUDGET_SECONDS,
@@ -783,6 +784,10 @@ def _collector_cover_event_time(trade_date: str) -> datetime:
     return datetime(day.year, day.month, day.day, 6, 30, tzinfo=timezone.utc)
 
 
+# Collector same-day close cover lands ~12:1xZ (after the 05:30Z close); prior session holds before.
+COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS = 7 * 3600
+
+
 def _collector_cover_session_close(trade_date: str) -> datetime:
     day = datetime.fromisoformat(trade_date)
     return datetime(day.year, day.month, day.day, 5, 30, tzinfo=timezone.utc)  # 13:30 Asia/Taipei
@@ -1278,7 +1283,21 @@ def _validate_terminal_readback(
                     if cid in actual_connectors
                 ]
                 if len(venue_receipts) == len(cover_ids) and all(r is not None and r <= now_dt for r in venue_receipts):
-                    staleness_seconds = int((now_dt - collector_close_cover["receipt_at"]).total_seconds())
+                    # Judge the cover by the governed trading calendar, not its receipt age:
+                    # a Friday cover is current on Monday morning and after an exchange holiday.
+                    # The collector close lands COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS after the
+                    # 13:30 close, so judge against the latest session whose cover is due, and
+                    # never accept a cover newer than the latest closed session.
+                    try:
+                        cover_day = date.fromisoformat(str(collector_close_cover["trade_date"])[:10])
+                        expected_day = latest_closed_trading_session(
+                            now_dt - timedelta(seconds=COLLECTOR_CLOSE_CAPTURE_LAG_SECONDS)
+                        )
+                        cover_current = expected_day <= cover_day <= latest_closed_trading_session(now_dt)
+                    except ValueError:
+                        cover_current = False
+                    if cover_current:
+                        staleness_seconds = 0
             if staleness_seconds is None or interval_seconds <= 0 or int(staleness_seconds) > interval_seconds:
                 invalid.append(f"{connector_id}:freshness_outside_cadence")
             if not isinstance(record, Mapping) or record.get("status") != "normalized":
@@ -1427,8 +1446,9 @@ def _validate_terminal_readback(
                     # Slow FinMind fundamentals: age is decided by the statutory publication
                     # schedule (same rule as runtime freshness), not the generic cadence limit.
                     if (
+                        # An early-published newer period carries a future statutory timestamp;
+                        # that is fresh, so only an implausibly far-future stamp is rejected.
                         available_at is None
-                        or (available_at - now_dt).total_seconds() > 300
                         or not finmind_fundamental_publication_fresh(
                             FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS[connector_id],
                             available_at,

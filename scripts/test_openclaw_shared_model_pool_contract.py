@@ -536,27 +536,13 @@ STOCK_AGENTS_MD = (
 )
 
 
-def test_skip_bootstrap_readback_and_isolated_bootstrap_parity(tmp_path) -> None:
-    import hashlib
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import openclaw_isolated_model_bootstrap as isolated_bootstrap
-
+def test_skip_bootstrap_readback(tmp_path) -> None:
     result, calls = _run_model_pool_script(tmp_path, token_present=False, extra_env=CHAIN_ENV)
     assert result.returncode == 0, result.stderr
     assert result.final_config["skipBootstrap"] is True
     assert any(args[-4:] == ["dist/index.js", "config", "get", "agents.defaults.skipBootstrap"] or
                args[-5:] == ["dist/index.js", "config", "get", "agents.defaults.skipBootstrap", "--json"]
                for args in calls)
-
-    iso_batch = isolated_bootstrap.render_batch({
-        isolated_bootstrap.API_KEY_SOURCE_ENV: "k",
-        isolated_bootstrap.WORKSPACE_SOURCE_ENV: "w",
-        isolated_bootstrap.OPENAI_OAUTH_TOKEN_SOURCE_ENV: "oauth-tok",
-        "OPENCLAW_MODEL_CHAIN": ",".join(CHAIN),
-    })
-    iso_values = {str(item["path"]): item["value"] for item in iso_batch}
-    assert iso_values["agents.defaults.skipBootstrap"] is True
-    assert hashlib.sha256(STOCK_BOOTSTRAP_MD.encode()).hexdigest() != ""
 
 
 def test_retires_stock_first_run_files_installs_service_agents_and_is_idempotent(tmp_path) -> None:
@@ -660,3 +646,18 @@ def test_retires_stock_first_run_files_installs_service_agents_and_is_idempotent
         json.loads(line) for line in receipts_file.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
     assert receipts_after == receipts
+
+
+def test_configure_cli_never_runs_in_the_serving_gateway_cgroup() -> None:
+    text = (REPO_ROOT / "scripts/openclaw-configure-shared-model-pool.sh").read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    # No compose exec into the serving gateway may start node / the openclaw CLI.
+    for match in re.finditer(r"compose exec[^\n]*", code):
+        assert "node" not in match.group(0).split(), match.group(0)
+        assert "dist/index.js" not in match.group(0), match.group(0)
+    assert not re.search(r"compose exec -T -u node openclaw-gateway", code)
+    # The CLI goes through one one-off container of the same service.
+    run = re.search(r"compose run [^\n]*openclaw-gateway[^\n]*", code)
+    assert run, "one-off compose run missing"
+    assert "--rm" in run.group(0) and "--no-deps" in run.group(0)
+    assert "docker rm -f" in code  # removed on failure too

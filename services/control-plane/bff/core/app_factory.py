@@ -1631,7 +1631,11 @@ def mount_bff_routers(
 
     # 37: Agora. Select once at composition; never silently build a different
     # local writer if the configured authority is absent or unreachable.
-    from ..agora.router import _UNSET_DECISION_LOCK_OWNER, create_agora_router
+    from ..agora.router import (
+        _UNSET_DECISION_LOCK_OWNER,
+        _UNSET_PLUGIN_RECORD_STORE,
+        create_agora_router,
+    )
     from ..models import ErrorCode
     journal_owner = app_deps.decision_journal_write_owner
     if "decision_lock_owner" in dependencies:
@@ -1640,6 +1644,12 @@ def mount_bff_routers(
         _agora_owner_dep = dependencies["agora_owner"]
     else:
         _agora_owner_dep = _UNSET_DECISION_LOCK_OWNER
+    _agora_plugin_record_store_dep = (
+        dependencies["plugin_record_store"]
+        if "plugin_record_store" in dependencies
+        else _UNSET_PLUGIN_RECORD_STORE
+    )
+    _agora_trading_room_store_dep = dependencies.get("trading_room_store")
 
     def get_journal_write_owner() -> Any:
         if journal_owner is None or not journal_owner.is_storage_healthy:
@@ -1651,7 +1661,40 @@ def mount_bff_routers(
             )
         return journal_owner
 
+    from ..agora.trading_room.library_entitlement import make_governed_library_entitlement_provider
+
+    def _library_known_sources() -> Any:
+        from ..agora.widget_registry import REGISTRY_RELEASE_FILES, load_registry
+        sources: set = set()
+        for version in REGISTRY_RELEASE_FILES:
+            entries, _checksum = load_registry(version)
+            sources.update(s for e in entries.values() for s in (e.get("allowed_data_sources") or []))
+        return sources
+
+    def _factor_owner(name: str) -> Any:
+        # Governed Factor owners are injected explicitly (dependencies or main module);
+        # never resolved through the default/fallback chain, so absence fails closed
+        # (adapter reports unavailable) and no synthetic data is ever substituted.
+        val = dependencies.get(name)
+        if val is None and main_mod is not None:
+            val = getattr(main_mod, name, None)
+        return val if callable(val) else None
+
+    _default_ent_check, _default_ent_scope = make_default_factor_entitlement()
+    # Explicit injection (tests/overrides) wins; otherwise real governed owner callbacks
+    # that fail closed. No synthetic fallback anywhere.
+    _factor_rule_lookup = _factor_owner("factor_rule_lookup") or make_default_factor_rule_lookup()
+    _factor_dataset_reader = _factor_owner("factor_dataset_reader") or make_default_factor_dataset_reader()
+    _factor_ent_check = _factor_owner("factor_entitlement_check") or _default_ent_check
+    _factor_ent_scope = _factor_owner("factor_entitlement_scope") or _default_ent_scope
+
     agora_router = create_agora_router(
+        factor_rule_lookup=_factor_rule_lookup,
+        factor_dataset_reader=_factor_dataset_reader,
+        factor_entitlement_check=_factor_ent_check,
+        factor_entitlement_scope=_factor_ent_scope,
+        factor_dataset_metadata=_factor_owner("factor_dataset_metadata"),
+        library_entitlement_provider=make_governed_library_entitlement_provider(_library_known_sources),
         extract_identity=_dep("_extract_identity"),
         require_read_role=_dep("_require_read_role"),
         require_write_role=_dep("_require_operator_role"),
@@ -1667,6 +1710,8 @@ def mount_bff_routers(
         sync_servant_agent=lambda p: _dep("_ensure_agora_servant_openclaw_agent", lambda: lambda p_: {})(dict(p)),
         canonical_context_ref_resolver=_dep("_resolve_agora_interaction_context_ref"),
         decision_lock_owner=_agora_owner_dep,
+        trading_room_store=_agora_trading_room_store_dep,
+        plugin_record_store=_agora_plugin_record_store_dep,
         idempotency_store=_dep("_AGORA_CORE_BFF_IDEMPOTENCY"),
         sse_buffers=sse_buffers,
         sse_subscribers=sse_subscribers,
@@ -1740,6 +1785,7 @@ def mount_bff_routers(
     app.state.workshop_store = agora_router.workshop_store
     app.state.proposal_store = agora_router.proposal_store
     app.state.trading_room_store = getattr(agora_router, "trading_room_store", None)
+    app.state.plugin_record_store = getattr(agora_router, "plugin_record_store", None)
     app.state.decision_lock_owner = getattr(agora_router, "decision_lock_owner", None)
     app.state.research_store = getattr(agora_router, "research_store", None)
     app.state.dataset_store = getattr(agora_router, "dataset_store", None)
@@ -1967,3 +2013,103 @@ def assert_main_reexport_parity(
     assert found, (
         f"Symbol {symbol_name!r} not found as re-export from {expected_module!r} in main.py AST"
     )
+
+
+# ---- Default governed Factor owner callbacks (fail-closed, no synthetic fallback) ----
+# rule lookup -> Registry owner /api/registry/entries/{id} (alpha_template metadata) as the caller;
+# entitlement -> governed factor_rule feature catalogue; dataset reader -> source-ingest owner
+# snapshots/latest, returned only when the payload carries a complete dated PIT dataset.
+from typing import Any as _Any, Callable as _Callable, Dict as _Dict, Optional as _Optional
+from urllib.parse import urlencode as _urlencode
+
+
+def _owner_reads() -> _Any:
+    from . import owner_reads
+    return owner_reads
+
+
+def make_default_factor_rule_lookup(
+    read_entry: _Optional[_Callable[[str, str], _Any]] = None,
+) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+    def lookup(*, tenant_id: str, user_id: str, rule_ref: str) -> _Optional[_Dict[str, _Any]]:
+        if not tenant_id or not user_id or not rule_ref:
+            return None
+        reader = read_entry or _owner_reads().read_registry_entry
+        entry = reader(rule_ref, tenant_id)
+        if not isinstance(entry, dict) or not entry:
+            return None
+        tpl = (entry.get("metadata") or {}).get("alpha_template")
+        if not isinstance(tpl, dict) or "expression" not in tpl:
+            return None
+        version = entry.get("version")
+        if not isinstance(version, str) or not version.strip():
+            return None
+        return {
+            "rule_version": version,
+            "expression": tpl["expression"],
+            "parameters": dict(tpl.get("parameters") or {}),
+        }
+
+    return lookup
+
+
+def make_default_factor_entitlement(
+    governed_datasets: _Optional[_Callable[[], _Any]] = None,
+) -> tuple[_Callable[..., _Any], _Callable[..., _Any]]:
+    def _datasets() -> frozenset:
+        if governed_datasets is not None:
+            return frozenset(governed_datasets())
+        from services.registry import factor_rule as fr
+        return frozenset(d.dataset for d in fr.list_feature_definitions())
+
+    def check(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
+        if not tenant_id or not user_id or dataset_ref not in _datasets():
+            return False
+        return {"entitled": True, "scope": "governed_feature_catalogue:v1"}
+
+    def scope(*, tenant_id: str, user_id: str, dataset_ref: str) -> _Any:
+        import hashlib
+        fields = sorted(
+            f"{d.dataset}.{d.field}:{d.min_availability_lag}"
+            for d in __import__("services.registry.factor_rule", fromlist=["x"]).list_feature_definitions()
+            if d.dataset == dataset_ref
+        ) if governed_datasets is None else []
+        return {"catalogue_digest": hashlib.sha256("|".join(fields).encode()).hexdigest()}
+
+    return check, scope
+
+
+_REQUIRED_KEYS = ("timestamps", "inputs", "dataset_version", "unit", "adjustment")
+
+
+def make_default_factor_dataset_reader(
+    fetch_json: _Optional[_Callable[[str], _Any]] = None,
+) -> _Callable[..., _Optional[_Dict[str, _Any]]]:
+    def reader(*, tenant_id: str, user_id: str, dataset_ref: str, instrument: str,
+               frequency: str, limit: int = 504, **_kw: _Any) -> _Optional[_Dict[str, _Any]]:
+        if not tenant_id or not user_id or not instrument:
+            return None
+        if fetch_json is not None:
+            fetch = fetch_json
+        else:
+            orr = _owner_reads()
+            auth = orr.authorization.get()
+            if not auth:
+                return None
+            base = orr.get_base_url("PANTHEON_SOURCE_INGEST_API_URL", "PANTHEON_SOURCE_INGEST_URL")
+            token = auth.removeprefix("Bearer ")
+
+            def fetch(path: str) -> _Any:
+                return orr.http_request_json(base + path, auth_token=token, tenant_id=tenant_id)
+
+        qs = _urlencode({"symbol": instrument, "frequency": frequency,
+                        "min_closes": max(1, min(int(limit), 504))})
+        body = fetch(f"/api/source-ingest/snapshots/latest?{qs}")
+        # Only an owner payload that already carries a complete dated PIT dataset is usable;
+        # bare closes (no per-bar timestamps/PIT policy) are never reconstructed or guessed.
+        ds = body.get("factor_dataset") if isinstance(body, dict) else None
+        if not isinstance(ds, dict) or any(not ds.get(k) for k in _REQUIRED_KEYS):
+            return None
+        return ds
+
+    return reader

@@ -1,0 +1,312 @@
+{
+  "task_id": "PERSONA-TOOL-P3-A-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "review_independence_note": "Cross-family independent review restored: owner=Antigravity and reviewer=Claude belong to distinct model families. Human/Ops formally restored reviewer=Claude at 2026-12-07T12:08:03Z (resolving the temporary 2026-12-07T03:13:20Z same-family capacity exception when Antigravity2 was assigned; tracked in RES-P3A-001).",
+  "pr_number": 8534,
+  "artifact_contract_revision": "Human/Ops added docs/operations/storage-manifest.json to the task artifact contract at 2026-12-07T12:07:57Z so changed persistent writers are registered per AGENTS.md Runtime Budget.",
+  "base_branch": "dev",
+  "base_dev_sha": "a8d7e44057345e2ce4b0cc9f3becd0cedb60dde4",
+  "source_head": "6dad903438a722e93345d556a6f8aa3c0e538c65",
+  "rebase_note": "Rebased onto origin/dev a8d7e44057345e2ce4b0cc9f3becd0cedb60dde4 (incorporating PR #8535 PERSONA-TOOL-DEV-B-20261202 at 41e154d3f1b6 and evidence-only PR #8537 at a8d7e4405734) to resolve the append conflict in services/openclaw-gateway-adapter/test_persona_tool_broker.py, preserving both PR #8535 (_sanitize_rfc8259_json + test_tdb_01_to_05_*) and all P3-A runtime/test coverage.",
+  "ci_red_repair_note": "Auto-integrator returned PR #8534 (prior head dbbeacd0b138) on ci-red from Service suites (misc) (run 47825523108 / job 146651328414): two pre-existing P1-B tests in services/persona/test_tool_profile_revisions.py failed after 2026-12-07T13:00:00Z because hardcoded NOW_T0=2026-12-07T12:00:00Z + expires_delta_hours=1 drifted behind real Governance expires_at > now validation (services/governance/main.py:1745). Anchored the test clock via _current_t0() in commit 6dad903438a722e93345d556a6f8aa3c0e538c65 (zero production changes; within services/persona/ artifact scope; tracked in RES-P3A-005).",
+  "design_prs": [8196, 8268],
+  "prerequisite_tasks": [
+    "PERSONA-TOOL-P2-C-20261201"
+  ],
+  "requirements": [
+    "REQ-010",
+    "REQ-013",
+    "REQ-014",
+    "L01",
+    "V05",
+    "SEC-01",
+    "CLEAN-01"
+  ],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "measurement_contract": {
+    "receipt_schema_version": "persona_tool_receipt_measurement.v1",
+    "replay_schema_version": "persona_tool_replay_receipt.v1",
+    "persona_projection_schema_version": "persona_tool_usage_measurements.v1",
+    "reconciliation_schema_version": "persona_tool_reconciliation_report.v1",
+    "probe_schema_version": "p3a_tool_measurements_probe.v1",
+    "zero_with_source_semantics": "Cost 0.0 is preserved ONLY when billing_kind=='owner_metered' and an explicit non-unknown metering source is supplied by the owner (e.g. pantheon_research_local_compute_zero_marginal or broker_pre_dispatch_refusal_zero_upstream_cost). Missing metering or 0 without explicit owner source is recorded as amount='unknown', is_estimated=true; model_cost_estimate is stored separately and never merged into owner billing.",
+    "timing_and_failure_taxonomy": {
+      "outcome_categories": ["success", "refused", "rate_limited", "timeout", "upstream_error", "no_data", "validation_failed", "pending"],
+      "strategy_alpha_separation": "strategy_alpha_status (not_applicable|strategy_signal_observed|strategy_no_alpha|pending|unknown) is strictly separated from tool outcome_category; tool failures never classify as strategy_no_alpha and strategy_no_alpha never classifies as a tool failure."
+    },
+    "reproducibility_states": ["pending", "verified", "diverged", "unavailable"],
+    "evidence_quality_dimensions": [
+      "provenance_traceable",
+      "pit_and_entitlement_complete",
+      "independent_readback",
+      "sample_and_method_fit"
+    ],
+    "dedup_vs_retry": "Exact receipt replays share (source_event_id, attempt_id, producer, producer_revision) and are idempotent no-ops (zero double-counting of receipts, attempts, failures, or costs; conflicting payload on same source_event_id fails closed 409 receipt_conflict). Real retries share work_ref with distinct attempt_id/source_event_id, preserving actual cost of every attempt while computing work-level success rate per work_ref with traceable failure denominators and deterministic CAS convergence (timeout-then-success converges to success regardless of arrival order).",
+    "privacy_and_provenance": "Natural-language / model-claim source kinds and Persona self-assessed evidence quality fail closed with 403. Forbidden raw/secret fields (raw_params, params, arguments, raw_rows, rows, memory_text, prompt, response_text, authorization, token, secret, credential, password, api_key, private_key, cookie) fail closed with 403. Only digests, bounded summaries, and authorized canonical refs are stored."
+  },
+  "changed_files_and_symbols": {
+    "services/persona/tool_usage_measurements.py": [
+      "TOOL_MEASUREMENTS_METADATA_KEY, TOOL_MEASUREMENTS_SCHEMA_VERSION, TOOL_RECEIPT_MEASUREMENT_SCHEMA_VERSION, REPLAY_RECEIPT_SCHEMA_VERSION",
+      "MAX_RECEIPT_RECORDS_PER_PERSONA=200, MAX_WORK_SUMMARIES_PER_PERSONA=100, MAX_REPLAY_RECEIPTS_PER_PERSONA=100, MAX_EVIDENCE_REFS_PER_RECEIPT=16",
+      "measurement_projection_enabled (PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED rollback switch)",
+      "classify_tool_outcome, normalize_cost_measurement, normalize_model_cost_estimate, normalize_reproducibility, normalize_evidence_quality, normalize_timing",
+      "validate_and_normalize_receipt, validate_and_normalize_replay_receipt, build_aggregate_metrics, reconcile_tool_measurements",
+      "PersistentToolMeasurementOwner (atomic try_metadata_cas with PersonaConcurrentUpdate retry, deduplication, retry tracking, out-of-order convergence, synchronous _prune_bounded_measurement_state compaction, tenant-isolated readback, legacy record compatibility)",
+      "register_tool_measurement_routes (POST /api/personas/{persona_id}/tool-measurements/receipts, POST /replays, GET /tool-measurements, GET /tool-measurements/works/{work_ref})",
+      "probe_p3a_tool_measurements & CLI --probe (strictly read-only acceptance probe)"
+    ],
+    "services/persona/write_owner.py": [
+      "Blocks direct POST/PATCH /api/personas mutation of metadata.tool_usage_measurements",
+      "create_app mounts register_tool_measurement_routes via PersistentToolMeasurementOwner"
+    ],
+    "services/persona/harness.py": [
+      "_HARNESS_PERMISSION_KEYS (+'tool_usage_measurements' so HarnessPatch cannot forge or overwrite owner-verified tool measurements)"
+    ],
+    "services/persona/persona_cycle_controller.py": [
+      "_run_brokered_turn (projects bounded tool_measurements_summary onto tool_use when broker calls include measurement, preserving full compatibility with legacy broker records)"
+    ],
+    "services/research/experiment_orchestrator/persona_research_workflow.py": [
+      "_measurement_projection_enabled, _strategy_alpha_status_from_backtest, _build_research_owner_measurement",
+      "run_exploratory_hypothesis_workflow, run_formal_experiment_workflow, run_governed_quantlib_analytics (monotonic timing + owner_measurement receipt with zero-with-source local compute metering + persisted on ExperimentRun/ResearchArtifact metadata)",
+      "verify_formal_experiment_replay (emits replay_measurement_receipt linking verified/diverged replay to original attempt_id & work_ref)",
+      "extract_authority_run_measurement (independent GET readback handling both P3-A and legacy pre-P3-A runs)"
+    ],
+    "services/research/experiment_orchestrator/__init__.py": [
+      "Re-exports extract_authority_run_measurement"
+    ],
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": [
+      "MAX_MEASUREMENT_BYTES=8192",
+      "_Store (backward-compatible ALTER TABLE calls ADD COLUMN measurement TEXT NOT NULL DEFAULT '', consume_authorization_full returning hook auth timestamp, bounded measurement persistence in record(), optional measurement readback in run_record())",
+      "PersonaToolBroker._build_call_measurement (attaches bounded privacy-safe receipt measurement at broker entry/exit including refusals, rate limits, timeouts, upstream errors, no-data, validation failures, and successes)",
+      "PersonaToolBroker.extract_receipt_measurements (tenant/persona-authorized audit readback with legacy pre-P3-A row fallback and verified child delegation/announce/revoke receipt correlation; never infers from natural language)",
+      "http_research_worker_mcp_call (classifies TimeoutError cleanly as 504 research_worker_gateway_timeout)"
+    ],
+    "docs/operations/storage-manifest.json": [
+      "Updated existing writer entries (persona_tool_broker.py sqlite_connect, calls table, persona.personas schema_table) and added bounded runtime_budgets entries for calls.measurement and metadata.tool_usage_measurements"
+    ],
+    "services/persona/test_tool_usage_measurements.py": [
+      "test_cost_zero_with_source_vs_unknown_and_model_estimate_separation",
+      "test_outcome_taxonomy_strategy_alpha_separation_and_privacy_guards",
+      "test_http_dedup_retry_concurrency_restart_legacy_isolation_rollback_and_caps",
+      "test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe"
+    ],
+    "services/persona/test_tool_profile_revisions.py": [
+      "_current_t0 (replaces hardcoded NOW_T0=2026-12-07T12:00:00Z with dynamic current-UTC test clock anchor env['t0'] so real Governance expires_at > now validation stays deterministic across runs; test-only CI-red repair)"
+    ],
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
+      "test_p3a_broker_call_measurements_child_receipts_legacy_rows_isolation_and_rollback"
+    ],
+    "services/research/experiment_orchestrator/test_authority.py": [
+      "Legacy pre-P3-A ExperimentRun readback verification via extract_authority_run_measurement"
+    ]
+  },
+  "existing_implementation_inventory_and_reuse_matrix": {
+    "baseline_sha": "a8d7e44057345e2ce4b0cc9f3becd0cedb60dde4",
+    "reuse_matrix": [
+      {
+        "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py (_Store SQLite runs/calls/authorizations + _finish + run_record)",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaToolBroker SQLite store",
+        "named_consumers": [
+          "services/openclaw-gateway-adapter/main.py (/persona-tools/runs/{run_ref})",
+          "services/openclaw-gateway-adapter/consultation_provider.py",
+          "services/persona/persona_cycle_controller.py",
+          "services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py"
+        ],
+        "notes": "Extended existing calls table in-place with nullable-default measurement column (MAX_MEASUREMENT_BYTES=8192) under existing MAX_RUNS=500 / MAX_CALLS=10000 / 3600s TTL bounds."
+      },
+      {
+        "surface": "services/research/experiment_orchestrator/persona_research_workflow.py + authority.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "ResearchAuthorityHttpClient -> research-orchestrator",
+        "named_consumers": [
+          "services/openclaw-gateway-adapter/persona_tool_broker.py (governed_research_backtest_call, governed_pricing_analytics_call)",
+          "services/research/tests/test_p2c_backtest_experiment_workflow.py"
+        ],
+        "notes": "Attached owner_measurement on real vectorbt/QuantLib outputs and ExperimentRun/ResearchArtifact metadata; linked verify_formal_experiment_replay output via replay_measurement_receipt."
+      },
+      {
+        "surface": "services/persona/write_owner.py (PersistentPersonaOwner + persona.personas metadata CAS)",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersistentPersonaOwner.try_metadata_cas",
+        "named_consumers": [
+          "services/persona/tool_profile_revisions.py",
+          "services/persona/harness.py",
+          "services/persona/tool_usage_measurements.py"
+        ],
+        "notes": "Reuses single Persona write owner with atomic CAS and synchronous write-time compaction (200 receipts / 100 works / 100 replays per persona); zero new DB tables."
+      },
+      {
+        "surface": "services/research-worker-gateway/mcp_facade.py",
+        "disposition": "reused_unchanged",
+        "single_writer": "Research Worker Gateway",
+        "named_consumers": [
+          "services/openclaw-gateway-adapter/persona_tool_broker.py (http_research_worker_mcp_call)",
+          "Merged sibling task PERSONA-TOOL-DEV-B-20261202 (PR #8535)"
+        ],
+        "notes": "Reconciled overlapping ownership: left untouched to preserve sibling task PERSONA-TOOL-DEV-B-20261202 (PR #8535, merged at 41e154d3f1b6); broker preserves PR #8535 _sanitize_rfc8259_json and reads owner-reported duration_ms and optional cost block if provided, defaulting omitted cost to unknown."
+      }
+    ]
+  },
+  "legacy_removal_report": {
+    "deleted_or_replaced_legacy_paths": [
+      "None deleted in this PR: full repository grep audit across services/ and integrations/ confirmed zero prior Persona tool cost/latency/reproducibility/evidence-quality reconciliation module or duplicated receipt calculator existed on dev (baseline 484c8e55c). Existing broker audit (_Store calls/runs), _telemetry in-memory ring buffer (1000 events), Research Authority ExperimentRun/ResearchArtifact receipts, and Persona cycle tool_use serve distinct audit/telemetry responsibilities and were extended in place without duplication."
+    ],
+    "retained_consumers_with_retirement_conditions": [
+      {
+        "surface": "PersonaToolBroker.telemetry (in-memory bounded 1000-event structured log list)",
+        "named_consumers": [
+          "services/openclaw-gateway-adapter/persona_tool_broker.py",
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py"
+        ],
+        "owner": "openclaw-gateway-adapter",
+        "retirement_condition": "Retained for process-local structured JSON logging/observability; never treated as durable billing/reconciliation truth (SQLite calls.measurement and Persona owner tool_usage_measurements are the durable reconciliation layers)."
+      },
+      {
+        "surface": "Legacy pre-P3-A SQLite broker calls (measurement=='') and pre-P3-A ExperimentRun records (no owner_measurement)",
+        "named_consumers": [
+          "Historical Persona runs and Research Authority runs persisted before P3-A deployment"
+        ],
+        "owner": "openclaw-gateway-adapter / Research / Persona owners",
+        "retirement_condition": "Transitional backward-compatible readback emits explicit unknown/pending fields; natural expiry (broker 3600s TTL) and retention archival retire old rows automatically without migration downtime."
+      }
+    ],
+    "duplicate_service_audit": "Zero new dispatchers, schedulers, catalogs, queues, research engines, storage tables, files, or recurring jobs were created."
+  },
+  "verification": {
+    "unit_and_contract_tests": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_usage_measurements.py services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'test_cost_zero or test_outcome_taxonomy or test_http_dedup or test_p3a or test_tdb_01_to_05_contract_schema_parity'",
+        "result": "6 passed, 68 deselected, 0 failed (exit 0)",
+        "proves": "Zero-with-source vs unknown cost, model-estimate separation, failure taxonomy vs strategy_no_alpha separation, reproducibility states (pending/verified/diverged/unavailable), owner-only evidence quality (Persona self-assessment 403), natural-language/privacy 403 guards, direct PATCH & HarnessPatch protection, replay dedup vs real retry, concurrent/out-of-order CAS convergence, restart persistence, cross-tenant 404/403 isolation, legacy pre-P3-A readback, bounded compaction caps, rollback toggle, broker child-receipt correlation, and preserved PR #8535 TOOL-DEV-B contract parity."
+      }
+    ],
+    "service_integration_and_e2e_tests": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_profile_revisions.py && .venv-pantheon/bin/python3 -m pytest -q services/research/experiment_orchestrator/ services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'not compiled_plugin and not real_http_node_e2e' && .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_p2c_backtest_experiment_workflow.py",
+        "result": "test_tool_profile_revisions.py: 6 passed; orchestrator+broker: 70 passed, 5 skipped, 3 deselected; P2-C backtest workflow: 6 passed (0 failed, exit 0)",
+        "proves": "Real end-to-end 3-producer reconciliation across live HTTP uvicorn Persona owner + live HTTP uvicorn Research Authority (real vectorbt formal Experiment + independent GET readback + independent deterministic replay) + SQLite PersonaToolBroker (1 real success + 1 real 504 timeout + 1 controlled real retry + duplicate replay deduplication + cross-tenant isolation) + live read-only CLI --probe + P1-B wall-clock-safe Governance E2E + all P0/P1/P2-A/P2-B/P2-C/DEV-B regression suites."
+      }
+    ],
+    "ci_environment_simulation": [
+      {
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, statsmodels, QuantLib>; pytest.main([\"-q\", \"services/persona/test_tool_usage_measurements.py\", \"services/persona/test_tool_profile_revisions.py\", \"services/research/experiment_orchestrator/test_authority.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"(p3a or p1b or authority or cost_zero or outcome_taxonomy or http_dedup or tdb_01_to_05_contract) and not compiled_plugin\"])'",
+        "result": "18 passed, 1 skipped, 66 deselected, 0 failed (exit 0)",
+        "proves": "Simulates pure-Python CI jobs without vectorbt/statsmodels/QuantLib installed: all 18 pure-Python P3-A, P1-B, Authority, Broker, and DEV-B contract tests pass cleanly while the 1 real-vectorbt E2E test skips via pytest.importorskip."
+      }
+    ],
+    "regression_suites": [
+      {
+        "command": "TMPDIR=... EVOLUTION_DATA_DIR=... INCIDENT_DATA_DIR=... COMPOSE_PROFILES=core .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona",
+        "result": "878 passed, 2 skipped, 0 failed in 445.59s (exit 0; exact Service suites (misc) persona command)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; 11 storage manifest unittests OK; ci_stage0 validate passed)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m py_compile services/persona/test_tool_profile_revisions.py services/persona/tool_usage_measurements.py services/persona/test_tool_usage_measurements.py services/openclaw-gateway-adapter/persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_tool_broker.py services/research/experiment_orchestrator/persona_research_workflow.py && git diff --check origin/dev",
+        "result": "passed (exit 0)"
+      }
+    ],
+    "executable_readonly_acceptance_probe": {
+      "command": ".venv-pantheon/bin/python3 services/persona/tool_usage_measurements.py --probe --persona-url http://127.0.0.1:8105 --persona-id <persona_id> --tenant-id <tenant_id> --other-tenant-id <other_tenant_id> --research-url http://127.0.0.1:8101",
+      "verified_in": "services/persona/test_tool_usage_measurements.py::test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe"
+    }
+  },
+  "negative_samples": [
+    "Cost amount=0.0 with empty/unknown source or billing_kind!='owner_metered' -> coerced to amount='unknown', is_estimated=true (never silently treated as confirmed free).",
+    "Absent owner cost or timing or quality dimension -> explicitly returns 'unknown' / 'incomplete' with missing_dimensions listed.",
+    "Tool timeout with strategy_alpha_status='strategy_no_alpha' -> normalized to strategy_alpha_status='unknown' (tool failure never conflated with strategy having no alpha).",
+    "Receipt with source_kind in (natural_language, llm_text, model_claim, persona_self_report) -> 403 unverified_receipt_provenance.",
+    "Evidence quality with assessed_by='persona:*' or persona_self_assessment_allowed=true -> 403 persona_self_assessment_forbidden.",
+    "Receipt containing raw/secret keys (raw_params, params, rows, memory_text, token, secret, api_key, authorization) -> 403 privacy_violation_forbidden_field.",
+    "Direct PATCH /api/personas/{id} or HarnessPatch attempting to write metadata.tool_usage_measurements -> rejected (422 / use_tool_capability_request).",
+    "Conflicting payload for an already-recorded source_event_id -> 409 receipt_conflict.",
+    "Cross-tenant GET /api/personas/{id}/tool-measurements, GET /works/{work_ref}, and PersonaToolBroker.extract_receipt_measurements -> denied (404 / 403 tenant_mismatch) with zero data leakage.",
+    "Exact receipt replay (sequential and concurrent across threads) -> deduplicated=true, added=0, zero double-counting of attempts/failures/costs."
+  ],
+  "rollback_and_readback": {
+    "mechanisms": [
+      "Set PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED=false on Persona owner, openclaw-gateway-adapter, and research workflows to immediately stop projecting/writing new tool measurements (Persona POST returns 503 measurement_projection_disabled; broker records calls without calls.measurement) while preserving all existing owner receipts, broker audits, and GET readback with zero recomputation of existing works.",
+      "Legacy pre-P3-A Persona records, broker SQLite rows, and Research Authority ExperimentRun records remain readable without migration or backfill, surfacing explicit unknown/pending measurement fields."
+    ],
+    "verified_by": [
+      "services/persona/test_tool_usage_measurements.py::test_http_dedup_retry_concurrency_restart_legacy_isolation_rollback_and_caps",
+      "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p3a_broker_call_measurements_child_receipts_legacy_rows_isolation_and_rollback",
+      "services/research/experiment_orchestrator/test_authority.py::test_authority_rejects_exploratory_mutation_and_stub_run_and_verifies_artifact_readback"
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "storage_manifest_registered": true,
+    "storage_manifest_path": "docs/operations/storage-manifest.json",
+    "new_recurring_jobs": 0,
+    "new_storage_tables": 0,
+    "new_persistent_writers": 0,
+    "changed_existing_writers": [
+      {
+        "writer": "services/persona/tool_usage_measurements.py (in-place metadata.tool_usage_measurements on existing persona.personas rows via PersistentPersonaOwner.try_metadata_cas)",
+        "cadence": "Event-driven on verified owner receipt / replay ingestion; 0 recurring jobs",
+        "hosted_count_and_size": "3 enrolled dev personas x ~15-45 measured receipts/persona/day x ~1.5 KB/receipt (~350 KB/persona steady-state cap; <= ~1.05 MB total across 3 personas)",
+        "growth_per_day": "~68-200 KB/day before steady-state compaction; 0 B/day net once caps are reached",
+        "cap": "MAX_RECEIPT_RECORDS_PER_PERSONA=200, MAX_WORK_SUMMARIES_PER_PERSONA=100, MAX_REPLAY_RECEIPTS_PER_PERSONA=100, MAX_EVIDENCE_REFS_PER_RECEIPT=16",
+        "cleanup": "Synchronous write-time compaction in _prune_bounded_measurement_state"
+      },
+      {
+        "writer": "services/openclaw-gateway-adapter/persona_tool_broker.py (calls.measurement TEXT column in existing SQLite calls table)",
+        "cadence": "Event-driven per brokered persona tool call; 0 recurring jobs",
+        "hosted_count_and_size": "3 enrolled dev personas x ~1-3 runs/day x <=44 calls/run (<=440 calls/day) x ~1.5 KB/call typical (<=8192 B hard cap)",
+        "growth_per_day": "<= ~660 KB/day typical (<= 3.6 MB/day worst-case ceiling) before 3600s TTL pruning; 0 B/day net steady-state",
+        "cap": "MAX_MEASUREMENT_BYTES=8192 per call, MAX_CALLS=10000, MAX_RUNS=500, run_ttl_seconds=3600s",
+        "cleanup": "Existing _Store._prune_locked atomic run+calls TTL expiry and oldest-run eviction"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P3A-001",
+      "category": "review_independence",
+      "severity": "governance_policy",
+      "status": "resolved",
+      "summary": "Resolved at 2026-12-07T12:08:03Z: Human/Ops restored cross-family independent reviewer=Claude (claude1 healthy), replacing the temporary 2026-12-07T03:13:20Z same-family capacity exception (Antigravity2).",
+      "recommended_owner": "Human/Ops / Supervisor coordinator"
+    },
+    {
+      "id": "RES-P3A-002",
+      "category": "hosted_deployment_and_acceptance",
+      "severity": "delivery_state",
+      "status": "open_post_merge",
+      "summary": "This PR delivers source implementation, unit/contract/CI-sim suites, real HTTP uvicorn 3-producer E2E reconciliation tests (Broker SQLite + Research Authority/vectorbt + Persona owner), and executable read-only CLI acceptance probe (services/persona/tool_usage_measurements.py --probe). Hosted dev deployment, live hosted 3-producer reconciliation with release SHA/digest and trace IDs, and accepted status follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages pass.",
+      "recommended_owner": "Deployment coordinator / Persona, Gateway, and Research owners"
+    },
+    {
+      "id": "RES-P3A-003",
+      "category": "upstream_owner_cost_metering_wiring",
+      "severity": "low",
+      "status": "open_followup",
+      "summary": "Research Worker Gateway (services/research-worker-gateway/mcp_facade.py, merged via PR #8535 PERSONA-TOOL-DEV-B-20261202) and Source governed_market_dataset do not yet emit an explicit owner cost block in their payloads; per zero-with-source semantics, PersonaToolBroker honestly records their cost as amount='unknown', is_estimated=true until those owners emit explicit metered cost blocks (which broker already forwards automatically when present).",
+      "recommended_owner": "Research Worker Gateway & Source owners"
+    },
+    {
+      "id": "RES-P3A-004",
+      "category": "downstream_ooda_learning_consumption",
+      "severity": "informational",
+      "status": "owned_by_p3b_p3c",
+      "summary": "OODA cycle experience writeback (day N -> day N+1 readback, paired shadow evaluation) is scoped to downstream task PERSONA-TOOL-P3-B-20261201, and tool lifecycle retention/deprioritization/revocation/replacement governance is scoped to PERSONA-TOOL-P3-C-20261201; P3-A provides the reconciled per-attempt and work-level measurement substrate they consume.",
+      "recommended_owner": "PERSONA-TOOL-P3-B-20261201 / PERSONA-TOOL-P3-C-20261201"
+    },
+    {
+      "id": "RES-P3A-005",
+      "category": "ci_required_check_wall_clock_test_drift",
+      "severity": "medium",
+      "status": "repaired_in_pr_for_register_attachment",
+      "summary": "Pre-existing P1-B test file services/persona/test_tool_profile_revisions.py (merged on dev via PERSONA-TOOL-P1-B-20261201 commit 6cdc1f114) hardcoded NOW_T0=datetime(2026,12,7,12,0,0,tzinfo=timezone.utc) while calling real Governance POST /api/governance/approvals/{did}/decide, which enforces expires_at > datetime.now(timezone.utc). After 2026-12-07T13:00:00Z, expires_delta_hours=1 failed deterministically with HTTP 400 in Service suites (misc) (run 47825523108/job 146651328414). Repaired in this PR within declared services/persona/ scope by anchoring the test clock to _current_t0() (commit 6dad903438a722e93345d556a6f8aa3c0e538c65, zero production changes). Coordinator should attach this instance to the existing problem-register class for CI required checks / wall-clock test drift.",
+      "recommended_owner": "Coordinator / Persona test owner (register class attachment)"
+    }
+  ]
+}

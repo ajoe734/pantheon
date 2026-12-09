@@ -44,9 +44,27 @@ has no new writer: only the existing `dev-pair` deployer dispatches Nonprod Depl
 `scripts/test_dev_green_commit_deploy_trigger.py` pins the concurrency expression,
 the `workflow_run` trigger and job conditions, the cron offset, unchanged dispatch
 inputs, and the decision fixtures (served commit, superseded green commit, served
-commit while tip is not green). `scripts/test_isolated_l12_provider_workflow.py` and
-`scripts/test_release_gate_current_run.py` do not pin `branch-ci.yml` (they cover
-`nonprod-deploy.yml` and a stage0 workflow), so they are unchanged.
+commit while tip is not green). `scripts/test_release_gate_current_run.py` does not pin `branch-ci.yml` (it covers
+a stage0 workflow), so it is unchanged.
+
+## Unchanged frontend: a gate or pre-switch deploy failure keeps the backend
+
+Task: DEV-RELEASE-UNCHANGED-FE-OPERATOR-LIVE-NO-ROLLBACK-20261205 (extends DEV-RELEASE-UNCHANGED-FE-GATE-FAILURE-NO-ROLLBACK-20261119).
+
+On dev, when the frontend commit equals the one served, the compatibility manifest
+states the pair is compatible, and the served frontend `deployment.json` profile equals
+the candidate profile (read-only or operator-live alike; a profile change is never
+tolerated), the controller records `deployed_not_accepted` and keeps the backend if
+
+- the integration gate fails, or
+- the gate passes but `pantheon-dev-fe-deploy.yml` fails before its switch, proven by
+  re-reading the served pair through `verify_served_identity` (served frontend and pair
+  still the predecessor, served backend the candidate).
+
+The record carries the failed frontend deploy run id and failed job names. A failure
+during or after the switch, a moved served frontend/pair, or a backend that is not the
+candidate takes the existing reject and compensation path. Staging and production are
+unchanged. Register: RC1 WP1.2; instance Root 47410287609.
 
 ## Commits that change no build input are not released
 
@@ -168,6 +186,63 @@ enabled (`gh workflow list`) afterwards.
 
 Evidence: `docs/deployment/evidence/DEV-DEPLOY-QUIET-WINDOWS-20261118/evidence.json`.
 
+## Lease controller pin: single workflow source and legacy payload transition
+
+Tasks: DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209 (extends DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208; register RC1 / WP1.4, instances Root 48039381445 and Root 48095284903).
+
+`.github/workflows/nonprod-deploy.yml` runs from the moving `dev` tip and is the trust root for
+every dev environment lease operation (intentionally separate from the requested deployment
+payload under `.target/`). Historically, `scripts/compensate_cross_repo_release.sh` inside the
+payload also carried a hardcoded copy of `PINNED_LEASE_CONTROLLER_SHA`, `LEASE_CLI_SHA256`, and
+`LEASE_WRAPPER_SHA256` (from `OPS-CROSS-REPO-RELEASE-CONTROLLER-001`, when only the current dev
+tip could be deployed). Whenever the workflow bumped its lease controller pin, any older green
+backend payload stopped after the frontend switch in `Verify and seal admitted final candidate`
+and `Compensate rejected release to exact hosted baseline` with exit 75 (`lease controller is not
+the pinned trust root`, Root 48039381445). Holding only in `scripts/auto_deploy_dev_pair.py`
+(`DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208`) did not cover manual dispatches.
+
+Single-source contract:
+- **One definition in `nonprod-deploy.yml`.** Top-level `env:` defines `DEV_LEASE_CONTROLLER_SHA`,
+  `DEV_LEASE_CLI_SHA256`, and `DEV_LEASE_WRAPPER_SHA256` once. Every `Checkout pinned lease
+  controller` step checks out `${{ env.DEV_LEASE_CONTROLLER_SHA }}`, every plain-git pinned
+  controller fetch and every lease verification step in `nonprod-deploy.yml` reads those three
+  workflow variables, and no step carries a second literal pin or file hash.
+- **Workflow-supplied verification in `scripts/compensate_cross_repo_release.sh`.** The payload
+  script carries no `PINNED_LEASE_CONTROLLER_SHA`, `LEASE_CLI_SHA256`, or `LEASE_WRAPPER_SHA256`
+  constant. Instead, all four steps that run it (`Verify and seal admitted final candidate`,
+  `Roundtrip baseline restore under shared dev lease`, `Roundtrip same-final return under shared
+  dev lease`, and `Compensate rejected release to exact hosted baseline`) pass
+  `PANTHEON_LEASE_CONTROLLER_SHA`, `PANTHEON_LEASE_CLI_SHA256`, and `PANTHEON_LEASE_WRAPPER_SHA256`
+  from the workflow's single definition. The script verifies the checked-out `.lease-controller`
+  HEAD and both file SHA-256 digests against those values and fails closed with exit 75 if any
+  value is missing, malformed, or differs. Once a payload carries this change, a later lease
+  controller pin bump on `dev` seals and compensates without exit 75.
+- **Pre-lease transition guard for legacy payloads.** Payloads merged before this change still
+  carry their own `PINNED_LEASE_CONTROLLER_SHA`. `Resolve and validate dev payload` (before the
+  lease, build, and switch) checks `.target/scripts/compensate_cross_repo_release.sh`: if it still
+  defines `PINNED_LEASE_CONTROLLER_SHA` and that commit differs from `DEV_LEASE_CONTROLLER_SHA`
+  (or is malformed), the step fails closed and names both commits. This is a consistency
+  precondition like the existing green Branch CI check and not a functional gate; it covers manual
+  dispatches as well as automated ones. Payloads without their own `PINNED_LEASE_CONTROLLER_SHA`
+  pass unconditionally.
+- **Early skip in `scripts/auto_deploy_dev_pair.py`.** Right before
+  `backend.dispatch("nonprod-deploy.yml", ..., ref="dev")`, the dispatcher reads the single
+  workflow pin at `now_backend` (resolving `${{ env.DEV_LEASE_CONTROLLER_SHA }}` and still
+  detecting disagreeing or unreadable workflow refs) and reads
+  `scripts/compensate_cross_repo_release.sh` at the selected backend commit. It holds with
+  `held_lease_controller_pin_mismatch` (exit 0, one summary line, self-releasing) only when a
+  legacy payload carries a differing/malformed `PINNED_LEASE_CONTROLLER_SHA` or when a pin is
+  unreadable/disagreeing. A payload without its own pin is never held for pin mismatch.
+- **Unchanged workflows and runtime budget.** Other workflows that check out the lease controller
+  (`dev-tw-market-refresh.yml`, `agora-hosted-acceptance.yml`, `dev-finmind-broker-backfill.yml`,
+  `persona-owner-contract.yml`) are unchanged. No new recurring job, persistent writer,
+  credential, or functional gate is added; the dispatcher makes at most two GitHub Contents API
+  reads per pre-dispatch tick (`nonprod-deploy.yml` at `dev` tip and
+  `compensate_cross_repo_release.sh` at the candidate commit; zero reads on non-dispatch ticks).
+
+Evidence: `docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json`
+(previous dispatcher-only hold: `docs/deployment/evidence/DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208/evidence.json`).
+
 ## A frontend candidate also needs a green dev push integration gate
 
 Task: DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130 (register row "A Root is dispatched with a
@@ -205,3 +280,20 @@ run of a frontend commit does not outvote a newer failed one.
   frontend commit reaches the gate check; selection cadence is unchanged.
 
 Evidence: `docs/deployment/evidence/DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130/evidence.json`.
+
+### Audit-free skip basis (DEV-DEPLOY-SKIP-DOCS-TOOLING-WITHOUT-READER-AUDIT-20261205)
+
+Operator decision 2026-12-05: when every changed file between the served backend and the
+candidate is under `.orchestrator/` or `ai-task-archive/` (both `.dockerignore`d) or is a
+Markdown file under `docs/operations/` or `docs/reviews/` (referenced as strings only), the
+selector reports `report_only_no_deploy` without calling `candidate_reader_audit`, even while
+the reader guard is red. Root Markdown, every `docs/deployment` path and every
+`RETAINED_BUILD_INPUTS` path are excluded. Any other file (service tests, acceptance tests,
+`docs/deployment/evidence`, root Markdown, build inputs) keeps the 2026-12-02 rule: skip only
+when the audit matches that exact candidate, otherwise deploy. The result carries `skip_basis`
+(`audit_free_tooling_or_operations_markdown` or `reader_audit_matched`), printed in the
+Hourly Publish Cut summary. Deterministic tests pin the `.dockerignore` entries and that no
+inventoried reader covers `docs/operations/` or `docs/reviews/`. The reader guard, inventory,
+required checks, workflows and failed-pair rule are unchanged; no new job or writer.
+Hosted acceptance (first docs/operations-only candidate skips with the audit-free basis and
+dispatches no Root; next code change still dispatches) is pending and recorded in evidence.

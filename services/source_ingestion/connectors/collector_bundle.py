@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 import urllib.request
@@ -97,6 +98,20 @@ class MarketTimeEvidenceError(SourceEvidenceError):
         self.reason = reason
         self.item_id = item_id
         super().__init__(f"{reason}: collector item {item_id} {detail}")
+
+class NonMarketItemRejected(SourceEvidenceError):
+    """One non-market item fails the record/PIT contract; the rest of its bundle is still valid."""
+
+    def __init__(self, item_id: str, detail: str) -> None:
+        self.item_id = item_id
+        self.reason = "non_market_item_rejected"
+        super().__init__(f"collector item {item_id} rejected: {detail}")
+
+
+# Per-pull bound on non-market item rejections. Nothing is truncated: a pull stops before
+# a bundle whose rejections would exceed it and that bundle continues on the next pull
+# (one bundle's own rejections are always recorded whole, so progress never stalls).
+NON_MARKET_REJECTED_ITEMS_PER_PULL = 50
 
 # Configured ingestion owns persistence; tuple adapter callers retain their
 # existing eager acknowledgement contract. ContextVar isolates concurrent pulls.
@@ -384,6 +399,9 @@ class VerifiedBundle:
     # Why a producer-partial/paused bundle can be traversed without rows
     # ("superseded:<run_id>" or "market_closure:<date>"); empty = unresolved.
     resolution: str = ""
+    # Non-market item ids rejected individually (published_at after fetched_at): their raw
+    # is hash-verified in manifest order like any row but never stored or turned into a record.
+    rejected_ids: frozenset[str] = frozenset()
 
     @property
     def status(self) -> str:
@@ -425,6 +443,17 @@ REGIME_INDEX_BREADTH_DATASETS = frozenset({TW_INDEX_DATASET, TW_INDEX_OHLC_COLLE
 TW_TRADING_HOLIDAYS_DATASET = "tw_trading_holidays"
 TW_TRADING_SUSPENSION_DATASET = "tw_trading_suspension"
 SURVIVORSHIP_EVIDENCE_DATASETS = frozenset({TW_TRADING_HOLIDAYS_DATASET, TW_TRADING_SUSPENSION_DATASET})
+CORPORATE_ACTION_DATASET = "tw_corporate_action"
+CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 * 1024 * 1024
+CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120
+CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90
+CORPORATE_ACTION_KEYS = (
+    "action_id", "venue", "action_type", "effective_date", "halt_start", "halt_end_inclusive", "resume_date",
+    "previous_close", "reference_price", "ratio_as_published", "price_factor", "quantity_factor",
+    "old_par_value", "new_par_value", "official_notice_id", "official_notice_no", "official_notice_date",
+    "cash_dividend", "capital_return", "adjustment_eligible", "api_endpoint", "response_sha256", "provenance",
+    "coverage_start", "coverage_end", "report",
+)
 # Raw source values of the two datasets, kept as the official pages state them; nothing is derived.
 SURVIVORSHIP_EVIDENCE_KEYS = (
     "venue", "api_endpoint", "official_publication_ref", "holiday_name", "description", "is_closed",
@@ -445,6 +474,36 @@ MARKET_CLOSURES_FILE = "market_closures.jsonl"
 def _run_trade_date(run_id: str) -> str | None:
     match = _BUNDLE_TRADE_DATE_RE.match(run_id)
     return match.group(1) if match else None
+
+
+_LEGACY_NONMARKET_RECOVERY_SOURCES = frozenset({
+    "collector-gdelt", "collector-paper-arxiv", "collector-paper-openalex", "collector-papers"})
+
+
+def _is_nonmarket_producer_failure(manifest: Mapping[str, Any], *, any_reason: bool = False) -> bool:
+    """True when the producer recorded a failed or empty poll (not a timer/operator hold).
+
+    ``any_reason`` keeps the legacy rule (any reason/paused_reason) for the four
+    originally listed sources; other sources need a recognised failure shape.
+    """
+    reason = str(manifest.get("reason") or "").strip()
+    paused = str(manifest.get("paused_reason") or "").strip()
+    if any_reason:
+        return bool(reason or paused)
+    if _is_market_fetch_or_parse_failure(reason) or reason == "no_matching_records":
+        return True
+    return bool(paused) and (
+        paused.startswith(("http_", "auto_paused_after_", "missing_export_", "fetch_failed", "parse_failed"))
+        or "_http_" in paused)
+
+
+def _is_market_fetch_or_parse_failure(reason: Any) -> bool:
+    """True when a partial market manifest records a fetch or parse failure."""
+    text = str(reason or "").strip()
+    return (
+        text in {"fetch_failed", "parse_failed", "parse_zero"}
+        or text.startswith(("fetch_failed:", "parse_failed:"))
+    )
 
 
 def read_market_closures(state_dir: str | Path) -> list[dict[str, Any]]:
@@ -690,6 +749,15 @@ def _verify_raw_window(transport: BundleTransport, bundle: VerifiedBundle, *,
     return replace(bundle, raw_bytes=raw_bytes, verified_through=verified_through)
 
 
+def _without_rejected_raw(bundle: VerifiedBundle) -> VerifiedBundle:
+    """Drop verified raw bytes that only rejected items reference (rejected raw is never stored)."""
+    def sha(item_id: str) -> str:
+        return str(bundle.manifest_items[item_id].get("content_sha256") or "").strip().lower()
+    kept = {sha(str(row["id"]).strip()) for row in bundle.items if str(row["id"]).strip() not in bundle.rejected_ids}
+    dropped = {sha(item_id) for item_id in bundle.rejected_ids} - kept
+    return replace(bundle, raw_bytes={k: v for k, v in bundle.raw_bytes.items() if k not in dropped})
+
+
 def _read_window(transport, read_verified, wanted_ids, width, deadline, window_start, raw_bytes):
     verified_through = None
     # A separate context per worker preserves the *same* operation deadline and
@@ -815,13 +883,44 @@ def observed_from_collector_status(
     }
 
 
-def source_offering(status_doc: Mapping[str, Any] | None, source_id: str) -> dict[str, Any]:
-    """Additive host admission. Legacy status without offered retains its old behaviour."""
-    sources = (status_doc or {}).get("sources", {})
+_MISSING_SOURCE_ENTRY = object()
+
+
+def source_offering(
+    status_doc: Mapping[str, Any] | None,
+    source_id: str,
+    *,
+    has_consumed: bool = True,
+) -> dict[str, Any]:
+    """Additive host admission. Legacy status without offered retains its old behaviour.
+
+    When ``status_doc`` was read successfully (a mapping with a valid ``sources``
+    collection), has no entry for ``source_id``, and the connector has never
+    consumed a collector bundle (``has_consumed=False``), return ``offered: False``
+    with reason ``collector_source_not_installed`` so the scheduler skips it
+    without minting failed runs or DLQ rows before the host installs the source.
+    Unreadable/malformed status documents, previously consumed connectors, and
+    present entries without a boolean ``offered`` field stay fail-closed.
+    """
+    if not isinstance(status_doc, Mapping) or "sources" not in status_doc:
+        return {"offered": None, "reason": "collector_offering_unverified"}
+    sources = status_doc.get("sources")
+    source_key = str(source_id or "").strip()
     if isinstance(sources, list):
-        entry = next((s for s in sources if isinstance(s, Mapping) and s.get("source_id") == source_id), {})
+        entry: Any = next(
+            (s for s in sources if isinstance(s, Mapping) and s.get("source_id") == source_key),
+            _MISSING_SOURCE_ENTRY,
+        )
+        valid_sources = all(isinstance(s, Mapping) for s in sources)
+    elif isinstance(sources, Mapping):
+        entry = sources.get(source_key, _MISSING_SOURCE_ENTRY)
+        valid_sources = all(isinstance(v, Mapping) for v in sources.values())
     else:
-        entry = sources.get(source_id, {}) if isinstance(sources, Mapping) else {}
+        return {"offered": None, "reason": "collector_offering_unverified"}
+    if entry is _MISSING_SOURCE_ENTRY:
+        if source_key and valid_sources and not has_consumed:
+            return {"offered": False, "reason": "collector_source_not_installed"}
+        return {"offered": None, "reason": "collector_offering_unverified"}
     if not isinstance(entry, Mapping) or not isinstance(entry.get("offered"), bool):
         return {"offered": None, "reason": "collector_offering_unverified"}
     state = str(entry.get("status") or "")
@@ -1555,9 +1654,12 @@ class CollectorBundleAdapter:
         with _METADATA_CACHE_LOCK:
             _HISTORY_READING.pop(self._metadata_scope(transport), None)
         acknowledged_only_keys: set[str] = set()
+        identical_skipped_keys: set[str] = set()
         rejected: list[Mapping[str, Any]] = []
         rejected_keys: set[str] = set()
         rejected_items: list[Mapping[str, Any]] = []
+        rejection_bound_hit = False
+        pending_rejections = 0
         window_stops: dict[str, int] = {}
         remaining = max(total_cap, 1)
         unverified_pending = False
@@ -1638,8 +1740,10 @@ class CollectorBundleAdapter:
                             window_stops[key] = 0
                             continue
                 if (self.source_type == "market" and self.dataset not in PRIORITY_LATEST_DATASETS
-                        and self.dataset not in SURVIVORSHIP_EVIDENCE_DATASETS):
+                        and self.dataset not in SURVIVORSHIP_EVIDENCE_DATASETS
+                        and self.dataset != CORPORATE_ACTION_DATASET):
                     candidate = self._verified_metadata(transport, entry)
+                    metadata_bundle = candidate
                     if candidate.status == "complete":
                         kept_rows = []
                         for row in candidate.items:
@@ -1659,6 +1763,22 @@ class CollectorBundleAdapter:
                             kept_rows.append(row)
                         if len(kept_rows) != len(candidate.items):
                             metadata_bundle = replace(candidate, items=tuple(kept_rows))
+                if self.source_type != "market" and metadata_bundle is None:
+                    # An item whose published_at is after its fetched_at is rejected alone with its
+                    # reason; it is never stored. Rejected rows keep their manifest position and their
+                    # raw is hash-verified in the same ordered window as kept rows, so the existing
+                    # partial cursor (``|items=n``) carries per-item progress across read budgets.
+                    candidate = self._verified_metadata(transport, entry)
+                    rejected_ids = self._nonmarket_rejected_ids(candidate)
+                    if rejected_ids:
+                        window_rows = candidate.items[skip:skip + remaining]
+                        new = sum(1 for row in window_rows if str(row["id"]).strip() in rejected_ids)
+                        if pending_rejections and pending_rejections + new > NON_MARKET_REJECTED_ITEMS_PER_PULL:
+                            # Every rejection is recorded: this bundle waits for the next pull.
+                            rejection_bound_hit = unverified_pending = True
+                            break
+                        pending_rejections += new
+                        metadata_bundle = replace(candidate, rejected_ids=rejected_ids)
                 if self._priority_latest_enabled() and priority_state.get("items") and key <= str(priority_state.get("key") or ""):
                     metadata_bundle = metadata_bundle or self._verify_ordered_bundle(
                         transport, expected_source_id=self.source_id, entry=entry, item_window=(0, 0))
@@ -1670,10 +1790,36 @@ class CollectorBundleAdapter:
                         acknowledged_only_keys.add(key)
                         window_stops[key] = 0
                         continue
-                if self.source_id in _PRICE_HISTORY_PEERS and self.source_type == "market":
-                    # Resolve a producer-partial bundle from verified metadata before any raw read.
+                if (
+                    self.source_type == "market"
+                    and skip == 0
+                    and (
+                        self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS
+                        or str(entry.get("run_id") or "").startswith("status-recollect-")
+                    )
+                ):
                     metadata_bundle = metadata_bundle or self._verified_metadata(transport, entry)
-                    if metadata_bundle.status == "partial":
+                    if (
+                        metadata_bundle.status == "complete"
+                        and metadata_bundle.items
+                        and self._find_persisted_identical_bundle(
+                            metadata_bundle, persisted_only=_DEFER_ACK.get(),
+                        ) is not None
+                    ):
+                        # Identical re-delivered survivorship auxiliary bundle: already persisted
+                        # in raw boundary and keyed store. Advance cursor with zero new files/bytes.
+                        verified.append(replace(metadata_bundle, items=(), resolution="identical_bundle_skipped"))
+                        acknowledged_only_keys.add(key)
+                        identical_skipped_keys.add(key)
+                        window_stops[key] = 0
+                        continue
+                partial_checked = False
+                if self.source_type == "market":
+                    # Resolve a producer-partial bundle from verified metadata before any raw read.
+                    if metadata_bundle is None and entry.get("status") in (None, "partial"):
+                        metadata_bundle = self._verified_metadata(transport, entry)
+                    if metadata_bundle is not None and metadata_bundle.status == "partial":
+                        partial_checked = True
                         early = self._resolve_partial_bundle(transport, metadata_bundle, source_entries, deadline)
                         if early is not None:
                             verified.append(replace(metadata_bundle, items=(), resolution=early[0]))
@@ -1690,7 +1836,10 @@ class CollectorBundleAdapter:
                 if metadata_bundle is not None:
                     bundle = _verify_raw_window(
                         transport, metadata_bundle, item_window=(skip, skip + remaining), deadline=deadline,
-                        raw_read_concurrency=self.history_raw_read_concurrency)
+                        raw_read_concurrency=(self.history_raw_read_concurrency
+                                              if self.source_type == "market" else 1))
+                    if bundle.rejected_ids:
+                        bundle = _without_rejected_raw(bundle)
                 else:
                     bundle = self._verify_ordered_bundle(
                         transport, expected_source_id=self.source_id, entry=entry, item_window=(skip, skip + remaining),
@@ -1707,7 +1856,11 @@ class CollectorBundleAdapter:
                 raise
             verified.append(bundle)
             window_stops[bundle.cursor] = skip + remaining
-            if bundle.status in {"partial", "paused"}:
+            if bundle.rejected_ids and all(str(row["id"]).strip() in bundle.rejected_ids
+                                           for row in bundle.items[skip:]):
+                # No deliverable row remains: traversal only, never retried forever.
+                acknowledged_only_keys.add(bundle.cursor)
+            if bundle.status in {"partial", "paused"} and not partial_checked:
                 resolution = self._resolve_partial_bundle(transport, bundle, source_entries, deadline)
                 if resolution is not None:
                     # Acknowledged without delivering its rows (traversal only, like a rejected bundle).
@@ -1739,28 +1892,38 @@ class CollectorBundleAdapter:
             if bundle.verified_through is not None:
                 stop = min(stop, bundle.verified_through)
             for row in bundle.items[skip:stop]:
+                if bundle.rejected_ids and str(row["id"]).strip() in bundle.rejected_ids:
+                    continue
                 all_records.append(self._record(bundle, row, trace_id=trace_id))
 
-        # The caller's output cap covers raw + derived feature records together. Shrink the
+        # The caller's output cap covers raw + derived feature/theme records together. Shrink the
         # raw budget until both fit; derived rows are acknowledged (ledger / emission
         # markers) only if actually returned, so a capped expansion stays pending.
+        pending_entries = pending
         budget = total_cap
         while True:
             records, next_cursor, raw_plan = self._select_raw(
-                verified, all_records, cursor, budget, skips={base_cursor: partial_skip} if partial_skip else {}
+                verified, all_records, cursor, budget, skips={base_cursor: partial_skip} if partial_skip else {},
+                stops=window_stops,
             )
             cut = verified[-1] if verified and verified[-1].verified_through is not None else None
             if cut is not None and len(records) == len(all_records):
                 # Everything verified is returned; resume exactly where the budget stopped.
                 next_cursor = f"{cut.cursor}{_PARTIAL_CURSOR_MARK}{cut.verified_through}"
-            plan = self._plan_governed_features(records)
+            blocked_weeks = self._blocked_theme_weeks(
+                verified=verified, pending_entries=pending_entries, next_cursor=next_cursor, paused=bool(paused),
+            )
+            plan = self._plan_governed_features(records, blocked_theme_weeks=blocked_weeks)
             # Already-acknowledged replays are idempotent and droppable; only pending
             # rows must fit alongside the raw items.
-            pending = sum(1 for r in plan.rows if not plan.is_acked(r))
-            overflow = pending + len(records) - total_cap
+            pending_derived = (
+                sum(1 for r in plan.rows if not plan.is_acked(r))
+                + sum(1 for r in plan.theme_rows if not plan.is_theme_acked(r))
+            )
+            overflow = pending_derived + len(records) - total_cap
             if overflow <= 0 or budget <= 0:
                 break
-            budget = max(min(budget - 1, total_cap - pending), 0)
+            budget = max(min(budget - 1, total_cap - pending_derived), 0)
         if not records and all_records and budget < total_cap:
             # Even one bundle's expansion cannot fit alongside its raw items. Persist its
             # posts to the durable ledger and return only the (capped) derived rows; raw
@@ -1772,24 +1935,44 @@ class CollectorBundleAdapter:
                 # Only the raw window verified by this pull may contribute to
                 # derived rows, even when a bundle exceeds the public cap.
                 candidate = list(all_records[: min(max(len(first.items) - first_skip, 0), total_cap)])
-                plan = self._plan_governed_features(candidate)
+                candidate_cursor = (
+                    first.cursor
+                    if first_skip + len(candidate) >= len(first.items) and not first.unresolved_partial
+                    else f"{first.cursor}{_PARTIAL_CURSOR_MARK}{first_skip + len(candidate)}"
+                )
+                blocked_weeks = self._blocked_theme_weeks(
+                    verified=verified, pending_entries=pending_entries,
+                    next_cursor=candidate_cursor, paused=bool(paused),
+                )
+                plan = self._plan_governed_features(candidate, blocked_theme_weeks=blocked_weeks)
         limit = max(total_cap - len(records), 0)
         selected = self._select_feature_rows(plan, limit)
+        selected_themes = self._select_theme_rows(plan, max(limit - len(selected), 0))
         if _DEFER_ACK.get():
             feature_records = feature_rows_to_records(selected, connector_id=self.connector_id,
                                                      trace_id=trace_id, license_scope=self.license_scope)
+            theme_records = self._theme_rows_to_records(selected_themes, trace_id=trace_id)
+            derived_records = (*feature_records, *theme_records)
             feature_rejected = plan.rejected
         else:
-            feature_records, feature_rejected = self._commit_governed_features(plan, limit=limit, trace_id=trace_id)
+            derived_records, feature_rejected = self._commit_governed_features(
+                plan, limit=limit, trace_id=trace_id, include_themes=True,
+            )
         # Cache the verified window even for a feature-only capped delivery.
         # Its provenance must already resolve; this cache is not a cursor ack.
-        self._write_raw([(b, {}) for b in verified if b.status != "paused" and b.cursor not in rejected_keys], records)
-        pending_rows = sum(1 for r in plan.rows if not plan.is_acked(r))
+        self._write_raw(
+            [(b, {}) for b in verified if b.status != "paused" and b.cursor not in rejected_keys and b.cursor not in identical_skipped_keys],
+            records,
+        )
+        pending_rows = (
+            sum(1 for r in plan.rows if not plan.is_acked(r))
+            + sum(1 for r in plan.theme_rows if not plan.is_theme_acked(r))
+        )
         complete = not unverified_pending and (not verified or next_cursor == verified[-1].cursor) and max(total_cap - len(records), 0) >= pending_rows
         latest_key, latest_entry = max(source_entries, key=lambda pair: pair[0]) if source_entries else (None, None)
         boundary = (verified[-1] if verified and verified[-1].cursor == latest_key
                     and latest_key not in rejected_keys else None)
-        if not records and not feature_records and not verified and cursor == latest_key and cursor and not partial_cursor:
+        if not records and not derived_records and not verified and cursor == latest_key and cursor and not partial_cursor:
             # The cache alone cannot acknowledge a configured delivery; the
             # persistence owner must also have committed this exact boundary.
             boundary = self._verify_ordered_bundle(transport, expected_source_id=self.source_id,
@@ -1806,13 +1989,27 @@ class CollectorBundleAdapter:
             observed = {**observed, "resolved_partial_bundles": resolved}
         if closures and not _DEFER_ACK.get():
             self._record_market_closures(closures)
+        rejected_items.extend(self._consumed_rejections(verified, next_cursor, base_cursor, partial_skip))
         if rejected_items:
             observed = {**observed, "rejected_items": rejected_items, "rejected_item_count": len(rejected_items)}
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
-                           and not records and not feature_records and not feature_rejected
+                           and not records and not derived_records and not feature_rejected
                            and observed["health_state"] == "healthy")
-        if not records and not feature_records and not verified and source_entries and cursor and not partial_cursor:
+        if ((unverified_pending or not complete) and verified and any(b.rejected_ids for b in verified)
+                and not records and not derived_records and not feature_rejected
+                and all(b.cursor in acknowledged_only_keys or b.rejected_ids for b in verified)
+                and next_cursor != cursor and _split_cursor(next_cursor)[0] == verified[-1].cursor):
+            # A verified prefix (whole bundles or the manifest-ordered rows of one) holding only
+            # rejected items was consumed before the per-pull rejection bound, the read deadline
+            # or the output cap (max_records) stopped the pull: it holds no deliverable data, so
+            # it is acknowledged and the rest continues next pull. Health stays as observed.
+            no_new_data = True
+            reason = ("collector_rejection_bound_continuation" if rejection_bound_hit
+                      else "collector_rejection_deadline_continuation" if unverified_pending
+                      else "collector_rejection_output_cap_continuation")
+            observed = {**observed, "continuation_pending": True, "reasons": (*observed["reasons"], reason)}
+        if not records and not derived_records and not verified and source_entries and cursor and not partial_cursor:
             # Revalidate the exact consumed boundary over the guarded transport. No raw
             # rows are fetched here: the acknowledged cursor represents their previous
             # consumption; manifest hashes and item coverage are verified again.
@@ -1832,13 +2029,16 @@ class CollectorBundleAdapter:
         if paused:
             observed = {**observed, "health_state": "degraded",
                         "reasons": (*observed["reasons"], *(f"collector_bundle_paused:{r}" for r in paused))}
-        if (self.source_type == "market" and records and not complete and not paused
-                and all(b.status == "complete" for b in verified)):
+        if (self.source_type != "social" and records and not complete and not paused
+                and all(b.status == "complete"
+                        or (b.status == "partial" and bool(b.resolution) and not b.items)
+                        for b in verified)):
             # A verified prefix cut by the output/deadline budget is ready to continue.
-            # Producer partial/paused bundles wait for cadence rather than retrying hot.
+            # Resolved empty partials acknowledged by _resolve_partial_bundle count as
+            # traversed; unresolved partial/paused bundles still wait for cadence.
             observed = {**observed, "continuation_pending": True}
         result = CollectorPullResult(
-            records=(*feature_records, *records),
+            records=(*derived_records, *records),
             next_cursor=next_cursor,
             bundle_count=len(verified),
             paused_reasons=tuple(paused),
@@ -1850,9 +2050,23 @@ class CollectorBundleAdapter:
         if _DEFER_ACK.get():
             def acknowledge() -> None:
                 self._record_market_closures(closures)
-                self._commit_governed_features(replace(plan, rows=selected), limit=None,
-                                               trace_id=trace_id, persisted=True)
-                if complete and boundary is not None and next_cursor == boundary.cursor and not feature_rejected:
+                self._commit_governed_features(
+                    replace(plan, rows=selected, theme_rows=selected_themes),
+                    limit=None, trace_id=trace_id, persisted=True, include_themes=True,
+                )
+                if (
+                    complete
+                    and boundary is not None
+                    and next_cursor == boundary.cursor
+                    and not feature_rejected
+                    and boundary.cursor not in identical_skipped_keys
+                    and not (
+                        not verified
+                        and no_new_data
+                        and self._is_survivorship_aux_bundle(boundary)
+                        and not self._raw_bundle_path(boundary).is_dir()
+                    )
+                ):
                     self._acknowledge_boundary(boundary)
                 self.save_resume_cursor(result)
             result = replace(result, delivery=CollectorDelivery(result.records, acknowledge))
@@ -1866,8 +2080,12 @@ class CollectorBundleAdapter:
         """Independent evidence that permits traversal of an incomplete bundle.
 
         Empty reasoned nonmarket failures need a verified later complete run.
-        Price-history partials need a later complete run for the same trade date
-        or an unscheduled closure confirmed by both venues. Other bundles wait.
+        Market empty fetch/parse-failure partials need a later verified complete
+        nonempty run of the same source (carrying rows for ``D`` when the partial
+        names ``close-D`` or ``backfill-D``); ``no_data_for_date`` partials use a
+        both-venue confirmed unscheduled closure (directly for price history, or
+        already recorded in ``market_closures.jsonl`` for Taiwan market sources).
+        Nonempty partials, paused holds, and the current incomplete boundary wait.
         """
         if (self.source_type == "social"
                 and self.source_id in {"collector-tw-threads", "collector-tw-ptt-stock"}
@@ -1887,43 +2105,148 @@ class CollectorBundleAdapter:
                     return f"recovered_empty_attempt:{later.run_id}", None
             return None
         if self.source_type != "market":
-            # Recovery of other pollers keeps its own narrower contract. Unknown
-            # timer/operator holds, including YouTube, are not auto-resolved here.
-            if self.source_id not in {"collector-gdelt", "collector-paper-arxiv",
-                                      "collector-paper-openalex", "collector-papers"}:
+            # Nonmarket poller contract (superset of the legacy four-source rule).
+            # Only an EMPTY partial/paused bundle whose producer recorded a failed
+            # or empty poll (reason / paused_reason) may be traversed, and only
+            # after a later same-source bundle whose manifest and item coverage
+            # are fully verified (never a deadline-cut read). Holds with no
+            # producer failure (YouTube timers, paused with no reason), nonempty
+            # partials and the current incomplete boundary remain barriers.
+            # Other social sources keep their own branch above (no inference).
+            if (self.source_type == "social" or bundle.status not in {"partial", "paused"} or bundle.items):
                 return None
-            # Empty producer failures carry no records. Traverse them only after
-            # verifying a later complete run of this source; never acknowledge
-            # the current incomplete boundary or discard a partial payload.
-            if bundle.items or not (bundle.manifest.get("paused_reason") or bundle.manifest.get("reason")):
+            legacy = self.source_id in _LEGACY_NONMARKET_RECOVERY_SOURCES
+            if not _is_nonmarket_producer_failure(bundle.manifest, any_reason=legacy):
                 return None
-            for key, entry in sorted(source_entries, reverse=True, key=lambda pair: pair[0]):
-                if key <= bundle.cursor:
+            for key, entry in sorted(source_entries, key=lambda pair: pair[0]):
+                if key <= bundle.cursor or entry.get("status", "complete") != "complete":
                     continue
-                later = self._verify_ordered_bundle(
-                    transport, expected_source_id=self.source_id, entry=entry, item_window=None, deadline=deadline)
-                if later.status == "complete":
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
+                if later.verified_through is not None or later.status != "complete":
+                    continue
+                # Previously listed sources: any later verified complete run.
+                # Newly covered sources additionally require nonempty data.
+                if legacy or later.items:
                     return f"superseded:{later.run_id}", None
             return None
-        if self.source_id not in _PRICE_HISTORY_PEERS:
+        if bundle.status != "partial":
             return None
         trade_day = _run_trade_date(bundle.run_id)
-        if trade_day is None:
-            return None
-        try:
-            for key, entry in source_entries:
+        reason = bundle.manifest.get("reason")
+        ordered_entries = sorted(source_entries, key=lambda pair: pair[0])
+
+        # Nonempty partials stay barriers, except the existing price-history
+        # same-trade-date late-data superseding rule (PR #7663).
+        if bundle.items:
+            if self.source_id not in _PRICE_HISTORY_PEERS or trade_day is None or reason != "late_data":
+                return None
+            for key, entry in ordered_entries:
                 if key <= bundle.cursor or _run_trade_date(str(entry.get("run_id") or "")) != trade_day:
                     continue
-                later = self._verify_ordered_bundle(
-                    transport, expected_source_id=self.source_id, entry=entry, item_window=(0, 0), deadline=deadline)
+                if entry.get("status", "complete") != "complete":
+                    continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
                 if (later.status == "complete" and later.items
                         and {str(r.get("trade_date") or "") for r in later.items} == {trade_day}):
                     return f"superseded:{later.run_id}", None
-            if bundle.items or bundle.manifest.get("reason") != "no_data_for_date":
-                return None
-            return self._confirm_market_closure(transport, bundle, trade_day, source_entries, deadline)
-        except (SourceEvidenceError, ValueError, OSError):
             return None
+
+        # Empty partial with a fetch or parse failure: traverse only after a
+        # later verified complete nonempty bundle of the same source (carrying
+        # rows for D when the partial names a trade date close-D or backfill-D).
+        if _is_market_fetch_or_parse_failure(reason):
+            for key, entry in ordered_entries:
+                if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                    continue
+                if trade_day is not None:
+                    entry_day = _run_trade_date(str(entry.get("run_id") or ""))
+                    if entry_day is not None and entry_day != trade_day:
+                        continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
+                if later.status != "complete" or not later.items:
+                    continue
+                if trade_day is not None:
+                    if trade_day in {str(r.get("trade_date") or "") for r in later.items}:
+                        return f"superseded:{later.run_id}", None
+                    continue
+                return f"recovered_empty_attempt:{later.run_id}", None
+            return None
+
+        if reason != "no_data_for_date" or trade_day is None:
+            return None
+        for key, entry in ordered_entries:
+            if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                continue
+            if _run_trade_date(str(entry.get("run_id") or "")) != trade_day:
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("collector partial recovery exceeded the operation deadline")
+            later = self._verified_metadata(transport, entry)
+            if (later.status == "complete" and later.items
+                    and trade_day in {str(r.get("trade_date") or "") for r in later.items}):
+                return f"superseded:{later.run_id}", None
+        if self.source_id in _PRICE_HISTORY_PEERS:
+            try:
+                closure = self._confirm_market_closure(transport, bundle, trade_day, source_entries, deadline)
+            except TimeoutError:
+                raise
+            except (SourceEvidenceError, ValueError, OSError):
+                closure = None
+            if closure is not None:
+                return closure
+        elif self.source_id.startswith("collector-tw-") and self._has_recorded_market_closure(trade_day):
+            has_same_day_data = False
+            for _, entry in ordered_entries:
+                if _run_trade_date(str(entry.get("run_id") or "")) == trade_day and entry.get("run_id") != bundle.run_id:
+                    other = self._verified_metadata(transport, entry)
+                    if other.status == "complete" or other.items:
+                        has_same_day_data = True
+                        break
+            if not has_same_day_data:
+                for key, entry in ordered_entries:
+                    if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                        continue
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                    later = self._verified_metadata(transport, entry)
+                    if later.status == "complete" and later.items:
+                        return f"market_closure:{trade_day}", None
+        for key, entry in ordered_entries:
+            if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                continue
+            if _run_trade_date(str(entry.get("run_id") or "")) is not None:
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("collector partial recovery exceeded the operation deadline")
+            later = self._verified_metadata(transport, entry)
+            if (later.status == "complete" and later.items
+                    and trade_day in {str(r.get("trade_date") or "") for r in later.items}):
+                return f"superseded:{later.run_id}", None
+        return None
+
+    def _has_recorded_market_closure(self, trade_day: str) -> bool:
+        """True when ``market_closures.jsonl`` records a both-venue closure for ``trade_day``."""
+        required_venues = set(_PRICE_HISTORY_PEERS)
+        for rec in read_market_closures(self._market_closures_path().parent):
+            if (
+                isinstance(rec, Mapping)
+                and rec.get("trade_date") == trade_day
+                and rec.get("kind") == "unscheduled_market_closure"
+                and rec.get("evidence") == "both_venues_no_data_for_date_on_scheduled_session"
+            ):
+                bundles = rec.get("bundles")
+                if isinstance(bundles, list) and all(
+                    any(isinstance(b, str) and b.startswith(f"{venue}:") for b in bundles)
+                    for venue in required_venues
+                ):
+                    return True
+        return False
 
     def _confirm_market_closure(
         self, transport: BundleTransport, bundle: VerifiedBundle, trade_day: str,
@@ -1959,11 +2282,9 @@ class CollectorBundleAdapter:
 
     def _calendar_lists_session(self, trade_day: str) -> bool:
         """The governed holiday calendar covers the year and does not close ``trade_day`` on both venues."""
-        from ..candidate_pool_market_feed import _partitions, _read_closed_days, STATUS_CAPTURE_DATASET
-        from ..survivorship_attestation import HOLIDAY_DATASET
+        from ..candidate_pool_market_feed import _read_closed_days_from_store
 
-        closed = _read_closed_days(_partitions(self._raw_root(), HOLIDAY_DATASET),
-                                   _partitions(self._raw_root(), STATUS_CAPTURE_DATASET))
+        closed = _read_closed_days_from_store(self._raw_root())
         year = trade_day[:4]
         return trade_day not in closed and any(d.startswith(year) for d in closed)
 
@@ -2034,6 +2355,58 @@ class CollectorBundleAdapter:
         tmp.write_text(json.dumps({"source_id": self.source_id, "cursor": result.next_cursor}), encoding="utf-8")
         os.replace(tmp, path)
 
+    def _nonmarket_pit_rejection(self, row: Mapping[str, Any]) -> NonMarketItemRejected | None:
+        """The one per-item rejection: a non-market published_at later than its fetched_at.
+
+        Times are parsed exactly as ``_record`` parses them. Every other record, connector,
+        entitlement or allowed-use fault is not a per-item rejection and still fails the pull.
+        """
+        if self.source_type == "market":
+            return None
+        item_id = str(row["id"]).strip()
+        fetched_at = _utc(row.get("fetched_at"), f"item {item_id} fetched_at")
+        published_raw = row.get("published_at")
+        published_at = _utc(published_raw, f"item {item_id} published_at", allow_rfc2822=True) if published_raw else fetched_at
+        if published_at <= fetched_at:
+            return None
+        return NonMarketItemRejected(item_id, (
+            f"available_time must be >= event_time (published_at {_iso(published_at)} "
+            f"is after fetched_at {_iso(fetched_at)})"))
+
+    def _consumed_rejections(
+        self, verified: Sequence[VerifiedBundle], next_cursor: str | None,
+        base_cursor: str | None, partial_skip: int,
+    ) -> list[dict[str, Any]]:
+        """Rejections of the rows this pull's cursor moves past, each recorded exactly once.
+
+        Bounded by NON_MARKET_REJECTED_ITEMS_PER_PULL (one bundle's verified window always
+        records whole); rows behind the cursor are re-examined and recorded by a later pull.
+        """
+        if not next_cursor:
+            return []
+        reached, reached_skip = _split_cursor(next_cursor)
+        partial = _PARTIAL_CURSOR_MARK in next_cursor
+        out: list[dict[str, Any]] = []
+        for bundle in verified:
+            if not bundle.rejected_ids or reached is None or reached < bundle.cursor:
+                continue
+            start = partial_skip if bundle.cursor == base_cursor else 0
+            end = reached_skip if (partial and reached == bundle.cursor) else len(bundle.items)
+            for row in bundle.items[start:end]:
+                exc = (self._nonmarket_pit_rejection(row)
+                       if str(row["id"]).strip() in bundle.rejected_ids else None)
+                if exc is not None:
+                    out.append({
+                        "source_id": self.source_id, "run_id": bundle.run_id, "cursor": bundle.cursor,
+                        "item_id": exc.item_id, "reason": exc.reason,
+                        "fetched_at": str(row.get("fetched_at")), "published_at": str(row.get("published_at")),
+                        "detail": str(exc)[:300]})
+        return out
+
+    def _nonmarket_rejected_ids(self, bundle: VerifiedBundle) -> frozenset[str]:
+        return frozenset(str(row["id"]).strip() for row in bundle.items
+                         if self._nonmarket_pit_rejection(row) is not None)
+
     # -- mapping ---------------------------------------------------------------
     def _record(self, bundle: VerifiedBundle, row: Mapping[str, Any], *, trace_id: str) -> SourceRecord:
         item_id = str(row["id"]).strip()
@@ -2048,6 +2421,9 @@ class CollectorBundleAdapter:
         published_at = _utc(published_raw, f"item {item_id} published_at", allow_rfc2822=True) if published_raw else fetched_at
         if self.source_type == "market" and row.get("trade_date"):
             published_at = self._market_event_time(item_id, row, published_raw, published_at, fetched_at)
+        rejection = self._nonmarket_pit_rejection(row)
+        if rejection is not None:
+            raise rejection
         text = row.get("text")
         title = str(row.get("title") or (str(text).strip()[:80] if text else "") or item_id)
         raw_ref = f"raw/{_slug(self.connector_id)}/{_slug(self.dataset)}/date={bundle.date}/bundle-{bundle.run_id}/{PurePosixPath(manifest_item['raw_path']).name}"
@@ -2133,6 +2509,11 @@ class CollectorBundleAdapter:
                 if row.get(optional) not in (None, "", [], {}):
                     metadata[optional] = row[optional]
 
+        if self.dataset == CORPORATE_ACTION_DATASET:
+            for key in CORPORATE_ACTION_KEYS:
+                if key in row:
+                    metadata[key] = row[key]
+
         if self.source_type in {"macro", "social"}:
             # Provider item labels cannot turn raw evidence into a governed row.
             metadata["dataset"] = (self.dataset if self.dataset not in {
@@ -2184,6 +2565,33 @@ class CollectorBundleAdapter:
                     market_row.setdefault(market_key, metadata[market_key])
             if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS:
                 market_row = self._survivorship_evidence_row(item_id, market_row, metadata)
+            if self.dataset == CORPORATE_ACTION_DATASET:
+                from ..corporate_action_reader import SOURCE_ID, action_id
+                from urllib.parse import urlsplit
+
+                endpoint = urlsplit(url)
+                valid_endpoint = (endpoint.scheme == "https" and endpoint.hostname in {"www.twse.com.tw", "www.tpex.org.tw"}
+                                  and endpoint.port in (None, 443) and not endpoint.username and not endpoint.password)
+                if (self.source_id != SOURCE_ID or not valid_endpoint or manifest_item.get("http_status") != 200
+                        or row.get("response_sha256") != sha):
+                    raise SourceEvidenceError("invalid official corporate-action provenance")
+                market_row.update({k: metadata[k] for k in CORPORATE_ACTION_KEYS if k in metadata})
+                market_row.update(available_time=_iso(fetched_at), bundle_run_id=bundle.run_id)
+                if row.get("dataset") == "tw_corporate_action_capture":
+                    market_row["dataset"] = metadata["dataset"] = "tw_corporate_action_capture"
+                else:
+                    expected = action_id(str(row.get("venue", "")), str(row.get("symbol", "")),
+                                         str(row.get("action_type", "")), str(row.get("effective_date", "")))
+                    if row.get("action_id") != expected:
+                        raise SourceEvidenceError("invalid official corporate-action identity")
+                    for key in ("price_factor", "quantity_factor", "previous_close", "reference_price", "old_par_value", "new_par_value"):
+                        value = row.get(key)
+                        if value is not None and (isinstance(value, bool) or not isinstance(value, (float,int))
+                                                  or not 0 < value < float("inf")):
+                            raise SourceEvidenceError("invalid corporate-action factor/price")
+                    market_row["date"] = row["effective_date"]
+                    if row.get("action_type") in {"cash_dividend", "rights_issue", "unclassified"} and row.get("adjustment_eligible"):
+                        raise SourceEvidenceError("unsupported corporate action cannot be adjustment eligible")
             exchange = str(market_row.get("exchange") or "").upper()
             if self.dataset in PRIORITY_LATEST_DATASETS and market_row.get("symbol") and exchange in {"TWSE", "TPEX"}:
                 # Same canonical identity as the official OpenAPI row, so a session's collector and
@@ -2339,7 +2747,7 @@ class CollectorBundleAdapter:
             trade_date = date.fromisoformat(str(row["trade_date"]).strip())
         except ValueError as exc:
             raise SourceEvidenceError(f"collector item {item_id} has an invalid trade_date") from exc
-        if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS:
+        if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS or self.dataset == CORPORATE_ACTION_DATASET:
             if published_at > fetched_at:
                 raise SourceEvidenceError(f"collector item {item_id} published_at is after its fetch time")
             return published_at
@@ -2415,8 +2823,21 @@ class CollectorBundleAdapter:
         cursor: str | None,
         budget: int,
         skips: Mapping[str, int] | None = None,
+        stops: Mapping[str, int] | None = None,
     ) -> tuple[list[SourceRecord], str | None, list[tuple[VerifiedBundle, Mapping[str, Any]]]]:
         skips = skips or {}
+        stops = stops or {}
+
+        def stop_of(bundle: VerifiedBundle) -> int:
+            stop = min(len(bundle.items), stops.get(bundle.cursor, len(bundle.items)))
+            return stop if bundle.verified_through is None else min(stop, bundle.verified_through)
+
+        def kept_between(bundle: VerifiedBundle, lo: int, hi: int) -> int:
+            return sum(1 for row in bundle.items[lo:hi] if str(row["id"]).strip() not in bundle.rejected_ids)
+
+        def deliverable(bundle: VerifiedBundle) -> int:
+            skip = skips.get(bundle.cursor, 0)
+            return kept_between(bundle, skip, len(bundle.items)) if bundle.rejected_ids else max(len(bundle.items) - skip, 0)
         raw_plan = [(b, {}) for b in verified if b.status != "paused"]
         next_cursor = cursor
         for bundle in verified:
@@ -2430,8 +2851,8 @@ class CollectorBundleAdapter:
         # budget is consumed partially (``<key>|items=<n>``) so a bundle bigger than the
         # public cap still makes bounded progress instead of starving every later pull.
         if len(records) < len(all_records) or len(records) < sum(
-            max(len(b.items) - skips.get(b.cursor, 0), 0) for b in verified if b.status != "paused"
-        ):
+            deliverable(b) for b in verified if b.status != "paused"
+        ) or any(b.rejected_ids and stop_of(b) < len(b.items) for b in verified if b.status != "paused"):
             kept = len(records)
             next_cursor = cursor
             running = 0
@@ -2439,6 +2860,27 @@ class CollectorBundleAdapter:
             for bundle in verified:
                 if bundle.status == "paused" and not bundle.resolution:
                     break
+                if bundle.rejected_ids:
+                    # Offsets stay in manifest order; verified rejected rows are consumed
+                    # with the kept rows around them (never past the verified window).
+                    skip_b, stop_b = skips.get(bundle.cursor, 0), stop_of(bundle)
+                    n = kept_between(bundle, skip_b, stop_b)
+                    take = min(n, kept - running)
+                    offset, seen = skip_b, 0
+                    while offset < stop_b:
+                        is_kept = str(bundle.items[offset]["id"]).strip() not in bundle.rejected_ids
+                        if is_kept and seen == take:
+                            break
+                        seen += int(is_kept)
+                        offset += 1
+                    if offset > skip_b:
+                        consumed_bundles.append(bundle)
+                        running += take
+                        next_cursor = (f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{offset}"
+                                       if offset < len(bundle.items) or bundle.unresolved_partial else bundle.cursor)
+                    if offset < len(bundle.items):
+                        break
+                    continue
                 n = max(len(bundle.items) - skips.get(bundle.cursor, 0), 0)
                 if running + n > kept:
                     take = kept - running
@@ -2466,8 +2908,78 @@ class CollectorBundleAdapter:
         return [
             (d["symbol"], d["day"], d["step"])
             for d in (json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip())
-            if not persisted_only or d.get("persisted") is True
+            if d.get("kind") != COMMUNITY_THEME_KIND and (not persisted_only or d.get("persisted") is True)
         ]
+
+    @staticmethod
+    def _read_theme_markers(path: Path, *, persisted_only: bool = False) -> frozenset[tuple[str, str]]:
+        if not path.is_file():
+            return frozenset()
+        markers: set[tuple[str, str]] = set()
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            if d.get("kind") != COMMUNITY_THEME_KIND:
+                continue
+            if persisted_only and d.get("persisted") is not True:
+                continue
+            markers.add((str(d["symbol"]), str(d["day"])))
+        return frozenset(markers)
+
+    @staticmethod
+    def _week_id_for_day(day: date) -> str:
+        iso_year, iso_week, _ = day.isocalendar()
+        return f"{iso_year:04d}-W{iso_week:02d}"
+
+    def _blocked_theme_weeks(
+        self,
+        *,
+        verified: Sequence[VerifiedBundle],
+        pending_entries: Sequence[tuple[datetime, str, Mapping[str, Any]]],
+        next_cursor: str | None,
+        paused: bool,
+    ) -> frozenset[str]:
+        if self.source_type != "social":
+            return frozenset()
+        blocked: set[str] = set()
+        next_base, _ = _split_cursor(next_cursor)
+        is_partial_cursor = _PARTIAL_CURSOR_MARK in str(next_cursor or "")
+
+        def add_bundle_weeks(bundle: VerifiedBundle) -> None:
+            try:
+                d = date.fromisoformat(bundle.date)
+                blocked.add(self._week_id_for_day(d))
+                if d.weekday() == 0:
+                    blocked.add(self._week_id_for_day(d - timedelta(days=1)))
+            except ValueError:
+                pass
+            for item in bundle.items:
+                raw_ts = item.get("published_at") or item.get("fetched_at")
+                if raw_ts:
+                    try:
+                        dt = _utc(raw_ts, "theme_week", allow_rfc2822=True)
+                        blocked.add(self._week_id_for_day(dt.astimezone(_TAIPEI_TZ).date()))
+                    except SourceEvidenceError:
+                        pass
+
+        for bundle in verified:
+            if (bundle.status == "paused" and not bundle.resolution) or bundle.unresolved_partial:
+                add_bundle_weeks(bundle)
+            elif is_partial_cursor and next_base == bundle.cursor:
+                add_bundle_weeks(bundle)
+        for _, entry_key, entry in pending_entries:
+            if next_base is None or entry_key > next_base or (is_partial_cursor and entry_key == next_base):
+                raw_date = str(entry.get("date") or "").strip()
+                if raw_date:
+                    try:
+                        d = date.fromisoformat(raw_date)
+                        blocked.add(self._week_id_for_day(d))
+                        if d.weekday() == 0:
+                            blocked.add(self._week_id_for_day(d - timedelta(days=1)))
+                    except ValueError:
+                        pass
+        return frozenset(blocked)
 
     def _community_ledger_path(self) -> Path:
         return self._raw_root() / "state" / _slug(self.connector_id) / "community_ledger.jsonl"
@@ -2484,10 +2996,59 @@ class CollectorBundleAdapter:
         replays and multiple pulls in one Taipei day aggregate the whole day). Returns
         ``(records, rejected)``; other datasets yield nothing.
         """
-        return self._commit_governed_features(self._plan_governed_features(records), limit=None, trace_id=trace_id)
+        return self._commit_governed_features(
+            self._plan_governed_features(records, include_themes=False), limit=None, trace_id=trace_id,
+        )
 
-    def _plan_governed_features(self, records: Sequence[SourceRecord]) -> "_FeaturePlan":
-        """Derive feature rows without any durable write (ledger / emission markers)."""
+    def community_theme_records(
+        self,
+        records: Sequence[SourceRecord],
+        *,
+        trace_id: str = "",
+    ) -> tuple[SourceRecord, ...]:
+        """Derive completed-week community theme digest SourceRecords (design §8.2 / §8.5)."""
+        if self.source_type != "social":
+            return ()
+        plan = self._plan_governed_features(records, include_themes=True)
+        selected_themes = self._select_theme_rows(plan, None)
+        path = self._community_ledger_path()
+        now_dt = self.clock() if self.clock else datetime.now(timezone.utc)
+        self._persist_theme_ledger_and_markers(
+            path, plan.fresh_theme_entries, selected_themes, persisted=False, now=now_dt,
+        )
+        return self._theme_rows_to_records(selected_themes, trace_id=trace_id)
+
+    def _theme_rows_to_records(
+        self, theme_rows: Sequence[Mapping[str, Any]], *, trace_id: str = "",
+    ) -> tuple[SourceRecord, ...]:
+        if not theme_rows:
+            return ()
+        raw_dataset = (
+            self.dataset
+            if self.dataset not in {TW_MACRO_SERIES_DATASET, TW_COMMUNITY_DAILY_DATASET}
+            else "collector_bundle_items"
+        )
+        records = community_theme_rows_to_records(
+            theme_rows,
+            connector_id=self.connector_id,
+            collector_source_id=self.source_id,
+            dataset=raw_dataset,
+            trust_score=self.trust_score,
+            license_scope=self.license_scope,
+            attribution_required=self.attribution_required,
+            trace_id=trace_id,
+        )
+        connector = self.connector()
+        return tuple(validate_external_source_record(r, connector=connector, force=True) for r in records)
+
+    def _plan_governed_features(
+        self,
+        records: Sequence[SourceRecord],
+        *,
+        include_themes: bool = True,
+        blocked_theme_weeks: Collection[str] = (),
+    ) -> "_FeaturePlan":
+        """Derive feature and closed-week theme rows without any durable write."""
         if self.dataset == TW_MACRO_SERIES_DATASET or self.source_type == "macro":
             extra: dict[str, list] = {}
             for provider_id, dataset, field_name, source, period_kind in self.macro_series_map:
@@ -2497,8 +3058,10 @@ class CollectorBundleAdapter:
             return _FeaturePlan(tuple(rows), tuple(rejected), (), known)
         if self.dataset == TW_COMMUNITY_DAILY_DATASET or self.source_type == "social":
             path = self._community_ledger_path()
-            ledger = dict(load_community_ledger(path, persisted_only=_DEFER_ACK.get()))
-            now = _feature_iso(self.clock() if self.clock else datetime.now(timezone.utc))
+            persisted_only = _DEFER_ACK.get()
+            ledger = dict(load_community_ledger(path, persisted_only=persisted_only))
+            now_dt = self.clock() if self.clock else datetime.now(timezone.utc)
+            now = _feature_iso(now_dt)
             # Only bare tickers consult stored price history. Empty pulls still
             # rebuild closed-day ledger revisions, but need no instrument lookup.
             # Normalize exactly like resolve_social_symbol (``raw or ""``) so None,
@@ -2514,19 +3077,109 @@ class CollectorBundleAdapter:
             for entry in fresh:
                 ledger[entry["key"]] = entry
             emitted_path = path.with_name("community_emitted.jsonl")
-            done = self._read_markers(emitted_path, persisted_only=_DEFER_ACK.get())
+            done = self._read_markers(emitted_path, persisted_only=persisted_only)
             rows = community_daily_rows_from_ledger(
                 ledger, {(e["symbol"], e["day"]) for e in entries}, now=_feature_time(now), emitted=done
             )
             known = set(done)
-            return _FeaturePlan(tuple(rows), tuple(rejected_list), tuple(fresh), frozenset(known))
+            theme_rows: tuple[dict[str, Any], ...] = ()
+            fresh_theme: tuple[dict[str, Any], ...] = ()
+            known_theme: frozenset[tuple[str, str]] = frozenset()
+            if include_themes and self.source_type == "social":
+                theme_ledger = dict(load_community_theme_ledger(path, persisted_only=persisted_only, now=now_dt))
+                known_theme = self._read_theme_markers(emitted_path, persisted_only=persisted_only)
+                theme_entries = community_theme_ledger_entries(
+                    records,
+                    seen_at=now,
+                    now=now_dt,
+                    default_platform=self.platform or self.source_id,
+                    default_license_scope=self.license_scope,
+                )
+                fresh_theme_list = list(
+                    {
+                        e["key"]: e
+                        for e in theme_entries
+                        if e["key"] not in theme_ledger
+                        and (
+                            _theme_marker_symbol(str(e.get("tenant_id") or ""), str(e.get("platform") or "")),
+                            str(e.get("week") or ""),
+                        )
+                        not in known_theme
+                    }.values()
+                )
+                for entry in fresh_theme_list:
+                    theme_ledger[entry["key"]] = entry
+                theme_rows = community_theme_rows_from_ledger(
+                    theme_ledger,
+                    now=now_dt,
+                    emitted=known_theme,
+                    blocked_weeks=blocked_theme_weeks,
+                )
+                fresh_theme = tuple(fresh_theme_list)
+            return _FeaturePlan(
+                tuple(rows), tuple(rejected_list), tuple(fresh), frozenset(known),
+                theme_rows=theme_rows, fresh_theme_entries=fresh_theme, known_theme_markers=known_theme,
+            )
         return _FeaturePlan((), (), (), frozenset())
 
+    def _persist_theme_ledger_and_markers(
+        self,
+        ledger_path: Path,
+        fresh_theme_entries: Sequence[Mapping[str, Any]],
+        selected_themes: Sequence[Mapping[str, Any]],
+        *,
+        persisted: bool,
+        now: datetime,
+    ) -> None:
+        if fresh_theme_entries:
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with ledger_path.open("a", encoding="utf-8") as handle:
+                for entry in fresh_theme_entries:
+                    handle.write(json.dumps({**entry, "persisted": persisted}, sort_keys=True, ensure_ascii=False) + "\n")
+        if ledger_path.is_file():
+            # Enforce §6.4 90-day text retention even on empty/no-new-input acknowledgements;
+            # _compact_community_theme_ledger is a no-op (no rewrite) unless expired/duplicate/over-cap.
+            _compact_community_theme_ledger(ledger_path, now=now)
+        if not selected_themes:
+            return
+        emitted_path = ledger_path.with_name("community_emitted.jsonl")
+        known_theme = set(self._read_theme_markers(emitted_path, persisted_only=persisted))
+        new_theme_markers: list[Mapping[str, Any]] = []
+        for row in selected_themes:
+            sym, week, step, chash = (
+                str(row["marker_symbol"]), str(row["week"]), str(row["available_time"]), str(row["content_hash"])
+            )
+            if (sym, week) in known_theme:
+                continue
+            known_theme.add((sym, week))
+            new_theme_markers.append({
+                "kind": COMMUNITY_THEME_KIND,
+                "symbol": sym,
+                "day": week,
+                "step": step,
+                "content_hash": chash,
+                "persisted": persisted,
+            })
+        if new_theme_markers:
+            emitted_path.parent.mkdir(parents=True, exist_ok=True)
+            with emitted_path.open("a", encoding="utf-8") as handle:
+                for marker in new_theme_markers:
+                    handle.write(json.dumps(marker, sort_keys=True) + "\n")
+            _compact_community_theme_emitted(emitted_path)
+
     def _commit_governed_features(
-        self, plan: "_FeaturePlan", *, limit: int | None, trace_id: str = "", persisted: bool = False
+        self,
+        plan: "_FeaturePlan",
+        *,
+        limit: int | None,
+        trace_id: str = "",
+        persisted: bool = False,
+        include_themes: bool = False,
     ) -> tuple[tuple[SourceRecord, ...], tuple[dict[str, str], ...]]:
         """Return up to ``limit`` rows; acknowledge ledger/markers only for what is returned."""
         rows = self._select_feature_rows(plan, limit)
+        theme_limit = None if limit is None else max(limit - len(rows), 0)
+        selected_themes = self._select_theme_rows(plan, theme_limit) if include_themes else ()
         if self.dataset == TW_COMMUNITY_DAILY_DATASET or self.source_type == "social":
             path = self._community_ledger_path()
             if plan.fresh_entries:
@@ -2552,8 +3205,17 @@ class CollectorBundleAdapter:
                 for m in new_markers:
                     handle.write(json.dumps({"symbol": m[0], "day": m[1], "step": m[2],
                                              "persisted": persisted}) + "\n")
-        return feature_rows_to_records(rows, connector_id=self.connector_id,
-                                       trace_id=trace_id, license_scope=self.license_scope), plan.rejected
+        feature_records = feature_rows_to_records(rows, connector_id=self.connector_id,
+                                                  trace_id=trace_id, license_scope=self.license_scope)
+        theme_records: tuple[SourceRecord, ...] = ()
+        if include_themes and self.source_type == "social":
+            now_dt = self.clock() if self.clock else datetime.now(timezone.utc)
+            self._persist_theme_ledger_and_markers(
+                self._community_ledger_path(), plan.fresh_theme_entries, selected_themes,
+                persisted=persisted, now=now_dt,
+            )
+            theme_records = self._theme_rows_to_records(selected_themes, trace_id=trace_id)
+        return (*feature_records, *theme_records), plan.rejected
 
     @staticmethod
     def _select_feature_rows(plan: "_FeaturePlan", limit: int | None) -> tuple:
@@ -2564,6 +3226,13 @@ class CollectorBundleAdapter:
             ranked = sorted(range(len(rows)), key=lambda i: (plan.is_acked(rows[i]), i))[:limit]
             rows = tuple(rows[i] for i in sorted(ranked))
         return tuple(rows)
+
+    @staticmethod
+    def _select_theme_rows(plan: "_FeaturePlan", limit: int | None) -> tuple:
+        rows = tuple(r for r in plan.theme_rows if not plan.is_theme_acked(r))
+        if limit is not None and len(rows) > limit:
+            rows = rows[:limit]
+        return rows
 
     def fetch_bundle(self, *, cursor: str | None = None, trace_id: str = "") -> CollectorPullResult:
         return self.pull(cursor=cursor, trace_id=trace_id)
@@ -2581,33 +3250,422 @@ class CollectorBundleAdapter:
         # Called only by the native delivery acknowledgement, after the
         # scheduler/pipeline's existing persistence checks. Raw caching and
         # legacy eager pulls never create this receipt.
-        path = self._raw_bundle_path(bundle) / "persisted_boundary.json"
+        bundle_dir = self._raw_bundle_path(bundle)
+        if (
+            not bundle_dir.is_dir()
+            and self._is_survivorship_aux_bundle(bundle)
+            and self._find_persisted_identical_bundle(bundle, persisted_only=True) is not None
+        ):
+            return
+        path = bundle_dir / "persisted_boundary.json"
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(self._boundary_ack(bundle), sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
+
+    @staticmethod
+    def _verify_local_raw_file(path: Path, *, expected_sha: str, expected_bytes: int | None) -> bytes | None:
+        try:
+            st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            size = st.st_size
+            if size > MAX_RAW_BYTES or (expected_bytes is not None and size != expected_bytes):
+                return None
+            data = path.read_bytes()
+        except OSError:
+            return None
+        if len(data) != size or _sha256(data) != expected_sha:
+            return None
+        return data
+
+    @staticmethod
+    def _raw_record_trade_date(data: bytes) -> str | None:
+        if not data.lstrip().startswith(b"{"):
+            return None
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(doc, Mapping):
+            return None
+        record = doc.get("record")
+        raw_day = record.get("trade_date") if isinstance(record, Mapping) else doc.get("trade_date")
+        text = str(raw_day or "").strip()
+        if not text:
+            compact = str(doc.get("date") or "").strip()
+            if re.fullmatch(r"\d{8}", compact):
+                text = f"{compact[:4]}-{compact[4:6]}-{compact[6:8]}"
+        return text or None
+
+    def _verify_priority_latest_inherited_raw_files(
+        self,
+        bundle: VerifiedBundle,
+        *,
+        root: Path,
+        missing: Mapping[str, tuple[str, str, int | None]],
+    ) -> bool:
+        bundle_trade_date = _bundle_trade_date(bundle.manifest, bundle.items)
+        date.fromisoformat(bundle.date)
+        raw_base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        if not raw_base.is_dir():
+            return False
+        missing_names = {raw_name for raw_name, _, _ in missing.values()}
+        missing_shas = {sha for _, sha, _ in missing.values()}
+        candidates: list[tuple[str, Path, Mapping[str, Mapping[str, Any]], set[str], bool]] = []
+        for date_entry in os.scandir(raw_base):
+            if not date_entry.is_dir() or not date_entry.name.startswith("date="):
+                continue
+            dir_date = date_entry.name[len("date="):]
+            try:
+                date.fromisoformat(dir_date)
+            except ValueError:
+                continue
+            if dir_date < bundle_trade_date or dir_date > bundle.date:
+                continue
+            for bundle_entry in os.scandir(date_entry.path):
+                if not bundle_entry.is_dir() or not bundle_entry.name.startswith("bundle-"):
+                    continue
+                candidate_dir = Path(bundle_entry.path)
+                if candidate_dir == root:
+                    continue
+                dir_run_id = bundle_entry.name[len("bundle-"):]
+                if dir_run_id.startswith("status-recollect-"):
+                    continue
+                dir_run_day = _run_trade_date(dir_run_id)
+                if dir_run_day is not None and dir_run_day != bundle_trade_date:
+                    continue
+                try:
+                    present_files = {
+                        f.name
+                        for f in os.scandir(candidate_dir)
+                        if not f.name.startswith(".") and f.name not in ("manifest.json", "persisted_boundary.json")
+                    }
+                except OSError:
+                    continue
+                if not present_files or (
+                    not (present_files & missing_names)
+                    and not any(name.partition(".")[0].lower() in missing_shas for name in present_files)
+                ):
+                    continue
+                manifest_path = candidate_dir / "manifest.json"
+                try:
+                    mst = manifest_path.stat()
+                    if not stat.S_ISREG(mst.st_mode) or mst.st_size > MAX_MANIFEST_BYTES:
+                        continue
+                    other_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(other_manifest, dict):
+                    continue
+                if (
+                    str(other_manifest.get("source_id") or "") != self.source_id
+                    or str(other_manifest.get("status") or "") != "complete"
+                    or str(other_manifest.get("schema_version") or "") not in SUPPORTED_BUNDLE_SCHEMA_VERSIONS
+                ):
+                    continue
+                other_run_id = str(other_manifest.get("run_id") or "").strip()
+                if not other_run_id or bundle_entry.name != f"bundle-{other_run_id}":
+                    continue
+                try:
+                    other_finished = _utc(other_manifest.get("finished_at"), "finished_at")
+                    _utc(other_manifest.get("started_at"), "started_at")
+                except SourceEvidenceError:
+                    continue
+                other_cursor = _cursor_key(other_finished, other_run_id)
+                if other_cursor >= bundle.cursor:
+                    continue
+                manifest_day = str(other_manifest.get("trade_date") or "").strip()
+                if manifest_day and manifest_day != bundle_trade_date:
+                    continue
+                other_run_day = _run_trade_date(other_run_id)
+                if other_run_day is not None and other_run_day != bundle_trade_date:
+                    continue
+                other_items_raw = other_manifest.get("items")
+                if not isinstance(other_items_raw, list) or not other_items_raw:
+                    continue
+                other_items: dict[str, Mapping[str, Any]] = {}
+                shas: list[str] = []
+                valid_manifest = True
+                for raw_item in other_items_raw:
+                    if not isinstance(raw_item, Mapping):
+                        valid_manifest = False
+                        break
+                    oid = str(raw_item.get("item_id") or "").strip()
+                    osha = str(raw_item.get("content_sha256") or "").strip().lower()
+                    if not oid or oid in other_items or not re.fullmatch(r"[0-9a-f]{64}", osha):
+                        valid_manifest = False
+                        break
+                    other_items[oid] = raw_item
+                    shas.append(osha)
+                if not valid_manifest:
+                    continue
+                if compute_bundle_sha256(shas) != str(other_manifest.get("bundle_sha256") or "").lower():
+                    continue
+                day_proven_by_header = bool(manifest_day == bundle_trade_date or other_run_day == bundle_trade_date)
+                candidates.append((other_cursor, candidate_dir, other_items, present_files, day_proven_by_header))
+
+        candidates.sort(key=lambda c: c[0], reverse=True)
+        remaining = dict(missing)
+        for _, candidate_dir, other_items, present_files, day_proven_by_header in candidates:
+            if not remaining:
+                break
+            resolved_ids: list[str] = []
+            for item_id, (_, expected_sha, expected_bytes) in remaining.items():
+                other_item = other_items.get(item_id)
+                if other_item is None:
+                    continue
+                if str(other_item.get("content_sha256") or "").strip().lower() != expected_sha:
+                    continue
+                try:
+                    other_bytes = int(other_item["bytes"]) if "bytes" in other_item else None
+                    other_raw_name = PurePosixPath(_safe_raw_path(str(other_item.get("raw_path") or ""))).name
+                except (ValueError, TypeError, SourceEvidenceError):
+                    continue
+                if other_bytes is not None and expected_bytes is not None and other_bytes != expected_bytes:
+                    continue
+                if other_raw_name not in present_files:
+                    continue
+                check_bytes = expected_bytes if expected_bytes is not None else other_bytes
+                data = self._verify_local_raw_file(
+                    candidate_dir / other_raw_name,
+                    expected_sha=expected_sha,
+                    expected_bytes=check_bytes,
+                )
+                if data is None:
+                    return False
+                if not day_proven_by_header:
+                    raw_day = self._raw_record_trade_date(data)
+                    if raw_day is not None and raw_day != bundle_trade_date:
+                        continue
+                resolved_ids.append(item_id)
+            for item_id in resolved_ids:
+                del remaining[item_id]
+        return not remaining
+
+    def _is_survivorship_aux_bundle(self, bundle: VerifiedBundle) -> bool:
+        return self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS or bundle.run_id.startswith("status-recollect-")
+
+    def _keyed_aux_bundle_persisted(self, bundle: VerifiedBundle) -> bool:
+        """Confirm that the keyed store already holds every partition/coverage summary of ``bundle``."""
+        from ..daily_bars_store import (
+            KEYED_DATASETS,
+            KeyedDatasetStore,
+            parse_suspension_endpoint,
+            valid_keyed_survivorship_summary,
+        )
+
+        root = self._raw_root()
+        if self.dataset == TW_TRADING_SUSPENSION_DATASET:
+            store = KeyedDatasetStore(root, KEYED_DATASETS[TW_TRADING_SUSPENSION_DATASET])
+            needed_coverage: dict[str, set[tuple[str, str, str, str]]] = {}
+            needed_dates: set[str] = set()
+            for row in bundle.items:
+                day = str(row.get("trade_date") or row.get("date") or "")[:10]
+                if len(day) == 10:
+                    needed_dates.add(day)
+                venue = str(row.get("venue") or "")
+                endpoint = str(row.get("api_endpoint") or row.get("url") or "")
+                parsed = parse_suspension_endpoint(venue, endpoint)
+                if parsed is not None:
+                    first, last, ep = parsed
+                    needed_coverage.setdefault(last, set()).add((venue, first, last, ep))
+                    needed_dates.add(last)
+            if not needed_dates:
+                return False
+            for day in sorted(needed_dates):
+                manifest = store.read_manifest(day)
+                summary = valid_keyed_survivorship_summary(manifest, base_dir=store.base)
+                if summary is None:
+                    return False
+                required = needed_coverage.get(day)
+                if required:
+                    windows_map = summary.get("windows") or {}
+                    for venue, first, last, ep in required:
+                        if [first, last, ep] not in (windows_map.get(venue) or []):
+                            return False
+            return True
+        if self.dataset == TW_TRADING_HOLIDAYS_DATASET:
+            store = KeyedDatasetStore(root, KEYED_DATASETS[TW_TRADING_HOLIDAYS_DATASET])
+            needed_dates = {
+                str(row.get("trade_date") or row.get("date") or "")[:10]
+                for row in bundle.items
+                if len(str(row.get("trade_date") or row.get("date") or "")[:10]) == 10
+            }
+            if not needed_dates:
+                return False
+            for day in sorted(needed_dates):
+                if valid_keyed_survivorship_summary(store.read_manifest(day), base_dir=store.base) is None:
+                    return False
+            return True
+        if bundle.run_id.startswith("status-recollect-"):
+            store = KeyedDatasetStore(root, KEYED_DATASETS["tw_market_status_capture"])
+            if not bundle.items:
+                return False
+            for row in bundle.items:
+                day = str(row.get("trade_date") or row.get("date") or "")[:10]
+                venue = str(row.get("venue") or "")
+                sha = str(row.get("response_sha256") or "")
+                if len(day) != 10 or not venue or len(sha) != 64:
+                    return False
+                summary = valid_keyed_survivorship_summary(store.read_manifest(day), base_dir=store.base)
+                if summary is None:
+                    return False
+                if not any(
+                    obs.get("trade_date") == day
+                    and obs.get("venue") == venue
+                    and f"response-sha256:{sha}" in str(obs.get("ref") or "")
+                    for obs in summary.get("observations") or ()
+                ):
+                    return False
+            return True
+        return False
+
+    def _find_persisted_identical_bundle(
+        self,
+        bundle: VerifiedBundle,
+        *,
+        persisted_only: bool = False,
+    ) -> Path | None:
+        """Find an already-persisted local bundle with identical content, URLs/endpoints, and keyed coverage."""
+        if not self._is_survivorship_aux_bundle(bundle) or bundle.status != "complete" or not bundle.manifest_items:
+            return None
+        target_sha = str(bundle.manifest.get("bundle_sha256") or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", target_sha):
+            return None
+        raw_base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        if not raw_base.is_dir():
+            return None
+        target_sig = sorted(
+            (
+                str(it.get("item_id") or ""),
+                str(it.get("url") or ""),
+                str(it.get("content_sha256") or "").lower(),
+                int(it.get("http_status") or 0),
+            )
+            for it in bundle.manifest_items.values()
+        )
+        own_dir = self._raw_bundle_path(bundle)
+        candidates: list[tuple[str, str, Path]] = []
+        try:
+            for date_entry in os.scandir(raw_base):
+                if not date_entry.is_dir() or not date_entry.name.startswith("date="):
+                    continue
+                for bundle_entry in os.scandir(date_entry.path):
+                    if not bundle_entry.is_dir() or not bundle_entry.name.startswith("bundle-"):
+                        continue
+                    candidate_dir = Path(bundle_entry.path)
+                    if candidate_dir == own_dir:
+                        continue
+                    candidates.append((date_entry.name, bundle_entry.name, candidate_dir))
+        except OSError:
+            return None
+        candidates.sort(reverse=True)
+        for _date_name, _bundle_name, candidate_dir in candidates:
+            manifest_path = candidate_dir / "manifest.json"
+            try:
+                mst = manifest_path.stat()
+                if not stat.S_ISREG(mst.st_mode) or mst.st_size > MAX_MANIFEST_BYTES:
+                    continue
+                other_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(other_manifest, dict):
+                continue
+            if (
+                str(other_manifest.get("source_id") or "") != self.source_id
+                or str(other_manifest.get("status") or "") != "complete"
+                or str(other_manifest.get("bundle_sha256") or "").lower() != target_sha
+            ):
+                continue
+            other_items = other_manifest.get("items")
+            if not isinstance(other_items, list) or len(other_items) != len(target_sig):
+                continue
+            other_sig = sorted(
+                (
+                    str(it.get("item_id") or ""),
+                    str(it.get("url") or ""),
+                    str(it.get("content_sha256") or "").lower(),
+                    int(it.get("http_status") or 0),
+                )
+                for it in other_items
+                if isinstance(it, Mapping)
+            )
+            if other_sig != target_sig:
+                continue
+            if persisted_only:
+                try:
+                    other_run_id = str(other_manifest.get("run_id") or "")
+                    other_finished = _utc(other_manifest.get("finished_at"), "finished_at")
+                    expected_ack = {
+                        "source_id": self.source_id,
+                        "connector_id": self.connector_id,
+                        "cursor": _cursor_key(other_finished, other_run_id),
+                        "manifest_sha256": _sha256(json.dumps(dict(other_manifest), sort_keys=True).encode()),
+                    }
+                    if json.loads((candidate_dir / "persisted_boundary.json").read_text(encoding="utf-8")) != expected_ack:
+                        continue
+                except (OSError, ValueError, SourceEvidenceError):
+                    continue
+            raw_ok = True
+            for it in other_items:
+                try:
+                    raw_name = PurePosixPath(_safe_raw_path(str(it["raw_path"]))).name
+                except (KeyError, SourceEvidenceError):
+                    raw_ok = False
+                    break
+                expected_sha = str(it.get("content_sha256") or "").lower()
+                expected_bytes = int(it["bytes"]) if "bytes" in it else None
+                if self._verify_local_raw_file(
+                    candidate_dir / raw_name, expected_sha=expected_sha, expected_bytes=expected_bytes,
+                ) is None:
+                    raw_ok = False
+                    break
+            if not raw_ok:
+                continue
+            if self._keyed_aux_bundle_persisted(bundle):
+                return candidate_dir
+        return None
 
     def _has_verified_boundary(self, bundle: VerifiedBundle, *, persisted_only: bool = False) -> bool:
         """A supplied cursor alone cannot prove that this exact bundle was consumed.
 
         Reuse the raw evidence written only after verification. The manifest and
         local raw hashes must still match. Configured ingestion also requires
-        the native persistence acknowledgement. No network raw reads are made.
+        the native persistence acknowledgement. For priority-latest bundles, items
+        whose content was unchanged from an earlier verified bundle of this
+        connector for the same trade date are matched by content_sha256 and size
+        against that earlier bundle's local raw file. No network raw reads are made.
         """
         root = self._raw_bundle_path(bundle)
+        if not root.is_dir() and self._is_survivorship_aux_bundle(bundle):
+            return self._find_persisted_identical_bundle(bundle, persisted_only=persisted_only) is not None
         try:
             if persisted_only and json.loads((root / "persisted_boundary.json").read_text()) != self._boundary_ack(bundle):
                 return False
             if json.loads((root / "manifest.json").read_text(encoding="utf-8")) != bundle.manifest:
                 return False
-            for item in bundle.manifest_items.values():
-                path = root / PurePosixPath(_safe_raw_path(str(item["raw_path"]))).name
-                size = path.stat().st_size
-                if size > MAX_RAW_BYTES or ("bytes" in item and size != int(item["bytes"])):
-                    return False
-                if _sha256(path.read_bytes()) != str(item["content_sha256"]).lower():
-                    return False
-            return True
-        except (OSError, ValueError):
+            allow_earlier = self._priority_latest_enabled()
+            own_names = {entry.name for entry in os.scandir(root)} if allow_earlier else None
+            missing: dict[str, tuple[str, str, int | None]] = {}
+            # Individually rejected non-market items were hash-verified but never stored.
+            rejected_ids = self._nonmarket_rejected_ids(bundle)
+            for item_id, item in bundle.manifest_items.items():
+                if item_id in rejected_ids:
+                    continue
+                raw_name = PurePosixPath(_safe_raw_path(str(item["raw_path"]))).name
+                expected_sha = str(item["content_sha256"]).lower()
+                expected_bytes = int(item["bytes"]) if "bytes" in item else None
+                if own_names is None or raw_name in own_names:
+                    if self._verify_local_raw_file(
+                        root / raw_name, expected_sha=expected_sha, expected_bytes=expected_bytes
+                    ) is None:
+                        return False
+                else:
+                    missing[item_id] = (raw_name, expected_sha, expected_bytes)
+            if not missing:
+                return True
+            return self._verify_priority_latest_inherited_raw_files(bundle, root=root, missing=missing)
+        except (OSError, ValueError, TypeError, KeyError, SourceEvidenceError):
             return False
 
     def _raw_root(self) -> Path:
@@ -2641,6 +3699,188 @@ class CollectorBundleAdapter:
                 tmp = manifest_path.with_name(f".manifest.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(bundle.manifest, sort_keys=True), encoding="utf-8")
                 os.replace(tmp, manifest_path)
+        # Verification/raw caching is not accepted-ingest authority. In
+        # particular, do not publish corporate actions here or from the delivery
+        # acknowledgement: the pipeline publishes the consumer index only after
+        # the authoritative committed source receipt in pipeline.py.
+        if self.dataset == CORPORATE_ACTION_DATASET:
+            protected = {self._raw_bundle_path(bundle).resolve() for bundle, _ in plan}
+            self._prune_corporate_action_raw_bundles(protected)
+
+    @staticmethod
+    def _measure_raw_bundle_dir(bundle_dir: Path) -> tuple[int, int, bool]:
+        """Return (size_bytes, latest_mtime_ns, unreadable) for a raw bundle directory."""
+        size = 0
+        mtime_ns = 0
+        unreadable = False
+
+        def _on_walk_error(_exc: OSError) -> None:
+            nonlocal unreadable
+            unreadable = True
+
+        for dirpath, _dirnames, filenames in os.walk(bundle_dir, onerror=_on_walk_error):
+            parent = Path(dirpath)
+            for name in filenames:
+                path = parent / name
+                try:
+                    st = path.lstat()
+                except OSError:
+                    unreadable = True
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    size += st.st_size
+                    mtime_ns = max(mtime_ns, st.st_mtime_ns)
+        if mtime_ns == 0:
+            try:
+                mtime_ns = bundle_dir.lstat().st_mtime_ns
+            except OSError:
+                unreadable = True
+        return size, mtime_ns, unreadable
+
+    def _scan_corporate_action_raw_bundles(
+        self,
+        base: Path,
+        *,
+        prior_sizes: Mapping[Path, int] | None = None,
+    ) -> tuple[list[tuple[int, int, str, Path, bool]], bool]:
+        bundles: list[tuple[int, int, str, Path, bool]] = []
+        any_unreadable = False
+        try:
+            with os.scandir(base) as it:
+                date_entries = sorted(it, key=lambda entry: entry.name)
+        except FileNotFoundError:
+            return bundles, False
+        except OSError:
+            return bundles, True
+
+        for date_entry in date_entries:
+            if not date_entry.name.startswith("date="):
+                continue
+            try:
+                is_date_dir = date_entry.is_dir(follow_symlinks=True)
+            except OSError:
+                any_unreadable = True
+                continue
+            if not is_date_dir:
+                continue
+            date_dir = Path(date_entry.path)
+            try:
+                with os.scandir(date_dir) as bundle_it:
+                    bundle_entries = sorted(bundle_it, key=lambda entry: entry.name)
+            except OSError:
+                any_unreadable = True
+                continue
+            for bundle_entry in bundle_entries:
+                if not bundle_entry.name.startswith("bundle-"):
+                    continue
+                try:
+                    is_bundle_dir = bundle_entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    any_unreadable = True
+                    continue
+                if not is_bundle_dir:
+                    continue
+                bundle_dir = Path(bundle_entry.path)
+                size, mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
+                if unreadable:
+                    any_unreadable = True
+                    if prior_sizes is not None:
+                        size = max(size, prior_sizes.get(bundle_dir, 0))
+                try:
+                    has_boundary = (bundle_dir / "persisted_boundary.json").is_file()
+                except OSError:
+                    has_boundary = False
+                    any_unreadable = True
+                bundles.append((mtime_ns, size, date_entry.name, bundle_dir, has_boundary))
+        return bundles, any_unreadable
+
+    def _remove_corporate_action_raw_bundle(self, bundle_dir: Path, prior_size: int) -> tuple[bool, int]:
+        """Remove a raw bundle directory and report (fully_removed, actual_remaining_bytes)."""
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        try:
+            bundle_dir.lstat()
+        except FileNotFoundError:
+            return True, 0
+        except OSError:
+            return False, prior_size
+        remaining_size, _mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
+        if unreadable:
+            remaining_size = max(remaining_size, prior_size)
+        return False, remaining_size
+
+    def _prune_corporate_action_raw_bundles(self, protected: set[Path]) -> None:
+        """Bound and clean cached corporate-action raw bundle directories only.
+
+        Keeps every bundle in the active pull plus the newest persisted boundary
+        bundle so verified no-new-data boundary checks remain intact. Only bytes
+        and bundle directories actually removed from disk are counted as reclaimed;
+        failed, partial, or unreadable scans/deletions fail closed if caps remain
+        exceeded or unverifiable.
+        """
+        base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        bundles, initial_unreadable = self._scan_corporate_action_raw_bundles(base)
+        if initial_unreadable:
+            raise SourceEvidenceError(
+                "corporate-action raw bundle cache cap unverifiable: unreadable raw bundle cache directory"
+            )
+        if not bundles:
+            return
+        prior_sizes = {bundle_dir: size for _mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles}
+        protected_resolved = {Path(p).resolve() for p in protected}
+        persisted = [b for b in bundles if b[4]]
+        if persisted:
+            newest_persisted = max(persisted, key=lambda b: (b[2], b[0], b[3].name))
+            protected_resolved.add(newest_persisted[3].resolve())
+        total_bytes = sum(b[1] for b in bundles)
+        total_bundles = len(bundles)
+        touched_dates: set[Path] = set()
+        cutoff_ns = (
+            int((time.time() - CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS * 86400) * 1_000_000_000)
+            if CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS > 0
+            else None
+        )
+        unprotected: list[tuple[int, int, Path]] = []
+        for mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles:
+            if bundle_dir.resolve() in protected_resolved:
+                continue
+            if cutoff_ns is not None and mtime_ns < cutoff_ns:
+                removed, remaining_size = self._remove_corporate_action_raw_bundle(bundle_dir, size)
+                total_bytes = total_bytes - size + remaining_size
+                if removed:
+                    total_bundles -= 1
+                touched_dates.add(bundle_dir.parent)
+            else:
+                unprotected.append((mtime_ns, size, bundle_dir))
+        unprotected.sort(key=lambda b: (b[0], b[2].as_posix()))
+        for _mtime_ns, size, bundle_dir in unprotected:
+            if (total_bytes <= CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                    and total_bundles <= CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+                break
+            removed, remaining_size = self._remove_corporate_action_raw_bundle(bundle_dir, size)
+            total_bytes = total_bytes - size + remaining_size
+            if removed:
+                total_bundles -= 1
+            touched_dates.add(bundle_dir.parent)
+        for date_dir in touched_dates:
+            try:
+                if date_dir.is_dir() and not any(date_dir.iterdir()):
+                    date_dir.rmdir()
+            except OSError:
+                pass
+        retained, any_unreadable = self._scan_corporate_action_raw_bundles(base, prior_sizes=prior_sizes)
+        retained_bytes = sum(b[1] for b in retained)
+        retained_bundles = len(retained)
+        if (retained_bytes > CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                or retained_bundles > CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+            raise SourceEvidenceError(
+                f"corporate-action raw bundle cache cap exceeded: "
+                f"bytes={retained_bytes}/{CORPORATE_ACTION_RAW_CACHE_MAX_BYTES} "
+                f"bundles={retained_bundles}/{CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES}"
+            )
+        if any_unreadable:
+            raise SourceEvidenceError(
+                "corporate-action raw bundle cache cap unverifiable: unreadable retained bundle directory"
+            )
 
 
 @dataclass(frozen=True)
@@ -2649,9 +3889,15 @@ class _FeaturePlan:
     rejected: tuple
     fresh_entries: tuple
     known_markers: frozenset
+    theme_rows: tuple = ()
+    fresh_theme_entries: tuple = ()
+    known_theme_markers: frozenset = frozenset()
 
     def is_acked(self, row: Mapping[str, Any]) -> bool:
         return (row["symbol"], row["event_time"], row["available_time"]) in self.known_markers
+
+    def is_theme_acked(self, row: Mapping[str, Any]) -> bool:
+        return (row["marker_symbol"], row["week"]) in self.known_theme_markers
 
 
 def _slug(value: str) -> str:
@@ -2669,7 +3915,18 @@ TW_COMMUNITY_DAILY_DATASET = "tw_community_daily"
 COMMUNITY_ZSCORE_WINDOW_DAYS = 60  # design §8.5: attention vs 60-day mean
 COMMUNITY_AUTHOR_DOMINANCE_SHARE = 0.5  # one author above this share of a day's posts => down-weighted
 _ENGAGEMENT_KEYS = ("engagement", "likes", "like_count", "comments", "comment_count", "replies", "reply_count", "shares", "share_count", "push_count", "upvotes")
+_THEME_ENGAGEMENT_KEYS = (*_ENGAGEMENT_KEYS, "view_count", "views", "play_count")
 COMMUNITY_ZSCORE_MIN_HISTORY_DAYS = 5
+COMMUNITY_THEME_KIND = "community_theme"
+COMMUNITY_THEME_LEDGER_KIND = "theme_post"
+COMMUNITY_THEME_MAX_POSTS = 8  # design §8.5: bounded weekly top posts per platform
+COMMUNITY_THEME_MAX_POSTS_PER_AUTHOR = 2  # prevent one hashed author from dominating a weekly digest
+COMMUNITY_THEME_TITLE_MAX_CHARS = 120
+COMMUNITY_THEME_EXCERPT_MAX_CHARS = 280
+COMMUNITY_THEME_MAX_BODY_CHARS = 4000
+COMMUNITY_THEME_RETENTION_DAYS = 90  # design §6.4: raw post text kept for 90 days
+COMMUNITY_THEME_MAX_LEDGER_POSTS = 2000  # per-connector cap on retained theme_post entries in community_ledger.jsonl
+COMMUNITY_THEME_MAX_EMITTED_MARKERS = 520  # per-connector cap on weekly theme markers in community_emitted.jsonl
 _TAIPEI_TZ = timezone(timedelta(hours=8))
 # Event time of a market row without a stated publish time: the day's published close (UTC).
 _MARKET_EVENT_CLOSE_UTC: dict[str, tuple[int, int]] = {"tw_institutional_flow": (8, 30)}
@@ -2978,6 +4235,8 @@ def load_community_ledger(path: Path, *, persisted_only: bool = False) -> dict[s
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip():
             entry = json.loads(line)
+            if entry.get("kind") == COMMUNITY_THEME_LEDGER_KIND:
+                continue
             if persisted_only and entry.get("persisted") is not True:
                 continue
             ledger.setdefault(str(entry["key"]), entry)  # first sight wins: replays never rewrite history
@@ -3161,6 +4420,570 @@ def feature_rows_to_records(
                     "license_scope": license_scope,
                     "schema_hash": f"{dataset}.v1",
                 },
+                trace_id=trace_id,
+            )
+        )
+    return tuple(out)
+
+
+# -- weekly community theme digests (SD §8.2 / §8.5, DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204) --
+
+
+def _collapse_excerpt(text: Any, max_chars: int) -> str:
+    flat = " ".join(str(text or "").split())
+    return flat[:max_chars].strip()
+
+
+def _theme_marker_symbol(tenant_id: str, platform: str) -> str:
+    tenant = str(tenant_id or "").strip()
+    plat = str(platform or "").strip().lower()
+    return f"__theme__:{tenant}:{plat}" if tenant else f"__theme__:{plat}"
+
+
+def _theme_week_bounds(week_id: str) -> tuple[date, date, datetime]:
+    year_str, _, week_str = str(week_id).partition("-W")
+    week_start = date.fromisocalendar(int(year_str), int(week_str), 1)
+    week_end = week_start + timedelta(days=6)
+    week_close = datetime.combine(week_end + timedelta(days=1), datetime.min.time(), tzinfo=_TAIPEI_TZ).astimezone(timezone.utc)
+    return week_start, week_end, week_close
+
+
+def _is_within_theme_retention(entry: Mapping[str, Any], now: datetime) -> bool:
+    cutoff = (now.astimezone(_TAIPEI_TZ) - timedelta(days=COMMUNITY_THEME_RETENTION_DAYS)).date()
+    try:
+        entry_day = date.fromisoformat(str(entry["day"]))
+    except (KeyError, ValueError, TypeError):
+        return False
+    return entry_day >= cutoff
+
+
+def load_community_theme_ledger(
+    path: Path,
+    *,
+    persisted_only: bool = False,
+    now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load bounded, retention-checked ``theme_post`` entries from ``community_ledger.jsonl``."""
+    ledger: dict[str, dict[str, Any]] = {}
+    if not path.is_file():
+        return ledger
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        if entry.get("kind") != COMMUNITY_THEME_LEDGER_KIND:
+            continue
+        if persisted_only and entry.get("persisted") is not True:
+            continue
+        if now is not None and not _is_within_theme_retention(entry, now):
+            continue
+        ledger.setdefault(str(entry["key"]), entry)  # first sight wins
+    return ledger
+
+
+def _compact_community_theme_ledger(path: Path, *, now: datetime) -> None:
+    """Enforce §6.4 90-day text retention and per-connector cap on ``theme_post`` lines only."""
+    try:
+        raw_lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except OSError:
+        return
+    daily_lines: list[str] = []
+    theme_by_key: dict[str, dict[str, Any]] = {}
+    theme_line_count = 0
+    expired_or_dup = False
+    for line in raw_lines:
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            daily_lines.append(line)
+            continue
+        if doc.get("kind") != COMMUNITY_THEME_LEDGER_KIND:
+            daily_lines.append(line)
+            continue
+        theme_line_count += 1
+        if not _is_within_theme_retention(doc, now):
+            expired_or_dup = True
+            continue
+        key = str(doc.get("key") or "")
+        existing = theme_by_key.get(key)
+        if existing is None:
+            theme_by_key[key] = doc
+        else:
+            expired_or_dup = True
+            if doc.get("persisted") is True and existing.get("persisted") is not True:
+                theme_by_key[key] = {**existing, "persisted": True}
+    if not expired_or_dup and theme_line_count <= COMMUNITY_THEME_MAX_LEDGER_POSTS:
+        return
+    retained_theme = list(theme_by_key.values())
+    if len(retained_theme) > COMMUNITY_THEME_MAX_LEDGER_POSTS:
+        retained_theme.sort(
+            key=lambda e: (str(e.get("day") or ""), str(e.get("event_time") or ""), str(e.get("key") or "")),
+            reverse=True,
+        )
+        retained_theme = retained_theme[:COMMUNITY_THEME_MAX_LEDGER_POSTS]
+        retained_theme.sort(
+            key=lambda e: (str(e.get("day") or ""), str(e.get("event_time") or ""), str(e.get("key") or ""))
+        )
+    out_lines = [*daily_lines, *(json.dumps(e, sort_keys=True, ensure_ascii=False) for e in retained_theme)]
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _compact_community_theme_emitted(path: Path) -> None:
+    """Bound ``community_theme`` marker lines in ``community_emitted.jsonl`` while preserving daily markers."""
+    try:
+        raw_lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except OSError:
+        return
+    daily_lines: list[str] = []
+    theme_markers: list[dict[str, Any]] = []
+    for line in raw_lines:
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            daily_lines.append(line)
+            continue
+        if doc.get("kind") != COMMUNITY_THEME_KIND:
+            daily_lines.append(line)
+        else:
+            theme_markers.append(doc)
+    dedup: dict[tuple[str, str], dict[str, Any]] = {}
+    has_dup = False
+    for doc in theme_markers:
+        key = (str(doc.get("symbol") or ""), str(doc.get("day") or ""))
+        prev = dedup.get(key)
+        if prev is None:
+            dedup[key] = doc
+        else:
+            has_dup = True
+            if doc.get("persisted") is True and prev.get("persisted") is not True:
+                dedup[key] = doc
+    if not has_dup and len(theme_markers) <= COMMUNITY_THEME_MAX_EMITTED_MARKERS:
+        return
+    retained = sorted(dedup.values(), key=lambda d: (str(d.get("day") or ""), str(d.get("step") or ""), str(d.get("symbol") or "")))
+    retained = retained[-COMMUNITY_THEME_MAX_EMITTED_MARKERS:]
+    out_lines = [*daily_lines, *(json.dumps(m, sort_keys=True) for m in retained)]
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def community_theme_ledger_entries(
+    records: Sequence[SourceRecord],
+    *,
+    seen_at: str,
+    now: datetime | None = None,
+    default_platform: str | None = None,
+    default_license_scope: str = "collector_public_web",
+) -> list[dict[str, Any]]:
+    """Build bounded, §6.4-compliant ``theme_post`` ledger entries from verified social records.
+
+    Only complete, finance-relevant, redaction-clean social posts with hashed authors enter the
+    weekly theme pool. Partial/paused bundles, raw PII/credentials, already-derived theme digests,
+    and posts past the 90-day text retention boundary are excluded.
+    """
+    from ..l2_relevance import assess_relevance
+    from ..semantic_extraction import explain_redaction_matches
+
+    entries: list[dict[str, Any]] = []
+    now_dt = now or _feature_time(seen_at)
+    for record in records:
+        if record.source_type.value != "social":
+            continue
+        meta = record.metadata
+        record_kind = str(meta.get("record_kind") or meta.get("kind") or meta.get("origin") or "").strip().lower()
+        if record_kind in {"theme_digest", COMMUNITY_THEME_KIND}:
+            continue
+        collector_meta = meta.get("collector") if isinstance(meta.get("collector"), Mapping) else {}
+        bundle_status = str(collector_meta.get("bundle_status") or "").strip().lower()
+        if bundle_status and bundle_status != "complete":
+            continue
+        try:
+            event = _feature_time(meta.get("event_time"))
+            available = _feature_time(meta.get("available_time"))
+        except (ValueError, SourceEvidenceError):
+            continue
+        if available < event:
+            continue
+        raw_author = str(
+            meta.get("author_id_hash") or meta.get("author_hash") or meta.get("author_id") or meta.get("author") or ""
+        ).strip()
+        if not raw_author:
+            continue
+        author = (
+            raw_author.lower()
+            if len(raw_author) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw_author)
+            else hashlib.sha256(raw_author.encode("utf-8")).hexdigest()
+        )
+        raw_body = str(meta.get("body") or meta.get("text") or "").strip()
+        raw_title = str(record.title or "").strip()
+        if not raw_body and not raw_title:
+            continue
+        relevance = assess_relevance("social", raw_title, {"body": raw_body}, listed_codes=None)
+        if not relevance.relevant:
+            continue
+        title = _collapse_excerpt(raw_title or raw_body, COMMUNITY_THEME_TITLE_MAX_CHARS)
+        excerpt = _collapse_excerpt(raw_body or raw_title, COMMUNITY_THEME_EXCERPT_MAX_CHARS)
+        if not excerpt:
+            continue
+        combined_for_redaction = f"{title}\n{excerpt}"
+        if explain_redaction_matches(combined_for_redaction, public_external_text=True):
+            continue
+        day_date = event.astimezone(_TAIPEI_TZ).date()
+        iso_year, iso_week, _ = day_date.isocalendar()
+        week_id = f"{iso_year:04d}-W{iso_week:02d}"
+        platform = str(meta.get("platform") or default_platform or record.connector_id).strip().lower()
+        if not platform:
+            continue
+        tenant_id = str(meta.get("tenant_id") or "").strip()
+        post_key = str(meta.get("post_id") or record.source_id).strip()
+        metrics = meta.get("metrics") if isinstance(meta.get("metrics"), Mapping) else {}
+        raw_stance = metrics.get("sentiment_tag") or metrics.get("sentiment") or metrics.get("stance") or meta.get("sentiment") or ""
+        if isinstance(raw_stance, Mapping):
+            raw_stance = raw_stance.get("label") or ""
+        stance = str(raw_stance).strip().lower()
+        stance = "bull" if stance in _BULLISH_LABELS else "bear" if stance in _BEARISH_LABELS else ""
+        engagement = 0.0
+        for k in _THEME_ENGAGEMENT_KEYS:
+            try:
+                v = float(metrics.get(k) if k in metrics else meta.get(k) or 0)
+            except (TypeError, ValueError):
+                v = 0.0
+            if v > 0 and v == v and v != float("inf"):
+                engagement += v
+        raw_symbols = [
+            str(sym).strip().upper()
+            for sym in _social_record_symbols(record)
+            if str(sym or "").strip()
+        ]
+        symbols = sorted(set(raw_symbols))[:10]
+        terms_ref = str(meta.get("platform_policy_ref") or meta.get("terms_ref") or f"collector-terms://{platform}").strip()
+        entry: dict[str, Any] = {
+            "kind": COMMUNITY_THEME_LEDGER_KIND,
+            "key": f"{COMMUNITY_THEME_LEDGER_KIND}|{tenant_id}|{platform}|{post_key}",
+            "tenant_id": tenant_id,
+            "platform": platform,
+            "post_id": post_key,
+            "source_id": record.source_id,
+            "day": day_date.isoformat(),
+            "week": week_id,
+            "event_time": _iso(event),
+            "available": _feature_iso(available),
+            "first_seen": seen_at,
+            "author": author,
+            "engagement": engagement,
+            "stance": stance,
+            "symbols": symbols,
+            "matched_terms": list(relevance.matched[:5]),
+            "title": title,
+            "excerpt": excerpt,
+            "content_hash": str(meta.get("content_hash") or ""),
+            "raw_uri": str(meta.get("raw_uri") or ""),
+            "url": str(record.content_ref or ""),
+            "terms_ref": terms_ref,
+            "robots_decision": str(meta.get("robots_decision") or ""),
+            "license_scope": str(meta.get("license_scope") or default_license_scope),
+            "attribution_text": str(meta.get("attribution_text") or ""),
+        }
+        if not _is_within_theme_retention(entry, now_dt):
+            continue
+        entries.append(entry)
+    return entries
+
+
+def community_theme_rows_from_ledger(
+    ledger: Mapping[str, Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+    emitted: Collection[tuple[str, ...]] | None = None,
+    blocked_weeks: Collection[str] = (),
+) -> tuple[dict[str, Any], ...]:
+    """Derive closed-week bounded extractive theme digest rows per ``(tenant_id, platform, week)``.
+
+    Enforces closed-week availability (Asia/Taipei Monday..Sunday; ``available_time >= week_close``
+    and ``available_time >= max(_known_at(post))``), strictly once-per-closed-week emission per
+    ``(marker_symbol, week)`` (late arrivals for an already-emitted closed ISO week do not
+    re-emit a second digest or marker), author-dominance down-weighting and per-author cap,
+    bounded post/body size, platform/tenant isolation, and §6.4 90-day text retention.
+    """
+    grouped: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
+    for entry in ledger.values():
+        if entry.get("kind") != COMMUNITY_THEME_LEDGER_KIND:
+            continue
+        tenant_id = str(entry.get("tenant_id") or "").strip()
+        platform = str(entry.get("platform") or "").strip().lower()
+        week_id = str(entry.get("week") or "").strip()
+        if not (platform and week_id):
+            continue
+        grouped.setdefault((tenant_id, platform, week_id), []).append(entry)
+
+    done: set[tuple[str, str]] = set()
+    for item in (emitted or ()):
+        tup = tuple(item)
+        if len(tup) >= 2:
+            done.add((str(tup[0]), str(tup[1])))
+    blocked = set(blocked_weeks)
+    rows: list[dict[str, Any]] = []
+    for tenant_id, platform, week_id in sorted(grouped):
+        if week_id in blocked:
+            continue
+        marker_symbol = _theme_marker_symbol(tenant_id, platform)
+        if (marker_symbol, week_id) in done:
+            continue
+        try:
+            week_start, week_end, week_close = _theme_week_bounds(week_id)
+        except ValueError:
+            continue
+        if now is not None and week_close > now:
+            continue
+        visible = [
+            e for e in grouped[(tenant_id, platform, week_id)]
+            if (now is None or _known_at(e) <= now) and (now is None or _is_within_theme_retention(e, now))
+        ]
+        if not visible:
+            continue
+        step = max(max(_known_at(e) for e in visible), week_close)
+        if now is not None and step > now:
+            continue
+        available_iso = _feature_iso(step)
+
+        weights = _community_post_weights(visible)
+        dominance_downweighted = any(w < 1.0 for w in weights)
+        scored = [
+            (
+                w * (1.0 + max(float(e.get("engagement") or 0.0), 0.0)),
+                max(float(e.get("engagement") or 0.0), 0.0),
+                str(e.get("event_time") or ""),
+                str(e.get("post_id") or ""),
+                w,
+                e,
+            )
+            for e, w in zip(visible, weights)
+        ]
+        scored.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+        selected: list[tuple[Mapping[str, Any], float]] = []
+        per_author: dict[str, int] = {}
+        for _, _, _, _, weight, entry in scored:
+            author = str(entry.get("author") or "")
+            if author and per_author.get(author, 0) >= COMMUNITY_THEME_MAX_POSTS_PER_AUTHOR:
+                continue
+            selected.append((entry, weight))
+            if author:
+                per_author[author] = per_author.get(author, 0) + 1
+            if len(selected) >= COMMUNITY_THEME_MAX_POSTS:
+                break
+        if not selected:
+            continue
+
+        symbol_counts: dict[str, int] = {}
+        bull_count = 0
+        bear_count = 0
+        for e in visible:
+            for sym in e.get("symbols") or ():
+                symbol_counts[str(sym)] = symbol_counts.get(str(sym), 0) + 1
+            if e.get("stance") == "bull":
+                bull_count += 1
+            elif e.get("stance") == "bear":
+                bear_count += 1
+        top_symbols = sorted(symbol_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        unique_authors = sorted({str(e["author"]) for e in visible if e.get("author")})
+        aggregate_author_hash = "aggregate:" + hashlib.sha256("\n".join(unique_authors).encode("utf-8")).hexdigest()
+
+        header_lines = [
+            (
+                f"Weekly community theme digest | platform={platform} | week={week_id} "
+                f"({week_start.isoformat()}..{week_end.isoformat()} Asia/Taipei) | "
+                f"selected={len(selected)}/{len(visible)} | unique_authors={len(unique_authors)} | "
+                f"author_dominance_downweighted={'true' if dominance_downweighted else 'false'}"
+            ),
+            (
+                "Summary signals: "
+                + (
+                    "symbols=" + ", ".join(f"{sym}({cnt})" for sym, cnt in top_symbols)
+                    if top_symbols
+                    else "symbols=none"
+                )
+                + f" | stance: bull={bull_count}, bear={bear_count}"
+            ),
+        ]
+        body_lines = list(header_lines)
+        included: list[tuple[Mapping[str, Any], float]] = []
+        current_len = sum(len(line) + 1 for line in body_lines)
+        for idx, (entry, weight) in enumerate(selected, start=1):
+            post_title = str(entry.get("title") or "")
+            post_excerpt = str(entry.get("excerpt") or "")
+            text_part = post_excerpt if (not post_title or post_title in post_excerpt) else f"{post_title} — {post_excerpt}"
+            line = (
+                f"[{idx}] post_id={entry['post_id']} | date={entry['day']} | "
+                f"engagement={int(round(float(entry.get('engagement') or 0.0)))} | {text_part}"
+            )
+            if current_len + len(line) + 1 > COMMUNITY_THEME_MAX_BODY_CHARS:
+                if not included:
+                    remaining_chars = max(COMMUNITY_THEME_MAX_BODY_CHARS - current_len - 1, 64)
+                    line = line[:remaining_chars].rstrip()
+                else:
+                    break
+            body_lines.append(line)
+            current_len += len(line) + 1
+            included.append((entry, weight))
+
+        body = "\n".join(body_lines)[:COMMUNITY_THEME_MAX_BODY_CHARS]
+        content_hash = f"sha256:{hashlib.sha256(body.encode('utf-8')).hexdigest()}"
+
+        lead_title = str(included[0][0].get("title") or included[0][0].get("excerpt") or "")[:80]
+        title = f"Weekly community theme digest ({platform} {week_id}): {lead_title}"
+        event_dt = max(_feature_time(e["event_time"]) for e, _ in included)
+        if event_dt > week_close:
+            event_dt = week_close
+        ingest_iso = max(str(e["first_seen"]) for e in visible)
+        terms_refs = sorted({str(e.get("terms_ref") or "").strip() for e, _ in included if str(e.get("terms_ref") or "").strip()})
+        robots_decisions = sorted({str(e.get("robots_decision") or "").strip() for e, _ in included if str(e.get("robots_decision") or "").strip()})
+        license_scopes = sorted({str(e.get("license_scope") or "").strip() for e, _ in included if str(e.get("license_scope") or "").strip()})
+        attributions = sorted({str(e.get("attribution_text") or "").strip() for e, _ in included if str(e.get("attribution_text") or "").strip()})
+        topics: list[str] = []
+        for e, _ in included:
+            for term in e.get("matched_terms") or ():
+                t = str(term).strip()
+                if t and t not in topics:
+                    topics.append(t)
+        rows.append(
+            {
+                "kind": COMMUNITY_THEME_KIND,
+                "tenant_id": tenant_id,
+                "platform": platform,
+                "week": week_id,
+                "week_start": week_start.isoformat(),
+                "week_end": week_end.isoformat(),
+                "week_close_utc": _iso(week_close),
+                "marker_symbol": marker_symbol,
+                "title": title,
+                "body": body,
+                "content_hash": content_hash,
+                "event_time": _iso(event_dt),
+                "available_time": available_iso,
+                "ingest_time": ingest_iso,
+                "author_id_hash": aggregate_author_hash,
+                "terms_ref": "; ".join(terms_refs) if terms_refs else f"collector-terms://{platform}",
+                "robots_decision": "; ".join(robots_decisions) if robots_decisions else "allowed",
+                "license_scope": license_scopes[0] if len(license_scopes) == 1 else (license_scopes[0] if license_scopes else "collector_public_web"),
+                "attribution_text": "; ".join(attributions),
+                "topics": topics[:12],
+                "candidate_post_count": len(visible),
+                "selected_post_count": len(included),
+                "unique_authors": len(unique_authors),
+                "author_dominance_downweighted": dominance_downweighted,
+                "top_symbols": [[sym, cnt] for sym, cnt in top_symbols],
+                "stance_counts": {"bull": bull_count, "bear": bear_count},
+                "source_records": [
+                    {
+                        "source_id": str(e["source_id"]),
+                        "post_id": str(e["post_id"]),
+                        "content_hash": str(e.get("content_hash") or ""),
+                        "raw_uri": str(e.get("raw_uri") or ""),
+                        "url": str(e.get("url") or ""),
+                        "event_time": str(e["event_time"]),
+                        "available_time": str(e["available"]),
+                        "author_id_hash": str(e["author"]),
+                        "engagement": float(e.get("engagement") or 0.0),
+                        "weight": round(float(w), 6),
+                    }
+                    for e, w in included
+                ],
+            }
+        )
+    return tuple(rows)
+
+
+def community_theme_rows_to_records(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    connector_id: str,
+    collector_source_id: str,
+    dataset: str = "collector_social_posts",
+    trust_score: float = 0.3,
+    license_scope: str = "collector_public_web",
+    attribution_required: bool = False,
+    trace_id: str = "",
+) -> tuple[SourceRecord, ...]:
+    """Convert closed-week community theme rows into governed ``SourceRecord`` handoffs for L2."""
+    out: list[SourceRecord] = []
+    for row in rows:
+        platform = str(row["platform"])
+        week_id = str(row["week"])
+        tenant_id = str(row.get("tenant_id") or "").strip()
+        content_hash = str(row["content_hash"])
+        digest_hex = content_hash.removeprefix("sha256:")
+        effective_license = str(row.get("license_scope") or license_scope)
+        attribution = str(row.get("attribution_text") or "").strip()
+        tenant_prefix = f"{tenant_id}:" if tenant_id else ""
+        source_id = f"collector-theme:{tenant_prefix}{collector_source_id}:{platform}:{week_id}"
+        content_ref = f"collector-theme://{collector_source_id}/{platform}/{week_id}/{digest_hex[:16]}"
+        metadata: dict[str, Any] = {
+            "record_kind": COMMUNITY_THEME_KIND,
+            "kind": "theme_digest",
+            "origin": COMMUNITY_THEME_KIND,
+            "dataset": dataset,
+            "date": str(row["week_end"]),
+            "platform": platform,
+            "post_id": f"theme:{platform}:{week_id}",
+            "author_id_hash": str(row["author_id_hash"]),
+            "platform_policy_ref": str(row["terms_ref"]),
+            "terms_ref": str(row["terms_ref"]),
+            "robots_decision": str(row.get("robots_decision") or "allowed"),
+            "trust_score": float(trust_score),
+            "license_scope": effective_license,
+            "entitlement_tags": ["social-research"],
+            "access_scope": ["research"],
+            "allowed_use": ["research", "search_index", "experiment"],
+            "direct_execution_allowed": False,
+            "redistribution_allowed": False,
+            "attribution_required": bool(attribution) or attribution_required,
+            "license_policy": {
+                "license_scope": effective_license,
+                "attribution_required": bool(attribution) or attribution_required,
+                "redistribution_allowed": False,
+                "policy_ref": f"collector-terms://{collector_source_id}",
+            },
+            "event_time": str(row["event_time"]),
+            "available_time": str(row["available_time"]),
+            "ingest_time": str(row["ingest_time"]),
+            "body": str(row["body"]),
+            "content_hash": content_hash,
+            "schema_hash": "community_theme_digest.v1",
+            "topics": list(row.get("topics") or ()),
+            "source_records": list(row["source_records"]),
+            "community_theme": {
+                "schema_version": "community_theme_digest.v1",
+                "platform": platform,
+                "collector_source_id": collector_source_id,
+                "iso_week": week_id,
+                "week_start": str(row["week_start"]),
+                "week_end": str(row["week_end"]),
+                "week_close_utc": str(row["week_close_utc"]),
+                "timezone": "Asia/Taipei",
+                "candidate_post_count": int(row["candidate_post_count"]),
+                "selected_post_count": int(row["selected_post_count"]),
+                "unique_authors": int(row["unique_authors"]),
+                "author_dominance_downweighted": bool(row["author_dominance_downweighted"]),
+                "top_symbols": list(row["top_symbols"]),
+                "stance_counts": dict(row["stance_counts"]),
+                "retention_days": COMMUNITY_THEME_RETENTION_DAYS,
+            },
+            "trace_id": trace_id,
+        }
+        if attribution:
+            metadata["attribution_text"] = attribution
+        if tenant_id:
+            metadata["tenant_id"] = tenant_id
+        out.append(
+            SourceRecord(
+                source_id=source_id,
+                connector_id=connector_id,
+                source_type="social",
+                title=str(row["title"]),
+                content_ref=content_ref,
+                metadata=metadata,
                 trace_id=trace_id,
             )
         )

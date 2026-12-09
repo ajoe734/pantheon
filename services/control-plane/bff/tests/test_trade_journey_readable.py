@@ -220,7 +220,12 @@ def test_attention_filters_never_include_no_order_or_completed():
 def test_probe_exclusion_is_in_sql_and_total_counts_the_filtered_result():
     calls = sql_for(exclude_persona_ids=[PROBE_PERSONA])
     count = next((sql, params) for sql, params in calls if "COUNT(*)" in sql)
-    assert "NOT COALESCE" in count[0] and [PROBE_PERSONA] in count[1]
+    # The page keeps the exclusion in SQL; the total subtracts the rows whose summary
+    # contains the probe persona (array and scalar shapes) served by the GIN index.
+    assert "NOT COALESCE" in calls[0][0] and [PROBE_PERSONA] in calls[0][1]
+    assert "NOT COALESCE" not in count[0] and "@>" in count[0]
+    assert json.dumps({"persona_id": [PROBE_PERSONA]}) in count[1]
+    assert json.dumps({"persona_id": PROBE_PERSONA}) in count[1]
 
 
 def test_detail_reports_upstream_lineage_unlinked_without_attention():
