@@ -12,18 +12,6 @@
    "reason": "asserts a computed wait-deadline timestamp is not later than now plus the configured maximum; it compares a stored timestamp, not a measured duration"
   },
   {
-   "path": "services/control-plane/cron/test_exact_run_wait.py",
-   "function": "TestExactRunCorrelation.test_hung_dispatch_process_is_killed_without_resubmission",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/control-plane/persona/tests/test_pool_artifact_lister_real_registry.py",
-   "function": "test_registry_calls_do_not_depend_on_catalogue_size",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
    "path": "services/execution/lean_runtime/test_signal_isolation.py",
    "function": "TestRedisPendingSignalStoreClaimVisibility.test_redis7_enqueue_claim_requeue_recovery_retains_enqueue_observation_and_correlation",
    "count": 2,
@@ -56,12 +44,6 @@
   {
    "path": "services/research/tests/test_retrain_executor_real_auth.py",
    "function": "_settle",
-   "count": 1,
-   "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
-  },
-  {
-   "path": "services/research/tests/test_template_demand_search.py",
-   "function": "test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial",
    "count": 1,
    "sweep_task": "TEST-WALL-CLOCK-SWEEP-SERVICES-20261209"
   }
