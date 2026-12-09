@@ -778,19 +778,28 @@ def test_case_file_research_facts_available_with_issued_reader_and_403_with_view
 
 
 def test_search_gateway_timeout_is_bounded_named_and_does_not_fail_other_sources(tmp_path, monkeypatch):
-    import time
-
+    # The search call must carry the search budget (1s), not the 15s owner default, and a
+    # timeout at that budget must be named without failing the other sources. The socket
+    # layer is replaced by one that records the timeout it was given and times out.
     monkeypatch.setenv(cf.SEARCH_TIMEOUT_ENV, "1")
-    double = _OwnersDouble(search_delay=3.0)
-    try:
-        owners = cf.Owners(*(cf.OwnerEndpoint("http://x") for _ in range(5)), cf.OwnerEndpoint(double.url))
-        started = time.monotonic()
-        with mock.patch.object(cf, "http_json", _offline_http(cf.http_json, research=False)):
-            out = cf.compose_case_file(subject(), OP, owners)
-        elapsed = time.monotonic() - started
-    finally:
-        double.close()
-    assert elapsed < 2.8, elapsed  # bounded by the search budget, not the 15s owner default
+    search_timeouts: list = []
+
+    def timing_out_urlopen(request, timeout=None):
+        search_timeouts.append(timeout)
+        raise TimeoutError("timed out")
+
+    other = fake()
+    real_http_json = cf.http_json
+
+    def call(endpoint, path, **kw):
+        if path.startswith("/api/search"):
+            return real_http_json(endpoint, path, **kw)
+        return other(endpoint, path, **kw)
+
+    owners = cf.Owners(*(cf.OwnerEndpoint("http://x") for _ in range(6)))
+    with mock.patch.object(cf, "http_json", call), mock.patch.object(cf.urllib.request, "urlopen", timing_out_urlopen):
+        out = cf.compose_case_file(subject(), OP, owners)
+    assert search_timeouts and set(search_timeouts) == {1.0}, search_timeouts  # search budget, not 15s default
     evidence = out["groups"]["evidence"]
     assert evidence["status"] == "unavailable"
     assert evidence["unavailable"] == [{"owner": "search_gateway", "reason": "owner_timeout:1s"}]
