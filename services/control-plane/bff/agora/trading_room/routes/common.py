@@ -5,6 +5,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import re
 import uuid
 from collections import deque
 from dataclasses import dataclass
@@ -16,10 +17,13 @@ from pydantic import BaseModel, Field
 
 from ...widget_registry import (
     DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS,
+    RUNTIME_ADAPTER_REGISTRY_VERSION as _RUNTIME_ADAPTER_REGISTRY_VERSION,
     _FORBIDDEN_INTERACTIONS,
     _SENSITIVITY_RANK,
     _validate_widget_spec as _validate_registry_widget_spec,
     load_registry,
+    plugin_pin_errors as _plugin_pin_errors,
+    validate_chart_spec_v2 as _validate_chart_spec_v2,
     validate_widget_spec_any,
 )
 from integrations.openclaw.skills.agora.trading_room_workspace import (
@@ -411,7 +415,21 @@ _VIEW_ALLOWED_FIELDS = frozenset({
     "widgets",
 })
 
-_WIDGET_ALLOWED_FIELDS = frozenset({
+# WidgetSpec 2.2 pin / runtime-adapter fields, in every spelling clients send.
+_WIDGET_RUNTIME_FIELD_ALIASES: Dict[str, tuple] = {
+    "spec_version": ("spec_version", "specVersion"),
+    "registry_version": ("registry_version", "registryVersion"),
+    "registry_checksum": ("registry_checksum", "registryChecksum"),
+    "dependency_pins": ("dependency_pins", "dependencyPins", "runtimePins", "runtime_pins"),
+    "render_mode": ("render_mode", "renderMode"),
+    "renderer_adapter": ("renderer_adapter", "rendererAdapter"),
+    "plugin": ("plugin",),
+}
+_WIDGET_RUNTIME_FIELDS = frozenset(a for aliases in _WIDGET_RUNTIME_FIELD_ALIASES.values() for a in aliases)
+_VEGA_PIN_KEYS = ("vega_lite", "vega", "vega_interpreter")
+_EXACT_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$")
+
+_WIDGET_ALLOWED_FIELDS = _WIDGET_RUNTIME_FIELDS | frozenset({
     "id",
     "widgetType",
     "title",
@@ -907,10 +925,136 @@ def _list_ready_strategy_projections(
     return projections
 
 
+def _widget_runtime_value(widget: Dict[str, Any], name: str) -> Any:
+    for alias in _WIDGET_RUNTIME_FIELD_ALIASES[name]:
+        if widget.get(alias) is not None:
+            return widget[alias]
+    return None
+
+
+def _widget_dependency_pins(widget: Dict[str, Any]) -> Dict[str, Any]:
+    pins = _widget_runtime_value(widget, "dependency_pins")
+    return pins if isinstance(pins, dict) else {}
+
+
+def _widget_declared_registry_values(widget: Dict[str, Any], field: str) -> List[Any]:
+    """Every distinct registry ``version`` / ``checksum`` the widget declares."""
+    declared = [widget.get(a) for a in _WIDGET_RUNTIME_FIELD_ALIASES[f"registry_{field}"]]
+    registry_pin = _widget_dependency_pins(widget).get("registry")
+    if isinstance(registry_pin, dict):
+        declared.append(registry_pin.get(field))
+    values: List[Any] = []
+    for value in declared:
+        if value is not None and value not in values:
+            values.append(value)
+    return values
+
+
+def _widget_renderer_adapter(widget: Dict[str, Any]) -> Any:
+    chart = widget.get("chartSpec")
+    return _widget_runtime_value(widget, "renderer_adapter") or (
+        chart.get("adapter") if isinstance(chart, dict) else None
+    )
+
+
+def _is_plugin_widget(widget: Dict[str, Any]) -> bool:
+    return (
+        _widget_renderer_adapter(widget) == "plugin"
+        or _widget_runtime_value(widget, "render_mode") == "plugin"
+        or widget.get("plugin") is not None
+        or _widget_dependency_pins(widget).get("plugin") is not None
+    )
+
+
+def _is_vega_widget(widget: Dict[str, Any]) -> bool:
+    return _widget_renderer_adapter(widget) == "vega_lite" or _widget_dependency_pins(widget).get("vega") is not None
+
+
+def _resolve_widget_registry_version(widgets: List[Dict[str, Any]], fallback: Optional[str] = None) -> Any:
+    """Declared pin first, then ``fallback``; else v4 for vega_lite/plugin widgets, v2 otherwise."""
+    for widget in widgets:
+        declared = _widget_declared_registry_values(widget, "version")
+        if declared:
+            return declared[0]
+    if fallback:
+        return fallback
+    if any(_is_plugin_widget(w) or _is_vega_widget(w) for w in widgets):
+        return _RUNTIME_ADAPTER_REGISTRY_VERSION
+    return _DEFAULT_PROPOSAL_REGISTRY_VERSION
+
+
+def _validate_widget_runtime_fields(
+    widget: Dict[str, Any], entry: Dict[str, Any], *, checksum: str, path: str
+) -> List[str]:
+    """Fail closed on pin conflicts, unapproved plugins and unpinned Vega runtimes."""
+    if not (_WIDGET_RUNTIME_FIELDS & set(widget)) and not _is_vega_widget(widget):
+        return []
+    errors: List[str] = []
+    for name, aliases in _WIDGET_RUNTIME_FIELD_ALIASES.items():
+        present = [widget[a] for a in aliases if widget.get(a) is not None]
+        if any(value != present[0] for value in present[1:]):
+            errors.append(f"{path}.{name} aliases disagree")
+    if len(_widget_declared_registry_values(widget, "version")) > 1:
+        errors.append(f"{path} declares conflicting registry versions")
+    if any(value != checksum for value in _widget_declared_registry_values(widget, "checksum")):
+        errors.append(f"{path}: registry checksum does not match the pinned release")
+    if _widget_runtime_value(widget, "spec_version") not in (None, "2.0", "2.1", "2.2"):
+        errors.append(f"{path}.spec_version is unsupported")
+
+    raw_pins = _widget_runtime_value(widget, "dependency_pins")
+    pins = _widget_dependency_pins(widget)
+    if raw_pins is not None and not isinstance(raw_pins, dict):
+        errors.append(f"{path}.dependency_pins must be an object")
+    if set(pins) - {"registry", "vega", "plugin"}:
+        errors.append(f"{path}.dependency_pins has unsupported fields")
+
+    adapter = _widget_renderer_adapter(widget)
+    if adapter is not None and adapter not in (entry.get("allowed_renderer_adapters") or []):
+        errors.append(f"{path}: renderer adapter {adapter!r} is not allowed for this widget in the pinned registry")
+    mode = _widget_runtime_value(widget, "render_mode")
+
+    if _is_plugin_widget(widget):
+        plugin = widget.get("plugin")
+        if entry.get("renderer") != "plugin" or mode not in (None, "plugin") or adapter not in (None, "plugin"):
+            errors.append(f"{path}: plugin rendering is not approved for this widget")
+        errors.extend(f"{path}: {e['message']}" for e in _plugin_pin_errors(plugin, entry.get("plugin")))
+        dep_plugin = pins.get("plugin")
+        if dep_plugin is not None and (
+            not isinstance(dep_plugin, dict)
+            or not isinstance(plugin, dict)
+            or dep_plugin != {k: v for k, v in plugin.items() if k != "config"}
+        ):
+            errors.append(f"{path}.dependency_pins.plugin must match plugin")
+    elif mode is not None and mode != entry.get("renderer"):
+        errors.append(f"{path}: render_mode {mode!r} does not match registry renderer {entry.get('renderer')!r}")
+
+    if _is_vega_widget(widget):
+        vega = pins.get("vega")
+        if adapter != "vega_lite":
+            errors.append(f"{path}: Vega pins require the explicit vega_lite renderer adapter")
+        if not isinstance(vega, dict) or set(vega) != set(_VEGA_PIN_KEYS) or not all(
+            isinstance(vega[k], str) and _EXACT_VERSION_RE.match(vega[k]) for k in _VEGA_PIN_KEYS
+        ):
+            errors.append(f"{path}: vega_lite widget requires exact vega pins")
+
+    chart = widget.get("chartSpec")
+    if isinstance(chart, dict) and chart.get("spec_version") in ("2.0", "2.1"):
+        errors.extend(
+            f"{path}.chartSpec: {e['message']}"
+            for e in _validate_chart_spec_v2(chart, entry, version=chart["spec_version"])
+        )
+    return errors
+
+
 def _to_registry_widget_spec(
     widget: Dict[str, Any], *, created_at: str, registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION
 ) -> Dict[str, Any]:
+    runtime = {
+        name: _widget_runtime_value(widget, name)
+        for name in ("registry_checksum", "dependency_pins", "render_mode", "renderer_adapter", "plugin")
+    }
     return {
+        **{name: value for name, value in runtime.items() if value is not None},
         "spec_version": "2.0",
         "widget_id": widget.get("id"),
         "widget_type": widget.get("widgetType"),
@@ -975,8 +1119,9 @@ def _validate_widget(
     now: str,
     path: str = "widget",
     require_data_availability: bool = False,
-    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
+    registry_version: Optional[str] = None,
 ) -> List[str]:
+    """Validate against the widget's own registry pin, else ``registry_version``, else the inferred default."""
     if not isinstance(widget, dict):
         return [f"{path} must be an object"]
     errors: List[str] = []
@@ -1018,9 +1163,10 @@ def _validate_widget(
         if kind in _FORBIDDEN_INTERACTIONS:
             errors.append(f"{path}.interactions contains forbidden interaction {kind!r}")
 
+    registry_version = _resolve_widget_registry_version([widget], registry_version)
     try:
-        pinned_entries, _checksum = _load_pinned_widget_registry(registry_version)
-    except KeyError:
+        pinned_entries, checksum = _load_pinned_widget_registry(registry_version)
+    except (KeyError, TypeError):
         errors.append(f"{path}: unsupported registry_version {registry_version!r}")
         return errors
 
@@ -1029,6 +1175,7 @@ def _validate_widget(
     if entry is None:
         errors.append(f"{path}: Widget type '{widget_type}' not found in {registry_version}")
     else:
+        errors.extend(_validate_widget_runtime_fields(widget, entry, checksum=checksum, path=path))
         release_state = str((entry.get("release") or {}).get("state") or "").strip().lower()
         if release_state == "revoked":
             errors.append(f"{path}: Widget type '{widget_type}' is revoked in {registry_version}")
@@ -1057,6 +1204,7 @@ def _validate_view(
     now: str,
     path: str = "view",
     require_data_availability: bool = False,
+    registry_version: Optional[str] = None,
 ) -> List[str]:
     if not isinstance(view, dict):
         return [f"{path} must be an object"]
@@ -1087,6 +1235,7 @@ def _validate_view(
                     now=now,
                     path=f"{path}.widgets[{index}]",
                     require_data_availability=require_data_availability,
+                    registry_version=registry_version,
                 )
             )
         if "widgetCount" in view and view.get("widgetCount") != len(widgets):
