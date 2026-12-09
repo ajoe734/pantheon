@@ -176,7 +176,6 @@ from services.control_plane.bff.management_read_models.service import (
     _snapshot_meta,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
-    record_lineage_binding_ids,
     admit_trading_scope as _admit_trading_scope,
     binding_id_of as _trading_binding_id_of,
     extract_binding_ledger_performance as _extract_binding_ledger_performance,
@@ -16499,7 +16498,11 @@ def _pm12_quarter_ledger_fallback_allowed(
 
 
 def _pm12_record_lineage_binding_ids(record: Dict[str, Any]) -> Set[str]:
-    return record_lineage_binding_ids(record)
+    raw = record.get("paper_account_lineage_binding_ids")
+    if not isinstance(raw, list):
+        return set()
+    ids = [item for item in raw if isinstance(item, str) and item.strip()]
+    return set(ids) if len(ids) == len(raw) else set()
 
 
 def _pm12_lineage_normalized_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
