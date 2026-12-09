@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from services.runtime_auth_inbound import encode_jwt_hs256
 
 from integrations.openclaw.persona_agent_sync import (
+    merge_agent_governance_metadata,
     PERSONA_AGENT_TOOL_PROFILE,
     PERSONA_CAPABILITY_SNAPSHOT_TOOL,
     PERSONA_MEMORY_RECALL_TOOL,
@@ -249,7 +250,11 @@ class _SimulatedGatewayState:
         return ok("{}")
 
     def lookup(self, agent_id: str) -> dict[str, Any] | None:
-        return copy.deepcopy(next((a for a in self.agents if a.get("id") == agent_id), None))
+        entry = copy.deepcopy(next((a for a in self.agents if a.get("id") == agent_id), None))
+        if entry is None:
+            return None
+        merged, _drift = merge_agent_governance_metadata(entry)
+        return merged
 
 
 def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1861,3 +1866,27 @@ def test_r1_r4_http_gateway_sync_without_cli_and_revision_snapshot_pruning(tmp_p
     assert set(cap_rb["effective_tools"]) <= set(persona_agent_runtime_policy()["tools"]["allow"])
 
 
+
+
+def test_r1_p1b_native_v3_survives_grant_revoke_rollback_profile_derivation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-C v3 native tools must not be stripped when a revision derives a new profile from a v3 base."""
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+        build_governed_persona_tool_profile,
+    )
+    from services.persona import tool_profile_revisions as tpr
+
+    monkeypatch.delenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", raising=False)
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", "none")
+    v3_rev = {"allowed_tools": list(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"])}
+    v2_rev = {"allowed_tools": list(PERSONA_AGENT_TOOL_PROFILE["allow"])}
+    assert tpr._native_v3_enabled_for_revision(v3_rev, "persona-x") is True
+    assert tpr._native_v3_enabled_for_revision(v2_rev, "persona-x") is False
+    profile = build_governed_persona_tool_profile(
+        extra_granted_tools=["market_data_get_snapshot"],
+        enable_native_search_and_subagent=tpr._native_v3_enabled_for_revision(v3_rev, "persona-x"),
+    )
+    assert set(PERSONA_NATIVE_AGENT_TOOL_PROFILE["allow"]) <= set(profile["allow"])
+    # Single rollback switch still reverts to v2.
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
+    assert tpr._native_v3_enabled_for_revision(v3_rev, "persona-x") is False
