@@ -1,0 +1,384 @@
+"""BFF-COCKPIT-TENANT-READ-MODEL-20261209: the overview is served from one tenant read model.
+
+Proved on the calibrated hosted row shapes (175 personas: 3 trading, 1 servant, 171
+retired; 3 paper runtimes with 13.5 KB positions; hosted incident, approval and
+telemetry rows), not on toy rows. No main imports.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from services.control_plane.bff.management_read_models import cockpit_read_model as crm
+from services.control_plane.bff.management_read_models import service as msvc
+from services.control_plane.bff.management_read_models.cockpit_read_model import COCKPIT_READ_MODEL, CockpitReadModel
+from services.control_plane.bff.management_read_models.trading_performance import (
+    compute_trading_portfolio_totals, extract_binding_ledger_performance,
+)
+from services.control_plane.bff.tests import test_cockpit_hosted_scale_routes as hs
+from services.control_plane.bff.tests import test_pm12_request_scoped_reads as source
+
+calibrated_control_room_client = hs.calibrated_control_room_client
+OVERVIEW = "/bff/management/cockpit?view=overview"
+AUTH = {"Authorization": source._make_auth_header()}
+SECTIONS = ("trading_pulse", "today", "attention", "capital_snapshot", "runtime_health")
+SURFACES = {"trading_pulse": "management_trading_pulse", "today": "today", "attention": "attention",
+            "capital_snapshot": "capital_snapshot", "runtime_health": "runtime_health"}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_read_model():
+    COCKPIT_READ_MODEL.clear()
+    yield
+    COCKPIT_READ_MODEL.clear()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The read model's own monotonic clock, advanced by tests instead of sleeping."""
+    state = {"offset": 0.0}
+    monkeypatch.setattr(COCKPIT_READ_MODEL, "clock", lambda: time.monotonic() + state["offset"])
+    return state
+
+
+def get(client, auth=None, path=OVERVIEW):
+    response = client.get(path, headers=auth or AUTH)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def wait_idle(timeout=20.0):
+    end = time.monotonic() + timeout
+    while COCKPIT_READ_MODEL.stats()["rebuilding"] and time.monotonic() < end:
+        time.sleep(0.02)
+    assert COCKPIT_READ_MODEL.stats()["rebuilding"] == 0
+
+
+def surfaces(payload):
+    return payload["meta"]["surfaces"]
+
+
+def test_first_read_builds_then_warm_read_makes_zero_owner_reads(calibrated_control_room_client):
+    client, server = calibrated_control_room_client
+    hs._clear_all_caches(server)
+    cold = get(client)
+    assert cold["meta"]["read_model"]["status"] == "current"
+    assert server.snapshot_counts()  # the build read the owners once
+    server.reset_counts()
+    warm = get(client)
+    assert server.snapshot_counts() == {}          # zero owner reads (acceptance 1)
+    assert server.ledger.calls == 0
+    assert warm["meta"]["read_model"]["built_at"] == cold["meta"]["read_model"]["built_at"]
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 1
+
+
+def test_stored_overview_shape_and_built_at(calibrated_control_room_client):
+    client, _ = calibrated_control_room_client
+    payload = get(client)
+    read_model = payload["meta"]["read_model"]
+    assert set(read_model) >= {"built_at", "age_seconds", "status", "refresh_after_seconds"}
+    assert read_model["status"] == "current" and read_model["age_seconds"] >= 0
+    assert 0 < read_model["refresh_after_seconds"] <= 30
+    assert payload["meta"]["snapshot_at"] == payload["data"]["snapshot_at"] == read_model["built_at"]
+    data = payload["data"]
+    for name in ("trading_pulse", "today", "attention", "portfolio_book_summary", "system_health", "runtime_health"):
+        assert name in data
+    for key in ("management_trading_pulse", "today", "attention", "capital_snapshot", "runtime_health"):
+        assert surfaces(payload)[key]["built_at"] == read_model["built_at"], key
+    assert not payload["data"]["incomplete_sections"]
+    assert "last_good_sections" not in payload["meta"]
+    assert "read_timeout" not in json.dumps(payload)
+
+
+def test_stale_read_returns_at_once_and_seven_concurrent_reads_start_one_rebuild(calibrated_control_room_client, clock, monkeypatch):
+    client, server = calibrated_control_room_client
+    first = get(client)
+    clock["offset"] = 31.0
+    gate, entered = threading.Event(), threading.Event()
+    original = server.cockpit_service._build_cockpit_overview_sections
+
+    def slow_build(snap):
+        entered.set()
+        assert gate.wait(30)
+        return original(snap)
+
+    monkeypatch.setattr(msvc.ManagementService, "_build_cockpit_overview_sections", lambda self, snap: slow_build(snap))
+    started = COCKPIT_READ_MODEL.stats()["rebuilds_started"]
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        answers = list(pool.map(lambda _: get(client), range(7)))
+    assert not gate.is_set()                               # all reads returned while the build was still gated
+    assert entered.wait(10)
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] - started == 1
+    assert {a["meta"]["read_model"]["built_at"] for a in answers} == {first["meta"]["read_model"]["built_at"]}
+    assert {a["meta"]["read_model"]["status"] for a in answers} == {"refreshing"}
+    gate.set()
+    wait_idle()
+    refreshed = get(client)
+    assert refreshed["meta"]["read_model"]["built_at"] > first["meta"]["read_model"]["built_at"]
+    assert refreshed["meta"]["read_model"]["status"] == "current"
+
+
+def test_nobody_reading_means_no_rebuild(calibrated_control_room_client, clock):
+    client, _ = calibrated_control_room_client
+    get(client)
+    started = COCKPIT_READ_MODEL.stats()["rebuilds_started"]
+    clock["offset"] = 3600.0
+    time.sleep(0.3)
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == started
+
+
+def test_cold_read_waits_then_answers_building_while_the_build_continues(calibrated_control_room_client, monkeypatch):
+    client, server = calibrated_control_room_client
+    monkeypatch.setenv(crm.COLD_WAIT_ENV, "0.3")
+    gate = threading.Event()
+    original = msvc.ManagementService._build_cockpit_overview_sections
+
+    def slow_build(self, snap):
+        assert gate.wait(30)
+        return original(self, snap)
+
+    monkeypatch.setattr(msvc.ManagementService, "_build_cockpit_overview_sections", slow_build)
+    building = get(client)
+    assert building["meta"]["read_model"]["status"] == "building"
+    assert building["meta"]["read_model"]["built_at"] is None
+    for key in ("management_trading_pulse", "today", "attention", "capital_snapshot", "runtime_health"):
+        assert surfaces(building)[key]["status"] == "unavailable"
+        assert surfaces(building)[key]["reason"] == "read_model_building", key
+    assert building["data"]["portfolio_book_summary"]["totalNav"] is None
+    assert "read_timeout" not in json.dumps(building)
+    assert COCKPIT_READ_MODEL.stats()["rebuilding"] == 1      # the build continues
+    gate.set()
+    wait_idle()
+    built = get(client)
+    assert built["meta"]["read_model"]["status"] == "current"
+    assert built["data"]["portfolio_book_summary"]["totalNav"] is not None
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 1
+
+
+def test_failed_sections_keep_previous_value_and_record_the_error(calibrated_control_room_client, clock, monkeypatch):
+    client, server = calibrated_control_room_client
+    first = get(client)
+    old_pulse = first["data"]["trading_pulse"]["rankings"]
+    clock["offset"] = 31.0
+
+    def boom(self, *a, **k):
+        raise PermissionError("owner rejected the credential")
+
+    monkeypatch.setattr(msvc.ManagementService, "get_trading_pulse", boom)
+    monkeypatch.setattr(msvc.ManagementService, "get_operator_health_status", boom)
+    get(client)                 # returns the stored copy and starts the rebuild
+    wait_idle()
+    second = get(client)
+    # Capital did not fail, so it refreshed; the others kept their previous value and built_at.
+    assert second["data"]["trading_pulse"]["rankings"] == old_pulse
+    for key in ("management_trading_pulse", "today", "attention", "runtime_health"):
+        surface = surfaces(second)[key]
+        assert surface["built_at"] == first["meta"]["read_model"]["built_at"], key
+        assert surface["last_refresh_error"]["reason"] and surface["last_refresh_error"]["at"], key
+    assert surfaces(second)["capital_snapshot"]["built_at"] == second["meta"]["read_model"]["built_at"]
+    assert "last_refresh_error" not in surfaces(second)["capital_snapshot"]
+    assert second["meta"]["read_model"]["built_at"] > first["meta"]["read_model"]["built_at"]
+    assert surfaces(second)["management_trading_pulse"]["last_refresh_error"]["reason"] == "section_error"
+    assert surfaces(second)["today"]["last_refresh_error"]["reason"] == "dependency_unavailable"
+
+
+def test_section_never_built_is_unavailable_with_its_reason(calibrated_control_room_client, monkeypatch):
+    client, _ = calibrated_control_room_client
+
+    def reject(*a, **k):
+        raise PermissionError("rejected")
+
+    monkeypatch.setattr(msvc.ManagementService, "get_trading_pulse", reject)
+    payload = get(client)
+    assert surfaces(payload)["management_trading_pulse"]["status"] == "unavailable"
+    assert surfaces(payload)["management_trading_pulse"]["reason"] == "section_error"
+    assert surfaces(payload)["management_trading_pulse"]["built_at"] is None
+    assert surfaces(payload)["today"]["reason"] == "dependency_unavailable"
+    assert surfaces(payload)["capital_snapshot"]["status"] != "unavailable"
+
+
+def test_keys_never_mix(calibrated_control_room_client):
+    client, _ = calibrated_control_room_client
+    one = {"Authorization": source._make_auth_header()}
+    two = {"Authorization": source._make_auth_header()}          # a second login, same tenant and roles
+    assert one != {} and two != {}
+    other_roles = {"Authorization": source._make_auth_header(roles=("read_only", "operator"))}
+    first, second = get(client, one), get(client, two)
+    assert first["meta"]["read_model"]["built_at"] == second["meta"]["read_model"]["built_at"]
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 1   # one shared copy
+    third = get(client, other_roles)
+    assert third["meta"]["read_model"]["built_at"] != first["meta"]["read_model"]["built_at"]
+    assert third["meta"]["read_model"]["key"]["roles"] == ["operator", "read_only"]
+    assert first["meta"]["read_model"]["key"]["roles"] == ["approver", "operator", "read_only"]
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 2
+    again = get(client, one)
+    assert again["meta"]["read_model"]["built_at"] == first["meta"]["read_model"]["built_at"]
+    assert len(COCKPIT_READ_MODEL.stats()["keys"] if isinstance(COCKPIT_READ_MODEL.stats()["keys"], list) else
+               COCKPIT_READ_MODEL.stats()["bytes"]) == 2
+
+
+def test_x_tenant_id_header_selects_the_key_and_unauthorized_tenant_is_rejected(calibrated_control_room_client):
+    client, _ = calibrated_control_room_client
+    default = get(client)
+    default_tenant = default["meta"]["read_model"]["key"]["tenant_id"]
+    foreign = client.get(OVERVIEW, headers={**AUTH, "X-Tenant-Id": "tenant-not-allowed"})
+    assert foreign.status_code == 403, foreign.text          # warm key exists; still rejected
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 1
+    same = client.get(OVERVIEW, headers={**AUTH, "X-Tenant-Id": default_tenant})
+    assert same.status_code == 200
+    assert same.json()["meta"]["read_model"]["key"]["tenant_id"] == default_tenant
+
+
+def test_rebuild_reads_only_referenced_personas_and_values_match_the_default_view(calibrated_control_room_client, monkeypatch):
+    client, server = calibrated_control_room_client
+    full = get(client, path="/bff/management/cockpit")            # per-request default composition
+    hs._clear_all_caches(server)
+    calls = {"list": 0}
+    store = server.cockpit_service._resolve_store()
+    original = type(store).list_personas
+
+    def counting(self, *a, **k):
+        calls["list"] += 1
+        return original(self, *a, **k)
+
+    monkeypatch.setattr(type(store), "list_personas", counting)
+    payload = get(client)
+    counts = server.snapshot_counts()
+    assert calls["list"] == 0 and counts.get("personas_collection", 0) == 0
+    # 3 trading personas + 1 servant + the 4 retired personas that the 4 stale drift incidents
+    # name; never the 175-row directory.
+    assert 4 <= counts["persona_single"] <= 8
+    assert not payload["data"]["incomplete_sections"]
+    for key in ("system_health", "today"):
+        assert _strip(payload["data"][key]) == _strip(full["data"][key])
+    assert _strip(payload["data"]["trading_pulse"]["rankings"]) == _strip(full["data"]["trading_pulse"]["rankings"])
+    assert _strip(payload["data"]["attention"]["items"]) == _strip(full["data"]["attention"]["items"])
+    book = get(client, path="/bff/management/portfolio-book")["data"]
+    capital = payload["data"]["portfolio_book_summary"]
+    for key in ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl", "currency", "as_of"):
+        assert capital[key] == book[key], key
+
+
+def _strip(value):
+    if isinstance(value, dict):
+        return {k: ("<T>" if k in {"snapshot_at", "observed_time", "last_known_at", "checked_at", "computed_at"} and isinstance(v, str)
+                    else _strip(v)) for k, v in value.items() if k != "built_at"}
+    if isinstance(value, list):
+        return [_strip(v) for v in value]
+    return value
+
+
+def test_last_fill_at_is_kept_apart_from_as_of(calibrated_control_room_client):
+    client, _ = calibrated_control_room_client
+    payload = get(client)
+    rows = payload["data"]["trading_pulse"]["rankings"]
+    assert len(rows) == 3
+    for row in rows:
+        assert row["last_fill_at"] == row["performance_context"]["last_fill_at"] == "2026-11-28T02:15:00Z"
+        assert row["as_of"] != row["last_fill_at"]
+    summary = payload["data"]["portfolio_book_summary"]
+    assert summary["last_fill_at"] == "2026-11-28T02:15:00Z" and summary["as_of"]
+    # The shape the current frontend adapter reads is unchanged: as_of and the existing fields stay.
+    assert set(summary) >= {"totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl", "currency", "as_of", "persona_breakdown"}
+
+
+def test_last_fill_at_latest_over_rows_with_hosted_fill_times():
+    binding = {"persona_id": "p1", "runtime_id": "r1", "runtime_binding_id": "b1", "status": "running", "deployment_stage": "paper"}
+    def row(fill, pnl_at):
+        raw = {"runtime_binding_id": "b1", "pnl": 10.0, "initial_cash": 100000.0, "equity": 100010.0, "cash": 100010.0,
+               "pnl_at": pnl_at, "currency": "TWD", "ledger_fill_count": 1, "last_fill": {"at": fill}}
+        return extract_binding_ledger_performance(binding, raw, snapshot_at="2026-12-09T03:30:00Z")
+    rows = [row("2026-12-03T23:36:20Z", "2026-12-03T23:36:20Z"), row("2026-12-07T23:35:59Z", "2026-12-07T23:35:59Z")]
+    assert [r["last_fill_at"] for r in rows] == ["2026-12-03T23:36:20Z", "2026-12-07T23:35:59Z"]
+    assert compute_trading_portfolio_totals(rows)["last_fill_at"] == "2026-12-07T23:35:59Z"
+    assert compute_trading_portfolio_totals([])["last_fill_at"] is None
+
+
+def test_default_cockpit_view_keeps_per_request_composition(calibrated_control_room_client):
+    client, server = calibrated_control_room_client
+    hs._clear_all_caches(server)
+    payload = get(client, path="/bff/management/cockpit")
+    assert "read_model" not in payload["meta"] and "view" not in payload["data"]
+    assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 0
+    assert payload["data"]["human_inbox"] and payload["data"]["alerts"]
+
+
+def test_removed_last_good_machinery_is_gone():
+    for name in ("_COCKPIT_SECTION_LAST_GOOD", "_cockpit_remember_section", "_cockpit_last_good_section",
+                 "_COCKPIT_CONTINUATIONS", "_cockpit_begin_continuation", "_cockpit_grace_seconds",
+                 "_COCKPIT_LAST_GOOD_MAX_AGE_ENV", "_COCKPIT_GRACE_ENV"):
+        assert not hasattr(msvc, name), name
+    from services.control_plane.bff.core import owner_reads
+    assert not hasattr(owner_reads, "ReadGrace") and not hasattr(owner_reads, "management_read_grace")
+    source_text = open(msvc.__file__, encoding="utf-8").read()
+    for text in ("PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS",
+                 "PANTHEON_BFF_COCKPIT_LATE_COMPLETION_GRACE_SECONDS", "last_good_sections"):
+        assert text not in source_text
+
+
+# --- bounds of the read model itself (no HTTP) -------------------------------
+
+class _Inline:
+    def submit(self, fn, *args):
+        from concurrent.futures import Future
+        future = Future()
+        threading.Thread(target=lambda: _run(future, fn, args), daemon=True).start()
+        return future
+
+
+def _run(future, fn, args):
+    try:
+        future.set_result(fn(*args))
+    except BaseException as exc:  # pragma: no cover
+        future.set_exception(exc)
+
+
+def _ok(name, at):
+    return {"data": {}, "meta": {"surfaces": {crm.SECTION_SURFACES[name]: {"status": "ok", "source": "store", "snapshot_at": at}}}}
+
+
+def _compose(sections, at):
+    return {"data": {"snapshot_at": at}, "meta": {"snapshot_at": at, "surfaces": {}}}
+
+
+def test_at_most_two_rebuilds_process_wide_and_32_keys_least_recently_read():
+    model = CockpitReadModel()
+    gate = threading.Event()
+    running = []
+    lock = threading.Lock()
+
+    def build(snap):
+        with lock:
+            running.append(1)
+        assert gate.wait(30)
+        return {name: _ok(name, snap) for name in crm.SECTION_SURFACES}
+
+    ex = _Inline()
+    keys = [(f"t{i}", ("operator",), "overview") for i in range(4)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(model.read, key, executor=ex, build=build, compose=_compose, cold_wait=0.5) for key in keys]
+        time.sleep(0.3)
+        assert model.stats()["rebuilding"] == 2                 # the cap
+        gate.set()
+        answers = [f.result() for f in futures]
+    assert model.stats()["rebuilds_started"] >= 2
+    assert {a["meta"]["read_model"]["status"] for a in answers} <= {"current", "building"}
+    for i in range(40):
+        key = (f"k{i}", ("operator",), "overview")
+        model.read(key, executor=ex, build=build, compose=_compose, cold_wait=5)
+    stats = model.stats()
+    assert stats["keys"] == crm.MAX_KEYS == 32
+    assert len(stats["bytes"]) == 32 and all(size > 0 for size in stats["bytes"].values())
+    assert "k0|operator|overview" not in stats["bytes"] and "k39|operator|overview" in stats["bytes"]
+
+
+def test_refresh_interval_is_bounded(monkeypatch):
+    for raw, expected in (("", 30.0), ("5", 10.0), ("1000", 300.0), ("45", 45.0), ("junk", 30.0)):
+        monkeypatch.setenv(crm.REFRESH_ENV, raw)
+        assert crm.refresh_seconds() == expected
+    monkeypatch.delenv(crm.COLD_WAIT_ENV, raising=False)
+    assert crm.cold_wait_seconds() == 20.0
