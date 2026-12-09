@@ -38,6 +38,7 @@ from .library_models import (
     sha256_hex,
     validation,
 )
+from .library_entitlement import claimed_data_sources
 from ..identity.scope import AGORA_SECURITY_REVOKE_PERMISSION, agora_permissions_for_identity
 from .library_store import LibraryOpResult, _iso, _norm, _parse
 from .routes.common import (
@@ -203,6 +204,7 @@ class LibraryService:
             "roles": set(self.trs._identity_roles(identity)),
             "groups": {str(g) for g in (groups or [])},
             "permissions": set(agora_permissions_for_identity(identity)),
+            "claimed_sources": set(claimed_data_sources(identity)),
         }
 
     @staticmethod
@@ -1021,10 +1023,18 @@ class LibraryService:
         return {"status": status, "registryDrift": drift, "missingSources": missing}
 
     def _allowed_sources(self, caller: Dict[str, Any]) -> Optional[Set[str]]:
+        """Fail-closed: no provider / None / provider error => empty allowlist (never allow-all)."""
         if self.entitlement_fn is None:
-            return None
-        allowed = self.entitlement_fn(caller["tenant_id"], caller["user_id"])
-        return None if allowed is None else set(allowed)
+            return set()
+        try:
+            if getattr(self.entitlement_fn, "accepts_claimed_sources", False):
+                allowed = self.entitlement_fn(
+                    caller["tenant_id"], caller["user_id"], claimed_sources=caller.get("claimed_sources", ()))
+            else:
+                allowed = self.entitlement_fn(caller["tenant_id"], caller["user_id"])
+        except Exception:
+            return set()
+        return set() if allowed is None else allowed
 
     def _missing_source_widgets(self, caller: Dict[str, Any], lock: Dict[str, Any],
                                 deselected: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
