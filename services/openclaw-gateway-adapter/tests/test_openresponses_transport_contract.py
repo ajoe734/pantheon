@@ -1337,16 +1337,15 @@ class TestRealLocalHttpServerRegressions:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                try:
-                    for _ in range(200):
-                        try:
-                            self.wfile.write(b"x")
-                            self.wfile.flush()
-                        except (BrokenPipeError, ConnectionError):
-                            return
-                        _time.sleep(0.03)
-                finally:
-                    drip_finished.set()
+                for _ in range(200):
+                    try:
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionError):
+                        # The client gave up mid-drip: do NOT mark the drip finished.
+                        return
+                    _time.sleep(0.03)
+                drip_finished.set()
 
         server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
