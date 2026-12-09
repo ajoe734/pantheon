@@ -1,0 +1,149 @@
+{
+  "task": "BFF-COCKPIT-TENANT-READ-MODEL-20261209",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "kind": "functional evidence (no hosted access; hosted verification is the cockpit coordinator's after release)",
+  "design": {
+    "operator_choice": "2026-12-09T10:50:15Z: rebuild with the reading caller's credential, share only between callers with the same tenant and role set",
+    "module": "services/control-plane/bff/management_read_models/cockpit_read_model.py",
+    "key": "(verified tenant id, exact sorted role set, view)",
+    "read_path": "router checks read role + tenant, then ManagementService.get_management_cockpit(view=overview, read_model_key) -> CockpitReadModel.read; no section is composed on the request path and no response deadline applies",
+    "rebuild": "ManagementService._build_cockpit_overview_sections on the existing _COCKPIT_SECTION_EXECUTOR with a copied context, 30 s build deadline; section builders reused unchanged (get_operator_health_status, get_trading_pulse, _build_cockpit_today_section, _build_cockpit_attention_section, pm12 _control_room_capital_snapshot); no timer, no new thread pool"
+  },
+  "acceptance": {
+    "1": "test_first_read_builds_then_warm_read_makes_zero_owner_reads: warm read server.snapshot_counts()=={} and ledger.calls==0",
+    "2": "test_stored_overview_shape_and_built_at: meta.read_model{built_at,age_seconds,status,refresh_after_seconds,key}; every section surface built_at; meta.snapshot_at==data.snapshot_at==read_model.built_at",
+    "3": "test_stale_read_returns_at_once_and_seven_concurrent_reads_start_one_rebuild: 7 concurrent stale reads -> rebuilds_started delta 1, all answered refreshing with the old built_at; test_at_most_two_rebuilds_process_wide_and_32_keys_least_recently_read: rebuilding==2 with 4 cold keys; test_refresh_interval_is_bounded: 30 default, 10..300",
+    "4": "test_cold_read_waits_then_answers_building_while_the_build_continues: HTTP 200, status building, 5 sections unavailable reason read_model_building, 'read_timeout' absent from the body, build continues (rebuilding==1) and the next read is current",
+    "5": "test_failed_sections_keep_previous_value_and_record_the_error (PermissionError from owner: previous value+built_at kept, last_refresh_error{at,reason}; capital refreshed), test_section_never_built_is_unavailable_with_its_reason",
+    "6": "test_keys_never_mix: two logins same tenant+roles share one built_at (1 rebuild); a different role set gets its own build (2 rebuilds) and key.roles",
+    "7": "test_rebuild_reads_only_referenced_personas_and_values_match_the_default_view: list_personas calls 0, personas_collection 0, persona_single 8 (3 trading + 1 servant + 4 retired personas named by the 4 stale drift incidents) vs a 175-row directory; system_health, today, rankings, attention.items and capital totals equal the per-request default composition (built_at excluded)",
+    "8": "test_last_fill_at_is_kept_apart_from_as_of, test_last_fill_at_latest_over_rows_with_hosted_fill_times (2026-12-03T23:36:20Z and 2026-12-07T23:35:59Z -> summary 2026-12-07T23:35:59Z). as_of and the fields the dev adapters read keep their shape (asserted). The frontend file management.ts adaptCockpitSnapshot is not in this repository, so its reading is evidenced only through the unchanged fields asserted in the BFF tests; hosted browser verification belongs to the cockpit coordinator.",
+    "9": "test_removed_last_good_machinery_is_gone; see removed_tests",
+    "10": "test_default_cockpit_view_keeps_per_request_composition; acceptance/probes/cockpit-roster-under-concurrent-reads not edited",
+    "11": "docs/operations/storage-manifest.json runtime_budgets 'BFF cockpit tenant read model (process memory)'; scripts/check_storage_manifest.py passed; bytes below",
+    "12": "BFF_API_CONTRACT.md: last-good, late completion and newer-than-snapshot paragraphs replaced by 'Tenant read model for the overview'"
+  },
+  "measurement": {
+    "fixture": "calibrated hosted fixture of test_control_room_cpu_inventory.py / test_cockpit_hosted_scale_routes.py (175 directory personas, 3 trading runtimes, 8 open incidents)",
+    "method": "_measure_unprofiled_concurrent, 7 rounds, caches (incl. the read model) cleared each round, one cold GET /bff/management/cockpit?view=overview; before = dev 65ee68690 per-request composition, after = this branch (one cold build)",
+    "before": {
+      "median_bff_cpu_seconds": 0.173649,
+      "min": 0.157709,
+      "max": 0.184314,
+      "cpus": [
+        0.173649,
+        0.157709,
+        0.165133,
+        0.170983,
+        0.182973,
+        0.173995,
+        0.184314
+      ],
+      "median_wall_seconds": 0.165646,
+      "owner_call_total": 12,
+      "owner_calls": {
+        "deployment_plans_collection": 1,
+        "evolution_decisions_collection": 1,
+        "governance_approvals_collection": 1,
+        "incidents_collection": 1,
+        "other:/api/governance/rollbacks": 1,
+        "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+        "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+        "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+        "paper_fleet_sessions_collection": 1,
+        "personas_collection": 1,
+        "runtime_bindings_collection": 1,
+        "telemetry_summaries_collection": 1
+      }
+    },
+    "after": {
+      "median_bff_cpu_seconds": 0.14115,
+      "min": 0.128702,
+      "max": 0.161421,
+      "cpus": [
+        0.128702,
+        0.146927,
+        0.153091,
+        0.139175,
+        0.138036,
+        0.14115,
+        0.161421
+      ],
+      "median_wall_seconds": 0.136971,
+      "owner_call_total": 19,
+      "owner_calls": {
+        "deployment_plans_collection": 1,
+        "evolution_decisions_collection": 1,
+        "governance_approvals_collection": 1,
+        "incidents_collection": 1,
+        "other:/api/governance/rollbacks": 1,
+        "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+        "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+        "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+        "paper_fleet_sessions_collection": 1,
+        "persona_single": 8,
+        "runtime_bindings_collection": 1,
+        "telemetry_summaries_collection": 1
+      }
+    },
+    "reading": "CPU per cold build median 0.1736 s -> 0.1411 s (19% lower). Owner calls 12 -> 19: the single 175-row personas_collection list is replaced by 8 single-persona reads (persona_single); the local stub makes a full list cheap, hosted the directory is about 10.3 MB raw. A warm overview read costs 0 owner calls and 0 section builds.",
+    "bytes_per_stored_overview": 29317,
+    "bytes_note": "serialized JSON of one stored overview (CockpitReadModel.stats()['bytes']), 3 trading runtimes; 32 keys <= about 0.9 MiB",
+    "not_measured": "hosted CPU/latency: no hosted access in this task"
+  },
+  "removed_tests": {
+    "tests/test_cockpit_section_last_good.py": "replaced by test_failed_sections_keep_previous_value_and_record_the_error, test_section_never_built_is_unavailable_with_its_reason, test_keys_never_mix (caller isolation now by tenant+role set), test_removed_last_good_machinery_is_gone",
+    "tests/test_cockpit_late_section_completion.py": "replaced by test_cold_read_waits_then_answers_building_while_the_build_continues, test_stale_read_returns_at_once_and_seven_concurrent_reads_start_one_rebuild, test_at_most_two_rebuilds_process_wide_and_32_keys_least_recently_read",
+    "tests/test_cockpit_last_good_newer_than_snapshot.py": "behaviour no longer exists (no remembered section is labelled against a snapshot); replaced by test_stored_overview_shape_and_built_at (snapshot_at == built_at, every surface built_at)"
+  },
+  "changed_assertions": [
+    {
+      "file": "tests/test_control_room_slim_views.py",
+      "change": "autouse fixture clears the read model instead of _COCKPIT_SECTION_LAST_GOOD; stable() drops the new per-surface built_at key when comparing overview with the default view (the default view has no built_at)",
+      "why": "built_at is the read model's own stamp, acceptance 2; all other compared values unchanged"
+    },
+    {
+      "file": "tests/test_control_room_slim_views.py::test_capital_failure_has_named_state_and_nulls",
+      "change": "timeout reason read_timeout -> build_deadline_exceeded",
+      "why": "acceptance 4: no overview answer carries read_timeout; the failure state, null scalars and named reason are still asserted"
+    },
+    {
+      "file": "tests/test_control_room_slim_views.py::test_overview_timeout_preserves_completed_sections",
+      "change": "replaced by test_overview_building_state_replaces_timeout_partial",
+      "why": "the overview has no response deadline and no partial composition; the unfinished state is the building answer (same null capital, same not_requested sections, no invented balances)"
+    },
+    {
+      "file": "tests/test_cockpit_hosted_scale_routes.py",
+      "change": "_clear_all_caches also clears the read model",
+      "why": "each measured round must start cold"
+    },
+    {
+      "file": "tests/test_cockpit_directory_timeout_roster.py::test_successful_directory_keeps_all_three_sections_byte_identical",
+      "change": "trading_pulse digest 512200b0...bbaa04 -> 2721137e...cedc0e85",
+      "why": "the only difference is the new last_fill_at key on each rankings row (acceptance 8); with that key removed the old digest is reproduced exactly"
+    }
+  ],
+  "verification": {
+    "python": "/tmp/pv venv (python 3.12)",
+    "passed": [
+      "tests/test_cockpit_tenant_read_model.py (15)",
+      "tests/test_control_room_slim_views.py (11, 1 opt-in skipped)",
+      "tests/test_bff_management_cockpit.py + test_cockpit_trading_overview.py",
+      "tests/test_cockpit_hosted_scale_routes.py, test_control_room_cpu_inventory.py, test_cockpit_fanout_cpu.py, test_cockpit_idle_and_routes_cpu.py, test_cockpit_data_sources_exclude_test_connectors.py, test_cockpit_directory_timeout_roster.py, test_cockpit_shared_read_deadline.py, test_cockpit_section_start_order.py",
+      "management_read_models/ unit tests, test_bff_test_architecture.py, test_main_composition_seam_extraction_006.py",
+      "scripts/check_storage_manifest.py"
+    ],
+    "failing_on_dev_too": [
+      "test_bff_promotion_review_governance.py::test_human_inbox_degrades_cleanly_when_persona_readiness_blocks",
+      "::test_human_inbox_capacity_bound_rejects_late_submission_while_occupied",
+      "14 tests in tests/test_persona_router.py, test_bff_management_delta_routes.py and tests/test_management_read_models_router.py (identical failure set on dev 65ee68690 and on this branch)"
+    ]
+  },
+  "residual_findings": [
+    "The 8 persona_single reads are issued per rebuild; hosted owner latency per single read was not measured here (no hosted access). If it matters the coordinator can ask for a batch-by-ids owner read.",
+    "get_persona on the persona port falls back to a full raw-record scan if its store lacks get_persona or raises; the fixture's owner path does not use that fallback.",
+    "execute-plans and the acceptance probe still read the previous overview behaviour and follow in their own tasks (not edited).",
+    "docs/operations/problem-register.md is updated by the remediation coordinator."
+  ]
+}

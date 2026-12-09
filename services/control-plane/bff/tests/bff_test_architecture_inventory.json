@@ -3084,25 +3084,11 @@
       "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
     },
     {
-      "file": "tests/test_cockpit_last_good_newer_than_snapshot.py",
+      "file": "tests/test_cockpit_tenant_read_model.py",
       "layer": "router",
       "imports_main": false,
       "disposition": "DECOUPLED",
-      "rationale": "BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208: hosted-shape overview serves a remembered section newer than the response snapshot as a completed section without a cache marker (own late section, concurrent read, background continuation), keeps the round 8 label for older values, and passes the roster probe check(); no main imports."
-    },
-    {
-      "file": "tests/test_cockpit_late_section_completion.py",
-      "layer": "router",
-      "imports_main": false,
-      "disposition": "DECOUPLED",
-      "rationale": "BFF-COCKPIT-LATE-SECTION-COMPLETION-20261208: hosted-shape overview finishes cut pulse, today, attention and capital after the response within a grace deadline, one bounded continuation per caller, no remembering past grace, caller isolation; no main imports."
-    },
-    {
-      "file": "tests/test_cockpit_section_last_good.py",
-      "layer": "router",
-      "imports_main": false,
-      "disposition": "DECOUPLED",
-      "rationale": "BFF-COCKPIT-SECTION-LAST-GOOD-20261207: hosted-shape overview serves a timed-out section's last complete value with staleness labels, max age, caller isolation, late-completion storage, failure exclusion and mutation safety; no main imports."
+      "rationale": "BFF-COCKPIT-TENANT-READ-MODEL-20261209: hosted-shape overview served from one tenant read model: zero owner reads when warm, one background rebuild for seven concurrent stale reads, cold build wait and building answer, section failure keeps the previous value, keys never mix, referenced-persona reads only, last_fill_at, removed last-good machinery, 2-rebuild and 32-key bounds; no main imports."
     },
     {
       "file": "tests/test_control_room_slim_views.py",

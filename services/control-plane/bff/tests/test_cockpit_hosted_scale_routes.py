@@ -1091,7 +1091,9 @@ _profile_route = ContextVar("hosted_scale_profile_route", default=None)
 
 def _clear_all_caches(server: Any) -> None:
     from services.control_plane.bff.management_read_models import service as msvc
+    from services.control_plane.bff.management_read_models.cockpit_read_model import COCKPIT_READ_MODEL
 
+    COCKPIT_READ_MODEL.clear()
     reads.cockpit_snapshots.clear()
     ps._pm12_league_rows_cache_clear()
     ps._persona_fleet_shared_cache_clear()

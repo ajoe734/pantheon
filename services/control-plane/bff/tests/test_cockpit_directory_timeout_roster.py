@@ -113,8 +113,10 @@ def test_successful_directory_keeps_all_three_sections_byte_identical(monkeypatc
     body = cockpit(monkeypatch, [{"persona_id": "p1", "tenant_id": TENANT,
                                  "name": "Trader", "lifecycle_state": "active"}])
     # Captured on e501fc167 before service.py changes, fixed snapshot timestamp.
+    # trading_pulse: BFF-COCKPIT-TENANT-READ-MODEL-20261209 adds last_fill_at to each rankings
+    # row; the old digest 512200b0...bbaa04 is exactly this value with that one key removed.
     expected = {
-        "trading_pulse": "512200b0e0e21ad20dc18b8fe7fd9da78f35b842f3c23513b46eb4d534bbaa04",
+        "trading_pulse": "2721137e9727838cf2735eb6fe0b806120bac9a6de983d00ff0d0008cedc0e85",
         "today": "354840ce406149e212a7bf44817d3fba1f489ef44cb3c808abe18d9d32bdf2b8",
         "runtime_health": "5c17da9c963b7187281903b6c7fa4fd3c6ff3909cdf447b4f42ca88e544346ee",
         "system_health": "adfd762ab3803910516656081b1699af2973c55d05b33c5f6103a4ad1cf3352f",
