@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-ROLLBACK-BASELINE-SERVED-BFF-20261209",
+  "problem_register_class": "RC1 WP1.6 step 5 (pulled forward: one rollback path, one baseline)",
+  "operator_decision": {
+    "timestamp_utc": "2026-12-09T10:43:58Z",
+    "decision": "Verify against what is actually running (served BFF) after a deployed_not_accepted Root; no hosted rollback"
+  },
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "generated_at_utc": "2026-12-09T13:36:00Z",
+  "delivery_state": {
+    "current": "pre_merge_pr_candidate",
+    "merged": "when the PR merges into ajoe734/pantheon dev",
+    "deployed": "when the first Root dispatched after merge runs this workflow revision",
+    "accepted": "when that Root passes Capture actual prior artifacts and reaches its switch"
+  },
+  "reproduction_root_48282927391": {
+    "preceding_root_run_id": "48203338889",
+    "preceding_root_outcome": "deployed_not_accepted",
+    "served_bff_sha": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+    "fe_manifest_bff_commit": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+    "fe_manifest_frontend_sha": "0568a17c4b2a23deef8da1df801a819bca151c0f",
+    "blocked_root_run_ids": [
+      "48282927391",
+      "48294388070",
+      "48302024943"
+    ],
+    "failure_mode": "Capture actual prior artifacts failed with exit 75 (public BFF source readback mismatch in scripts/dev_release_artifact_driver.py _public) because rollback_baseline passed FE manifest bffCommit e0ac8851c as previous_backend_sha while /bff/version served 9e2fdd15d",
+    "focused_reproduction_test": "scripts/test_dev_release_artifact_driver.py::test_reproduces_root_48282927391_public_bff_mismatch_then_passes_with_served_baseline"
+  },
+  "flip_flop_history": {
+    "documented_in": "docs/deployment/dev-exact-artifact-rollback.md",
+    "earlier_commits": [
+      {
+        "commit": "283234579",
+        "task": "OPS-DEV-RELEASE-CAPTURE-DRIFT-CONTRACT-001",
+        "date": "2026-09-17",
+        "summary": "Allowed capture to accept a drifted live BFF via --baseline-source / --observed-live-bff-sha"
+      },
+      {
+        "commit": "074ce3376",
+        "task": "OPS-DEPLOY-DRIFT-RECOVERY-REMOVAL-20261007",
+        "date": "2026-10-08",
+        "summary": "Removed the driver drift path while leaving nonprod-deploy.yml logging live_bff_drift_recovery and emitting the FE manifest backend as previous_backend_sha"
+      }
+    ],
+    "one_rule": "Dev rollback returns to what was actually served before the Root (previous_backend_sha from /bff/version after a verified deployed_not_accepted Root with frontend unchanged), while the FE deployment.json pair stays the frontend controller's predecessor identity (previous_fe_manifest_backend_sha)."
+  },
+  "previous_backend_consumer_audit": [
+    {
+      "consumer": ".github/workflows/nonprod-deploy.yml (deploy-dev.rollback_baseline)",
+      "value_used": "emits both sha (served backend) and manifest_backend_sha (FE manifest backend); records both plus observed_live_bff_sha and deployed_not_accepted_run_id in rollback-baseline.json",
+      "changed": true,
+      "rationale": "Single admission gate before lease: promotes served BFF only when on origin/dev and matched to latest backend-switching Root with outcome=deployed_not_accepted and frontend_deploy.run_id=null; all other drift fails closed before lease."
+    },
+    {
+      "consumer": ".github/workflows/nonprod-deploy.yml (deploy-dev.artifact_baseline) -> scripts/capture_dev_artifact_baseline.py -> scripts/dev_release_artifact_driver.py capture",
+      "value_used": "served backend (previous_backend_sha) for Compose worktree, running images, stack baseline, and /bff/version; optional --previous-fe-manifest-backend-sha (only when different) for FE deployment.json capture and seal_result verification",
+      "changed": true,
+      "rationale": "Captures the actually running VM images/Compose while verifying the unchanged served FE deployment.json without forging bffCommit."
+    },
+    {
+      "consumer": ".github/workflows/nonprod-deploy.yml (deploy-dev.deploy) -> scripts/deploy_nonprod_vm.sh -> run_dev_artifact_driver (seal-candidate, verify, restore) & dev_release_artifact_retention.py",
+      "value_used": "served backend (PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA / PANTHEON_DEV_ROLLBACK_BACKEND_SHA) for candidate seal, in-script rollback, Compose, and retention; forwards optional PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA over SSH to driver _load",
+      "changed": true,
+      "rationale": "Candidate seal and in-script rollback verify and restore the running served backend while loading the baseline manifest whose frontend.backend_sha is the unchanged FE manifest backend."
+    },
+    {
+      "consumer": ".github/workflows/nonprod-deploy.yml (deploy-dev.deploy_compensation) -> scripts/dev_artifact_compensation_evidence.py (runner-local) -> scripts/deploy_nonprod_vm.sh",
+      "value_used": "served backend (PANTHEON_ROLLBACK_BACKEND_SHA) for compensation lease expectedBackendSha, Compose, restore/verify, and /bff/version readback; PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA for baseline seal verification and rollback.env export when different",
+      "changed": true,
+      "rationale": "Deploy-job compensation restores the actually running served backend images and Compose."
+    },
+    {
+      "consumer": ".github/workflows/nonprod-deploy.yml (coordinate-dev-release.frontend_release) -> scripts/cross_repo_release_controller.py --predecessor-bff-sha",
+      "value_used": "FE manifest backend (needs.deploy-dev.outputs.previous_fe_manifest_backend_sha)",
+      "changed": true,
+      "rationale": "cross_repo_release_controller.py verifies the served FE deployment.json predecessor pair and is intentionally unchanged."
+    },
+    {
+      "consumer": ".github/workflows/nonprod-deploy.yml (coordinate-dev-release.final_artifact_verify & compensation) -> scripts/compensate_cross_repo_release.sh -> scripts/dev_artifact_compensation_evidence.py (actions-download) -> scripts/deploy_nonprod_vm.sh",
+      "value_used": "served backend (PANTHEON_ROLLBACK_BACKEND_SHA) for rollback lease/restore/verify; PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA for baseline seal verification and artifact-compensation.env export when different",
+      "changed": true,
+      "rationale": "Admit-job final verify and rollback compensation operate on the served backend images and Compose while validating the sealed baseline manifest."
+    },
+    {
+      "consumer": "scripts/cross_repo_release_controller.py",
+      "value_used": "--predecessor-bff-sha supplied by workflow (FE manifest backend)",
+      "changed": false,
+      "rationale": "No change needed; file also owned separately by DEV-DEPLOY-SCRIPT-DEAD-PATH-DELETION-20261209."
+    },
+    {
+      "consumer": "scripts/dev_candidate_receipt.py",
+      "value_used": "8-field canonical identity (previous_backend_sha = served backend)",
+      "changed": false,
+      "rationale": "8-field identity schema is unchanged."
+    },
+    {
+      "consumer": "scripts/fetch_dev_artifact_evidence.py",
+      "value_used": "explicit --artifact-id/--artifact-sha256 fetch verifies Actions metadata and ZIP digest only; separate manual restore-accepted-baseline mode targets an accepted FE pair where previous_backend_sha == accepted_backend_sha",
+      "changed": false,
+      "rationale": "No change needed on the Root deploy/admit path."
+    }
+  ],
+  "dry_replays": {
+    "root_48203338889_agree": {
+      "returncode": 0,
+      "github_api_calls": [],
+      "outputs": {
+        "sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+        "manifest_backend_sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+        "frontend_sha": "0568a17c4b2a23deef8da1df801a819bca151c0f"
+      },
+      "rollback_baseline_json": {
+        "schema_version": "pantheon.dev-release-rollback-baseline.v1",
+        "baseline_source": "accepted_frontend_pair_manifest+live_bff_match",
+        "previous_backend_sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+        "previous_fe_manifest_backend_sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+        "previous_frontend_sha": "0568a17c4b2a23deef8da1df801a819bca151c0f",
+        "observed_live_bff_sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+        "deployed_not_accepted_run_id": null
+      }
+    },
+    "root_48282927391_drift_after_deployed_not_accepted": {
+      "returncode": 0,
+      "github_api_calls": [
+        "/repos/ajoe734/pantheon/actions/workflows/nonprod-deploy.yml/runs?branch=dev&event=workflow_dispatch&status=completed&per_page=30",
+        "/repos/ajoe734/pantheon/actions/runs/48203338889/jobs?per_page=100",
+        "/repos/ajoe734/pantheon/actions/runs/48203338889/artifacts?per_page=100",
+        "/repos/ajoe734/pantheon/actions/artifacts/16241377299/zip",
+        "/blob/16241377299.zip"
+      ],
+      "outputs": {
+        "sha": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+        "manifest_backend_sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+        "frontend_sha": "0568a17c4b2a23deef8da1df801a819bca151c0f"
+      },
+      "rollback_baseline_json": {
+        "schema_version": "pantheon.dev-release-rollback-baseline.v1",
+        "baseline_source": "accepted_frontend_pair_manifest+served_bff_after_deployed_not_accepted",
+        "previous_backend_sha": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+        "previous_fe_manifest_backend_sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+        "previous_frontend_sha": "0568a17c4b2a23deef8da1df801a819bca151c0f",
+        "observed_live_bff_sha": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+        "deployed_not_accepted_run_id": "48203338889"
+      }
+    },
+    "live_github_api_drift_py_verification": {
+      "checked_at_utc": "2026-12-09T13:29:45Z",
+      "observed_backend_sha": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+      "manifest_backend_sha": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+      "manifest_frontend_sha": "0568a17c4b2a23deef8da1df801a819bca151c0f",
+      "verified_deployed_not_accepted_run_id": "48203338889",
+      "served_bff_on_origin_dev": true,
+      "manifest_bff_on_origin_dev": true
+    }
+  },
+  "hosted_readonly_check": {
+    "checked_at_utc": "2026-12-09T13:29:45Z",
+    "writes_performed": false,
+    "root_dispatched_or_cancelled": false,
+    "bff_url": "https://api.dev.mvl-cap.tw",
+    "fe_url": "https://app.dev.mvl-cap.tw",
+    "bff_health_status": 200,
+    "bff_version_status": 200,
+    "bff_source_commit_sha": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c",
+    "bff_config_posture": {
+      "auth_mode": "strict",
+      "auth_stub": false,
+      "dev_login_enabled": true,
+      "mfa_required": false
+    },
+    "fe_deployment_json_status": 200,
+    "fe_deployment_json_bytes_len": 6040,
+    "fe_deployment_json_sha256": "1625ab7ba7ca6421c1f2f9391a4f01357141d32773332c85ce5c2d2b7f9b2070",
+    "fe_deployment_state": "accepted",
+    "fe_frontend_sha": "0568a17c4b2a23deef8da1df801a819bca151c0f",
+    "fe_bff_commit": "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8",
+    "strict_auth_anonymous_me_status": 401,
+    "strict_auth_invalid_bearer_me_status": 401
+  },
+  "runtime_budget": {
+    "new_recurring_job_or_emitter": false,
+    "new_persistent_writer": false,
+    "artifact_delta": "Adds 2 JSON fields (~100 B) to existing per-run rollback-baseline.json inside the 30-day retained Actions upload pantheon-dev-release-admission-<run>-<attempt>; zero VM disk growth."
+  },
+  "verification": {
+    "focused_tests_added": [
+      "scripts/test_dev_release_artifact_driver.py::test_reproduces_root_48282927391_public_bff_mismatch_then_passes_with_served_baseline",
+      "scripts/test_dev_release_artifact_driver.py::test_previous_fe_manifest_backend_sha_invalid_or_mismatched_fails_closed",
+      "scripts/test_dev_environment_lease_deploy_contract.py::test_rollback_baseline_step_agree_matches_existing_behavior_without_api_calls",
+      "scripts/test_dev_environment_lease_deploy_contract.py::test_rollback_baseline_step_accepts_served_bff_after_deployed_not_accepted_root",
+      "scripts/test_dev_environment_lease_deploy_contract.py::test_rollback_baseline_step_fails_closed_on_unexplained_drift_on_dev",
+      "scripts/test_dev_environment_lease_deploy_contract.py::test_rollback_baseline_step_fails_closed_when_drift_sha_is_not_on_dev",
+      "scripts/test_dev_environment_lease_deploy_contract.py::test_rollback_baseline_step_fails_closed_when_latest_root_was_not_deployed_not_accepted_or_switched_fe",
+      "scripts/test_nonprod_dev_artifact_workflow.py::test_rollback_baseline_consumer_split_between_served_bff_and_fe_manifest",
+      "scripts/test_nonprod_dev_artifact_workflow.py::test_deploy_nonprod_vm_forwards_and_validates_previous_fe_manifest_backend_sha",
+      "scripts/test_capture_dev_artifact_baseline.py::test_mixed_served_bff_and_fe_manifest_backend_remote_script_and_seal",
+      "scripts/test_capture_dev_artifact_baseline.py::test_main_seals_mixed_served_bff_baseline_via_fake_transport",
+      "scripts/test_dev_artifact_compensation_evidence.py::test_mixed_served_bff_baseline_prepare_readback_and_compensation"
+    ],
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifact_driver.py",
+        "result": "333 passed in 85.43s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_cross_repo_release_controller.py scripts/test_dev_deploy_worktree_isolation_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_capture_dev_artifact_baseline.py scripts/test_dev_artifact_compensation_evidence.py",
+        "result": "593 passed in 28.38s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py -k rollback_baseline",
+        "result": "50 passed, 224 deselected in 8.80s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check && .venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_test_inventory.py",
+        "result": "wall-clock check ok; 18 passed in 0.93s (exit 0)"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "finding": "scripts/test_dev_environment_lease_deploy_contract.py::test_dev_root_phase_failure_prevents_release_admission_and_switch (line 1358) fails on origin/dev because PR #8617 (8c4e02f69, DEV-COMPENSATION-RETAG-BASELINE-20261208) added `repoint_dev_compose_image_refs || true;` to scripts/deploy_nonprod_vm.sh:9647 without updating that exact-string assertion.",
+      "scope_relation": "outside_task_scope_preexisting_on_origin_dev",
+      "recommended_register_class": "RC1 (dev deployment test contract sync for DEV-COMPENSATION-RETAG-BASELINE-20261208)"
+    }
+  ]
+}

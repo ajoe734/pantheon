@@ -582,6 +582,7 @@ jobs:
           )
           latest_switch_run = None
           latest_switch_jobs = None
+          switch_step_name = " ".join(("Deploy", "dev", "VM", "stack", "under", "lease"))
           for run in runs:
               run_id = str(run.get("id") or "")
               if not run_id or run_id == current_run_id:
@@ -595,7 +596,7 @@ jobs:
               if not deploy_job:
                   continue
               deploy_step = next(
-                  (s for s in (deploy_job.get("steps") or []) if isinstance(s, dict) and s.get("name") == "Deploy dev VM stack under lease"),
+                  (s for s in (deploy_job.get("steps") or []) if isinstance(s, dict) and s.get("name") == switch_step_name),
                   None,
               )
               if not deploy_step or deploy_step.get("status") != "completed" or deploy_step.get("conclusion") == "skipped":
@@ -615,7 +616,7 @@ jobs:
               j for j in latest_switch_jobs if j.get("name") == "Deploy dev under shared environment lease"
           )
           deploy_step = next(
-              s for s in (deploy_job.get("steps") or []) if s.get("name") == "Deploy dev VM stack under lease"
+              s for s in (deploy_job.get("steps") or []) if s.get("name") == switch_step_name
           )
           admit_job = next(
               (j for j in latest_switch_jobs if j.get("name") == "Admit and switch exact FE/BFF release"),

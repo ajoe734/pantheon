@@ -619,3 +619,75 @@ def test_rollback_baseline_consumer_split_between_served_bff_and_fe_manifest():
         env = step(COORDINATE, name)["env"]
         assert env["PANTHEON_ROLLBACK_BACKEND_SHA"] == "${{ needs.deploy-dev.outputs.previous_backend_sha }}"
         assert env["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}"
+
+
+def test_deploy_nonprod_vm_forwards_and_validates_previous_fe_manifest_backend_sha():
+    deploy_script = ROOT / "scripts/deploy_nonprod_vm.sh"
+    text = deploy_script.read_text(encoding="utf-8")
+    assert subprocess.run(["bash", "-n", str(deploy_script)], capture_output=True).returncode == 0
+    assert "PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA" in text
+    assert '--previous-fe-manifest-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}"' in text
+    assert 'artifact restore requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA' in text
+    assert 'sealed artifact operation requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA' in text
+
+    # Malformed PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA fails closed in CLI preflight.
+    env = {
+        **os.environ,
+        "PANTHEON_DEV_ARTIFACT_MANIFEST_SHA256": "1" * 64,
+        "PANTHEON_DEV_ARTIFACT_DRIVER_SHA256": "2" * 64,
+        "PANTHEON_DEV_ARTIFACT_LIBRARY_SHA256": "3" * 64,
+        "PANTHEON_DEV_ARTIFACT_CANDIDATE_ID": "4" * 64,
+        "PANTHEON_DEV_ARTIFACT_CONTROLLER_SHA": "a" * 40,
+        "PANTHEON_DEV_ARTIFACT_CANDIDATE_BACKEND_SHA": "b" * 40,
+        "PANTHEON_DEV_ARTIFACT_CANDIDATE_FRONTEND_SHA": "c" * 40,
+        "PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA": "d" * 40,
+        "PANTHEON_DEV_ARTIFACT_PREVIOUS_FRONTEND_SHA": "e" * 40,
+        "PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA": "not-a-sha",
+        "PANTHEON_DEV_ARTIFACT_MANIFEST_PATH": "/tmp/manifest.json",
+        "PANTHEON_DEV_ARTIFACT_DRIVER_PATH": "/tmp/driver.py",
+        "PANTHEON_DEV_ARTIFACT_COMPOSE_FILE": "/tmp/docker-compose.yml",
+        "PANTHEON_DEV_ARTIFACT_RUN_ID": "12345",
+        "PANTHEON_DEV_ARTIFACT_ATTEMPT": "1",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(deploy_script),
+            "--environment",
+            "dev",
+            "--component",
+            "bff",
+            "--sha",
+            "d" * 40,
+            "--artifact-verify",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode != 0
+    assert "artifact restore requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA" in res.stderr
+
+    # Valid mixed SHA passes CLI preflight --dry-run.
+    env["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] = "f" * 40
+    ok = subprocess.run(
+        [
+            "bash",
+            str(deploy_script),
+            "--environment",
+            "dev",
+            "--component",
+            "bff",
+            "--sha",
+            "d" * 40,
+            "--artifact-verify",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stderr

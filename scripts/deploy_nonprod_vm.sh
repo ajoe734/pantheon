@@ -235,6 +235,10 @@ validate_artifact_restore_request() {
     [[ "${!variable:-}" =~ ^[0-9a-f]{40}$ ]] \
       || error "artifact restore requires ${variable}"
   done
+  if [[ -n "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" ]]; then
+    [[ "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}" =~ ^[0-9a-f]{40}$ ]] \
+      || error "artifact restore requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"
+  fi
   for name in MANIFEST_PATH DRIVER_PATH COMPOSE_FILE; do
     local variable="PANTHEON_DEV_ARTIFACT_${name}"
     [[ "${!variable:-}" == /* ]] || error "artifact restore requires absolute ${variable}"
@@ -454,6 +458,7 @@ Environment overrides:
   PANTHEON_DEV_ARTIFACT_ATTEMPT PANTHEON_DEV_ARTIFACT_CONTROLLER_SHA
   PANTHEON_DEV_ARTIFACT_CANDIDATE_BACKEND_SHA PANTHEON_DEV_ARTIFACT_CANDIDATE_FRONTEND_SHA
   PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA PANTHEON_DEV_ARTIFACT_PREVIOUS_FRONTEND_SHA
+  PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA
   PANTHEON_DEV_ARTIFACT_GUARD_CHANNEL_FD (created by the VM transport watchdog)
   DEV_DEPLOY_DEADLINE_SECONDS DEV_DEPLOY_TIMEOUT_SECONDS
   PANTHEON_DEPLOY_WORKTREE_ROOT
@@ -1092,6 +1097,7 @@ ssh_bash() {
     PANTHEON_DEV_ARTIFACT_ATTEMPT PANTHEON_DEV_ARTIFACT_CONTROLLER_SHA \
     PANTHEON_DEV_ARTIFACT_CANDIDATE_BACKEND_SHA PANTHEON_DEV_ARTIFACT_CANDIDATE_FRONTEND_SHA \
     PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA PANTHEON_DEV_ARTIFACT_PREVIOUS_FRONTEND_SHA \
+    PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA \
     PANTHEON_DEV_ARTIFACT_FE_MANIFEST_SHA256 PANTHEON_DEV_ARTIFACT_FE_DIST_SHA256 \
     PANTHEON_DEV_ARTIFACT_FE_TARGET PANTHEON_DEV_ENVIRONMENT_LEASE_GUARD_LEASE_ID \
     PANTHEON_DEV_ARTIFACT_SEALED_FROM_JSON PANTHEON_DEV_ARTIFACT_SEALED_TO_JSON \
@@ -8641,6 +8647,10 @@ run_dev_artifact_driver() {
     || error "artifact operation requires the remote watchdog's private guard FD"
   [[ -z "${PANTHEON_DEV_ROLLBACK_BACKEND_SHA:-}" || "${PANTHEON_DEV_ROLLBACK_BACKEND_SHA}" == "${PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA}" ]] \
     || error "requested rollback SHA differs from the sealed previous backend"
+  if [[ -n "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" ]]; then
+    [[ "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}" =~ ^[0-9a-f]{40}$ ]] \
+      || error "sealed artifact operation requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"
+  fi
 
   # Authenticate the stable driver and its sibling library before executing
   # either. Never import an unverified copy from a candidate or prior checkout.
@@ -8739,6 +8749,10 @@ ARTIFACT_PY
   # Explicit opt-in only (exact-artifact roundtrip); ordinary releases never pass the flag.
   local -a roundtrip_args=()
   [[ "${PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY:-}" == "true" ]] && roundtrip_args=(--roundtrip-steady)
+  local -a fe_manifest_backend_args=()
+  if [[ -n "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" && "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}" != "${PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA}" ]]; then
+    fe_manifest_backend_args=(--previous-fe-manifest-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA}")
+  fi
   with_dev_bff_runtime_env "${runtime_sha}" false \
     python3 "${PANTHEON_DEV_ARTIFACT_DRIVER_PATH}" "${operation}" \
       --scope "${artifact_scope}" "${roundtrip_args[@]}" \
@@ -8750,6 +8764,7 @@ ARTIFACT_PY
       --candidate-frontend-sha "${PANTHEON_DEV_ARTIFACT_CANDIDATE_FRONTEND_SHA}" \
       --previous-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA}" \
       --previous-frontend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FRONTEND_SHA}" \
+      "${fe_manifest_backend_args[@]}" \
       --compose-file "${compose_file}" \
       --manifest "${PANTHEON_DEV_ARTIFACT_MANIFEST_PATH}" \
       --manifest-sha256 "${PANTHEON_DEV_ARTIFACT_MANIFEST_SHA256}" \
