@@ -1,0 +1,571 @@
+{
+ "task": "TEST-WALL-CLOCK-SWEEP-SOURCE-DATA-20261209",
+ "files": [
+  {
+   "file": "services/foundation/tests/test_health.py",
+   "tests_rewritten": [
+    "test_fastapi_blocking_callable_does_not_stall_event_loop"
+   ],
+   "replacement_used": "event proof (removed elapsed assert; kept blocked.done() False while lock held; added watchdog timer so a regression fails instead of hanging)",
+   "injection": {
+    "description": "made metrics_route async (runs on event loop)",
+    "product_file": "services/foundation/health.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 2.33,
+   "after_seconds": 2.17,
+   "remaining_polling_waits_count": 1,
+   "residual": null
+  },
+  {
+   "file": "services/incidents/test_read_sweep_cost.py",
+   "tests_rewritten": [
+    "test_ac7_fifty_sequential_open_only_requests_under_50ms_median (renamed ..._do_no_store_work)"
+   ],
+   "replacement_used": "structural counts (write_guard/load/deepcopy/save == 0 over 50 reads)",
+   "injection": {
+    "description": "acquire store._write_guard on each GET /api/incidents",
+    "product_file": "services/incidents/main.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 8.06,
+   "after_seconds": 7.66,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/knowledge/test_case_file.py",
+   "tests_rewritten": [
+    "test_search_gateway_timeout_is_bounded_named_and_does_not_fail_other_sources"
+   ],
+   "replacement_used": "patched urlopen records timeout passed to search call (== 1.0, not 15 default) and raises TimeoutError; no real server/sleep",
+   "injection": {
+    "description": "search call timeout=15.0 instead of search_timeout_seconds()",
+    "product_file": "services/knowledge/case_file.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 6.12,
+   "after_seconds": 4.49,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/loop-control/test_store_evidence_refs_bound.py",
+   "tests_rewritten": [
+    "test_oversized_row_shrinks_within_one_second (renamed ..._shrinks_to_bound)"
+   ],
+   "replacement_used": "structural: merged length == 50 and newest kept; timing asserts removed",
+   "injection": {
+    "description": "per-class limit made unbounded",
+    "product_file": "services/loop-control/store.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 0.44,
+   "after_seconds": 0.29,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/reconciliation-drift/tests/test_reconciliation_drift_consumer.py",
+   "tests_rewritten": [
+    "test_tick_budget_bounds_slow_downstream_and_drains_across_ticks"
+   ],
+   "replacement_used": "injected clock (consumer.time patched) + fake post_events advancing 0.4s; assert posts per tick <=2, drained over >=2 ticks; no real HTTP server/sleep",
+   "injection": {
+    "description": "removed tick_deadline check in post loop",
+    "product_file": "services/reconciliation-drift/consumer.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 6.28,
+   "after_seconds": 4.56,
+   "remaining_polling_waits_count": 1,
+   "residual": null
+  },
+  {
+   "file": "services/memory/test_hindsight_index.py",
+   "tests_rewritten": [
+    "test_slow_index_does_not_block_canonical_writes_and_keeps_document_order",
+    "test_outage_retry_backoff_does_not_block_concurrent_canonical_writes",
+    "test_rebuild_orders_concurrent_writes_after_bank_repopulation_without_blocking_writers"
+   ],
+   "replacement_used": "event proof: writes run in a bounded-join thread helper while the gate stays unset; no clock",
+   "injection": {
+    "description": "schedule_mirror runs mirror_entry inline (writes wait on the gated index call)",
+    "product_file": "services/memory/hindsight_index.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 5.43,
+   "after_seconds": 5.15,
+   "remaining_polling_waits_count": 6,
+   "residual": null
+  },
+  {
+   "file": "services/memory/test_search_retrieval.py",
+   "tests_rewritten": [
+    "test_slow_recall_returns_keyword_fallback_within_deadline"
+   ],
+   "replacement_used": "event proof: recall blocks on an Event; fallback returned while it is unset",
+   "injection": {
+    "description": "dropped timeout in future.result() of bounded_recall_canonical_ids",
+    "product_file": "services/memory/hindsight_index.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 1.78,
+   "after_seconds": 1.22,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/search/tests/test_search_refresh.py",
+   "tests_rewritten": [
+    "test_backlog_ten_times_batch_drains_with_no_double_embed",
+    "test_refresh_endpoint_single_flight_returns_in_progress"
+   ],
+   "replacement_used": "structural count (embeds per run <= batch) and event proof (backend gate, no sleeps)",
+   "injection": {
+    "description": "single-flight lock made blocking (acquire timeout=60); and batch cap removed in pipeline loop",
+    "product_file": "services/search/main.py; services/search/index_pipeline.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 4.38,
+   "after_seconds": 5.25,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/registry/test_alpha_template_seed_postgres.py",
+   "tests_rewritten": [
+    "test_fresh_and_rerun_seeding_cost_is_constant_per_template (was test_fresh_and_rerun_seeding_under_ten_seconds)",
+    "test_single_register_if_absent_cost_is_constant (was test_single_register_if_absent_p50_under_100ms)"
+   ],
+   "replacement_used": "structural counts: SQL statements and rows fetched per register_if_absent via counting psycopg cursor",
+   "injection": {
+    "description": "extra full-table SELECT fetchall (and extra statements) in insert_if_absent",
+    "product_file": "services/foundation/postgres_json_store.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 21.46,
+   "after_seconds": 21.74,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/search/tests/test_embedding_cpu_bound.py",
+   "tests_rewritten": [],
+   "replacement_used": "none: baseline entry _benchmark_driver.probe is allowed:true (asserts samples collected/no errors, no latency bound); opt-in benchmark, 2 pre-existing skips (ONNX model not mounted)",
+   "injection": {
+    "description": "n/a",
+    "product_file": "",
+    "failed_as_expected": false,
+    "reverted": true
+   },
+   "before_seconds": 2.05,
+   "after_seconds": 2.05,
+   "remaining_polling_waits_count": 4,
+   "residual": "allowed baseline entry; file untouched"
+  },
+  {
+   "file": "services/registry/test_strategy_summary_page_bounded.py",
+   "tests_rewritten": [
+    "test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families"
+   ],
+   "replacement_used": "structural counts: bytes of SQL column text decoded (legacy vs bounded) and full rows extracted from PG store; no clock",
+   "injection": {
+    "description": "project_strategy_spec_summary_page loads full rows for all matched rows instead of the page (decoded-byte reduction 3.2% < 70%)",
+    "product_file": "services/registry/storage.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 34.55,
+   "after_seconds": 21.46,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/registry/test_regime_evaluate_memory_bound.py",
+   "tests_rewritten": [
+    "test_hosted_scale_9148_strategy_specs_memory_bound_benchmark"
+   ],
+   "replacement_used": "structural count: bytes passed to json.loads (counting patched loads) bounded vs legacy; evidence keys now *_decoded_bytes",
+   "injection": {
+    "description": "regime_strategy_spec_rows_from_columns json-loads a 5500-byte payload per row (assert 41771184 < 63642636*0.25 failed)",
+    "product_file": "services/registry/pg_store.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 21.24,
+   "after_seconds": 20.92,
+   "remaining_polling_waits_count": 0,
+   "residual": "Pre-existing 1 skip in this file (test_evaluate_route_never_calls_list_views... importorskip numpy) because numpy is absent from the venv; not touched by this change. The real-Postgres test still records (unasserted) elapsed ms into evidence output."
+  },
+  {
+   "file": "services/telemetry/test_main_routes.py",
+   "tests_rewritten": [
+    "TestTelemetryDurableLineageReadRestart.test_08_owned_pg_exclusive_lock_fetch_deadline_fails_closed_within_bounds",
+    "TestTelemetryDurableLineageReadRestart.test_13_cold_historical_sparse_binding_indexed_read_and_negatives",
+    "TestTelemetryDurableLineageReadRestart.test_14_canonical_binding_reader_capacity_equivalence_and_malformed_types",
+    "TestTelemetryDurableLineageReadRestart.test_15_canonical_binding_reader_disjoint_branch_union_all_capacity_and_skew_equivalence"
+   ],
+   "replacement_used": "test_08: event proof (lock held until test releases; fetch must raise while held) plus recorded asyncpg statement timeout <= 5.0; 13/14/15: capture executed SQL and assert EXPLAIN plan has no Seq Scan (structural)",
+   "injection": {
+    "description": "(a) _sync default deadline 5s->25s: test_08 failed (recorded timeout 24.96); (b) lower() on binding predicates: 13/14/15 failed with sequential scan",
+    "product_file": "services/telemetry/ingest_svc.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 20.0,
+   "after_seconds": 15.9,
+   "remaining_polling_waits_count": 1,
+   "residual": "test_08 no longer asserts a lower bound on deadline nor wall-clock upper bound; deadline bound is proven by the statement timeout passed to asyncpg and the raise-while-lock-held event proof."
+  },
+  {
+   "file": "services/source_ingestion/test_postgres_store.py",
+   "tests_rewritten": [
+    "test_bounded_distillation_real_pg_backlog_and_revisions",
+    "test_change_reader_lower_xid_commits_after_higher_read"
+   ],
+   "replacement_used": "polling wait with deadline now fails via pytest.fail after the loop instead of asserting on the clock",
+   "injection": {
+    "description": "change-reader snapshot bound switched from pg_snapshot_xmin to xmax (lower-xid commit lost); lower_xid test failed on low_bound assertion. The deadline path itself is only a hang guard and cannot be tripped by a product regression.",
+    "product_file": "services/source_ingestion/pg_store.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 27.9,
+   "after_seconds": 19.6,
+   "remaining_polling_waits_count": 2,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/test_service.py",
+   "tests_rewritten": [
+    "test_bounded_jobs_listing_at_hosted_scale_stays_small_and_fast"
+   ],
+   "replacement_used": "structural call counts (bounded form calls list_runs_page once, never list_runs/list_receipts) plus existing byte bound",
+   "injection": {
+    "description": "bounded jobs listing additionally calls list_runs() and list_receipts()",
+    "product_file": "services/source_ingestion/routers/ingest_operations.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 31.2,
+   "after_seconds": 25.7,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_retention.py",
+   "tests_rewritten": [
+    "test_hosted_shape_sweep_of_300_expired_warrants_is_bounded_and_never_blocks_snapshot_io (latency asserts removed, measurements kept as evidence only; env-gated RETENTION_SHAPED, verified to run with RETENTION_SHAPED=1)",
+    "new always-run test_snapshot_delete_uses_bounded_transactions_and_never_blocks_readers"
+   ],
+   "replacement_used": "event proof (reader served while delete transaction held open) + structural transaction count/size <= SNAPSHOT_BATCH",
+   "injection": {
+    "description": "sweeper deletes all expired snapshot symbols in one batch instead of SNAPSHOT_BATCH",
+    "product_file": "services/source_ingestion/retention.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 261.3,
+   "after_seconds": 237.1,
+   "remaining_polling_waits_count": 3,
+   "residual": "hosted-shape test keeps its pre-existing RETENTION_SHAPED skipif (opt-in benchmark, not newly added); file shows 1 skipped"
+  },
+  {
+   "file": "services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py",
+   "tests_rewritten": [
+    "test_lock_held_past_budget_fails_with_typed_error",
+    "test_budget_shorter_than_one_lock_timeout_bounds_the_wait"
+   ],
+   "replacement_used": "patched pg_store clock + recording sleep; lock wait simulated by advancing the fake clock by the recorded SET lock_timeout; assert recorded lock_timeouts and fake elapsed",
+   "injection": {
+    "description": "_DdlLockBudget.attempt_timeout stops clamping to remaining budget",
+    "product_file": "services/source_ingestion/pg_store.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 12.4,
+   "after_seconds": 7.4,
+   "remaining_polling_waits_count": 1,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_pg_connection_reuse.py",
+   "tests_rewritten": [
+    "test_hosted_shaped_store_starts_inside_healthcheck_budget"
+   ],
+   "replacement_used": "structural counts of connections (<=1) and statements (<=3) during startup of the hosted-shaped store",
+   "injection": {
+    "description": "extra statement per replayed row (first 20) during startup replay",
+    "product_file": "services/source_ingestion/pg_store.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 12.1,
+   "after_seconds": 7.4,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_snapshot_min_closes_window.py",
+   "tests_rewritten": [
+    "test_latency_hosted_shape_50_symbols_504"
+   ],
+   "replacement_used": "structural partition-read count per request (exactly 504-60 < 520 stored days), one snapshot lookup, zero partitions for the 60-close path; 3x repeat loop dropped",
+   "injection": {
+    "description": "join reads MAX_WINDOW_CLOSES (460) partitions then slices",
+    "product_file": "services/source_ingestion/daily_bars_reader.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 106.3,
+   "after_seconds": 63.1,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_collector_bundle_connector.py",
+   "tests_rewritten": [
+    "_measure_real_size_sweep (used by test_real_size_two_day_sweep_continues_and_preserves_newest_priority)"
+   ],
+   "replacement_used": "injected model clock only: removed host wall time from the 48h extrapolation assertion; wall reported in the print line only",
+   "injection": {
+    "description": "HISTORY/LATEST raw read concurrency 16/4 -> 2 (and ->1)",
+    "product_file": "services/source_ingestion/connectors/collector_bundle.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 91.26,
+   "after_seconds": 72.89,
+   "remaining_polling_waits_count": 2,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_collector_market_provenance_bound.py",
+   "tests_rewritten": [
+    "test_pg_two_year_reload_budget_with_existing_population",
+    "test_real_pg_30_day_controller_backfill"
+   ],
+   "replacement_used": "structural count: reload issues exactly one row SELECT (<=3 statements) and startup_facts rows_read equals total rows; tracemalloc peak bound kept",
+   "injection": {
+    "description": "per-row SELECT 1 inside PostgresSourceEvidenceRepository.reload loop",
+    "product_file": "services/source_ingestion/pg_store.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 131.02,
+   "after_seconds": 88.47,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_collector_newest_session_progress.py",
+   "tests_rewritten": [
+    "test_hosted_size_sessions_through_controller_and_real_persistence"
+   ],
+   "replacement_used": "injected model clock only (transport latency); host wall time reported but not asserted",
+   "injection": {
+    "description": "LATEST_CLOSE_RAW_READ_CONCURRENCY 4 -> 1",
+    "product_file": "services/source_ingestion/connectors/collector_bundle.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 68.33,
+   "after_seconds": 43.69,
+   "remaining_polling_waits_count": 2,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_scheduled_connector.py",
+   "tests_rewritten": [
+    "test_real_controller_drains_1349_t86_rows_before_daily_cadence",
+    "test_real_controller_real_size_backfill_fits_timeout_and_shared_48h_budget"
+   ],
+   "replacement_used": "injected model clock (270ms per read, patched collector_bundle.time) replacing perf_counter/monotonic",
+   "injection": {
+    "description": "raw read concurrency reduced to 1 and 2 in collector_bundle.py",
+    "product_file": "services/source_ingestion/connectors/collector_bundle.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 157.21,
+   "after_seconds": 137.21,
+   "remaining_polling_waits_count": 7,
+   "residual": null,
+   "followup": "1349-row test: model-clock cost made a pure function of read count after a loaded run exposed scheduling-dependent sharing; injection (duplicate raw read, collector_bundle.py:724) fails it; reverted"
+  },
+  {
+   "file": "services/source_ingestion/tests/test_discovery_summary.py",
+   "tests_rewritten": [
+    "test_scale_read_uses_indexes_and_counters_only",
+    "test_scale_route_never_reads_seed_store_or_evidence"
+   ],
+   "replacement_used": "structural count (traced SQL statement count <= 12, existing index-plan and forbidden-store assertions kept); elapsed asserts removed",
+   "injection": {
+    "description": "50 extra SELECTs after _read_queue",
+    "product_file": "services/source_ingestion/discovery_summary.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 33.86,
+   "after_seconds": 27.32,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_ingest_schedule_incremental_replay.py",
+   "tests_rewritten": [
+    "test_real_shape_registry_read_after_appends_is_under_300ms -> test_real_shape_registry_read_after_appends_reads_only_the_tail"
+   ],
+   "replacement_used": "structural bytes/seek counts (existing read spy); timing helper removed",
+   "injection": {
+    "description": "incremental reader seeks to 0 instead of _read_offset",
+    "product_file": "services/source_ingestion/scheduler.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 9.15,
+   "after_seconds": 7.24,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_semantic_extraction.py",
+   "tests_rewritten": [
+    "test_loopback_http_slow_trickle_wall_clock_timeout",
+    "test_loopback_http_keepalive_content_length_does_not_stall",
+    "test_loopback_http_error_trickle_deadline_timeout",
+    "test_provider_remaining_timeout_and_deadline_enforcement"
+   ],
+   "replacement_used": "patched client clock + recording sleep; lockstep trickle with bytes-written bound; event proof for keepalive",
+   "injection": {
+    "description": "disabled wall-clock deadline checks in body/socket/request reads and passed original timeout to provider",
+    "product_file": "services/source_ingestion/semantic_extraction_client.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 5.01,
+   "after_seconds": 4.02,
+   "remaining_polling_waits_count": 2,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_snapshot_current_record_store.py",
+   "tests_rewritten": [
+    "test_second_writer_gets_a_retryable_error_after_two_seconds -> test_second_writer_gets_a_retryable_error_when_the_busy_timeout_is_exhausted"
+   ],
+   "replacement_used": "configuration count (busy_timeout_ms and PRAGMA == 2000) plus behaviour with timeout lowered to 1 ms",
+   "injection": {
+    "description": "DEFAULT_BUSY_TIMEOUT_MS=30000; and lock error no longer mapped to retryable busy",
+    "product_file": "services/source_ingestion/snapshot_current_store.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 414.38,
+   "after_seconds": 305.22,
+   "remaining_polling_waits_count": 4,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_snapshot_universe.py",
+   "tests_rewritten": [
+    "test_first_request_seeds_byte_identical_snapshot_within_two_seconds -> ..._with_bounded_reads"
+   ],
+   "replacement_used": "structural counts (files_read == 60, prefiltered lines == 60)",
+   "injection": {
+    "description": "removed the cheap line prefilter",
+    "product_file": "services/source_ingestion/snapshot_universe.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 15.45,
+   "after_seconds": 14.19,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  },
+  {
+   "file": "services/source_ingestion/tests/test_source_readiness_bounded.py",
+   "tests_rewritten": [
+    "test_health_and_readiness_use_bounded_controller_summary_for_260_connectors"
+   ],
+   "replacement_used": "existing forbidden-store call recording (calls == []); elapsed assert removed",
+   "injection": {
+    "description": "health() calls runtime.connector_store.list_configs()",
+    "product_file": "services/source_ingestion/main.py",
+    "failed_as_expected": true,
+    "reverted": true
+   },
+   "before_seconds": 2.82,
+   "after_seconds": 2.33,
+   "remaining_polling_waits_count": 0,
+   "residual": null
+  }
+ ],
+ "wall_seconds_total_before": 1513.8,
+ "wall_seconds_total_after": 1175.7,
+ "loaded_runs": {
+  "command": "12 (nproc) busy-loop processes kept running while pytest ran each file group; 5 consecutive passes (scratch scripts run.sh/grp.sh)",
+  "results": [
+   "pass 1 batch 7: (initial run had the 1349 test failing; rewritten and re-verified)",
+   "pass 1 batch 7: 84 passed, 1 skipped, 1 warning in 267.11s (0:04:27)",
+   "pass 1 batch 8: 37 passed, 2 deselected, 1 warning in 223.77s (0:03:43)",
+   "pass 1 batch 1: 202 passed",
+   "pass 1 batch 2: 107 passed 1 skipped",
+   "pass 1 batch 3: 272 passed 4 skipped",
+   "pass 1 batch 4: 20 passed",
+   "pass 1 batch 5: 29 passed 1 skipped",
+   "pass 1 batch 6: 2 passed (journal/every_key)",
+   "pass 2 batch 1: 202 passed, 5 warnings, 7 subtests passed in 98.64s (0:01:38)",
+   "pass 2 batch 2: 107 passed, 1 skipped, 1 warning, 15 subtests passed in 138.74s (0:02:18)",
+   "pass 2 batch 3: 272 passed, 4 skipped, 1 warning in 343.50s (0:05:43)",
+   "pass 2 batch 4: 20 passed, 1 warning in 267.37s (0:04:27)",
+   "pass 2 batch 5: 29 passed, 1 skipped, 1 warning in 428.63s (0:07:08)",
+   "pass 2 batch 6: 2 passed, 37 deselected in 500.39s (0:08:20)",
+   "pass 2 batch 7: 84 passed, 1 skipped, 1 warning in 269.66s (0:04:29)",
+   "pass 2 batch 8: 37 passed, 2 deselected, 1 warning in 235.61s (0:03:55)",
+   "pass 3 batch 1: 202 passed, 5 warnings, 7 subtests passed in 99.64s (0:01:39)",
+   "pass 3 batch 2: 107 passed, 1 skipped, 1 warning, 15 subtests passed in 140.32s (0:02:20)",
+   "pass 3 batch 4: 20 passed, 1 warning in 266.30s (0:04:26)",
+   "pass 3 batch 3: 272 passed, 4 skipped, 1 warning in 354.34s (0:05:54)",
+   "pass 3 batch 5: 29 passed, 1 skipped, 1 warning in 441.45s (0:07:21)",
+   "pass 3 batch 6: 2 passed, 37 deselected in 508.98s (0:08:28)",
+   "pass 3 batch 7: 84 passed, 1 skipped, 1 warning in 287.16s (0:04:47)",
+   "pass 3 batch 8: 37 passed, 2 deselected, 1 warning in 241.54s (0:04:01)",
+   "pass 4 batch 1: 202 passed, 5 warnings, 7 subtests passed in 96.18s (0:01:36)",
+   "pass 4 batch 2: 107 passed, 1 skipped, 1 warning, 15 subtests passed in 143.49s (0:02:23)",
+   "pass 4 batch 4: 20 passed, 1 warning in 286.64s (0:04:46)",
+   "pass 4 batch 3: 272 passed, 4 skipped, 1 warning in 350.38s (0:05:50)",
+   "pass 4 batch 5: 29 passed, 1 skipped, 1 warning in 438.56s (0:07:18)",
+   "pass 4 batch 6: 2 passed, 37 deselected in 423.27s (0:07:03)",
+   "pass 4 batch 7: 84 passed, 1 skipped, 1 warning in 275.78s (0:04:35)",
+   "pass 4 batch 8: 37 passed, 2 deselected, 1 warning in 243.16s (0:04:03)",
+   "pass 5 batch 1: 202 passed, 5 warnings, 7 subtests passed in 96.31s (0:01:36)",
+   "pass 5 batch 2: 107 passed, 1 skipped, 1 warning, 15 subtests passed in 133.82s (0:02:13)",
+   "pass 5 batch 4: 20 passed, 1 warning in 269.18s (0:04:29)",
+   "pass 5 batch 3: 272 passed, 4 skipped, 1 warning in 353.51s (0:05:53)",
+   "pass 5 batch 5: 29 passed, 1 skipped, 1 warning in 442.19s (0:07:22)",
+   "pass 5 batch 6: 2 passed, 37 deselected in 560.72s (0:09:20)",
+   "pass 5 batch 7: 84 passed, 1 skipped, 1 warning in 317.60s (0:05:17)",
+   "pass 5 batch 7: 84 passed, 1 skipped, 1 warning in 282.32s (0:04:42)",
+   "pass 5 batch 8: 37 passed, 2 deselected, 1 warning in 314.16s (0:05:14)"
+  ],
+  "note": "pass 1 batch 7 first failed test_real_controller_drains_1349 (scheduling-dependent model clock); test rewritten, batch 7 re-run green, passes 2-5 all green."
+ },
+ "residual": [
+  {
+   "entry": "services/search/tests/test_embedding_cpu_bound.py::_benchmark_driver.probe",
+   "reason": "allowed baseline entry: asserts samples collected, not an elapsed bound; unchanged"
+  }
+ ],
+ "skips": "no new skips; pre-existing: numpy importorskip (regime_evaluate), private RSS pack (bundle), PANTHEON_CLOSE_TEST_SEQUENTIAL (scheduled), opt-in benchmarks (retention, postgres_store), ONNX model (embedding_cpu_bound)",
+ "product_source_changed": false
+}
