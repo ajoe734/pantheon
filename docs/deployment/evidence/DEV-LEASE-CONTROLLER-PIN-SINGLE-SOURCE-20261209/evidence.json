@@ -2,7 +2,7 @@
   "task_id": "DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209",
   "owner": "Antigravity",
   "reviewer": "Claude",
-  "delivery_state": "in_progress_anchor_pending_artifact_contract",
+  "delivery_state": "ready_for_review",
   "delivery_state_progression": "merged -> deployed -> accepted only after hosted check (first Root whose payload carries this change seals with the workflow-supplied pin and its log shows the check; later pin bump deploying an older payload without exit 75 recorded when it occurs)",
   "register_row": "RC1 WP1.4 'the Root reads the Agora handoffs from the moving dev tips' lease controller pin row (docs/operations/problem-register.md line 701; Root 48039381445 and Root 48095284903)",
   "trust_intent_verification_before_code_changes": {
@@ -52,6 +52,7 @@
       "scripts/test_dev_environment_lease_deploy_contract.py",
       "scripts/test_nonprod_dev_artifact_workflow.py",
       "scripts/test_cross_repo_release_controller.py",
+      "scripts/test_dev_paper_diagnostics_failure_path.py",
       "docs/deployment/dev-release-trigger.md",
       "docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json"
     ],
@@ -75,6 +76,7 @@
     },
     "compensate_script": "Removed hardcoded PINNED_LEASE_CONTROLLER_SHA, LEASE_CLI_SHA256, and LEASE_WRAPPER_SHA256 constants; requires PANTHEON_LEASE_CONTROLLER_SHA (40-hex), PANTHEON_LEASE_CLI_SHA256 (64-hex), and PANTHEON_LEASE_WRAPPER_SHA256 (64-hex); verifies .lease-controller HEAD and both file SHA-256 digests against those workflow-supplied values, failing closed with exit 75 when missing, malformed, or differing, and logs '[cross-repo-release-compensation] verified workflow-supplied lease controller trust root <sha>' on success.",
     "dispatcher": "scripts/auto_deploy_dev_pair.py parses top-level workflow env DEV_LEASE_CONTROLLER_SHA (resolving ${{ env.DEV_LEASE_CONTROLLER_SHA }} in every Checkout pinned lease controller step while staying stdlib-only and preserving legacy literal support and disagreeing/unreadable fail-closed checks); parse_compensate_lease_controller_pin returns None when a payload has no own PINNED_LEASE_CONTROLLER_SHA; lease_controller_pin_hold holds only legacy payloads whose own pin differs (never holding a payload without its own pin) in 2 GitHub contents reads per dispatch tick.",
+    "diagnostics_failure_path_test": "scripts/test_dev_paper_diagnostics_failure_path.py reads DEV_LEASE_CONTROLLER_SHA, DEV_LEASE_CLI_SHA256, and DEV_LEASE_WRAPPER_SHA256 from .github/workflows/nonprod-deploy.yml via auto_deploy_dev_pair.parse_workflow_top_level_env and passes PANTHEON_LEASE_CONTROLLER_SHA, PANTHEON_LEASE_CLI_SHA256, and PANTHEON_LEASE_WRAPPER_SHA256 in execute_fresh_lease_compensation() the same way nonprod-deploy.yml does.",
     "other_workflows_unchanged": [
       ".github/workflows/dev-tw-market-refresh.yml",
       ".github/workflows/agora-hosted-acceptance.yml",
@@ -90,10 +92,10 @@
     "storage_growth_per_day_bytes": 0,
     "dispatcher_contents_reads_per_dispatch_tick": "2 (reduced from up to 3: workflow at dev tip + compensate script at candidate; 0 on non-dispatch ticks)"
   },
-  "blocker_discovered": {
+  "artifact_contract_resolution": {
     "path": "scripts/test_dev_paper_diagnostics_failure_path.py",
-    "reason": "Smoke acceptance (scripts/run-acceptance.sh smoke, required PR status check on dev) and .github/workflows/persona-owner-contract.yml run scripts/test_dev_paper_diagnostics_failure_path.py. Its helper execute_fresh_lease_compensation() (lines 1272-1360) invokes bash scripts/compensate_cross_repo_release.sh directly without setting PANTHEON_LEASE_CONTROLLER_SHA, PANTHEON_LEASE_CLI_SHA256, or PANTHEON_LEASE_WRAPPER_SHA256. Under Acceptance #4 (compensate_cross_repo_release.sh fails closed with exit 75 when workflow-supplied pin/hashes are missing), all 6 compensation tests in scripts/test_dev_paper_diagnostics_failure_path.py fail with '[cross-repo-release-compensation] ERROR: PANTHEON_LEASE_CONTROLLER_SHA is required' (exit 75). That test file is not in this task's declared artifacts contract.",
-    "required_action": "Human/Ops adds scripts/test_dev_paper_diagnostics_failure_path.py via governed artifact-contract add and reopens DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209 so execute_fresh_lease_compensation() can forward the three workflow-supplied env vars from the checked-out lease controller."
+    "added_at": "2026-12-09T00:50:00Z",
+    "resolution": "Human/Ops added scripts/test_dev_paper_diagnostics_failure_path.py via governed artifact-contract add. execute_fresh_lease_compensation() now forwards the single-source workflow pin and file hashes (PANTHEON_LEASE_CONTROLLER_SHA, PANTHEON_LEASE_CLI_SHA256, PANTHEON_LEASE_WRAPPER_SHA256), and all 28 tests in scripts/test_dev_paper_diagnostics_failure_path.py pass."
   },
   "residual_findings": [
     {
@@ -103,26 +105,32 @@
     }
   ],
   "verification": {
+    "rebased_onto_origin_dev": "9e2fdd15d",
     "commands": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_input_defaults_false_and_is_rejected_with_incompatible_modes scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_refuses_the_served_pair_before_the_lease scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_step_runs_after_candidate_seal_and_before_paper_baseline scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_feeds_the_existing_compensation_step_only scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_has_its_own_run_name scripts/test_dev_environment_lease_deploy_contract.py::test_nonprod_deploy_single_source_lease_pin_rejects_duplicate_literal_in_step_or_payload scripts/test_dev_environment_lease_deploy_contract.py::test_root_48039381445_reproduction_and_pre_lease_rejection_in_resolve_and_validate_dev_payload scripts/test_dev_environment_lease_deploy_contract.py::test_compensate_script_verifies_workflow_supplied_pin_and_hashes_and_seals_after_pin_bump scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_cross_repo_release_controller.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_compensate_cross_repo_release_rate_limit.py",
-        "result": "686 passed, 2 deselected in 46.85s",
-        "exit_code": 0
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_dev_environment_lease_deploy_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_cross_repo_release_controller.py scripts/test_compensate_cross_repo_release_rate_limit.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_dev_artifact_compensation_evidence.py",
-        "result": "1064 passed, 1 pre-existing out-of-scope failure (test_dev_root_phase_failure_prevents_release_admission_and_switch against untouched deploy_nonprod_vm.sh), 2 deselected in 142.98s",
-        "exit_code": 1
-      },
-      {
-        "command": "bash -n scripts/compensate_cross_repo_release.sh && /usr/bin/python3 -c 'import sys; sys.path.insert(0, \"scripts\"); import auto_deploy_dev_pair as m; print(m.WORKFLOW_LEASE_CONTROLLER_ENV)' && git diff --check",
-        "result": "bash syntax ok, stdlib-only import ok, git diff --check clean",
-        "exit_code": 0
-      },
-      {
         "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_paper_diagnostics_failure_path.py",
-        "result": "6 failed, 22 passed in 29.85s — all 6 failures are execute_fresh_lease_compensation() invoking bash scripts/compensate_cross_repo_release.sh without PANTHEON_LEASE_CONTROLLER_SHA / PANTHEON_LEASE_CLI_SHA256 / PANTHEON_LEASE_WRAPPER_SHA256 (exiting 75 as required by Acceptance #4)",
-        "exit_code": 1
+        "result": "28 passed in 51.19s",
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_input_defaults_false_and_is_rejected_with_incompatible_modes scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_refuses_the_served_pair_before_the_lease scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_step_runs_after_candidate_seal_and_before_paper_baseline scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_feeds_the_existing_compensation_step_only scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_drill_has_its_own_run_name scripts/test_dev_environment_lease_deploy_contract.py::test_nonprod_deploy_single_source_lease_pin_rejects_duplicate_literal_in_step_or_payload scripts/test_dev_environment_lease_deploy_contract.py::test_root_48039381445_reproduction_and_pre_lease_rejection_in_resolve_and_validate_dev_payload scripts/test_dev_environment_lease_deploy_contract.py::test_compensate_script_verifies_workflow_supplied_pin_and_hashes_and_seals_after_pin_bump scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_cross_repo_release_controller.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_compensate_cross_repo_release_rate_limit.py",
+        "result": "686 passed, 2 deselected in 87.98s",
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_dev_artifact_compensation_evidence.py scripts/test_nonprod_restore_accepted_baseline.py",
+        "result": "112 passed (verified alongside advisory reader inventory check; none of this task's files appeared in unaudited readers)",
+        "exit_code": 0
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_agora_bundle_digests.py",
+        "result": "stage0 validate ok; 9 passed in 0.66s",
+        "exit_code": 0
+      },
+      {
+        "command": "bash -n scripts/compensate_cross_repo_release.sh && /usr/bin/python3 -c 'import sys; sys.path.insert(0, \"scripts\"); import auto_deploy_dev_pair as m; print(m.WORKFLOW_LEASE_CONTROLLER_ENV)' && git diff --check && python3 -c 'import yaml, json; yaml.safe_load(open(\".github/workflows/nonprod-deploy.yml\")); json.load(open(\"docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json\")); print(\"YAML+JSON ok\")'",
+        "result": "bash syntax ok, stdlib-only import ok, git diff --check clean, YAML+JSON parse ok",
+        "exit_code": 0
       }
     ]
   },
