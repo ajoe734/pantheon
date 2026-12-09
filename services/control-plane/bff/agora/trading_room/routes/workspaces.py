@@ -224,9 +224,10 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
         )
         etag = _workspace_etag(workspace)
         response.headers["ETag"] = etag
+        clean_strategy_id = (strategy_id or "").strip() or None
         return {
             "data": workspace,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace["id"], strategy_id=strategy_id),
+            "meta": ctx._meta(etag=etag, workspace_id=workspace["id"], strategy_id=clean_strategy_id),
         }
 
     # ------------------------------------------------------------------
@@ -252,9 +253,10 @@ def build_workspaces_router(ctx: TradingRoomRouteContext) -> APIRouter:
         )
         etag = _workspace_etag(workspace)
         response.headers["ETag"] = etag
+        clean_strategy_id = (strategy_id or "").strip() or None
         return {
             "data": workspace,
-            "meta": ctx._meta(etag=etag, workspace_id=workspace["id"], strategy_id=strategy_id),
+            "meta": ctx._meta(etag=etag, workspace_id=workspace["id"], strategy_id=clean_strategy_id),
         }
 
     # ------------------------------------------------------------------
