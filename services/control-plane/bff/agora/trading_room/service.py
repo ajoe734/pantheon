@@ -55,6 +55,7 @@ from .routes.common import (
     _DATA_AVAILABILITY_VALUES,
     _VIEW_ALLOWED_FIELDS,
     _WIDGET_ALLOWED_FIELDS,
+    DESK_WORKSPACE_STRATEGY_ID,
     _workspace_scope,
     _record_visible_to_scope,
     _proposal_etag,
@@ -62,6 +63,10 @@ from .routes.common import (
     _workspace_etag,
     _revision_proposal_etag,
     _version_etag,
+    _desk_workspace_id,
+    _is_desk_workspace_id,
+    _build_default_desk_workspace,
+    _normalize_workspace_for_read,
     _normalize_views_legacy_data_availability,
     _normalize_widget_data_availability,
     _normalize_revision_proposal_legacy_data_availability,
@@ -239,9 +244,9 @@ _MUTATION: "contextvars.ContextVar[Optional[_MutationState]]" = contextvars.Cont
 
 
 def _normalized_workspace_etag(workspace: Dict[str, Any]) -> str:
-    """ETag of a stored workspace as clients see it (legacy availability normalized)."""
+    """ETag of a stored workspace as clients see it (read normalizations applied)."""
     candidate = copy.deepcopy(workspace)
-    _normalize_views_legacy_data_availability(candidate.get("views") or [])
+    _normalize_workspace_for_read(candidate)
     return _workspace_etag(candidate)
 
 
@@ -626,26 +631,63 @@ class TradingRoomService:
             )
         return proposal, scope
 
-    def load_workspace_for_identity(
+    def _get_or_build_desk_workspace(self, scope: Dict[str, str]) -> Dict[str, Any]:
+        desk_id = _desk_workspace_id(scope["tenant_id"], scope["user_id"])
+        record = self.store.get_workspace_record(desk_id)
+        if record is None:
+            return _build_default_desk_workspace(
+                tenant_id=scope["tenant_id"],
+                user_id=scope["user_id"],
+            )
+        if not _record_visible_to_scope(record, scope):
+            self.raise_workspace_forbidden("workspace", desk_id)
+        workspace = record["workspace"]
+        _normalize_workspace_for_read(workspace)
+        return workspace
+
+    def _load_workspace_for_identity_with_presence(
         self,
         *,
         workspace_id: str,
         identity: Dict[str, Any],
-    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    ) -> Tuple[Dict[str, Any], Dict[str, str], bool]:
         ErrorCode = self._error_code_enum()
         record = self.store.get_workspace_record(workspace_id)
+        scope = _workspace_scope(identity)
         if record is None:
+            if workspace_id == _desk_workspace_id(scope["tenant_id"], scope["user_id"]):
+                return (
+                    _build_default_desk_workspace(
+                        tenant_id=scope["tenant_id"],
+                        user_id=scope["user_id"],
+                    ),
+                    scope,
+                    False,
+                )
+            if _is_desk_workspace_id(workspace_id):
+                self.raise_workspace_forbidden("workspace", workspace_id)
             raise self.bff_error(
                 404,
                 ErrorCode.RESOURCE_NOT_FOUND,
                 f"TradingRoomWorkspace {workspace_id!r} not found",
                 "workspace_not_found",
             )
-        scope = _workspace_scope(identity)
         if not _record_visible_to_scope(record, scope):
             self.raise_workspace_forbidden("workspace", workspace_id)
         workspace = record["workspace"]
-        _normalize_views_legacy_data_availability(workspace.get("views") or [])
+        _normalize_workspace_for_read(workspace)
+        return workspace, scope, True
+
+    def load_workspace_for_identity(
+        self,
+        *,
+        workspace_id: str,
+        identity: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        workspace, scope, _is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id,
+            identity=identity,
+        )
         return workspace, scope
 
     def load_revision_proposal_for_identity(
@@ -2704,10 +2746,11 @@ class TradingRoomService:
         identity: Any,
     ) -> Dict[str, Any]:
         scope = _workspace_scope(identity)
-        if not strategy_id:
-            self.validation_failed(["strategy_id query parameter is required for workspace lookup"], status_code=400)
+        clean_strategy_id = str(strategy_id or "").strip()
+        if not clean_strategy_id:
+            return self._get_or_build_desk_workspace(scope)
         workspace = self.store.get_workspace_for_strategy(
-            strategy_id=strategy_id,
+            strategy_id=clean_strategy_id,
             strategy_version=strategy_version,
             tenant_id=scope["tenant_id"],
             user_id=scope["user_id"],
@@ -2717,10 +2760,10 @@ class TradingRoomService:
             raise self.bff_error(
                 404,
                 ErrorCode.RESOURCE_NOT_FOUND,
-                f"No workspace found for strategy '{strategy_id}'",
+                f"No workspace found for strategy '{clean_strategy_id}'",
                 "workspace_not_found",
             )
-        _normalize_views_legacy_data_availability(workspace.get("views") or [])
+        _normalize_workspace_for_read(workspace)
         return workspace
 
     def get_strategy_workspace(
@@ -2744,7 +2787,7 @@ class TradingRoomService:
                 f"No workspace found for strategy '{strategy_id}'",
                 "workspace_not_found",
             )
-        _normalize_views_legacy_data_availability(workspace.get("views") or [])
+        _normalize_workspace_for_read(workspace)
         return workspace
 
     def get_workspace(self, workspace_id: str, identity: Any) -> Dict[str, Any]:
@@ -2767,7 +2810,9 @@ class TradingRoomService:
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         self._reject_servant_direct_mutation(body, reason="servant_direct_layout_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
 
         operations = (body or {}).get("operations") or []
@@ -2781,6 +2826,8 @@ class TradingRoomService:
         updated, errors = _apply_workspace_layout_ops(workspace, operations, now=now)
         if errors or updated is None:
             self.validation_failed(errors)
+        if not is_persisted:
+            updated["createdAt"] = now
         affected_widgets = self.affected_widgets_from_operations(operations)
         version = self.persist_workspace_with_version(
             updated,
@@ -2790,13 +2837,16 @@ class TradingRoomService:
             changed_by=scope["user_id"],
             reason="layout operations accepted by trader",
             affected_widgets=affected_widgets,
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
-        self._check_repeated_trader_edits_trigger(
-            workspace=updated,
-            scope=scope,
-            affected_widgets=affected_widgets,
-            now=now,
-        )
+        if updated.get("strategyId") != DESK_WORKSPACE_STRATEGY_ID:
+            self._check_repeated_trader_edits_trigger(
+                workspace=updated,
+                scope=scope,
+                affected_widgets=affected_widgets,
+                now=now,
+            )
         return updated, version
 
     @idempotent_workspace_mutation(
@@ -2815,7 +2865,9 @@ class TradingRoomService:
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         self._reject_servant_direct_mutation(body, reason="servant_direct_view_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
 
         view = body.get("viewSpec") or body.get("view_spec") or body
@@ -2838,6 +2890,8 @@ class TradingRoomService:
         updated = copy.deepcopy(workspace)
         updated.setdefault("views", []).append(view)
         updated = _touch_workspace(updated, now=now)
+        if not is_persisted:
+            updated["createdAt"] = now
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -2846,6 +2900,8 @@ class TradingRoomService:
             changed_by=scope["user_id"],
             reason="manual workspace view addition",
             affected_views=[str(view.get("id") or "")],
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
         return updated, version
 
@@ -2866,7 +2922,9 @@ class TradingRoomService:
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         self._reject_servant_direct_mutation(body, reason="servant_direct_view_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
         updated = copy.deepcopy(workspace)
         view = _find_view(updated, view_id)
@@ -2893,6 +2951,8 @@ class TradingRoomService:
                 updated["views"][index] = view
                 break
         updated = _touch_workspace(updated, now=now)
+        if not is_persisted:
+            updated["createdAt"] = now
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -2901,6 +2961,8 @@ class TradingRoomService:
             changed_by=scope["user_id"],
             reason="manual workspace view update",
             affected_views=[view_id],
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
         return updated, version
 
@@ -2920,7 +2982,9 @@ class TradingRoomService:
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         self._reject_servant_direct_mutation(body, reason="servant_direct_widget_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
         view_id = str(body.get("viewId") or body.get("view_id") or "").strip()
         if not view_id:
@@ -2947,6 +3011,8 @@ class TradingRoomService:
         view.setdefault("widgets", []).append(copy.deepcopy(widget))
         view["widgetCount"] = len(view.get("widgets") or [])
         updated = _touch_workspace(updated, now=now)
+        if not is_persisted:
+            updated["createdAt"] = now
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -2956,6 +3022,8 @@ class TradingRoomService:
             reason="manual workspace widget addition",
             affected_views=[view_id],
             affected_widgets=[str(widget.get("id") or "")],
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
         return updated, version
 
@@ -2976,7 +3044,9 @@ class TradingRoomService:
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         self._reject_servant_direct_mutation(body, reason="servant_direct_widget_patch_not_allowed")
-        workspace, scope = self.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        workspace, scope, is_persisted = self._load_workspace_for_identity_with_presence(
+            workspace_id=workspace_id, identity=identity
+        )
         self.require_workspace_etag(if_match, workspace)
         patch = body.get("patch") or body
         if not isinstance(patch, dict):
@@ -3004,6 +3074,8 @@ class TradingRoomService:
         if errors:
             self.validation_failed(errors)
         updated = _touch_workspace(updated, now=now)
+        if not is_persisted:
+            updated["createdAt"] = now
         version = self.persist_workspace_with_version(
             updated,
             scope=scope,
@@ -3013,13 +3085,16 @@ class TradingRoomService:
             reason="manual workspace widget update",
             affected_views=[str((_view or {}).get("id") or "")],
             affected_widgets=[widget_id],
+            create_if_absent=not is_persisted,
+            expected_etag=WORKSPACE_NONE_ETAG if not is_persisted else None,
         )
-        self._check_repeated_trader_edits_trigger(
-            workspace=updated,
-            scope=scope,
-            affected_widgets=[widget_id],
-            now=now,
-        )
+        if updated.get("strategyId") != DESK_WORKSPACE_STRATEGY_ID:
+            self._check_repeated_trader_edits_trigger(
+                workspace=updated,
+                scope=scope,
+                affected_widgets=[widget_id],
+                now=now,
+            )
         return updated, version
 
     @idempotent_receipt_call(
