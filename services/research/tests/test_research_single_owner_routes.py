@@ -396,7 +396,8 @@ def test_research_dag_fan_in_progression(client: TestClient, monkeypatch: pytest
     def wait_until(predicate: Any) -> None:
         deadline = time.monotonic() + 5.0
         while not predicate():
-            assert time.monotonic() < deadline, "condition not reached"
+            if time.monotonic() >= deadline:
+                pytest.fail("condition not reached")
             time.sleep(0.01)
 
     # Dispatch s1 only -> s3 should NOT run

@@ -168,9 +168,9 @@ def test_bootstrap_takes_no_blocking_lock_on_event_receipts_when_index_absent(po
         store.bootstrap_schema()
         with psycopg.connect(postgres_dsn) as writer, writer.cursor() as cur:
             _insert_receipt(cur, schema, 1, "open")  # open txn, holds RowExclusiveLock
-            started = time.monotonic()
+            # A blocking lock request would wait on the open writer until the 1 s lock_timeout
+            # and raise LockNotAvailable, failing the test without any assertion on elapsed time.
             store.bootstrap_schema(lock_timeout_seconds=1)
-            assert time.monotonic() - started < 5
             writer.rollback()
     finally:
         _drop(postgres_dsn, schema)
