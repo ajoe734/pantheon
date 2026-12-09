@@ -77,6 +77,14 @@ def test_staging_bff_has_hsts_and_csp():
     assert "-Server" in text
 
 
+_EXPECTED_FE_SCRIPT_ORIGINS = [
+    "'self'",
+    "https://apis.google.com",
+    "https://www.gstatic.com/recaptcha/",
+    "https://www.google.com/recaptcha/",
+]
+
+
 @pytest.mark.parametrize(
     ("path", "expected_csp_count"),
     [
@@ -98,9 +106,12 @@ def test_all_caddyfiles_declare_strict_csp_without_unsafe_eval(path: Path, expec
         assert "default-src" in directives
         assert directives.get("frame-ancestors") == ["'none'"]
         if "script-src" in directives:
-            assert directives["script-src"] == ["'self'"], (
-                f"{path} script-src must be strictly 'self', got {directives['script-src']}"
+            assert directives["script-src"] == _EXPECTED_FE_SCRIPT_ORIGINS, (
+                f"{path} script-src must stay locked to self + verified Firebase 12.16.0 OAuth/reCAPTCHA origins, "
+                f"got {directives['script-src']}"
             )
+            assert "'unsafe-eval'" not in directives["script-src"]
+            assert "'unsafe-inline'" not in directives["script-src"]
             assert directives.get("object-src") == ["'none'"]
 
 
