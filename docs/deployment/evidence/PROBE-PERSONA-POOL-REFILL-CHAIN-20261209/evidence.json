@@ -1,0 +1,16 @@
+{
+  "task": "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209",
+  "delivery": {"merged": false, "deployed": false, "accepted": false,
+    "note": "Probe and tests are written on the task branch. Acceptance needs the probe to run in the hosted acceptance stage and its verdict for 青禾 and 澄川 to match a read-only hosted read; no hosted credential was available to this worker, so no hosted read is recorded here."},
+  "probe": "acceptance/probes/persona-pool-refill",
+  "logic": "acceptance/persona_pool_refill_day.py",
+  "reads": ["GET /bff/ooda/packets?page_size=200", "GET /bff/personas/{id}/strategy-pool/publish-history (per short persona)", "GET /api/v1/runtime-bindings"],
+  "tests": {"new": "acceptance/test_persona_pool_refill_day.py: 12 passed",
+    "regression": "scripts/test_dev_acceptance_stage.py + acceptance/test_discovery_pipeline_day.py: 32 failed / 176 passed both before and after this change (identical failure set; local environment, not caused by the probe)"},
+  "residual_findings": [
+    {"stage": "registered", "gap": "no BFF read for the registry entry, approval and baseline of a passed attempt", "owner_service": "research", "probe_behaviour": "inferred from candidate_count>0; otherwise reported unreadable (failed) once the demand is older than 3 weekday cycles and an attempt was handed to registration"},
+    {"stage": "consultation", "gap": "no BFF read for the queued operator decision of a publication or admission consultation", "owner_service": "persona", "probe_behaviour": "operator state is reported unreadable (failed)"},
+    {"stage": "demand_open", "gap": "demand age is derived from the persona's pool-cycle packets, not from the demand record's own opened_at; no persona-scoped demand read exists", "owner_service": "research", "probe_behaviour": "age counted in weekday cycles from the first packet that lists the demand"},
+    {"stage": "running", "gap": "the runtime-bindings list row shape that names a member artifact is not confirmed on hosted", "owner_service": "runtime", "probe_behaviour": "a binding that does not name the new member is reported unreadable (failed)"}
+  ]
+}
