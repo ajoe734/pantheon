@@ -1,0 +1,72 @@
+{
+  "task_id": "CARD-ADMISSION-HOLD-UNSERVED-INPUTS-20261210",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "code_head_sha": "f2f4827dcb251911be35348d8de22401bae30bfb",
+  "merged_dev_sha": "95f572988f820b0481534dfa3dd22f829b6c1e71",
+  "scope_and_switch": {
+    "switch_default": "ALPHA_REPLICATION_CARD_ADMISSION_ENABLED remains default 0 (verified by test_card_admission_switch_default_remains_off_and_unserved_helper_sorts_deduplicates)",
+    "untouched_boundaries": "no new datasets attached to the gate market; hypothesis compiler, feature catalogue, gate thresholds, trial counting, docker-compose.yml, deploy scripts, and docs/operations/problem-register.md untouched; hosted untouched"
+  },
+  "pre_admission_hold": {
+    "location": "services/research/alpha_replication/admission.py (CardSpecAdmissionOwner.admit, card_unserved_datasets)",
+    "behaviour": "Checks strategy_logic.inputs against GATE_MARKET_SERVED_DATASETS immediately after card_wiring.status == gate_ready and before demand matching, dataset readiness/load, Registry state advancement, and Governance proposal. Returns {status: 'draft', reason: 'needs_data:<sorted comma-separated dataset names>', registry_id}.",
+    "per_card_continuation": "replication_controller._admit_card_specs continues to the next draft in the same tick (unlike status 'deferred', which stops the tick because its cause is shared).",
+    "no_sticky_state": "Nothing is written to the card, admission store, or replication queue for held drafts. When GATE_MARKET_SERVED_DATASETS gains a dataset, the same draft is admissible on the next pass with no manual step."
+  },
+  "gate_market_definition": {
+    "location": "services/research/template_demand_search.py (GATE_MARKET_SERVED_DATASETS and unserved_gate_market_datasets next to market_from_dataset)",
+    "single_source": "Reuses services.source_ingestion.candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS); no second hand-written dataset list.",
+    "builder_binding_test": "test_gate_market_served_datasets_reuses_price_like_and_matches_real_market_lookup builds a real candidate_pool_market via market_from_dataset and verifies candidate_pool._dated_input_features + factor_rule.resolve_point_in_time_inputs find dated observations for every dataset in GATE_MARKET_SERVED_DATASETS, while tw_monthly_revenue (yoy) and tw_index_daily (change_percent) raise missing_dated_input and are not declared."
+  },
+  "no_false_insufficient_history": {
+    "location": "services/research/alpha_replication/revalidation_worker.py (AlphaRevalidationWorker._process_entry)",
+    "chosen_state": "rejected (via TerminalSpecRejection before _begin_card_evaluation, _lift_card_inputs, dataset_resolver, authority.ensure_task, and ReplicationGate)",
+    "reason_and_gate_result": "rejection_reason == 'needs_data:<sorted dataset names>'; gate_result == {admission_status: 'rejected', evaluated: false, summary: 'needs_data:<sorted dataset names>'}; zero family trials spent, zero card_evaluations incremented, never ends as insufficient_history.",
+    "has_waiting_non_blocking": "queue.has_waiting checks status in {'pending', 'claimed'}. Transitioning to 'rejected' immediately clears has_waiting(tenant_id, source_kind='card'), verified by admitting a subsequent price-only card immediately afterward.",
+    "other_enqueue_paths": "Yes: POST /api/research-orchestrator/alpha-replication/admissions (services/research/main.py:create_alpha_replication_admission) delegates directly to ReplicationAdmissionStore.create_admission for any already-approved Registry StrategySpec (including a card-derived spec), and replication_controller.run_controller_tick reads all admissions from ReplicationAdmissionStore and enqueues approved card specs into AlphaReplicationQueue with source_kind='card'. (By contrast, record_admitted_template_replication in services/research/candidate_registration.py writes directly as status='completed', not pending.)"
+  },
+  "visibility": {
+    "location": "services/research/alpha_replication/replication_controller.py (_CardDraftHoldPass on ReplicationControllerConfig, published on reconcile.card_path in controller_state.json)",
+    "fields": {
+      "reconcile.card_path.held_drafts": "integer count of drafts held for unserved gate inputs from the last completed full cursor pass over view=card_admission_drafts",
+      "reconcile.card_path.held_by_missing_dataset": "sorted map {dataset_name: held_draft_count} from the last completed full pass (a draft missing two datasets counts once in held_drafts and once under each missing dataset)"
+    },
+    "boundedness_and_budget": "Size of held_by_missing_dataset is bounded by the number of catalogued datasets (no per-draft list is persisted; card_admissions omits held drafts). In-memory pass tally only; no new store, file, job, or route is added. When admission stops mid-pass on newly_admitted or deferred, remaining already-fetched entries in that tick are classified purely in memory (zero I/O) so the full-pass tally stays exact; ticks that return early on has_waiting preserve the last completed pass snapshot."
+  },
+  "tests": {
+    "new_suite": "services/research/tests/test_card_admission_unserved_inputs.py (12 tests, all using validate_strategy_artifact + assert_governed_feature_inputs validated screened factor_rule_v1 artifacts)",
+    "rule_shapes": [
+      "price only (tw_price_daily close + volume)",
+      "price plus monthly revenue (tw_price_daily close + tw_monthly_revenue yoy)",
+      "index only (tw_index_daily change_percent, plus tw_index_daily close)",
+      "mix of two unserved datasets (tw_monthly_revenue + tw_institutional_flows; tw_monthly_revenue + tw_index_daily)"
+    ],
+    "covered_scenarios": [
+      "GATE_MARKET_SERVED_DATASETS == candidate_pool_market_feed._PRICE_LIKE and bound to real market_from_dataset + candidate_pool._dated_input_features",
+      "per-card hold before matcher, dataset load, Registry write, and Governance proposal; continues to price-only card in same tick",
+      "77 held cards followed by 1 price-only card across paged view=card_admission_drafts (page_size=20, max 3 pages/tick): price-only card admitted in tick 2 with exact held_drafts=77 and per-dataset counts on controller state",
+      "price-only card at start of pass followed by 77 held cards still produces exact full-pass held_drafts=77",
+      "held card admitted automatically on next pass after GATE_MARKET_SERVED_DATASETS gains its dataset (no manual step)",
+      "already-admitted unserved card in AlphaRevalidationWorker ends rejected (not insufficient_history) with needs_data:<sorted datasets>, 0 trials, 0 dataset loads, and has_waiting=False",
+      "deferred mid-pass still tallies remaining fetched drafts accurately and subsequent has_waiting tick preserves last full-pass snapshot"
+    ]
+  },
+  "validation": {
+    "research_suite_command": "PYTHONPATH=<scratch>/xdist-pkg .venv-pantheon/bin/python3 -m pytest -q -n 4 --dist=loadfile services/research (matches branch-ci.yml dev-push command: -q -n 4 --dist=loadfile services/research)",
+    "research_suite_head_sha": "f2f4827dcb251911be35348d8de22401bae30bfb",
+    "research_suite_counts": "2 failed, 1551 passed, 117 skipped, 5572 warnings, 10 subtests passed in 561.36s",
+    "research_suite_failures": [
+      "services/research/mlflow/test_security_boundary.py::MlflowRuntimeTrackingTests::test_sqlite_tracking_and_artifact_roundtrip (ModuleNotFoundError: No module named 'mlflow' in worker-test-python venv; unrelated environment dependency, same as prior PR #8727)",
+      "services/research/mlflow/test_security_boundary.py::MlflowBasicAuthSecurityBoundaryTests::test_basic_auth_boundary_rejection_and_admission (ModuleNotFoundError: No module named 'mlflow' in worker-test-python venv; unrelated environment dependency, same as prior PR #8727)"
+    ],
+    "focused_runs": [
+      ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_unserved_inputs.py services/research/alpha_replication/test_admission.py services/research/alpha_replication/test_replication_controller.py services/research/tests/test_card_gate_evaluation_ready.py services/research/tests/test_card_admission_production_integration.py -> 65 passed in 242.20s",
+      ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_unserved_inputs.py -> 12 passed in 4.74s"
+    ]
+  },
+  "residuals": [
+    "Out-of-scope defect in services/registry/factor_rule.py (_lookup_raw_feature line 1330 bare field fallback and resolve_point_in_time_inputs line 1554 bare 'close' fallback) and services/research/vectorbt/adapter/vectorbt_adapter.py (_measure_pit_history line 2650 skips any input with fld in price_fields without checking dataset in PRICE_VOLUME_DATASETS): a non-price dataset whose field name collides with an OHLCV field (e.g. tw_index_daily.close) would silently substitute the equity's daily close instead of failing closed if it reached the evaluator. Card admission and AlphaRevalidationWorker now block unserved datasets by dataset name before evaluation, protecting tw_index_daily.close cards, but the underlying bare-field fallback in factor_rule.py / vectorbt_adapter.py remains for a separate task/class."
+  ],
+  "hosted_proof": "coordinator, after ALPHA_REPLICATION_CARD_ADMISSION_ENABLED is turned on: verify controller state held_drafts and held_by_missing_dataset match a direct read of view=card_admission_drafts and no card ends as insufficient_history due to an unserved input"
+}

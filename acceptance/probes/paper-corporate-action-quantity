@@ -264,13 +264,15 @@ def audit(
             mapped = taiwan_corporate_action_symbol(meta.get("symbol"))
             if mapped:
                 account_symbols.add(mapped)
-            created = str(ev.get("created_at") or "")
-            if created:
-                try:
-                    dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-                    account_dates.append((dt + timedelta(hours=8)).date())
-                except ValueError:
-                    pass
+            # Same trade-session rule as the ledger: a market fill belongs to
+            # the Taiwan date of its price, not of the (later) commit time.
+            session = PaperExecutionAlgorithm._fill_trade_session(
+                is_market=str(meta.get("order_type") or "market").lower() == "market",
+                price_as_of=meta.get("market_price_as_of"),
+                filled_at=ev.get("created_at"),
+            )
+            if session:
+                account_dates.append(date.fromisoformat(session))
         parked_list = list(parked_by_binding.get(binding_id) or [])
         for rec in parked_list:
             pending = rec.get("pending") if isinstance(rec, dict) else None

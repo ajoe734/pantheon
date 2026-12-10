@@ -9816,7 +9816,8 @@ def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_p
         [book] = book_store.books.values()
         member_id = next(iter(pending[0]["decision_out"]["metadata"]["portfolio_member_views"]))
         assert json.loads(key) == [new["binding_id"], "sha256:new-envelope", member_id, pending[0]["symbol"]]
-        assert [r["event_time"][:10] for r in book["observations"]] == ["2026-12-01", "2026-12-02"]
+        # Each decision is dated on its own decision session, not on the session that settled it.
+        assert [r["event_time"][:10] for r in book["observations"]] == ["2026-11-30", "2026-12-01"]
         assert book["admitted_at"] == "2026-11-18T07:00:00Z"
         assert len(book_store.snapshot(binding_id=new["binding_id"], envelope_checksum="sha256:new-envelope")) == 1
         # Read-only hosted probe consumes real runtime output and cannot count a duplicate as proof.

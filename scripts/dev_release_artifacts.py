@@ -363,12 +363,16 @@ def _duration_seconds(value):
 
 def restore_up_deadline(model, names):
     """Largest selected-service health budget + 120 s margin, 300..900 s."""
-    declared = model.get("services") if isinstance(model, dict) else None
+    # Compose omits "services" when no profile selects any: the services asked for are then absent.
+    declared = model.get("services", {}) if isinstance(model, dict) else None
     if not isinstance(declared, dict):
         raise ArtifactError("Compose configuration has no services")
+    absent = sorted(set(names) - set(declared))
+    if absent:
+        raise StackError("Compose configuration omits services to start: " + ", ".join(absent), absent)
     budgets = [0]
     for name in names:
-        row = declared.get(name, {})
+        row = declared[name]
         health = row.get("healthcheck", {})
         if not health or health.get("disable") or health.get("test") == ["NONE"]:
             continue
@@ -1307,7 +1311,10 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
             command.extend(("-f", str(path)))
         command.extend(("-f", str(override)))
         check_lease()
-        model = _json(docker.call(*command, "config", "--format", "json").encode())
+        # Every service is profiled and the driver empties COMPOSE_PROFILES, so
+        # a render without --profile has no services and hides every health budget.
+        model = _json(docker.call(*command[:3], "--profile", "*", *command[3:],
+                                  "config", "--format", "json").encode())
         seconds = restore_up_deadline(model, names)
         command.extend(("up", "-d", "--no-build", "--pull", "never", *tail, *names))
         check_lease()
