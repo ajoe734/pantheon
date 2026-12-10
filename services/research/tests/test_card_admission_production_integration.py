@@ -363,7 +363,9 @@ def test_paper_record_to_gated_admission_on_the_governed_market_end_to_end(tmp_p
     # attestation, so admission defers BEFORE any Governance proposal (nothing approved, nothing spent)
     state = world.run_worker_entry_point()
     reconcile = state["reconcile"]
-    assert reconcile["card_path"] == {"enabled": True, "reason": None, "missing": [], "error": None}
+    assert reconcile["card_path"] == {
+        "enabled": True, "reason": None, "missing": [], "error": None,
+        "held_drafts": 0, "held_by_missing_dataset": {}}
     (result,) = [a for a in reconcile["card_admissions"] if a["registry_id"] == registry_id]
     assert result["status"] == "deferred", result
     assert "survivorship_unattested" in result["reason"] and result["reason"].startswith("evaluation_data_unavailable:")

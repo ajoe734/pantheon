@@ -214,6 +214,32 @@ def _card_wiring(entry: Mapping[str, Any]) -> Mapping[str, Any]:
     return wiring if isinstance(wiring, Mapping) else {}
 
 
+def _card_strategy_inputs(entry_or_spec: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
+    """Extract ``strategy_logic.inputs`` from a card Registry entry or StrategySpec."""
+    if not isinstance(entry_or_spec, Mapping):
+        return ()
+    meta = entry_or_spec.get("metadata")
+    spec = (
+        meta.get("strategy_spec")
+        if isinstance(meta, Mapping) and isinstance(meta.get("strategy_spec"), Mapping)
+        else entry_or_spec
+    )
+    artifact = spec.get("strategy_artifact")
+    if not isinstance(artifact, Mapping):
+        spec_meta = spec.get("metadata")
+        artifact = spec_meta.get("strategy_artifact") if isinstance(spec_meta, Mapping) else None
+    logic = artifact.get("strategy_logic") if isinstance(artifact, Mapping) else None
+    inputs = logic.get("inputs") if isinstance(logic, Mapping) else None
+    return inputs if isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes)) else ()
+
+
+def card_unserved_datasets(entry_or_spec: Mapping[str, Any]) -> tuple[str, ...]:
+    """Sorted unique datasets in a card's ``strategy_logic.inputs`` not carried by the gate market."""
+    from services.research import template_demand_search as tds
+
+    return tds.unserved_gate_market_datasets(_card_strategy_inputs(entry_or_spec))
+
+
 class CardSpecAdmissionOwner:
     """Research-owned admission of a card-derived StrategySpec (paper research only).
 
@@ -244,6 +270,13 @@ class CardSpecAdmissionOwner:
         if entry.get("artifact_type") != "strategy_spec" or wiring.get("status") != "gate_ready":
             return {"status": "draft", "reason": str(wiring.get("reason") or "not_card_gate_ready"),
                     "registry_id": registry_id}
+        missing_datasets = card_unserved_datasets(entry)
+        if missing_datasets:
+            return {
+                "status": "draft",
+                "reason": "needs_data:" + ",".join(missing_datasets),
+                "registry_id": registry_id,
+            }
         tenant_id = str((entry.get("metadata") or {}).get("tenant_id") or "")
         demand = next((d for d in demands
                        if d.get("tenant_id") == tenant_id and self._matcher(entry, d)), None)
@@ -461,5 +494,6 @@ def evaluate_template_candidate(*, gate, artifact, dataset, demand, family_id, s
 
 
 __all__ = ["CardAdmissionError", "CardSpecAdmissionOwner", "ReplicationAdmissionStore",
-           "card_run_registered", "discard_card_evaluation", "evaluate_template_candidate", "load_card_evaluation",
-           "persist_card_evaluation", "register_card_pass"]
+           "card_run_registered", "card_unserved_datasets", "discard_card_evaluation",
+           "evaluate_template_candidate", "load_card_evaluation", "persist_card_evaluation",
+           "register_card_pass"]
