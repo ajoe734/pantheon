@@ -198,5 +198,104 @@ class SavedPositionDateRepair(unittest.TestCase):
             self.assertEqual((pos["opened_session"], pos["last_fill_session"]), ("2026-12-03", S))
 
 
+class DrainOnceLateFill(unittest.TestCase):
+    """Idle drain_once ticks apply the action at S+1 00:05 Taipei; the S fill lands at 07:35."""
+
+    def _drive(self, held, delta):
+        from datetime import datetime, timezone
+        from services.execution.lean_runtime.paper_runtime import PaperRuntimeService
+        from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+        from services.execution.lean_runtime.runtime_identity import RuntimeIdentity
+        from services.execution.lean_runtime.test_paper_runtime import (
+            TestPaperCorporateActionQuantityAdjustment as H, _FakeRuntimeManagerClient,
+            _FakeTelemetryEmitter, _ca_row,
+        )
+        from services.source_ingestion.corporate_action_reader import (
+            persist_verified_actions, read_corporate_actions,
+        )
+
+        h = H()
+        binding = h._account_binding()
+        identity = RuntimeIdentity.from_env({
+            "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+            "PANTHEON_RUNTIME_MODE": "paper", "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+            "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+            "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+            "PANTHEON_PERSONA_ID": binding["persona_id"],
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "market_data_store"
+            row = _ca_row(symbol="0050", effective_date=EX, quantity_factor=1.5,
+                          price_factor=2 / 3, reference_price=66.0, previous_close=99.0,
+                          halt_start=None, resume_date=None, available_time="2026-12-08T10:00:00Z")
+            persist_verified_actions(root, [row])
+            service = PaperRuntimeService(
+                store=InMemoryPendingSignalStore(), identity=identity,
+                runtime_manager_client=_FakeRuntimeManagerClient([binding]),
+                telemetry_emitter=_FakeTelemetryEmitter(),
+                lifecycle_outbox_path=Path(tmp) / "lifecycle.json",
+                corporate_action_reader=lambda syms, a, b, *, as_of=None: read_corporate_actions(
+                    root, syms, a, b, as_of=as_of),
+            )
+            algo = service._algo
+            algo._initial_cash = algo._cash = 1_000_000.0
+            algo._starting_cash_resolved = True
+            sym = "0050.TW"
+            if held:
+                algo._commit_fill(sym, next_quantity=held, next_cash=1_000_000.0 - held * 100.0,
+                                  execution_price=100.0, price_as_of="2026-12-01T05:00:00Z")
+            service._valuation_now = lambda: datetime(2026, 12, 9, 16, 5, tzinfo=timezone.utc)
+            service.drain_once()  # S+1 00:05 Taipei: action applied before the S fill exists
+            service.drain_once()
+            prev = algo.Portfolio[sym].Quantity if sym in algo.Portfolio else 0.0
+            service._valuation_now = lambda: datetime(2026, 12, 9, 23, 35, tzinfo=timezone.utc)
+            algo._commit_fill(sym, next_quantity=prev + delta, next_cash=algo._cash - delta * 110.0,
+                              execution_price=110.0, price_as_of=OPEN_S, filled_at=COMMIT,
+                              is_market=True)
+            service.drain_once()
+            ids = list(algo._applied_corporate_action_ids)
+            self.assertEqual(len(ids), 1)  # counted once
+            return algo.Portfolio[sym].Quantity
+
+    def test_first_buy_ends_150(self):
+        self.assertEqual(self._drive(0.0, 100.0), 150.0)
+
+    def test_add_ends_300(self):
+        self.assertEqual(self._drive(100.0, 100.0), 300.0)
+
+    def test_sell_all_ends_0(self):
+        self.assertEqual(self._drive(100.0, -100.0), 0.0)
+
+
+class ProducerAndBookUnits(unittest.TestCase):
+    """AC7: the producer converts ex-dates <= target session, the book those after it."""
+
+    def test_decision_needing_both_counts_each_action_once(self):
+        from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer
+
+        a_ex = S  # target session: converted by the producer (decision_day < ex <= target)
+        act_a = {**_action(a_ex), "action_id": "ca-A", "quantity_factor": 2.0,
+                 "quantity_factor_numerator": 2, "quantity_factor_denominator": 1,
+                 "price_factor": 0.5, "reference_price": 50.0}
+        ev = PaperSignalProducer._evaluate_parked_corporate_action(
+            {"symbol": SYM, "plan": {"decision_day": "2026-12-08", "target_day": S},
+             "decision_out": {"quantity": 100, "metadata": {"kind": "cash_share"}}},
+            {"actions": [act_a, _action(EX)]},  # B (ex S+1) is after the target: not converted
+        )
+        self.assertEqual(ev["outcome"], "convert")
+        self.assertEqual(ev["converted_quantity"], 200)
+        self.assertEqual([a["action_id"] for a in ev["actions"]], ["ca-A"])
+
+        # 100 already held; B applied before the late S fill. Right: (100 + 100 x 2) x 1.5.
+        early = _book(100.0)
+        _fill(early, float(ev["converted_quantity"]))
+        early.ApplyCorporateAction(_action(EX), as_of_session=EX)
+        book = _book(100.0)
+        book.ApplyCorporateAction(_action(EX), as_of_session=EX)
+        _fill(book, float(ev["converted_quantity"]))
+        self.assertEqual(book.Portfolio[SYM].Quantity, 450.0)
+        self.assertEqual(_state(book), _state(early))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,10 +14,11 @@
   "replay": "timeline unchanged (action at ex-date 00:00 Taipei, fills in committed order); late S fills are converted through the same recorded units, so live and replay agree on quantity, avg price, cash, costs, realized pnl, applied ids, opened/last_fill_session",
   "saved_positions": "BindPerformanceAccount adoption replaces a saved opened_session/last_fill_session that is later than the verified replay date; positions without verified history keep their dates",
   "probe": "acceptance/probes/paper-corporate-action-quantity calls _replay_account_fills, so it uses the same rule with unchanged exit codes; hosted acceptance (0 or 77, not 1) left to the coordinator after release",
-  "tests": "services/execution/lean_runtime/test_paper_fill_trade_session.py (10 tests); lean_runtime suite shows no new failures vs dev 3bc1bbcef (pre-existing failures need pydantic, absent in this worker env)",
+  "tests": "services/execution/lean_runtime/test_paper_fill_trade_session.py (14 tests, incl. 3 drain_once-driven and 1 producer+book); full lean_runtime suite: 1137 passed, 23 skipped (venv with pytest/pydantic/fastapi/uvicorn)",
   "not_done": [
-    "drain_once-driven idle-tick test: late fill is driven through _commit_fill after ApplyCorporateAction, not through a queued signal",
-    "AC7 producer+book double-conversion test not written; paper_signal_producer unchanged",
-    "fill event metadata position_quantity_after is the caller's pre-conversion figure"
-  ]
+    "drain_once tests drive idle ticks at S+1 00:05 Taipei and a tick after the 07:35 fill, but the late S fill itself is committed through _commit_fill (not a queued signal)",
+    "fill event metadata position_quantity_after is the caller's pre-conversion figure",
+    "hosted probe acceptance left to the coordinator after release"
+  ],
+  "ac7": "producer converts ex-dates <= target session; book converts ex-dates > fill session; disjoint, test_decision_needing_both_counts_each_action_once; producer unchanged"
 }
