@@ -385,7 +385,7 @@ class ReverseSplitLateFill(unittest.TestCase):
             early.ApplyCorporateAction(rs, as_of_session=EX)
             late = _book(100.0)
             late.ApplyCorporateAction(rs, as_of_session=EX)
-            _reconcile(late, delta) if False else _fill(late, delta)
+            _fill(late, delta)
             late.assert_ledger_reconciliation()
             self.assertEqual(late.Portfolio[SYM].Quantity, qty)
             self.assertEqual(_state(late)["cash"], _state(early)["cash"])
@@ -399,6 +399,126 @@ class ReverseSplitLateFill(unittest.TestCase):
         late.reconcile_uncertain_broker_order("sig-late", outcome="filled", fill_price=110.0)
         self.assertEqual(late.Portfolio[SYM].Quantity, 0.0)  # 120 requested, 100 held at S
         late.assert_ledger_reconciliation()
+
+
+RS = {**_action(), "action_id": "ca-rs", "quantity_factor": 0.5, "quantity_factor_numerator": 1,
+      "quantity_factor_denominator": 2, "price_factor": 2.0, "reference_price": 200.0}
+
+
+class FractionalRemainderLiveEqualsReplay(unittest.TestCase):
+    """Whole-share remainder and cash in lieu of a late fill match the book where S was first."""
+
+    def _check(self, held, delta, action, qty):
+        early = _book(held)
+        _fill(early, delta)
+        early.ApplyCorporateAction(action, as_of_session=EX)
+        late = _book(held)
+        late.ApplyCorporateAction(action, as_of_session=EX)
+        _fill(late, delta)
+        late.assert_ledger_reconciliation()
+        self.assertEqual(late.Portfolio[SYM].Quantity, qty)
+        if qty:
+            self.assertEqual(_state(late), _state(early))
+        else:
+            self.assertEqual(_state(late)["cash"], _state(early)["cash"])
+            self.assertAlmostEqual(late._realized_pnl, early._realized_pnl, places=6)
+        # replay of the recorded fills reaches the same book
+        ids = ReplayEqualsLive()
+        identity = {"tenant_id": "default", "runtime_id": "rt", "capital_pool_id": "pool",
+                    "persona_id": "p", "deployment_mode": "paper"}
+        events = ids._events(identity, "rb", delta)
+        events[0]["metrics"]["fill_quantity"] = held
+        rep = PaperExecutionAlgorithm._replay_account_fills(
+            identity, ["rb"], events, 1_000_000.0, corporate_actions=[action], as_of_session=EX)
+        self.assertEqual(rep.Portfolio[SYM].Quantity, qty)
+        self.assertAlmostEqual(rep._cash, late._cash, places=6)
+        self.assertAlmostEqual(rep._realized_pnl, late._realized_pnl, places=6)
+        self.assertEqual(rep._applied_corporate_action_ids, late._applied_corporate_action_ids)
+        return late, early
+
+    def test_odd_partial_sell_on_split(self):
+        late, early = self._check(100.0, -35.0, _action(), 97.0)
+        self.assertEqual(_state(late)["qty"], 97.0)
+
+    def test_odd_buy_on_split(self):
+        self._check(100.0, 35.0, _action(), 202.0)
+
+    def test_odd_sell_all_on_reverse_split(self):
+        self._check(101.0, -101.0, RS, 0.0)
+
+    def test_odd_partial_sell_on_reverse_split(self):
+        self._check(101.0, -41.0, RS, 30.0)
+
+    def test_second_late_fill_uses_the_updated_pre_action_quantity(self):
+        early = _book(101.0)
+        _fill(early, -41.0)
+        _fill(early, -20.0)
+        early.ApplyCorporateAction(RS, as_of_session=EX)
+        late = _book(101.0)
+        late.ApplyCorporateAction(RS, as_of_session=EX)
+        _fill(late, -41.0)
+        _fill(late, -20.0)
+        self.assertEqual(_state(late), _state(early))
+
+
+class MultiSymbolReplay(unittest.TestCase):
+    def test_action_for_another_symbol_waits_for_its_own_fills(self):
+        identity = {"tenant_id": "default", "runtime_id": "rt", "capital_pool_id": "pool",
+                    "persona_id": "p", "deployment_mode": "paper"}
+        base = ReplayEqualsLive()._events(identity, "rb", 0.0)[1]
+
+        def ev(eid, symbol, qty, created, count, as_of):
+            return {**base, "event_id": eid, "created_at": created,
+                    "metrics": {"fill_quantity": qty, "fill_price": 100.0},
+                    "metadata": {**base["metadata"], "symbol": symbol, "ledger_fill_count": count,
+                                 "market_price_as_of": as_of}}
+        events = [
+            ev("f1", "0050.TW", 10.0, "2026-12-09T23:30:00Z", 1, "2026-12-10T01:00:00Z"),
+            ev("f2", SYM, 100.0, COMMIT, 2, OPEN_S),
+        ]
+        rep = PaperExecutionAlgorithm._replay_account_fills(
+            identity, ["rb"], events, 1_000_000.0, corporate_actions=[_action()], as_of_session=EX)
+        # the late first buy on S is booked in post-action units, as live does
+        self.assertEqual(rep.Portfolio[SYM].Quantity, 150.0)
+        self.assertEqual(rep.Portfolio["0050.TW"].Quantity, 10.0)
+        self.assertEqual(rep._applied_corporate_action_ids, ["ca-2026-12-10"])
+
+
+class QueuedSignalSellAcrossReverseSplit(unittest.TestCase):
+    """SubmitTaiwanBrokerOrder (in-process broker) sizes a late S sell in S units."""
+
+    def test_sell_all_priced_on_s_closes_the_position_and_gate_sees_a_close(self):
+        from services.execution.lean_runtime.test_paper_runtime import (
+            TestPaperSizingBoundRiskPolicySubmissionRecheck as Fx,
+        )
+        fx = Fx()
+        try:
+            events = []
+            algo, _pool = fx._make_2317_algo(events, initial_cash=1_000_000.0)
+            algo._commit_fill("2317.TW", next_quantity=100.0, next_cash=algo._cash - 100 * 200.0,
+                              execution_price=200.0, price_as_of=EARLY_HELD, filled_at=EARLY_HELD)
+            rs = {**RS, "symbol": "2317", "action_id": "ca-2317-rs"}
+            algo.ApplyCorporateAction(rs, as_of_session=EX)
+            self.assertEqual(algo.Portfolio["2317.TW"].Quantity, 50.0)
+            fx._set_2317_signal_context(
+                algo, price=210.0, market_price_as_of=OPEN_S, close_leg=True,
+                expression_decision={"decision_id": fx.TJ_2317_DECISION_ID, "instrument_id": "eq:2317",
+                                     "side": "sell", "units": 100, "reason_code": "close_leg"})
+            gate = algo.EvaluateOrderRiskGate(
+                symbol="2317.TW", side="sell", quantity=100.0, price=210.0, instrument_id="eq:2317",
+                price_as_of=OPEN_S)
+            self.assertNotIn("is_opening_or_increasing", {k for k, v in gate.items() if v is True})
+            algo.SubmitTaiwanBrokerOrder(
+                "2317.TW", signal_id="sig-late-sell", side="sell", quantity=100,
+                quantity_type="SHARES", action="SELL")
+            fills = [e for e in events if e.event_type == "paper_fill_simulated"]
+            self.assertEqual(len(fills), 1, [e.event_type for e in events])
+            self.assertEqual(fills[0].metadata["fill_quantity"], 100.0)
+            self.assertFalse(fills[0].metadata.get("resized_at_submission"))
+            self.assertEqual(algo.Portfolio["2317.TW"].Quantity, 0.0)
+            self.assertEqual(algo._applied_corporate_action_ids, [])
+        finally:
+            fx.doCleanups()
 
 
 class PublishedEventReplay(unittest.TestCase):
@@ -459,13 +579,30 @@ class OldLedgerAndHistory(unittest.TestCase):
             self.assertEqual(b._applied_corporate_action_units, [])
 
     def test_saved_position_without_verified_history_keeps_its_date(self):
-        a = _book(100.0)
-        pos = next(iter(a._instrument_positions.values()))
-        pos.update(opened_session="2026-12-10", last_fill_session="2026-12-10")
-        self.assertEqual((pos["opened_session"], pos["last_fill_session"]), ("2026-12-10", "2026-12-10"))
-        # no history is bound here: nothing rewrites or invents a date
-        self.assertTrue(a._persist_state() in (True, False))
-        self.assertEqual(pos["opened_session"], "2026-12-10")
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
+
+        bindings = PaperAccountCarryTest.native_bindings()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "ledger.json")
+            a = _book(100.0, state_path=path)
+            pos = next(iter(a._instrument_positions.values()))
+            pos.update(opened_session="2026-12-10", last_fill_session="2026-12-10")
+            self.assertTrue(a._persist_state())
+            raw = json.loads(Path(path).read_text())
+            raw["ledger_started_at"] = "2026-11-01T00:00:00Z"
+            Path(path).write_text(json.dumps(raw))
+            b = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=path)
+            self.assertFalse(b.BindPerformanceAccount(
+                bindings[-1], bindings, history={"complete": False, "reason": "history_incomplete"}))
+            self.assertEqual(
+                (lambda p: (p["opened_session"], p["last_fill_session"]))(
+                    next(iter(b._instrument_positions.values()))),
+                ("2026-12-10", "2026-12-10"))
+            c = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=path)  # reload from disk
+            reloaded = next(iter(c._instrument_positions.values()))
+            self.assertEqual((reloaded["opened_session"], reloaded["last_fill_session"]),
+                             ("2026-12-10", "2026-12-10"))
 
 
 class ProducerAndBookUnits(unittest.TestCase):
