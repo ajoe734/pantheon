@@ -2616,7 +2616,8 @@ class PaperExecutionAlgorithm:
 
         seen_target = False
         for pos_key, pos in self._instrument_positions.items():
-            pos_qty_b = float(pos.get("quantity", 0.0))
+            # Target position: q_before is in fill-session units, matching ref_price.
+            pos_qty_b = q_before if (pos_key == key and ref_price > 0) else float(pos.get("quantity", 0.0))
             pos_mult_b = float(pos.get("multiplier", 1.0))
             pos_mark_b = ref_price if (pos_key == key and ref_price > 0) else float(pos.get("mark_price", 0.0))
             pos_avg_b = float(pos.get("average_entry_price", pos_mark_b))

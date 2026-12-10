@@ -521,6 +521,49 @@ class QueuedSignalSellAcrossReverseSplit(unittest.TestCase):
             fx.doCleanups()
 
 
+class QueuedSignalPreOrderExposureAcrossAction(unittest.TestCase):
+    """Pre-order exposure uses fill-session units: a split must not inflate it."""
+
+    def _run(self, *, held, action, side, qty, policy=None):
+        from services.execution.lean_runtime.test_paper_runtime import (
+            TestPaperSizingBoundRiskPolicySubmissionRecheck as Fx,
+        )
+        fx = Fx()
+        try:
+            events = []
+            kw = {"policy_dict": policy} if policy else {}
+            algo, _pool = fx._make_2317_algo(events, initial_cash=1_000_000.0, **kw)
+            algo._commit_fill("2317.TW", next_quantity=held, next_cash=algo._cash - held * 200.0,
+                              execution_price=200.0, price_as_of=EARLY_HELD, filled_at=EARLY_HELD)
+            algo.ApplyCorporateAction({**action, "symbol": "2317"}, as_of_session=EX)
+            fx._set_2317_signal_context(
+                algo, price=200.0, market_price_as_of=OPEN_S,
+                expression_decision={"decision_id": fx.TJ_2317_DECISION_ID, "instrument_id": "eq:2317",
+                                     "side": side, "units": qty, "reason_code": "entry"})
+            algo.SubmitTaiwanBrokerOrder(
+                "2317.TW", signal_id="sig-late", side=side, quantity=qty,
+                quantity_type="SHARES", action=side.upper())
+            fills = [e for e in events if e.event_type == "paper_fill_simulated"]
+            return algo, fills, events
+        finally:
+            fx.doCleanups()
+
+    def test_late_add_across_split_is_not_clamped_by_inflated_exposure(self):
+        algo, fills, _ = self._run(held=600.0, action={**_action(), "action_id": "ca-2317-sp"},
+                                   side="buy", qty=100)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0].metadata["fill_quantity"], 100.0)
+        self.assertEqual(algo.Portfolio["2317.TW"].Quantity, 1050.0)
+
+    def test_overweight_partial_sell_across_reverse_split_is_not_rejected(self):
+        algo, fills, events = self._run(
+            held=1500.0, action={**RS, "action_id": "ca-2317-rs"}, side="sell", qty=200,
+            policy={"max_single_name_weight": 0.20})
+        self.assertEqual(len(fills), 1, [(e.event_type, e.metadata.get("reason")) for e in events])
+        self.assertEqual(fills[0].metadata["fill_quantity"], 200.0)
+        self.assertEqual(algo.Portfolio["2317.TW"].Quantity, 650.0)
+
+
 class PublishedEventReplay(unittest.TestCase):
     def test_published_event_after_late_fill_replays_to_the_live_book(self):
         for held, delta in ((100.0, 100.0), (100.0, -100.0), (100.0, -40.0)):
