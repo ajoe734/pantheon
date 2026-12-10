@@ -79,6 +79,15 @@ _LIFECYCLE_IDENTITY_EVENT_TYPES = frozenset(
 )
 _DEFAULT_RECENT_LIFECYCLE_EVENT_LIMIT = 512
 _PAPER_ACCOUNT_SERIES_KEYS = ("quarter_equity_observations", "order_execution_observations")
+# Recovery failures worth reading again (the first four match the paper
+# runtime's adoption retry). Every other reason keeps one attempt per binding.
+_PAPER_ACCOUNT_TRANSIENT_REASONS = frozenset({
+    "paper_account_durable_history_read_failed", "paper_account_durable_history_unavailable",
+    "paper_account_history_deadline", "paper_account_history_page_timeout",
+    "paper_account_history_owner_unavailable",
+})
+_PAPER_ACCOUNT_RETRY_FIRST_SECONDS = 60.0
+_PAPER_ACCOUNT_RETRY_MAX_SECONDS = 900.0
 # Account facts only. Quotes, health, lifecycle identity and binding-scoped
 # policy/metrics must still be replaced by the successor's own observations.
 # The two account series are handled separately on a verified forward only.
@@ -1528,6 +1537,8 @@ class RuntimeSummaryProjectionStore:
         self._paper_account_binding_store: Any = None
         self._paper_account_history_reader: Any = None
         self._paper_account_attempts: dict[str, str] = {}
+        # (summary_key, binding_id) -> (delay_seconds, monotonic due time)
+        self._paper_account_retries: dict[tuple[str, str], tuple[float, float]] = {}
         self._load()
         if self._path is not None:
             _OPEN_SUMMARY_STORES.add(self)
@@ -1548,11 +1559,13 @@ class RuntimeSummaryProjectionStore:
     _VALID_STAGES = frozenset({"paper", "canary", "live", "frozen"})
 
     def set_paper_account_history_source(self, binding_store: Any, reader: Any) -> None:
-        """Use the existing bounded durable reader once per binding per process.
+        """Use the existing bounded durable reader to recover each binding's book.
 
         Reads occur on the first accepted event after boot/rollover, never on a
-        BFF GET. A refused snapshot remains refused until restart. No new writer,
-        polling job, retained-only fallback or runtime-manager authority is added.
+        BFF GET. A transient failure is read again on a later event of the same
+        binding, after 60 s and then doubling up to 15 minutes; any other refusal
+        stands until restart. No new writer, polling job, retained-only fallback
+        or runtime-manager authority is added.
         """
         self._paper_account_binding_store = binding_store
         self._paper_account_history_reader = reader
@@ -1564,22 +1577,55 @@ class RuntimeSummaryProjectionStore:
                 or event.get("deployment_stage") != "paper" or not event.get("tenant_id")):
             return None
         bid = str(event.get("binding_id") or event.get("runtime_binding_id") or "")
-        if not bid or self._paper_account_attempts.get(summary_key) == bid:
+        if not bid:
+            return None
+        retry = self._paper_account_retries.get((summary_key, bid))
+        if retry is not None:
+            if time.monotonic() < retry[1]:
+                return None
+        elif self._paper_account_attempts.get(summary_key) == bid:
             return None
         self._paper_account_attempts[summary_key] = bid
+        recovered, transient = self._read_paper_account_book(bid, current, event)
+        if transient:
+            delay = (min(retry[0] * 2, _PAPER_ACCOUNT_RETRY_MAX_SECONDS)
+                     if retry is not None else _PAPER_ACCOUNT_RETRY_FIRST_SECONDS)
+            self._paper_account_retries[(summary_key, bid)] = (delay, time.monotonic() + delay)
+            log.warning(
+                "paper account recovery failed binding=%s reason=%s retry_in_seconds=%s",
+                bid, (recovered or {}).get("_paper_account_recovery_error"), delay,
+            )
+            return recovered
+        self._paper_account_retries.pop((summary_key, bid), None)
+        if recovered is None and retry is not None and current.get("_paper_account_recovery_error"):
+            # The retry no longer verifies this account: an empty result keeps
+            # the book unavailable and withdraws the earlier published lineage.
+            return {}
+        return recovered
+
+    def _read_paper_account_book(
+        self, bid: str, current: dict[str, Any], event: dict[str, Any],
+    ) -> tuple[Optional[dict[str, Any]], bool]:
+        """One recovery attempt: (book, named failure or None; worth retrying)."""
         from services.execution.lean_runtime.paper_runtime import (
             PaperExecutionAlgorithm, paper_account_identity, verified_paper_account_lineage,
         )
         account_candidate = bool(current.get("_paper_account") or (event.get("metadata") or {}).get("paper_account"))
+        reading_bindings = reading_history = False
+        ids: list[str] = []
         try:
+            reading_bindings = True
             binding = self._paper_account_binding_store.get_binding(bid)
+            reading_bindings = False
             binding = binding if isinstance(binding, dict) else vars(binding)
             identity = paper_account_identity(binding)
             if (binding.get("binding_id") != bid
                     or any(event.get(k) != identity[k] for k in ("tenant_id", "runtime_id", "capital_pool_id"))
                     or (event.get("execution_mode") not in (None, "paper"))):
-                return None
+                return None, False
+            reading_bindings = True
             catalog = self._paper_account_binding_store.list_by_pool(identity["capital_pool_id"])
+            reading_bindings = False
             lineage = verified_paper_account_lineage(binding, catalog)
             ids = [item["binding_id"] for item in lineage]
             old_bid = current.get("binding_id")
@@ -1588,8 +1634,9 @@ class RuntimeSummaryProjectionStore:
                                         for k in ("tenant_id", "runtime_id", "capital_pool_id")))
                     or (current and current.get("deployment_stage") != "paper")
                     or (current.get("execution_mode") not in (None, "paper"))):
-                return None
+                return None, False
             account_candidate = True
+            reading_history = True
             history = self._paper_account_history_reader.complete_paper_account_history(binding, catalog)
             if history.get("complete") is not True:
                 raw_reason = str(history.get("reason") or "paper_account_fill_history_incomplete")
@@ -1598,7 +1645,11 @@ class RuntimeSummaryProjectionStore:
                 error_class = history.get("error_class")
                 if isinstance(error_class, str) and error_class.strip():
                     failed["_paper_account_recovery_error_class"] = error_class.strip()
-                return failed
+                transient = reason in _PAPER_ACCOUNT_TRANSIENT_REASONS
+                if transient:
+                    failed["_paper_account_verified_lineage"] = ids
+                return failed, transient
+            reading_history = False
             if history.get("paper_account") != identity or history.get("binding_lineage") != ids:
                 raise ValueError("paper_account_history_lineage_mismatch")
             rows = history.get("events")
@@ -1689,11 +1740,17 @@ class RuntimeSummaryProjectionStore:
             if callable(order_reader):
                 candidate["_recovered_order_facts"] = self._recover_order_facts(
                     order_reader, binding, catalog, identity, ids, rows)
-            return candidate
+            return candidate, False
         except Exception as exc:
             # Keep the failure named and never publish the partially folded book.
             reason = str(exc) if str(exc).startswith("paper_account_") else "paper_account_history_owner_unavailable"
-            return {"_paper_account_recovery_error": reason} if account_candidate else None
+            transient = reading_bindings or reason in _PAPER_ACCOUNT_TRANSIENT_REASONS
+            if not account_candidate:
+                return None, transient
+            failed = {"_paper_account_recovery_error": reason}
+            if reading_history and transient:
+                failed["_paper_account_verified_lineage"] = ids
+            return failed, transient
 
     @staticmethod
     def _recover_order_facts(order_reader, binding, catalog, identity, ids, fill_rows) -> dict[str, Any]:
@@ -1953,6 +2010,9 @@ class RuntimeSummaryProjectionStore:
                     current.pop("positions_unavailable_error_class", None)
                 recovered_book = dict(recovered_book)
                 recovered_orders = recovered_book.pop("_recovered_order_facts", None)
+                # Set only when the catalog verified the lineage and just the
+                # history read failed transiently; positions stay unavailable.
+                verified_lineage = recovered_book.pop("_paper_account_verified_lineage", None)
                 current.update(recovered_book)
                 current.pop("paper_account_lineage_binding_ids", None)
                 if "_paper_account" in recovered_book:
@@ -1960,6 +2020,8 @@ class RuntimeSummaryProjectionStore:
                     if recovered_orders is not None and "_paper_account" in recovered_book:
                         self._merge_order_facts(current, recovered_orders)
                         _bound_account_series(current, event_at=event_boundary_at)
+                elif verified_lineage:
+                    current["paper_account_lineage_binding_ids"] = list(verified_lineage)
             # Trim before last_event_at is replaced, preserving its watermark
             # for out-of-order deliveries even when neither series appends.
             _bound_account_series(current, event_at=event_boundary_at)
