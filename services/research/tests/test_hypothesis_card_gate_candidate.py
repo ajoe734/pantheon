@@ -336,6 +336,7 @@ def test_stored_text_to_registered_candidate_end_to_end(tmp_path, monkeypatch):
     resolved: list[dict] = []
     worker = AlphaRevalidationWorker(
         queue, env.data_dir, authority=FakeAuthority(), registry_url="http://registry.test",
+        memory_probe=lambda: (100 * 1024 * 1024, 768 * 1024 * 1024),  # the process of a long suite is not the 768 MB worker
         dataset_resolver=lambda binding: resolved.append(binding) or {
             **dataset, "dataset_id": binding["dataset_id"], "candidate_pool_market": _attested_market()})
     monkeypatch.setattr(worker, "_fetch_strategy_spec_entry", lambda _id: approved)

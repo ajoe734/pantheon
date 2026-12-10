@@ -19,7 +19,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 
 REVIEWABLE_STATES = frozenset({"approved"})
@@ -64,6 +64,16 @@ def _key(entry: Mapping[str, Any]) -> tuple[str, str]:
         str(entry.get("tenant_id") or ""),
         str(entry.get("strategy_spec_id") or ""),
     )
+
+
+SOURCE_KIND_CARD = "card"
+# Terminal queue states: nothing claims, retries or replays them (``dlq`` alone is replayable by an operator).
+TERMINAL_STATUSES = frozenset({"completed", "insufficient_history", "rejected"})
+
+
+def _source_kind(payload: Mapping[str, Any]) -> str:
+    kind = str(payload.get("source_kind") or "").strip().lower()
+    return kind if kind == SOURCE_KIND_CARD else "spec"
 
 
 class AlphaReplicationQueue:
@@ -159,6 +169,7 @@ class AlphaReplicationQueue:
                 "enqueued_at": timestamp,
                 "enqueued_by": _require_text(enqueued_by, "enqueued_by"),
                 "status": "pending",
+                "source_kind": _source_kind(spec_payload),
                 "attempt_count": 0,
                 "revalidation_count": 0,
                 "claim_generation": 0,
@@ -183,9 +194,14 @@ class AlphaReplicationQueue:
         claimant: str = "system",
         lease_seconds: int = 300,
         ignore_keys: set[tuple[str, str]] | None = None,
+        exclude_source_kinds: Collection[str] | None = None,
+        source_kinds: Collection[str] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
-        """Claim pending work, first reclaiming expired leases for the tenant."""
+        """Claim pending work, first reclaiming expired leases for the tenant.
+
+        ``exclude_source_kinds`` / ``source_kinds`` skip or select entries by origin (``card`` or ``spec``) so a
+        tick that already evaluated its one card never claims (and never releases) another one."""
 
         tenant = _require_text(tenant_id, "tenant_id")
         worker = _require_text(claimant, "claimant")
@@ -201,6 +217,11 @@ class AlphaReplicationQueue:
                 if ignore_keys and entry_key in ignore_keys:
                     continue
                 if entry_key[0] != tenant or entry.get("status") != "pending":
+                    continue
+                kind = str(entry.get("source_kind") or "spec")
+                if exclude_source_kinds and kind in exclude_source_kinds:
+                    continue
+                if source_kinds is not None and kind not in source_kinds:
                     continue
                 generation = int(entry.get("claim_generation") or 0) + 1
                 entry["status"] = "claimed"
@@ -303,6 +324,7 @@ class AlphaReplicationQueue:
                 experiment_run_ids.append(domain_run_id)
             entry["experiment_run_ids"] = experiment_run_ids
             entry["status"] = "completed"
+            entry.pop("deferred_reason", None)
             self._clear_claim(entry)
             self._rewrite_durable(entries)
             return True
@@ -364,6 +386,103 @@ class AlphaReplicationQueue:
             self._clear_claim(entry)
             self._rewrite_durable(entries)
             return True
+
+    def mark_rejected(
+        self,
+        tenant_id: str,
+        strategy_spec_id: str,
+        *,
+        claim_token: str,
+        reason: str,
+        gate_result: Mapping[str, Any] | None = None,
+        authority_task_id: str | None = None,
+        authority_run_id: str | None = None,
+        experiment_task_id: str | None = None,
+        experiment_run_id: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Terminal verdict: the replication gate evaluated the spec and rejected it.
+
+        One evaluation is final. The entry is neither retried nor sent to the DLQ (a gate verdict is not a
+        process failure), and ``gate_result`` stays on the entry. Replay applies to ``dlq`` only."""
+
+        current = parse_utc(_utc_now(now))
+        assert current is not None
+        with self._lock_context():
+            entries = self._read()
+            entry = self._find(entries, tenant_id, strategy_spec_id)
+            if not self._owns_live_claim(entry, claim_token, current):
+                return False
+            entry["attempt_count"] = int(entry.get("attempt_count") or 0) + 1
+            entry["last_revalidation_at"] = _utc_now(current)
+            entry["last_revalidation_status"] = "rejected"
+            entry["rejection_reason"] = _require_text(reason, "reason")[:2000]
+            entry["gate_result"] = json.loads(json.dumps(dict(gate_result or {}), default=str))
+            entry["status"] = "rejected"
+            entry.pop("deferred_reason", None)
+            self._record_run_refs(
+                entry, authority_task_id=authority_task_id, authority_run_id=authority_run_id,
+                task_id=experiment_task_id, run_id=experiment_run_id)
+            self._clear_claim(entry)
+            self._rewrite_durable(entries)
+            return True
+
+    def defer_claim(
+        self,
+        tenant_id: str,
+        strategy_spec_id: str,
+        *,
+        claim_token: str,
+        reason: str,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return a claimed entry to ``pending`` without spending an attempt.
+
+        For a cause that is neither the spec's nor a failed attempt (governed data unavailable, memory pressure,
+        the weekly template evaluation running). The readable ``reason`` stays on the entry until it completes."""
+
+        current = parse_utc(_utc_now(now))
+        assert current is not None
+        with self._lock_context():
+            entries = self._read()
+            entry = self._find(entries, tenant_id, strategy_spec_id)
+            if not self._owns_live_claim(entry, claim_token, current):
+                return False
+            entry["status"] = "pending"
+            entry["deferred_reason"] = _require_text(reason, "reason")[:2000]
+            entry["deferred_at"] = _utc_now(current)
+            entry["deferral_count"] = int(entry.get("deferral_count") or 0) + 1
+            self._clear_claim(entry)
+            self._rewrite_durable(entries)
+            return True
+
+    @staticmethod
+    def _record_run_refs(entry: dict[str, Any], *, authority_task_id: str | None, authority_run_id: str | None,
+                         task_id: str | None, run_id: str | None) -> None:
+        if authority_task_id:
+            entry["authority_task_id"] = _require_text(authority_task_id, "authority_task_id")
+        if authority_run_id:
+            ids = list(entry.get("authority_run_ids") or [])
+            if authority_run_id not in ids:
+                ids.append(_require_text(authority_run_id, "authority_run_id"))
+            entry["authority_run_ids"] = ids
+        if task_id:
+            entry["experiment_task_id"] = _require_text(task_id, "task_id")
+        if run_id:
+            ids = list(entry.get("experiment_run_ids") or [])
+            if run_id not in ids:
+                ids.append(_require_text(run_id, "run_id"))
+            entry["experiment_run_ids"] = ids
+
+    def has_waiting(self, tenant_id: str, *, source_kind: str) -> bool:
+        """True while an entry of ``source_kind`` is pending or claimed (admitted work not yet evaluated)."""
+        with self._lock_context():
+            return any(
+                entry.get("tenant_id") == tenant_id
+                and str(entry.get("source_kind") or "spec") == source_kind
+                and entry.get("status") in {"pending", "claimed"}
+                for entry in self._read()
+            )
 
     def mark_failed(
         self,
@@ -499,6 +618,10 @@ class AlphaReplicationQueue:
                 1 for entry in entries if entry.get("status") == "insufficient_history"
             ),
             "dlq": sum(1 for entry in entries if entry.get("status") == "dlq"),
+            "rejected": sum(1 for entry in entries if entry.get("status") == "rejected"),
+            "deferred": sum(
+                1 for entry in entries if entry.get("status") == "pending" and entry.get("deferred_reason")
+            ),
             "revalidated": sum(
                 1 for entry in entries if int(entry.get("revalidation_count") or 0) > 0
             ),
