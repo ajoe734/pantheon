@@ -3684,7 +3684,49 @@ def _servant_agent_request(req: OpenClawAgentEnsureRequest) -> Dict[str, Any]:
     }
 
 
+_DIRECT_READ_CONFIG_PATHS = (
+    "agents.list",
+    "agents.defaults.model",
+    "agents.defaults.models",
+    "tools.toolSearch",
+)
+
+
+def _try_direct_gateway_state_read(args: List[str]) -> "Optional[subprocess.CompletedProcess[str]]":
+    """Serve the 5 pure read-only queries from mounted openclaw.json; None -> use the CLI.
+
+    Fails closed: any other command, or a missing/unparseable/$include/${...} source,
+    returns None so the caller spawns the real subprocess.
+    """
+    payload: Any
+    if list(args) == ["openclaw", "agents", "list", "--json"]:
+        agents = _read_gateway_state_agents_list_direct()
+        if agents is None:
+            return None
+        payload = {"agents": agents}
+    elif (
+        len(args) == 5
+        and list(args[:3]) == ["openclaw", "config", "get"]
+        and args[3] in _DIRECT_READ_CONFIG_PATHS
+        and args[4] == "--json"
+    ):
+        node: Any = _read_gateway_state_config_direct()
+        for part in args[3].split("."):
+            if not isinstance(node, dict) or "$include" in node or part not in node:
+                return None
+            node = node[part]
+        if _config_requires_openclaw_cli(node):
+            return None
+        payload = node
+    else:
+        return None
+    return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+
+
 def _gateway_state_agent_runner(args: List[str]) -> "subprocess.CompletedProcess[str]":
+    direct = _try_direct_gateway_state_read(args)
+    if direct is not None:
+        return direct
     env = dict(os.environ)
     env["OPENCLAW_STATE_DIR"] = str(_OPENCLAW_AGENT_STATE_DIR)
     env["HOME"] = str(_OPENCLAW_AGENT_STATE_DIR.parent)

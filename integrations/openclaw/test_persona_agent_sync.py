@@ -1294,3 +1294,38 @@ def test_r1_p1b_strict_schema_sidecar_top_level_tool_search_and_drift_fail_close
     assert "pantheon_tool_grants" not in merged and "toolSearch" not in merged["tools"]
     with pytest.raises(RuntimeError, match="governance_metadata_digest_mismatch"):
         sync.readback_agent_tool_profile(runner, "persona-crypto")
+
+
+def _identity_skip_runner(calls: List[List[str]], agent_row: Dict[str, Any]):
+    def runner(args: List[str]):
+        calls.append(args)
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return _cp(json.dumps({"agents": [{"id": "main"}, agent_row]}))
+        if args[:5] == ["openclaw", "config", "get", "agents.list", "--json"]:
+            return _cp(json.dumps([{"id": "main"}, {"id": "persona-crypto", "model": "fx-a/model-1"}]))
+        return _cp("{}")
+
+    return runner
+
+
+def test_sync_skips_set_identity_when_identity_name_unchanged():
+    for row in (
+        {"id": "persona-crypto", "identityName": "Crypto Persona"},
+        {"id": "persona-crypto", "identity": {"name": "Crypto Persona"}},
+    ):
+        calls: List[List[str]] = []
+        report = sync.sync_persona_agents(
+            [PERSONA_CRYPTO], runner=_identity_skip_runner(calls, row), soul_writer=lambda ws, s: None
+        )
+        assert report.updated == ["persona-crypto"]
+        assert not any(c[:3] == ["openclaw", "agents", "set-identity"] for c in calls)
+
+
+def test_sync_still_sets_identity_when_name_differs():
+    calls: List[List[str]] = []
+    row = {"id": "persona-crypto", "identityName": "Old Name"}
+    report = sync.sync_persona_agents(
+        [PERSONA_CRYPTO], runner=_identity_skip_runner(calls, row), soul_writer=lambda ws, s: None
+    )
+    assert report.updated == ["persona-crypto"]
+    assert any(c[:3] == ["openclaw", "agents", "set-identity"] for c in calls)
