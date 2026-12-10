@@ -368,6 +368,15 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
         if row["as_of"] != base["as_of"] or row["pool_id"] != base["pool_id"]:
             continue
         if row.get("digest") == new_digest or _digest(row) == new_digest:
+            # policy_unavailable sits outside the digest: a newer failed read of a resolved row is still recorded.
+            newer = base.get("policy_unavailable")
+            kept = row.get("policy_unavailable")
+            if isinstance(newer, Mapping) and _policy_resolved(row) and (
+                not isinstance(kept, Mapping)
+                or str(newer.get("observed_at") or "") > str(kept.get("observed_at") or "")
+            ):
+                rows[index] = {**row, "policy_unavailable": dict(newer)}
+                return rows, "replaced"
             return rows, "unchanged"
         old_key = (row.get("_rank", 1), row.get("valuation_as_of") or "")
         new_key = (rank, base.get("valuation_as_of") or "")
@@ -401,7 +410,10 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
                            "revision": int(row.get("revision") or 1) + 1}
             return rows, "replaced"
         if isinstance(row.get("policy_unavailable"), Mapping) and _policy_resolved(base):
-            base = {**base, "policy_unavailable": row["policy_unavailable"]}
+            cur_unavail = base.get("policy_unavailable")
+            if (not isinstance(cur_unavail, Mapping)
+                    or str(row["policy_unavailable"].get("observed_at") or "") > str(cur_unavail.get("observed_at") or "")):
+                base = {**base, "policy_unavailable": row["policy_unavailable"]}
         if new_key < old_key:
             return rows, "ignored_stale"
         if row.get("_rank", 1) == 0 and rank > 0:
@@ -487,6 +499,9 @@ def _store_policy(current: dict[str, Any], raw: Mapping[str, Any], basis: str, o
     stored = current.get(POLICY_KEY)
     if (raw.get("unavailable_reason") and not raw.get("risk_policy_digest")
             and isinstance(stored, Mapping) and stored.get("risk_policy_digest")):
+        prev = stored.get("_unavailable")
+        if isinstance(prev, Mapping) and str(prev.get("observed_at") or "") > str(observed_at or ""):
+            return
         current[POLICY_KEY] = {**stored, "_unavailable": {"reason": raw["unavailable_reason"],
                                                           "observed_at": observed_at}}
         return
@@ -662,6 +677,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                                               pool_id=pool_id, binding=binding, holidays=holidays,
                                               never_filled=True)
                     if back is not None:
+                        back.pop("policy_unavailable", None)  # today's failed read says nothing about a past day
                         rows, outcome = upsert(rows, back, rank=1, observed_at=event.get("created_at"))
                         if outcome in ("inserted", "replaced"):
                             outcomes.append((back["as_of"], outcome))

@@ -5,19 +5,22 @@
   "defect": "upsert replaced an equal-rank same-day row by a row whose policy was unavailable, and POLICY_KEY was overwritten by unavailable facts, nulling drawdown_limit, gross_limit and ladder_state (hosted 2026-12-10, four pools).",
   "fix": [
     "services/telemetry/pool_risk_snapshot.py upsert: a row whose policy_ref has unavailable_reason never replaces resolved policy facts of the same pool and day. Policy fields (policy_ref, gross_limit, drawdown_limit, drawdown_warn_limit and their nulls) stay; other newer facts (equity) still apply by the existing rank/valuation_as_of order; the unavailability is recorded as row.policy_unavailable {reason, observed_at}.",
+    "When an existing resolved row already has the same _BASE_FIELDS digest (for example an idle pool row written before a later failed policy read), upsert still records a newer base.policy_unavailable on that row (and returns unchanged on replay/older timestamps); digest-changing updates also keep the newer policy_unavailable.",
     "A resolved observation replaces an unavailable row of equal or lower rank (policy_unavailable kept for the record). Unavailable-only rows stay fail-closed with null limits and no policy_unavailable key.",
-    "POLICY_KEY: _store_policy keeps the last resolved facts and records _unavailable {reason, observed_at} separately; a later resolved read replaces it and clears _unavailable; idle rows built from POLICY_KEY carry it as row.policy_unavailable."
+    "POLICY_KEY: _store_policy keeps the last resolved facts and records _unavailable {reason, observed_at} separately without regressing on out-of-order older failures; a later resolved read replaces it and clears _unavailable; idle rows for the current day carry it as row.policy_unavailable while idle past-day backfill strips policy_unavailable so today's failure is never stamped onto past days."
   ],
   "tests": {
     "new": [
       "test_resolved_then_unavailable_same_day_keeps_policy_and_records_reason",
       "test_resolved_then_unavailable_for_an_idle_pool_keeps_policy",
+      "test_idle_row_written_before_a_failed_policy_read_records_the_failure[runtime_state_snapshot,heartbeat]",
+      "test_idle_backfill_does_not_stamp_todays_policy_unavailable_on_past_days",
       "test_policy_key_keeps_last_resolved_facts_and_records_unavailability_separately",
       "test_unavailable_then_resolved_gives_the_resolved_row",
       "test_unavailable_only_stays_null_fail_closed"
     ],
-    "fail_on_old_code": "the first three fail on dev HEAD source; the last two pin unchanged behaviour",
-    "suite": "services/telemetry + acceptance/test_pool_risk_snapshot_day.py + acceptance/test_paper_pool_drawdown_ladder.py: 788 passed, 1 failed (the assertion below), 3 skipped; after updating it, test_runtime_summary_projection.py + test_pool_risk_snapshot.py: 180 passed",
+    "fail_on_old_code": "resolved-then-unavailable, idle-pool (row written before or after failure), idle backfill isolation, and POLICY_KEY tests fail on pre-fix dev HEAD (and the row-written-before-failure and backfill tests also failed on prior PR head 57bdae824); the last two pin unchanged behaviour",
+    "suite": "test_pool_risk_snapshot.py + test_runtime_summary_projection.py + acceptance/test_pool_risk_snapshot_day.py + acceptance/test_paper_pool_drawdown_ladder.py: 234 passed (53 subtests); remaining 25 services/telemetry test files: 521 passed, 3 skipped (total 755 passed, 3 skipped, 0 failed)",
     "contract_change_for_reviewer": "services/telemetry/test_runtime_summary_projection.py::test_runtime_state_snapshot_account_and_policy_facts_are_bounded_and_replay_idempotent asserted the defect itself (a resolved 01:00 snapshot then an unavailable 06:00 snapshot gave policy_ref unavailable and POLICY_KEY unavailable-only). Acceptance 3 requires the opposite, so that one block was changed to assert the new contract (resolved facts kept, _unavailable / policy_unavailable recorded). Not weakened: it asserts more fields. No test deleted."
   },
   "readers": {
@@ -37,8 +40,8 @@
   },
   "hosted_acceptance": "Pending a release containing this task: the next day with a policy read failure after a resolved row keeps that row and the drawdown-ladder probe stays green. Done by the coordinator. Until then merged or deployed only.",
   "review_independence": {
-    "owner": "Antigravity",
-    "reviewer": "Codex2",
+    "owner": "Antigravity2",
+    "reviewer": "Claude2",
     "cross_family": true
   },
   "residuals": [
