@@ -1182,8 +1182,7 @@ class CurrentArtifactStrategy:
                     "close": closes[-1],
                     # The decision session's own open: the fill price of the previous session's
                     # decision for the member virtual books (shared next-open convention).
-                    "open": _decision_session_open(market_input)[0],
-                    "open_source": _decision_session_open(market_input)[1],
+                    "open": _decision_bar_open(features),
                     "event_time": market_input.get("event_time"),
                     "source_ref": market_input.get("source_ref"),
                 },
@@ -1535,16 +1534,6 @@ def _taipei_day(now_iso: str) -> str:
     return stamp.astimezone(timezone(timedelta(hours=8))).date().isoformat()
 
 
-def _session_opens_of(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Session opens of a snapshot, preserved when ``raw`` is an already-resolved market input."""
-    carried = raw.get("session_opens")
-    out = dict(carried) if isinstance(carried, Mapping) else {}
-    for key in ("opens", "provisional_opens"):
-        if raw.get(key):
-            out[key] = raw.get(key)
-    return {k: v for k, v in out.items() if v}
-
-
 def _market_input_for_binding(
     binding: Mapping[str, Any],
     metadata: Mapping[str, Any],
@@ -1750,9 +1739,6 @@ def _market_input_for_binding(
         "observed_at": raw.get("observed_at"),
         "snapshot_id": raw.get("snapshot_id"),
         "event_time": raw.get("event_time"),
-        # Session opens of the snapshot (official ``opens``, collector ``provisional_opens``): read only
-        # for the decision mark's own open, never fed to the strategy.
-        "session_opens": _session_opens_of(raw),
         "lineage": raw.get("lineage"),
         "market": raw.get("market"),
         "venue": raw.get("venue"),
@@ -2517,33 +2503,12 @@ def official_daily_open_reader(symbol: str, session_date: str, now: datetime) ->
     return []
 
 
-def _decision_session_open(market_input: Mapping[str, Any]) -> tuple[Any, str | None]:
-    """The decision session's own open from the snapshot: ``(open, open_source)``.
-
-    The ``opens`` entry (official) whose Asia/Taipei session equals the mark's session wins; else the
-    ``provisional_opens`` entry of that session (``collector_provisional``); else ``(None, None)``.
-    """
-    try:
-        session = parse_ts(market_input.get("event_time"), field="event_time").astimezone(TAIPEI_TZ).date()
-    except (ValueError, TypeError):
-        return None, None
-    sources = market_input.get("session_opens") or {}
-    for key, label in (("opens", "official"), ("provisional_opens", "collector_provisional")):
-        entries = sources.get(key)
-        if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
-            continue
-        for entry in entries:
-            if not isinstance(entry, Mapping):
-                continue
-            try:
-                stamp = parse_ts(entry.get("event_time"), field="event_time").astimezone(TAIPEI_TZ).date()
-            except (ValueError, TypeError):
-                continue
-            value = entry.get("open")
-            if stamp == session and isinstance(value, (int, float)) and not isinstance(value, bool) \
-                    and math.isfinite(value) and value > 0:
-                return value, label
-    return None, None
+def _decision_bar_open(features: Any) -> Any:
+    """The decision session's own open from the feature map (scalar or the series' last element)."""
+    value = features.get("open") if isinstance(features, Mapping) else None
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        value = value[-1] if value else None
+    return value
 
 
 class PaperSignalProducer:

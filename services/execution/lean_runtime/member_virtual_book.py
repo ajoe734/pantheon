@@ -575,18 +575,7 @@ PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES = (
 _OFFICIAL_WATERMARK_LOOKBACK = 8
 NO_OFFICIAL_OPEN = "no_official_open"
 _TAIPEI_OFFSET_HOURS = 8
-_OFFICIAL_OPEN_KEYS = ("completed", "no_official_open", "open_mismatch", "provisional_replaced")
-# Decision-mark open lineage (PAPER-DECISION-MARK-SESSION-OPEN-R1-20261209).  A mark may carry the decision
-# session's own open at observe time: ``official`` or ``collector_provisional``.  A provisional open on a
-# session on or after OFFICIAL_FEED_START is replaced by the official open in the pass that sees the
-# official bar; rows without ``open_source`` (written earlier) read as ``unknown``.
-OPEN_SOURCE_OFFICIAL = "official"
-OPEN_SOURCE_PROVISIONAL = "collector_provisional"
-PROVISIONAL_NOT_CONFIRMED = "provisional_open_not_confirmed"
-
-
-def _is_provisional(row):
-    return row.get("open_source") == OPEN_SOURCE_PROVISIONAL and usable_open(row.get("open")) is not None
+_OFFICIAL_OPEN_KEYS = ("completed", "no_official_open", "open_mismatch")
 
 
 def mark_session(event_time):
@@ -722,7 +711,6 @@ def _official_open_summary(books):
     covers -- whose open is still null without a named no-official-open reason; ``observations`` gives each
     underlying's observation count and first session, so a reader can tell the coverage is complete."""
     completed, no_official, mismatch, latest, unresolved, coverage = 0, [], [], [], [], []
-    replaced = []
     for book in books:
         record = book.get("official_open") or {}
         named = record.get("no_official_open") or {}
@@ -730,25 +718,17 @@ def _official_open_summary(books):
         no_official += [{"symbol": book["symbol"], "event_time": t, **v} for t, v in sorted(named.items())]
         mismatch += [{"symbol": book["symbol"], "event_time": t, **v}
                      for t, v in sorted((record.get("open_mismatch") or {}).items())]
-        replaced += [{"symbol": book["symbol"], "event_time": t, **v}
-                     for t, v in sorted((record.get("provisional_replaced") or {}).items())]
         latest.append(record.get("latest_official_bar"))
         rows = book.get("observations") or []
-        watermark = record.get("latest_official_bar")
-        unresolved += [{"symbol": book["symbol"], "event_time": r["event_time"],
-                        "session": mark_session(r["event_time"]), "reason": PROVISIONAL_NOT_CONFIRMED}
-                       for r in rows if _is_provisional(r) and watermark
-                       and mark_session(r["event_time"]) <= watermark]
         unresolved += [{"symbol": book["symbol"], "event_time": r["event_time"],
                         "session": mark_session(r["event_time"])}
                        for r in rows if usable_open(r.get("open")) is None and r["event_time"] not in named]
         coverage.append({"symbol": book["symbol"], "count": len(rows),
                          "first_session": mark_session(rows[0]["event_time"]) if rows else None})
-    if not (completed or no_official or mismatch or replaced or unresolved or any(latest)):
+    if not (completed or no_official or mismatch or any(latest)):
         return {}
     return {"official_open": {"completed": completed, "no_official_open": no_official,
                               "latest_official_bar": min(latest) if all(latest) else None,
-                              "provisional_replaced": replaced,
                               "unresolved": unresolved, "observations": coverage},
             "open_mismatch": mismatch}
 
@@ -786,15 +766,10 @@ def _same_mark(prior, observation, book):
     re-observes with the decision bar's null open after that open was completed from the official bar."""
     if prior == observation:
         return True
-    record = book.get("official_open") or {}
-    completed = record.get("completed") or {}
-    replaced = record.get("provisional_replaced") or {}
-    skip = ("open", "open_source")
-    if prior.get("open") is not None and (
-            (observation.get("open") is None and prior["event_time"] in completed)
-            or prior["event_time"] in replaced):
-        return {k: v for k, v in prior.items() if k not in skip} == \
-            {k: v for k, v in observation.items() if k not in skip}
+    completed = (book.get("official_open") or {}).get("completed") or {}
+    if observation.get("open") is None and prior.get("open") is not None and prior["event_time"] in completed:
+        return {k: v for k, v in prior.items() if k != "open"} == \
+            {k: v for k, v in observation.items() if k != "open"}
     return False
 
 
@@ -849,7 +824,7 @@ class MemberVirtualBooks:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _observe(self, *, binding_id, envelope_checksum, symbol, event_time,
-                price, source_ref, members, bar_frequency, open_price=None, open_source=None):
+                price, source_ref, members, bar_frequency, open_price=None):
         if not source_ref or not event_time or not members:
             raise ValueError("virtual book requires source, time and pinned member views")
         at = datetime.fromisoformat(str(event_time).replace("Z", "+00:00"))
@@ -924,8 +899,6 @@ class MemberVirtualBooks:
             observation = {"event_time": event_time, "price": price, "open": usable_open(open_price),
                            "source_ref": source_ref, "exposure": exposure,
                            "direction": {"LONG": 1, "SHORT": -1, "FLAT": 0}[view["direction"]]}
-            if observation["open"] is not None and open_source in (OPEN_SOURCE_OFFICIAL, OPEN_SOURCE_PROVISIONAL):
-                observation["open_source"] = open_source
             rows = book["observations"]
             if rows:
                 previous_at = datetime.fromisoformat(rows[-1]["event_time"].replace("Z", "+00:00"))
@@ -1039,14 +1012,11 @@ class MemberVirtualBooks:
             rows = book.get("observations") or []
             record = book.get("official_open") or {}
             settled = set(record.get("completed", {})) | set(record.get("open_mismatch", {})) \
-                | set(record.get("no_official_open", {})) | set(record.get("provisional_replaced", {}))
+                | set(record.get("no_official_open", {}))
             wanted = {}
             for row in rows:
                 event_time = row["event_time"]
                 if event_time in settled:
-                    continue
-                if _is_provisional(row):
-                    wanted[mark_session(event_time)] = True  # revisited every pass until replaced
                     continue
                 compared = (_book_identity(book), event_time)
                 if row.get("open") is None or (compared not in self._open_checked and compared not in open_checked):
@@ -1080,24 +1050,13 @@ class MemberVirtualBooks:
         for row in rows:
             event_time = row["event_time"]
             if event_time in record["completed"] or event_time in record["open_mismatch"] \
-                    or event_time in record["no_official_open"] or event_time in record["provisional_replaced"]:
+                    or event_time in record["no_official_open"]:
                 continue
             day = mark_session(event_time)
             got = cached["sessions"].get(day)
             if not isinstance(got, dict) or not _completion_ref(got.get("source_ref"), day):
                 continue  # not stored yet, or not an eligible governed lineage for this session: retried later
             official = usable_open(got.get("open"))
-            if _is_provisional(row):
-                # Never completed nor compared while provisional: replaced by the official value (same
-                # write as the watermark below), recorded apart from ``open_mismatch``.
-                if official is not None and day >= OFFICIAL_FEED_START and _official_ref(got.get("source_ref"), day):
-                    record["provisional_replaced"][event_time] = {
-                        "session": day, "collector_open": row["open"], "official_open": official,
-                        "source_ref": got["source_ref"]}
-                    row["open"] = official
-                    row["open_source"] = OPEN_SOURCE_OFFICIAL
-                    completed += 1
-                continue
             if row.get("open") is None:
                 if official is not None:
                     row["open"] = official  # the only row write: null -> official open
