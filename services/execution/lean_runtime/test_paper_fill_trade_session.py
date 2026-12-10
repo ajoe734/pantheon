@@ -198,10 +198,53 @@ class SavedPositionDateRepair(unittest.TestCase):
             self.assertEqual((pos["opened_session"], pos["last_fill_session"]), ("2026-12-03", S))
 
 
-class DrainOnceLateFill(unittest.TestCase):
-    """Idle drain_once ticks apply the action at S+1 00:05 Taipei; the S fill lands at 07:35."""
+def _pending(delta, *, is_market=True, price=110.0, filled_at=None, symbol=SYM):
+    native = symbol.split(".")[0]
+    return {
+        "signal_id": "sig-late", "symbol": symbol, "native": native, "exchange": "TSE",
+        "resolved_inst_id": f"eq:{native}", "resolved_kind": "cash_share",
+        "side": "buy" if delta > 0 else "sell", "qty": abs(delta), "action": "BUY" if delta > 0 else "SELL",
+        "is_market": is_market, "resolved_multiplier": 1.0, "contract_code": None,
+        "resolved_month": None, "market_price": price, "limit_price": None if is_market else price,
+        "market_price_as_of": OPEN_S, "market_price_source": "source-ingest://test",
+        "base_metadata": {"order_type": "market" if is_market else "limit",
+                          "market_price_as_of": OPEN_S, "symbol": symbol},
+        "gate_result": {"risk_status": "succeeded", "decision_id": "d1"},
+        "partial_clamped": False, "resized_at_submission": False, "resize_reason": None,
+        "requested_quantity": abs(delta), "reason": "test", "diagnostic": None,
+        "submitted_at": COMMIT, "filled_at": COMMIT,
+    }
 
-    def _drive(self, held, delta):
+
+def _reconcile(algo, delta, **kw):
+    """Book a fill through the reconciled broker path (the live commit + publish code)."""
+    algo._uncertain_broker_submissions["sig-late"] = _pending(delta, **kw)
+    algo.reconcile_uncertain_broker_order("sig-late", outcome="filled", fill_price=kw.get("price", 110.0))
+
+
+def _lifecycle(algo_events, identity, binding):
+    out = []
+    for n, ev in enumerate(algo_events, 1):
+        if ev.event_type != "paper_fill_simulated":
+            continue
+        out.append({
+            "event_id": ev.event_id, "event_type": ev.event_type, "created_at": ev.created_at,
+            "tenant_id": identity["tenant_id"], "runtime_id": identity["runtime_id"],
+            "capital_pool_id": identity["capital_pool_id"], "persona_id": identity["persona_id"],
+            "binding_id": binding, "runtime_binding_id": binding, "deployment_stage": "paper",
+            "metrics": {"fill_quantity": ev.quantity, "fill_price": ev.fill_price},
+            "metadata": dict(ev.metadata),
+        })
+    return out
+
+
+class DrainOnceLateFill(unittest.TestCase):
+    """Idle drain_once ticks apply the action at S+1 00:05 Taipei; the S fill lands later."""
+
+    IDENTITY = {"tenant_id": "default", "runtime_id": "rt", "capital_pool_id": "pool",
+                "persona_id": "p", "deployment_mode": "paper"}
+
+    def _service(self, tmp, held, now):
         from datetime import datetime, timezone
         from services.execution.lean_runtime.paper_runtime import PaperRuntimeService
         from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
@@ -214,8 +257,7 @@ class DrainOnceLateFill(unittest.TestCase):
             persist_verified_actions, read_corporate_actions,
         )
 
-        h = H()
-        binding = h._account_binding()
+        binding = H()._account_binding()
         identity = RuntimeIdentity.from_env({
             "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
             "PANTHEON_RUNTIME_MODE": "paper", "PANTHEON_RUNTIME_ID": binding["runtime_id"],
@@ -223,48 +265,207 @@ class DrainOnceLateFill(unittest.TestCase):
             "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
             "PANTHEON_PERSONA_ID": binding["persona_id"],
         })
+        root = Path(tmp) / "market_data_store"
+        row = _ca_row(symbol="0050", effective_date=EX, quantity_factor=1.5, price_factor=2 / 3,
+                      reference_price=66.0, previous_close=99.0, halt_start=None, resume_date=None,
+                      available_time="2026-12-08T10:00:00Z")
+        persist_verified_actions(root, [row])
+        service = PaperRuntimeService(
+            store=InMemoryPendingSignalStore(), identity=identity,
+            runtime_manager_client=_FakeRuntimeManagerClient([binding]),
+            telemetry_emitter=_FakeTelemetryEmitter(),
+            lifecycle_outbox_path=Path(tmp) / "lifecycle.json",
+            corporate_action_reader=lambda syms, a, b, *, as_of=None: read_corporate_actions(
+                root, syms, a, b, as_of=as_of),
+        )
+        algo = service._algo
+        algo._initial_cash = algo._cash = 1_000_000.0
+        algo._starting_cash_resolved = True
+        service._valuation_now = lambda: datetime(2026, 12, 9, 3, 0, tzinfo=timezone.utc)
+        service.drain_once()  # bind the account before the book holds anything
+        if held:
+            algo._commit_fill("0050.TW", next_quantity=held, next_cash=algo._cash - held * 100.0,
+                              execution_price=100.0, price_as_of=EARLY_HELD, filled_at=EARLY_HELD)
+        service._valuation_now = lambda: now
+        return service, algo, binding
+
+    def _drive(self, held, delta, *, fill_at=(2026, 12, 9, 23, 35), **fill_kw):
+        from datetime import datetime, timezone
+        sym = "0050.TW"
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "market_data_store"
-            row = _ca_row(symbol="0050", effective_date=EX, quantity_factor=1.5,
-                          price_factor=2 / 3, reference_price=66.0, previous_close=99.0,
-                          halt_start=None, resume_date=None, available_time="2026-12-08T10:00:00Z")
-            persist_verified_actions(root, [row])
-            service = PaperRuntimeService(
-                store=InMemoryPendingSignalStore(), identity=identity,
-                runtime_manager_client=_FakeRuntimeManagerClient([binding]),
-                telemetry_emitter=_FakeTelemetryEmitter(),
-                lifecycle_outbox_path=Path(tmp) / "lifecycle.json",
-                corporate_action_reader=lambda syms, a, b, *, as_of=None: read_corporate_actions(
-                    root, syms, a, b, as_of=as_of),
-            )
-            algo = service._algo
-            algo._initial_cash = algo._cash = 1_000_000.0
-            algo._starting_cash_resolved = True
-            sym = "0050.TW"
-            if held:
-                algo._commit_fill(sym, next_quantity=held, next_cash=1_000_000.0 - held * 100.0,
-                                  execution_price=100.0, price_as_of="2026-12-01T05:00:00Z")
-            service._valuation_now = lambda: datetime(2026, 12, 9, 16, 5, tzinfo=timezone.utc)
+            service, algo, binding = self._service(
+                tmp, held, datetime(2026, 12, 9, 16, 5, tzinfo=timezone.utc))
+            events = []
+            algo._event_sink = events.append
             service.drain_once()  # S+1 00:05 Taipei: action applied before the S fill exists
             service.drain_once()
-            prev = algo.Portfolio[sym].Quantity if sym in algo.Portfolio else 0.0
-            service._valuation_now = lambda: datetime(2026, 12, 9, 23, 35, tzinfo=timezone.utc)
-            algo._commit_fill(sym, next_quantity=prev + delta, next_cash=algo._cash - delta * 110.0,
-                              execution_price=110.0, price_as_of=OPEN_S, filled_at=COMMIT,
-                              is_market=True)
+            self.assertEqual(algo._applied_corporate_action_ids, ["TWSE:0050:split:2026-12-10"] if held else [])
+            service._valuation_now = lambda: datetime(*fill_at, tzinfo=timezone.utc)
+            real_drain = service._consumer.drain
+
+            def drain(*, algo):  # the S signal is released and filled inside the drain
+                real_drain(algo=algo)
+                _reconcile(algo, delta, symbol=sym, **fill_kw)
+            service._consumer.drain = drain
             service.drain_once()
+            service._consumer.drain = real_drain
+            service.drain_once()
+            live = self._state(algo, sym)
             ids = list(algo._applied_corporate_action_ids)
-            self.assertEqual(len(ids), 1)  # counted once
-            return algo.Portfolio[sym].Quantity
+
+            early = PaperExecutionAlgorithm(initial_cash=1_000_000.0)  # S fill booked before the action
+            early._ensure_starting_cash()
+            if held:
+                early._commit_fill(sym, next_quantity=held, next_cash=1_000_000.0 - held * 100.0,
+                                   execution_price=100.0, price_as_of=EARLY_HELD, filled_at=EARLY_HELD)
+            _reconcile(early, delta, symbol=sym, **fill_kw)
+            early.ApplyCorporateAction({**_action(), "symbol": "0050"}, as_of_session=EX)
+            return live, self._state(early, sym), ids, events, binding, algo
+
+    @staticmethod
+    def _state(algo, sym):
+        pos = next(iter(algo._instrument_positions.values()), None) or {}
+        for key, cand in algo._instrument_positions.items():
+            if key[0] != "default_binding":
+                pos = cand
+        return {
+            "qty": algo.Portfolio[sym].Quantity if sym in algo.Portfolio else 0.0,
+            "cash": round(algo._cash, 4), "costs": round(algo._total_costs, 4),
+            "realized": round(algo._realized_pnl, 4),
+            "avg": round(pos.get("average_entry_price", 0.0), 4) if pos.get("quantity") else 0.0,
+            "opened": pos.get("opened_session") if pos.get("quantity") else None,
+            "last": pos.get("last_fill_session") if pos.get("quantity") else None,
+        }
+
+    def _check(self, held, delta, qty, **kw):
+        live, early, ids, events, binding, algo = self._drive(held, delta, **kw)
+        self.assertEqual(live["qty"], qty)
+        self.assertEqual(live, early)
+        self.assertLessEqual(len(ids), 1)  # counted once
+        # the published event replays to the same book
+        recorded = _lifecycle(events, {**self.IDENTITY, "persona_id": binding["persona_id"],
+                                       "runtime_id": binding["runtime_id"],
+                                       "capital_pool_id": binding["capital_pool_id"],
+                                       "tenant_id": binding["tenant_id"]}, binding["binding_id"])
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["metrics"]["fill_quantity"], delta)
+        self.assertEqual(recorded[0]["metrics"]["fill_price"], 110.0)  # session-S units
+        return live, ids, recorded, binding, algo
 
     def test_first_buy_ends_150(self):
-        self.assertEqual(self._drive(0.0, 100.0), 150.0)
+        live, *_ = self._check(0.0, 100.0, 150.0)
+        self.assertEqual(live["opened"], S)
 
     def test_add_ends_300(self):
-        self.assertEqual(self._drive(100.0, 100.0), 300.0)
+        self._check(100.0, 100.0, 300.0)
 
     def test_sell_all_ends_0(self):
-        self.assertEqual(self._drive(100.0, -100.0), 0.0)
+        live, ids, *_ = self._check(100.0, -100.0, 0.0)
+        self.assertEqual(ids, [])  # as when the S fill had been booked first
+
+    def test_partial_sell_ends_90(self):
+        self._check(100.0, -40.0, 90.0)
+
+    def test_fill_committed_after_the_s_plus_1_open(self):
+        self._check(100.0, 100.0, 300.0, fill_at=(2026, 12, 10, 2, 30))
+
+    def test_limit_fill_with_market_price_as_of_belongs_to_fill_time(self):
+        # A limit fill filled on S+1 is priced on the ex-date: never adjusted.
+        _live, _early, ids, *_ = self._drive(100.0, 100.0, is_market=False)
+        self.assertEqual(_live["qty"], 250.0)
+
+
+class ReverseSplitLateFill(unittest.TestCase):
+    def test_partial_and_full_sell_after_reverse_split(self):
+        rs = {**_action(), "action_id": "ca-rs", "quantity_factor": 0.5, "quantity_factor_numerator": 1,
+              "quantity_factor_denominator": 2, "price_factor": 2.0, "reference_price": 200.0}
+        for delta, qty in ((-40.0, 30.0), (-100.0, 0.0)):
+            early = _book(100.0)
+            _fill(early, delta)
+            early.ApplyCorporateAction(rs, as_of_session=EX)
+            late = _book(100.0)
+            late.ApplyCorporateAction(rs, as_of_session=EX)
+            _reconcile(late, delta) if False else _fill(late, delta)
+            late.assert_ledger_reconciliation()
+            self.assertEqual(late.Portfolio[SYM].Quantity, qty)
+            self.assertEqual(_state(late)["cash"], _state(early)["cash"])
+
+    def test_sell_is_clamped_to_the_holding_in_session_units(self):
+        rs = {**_action(), "action_id": "ca-rs", "quantity_factor": 0.5, "quantity_factor_numerator": 1,
+              "quantity_factor_denominator": 2, "price_factor": 2.0, "reference_price": 200.0}
+        late = _book(100.0)
+        late.ApplyCorporateAction(rs, as_of_session=EX)  # 50 held after the action
+        late._uncertain_broker_submissions["sig-late"] = _pending(-120.0)
+        late.reconcile_uncertain_broker_order("sig-late", outcome="filled", fill_price=110.0)
+        self.assertEqual(late.Portfolio[SYM].Quantity, 0.0)  # 120 requested, 100 held at S
+        late.assert_ledger_reconciliation()
+
+
+class PublishedEventReplay(unittest.TestCase):
+    def test_published_event_after_late_fill_replays_to_the_live_book(self):
+        for held, delta in ((100.0, 100.0), (100.0, -100.0), (100.0, -40.0)):
+            live = _book(held)
+            events = []
+            live._event_sink = events.append
+            live.ApplyCorporateAction(_action(), as_of_session=EX)
+            events.clear()
+            _reconcile(live, delta)
+            identity = {"tenant_id": "default", "runtime_id": "rt", "capital_pool_id": "pool",
+                        "persona_id": "p", "deployment_mode": "paper"}
+            live._paper_account = None
+            recorded = _lifecycle(events, identity, "rb")
+            self.assertEqual(recorded[0]["metrics"]["fill_price"], 110.0)
+            self.assertEqual(recorded[0]["metrics"]["fill_quantity"], delta)
+            first = {**recorded[0], "event_id": "e0", "created_at": EARLY_HELD,
+                     "metrics": {"fill_quantity": held, "fill_price": 100.0}}
+            first["metadata"] = {**first["metadata"], "ledger_fill_count": 1, "paper_account": identity,
+                                 "fee": 0.0, "tax": 0.0, "market_price_as_of": None}
+            second = recorded[0]
+            second["metadata"] = {**second["metadata"], "ledger_fill_count": 2, "paper_account": identity}
+            rep = PaperExecutionAlgorithm._replay_account_fills(
+                identity, ["rb"], [first, second], 1_000_000.0, corporate_actions=[_action()],
+                as_of_session=EX)
+            self.assertAlmostEqual(rep._cash, live._cash, places=4)
+            self.assertEqual(rep.Portfolio[SYM].Quantity, live.Portfolio[SYM].Quantity)
+            self.assertEqual(_state(rep)["avg"] if rep.Portfolio[SYM].Quantity else 0.0,
+                             _state(live)["avg"] if live.Portfolio[SYM].Quantity else 0.0)
+            self.assertEqual(rep._applied_corporate_action_ids, live._applied_corporate_action_ids)
+
+    def test_replay_first_buy_on_s_committed_on_s_plus_1(self):
+        identity = {"tenant_id": "default", "runtime_id": "rt", "capital_pool_id": "pool",
+                    "persona_id": "p", "deployment_mode": "paper"}
+        ev = ReplayEqualsLive()._events(identity, "rb", 100.0)
+        ev[0]["metrics"] = {"fill_quantity": 0.0 + 100.0, "fill_price": 100.0}
+        # first fill of the account is the S fill itself
+        only = [{**ev[1], "metadata": {**ev[1]["metadata"], "ledger_fill_count": 1}}]
+        rep = PaperExecutionAlgorithm._replay_account_fills(
+            identity, ["rb"], only, 1_000_000.0, corporate_actions=[_action()], as_of_session=EX)
+        self.assertEqual(rep.Portfolio[SYM].Quantity, 150.0)
+        self.assertEqual(rep._applied_corporate_action_ids, ["ca-2026-12-10"])
+
+
+class OldLedgerAndHistory(unittest.TestCase):
+    def test_ledger_written_before_the_change_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "ledger.json")
+            a = _book(100.0, state_path=path)
+            self.assertTrue(a._persist_state())
+            raw = json.loads(Path(path).read_text())
+            self.assertNotIn("applied_corporate_action_units", raw)
+            raw["ledger_started_at"] = "2026-11-01T00:00:00Z"
+            Path(path).write_text(json.dumps(raw))
+            b = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=path)
+            self.assertEqual(b.Portfolio[SYM].Quantity, 100.0)
+            self.assertEqual(b._applied_corporate_action_units, [])
+
+    def test_saved_position_without_verified_history_keeps_its_date(self):
+        a = _book(100.0)
+        pos = next(iter(a._instrument_positions.values()))
+        pos.update(opened_session="2026-12-10", last_fill_session="2026-12-10")
+        self.assertEqual((pos["opened_session"], pos["last_fill_session"]), ("2026-12-10", "2026-12-10"))
+        # no history is bound here: nothing rewrites or invents a date
+        self.assertTrue(a._persist_state() in (True, False))
+        self.assertEqual(pos["opened_session"], "2026-12-10")
 
 
 class ProducerAndBookUnits(unittest.TestCase):

@@ -1099,6 +1099,7 @@ class PaperExecutionAlgorithm:
         # Units of each applied action (capped) so a fill priced before an
         # ex-date that the book already applied is booked in post-action units.
         self._applied_corporate_action_units: list[dict[str, Any]] = []
+        self._last_commit_event_price: tuple[str, int, float] | None = None
         self._corporate_action_refusals: list[dict[str, Any]] = []
         self._session_clock: Callable[[], datetime] | None = None
         self._broker_fee_per_contract_per_side: float = float(
@@ -4168,32 +4169,44 @@ class PaperExecutionAlgorithm:
 
         if resolved_kind == "cash_share":
             current_quantity = self._taiwan_underlying_holding_quantity(native, exchange)
-            if side == "sell" and resolved_fill_qty > current_quantity:
-                resolved_fill_qty = float(current_quantity)
+            rec_filled_at = (
+                str(pending.get("filled_at") or pending.get("submitted_at") or "").strip()
+                or (market_price_as_of if is_market else self._current_clock_iso())
+            )
+            rec_price_as_of = market_price_as_of if is_market else _iso_now()
+            # Clamp a sell against the holding in the fill's own session units.
+            clamp_quantity, in_post_units = self._holding_in_fill_units(
+                symbol, current_quantity, is_market=is_market,
+                price_as_of=rec_price_as_of, filled_at=rec_filled_at,
+            )
+            if side == "sell" and resolved_fill_qty > clamp_quantity:
+                resolved_fill_qty = float(clamp_quantity)
                 partial_clamped = True
             signed_fill_qty = resolved_fill_qty if side == "buy" else -resolved_fill_qty
             current_cash = _finite_float(self._cash, field="Taiwan current cash")
             next_quantity = current_quantity + signed_fill_qty
-            if side == "sell" and (next_quantity < 0 or abs(next_quantity) <= 1e-12):
+            if (
+                side == "sell" and not in_post_units
+                and (next_quantity < 0 or abs(next_quantity) <= 1e-12)
+            ):
                 next_quantity = 0.0
             fill_commission, fill_tax = cash_share_costs(symbol, side, resolved_fill_qty, resolved_fill_price)
             next_cash = current_cash - (signed_fill_qty * resolved_fill_price) - fill_commission - fill_tax
             if not math.isfinite(next_quantity) or not math.isfinite(next_cash):
                 raise ValueError("Taiwan reconciled broker fill produces non-finite ledger values")
-            self._commit_fill(
+            booked_quantity = self._commit_fill(
                 symbol,
                 next_quantity=next_quantity,
                 next_cash=next_cash,
                 cost_delta=fill_commission + fill_tax,
                 execution_price=resolved_fill_price,
-                price_as_of=market_price_as_of if is_market else _iso_now(),
+                price_as_of=rec_price_as_of,
                 price_source=market_price_source if is_market else "paper_limit_fill",
                 is_market=is_market,
-                filled_at=(
-                    str(pending.get("filled_at") or pending.get("submitted_at") or "").strip()
-                    or (market_price_as_of if is_market else self._current_clock_iso())
-                ),
+                filled_at=rec_filled_at,
             )
+            if booked_quantity is not None:
+                next_quantity = booked_quantity
             fill_metadata: dict[str, Any] = {
                 **base_metadata,
                 "broker_order_id": resolved_order_id,
@@ -4208,7 +4221,7 @@ class PaperExecutionAlgorithm:
                 "position_quantity_before": float(current_quantity),
                 "position_quantity_after": float(next_quantity),
                 "cash_before": float(current_cash),
-                "cash_after": float(next_cash),
+                "cash_after": float(self._cash),
                 "risk_status": gate_result.get("risk_status"),
                 "risk_gate_status": gate_result.get("risk_status"),
                 "risk_decision_id": gate_result.get("decision_id"),
@@ -5135,13 +5148,25 @@ class PaperExecutionAlgorithm:
             )
             if resolved_kind == "cash_share":
                 current_quantity = self._taiwan_underlying_holding_quantity(native, exchange)
-                if side == "sell" and fill_qty > current_quantity:
-                    fill_qty = float(current_quantity)
+                limit_filled_at = (
+                    str(order.get("filled_at") or order.get("updated_at") or "").strip()
+                    or self._current_clock_iso()
+                )
+                clamp_quantity, in_post_units = self._holding_in_fill_units(
+                    symbol, current_quantity, is_market=is_market,
+                    price_as_of=market_price_as_of if is_market else limit_filled_at,
+                    filled_at=self._current_clock_iso() if is_market else limit_filled_at,
+                )
+                if side == "sell" and fill_qty > clamp_quantity:
+                    fill_qty = float(clamp_quantity)
                     partial_clamped = True
                 signed_fill_qty = fill_qty if side == "buy" else -fill_qty
                 current_cash = _finite_float(self._cash, field="Taiwan current cash")
                 next_quantity = current_quantity + signed_fill_qty
-                if side == "sell" and (next_quantity < 0 or abs(next_quantity) <= 1e-12):
+                if (
+                    side == "sell" and not in_post_units
+                    and (next_quantity < 0 or abs(next_quantity) <= 1e-12)
+                ):
                     next_quantity = 0.0
                 fill_commission, fill_tax = cash_share_costs(symbol, side, fill_qty, fill_price)
                 next_cash = current_cash - (signed_fill_qty * fill_price) - fill_commission - fill_tax
@@ -5250,7 +5275,7 @@ class PaperExecutionAlgorithm:
                 "decision_id": gate_result["decision_id"],
             }
         else:
-            self._commit_fill(
+            booked_quantity = self._commit_fill(
                 str(symbol),
                 next_quantity=next_quantity,
                 next_cash=next_cash,
@@ -5284,9 +5309,11 @@ class PaperExecutionAlgorithm:
                 "fill_quantity": float(fill_qty),
                 "fill_price": float(fill_price),
                 "position_quantity_before": float(current_quantity),
-                "position_quantity_after": float(next_quantity),
+                "position_quantity_after": float(
+                    booked_quantity if booked_quantity is not None else next_quantity
+                ),
                 "cash_before": float(current_cash),
-                "cash_after": float(next_cash),
+                "cash_after": float(self._cash),
                 "risk_status": gate_result["risk_status"],
                 "risk_gate_status": gate_result["risk_status"],
                 "risk_decision_id": gate_result["decision_id"],
@@ -6008,18 +6035,35 @@ class PaperExecutionAlgorithm:
                 return session
         return None
 
-    def _applied_unit_ratio(self, symbol: str, fill_session: str | None) -> tuple[Fraction, float]:
-        """Share ratio and price factor of applied actions with ex-date after ``fill_session``."""
-        ratio, price_factor = Fraction(1), 1.0
+    def _applied_unit_ratio(
+        self, symbol: str, fill_session: str | None
+    ) -> tuple[Fraction, float, float | None]:
+        """Share ratio, price factor and reference price of applied actions with ex-date after ``fill_session``."""
+        ratio, price_factor, ref = Fraction(1), 1.0, None
         if not fill_session:
-            return ratio, price_factor
+            return ratio, price_factor, ref
         for unit in self._applied_corporate_action_units:
             eff = str(unit.get("effective_date") or "")
             if eff <= fill_session or not symbol_matches_corporate_action(symbol, unit):
                 continue
+            if float(unit.get("capital_return") or 0.0):
+                raise ValueError("paper_fill_before_applied_capital_return_unsupported")
             ratio *= Fraction(int(unit["quantity_factor_numerator"]), int(unit["quantity_factor_denominator"]))
             price_factor *= float(unit["price_factor"])
-        return ratio, price_factor
+            ref = float(unit.get("reference_price") or 0.0)
+        return ratio, price_factor, ref
+
+    def _holding_in_fill_units(
+        self, symbol: str, quantity: float, *, is_market: bool,
+        price_as_of: Any = None, filled_at: Any = None,
+    ) -> tuple[float, bool]:
+        """``quantity`` (book units) expressed in the units of the fill's trade session."""
+        session = self._fill_trade_session(
+            is_market=is_market, price_as_of=price_as_of, filled_at=filled_at,
+            fallback=self._session_clock() if callable(getattr(self, "_session_clock", None)) else None,
+        )
+        ratio = self._applied_unit_ratio(symbol, session)[0]
+        return float(quantity) / float(ratio), ratio != 1
 
     def _find_cash_share_position(self, holding_symbol: str) -> tuple[tuple[str, str, str], dict[str, Any] | None]:
         binding_id = self._resolve_persona_binding_id()
@@ -6474,6 +6518,8 @@ class PaperExecutionAlgorithm:
                     "quantity_factor_numerator": validated["quantity_factor_numerator"],
                     "quantity_factor_denominator": validated["quantity_factor_denominator"],
                     "price_factor": validated["price_factor"],
+                    "reference_price": validated.get("reference_price"),
+                    "capital_return": validated.get("capital_return") or 0.0,
                 },
             ][-_APPLIED_CORPORATE_ACTION_UNITS_CAP:]
             self.assert_ledger_reconciliation()
@@ -6716,6 +6762,15 @@ class PaperExecutionAlgorithm:
             event_price = _finite_float(security.Price, field="event fill price")
         except ValueError:
             event_price = 0.0
+        booked = self._last_commit_event_price
+        if (
+            event_type == "paper_fill_simulated"
+            and booked is not None
+            and booked[1] == self._fill_count
+            and booked[0] == self._resolve_holding_symbol(str(symbol))
+        ):
+            event_price = booked[2]  # S-session units, as the event quantity
+            self._last_commit_event_price = None
         if event_type == "paper_fill_simulated":
             # All fill publishers call `_commit_fill` first.  This marker makes
             # the ordering explicit so downstream code never emits a position
@@ -7712,7 +7767,10 @@ class PaperExecutionAlgorithm:
             if aid not in dedup_actions:
                 dedup_actions[aid] = dict(act)
 
-        timeline: list[tuple[datetime, int, str, str, Any]] = []
+        # An action goes before the first fill (committed order) whose trade
+        # session is on or after its ex-date; later fills priced before it are
+        # booked in post-action units exactly as the live path does.
+        pending_actions: list[tuple[str, str, dict[str, Any]]] = []
         for aid, act in dedup_actions.items():
             eff = str(act.get("effective_date") or "").strip()
             if as_of_session is not None and eff:
@@ -7722,17 +7780,26 @@ class PaperExecutionAlgorithm:
                 except ValueError:
                     pass
             try:
-                eff_dt = datetime.fromisoformat(
-                    f"{date.fromisoformat(eff).isoformat()}T00:00:00+08:00"
-                ).astimezone(timezone.utc)
+                eff_key = date.fromisoformat(eff).isoformat()
             except ValueError:
-                eff_dt = datetime.max.replace(tzinfo=timezone.utc)
-            timeline.append((eff_dt, 0, aid, "corporate_action", act))
-        for stamp, eid, event in ordered[start_index:]:
-            timeline.append((stamp, 1, eid, "fill", event))
-        timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+                eff_key = "9999-12-31"
+            pending_actions.append((eff_key, aid, act))
+        pending_actions.sort(key=lambda item: (item[0], item[1]))
+        timeline: list[tuple[str, Any, Any]] = []
+        for _stamp, eid, event in ordered[start_index:]:
+            ev_meta = event["metadata"]
+            ev_session = cls._fill_trade_session(
+                is_market=str(ev_meta.get("order_type") or "market").lower() == "market",
+                price_as_of=ev_meta.get("market_price_as_of"),
+                filled_at=event.get("created_at"),
+            ) or "0000-00-00"
+            while pending_actions and pending_actions[0][0] <= ev_session:
+                _eff, aid, act = pending_actions.pop(0)
+                timeline.append(("corporate_action", aid, act))
+            timeline.append(("fill", eid, event))
+        timeline.extend(("corporate_action", aid, act) for _eff, aid, act in pending_actions)
 
-        for _ts, _prio, item_id, kind, item_payload in timeline:
+        for kind, item_id, item_payload in timeline:
             if kind == "corporate_action":
                 replay._performance_binding_id = binding_ids[-1]
                 replay._paper_account = identity
@@ -8070,8 +8137,13 @@ class PaperExecutionAlgorithm:
         filled_at: str | None = None,
         is_market: bool = False,
         trade_session_price_as_of: str | None = None,
-    ) -> None:
-        """Atomically mutate and persist a fill before any fill event is published."""
+    ) -> float | None:
+        """Atomically mutate and persist a fill before any fill event is published.
+
+        Returns the booked quantity (post-action units when the fill is priced
+        before an applied ex-date; the published event stays in the fill's
+        own session units so replay applies the action itself).
+        """
         holding_symbol = self._resolve_holding_symbol(symbol)
         holding = self._holding(holding_symbol)
         security = self._security(symbol)
@@ -8104,6 +8176,8 @@ class PaperExecutionAlgorithm:
             "realized_pnl": self._realized_pnl,
             "total_costs": self._total_costs,
             "injected_equity_capital": self._injected_equity_capital,
+            "applied_ids": list(self._applied_corporate_action_ids),
+            "applied_units": list(self._applied_corporate_action_units),
         }
         try:
             prev_qty = float(holding.Quantity) + sum(float(v) for v in alias_quantities.values())
@@ -8118,22 +8192,33 @@ class PaperExecutionAlgorithm:
                     else None
                 ),
             )
-            unit_ratio, unit_price_factor = (
+            unit_ratio, unit_price_factor, unit_ref = (
                 self._applied_unit_ratio(holding_symbol, fill_session)
                 if execution_price is not None
-                else (Fraction(1), 1.0)
+                else (Fraction(1), 1.0, None)
             )
+            booked_event_price: float | None = None
+            unit_realized_extra = 0.0
             if unit_ratio != 1:
                 # The book already applied an action whose ex-date is after this
                 # fill's trade session: book the fill in post-action units.
-                # Same cash; quantity x ratio, price x price factor.
-                if abs(new_qty) > 1e-12:
-                    _exact, scaled, _rem = compute_corporate_action_quantity(
-                        new_qty - prev_qty, unit_ratio
-                    )
-                    new_qty = prev_qty + scaled
-                    next_quantity = new_qty
-                execution_price = float(execution_price) * unit_price_factor
+                # Same cash; quantity x ratio, price x price factor. A reverse
+                # split is scaled the same way (no zero-quantity shortcut).
+                delta_units = new_qty - prev_qty
+                _exact, scaled, rem = compute_corporate_action_quantity(delta_units, unit_ratio)
+                lieu = float(rem) * float(unit_ref or 0.0) if delta_units > 0 else 0.0
+                booked_event_price = float(execution_price)
+                execution_price = booked_event_price * unit_price_factor
+                # What the cash paid/received no longer buys in whole shares is
+                # booked as realized pnl so the ledger still reconciles.
+                unit_realized_extra = lieu - (
+                    delta_units * booked_event_price - scaled * execution_price
+                )
+                next_cash = next_cash + lieu
+                new_qty = prev_qty + scaled
+                if abs(new_qty) <= 1e-9:
+                    new_qty = 0.0
+                next_quantity = new_qty
             self._advance_episode_state(holding_symbol, prev_qty, new_qty)
 
             eff_price = float(
@@ -8265,8 +8350,10 @@ class PaperExecutionAlgorithm:
                     "status": "open" if abs(new_qty) > 1e-12 else "closed",
                 }
             )
+            if unit_realized_extra:
+                eq_record["realized_pnl"] = float(eq_record["realized_pnl"]) + unit_realized_extra
             self._instrument_positions[eq_key] = eq_record
-            self._realized_pnl += realized_delta_eq
+            self._realized_pnl += realized_delta_eq + unit_realized_extra
             self._total_costs += float(cost_delta)
 
             if execution_price is not None:
@@ -8289,6 +8376,26 @@ class PaperExecutionAlgorithm:
                 self.Portfolio[alias_sym].Quantity = 0.0
             holding.Quantity = next_quantity
             self._cash = next_cash
+            if unit_ratio != 1 and abs(new_qty) <= 1e-12 and not any(
+                abs(float(pos.get("quantity") or 0.0)) > 1e-12
+                and symbol_matches_corporate_action(pos.get("symbol"), {"symbol": holding_symbol})
+                for key, pos in self._instrument_positions.items()
+                if key != eq_key
+            ):
+                # The late fill closed the symbol: the action no longer applies to
+                # anything held, exactly as when the fill had been booked first.
+                gone = {
+                    str(u.get("action_id")) for u in self._applied_corporate_action_units
+                    if str(u.get("effective_date") or "") > str(fill_session or "")
+                    and symbol_matches_corporate_action(holding_symbol, u)
+                }
+                self._applied_corporate_action_ids = [
+                    i for i in self._applied_corporate_action_ids if i not in gone
+                ]
+                self._applied_corporate_action_units = [
+                    u for u in self._applied_corporate_action_units
+                    if str(u.get("action_id")) not in gone
+                ]
             prev_hist_len = len(self._ledger_fill_history)
             self._ledger_fill_history.append(
                 {
@@ -8316,6 +8423,12 @@ class PaperExecutionAlgorithm:
                 self._ledger_fill_history = self._ledger_fill_history[:prev_hist_len]
                 raise
             self.assert_ledger_reconciliation()
+            self._last_commit_event_price = (
+                (holding_symbol, self._fill_count, booked_event_price)
+                if booked_event_price is not None
+                else None
+            )
+            return float(new_qty)
         except Exception:
             holding.Quantity = checkpoint["quantity"]
             for alias_sym, alias_qty in checkpoint["alias_quantities"].items():
@@ -8339,6 +8452,8 @@ class PaperExecutionAlgorithm:
             self._realized_pnl = checkpoint["realized_pnl"]
             self._total_costs = checkpoint["total_costs"]
             self._injected_equity_capital = checkpoint["injected_equity_capital"]
+            self._applied_corporate_action_ids = checkpoint["applied_ids"]
+            self._applied_corporate_action_units = checkpoint["applied_units"]
             raise
 
     def _load_state(self) -> None:
@@ -9996,6 +10111,7 @@ class PaperRuntimeService:
         self._algo._after_signal_context_hook = self._maybe_process_futures_lifecycle
         self._algo._session_clock = lambda: self._valuation_now()
         self._last_ca_tick_queried = False
+        self._last_ca_tick_symbols: set[str] = set()
         self._account_ledger_enabled = _as_bool(os.getenv("PANTHEON_PAPER_ACCOUNT_LEDGER"))
         self._account_adoption_attempt: tuple[str, bool] | None = None
         self._account_adoption_retry: tuple[str, int, float] | None = None
@@ -10261,7 +10377,12 @@ class PaperRuntimeService:
                     self._maybe_apply_corporate_actions()
                     fills_before = self._algo._fill_count
                     self._consumer.drain(algo=self._algo)
-                    if not self._last_ca_tick_queried and self._algo._fill_count > fills_before:
+                    if self._algo._fill_count > fills_before and (
+                        not self._last_ca_tick_queried
+                        or set(self._algo._held_corporate_action_entitlements())
+                        != self._last_ca_tick_symbols
+                    ):
+                        # A drained fill opened a symbol the pre-drain query did not cover.
                         self._maybe_apply_corporate_actions()
                     self._maybe_process_futures_lifecycle()
                     self._last_drain_at = _iso_now()
@@ -10306,9 +10427,14 @@ class PaperRuntimeService:
                 mapped = taiwan_corporate_action_symbol(meta.get("symbol"))
                 if mapped:
                     symbols.add(mapped)
-            dt = _parse_iso_utc(ev.get("created_at"))
-            if dt is not None:
-                dates.append((dt + timedelta(hours=8)).date())
+            ev_meta = meta if isinstance(meta, Mapping) else {}
+            session = PaperExecutionAlgorithm._fill_trade_session(
+                is_market=str(ev_meta.get("order_type") or "market").lower() == "market",
+                price_as_of=ev_meta.get("market_price_as_of"),
+                filled_at=ev.get("created_at"),
+            )
+            if session:
+                dates.append(date.fromisoformat(session))
         if not symbols:
             return []
         valuation_now = getattr(self, "_valuation_now", None)
@@ -10341,6 +10467,7 @@ class PaperRuntimeService:
     def _maybe_apply_corporate_actions(self) -> list[dict[str, Any]]:
         """Query governed ``tw_corporate_action`` once per tick for eligible held Taiwan symbols only."""
         self._last_ca_tick_queried = False
+        self._last_ca_tick_symbols = set()
         entitlements = self._algo._held_corporate_action_entitlements()
         if not entitlements or not self._corporate_action_store_available():
             return []
@@ -10376,6 +10503,7 @@ class PaperRuntimeService:
             start_day = end_day
         as_of_iso = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
         self._last_ca_tick_queried = True
+        self._last_ca_tick_symbols = set(entitlements)
         try:
             result = read_governed_corporate_actions(
                 eligible_symbols,
