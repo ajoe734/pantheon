@@ -1303,6 +1303,12 @@ def _existing_agents(runner: CliRunner) -> Dict[str, Dict[str, Any]]:
                 fallbacks = _agent_fallbacks(agent)
                 if fallbacks is not None:
                     row["fallbacks"] = fallbacks
+                identity = agent.get("identity")
+                identity_name = agent.get("identityName") or (
+                    identity.get("name") if isinstance(identity, Mapping) else None
+                )
+                if isinstance(identity_name, str) and identity_name.strip():
+                    row["identity_name"] = identity_name
                 existing[aid] = row
             elif agent:
                 aid = str(agent).strip()
@@ -1591,16 +1597,17 @@ def _sync_persona_agents_locked(
                         "repair_action": "recreate_openclaw_agent_or_add_set_model_support",
                     })
                     continue
-                proc = run([
-                    "openclaw", "agents", "set-identity", "--agent", spec.persona_id,
-                    "--name", spec.name,
-                ])
-                if proc.returncode != 0:
-                    report.failed.append({
-                        "persona_id": spec.persona_id,
-                        "error": (proc.stderr or proc.stdout or "agents set-identity failed")[:300],
-                    })
-                    continue
+                if existing_agent.get("identity_name") != spec.name:
+                    proc = run([
+                        "openclaw", "agents", "set-identity", "--agent", spec.persona_id,
+                        "--name", spec.name,
+                    ])
+                    if proc.returncode != 0:
+                        report.failed.append({
+                            "persona_id": spec.persona_id,
+                            "error": (proc.stderr or proc.stdout or "agents set-identity failed")[:300],
+                        })
+                        continue
                 policy_failure = _reconcile_agent_model_policy(
                     run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
                 )
