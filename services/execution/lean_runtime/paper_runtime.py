@@ -274,6 +274,9 @@ def taiwan_corporate_action_symbol(symbol: Any) -> str | None:
     return None
 
 
+_APPLIED_CORPORATE_ACTION_UNITS_CAP = 64
+
+
 def symbol_matches_corporate_action(symbol: Any, action: Mapping[str, Any]) -> bool:
     """Whether ``symbol`` (e.g. ``0050.TW`` or ``0050``) matches an official action row."""
     mapped = taiwan_corporate_action_symbol(symbol)
@@ -1093,6 +1096,9 @@ class PaperExecutionAlgorithm:
         self._last_futures_mark_session_date: str | None = None
         self._settled_futures_contracts: set[str] = set()
         self._applied_corporate_action_ids: list[str] = []
+        # Units of each applied action (capped) so a fill priced before an
+        # ex-date that the book already applied is booked in post-action units.
+        self._applied_corporate_action_units: list[dict[str, Any]] = []
         self._corporate_action_refusals: list[dict[str, Any]] = []
         self._session_clock: Callable[[], datetime] | None = None
         self._broker_fee_per_contract_per_side: float = float(
@@ -4182,6 +4188,7 @@ class PaperExecutionAlgorithm:
                 execution_price=resolved_fill_price,
                 price_as_of=market_price_as_of if is_market else _iso_now(),
                 price_source=market_price_source if is_market else "paper_limit_fill",
+                is_market=is_market,
                 filled_at=(
                     str(pending.get("filled_at") or pending.get("submitted_at") or "").strip()
                     or (market_price_as_of if is_market else self._current_clock_iso())
@@ -5255,6 +5262,7 @@ class PaperExecutionAlgorithm:
                     else str(order.get("filled_at") or order.get("updated_at") or _iso_now())
                 ),
                 price_source=market_price_source if is_market else "paper_limit_fill",
+                is_market=is_market,
                 filled_at=(
                     self._current_clock_iso()
                     if is_market
@@ -5978,6 +5986,41 @@ class PaperExecutionAlgorithm:
                 return (dt + timedelta(hours=8)).date().isoformat()
         return None
 
+    @classmethod
+    def _fill_trade_session(
+        cls,
+        *,
+        is_market: bool,
+        price_as_of: Any = None,
+        filled_at: Any = None,
+        fallback: Any = None,
+    ) -> str | None:
+        """Taiwan date a fill belongs to: the one rule for live, broker and replay.
+
+        A market fill belongs to the date of the price it executed at; a limit
+        fill belongs to the date of its fill time. The other value, then
+        ``fallback`` (the clock), is used only when the preferred one is missing.
+        """
+        order = (price_as_of, filled_at) if is_market else (filled_at, price_as_of)
+        for value in (*order, fallback):
+            session = cls._taiwan_session_date(value)
+            if session:
+                return session
+        return None
+
+    def _applied_unit_ratio(self, symbol: str, fill_session: str | None) -> tuple[Fraction, float]:
+        """Share ratio and price factor of applied actions with ex-date after ``fill_session``."""
+        ratio, price_factor = Fraction(1), 1.0
+        if not fill_session:
+            return ratio, price_factor
+        for unit in self._applied_corporate_action_units:
+            eff = str(unit.get("effective_date") or "")
+            if eff <= fill_session or not symbol_matches_corporate_action(symbol, unit):
+                continue
+            ratio *= Fraction(int(unit["quantity_factor_numerator"]), int(unit["quantity_factor_denominator"]))
+            price_factor *= float(unit["price_factor"])
+        return ratio, price_factor
+
     def _find_cash_share_position(self, holding_symbol: str) -> tuple[tuple[str, str, str], dict[str, Any] | None]:
         binding_id = self._resolve_persona_binding_id()
         norm_u = self._normalise_underlying_symbol(holding_symbol)
@@ -6300,6 +6343,7 @@ class PaperExecutionAlgorithm:
             "reversal_info": self._reversal_info,
             "instrument_positions": {k: dict(v) for k, v in self._instrument_positions.items()},
             "applied_ids": list(self._applied_corporate_action_ids),
+            "applied_units": list(self._applied_corporate_action_units),
             "pending_fill_publications": list(self._pending_fill_publications),
         }
 
@@ -6420,6 +6464,18 @@ class PaperExecutionAlgorithm:
                 )
 
             self._applied_corporate_action_ids.append(validated["action_id"])
+            self._applied_corporate_action_units = [
+                *self._applied_corporate_action_units,
+                {
+                    "action_id": validated["action_id"],
+                    "symbol": validated["symbol"],
+                    "venue": validated["venue"],
+                    "effective_date": validated["effective_date"],
+                    "quantity_factor_numerator": validated["quantity_factor_numerator"],
+                    "quantity_factor_denominator": validated["quantity_factor_denominator"],
+                    "price_factor": validated["price_factor"],
+                },
+            ][-_APPLIED_CORPORATE_ACTION_UNITS_CAP:]
             self.assert_ledger_reconciliation()
             account_scope = (
                 json.dumps(self._paper_account, sort_keys=True)
@@ -6499,6 +6555,7 @@ class PaperExecutionAlgorithm:
             self._reversal_info = checkpoint["reversal_info"]
             self._instrument_positions = checkpoint["instrument_positions"]
             self._applied_corporate_action_ids = checkpoint["applied_ids"]
+            self._applied_corporate_action_units = checkpoint["applied_units"]
             self._pending_fill_publications = list(checkpoint["pending_fill_publications"])
             raise
 
@@ -7327,6 +7384,7 @@ class PaperExecutionAlgorithm:
                     "_paper_account", "_binding_lineage", "_performance_binding_id", "_fill_replay",
                     "_performance_window_state",
                     "_applied_corporate_action_ids", "_corporate_action_refusals",
+                    "_applied_corporate_action_units",
                 ):
                     setattr(self, field, getattr(replay, field))
             else:
@@ -7351,9 +7409,13 @@ class PaperExecutionAlgorithm:
                         rep_sessions = replay_sessions_by_inst.get((underlying, instrument))
                         if rep_sessions is not None:
                             rep_opened, rep_last = rep_sessions
-                            if not pos_copy.get("opened_session") and rep_opened:
+                            saved_opened = pos_copy.get("opened_session")
+                            saved_last = pos_copy.get("last_fill_session")
+                            # A saved date later than the verified history was
+                            # written by the old commit-clock rule: use the history.
+                            if rep_opened and (not saved_opened or str(rep_opened) < str(saved_opened)):
                                 pos_copy["opened_session"] = rep_opened
-                            if not pos_copy.get("last_fill_session") and rep_last:
+                            if rep_last and (not saved_last or str(rep_last) < str(saved_last)):
                                 pos_copy["last_fill_session"] = rep_last
                     rekeyed[key] = pos_copy
                 self._paper_account = identity
@@ -7724,6 +7786,8 @@ class PaperExecutionAlgorithm:
                 cost_delta=costs, execution_price=price,
                 price_as_of=event["created_at"], price_source="committed_paper_fill_replay",
                 filled_at=event["created_at"],
+                is_market=str(metadata.get("order_type") or "market").lower() == "market",
+                trade_session_price_as_of=metadata.get("market_price_as_of"),
             )
             replay._first_fill_at = ordered[0][2]["created_at"]
             replay._last_fill_at = event["created_at"]
@@ -8004,6 +8068,8 @@ class PaperExecutionAlgorithm:
         price_as_of: str | None = None,
         price_source: str = "paper_fill",
         filled_at: str | None = None,
+        is_market: bool = False,
+        trade_session_price_as_of: str | None = None,
     ) -> None:
         """Atomically mutate and persist a fill before any fill event is published."""
         holding_symbol = self._resolve_holding_symbol(symbol)
@@ -8042,6 +8108,32 @@ class PaperExecutionAlgorithm:
         try:
             prev_qty = float(holding.Quantity) + sum(float(v) for v in alias_quantities.values())
             new_qty = float(next_quantity)
+            fill_session = self._fill_trade_session(
+                is_market=is_market,
+                price_as_of=trade_session_price_as_of or price_as_of,
+                filled_at=filled_at,
+                fallback=(
+                    self._session_clock()
+                    if callable(getattr(self, "_session_clock", None))
+                    else None
+                ),
+            )
+            unit_ratio, unit_price_factor = (
+                self._applied_unit_ratio(holding_symbol, fill_session)
+                if execution_price is not None
+                else (Fraction(1), 1.0)
+            )
+            if unit_ratio != 1:
+                # The book already applied an action whose ex-date is after this
+                # fill's trade session: book the fill in post-action units.
+                # Same cash; quantity x ratio, price x price factor.
+                if abs(new_qty) > 1e-12:
+                    _exact, scaled, _rem = compute_corporate_action_quantity(
+                        new_qty - prev_qty, unit_ratio
+                    )
+                    new_qty = prev_qty + scaled
+                    next_quantity = new_qty
+                execution_price = float(execution_price) * unit_price_factor
             self._advance_episode_state(holding_symbol, prev_qty, new_qty)
 
             eff_price = float(
@@ -8123,15 +8215,6 @@ class PaperExecutionAlgorithm:
                 realized_delta_eq = closed_c * (eff_price - avg_prev_eq) * sign_prev
                 avg_next_eq = eff_price
 
-            fill_session = (
-                self._taiwan_session_date(filled_at)
-                or self._taiwan_session_date(price_as_of)
-                or (
-                    self._taiwan_session_date(self._session_clock())
-                    if callable(getattr(self, "_session_clock", None))
-                    else None
-                )
-            )
             prev_opened_session = self._taiwan_session_date(
                 eq_pos.get("opened_session") if eq_pos else None
             )
@@ -8398,6 +8481,11 @@ class PaperExecutionAlgorithm:
                 raise ValueError("paper performance ledger applied_corporate_action_ids must be a list of strings")
             if len(set(raw_applied_ca_ids)) != len(raw_applied_ca_ids):
                 raise ValueError("paper performance ledger applied_corporate_action_ids contains duplicates")
+            raw_ca_units = payload.get("applied_corporate_action_units", [])
+            if not isinstance(raw_ca_units, list) or not all(
+                isinstance(item, dict) for item in raw_ca_units
+            ):
+                raise ValueError("paper performance ledger applied_corporate_action_units must be a list of objects")
             raw_ca_refusals = payload.get("corporate_action_refusals", [])
             if not isinstance(raw_ca_refusals, list) or not all(
                 isinstance(item, dict) for item in raw_ca_refusals
@@ -8559,6 +8647,9 @@ class PaperExecutionAlgorithm:
                 self._last_futures_mark_diagnostic = None
             self._settled_futures_contracts = set(raw_settled_contracts)
             self._applied_corporate_action_ids = [str(item).strip() for item in raw_applied_ca_ids]
+            self._applied_corporate_action_units = [
+                dict(item) for item in raw_ca_units
+            ][-_APPLIED_CORPORATE_ACTION_UNITS_CAP:]
             self._corporate_action_refusals = [dict(item) for item in raw_ca_refusals]
             self._active_episodes = restored_episodes
             self.Securities = {}
@@ -8661,6 +8752,8 @@ class PaperExecutionAlgorithm:
             payload["drawdown_ladder"] = dict(self._drawdown_ladder)
         if self._applied_corporate_action_ids:
             payload["applied_corporate_action_ids"] = list(self._applied_corporate_action_ids)
+        if self._applied_corporate_action_units:
+            payload["applied_corporate_action_units"] = list(self._applied_corporate_action_units)
         if self._corporate_action_refusals:
             payload["corporate_action_refusals"] = list(self._corporate_action_refusals)
         if self._paper_account is not None:

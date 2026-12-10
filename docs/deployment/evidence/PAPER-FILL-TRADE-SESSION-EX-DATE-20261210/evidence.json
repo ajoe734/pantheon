@@ -1,0 +1,23 @@
+{
+  "task_id": "PAPER-FILL-TRADE-SESSION-EX-DATE-20261210",
+  "rule": "PaperExecutionAlgorithm._fill_trade_session: market fill -> Taiwan date of price_as_of (replay: metadata.market_price_as_of, else created_at); limit fill -> Taiwan date of fill time; fill time only a fallback",
+  "late_fill_units": "_commit_fill converts quantity delta x applied-action ratio and price x price_factor for applied actions whose ex-date is after the fill trade session; cash unchanged",
+  "new_ledger_field": {
+    "name": "applied_corporate_action_units",
+    "entry": "action_id, symbol, venue, effective_date, quantity_factor_numerator, quantity_factor_denominator, price_factor",
+    "cap_entries": 64,
+    "approx_bytes_per_entry": 260,
+    "max_bytes": 16640,
+    "written_only_when_non_empty": true,
+    "old_ledger_loads": "field optional; absent -> empty list"
+  },
+  "replay": "timeline unchanged (action at ex-date 00:00 Taipei, fills in committed order); late S fills are converted through the same recorded units, so live and replay agree on quantity, avg price, cash, costs, realized pnl, applied ids, opened/last_fill_session",
+  "saved_positions": "BindPerformanceAccount adoption replaces a saved opened_session/last_fill_session that is later than the verified replay date; positions without verified history keep their dates",
+  "probe": "acceptance/probes/paper-corporate-action-quantity calls _replay_account_fills, so it uses the same rule with unchanged exit codes; hosted acceptance (0 or 77, not 1) left to the coordinator after release",
+  "tests": "services/execution/lean_runtime/test_paper_fill_trade_session.py (10 tests); lean_runtime suite shows no new failures vs dev 3bc1bbcef (pre-existing failures need pydantic, absent in this worker env)",
+  "not_done": [
+    "drain_once-driven idle-tick test: late fill is driven through _commit_fill after ApplyCorporateAction, not through a queued signal",
+    "AC7 producer+book double-conversion test not written; paper_signal_producer unchanged",
+    "fill event metadata position_quantity_after is the caller's pre-conversion figure"
+  ]
+}
