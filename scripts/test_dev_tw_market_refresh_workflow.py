@@ -2304,10 +2304,9 @@ def test_kbar_1m_step_pre_ssh_clock_skip_and_rc_file_lease_isolation():
 
 def test_kbar_1m_runs_before_the_broker_window_imminent_guard():
     import subprocess
-    text = (ROOT / "scripts/deploy_nonprod_vm.sh").read_text(encoding="utf-8")
-    assert "broker_window_imminent" in text
     # routine 10:50Z dispatch: preflight starts ~10:56Z after taifex_refresh -> proceeds; 11:09Z -> skip
     py = (ROOT / "scripts/finmind_kbar_1m_preflight.py").read_text(encoding="utf-8")
+    assert "broker_window_imminent" in py
     def verdict(now):
         env = {**os.environ, "PANTHEON_REFRESH_PREFLIGHT_NOW": now, "PYTHONPATH": str(ROOT)}
         out = subprocess.run([sys.executable, "-c", py], env=env, capture_output=True, text=True, cwd=ROOT).stdout
