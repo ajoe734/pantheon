@@ -870,6 +870,17 @@ def _removed_running_member_refs(
     return [ref for ref in dict.fromkeys(removed) if ref in pinned]
 
 
+def _trial_admission_candidate_ref(request: Mapping[str, Any]) -> str:
+    """The one candidate artifact_ref the request carries (the OODA packet ref is a URI, not a candidate)."""
+    refs = list(dict.fromkeys(
+        str(r) for r in (request.get("evidence_refs") or []) if r and "://" not in str(r)))
+    if len(refs) != 1:
+        raise WorkflowBlocked(
+            f"panel_case_file: trial admission needs exactly one candidate artifact_ref in "
+            f"evidence_refs, found {len(refs)}")
+    return refs[0]
+
+
 def _compose_panel_case_file(
     config: ExecutorConfig, request: Mapping[str, Any], decision: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -889,7 +900,7 @@ def _compose_panel_case_file(
     canary = "paper_canary_candidacy" in (panel.get("touches") or [])
     try:
         if decision["type"] == "trial_admission" and not canary:
-            refs = [str(decision["id"])]
+            refs = [_trial_admission_candidate_ref(request)]
         else:
             pool = _owner_read(
                 owners.pool, "persona", "PANTHEON_PERSONA_SERVICE_TOKEN",
@@ -919,6 +930,13 @@ def _compose_panel_case_file(
                 raise WorkflowBlocked("panel_case_file: registry subject binding missing")
             if entry.get("owner_tenant", entry.get("tenant_id")) not in (config.tenant_id, "__builtin__"):
                 raise WorkflowBlocked("panel_case_file: registry tenant binding mismatch")
+            if decision["type"] == "trial_admission" and not canary:
+                expected = hashlib.sha256(
+                    f"{ref}|{entry.get('checksum') or ''}".encode()).hexdigest()
+                if expected != str(decision.get("candidate_digest") or ""):
+                    raise WorkflowBlocked(
+                        "panel_case_file: trial admission candidate digest mismatch: registry "
+                        "entry does not match gated_decision.candidate_digest")
             families.setdefault(str(entry["strategy_id"]), []).append(entry)
         if os.getenv(_READ_FILE_ENV, "").strip():
             _tok, caller_actor, caller_roles = memory_read_identity()

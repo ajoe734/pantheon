@@ -643,22 +643,24 @@ def test_unchanged_window_writes_zero_rows(tmp_path):
     assert backend.stats()["record_count"] == BATCH
 
 
-def test_second_writer_gets_a_retryable_error_after_two_seconds(tmp_path):
+def test_second_writer_gets_a_retryable_error_when_the_busy_timeout_is_exhausted(tmp_path):
     store = LatestMarketSnapshotStore(tmp_path / "s.jsonl", store_mode="sqlite")
     store.append_normalized_records([_record(0, 3)], ingest_run_id="r1", observed_at="2026-11-17T10:00:00Z")
+    # Configuration, not elapsed time: the writer connection waits for the lock exactly as long as the
+    # configured busy timeout, which is 2 s.
+    assert store._backend.busy_timeout_ms == scs.DEFAULT_BUSY_TIMEOUT_MS == 2000
+    writer = store._backend._connect()
+    assert writer.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
     other = sqlite3.connect(store.sqlite_path, isolation_level=None)
     other.execute("BEGIN IMMEDIATE")  # another process holds the writer lock
     try:
-        began = time.monotonic()
+        # Exhaust the busy timeout at once instead of waiting 2 s of real time for it.
+        writer.execute("PRAGMA busy_timeout=1")
         with pytest.raises(MarketSnapshotWriteBusy) as raised:
             store.append_normalized_records([_record(0, 4)], ingest_run_id="r2", observed_at="2026-11-17T11:00:00Z")
-        waited = time.monotonic() - began
         assert raised.value.retryable is True
-        assert waited >= 1.8, waited  # it really waited out the busy timeout (a slow host only makes this longer)
-        # Counter that does not depend on host speed: the wait is the configured busy timeout, which is 2 s, never more than 4 s.
-        assert store._backend.busy_timeout_ms == scs.DEFAULT_BUSY_TIMEOUT_MS == 2000
-        wall_clock_bounds.check("snapshot.second_writer_wait_max", waited, 4.0, unit="s")
-        MEASURED["second_writer"] = {"waited_seconds": round(waited, 2), "error": type(raised.value).__name__}
+        writer.execute(f"PRAGMA busy_timeout={scs.DEFAULT_BUSY_TIMEOUT_MS}")
+        MEASURED["second_writer"] = {"error": type(raised.value).__name__}
         # readers are not blocked by the held writer lock
         assert store.get(_symbol(0)).closes == (round(20 + 3 * 0.05, 2),)
     finally:

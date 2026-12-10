@@ -65,6 +65,8 @@ A task that adds or changes a recurring job, an emitter or a persistent writer
 acceptance the cadence, size and count at hosted scale, the growth per day, the
 cap, and how it is cleaned. Once the storage manifest exists the writer must be
 registered there. Reviewers reject a change that adds a writer without this.
+Start a throwaway container on the development host through
+`scripts/disposable_container.py <purpose> <hours> <docker run arguments>`.
 
 ### Findings Outside Scope
 

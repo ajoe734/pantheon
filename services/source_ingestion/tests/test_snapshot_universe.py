@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,15 +113,27 @@ def _build(tmp_path, *, noise=0, n=60, candidate_store=None):
     return ref
 
 
-def test_first_request_seeds_byte_identical_snapshot_within_two_seconds(tmp_path, clock):
+def test_first_request_seeds_byte_identical_snapshot_with_bounded_reads(tmp_path, clock, monkeypatch):
     ref = _build(tmp_path, noise=25)
     store, uni = _universe(tmp_path, clock)
     assert store.get(TARGET) is None
-    started = time.monotonic()
+    real_lines = SnapshotUniverse._lines
+    yielded: list[str] = []
+
+    def counting_lines(path, code):
+        for line in real_lines(path, code):
+            yielded.append(line)
+            yield line
+
+    monkeypatch.setattr(SnapshotUniverse, "_lines", staticmethod(counting_lines))
     got = uni.snapshot_for_request("3008.TW")
-    elapsed = time.monotonic() - started
     want = ref.get(TARGET)
-    assert got is not None and elapsed < 2.0
+    assert got is not None
+    # Cost is structural, not timed: one run file per trade date, and only the target symbol's rows
+    # pass the cheap prefilter although every file also holds 25 noise symbols.
+    assert uni._last_seed["path"] == "run_files"
+    assert uni._last_seed["files_read"] == 60
+    assert len(yielded) == 60
     assert got.snapshot_id == want.snapshot_id and got.points == want.points
     assert len(got.points) == 60
     assert json.dumps(got.to_public_dict(), sort_keys=True) == json.dumps(want.to_public_dict(), sort_keys=True)

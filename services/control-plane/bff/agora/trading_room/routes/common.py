@@ -368,6 +368,15 @@ class GovernedIntentHandoffRequest(BaseModel):
 
 _WORKSPACE_CAPABILITY = "agora.trading.v1"
 
+DESK_WORKSPACE_ID_PREFIX = "trw_desk_"
+DESK_WORKSPACE_STRATEGY_ID = "__desk__"
+DESK_WORKSPACE_STRATEGY_VERSION = "desk-v1"
+DESK_WORKSPACE_DEFAULT_VIEW_ID = "desk_overview"
+DESK_WORKSPACE_DEFAULT_CREATED_AT = "2026-01-01T00:00:00Z"
+POSITION_ACTION_QUEUE_WIDGET_TYPE = "position_action_queue"
+DESK_POSITION_ACTION_QUEUE_WIDGET_ID = "desk_position_action_queue"
+OVERVIEW_POSITION_ACTION_QUEUE_WIDGET_ID = "overview_position_action_queue"
+
 _DEFAULT_PROPOSAL_REGISTRY_VERSION = DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS
 _PINNED_REGISTRY_CACHE: Dict[str, tuple[Dict[str, Any], str]] = {}
 
@@ -475,6 +484,194 @@ def _normalize_views_legacy_data_availability(views: List[Dict[str, Any]]) -> Li
         for widget in view.get("widgets") or []:
             _normalize_widget_data_availability(widget)
     return views
+
+
+def _desk_workspace_id(tenant_id: str, user_id: str) -> str:
+    """Deterministic desk workspace id scoped per (tenant_id, user_id)."""
+    seed = f"agora-desk-workspace:v1:{tenant_id}:{user_id}".encode("utf-8")
+    digest = hashlib.sha256(seed).hexdigest()[:16]
+    return f"{DESK_WORKSPACE_ID_PREFIX}{digest}"
+
+
+def _is_desk_workspace_id(workspace_id: str) -> bool:
+    return str(workspace_id or "").startswith(DESK_WORKSPACE_ID_PREFIX)
+
+
+def _next_widget_placement(
+    view: Dict[str, Any],
+    *,
+    width: int = 12,
+    height: int = 4,
+) -> Dict[str, int]:
+    """Place a newly added widget below existing widgets in the 12-column grid."""
+    bottom_y = 0
+    for widget in view.get("widgets") or []:
+        if not isinstance(widget, dict):
+            continue
+        placement = widget.get("placement")
+        if not isinstance(placement, dict):
+            continue
+        wy = placement.get("y")
+        wh = placement.get("height")
+        if isinstance(wy, int) and isinstance(wh, int) and wy >= 0 and wh >= 1:
+            bottom_y = max(bottom_y, wy + wh)
+    return _placement(0, bottom_y, width, height)
+
+
+def _unique_widget_id(views: List[Dict[str, Any]], preferred_id: str) -> str:
+    existing = {
+        str(widget.get("id") or "")
+        for view in views
+        if isinstance(view, dict)
+        for widget in (view.get("widgets") or [])
+        if isinstance(widget, dict)
+    }
+    if preferred_id not in existing:
+        return preferred_id
+    suffix = 2
+    while f"{preferred_id}_{suffix}" in existing:
+        suffix += 1
+    return f"{preferred_id}_{suffix}"
+
+
+def _build_position_action_queue_widget(
+    *,
+    wid: str,
+    placement: Dict[str, int],
+    data_source: str = "agora.positions.summary",
+    data_availability: str = "partial",
+    query_filters: Optional[Dict[str, Any]] = None,
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
+) -> Dict[str, Any]:
+    """Construct a registry-valid visible position_action_queue widget."""
+    widget = _widget(
+        wid=wid,
+        widget_type=POSITION_ACTION_QUEUE_WIDGET_TYPE,
+        title="部位動作隊列",
+        purpose="持倉待裁示與風險事件",
+        why_included="將持倉動作呈現為工作區內可移動與可隱藏的元件。",
+        data_source=data_source,
+        chart_kind="table",
+        placement=placement,
+        interactions=[
+            "open_position",
+            "send_to_shadow",
+            "create_journal_note",
+            "request_widget_revision",
+        ],
+        query_filters=query_filters or {},
+        registry_version=registry_version,
+    )
+    widget["dataAvailability"] = _normalize_data_availability_value(data_availability)
+    widget_key = f"agora.tradingRoom.widgets.{wid}"
+    widget["titleKey"] = f"{widget_key}.title"
+    widget["purposeKey"] = f"{widget_key}.purpose"
+    widget["whyIncludedKey"] = f"{widget_key}.whyIncluded"
+    widget["visible"] = True
+    return widget
+
+
+def _build_default_desk_workspace(
+    *,
+    tenant_id: str,
+    user_id: str,
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
+) -> Dict[str, Any]:
+    """Build the deterministic unpersisted desk workspace for a trader without a strategy."""
+    widget = _build_position_action_queue_widget(
+        wid=DESK_POSITION_ACTION_QUEUE_WIDGET_ID,
+        placement=_placement(0, 0, 12, 6),
+        data_source="agora.positions.summary",
+        data_availability="partial",
+        query_filters={},
+        registry_version=registry_version,
+    )
+    view = _normalize_view({
+        "id": DESK_WORKSPACE_DEFAULT_VIEW_ID,
+        "title": "交易桌面",
+        "purpose": "尚無策略時檢視持倉與部位動作隊列。",
+        "order": 1,
+        "layoutTemplate": "desk_default_grid",
+        "rationale": "Default trader desk view surfacing current holdings and position actions.",
+        "dataAvailability": "partial",
+        "warnings": ["Position data is scoped to the current trader and remains decision-support only."],
+        "widgets": [widget],
+    })
+    return {
+        "id": _desk_workspace_id(tenant_id, user_id),
+        "userId": user_id,
+        "strategyId": DESK_WORKSPACE_STRATEGY_ID,
+        "strategyVersion": DESK_WORKSPACE_STRATEGY_VERSION,
+        "dashboardVersion": 1,
+        "activeViewId": DESK_WORKSPACE_DEFAULT_VIEW_ID,
+        "views": [view],
+        "status": "active",
+        "generatedBy": "trading_servant",
+        "createdAt": DESK_WORKSPACE_DEFAULT_CREATED_AT,
+        "updatedAt": DESK_WORKSPACE_DEFAULT_CREATED_AT,
+    }
+
+
+def _workspace_has_position_action_queue(views: List[Dict[str, Any]]) -> bool:
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        for widget in view.get("widgets") or []:
+            if isinstance(widget, dict) and widget.get("widgetType") == POSITION_ACTION_QUEUE_WIDGET_TYPE:
+                return True
+    return False
+
+
+def _ensure_workspace_position_action_queue(workspace: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure a persisted workspace has a position_action_queue widget on read.
+
+    If any view already carries a position_action_queue widget (including one the
+    trader hid with visible=False), leave it untouched so hidden widgets stay hidden.
+    Otherwise append one visible position_action_queue widget to the first view in
+    the returned copy only (never persisted until the next explicit mutation).
+    """
+    views = workspace.get("views") or []
+    if not isinstance(views, list) or not views or not isinstance(views[0], dict):
+        return workspace
+    if _workspace_has_position_action_queue(views):
+        return workspace
+
+    first_view = views[0]
+    strategy_id = str(workspace.get("strategyId") or "").strip()
+    strategy_version = str(workspace.get("strategyVersion") or "").strip()
+    is_desk = strategy_id == DESK_WORKSPACE_STRATEGY_ID
+    preferred_wid = (
+        DESK_POSITION_ACTION_QUEUE_WIDGET_ID if is_desk else OVERVIEW_POSITION_ACTION_QUEUE_WIDGET_ID
+    )
+    wid = _unique_widget_id(views, preferred_wid)
+    query_filters: Dict[str, Any] = {}
+    if not is_desk:
+        if strategy_id:
+            query_filters["strategyId"] = strategy_id
+        if strategy_version:
+            query_filters["strategyVersion"] = strategy_version
+
+    widget = _build_position_action_queue_widget(
+        wid=wid,
+        placement=_next_widget_placement(first_view, width=12, height=4),
+        data_source="agora.positions.summary",
+        data_availability="partial",
+        query_filters=query_filters,
+    )
+    widgets = first_view.get("widgets")
+    if not isinstance(widgets, list):
+        widgets = []
+        first_view["widgets"] = widgets
+    widgets.append(widget)
+    first_view["widgetCount"] = len(widgets)
+    return workspace
+
+
+def _normalize_workspace_for_read(workspace: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply read-only workspace normalizations (legacy dataAvailability + holdings widget)."""
+    _normalize_views_legacy_data_availability(workspace.get("views") or [])
+    _ensure_workspace_position_action_queue(workspace)
+    return workspace
 
 
 def _normalize_revision_proposal_legacy_data_availability(proposal: Dict[str, Any]) -> Dict[str, Any]:
@@ -1193,7 +1390,7 @@ def _generate_workspace_proposal(
             }],
         )
 
-    return generate_trading_room_workspace_proposal(
+    result = generate_trading_room_workspace_proposal(
         WorkspaceGenerationInput(
             strategy_id=strategy_id,
             strategy_version=strategy_version,
@@ -1222,6 +1419,142 @@ def _generate_workspace_proposal(
         supported_renderers=supported_renderers,
         renderer_fallbacks=renderer_fallbacks,
     )
+    if result.status == "completed" and isinstance(result.proposal, dict):
+        _ensure_proposal_first_view_position_action_queue(
+            result.proposal,
+            strategy_id=strategy_id,
+            strategy_version=strategy_version,
+            now=now,
+            data_freshness=data_freshness,
+            allowed_data_sources=allowed_data_sources,
+            registry_version=registry_version,
+        )
+    return result
+
+
+def _aggregate_data_availability(statuses: List[str]) -> str:
+    if not statuses:
+        return "missing"
+    unique = set(statuses)
+    if unique == {"full"}:
+        return "full"
+    if unique == {"missing"}:
+        return "missing"
+    return "partial"
+
+
+def _freshness_status_for_source(data_source: str, data_freshness: Dict[str, Any]) -> tuple[str, str, str]:
+    info = data_freshness.get(data_source)
+    if isinstance(info, dict):
+        if info.get("wired") is False:
+            return (
+                "missing",
+                "source_not_wired",
+                str(info.get("reason") or f"source {data_source} is not wired in current BFF deployment"),
+            )
+        if info.get("wired") is True:
+            row_count = info.get("rowCount")
+            if isinstance(row_count, int) and row_count > 0:
+                return (
+                    "full",
+                    "source_ready",
+                    str(info.get("reason") or f"source {data_source} has live rows"),
+                )
+            return (
+                "partial",
+                "source_empty",
+                str(info.get("reason") or f"source {data_source} is wired with zero rows"),
+            )
+    return (
+        "missing",
+        "source_unverified",
+        f"source {data_source} availability was not verified",
+    )
+
+
+def _ensure_proposal_first_view_position_action_queue(
+    proposal: Dict[str, Any],
+    *,
+    strategy_id: str,
+    strategy_version: str,
+    now: str,
+    data_freshness: Dict[str, Any],
+    allowed_data_sources: Optional[List[str]],
+    registry_version: str,
+) -> None:
+    """Ensure every completed strategy workspace proposal includes one visible
+    position_action_queue widget in its first view."""
+    views = proposal.get("views") or []
+    if not isinstance(views, list) or not views or not isinstance(views[0], dict):
+        return
+    first_view = views[0]
+    first_widgets = first_view.get("widgets") or []
+    if any(
+        isinstance(w, dict) and w.get("widgetType") == POSITION_ACTION_QUEUE_WIDGET_TYPE
+        for w in first_widgets
+    ):
+        return
+
+    chosen_source = "agora.positions.summary"
+    if allowed_data_sources is not None:
+        allowed_set = {str(s).strip() for s in allowed_data_sources if str(s).strip()}
+        if "agora.positions.summary" in allowed_set:
+            chosen_source = "agora.positions.summary"
+        elif "agora.trading.events" in allowed_set:
+            chosen_source = "agora.trading.events"
+        else:
+            return
+
+    da = proposal.get("dataAvailability") if isinstance(proposal.get("dataAvailability"), dict) else None
+    sources_list = da.get("sources") if isinstance(da, dict) and isinstance(da.get("sources"), list) else []
+    source_statuses = {
+        str(row.get("dataSource") or ""): str(row.get("status") or "missing")
+        for row in sources_list
+        if isinstance(row, dict)
+    }
+    if chosen_source in source_statuses:
+        widget_availability = source_statuses[chosen_source]
+    else:
+        widget_availability, reason_code, reason = _freshness_status_for_source(chosen_source, data_freshness)
+        if da is not None:
+            sources_list.append({
+                "dataSource": chosen_source,
+                "status": widget_availability,
+                "reasonCode": reason_code,
+                "reason": reason,
+            })
+            da["status"] = _aggregate_data_availability([
+                str(row.get("status") or "missing")
+                for row in sources_list
+                if isinstance(row, dict)
+            ])
+
+    wid = _unique_widget_id(views, OVERVIEW_POSITION_ACTION_QUEUE_WIDGET_ID)
+    widget = _build_position_action_queue_widget(
+        wid=wid,
+        placement=_next_widget_placement(first_view, width=12, height=4),
+        data_source=chosen_source,
+        data_availability=widget_availability,
+        query_filters={"strategyId": strategy_id, "strategyVersion": strategy_version},
+        registry_version=registry_version,
+    )
+    errors = _validate_widget(
+        widget,
+        now=now,
+        require_data_availability=True,
+        registry_version=registry_version,
+    )
+    if errors:
+        return
+    if not isinstance(first_view.get("widgets"), list):
+        first_view["widgets"] = []
+    first_view["widgets"].append(widget)
+    first_view["widgetCount"] = len(first_view["widgets"])
+    first_view["dataAvailability"] = _aggregate_data_availability([
+        str(w.get("dataAvailability") or "missing")
+        for w in first_view["widgets"]
+        if isinstance(w, dict)
+    ])
 
 
 # Alias WorkspaceCompiler per AGORA-TRADING-AUTH-20260813 acceptance criteria

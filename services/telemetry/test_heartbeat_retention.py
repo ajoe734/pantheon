@@ -8,8 +8,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import shutil
-import socket
 import subprocess
 from typing import Any
 import urllib.parse
@@ -21,6 +19,7 @@ from scripts.capture_canonical_telemetry_baseline import (
     capture_telemetry_baseline,
     validate_baseline_artifact,
 )
+from scripts.disposable_container import PostgresUnavailable, postgres_container
 from scripts.deploy.staging_sanitize import OWNER_STORE_PATHS, verify_backup_restore_readability
 from scripts.project_console_data_rankings_to_bff_surfaces import project_rankings
 from services.control_plane.bff.personas.service import _pm12_quarter_metrics
@@ -77,64 +76,20 @@ def pg_cluster():
     if explicit:
         yield explicit
         return
-    if shutil.which("docker") is None:
-        pytest.skip("Docker not available for live PostgreSQL tests")
-    probe = subprocess.run(["docker", "info"], capture_output=True, text=True, check=False)
-    if probe.returncode != 0:
-        pytest.skip("Docker daemon not reachable for live PostgreSQL tests")
-
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
-    cname = f"pantheon-hb-ret-{uuid.uuid4().hex[:10]}"
-    started = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-d",
-            "--name",
-            cname,
-            "-e",
-            "POSTGRES_PASSWORD=postgres",
-            "-e",
-            "POSTGRES_USER=postgres",
-            "-e",
-            "POSTGRES_DB=postgres",
-            "-p",
-            f"127.0.0.1:{port}:5432",
-            "postgres:16-alpine",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if started.returncode != 0:
-        pytest.skip(f"Failed to start PostgreSQL container: {started.stderr}")
-    dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
-    import time
     import asyncpg  # type: ignore[import]
 
-    deadline = time.monotonic() + 15
-    connected = False
-    while time.monotonic() < deadline:
-        try:
-            async def _probe():
-                conn = await asyncpg.connect(dsn, timeout=1.0)
-                await conn.close()
+    def _connect(dsn):
+        async def _probe():
+            conn = await asyncpg.connect(dsn, timeout=1.0)
+            await conn.close()
 
-            asyncio.run(_probe())
-            connected = True
-            break
-        except Exception:
-            time.sleep(0.2)
-    if not connected:
-        subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
-        pytest.skip("PostgreSQL container did not become healthy in time")
+        asyncio.run(_probe())
+
     try:
-        yield dsn
-    finally:
-        subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
+        with postgres_container("pantheon-hb-ret", _connect) as dsn:
+            yield dsn
+    except PostgresUnavailable as exc:
+        pytest.skip(str(exc))
 
 
 async def _create_migrated_db(admin_dsn: str, db_name: str, *, with_trade_journey: bool = True) -> str:

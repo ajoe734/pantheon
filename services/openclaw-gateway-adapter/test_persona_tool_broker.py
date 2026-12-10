@@ -11725,3 +11725,55 @@ def test_r1_read_action_evidence_segment_and_sessions_spawn_camelcase_depth_cap_
     )
     assert late_dup["status"] == "duplicate_ignored" and late_dup["adopted"] is False
 
+
+
+def test_r1_p1b_adapter_direct_readback_merges_verified_sidecar_and_fails_closed(tmp_path, monkeypatch):
+    """Tool-profile + governed-servers GET read openclaw.json and the sidecar directly (no CLI spawn)."""
+    from unittest.mock import patch
+    import main as adapter_main
+    from fastapi.testclient import TestClient
+    from integrations.openclaw import persona_agent_sync as sync
+
+    state_dir = tmp_path / "openclaw-state"
+    state_dir.mkdir()
+    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search"])
+    live_tools = {k: v for k, v in profile.items() if k != "toolSearch"}
+    grants = {"tool_search": {"governance_decision_id": "toolcap-1", "tool_version": "2026.7.1"}}
+    (state_dir / "openclaw.json").write_text(json.dumps({
+        "agents": {"list": [{"id": "persona-r1", "tools": live_tools}]},
+        "mcp": {"servers": {}},
+    }), encoding="utf-8")
+    sidecar = state_dir / sync.GOVERNANCE_METADATA_FILENAME
+    sidecar.write_text(json.dumps({"version": 1, "agents": {"persona-r1": {
+        "profile_revision": "ptp-persona-r1-r2:abcdef123456",
+        "tenant_id": "tenant-alpha",
+        "pantheon_tool_grants": grants,
+        "tool_search": profile["toolSearch"],
+        "openclaw_tools_digest": sync.openclaw_tools_digest(live_tools),
+    }}}), encoding="utf-8")
+    monkeypatch.setenv("PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH", str(sidecar))
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", "svc-token")
+    hdr = {"X-Pantheon-Service-Token": "svc-token"}
+
+    with patch.object(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", state_dir), patch.object(
+        adapter_main.subprocess, "run", side_effect=AssertionError("no CLI spawn on plain JSON")
+    ):
+        client = TestClient(adapter_main.app)
+        ok = client.get("/api/openclaw-adapter/agents/persona/persona-r1/tool-profile", headers=hdr)
+        servers = client.get("/api/openclaw-adapter/agents/mcp/governed-servers", headers=hdr)
+        looked_up = adapter_main._persona_agent_registry_lookup("persona-r1")
+        assert ok.status_code == 200, ok.text
+        body = ok.json()["profile"]
+        assert body["pantheon_tool_grants"] == grants and body["tenant_id"] == "tenant-alpha"
+        assert body["tools"]["toolSearch"] == profile["toolSearch"]
+        assert servers.status_code == 200 and servers.json()["deny_all_violations"] == []
+        assert looked_up["pantheon_tool_grants"] == grants
+
+        # Out-of-band drift of live tools: readback 503, lookup restores no grants.
+        cfg = json.loads((state_dir / "openclaw.json").read_text())
+        cfg["agents"]["list"][0]["tools"]["allow"].append("web_fetch")
+        (state_dir / "openclaw.json").write_text(json.dumps(cfg), encoding="utf-8")
+        bad = client.get("/api/openclaw-adapter/agents/persona/persona-r1/tool-profile", headers=hdr)
+        assert bad.status_code == 503 and "digest_mismatch" in bad.text
+        assert "pantheon_tool_grants" not in adapter_main._persona_agent_registry_lookup("persona-r1")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# acceptance-owner: PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130
+# acceptance-owner: PROBE-PARKED-SUPERSEDED-CHAINED-RETIREMENT-20261209
 # acceptance-compose-service: paper-signal-producer
 """Read-only runtime-manager, Redis GET and exact accepted-event readback.
 
@@ -67,6 +67,7 @@ def _timestamp_before(value, cutoff, *, allow_equal=False):
 def check(bindings, store_for, event_for, *, now, since):
     by_id = {b["binding_id"]: b for b in bindings}
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
+    retired_ids = {b["binding_id"] for b in retired}
     rows, replacement_rows, failures, waits, publication_retired = [], [], [], [], []
     publication_superseded = 0
     for binding in retired:
@@ -184,7 +185,9 @@ def check(bindings, store_for, event_for, *, now, since):
             pending = successor_store.get_decision_record(did + "#intraday-pending")
             settled = successor_store.get_decision_record(did + "#intraday-settlement")
             if isinstance(settled, dict) and settled.get("reason") == "superseded_by_publication":
-                failures.append("replacement_superseded:" + did)
+                # A successor retired later supersedes its own decisions; its retirement segment validates them.
+                if not (successor in retired_ids and settled.get("retired_binding_id") == successor):
+                    failures.append("replacement_superseded:" + did)
             if (
                 isinstance(pending, dict) and isinstance(pending.get("plan"), dict)
                 and pending["plan"].get("target_day")

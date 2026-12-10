@@ -8,8 +8,6 @@ import os
 from dataclasses import replace
 from pathlib import Path
 from queue import Empty
-from statistics import median
-from time import perf_counter, process_time
 
 import pytest
 
@@ -298,29 +296,14 @@ def build_real_shape_journal(path, captured):
             handle.write(_row("source_watermark", watermark.connector_id, watermark.to_dict()))
 
 
-def measure_registry(runtime, client, writer, captured, *, samples=5, interval=0):
-    """Same endpoint, external append before each sample, wall and CPU time."""
-    from time import sleep
-
-    elapsed, cpu, write_elapsed, write_cpu = [], [], [], []
+def exercise_registry(runtime, client, writer, captured, *, samples=5):
+    """Same endpoint, external append before each sample; cost is asserted by the read spy, not a clock."""
     for index in range(samples):
-        if interval:
-            sleep(interval)
-        start, cpu_start = perf_counter(), process_time()
         writer.upsert_receipt(_receipt(captured, 4000 + index, large=True))
-        write_elapsed.append((perf_counter() - start) * 1000)
-        write_cpu.append((process_time() - cpu_start) * 1000)
-        start, cpu_start = perf_counter(), process_time()
         response = client.get("/api/source-ingest/registry")
-        elapsed.append((perf_counter() - start) * 1000)
-        cpu.append((process_time() - cpu_start) * 1000)
         assert response.status_code == 200, response.text
         assert len(response.json()["connectors"]) == 22
         assert runtime.store.get_receipt(f"ingest-incremental-{4000 + index:05d}") is not None
-    return {"registry_wall_ms": elapsed, "registry_cpu_ms": cpu,
-            "registry_p50_ms": median(elapsed), "registry_cpu_p50_ms": median(cpu),
-            "write_wall_ms": write_elapsed, "write_cpu_ms": write_cpu,
-            "write_p50_ms": median(write_elapsed), "write_cpu_p50_ms": median(write_cpu)}
 
 
 def registry_on_journal(root, captured, store_class=JsonlIngestScheduleStore):
@@ -349,7 +332,7 @@ def registry_on_journal(root, captured, store_class=JsonlIngestScheduleStore):
     return runtime, TestClient(app), store_class(runtime.SCHEDULE_STORE_PATH)
 
 
-def test_real_shape_registry_read_after_appends_is_under_300ms(tmp_path, captured, monkeypatch):
+def test_real_shape_registry_read_after_appends_reads_only_the_tail(tmp_path, captured, monkeypatch):
     runtime, client, writer = registry_on_journal(tmp_path, captured)
     size = runtime.SCHEDULE_STORE_PATH.stat().st_size
     assert 44_000_000 < runtime.legacy_journal_bytes < 50_000_000  # hosted-shaped journal as written
@@ -357,12 +340,11 @@ def test_real_shape_registry_read_after_appends_is_under_300ms(tmp_path, capture
     assert runtime.legacy_journal_bytes - size > 2_500_000
     seen = _spy_reads(monkeypatch, runtime.SCHEDULE_STORE_PATH)
     with client:
-        metrics = measure_registry(runtime, client, writer, captured)
-    assert metrics["registry_p50_ms"] < 300
+        exercise_registry(runtime, client, writer, captured)
     assert seen["bytes"] < 4_000_000  # Five large receipts; never the old prefix.
     assert len(seen["seeks"]) == 5  # Only the reader needs to catch up writer appends.
     seen.update(seeks=[], bytes=0)
     for _ in range(5):
         assert writer.claim_due_frontier(limit=1) == []
     assert seen == {"seeks": [], "bytes": 0}
-    print("INCREMENTAL_REGISTRY=" + json.dumps({"journal_bytes": size, **metrics}))
+    print("INCREMENTAL_REGISTRY=" + json.dumps({"journal_bytes": size}))

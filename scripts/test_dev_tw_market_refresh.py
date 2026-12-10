@@ -5555,3 +5555,20 @@ def test_kbar_1m_run_py_truncates_frontier_error_detail_to_300_chars(tmp_path, m
     assert len(out["detail"]) == 300 and out["detail"].startswith("frontier_boom ")
     # schedule is still disabled on a failed run
     assert client.get(f"/api/source-ingest/connectors/{cid}/schedule").json()["schedule"]["enabled"] is False
+
+
+def test_calendar_coverage_notice_names_last_date_and_never_fails(tmp_path, capsys):
+    from datetime import date
+    from scripts import tw_refresh_outcome_summary as summary
+
+    assert summary.calendar_coverage_notice(date(2027, 1, 1)) is None  # 364 days left
+    assert summary.calendar_coverage_notice(date(2027, 11, 16)) is None  # exactly 45 days
+    notice = summary.calendar_coverage_notice(date(2027, 11, 17))
+    assert notice and notice.startswith("::notice::") and "2027-12-31" in notice
+    before = summary.main(["--outcomes-dir", str(tmp_path)], run_date=date(2027, 1, 1))
+    out_before = capsys.readouterr().out
+    after = summary.main(["--outcomes-dir", str(tmp_path)], run_date=date(2027, 12, 1))
+    out_after = capsys.readouterr().out
+    assert before == after  # the notice never changes the run result
+    assert "Governed TWSE calendar coverage" not in out_before
+    assert out_after.count("Governed TWSE calendar coverage ends 2027-12-31") == 1
