@@ -6587,17 +6587,15 @@ class ManagementService:
                         if isinstance(g, dict) and g.get("group_id") != "incident"
                     ]
                     non_inc_degraded = sum(1 for g in health_groups if g.get("status") in {"degraded", "unavailable"})
-                    if not runtime_health.get("groups"):
-                        health_status, health_summary = "unavailable", "System health read unavailable."
-                    elif non_inc_degraded > 0:
-                        health_status = "degraded"
-                        health_summary = f"{non_inc_degraded} system health group(s) degraded."
-                    else:
-                        health_status, health_summary = "ok", "System healthy."
+                    health_status = "degraded" if non_inc_degraded > 0 else "ok"
                     deduped_cards.append({
                         **card,
                         "status": health_status,
-                        "summary": health_summary,
+                        "summary": (
+                            "System healthy."
+                            if health_status == "ok"
+                            else f"{non_inc_degraded} system health group(s) degraded."
+                        ),
                         "details": {
                             **(card.get("details") or {}),
                             "incident_deduplicated_in_attention": True,
@@ -6606,6 +6604,14 @@ class ManagementService:
                     continue
                 deduped_cards.append(card)
             cockpit_operator_home["cards"] = deduped_cards
+
+        # Applies with or without attention: no health groups means health was not read.
+        if not runtime_health.get("groups") and isinstance(cockpit_operator_home.get("cards"), list):
+            cockpit_operator_home["cards"] = [
+                {**card, "status": "unavailable", "summary": "System health read unavailable."}
+                if isinstance(card, dict) and card.get("card_id") == "health" else card
+                for card in cockpit_operator_home["cards"]
+            ]
 
         rt_group = next(
             (g for g in (runtime_health.get("groups") or []) if isinstance(g, dict) and g.get("group_id") == "runtime"),

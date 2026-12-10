@@ -237,6 +237,19 @@ def test_default_view_health_card_is_unavailable_when_health_was_not_read(
     assert_system_health_unavailable(payload)
 
 
+def test_health_card_is_unavailable_when_attention_did_not_finish_either(calibrated_control_room_client):
+    """operator_home finished with its own health read; runtime_health and attention did not."""
+    _, server = calibrated_control_room_client
+    snap = "2026-12-09T03:30:00Z"
+    home = server.cockpit_service.get_operator_home(snapshot_at=snap)
+    composed = server.cockpit_service.compose_management_cockpit_sections(
+        {"operator_home": home}, snapshot_at=snap, incomplete_reason="read_timeout")
+    card = health_card(composed)
+    assert (card["status"], card["summary"]) == ("unavailable", "System health read unavailable.")
+    others = [c for c in composed["data"]["operator_home"]["cards"] if c["card_id"] != "health"]
+    assert others == [c for c in home["cards"] if c["card_id"] != "health"]
+
+
 @pytest.mark.parametrize("group_status,kill_switch_active,expected", [
     ("ok", False, "ok"),
     ("ok", True, "degraded"),
