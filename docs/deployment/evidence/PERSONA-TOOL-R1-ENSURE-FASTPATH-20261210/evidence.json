@@ -1,0 +1,18 @@
+{
+  "task_id": "PERSONA-TOOL-R1-ENSURE-FASTPATH-20261210",
+  "root_cause": "persona ensure held _agent_registry_lock() while spawning 6-8 cold openclaw CLI subprocesses (~75-110s), exceeding the 135s cycle timeout",
+  "changes": [
+    "services/openclaw-gateway-adapter/main.py: _try_direct_gateway_state_read serves 5 read-only queries from mounted openclaw.json; fail closed to subprocess on missing/unparseable/$include/${...}",
+    "integrations/openclaw/persona_agent_sync.py: _existing_agents records identity_name; set-identity skipped only when identity_name == spec.name"
+  ],
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_files_at_runtime": 0,
+    "notes": "cache-free local read inside existing _agent_registry_lock()"
+  },
+  "validation": {
+    "pytest": "145 passed (test_persona_agent_sync.py, test_persona_ensure_fastpath.py, test_structured_data_tool_contract.py)",
+    "wall_clock_check": "python3 scripts/check_test_wall_clock.py check: ok"
+  }
+}
