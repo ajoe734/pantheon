@@ -700,6 +700,13 @@ class AlphaRevalidationWorker:
         holds_market_lock = False
         try:
             if is_card:
+                from services.research.alpha_replication.admission import card_unserved_datasets
+
+                # Never send a card with unserved gate inputs into the gate (where it would end as a
+                # false insufficient_history): reject immediately with no trial spent and clear has_waiting.
+                missing_datasets = card_unserved_datasets(spec)
+                if missing_datasets:
+                    raise TerminalSpecRejection("needs_data:" + ",".join(missing_datasets))
                 # Before any governed read, task or Governance-visible effect: the evaluation may not start yet.
                 self._begin_card_evaluation(entry)
                 holds_market_lock = True

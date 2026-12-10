@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from services.research.alpha_replication.admission import ReplicationAdmissionStore
 from services.research.alpha_replication.controller_state import ControllerState, ControllerStateStore, utc_now
@@ -88,6 +88,51 @@ class SeedLineageCounter:
                 self._source_ids.add(source_id)
 
 
+class _CardDraftHoldPass:
+    """In-memory tally of drafts held for unserved gate inputs across one full cursor pass.
+
+    Published counts are bounded by the number of catalogued datasets (no per-draft list, no new store).
+    """
+
+    def __init__(self) -> None:
+        self._active = False
+        self._held_ids: set[str] = set()
+        self._missing_by_dataset: dict[str, set[str]] = {}
+        self._last_full_pass: dict[str, Any] = {"held_drafts": 0, "missing_datasets": {}}
+
+    def begin_if_start(self, cursor_before: str | None) -> None:
+        if cursor_before is None:
+            self._active = True
+            self._held_ids = set()
+            self._missing_by_dataset = {}
+
+    def record_held(self, registry_id: str, missing_datasets: Sequence[str]) -> None:
+        if not self._active:
+            return
+        key = registry_id or f"anon:{len(self._held_ids)}"
+        self._held_ids.add(key)
+        for dataset in missing_datasets:
+            self._missing_by_dataset.setdefault(dataset, set()).add(key)
+
+    def finish_if_wrapped(self, cursor_after: str | None) -> None:
+        if self._active and cursor_after is None:
+            self._last_full_pass = {
+                "held_drafts": len(self._held_ids),
+                "missing_datasets": {
+                    ds: len(ids) for ds, ids in sorted(self._missing_by_dataset.items())
+                },
+            }
+            self._active = False
+            self._held_ids = set()
+            self._missing_by_dataset = {}
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "held_drafts": int(self._last_full_pass["held_drafts"]),
+            "missing_datasets": dict(self._last_full_pass["missing_datasets"]),
+        }
+
+
 class ReplicationControllerConfig:
     def __init__(
         self,
@@ -126,6 +171,7 @@ class ReplicationControllerConfig:
             os.getenv("ALPHA_REPLICATION_CARD_EVALUATION_MAX_SECONDS", str(CARD_EVALUATION_MAX_SECONDS)))
         self.memory_probe: Any = None  # tests only: () -> (rss_bytes, limit_bytes)
         self.card_draft_cursor: str | None = None
+        self.card_draft_holds = _CardDraftHoldPass()
         self.card_admission_switch: Any = lambda: True  # production entry point installs the env switch
         self.card_path_status: dict[str, Any] = {
             "enabled": all((card_registrar, card_matcher, demands_provider)),
@@ -153,6 +199,8 @@ def refresh_card_wiring(config: "ReplicationControllerConfig") -> dict[str, Any]
     if not config.card_admission_switch():
         # switch off: no wiring is built and nothing downstream reads Registry drafts
         config.card_registrar = config.card_matcher = config.demands_provider = config.dataset_resolver = None
+        config.card_draft_cursor = None
+        config.card_draft_holds = _CardDraftHoldPass()
         config.card_path_status = {"enabled": False, "reason": "card_path_disabled", "missing": []}
         return config.card_path_status
     wiring = config.card_wiring_builder()
@@ -263,7 +311,11 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
 
     Bounded: no new admission while an admitted card waits for its evaluation (a Governance approval expires
     after 72 h, so approvals must not pile up), and at most one new admission per tick."""
-    from services.research.alpha_replication.admission import CardSpecAdmissionOwner
+    from services.research.alpha_replication.admission import (
+        CardSpecAdmissionOwner,
+        _card_wiring,
+        card_unserved_datasets,
+    )
 
     queue = queue or AlphaReplicationQueue(config.data_dir)
     if queue.has_waiting(tenant_id, source_kind="card"):
@@ -273,21 +325,44 @@ def _admit_card_specs(config: "ReplicationControllerConfig", tenant_id: str,
         readiness=card_evaluation_readiness(config),
     )
     demands = list(config.demands_provider(tenant_id))
+    cursor_before = getattr(config, "card_draft_cursor", None)
+    drafts = _list_card_admission_drafts(config, tenant_id)
+    cursor_after = getattr(config, "card_draft_cursor", None)
+    holds = getattr(config, "card_draft_holds", None)
+    if holds is not None:
+        holds.begin_if_start(cursor_before)
     results: list[dict[str, Any]] = []
-    for entry in _list_card_admission_drafts(config, tenant_id):
+    admitting = True
+    for entry in drafts:
         if (entry.get("metadata") or {}).get("tenant_id") != tenant_id:
+            continue
+        if not admitting:
+            # Admission already stopped for this tick (newly_admitted or deferred); classify remaining
+            # already-fetched drafts purely in memory so the full-pass held count stays exact with zero I/O.
+            if (
+                entry.get("artifact_type") == "strategy_spec"
+                and _card_wiring(entry).get("status") == "gate_ready"
+            ):
+                missing = card_unserved_datasets(entry)
+                if missing and holds is not None:
+                    holds.record_held(str(entry.get("registry_id") or ""), missing)
             continue
         try:
             outcome = owner.admit(entry, demands)
         except Exception as exc:  # noqa: BLE001 - one spec never blocks the tick
             outcome = {"status": "error", "registry_id": entry.get("registry_id"),
                        "reason": f"{type(exc).__name__}:{str(exc)[:160]}"}
-        if outcome["status"] != "draft" or outcome.get("reason") == "no_open_demand_match":
+        reason = str(outcome.get("reason") or "")
+        if outcome.get("status") == "draft" and reason.startswith("needs_data:"):
+            missing_names = [ds for ds in reason.removeprefix("needs_data:").split(",") if ds]
+            if holds is not None and missing_names:
+                holds.record_held(str(entry.get("registry_id") or ""), missing_names)
+        if outcome["status"] != "draft" or reason == "no_open_demand_match":
             results.append(outcome)
-        if outcome.get("status") == "deferred":
-            break  # the data/memory cause is shared by every card: do not look at the rest
-        if outcome.get("newly_admitted"):
-            break
+        if outcome.get("status") == "deferred" or outcome.get("newly_admitted"):
+            admitting = False
+    if holds is not None:
+        holds.finish_if_wrapped(cursor_after)
     return results
 
 
@@ -536,6 +611,7 @@ def run_controller_tick(
             except Exception as exc:  # noqa: BLE001
                 card_error = card_error or f"card_registration_unavailable:{type(exc).__name__}:{str(exc)[:200]}"
         
+        held_summary = config.card_draft_holds.snapshot()
         reconcile_meta = {
             "enqueued_new": enqueued_count,
             "processed": tick_result.get("processed", 0),
@@ -566,8 +642,14 @@ def run_controller_tick(
             "card_evaluations": tick_result.get("card_evaluations", 0),
             "card_admissions": card_admissions,
             "card_registrations": card_registrations,
-            # Readable on the worker health file: why the card path is or is not running.
-            "card_path": {**config.card_path_status, "error": card_error},
+            # Readable on the worker health file: why the card path is or is not running, plus the
+            # bounded held-draft count and per-missing-dataset counts from the last full pass over drafts.
+            "card_path": {
+                **config.card_path_status,
+                "error": card_error,
+                "held_drafts": held_summary["held_drafts"],
+                "held_by_missing_dataset": held_summary["missing_datasets"],
+            },
         }
         
         # 4. Observe actual state: get metrics

@@ -24,12 +24,13 @@ from pathlib import Path
 from queue import Queue
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, Sequence
 
 from services.execution.shioaji_adapter import normalize_taiwan_symbol
 from services.registry.alpha_template import alpha_template_definition_checksum, validate_alpha_template
 from services.registry.candidate_pool import market_survivorship_attested, missing_survivorship_attestations
 from services.registry.strategy_artifact import validate_strategy_artifact
+from services.source_ingestion.candidate_pool_market_feed import _PRICE_LIKE as _DAILY_PRICE_LIKE_DATASETS
 from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
 from services.source_ingestion.survivorship_attestation import attest_daily_bars_window
 
@@ -322,6 +323,28 @@ def _corporate_action_halts(root: Path, symbols: list[str], sessions: list[str],
         return {"schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
                 "reason": "corporate_action_read_timeout"}
     return result["value"]
+
+
+# Single definition of the datasets carried by ``market_from_dataset`` (the gate market).
+# Reuses candidate_pool_market_feed._PRICE_LIKE (PRICE_VOLUME_DATASETS - INTRADAY_PRICE_VOLUME_DATASETS);
+# no second hand-written dataset list. Add a dataset here only when ``market_from_dataset`` attaches it.
+GATE_MARKET_SERVED_DATASETS: frozenset[str] = _DAILY_PRICE_LIKE_DATASETS
+
+
+def unserved_gate_market_datasets(
+    inputs: Sequence[Mapping[str, Any]] | None,
+    *,
+    served: Collection[str] | None = None,
+) -> tuple[str, ...]:
+    """Sorted unique dataset names in ``strategy_logic.inputs`` not carried by ``market_from_dataset``."""
+    available = GATE_MARKET_SERVED_DATASETS if served is None else served
+    missing = {
+        str(item.get("dataset") or "").strip()
+        for item in (inputs or ())
+        if isinstance(item, Mapping)
+    }
+    missing.discard("")
+    return tuple(sorted(ds for ds in missing if ds not in available))
 
 
 def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
