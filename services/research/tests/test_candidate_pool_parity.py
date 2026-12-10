@@ -108,6 +108,59 @@ def test_survivorship_limited_history_cannot_enter_replication_admission():
     assert result["survivorship_limited"] is True
 
 
+def test_lettered_dataset_through_template_card_envelope_and_paper(tmp_path, monkeypatch):
+    """Synthetic symbol variants of recorded OHLCV, through the real shared screen entry points."""
+    from services.registry.candidate_pool import _market, canonical_symbol, evaluate_screened_views
+    from services.registry.portfolio_envelope import build_portfolio_envelope, evaluate_portfolio_bar
+    from services.research.template_demand_search import market_from_dataset
+
+    monkeypatch.setenv("PANTHEON_VECTORBT_BACKEND", "real")
+    base = recorded_market()
+    variants = ("00631L.TWSE", "00631.TW", "00679B.TPEX", "2887E.TWSE", "2330.TW")
+    bars = next(iter(base["symbols"].values()))["bars"]
+    records = [{"instrument": symbol, "date": b["event_time"][:10],
+                **{k: b[k] for k in ("open", "high", "low", "close", "volume", "traded_value", "available_time")}}
+               for symbol in variants for b in bars]
+    dataset = {"dataset_id": "synthetic-lettered-recorded-bars", "strategy_id": "lettered-screen",
+               "source_dataset_refs": base["source_refs"], "data_frequency": "daily", "records": records}
+    market = market_from_dataset(dataset, root=tmp_path)
+    dataset["candidate_pool_market"] = market
+    expected = {canonical_symbol(s) for s in variants}
+    assert set(_market(market)[1]) == expected and len(expected) == 5
+    artifact = screen_artifact()
+    artifact["parameters"]["symbols"] = sorted(expected)
+    artifact["parameters"]["pool_count"] = len(expected)
+    for control in artifact["mutation_surface"]["controls"]:
+        control["current_value"] = artifact["parameters"][control["parameter_key"]]
+    result = run_vectorbt_workflow(dataset, backend=VectorbtBackend(),
+                                  config=BacktestConfig(strategy_artifact=artifact))
+    assert result.backtest_result.backend == PRIMARY_BACKEND
+    assert result.artifact_bundle["candidate_pool_snapshots"]
+    # The card gate parses every symbol before the genuine missing-coverage refusal. No fake attestation.
+    gate = run_replication_backtest_protocol(dataset, artifact)
+    assert gate["status"] == "survivorship_limited"
+    assert "coverage" in gate["reason"]
+    day = market["trading_sessions"][-1]
+    direct = evaluate_screened_views(artifact, market, day)
+    assert set(direct) == expected
+    portfolio = build_portfolio_envelope(artifact_id="lettered-envelope", strategy_id="lettered",
+        version="1.0.0", members=[{"member_id": "screen", "artifact": artifact, "risk_weight": 1}])
+    binding = paper_binding(artifact, market, day)
+    envelope_views = evaluate_portfolio_bar(portfolio, binding["market_inputs"], market=market)
+    assert set(envelope_views) == expected
+    decisions = CurrentArtifactStrategy()(binding, day + "T12:00:00Z")["portfolio_decisions"]
+    assert {o["symbol"] for o in decisions} == expected
+    for output in decisions:
+        assert output["metadata"]["candidate_pool_view"] == {
+            k: v for k, v in direct[output["symbol"]].items() if k != "candidate_pool_snapshot"}
+    store = InMemoryPendingSignalStore()
+    producer = PaperSignalProducer(store_for=lambda _: store, strategy=CurrentArtifactStrategy())
+    producer.produce(binding, day + "T12:00:00Z")
+    assert producer.degraded_bindings == {}
+    snapshot = decisions[0]["metadata"]["candidate_pool_snapshot"]
+    assert store.get_decision_record(f"candidate-pool-{binding['binding_id']}-{snapshot['digest']}") == snapshot
+
+
 def test_fixture_ohlcv_is_parsed_from_recorded_official_rows():
     fixture = json.loads(FIXTURE.read_text())
     official = {}

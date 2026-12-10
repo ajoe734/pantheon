@@ -20,6 +20,14 @@ except ImportError:
     _PGVECTOR_AVAILABLE = False
 
 from services.search.filters import (
+    INDEX_WRITE_STATEMENT_TIMEOUT_MS,
+    QUERY_READ_STATEMENT_TIMEOUT_MS,
+    E2E_CONNECTOR_ID_PREFIXES,
+    E2E_CONTENT_REF_PREFIXES,
+    E2E_DATA_ORIGINS,
+    E2E_METADATA_KEYS,
+    E2E_PROVIDER_MARKER,
+    INDEX_TEST_ORIGIN_METADATA_KEY,
     SearchAccessContext,
     SearchCapabilityUnavailableError,
     SearchFilters,
@@ -31,6 +39,47 @@ from services.search.zh_segmentation import lexical_text
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _test_origin_sql_predicate() -> str:
+    """Canonical SQL predicate matching filters.is_test_origin_record on indexed rows."""
+    return """
+        COALESCE((metadata -> %(index_test_origin_key)s::text) = 'true'::jsonb, FALSE)
+        OR EXISTS (
+            SELECT 1
+            FROM unnest(%(e2e_connector_id_prefixes)s::text[]) AS p
+            WHERE starts_with(btrim(COALESCE(metadata ->> 'connector_id', '')), p)
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM unnest(%(e2e_content_ref_prefixes)s::text[]) AS p
+            WHERE starts_with(btrim(COALESCE(metadata ->> 'content_ref', '')), p)
+               OR starts_with(btrim(COALESCE(metadata ->> 'canonical_url', '')), p)
+               OR starts_with(COALESCE(content_ref, ''), p)
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM unnest(%(e2e_metadata_keys)s::text[]) AS k
+            WHERE metadata ? k
+              AND metadata -> k IS NOT NULL
+              AND metadata -> k NOT IN ('null'::jsonb, 'false'::jsonb, '""'::jsonb, '0'::jsonb, '[]'::jsonb, '{}'::jsonb)
+        )
+        OR strpos(lower(COALESCE(metadata ->> 'provider', '')), %(e2e_provider_marker)s::text) > 0
+        OR COALESCE((metadata -> 'is_test') = 'true'::jsonb, FALSE)
+        OR COALESCE((metadata -> 'test_only') = 'true'::jsonb, FALSE)
+        OR lower(btrim(COALESCE(metadata ->> 'data_origin', ''))) = ANY(%(e2e_data_origins)s::text[])
+    """
+
+
+def _test_origin_sql_params() -> dict[str, Any]:
+    return {
+        "index_test_origin_key": INDEX_TEST_ORIGIN_METADATA_KEY,
+        "e2e_connector_id_prefixes": list(E2E_CONNECTOR_ID_PREFIXES),
+        "e2e_content_ref_prefixes": list(E2E_CONTENT_REF_PREFIXES),
+        "e2e_metadata_keys": list(E2E_METADATA_KEYS),
+        "e2e_provider_marker": E2E_PROVIDER_MARKER,
+        "e2e_data_origins": sorted(E2E_DATA_ORIGINS),
+    }
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -141,7 +190,7 @@ class PostgresRetrievalBackend:
         conn = None
         try:
             conn = psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=5,
-                                   options="-c statement_timeout=10000")
+                                   options=f"-c statement_timeout={INDEX_WRITE_STATEMENT_TIMEOUT_MS}")
             if _PGVECTOR_AVAILABLE and not schema_admin:
                 pgvector.psycopg.register_vector(conn)
             with conn.cursor() as cur:
@@ -403,6 +452,61 @@ class PostgresRetrievalBackend:
                 )
                 return {row["id"]: bool(row["is_active"]) for row in cur.fetchall()}
 
+    def indexed_document_eligibility_states(
+        self, tenant_id: str, document_ids: Sequence[str]
+    ) -> dict[str, tuple[bool, bool, tuple[str, ...], str]]:
+        """Return {id: (is_active, effective_test_origin, entitlement_tags, license_scope)}
+        for ids already indexed (embedded) for tenant_id (RLS-scoped).
+
+        Lets IncrementalIndexPipeline detect upstream EvidenceItem / EvidenceBundle
+        provenance or entitlement corrections in bounded batches without full rebuilds.
+        """
+        tenant = tenant_id or "default"
+        ids = list(document_ids)
+        if not ids:
+            return {}
+        params: dict[str, Any] = {
+            "tenant_id": tenant,
+            "ids": ids,
+            **_test_origin_sql_params(),
+        }
+        sql = f"""
+            SELECT id,
+                   is_active,
+                   ({_test_origin_sql_predicate()}) AS effective_test_origin,
+                   CASE
+                       WHEN (metadata ? 'entitlement_tags')
+                        AND jsonb_typeof(metadata -> 'entitlement_tags') = 'array'
+                       THEN ARRAY(
+                           SELECT DISTINCT btrim(v)
+                           FROM jsonb_array_elements_text(metadata -> 'entitlement_tags') AS v
+                           WHERE btrim(v) <> ''
+                           ORDER BY 1
+                       )
+                       ELSE ARRAY[]::text[]
+                   END AS projected_entitlement_tags,
+                   license_scope
+            FROM search_retrieval_index
+            WHERE tenant_id = %(tenant_id)s::text
+              AND (NOT is_active OR embedding IS NOT NULL)
+              AND id = ANY(%(ids)s::text[])
+        """
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (tenant,))
+                cur.execute(sql, params)
+                out: dict[str, tuple[bool, bool, tuple[str, ...], str]] = {}
+                for row in cur.fetchall():
+                    raw_tags = row["projected_entitlement_tags"] or ()
+                    tags = tuple(sorted({str(v).strip() for v in raw_tags if str(v).strip()}))
+                    out[row["id"]] = (
+                        bool(row["is_active"]),
+                        bool(row["effective_test_origin"]),
+                        tags,
+                        str(row["license_scope"] or "internal"),
+                    )
+                return out
+
     def delete_document(
         self,
         document_id: str,
@@ -514,6 +618,8 @@ class PostgresRetrievalBackend:
         *,
         access_context: SearchAccessContext | None = None,
         limit: int | None = None,
+        exclude_ids: Sequence[str] | None = None,
+        keyword_terms: Sequence[str] | None = None,
     ) -> list[RetrievalHitItem]:
         ctx = context or access_context
         if ctx is None:
@@ -567,6 +673,7 @@ class PostgresRetrievalBackend:
             else:
                 effective_pools = set(filters.capital_pool_scope)
 
+        excluded = [str(item).strip() for item in (exclude_ids or ()) if str(item).strip()]
         params: dict[str, Any] = {
             "query": query,
             "lexical_query": lex_query,
@@ -574,6 +681,7 @@ class PostgresRetrievalBackend:
             "environment": ctx.environment,
             "allowed_access_scopes": list(effective_access),
             "license_scopes": list(effective_licenses),
+            "entitlements": list(ctx.entitlements),
             "persona_id": ctx.persona_id,
             "workspace_id": ctx.workspace_id,
             "role_refs": list(ctx.role_refs),
@@ -586,16 +694,32 @@ class PostgresRetrievalBackend:
             "event_time_lte": _parse_iso(filters.event_time_lte) if (filters and filters.event_time_lte) else None,
             "available_time_cutoff": cutoff_dt,
             "record_kind": record_kind,
+            "exclude_ids": excluded or None,
+            "include_test_origin": bool(filters and filters.include_test_origin),
+            **_test_origin_sql_params(),
             "top_k": actual_top_k,
         }
 
-        where_clause = """
+        where_clause = f"""
             is_active = TRUE
             AND tenant_id = %(tenant_id)s::text
             AND (%(record_kind)s::text IS NULL OR record_kind = %(record_kind)s::text)
-            AND (%(environment)s::text = ANY(environment_scope) OR environment_scope = '{}')
+            AND (%(exclude_ids)s::text[] IS NULL OR NOT (id = ANY(%(exclude_ids)s::text[])))
+            AND (%(environment)s::text = ANY(environment_scope) OR environment_scope = '{{}}')
             AND ('public' = ANY(access_scope) OR access_scope && %(allowed_access_scopes)s::text[])
             AND (license_scope = ANY(%(license_scopes)s::text[]))
+            AND (
+                NOT (metadata ? 'entitlement_tags')
+                OR jsonb_typeof(metadata -> 'entitlement_tags') <> 'array'
+                OR jsonb_array_length(metadata -> 'entitlement_tags') = 0
+                OR (
+                    ARRAY(
+                        SELECT btrim(v)
+                        FROM jsonb_array_elements_text(metadata -> 'entitlement_tags') AS v
+                        WHERE btrim(v) <> ''
+                    ) <@ %(entitlements)s::text[]
+                )
+            )
             AND (persona_id IS NULL OR (%(persona_id)s::text IS NOT NULL AND persona_id = %(persona_id)s::text))
             AND (workspace_id IS NULL OR (%(workspace_id)s::text IS NOT NULL AND workspace_id = %(workspace_id)s::text))
             AND (cardinality(role_scope) = 0 OR role_scope && %(role_refs)s::text[])
@@ -607,9 +731,25 @@ class PostgresRetrievalBackend:
             AND (%(event_time_gte)s::timestamptz IS NULL OR event_time >= %(event_time_gte)s::timestamptz)
             AND (%(event_time_lte)s::timestamptz IS NULL OR event_time <= %(event_time_lte)s::timestamptz)
             AND (available_time IS NULL OR available_time <= %(available_time_cutoff)s::timestamptz)
+            AND (
+                %(include_test_origin)s::boolean = TRUE
+                OR NOT ({_test_origin_sql_predicate()})
+            )
         """
 
         tsquery_sql = "plainto_tsquery('simple', %(lexical_query)s)"
+        # keyword_terms: the keyword leg matches rows containing ANY one term. Each term is segmented
+        # exactly like the index text and becomes its own plainto_tsquery (terms are bound
+        # parameters, never tsquery syntax), joined with the tsquery OR operator. Terms that segment
+        # to nothing are dropped; with none left the leg keeps using the query. The vector leg always
+        # embeds ``query``. Without keyword_terms the SQL above is unchanged.
+        term_queries = [t for t in (_format_lexical_query(term) for term in (keyword_terms or ())) if t.strip()]
+        if term_queries:
+            for idx, term_query in enumerate(term_queries):
+                params[f"keyword_term_{idx}"] = term_query
+            tsquery_sql = "(" + " || ".join(
+                f"plainto_tsquery('simple', %(keyword_term_{idx})s)" for idx in range(len(term_queries))
+            ) + ")"
 
         if mode in ("keyword", "full_text"):
             sql = f"""
@@ -644,12 +784,13 @@ class PostgresRetrievalBackend:
                 FROM search_retrieval_index
                 WHERE {where_clause}
                   AND embedding IS NOT NULL
-                ORDER BY (embedding <=> %(query_vector)s::vector) ASC, updated_at DESC
+                ORDER BY (embedding <=> %(query_vector)s::vector) ASC
                 LIMIT %(top_k)s
             )
             SELECT *,
                    ROW_NUMBER() OVER (ORDER BY sem_score DESC, updated_at DESC) AS sem_rank
-            FROM raw_sem;
+            FROM raw_sem
+            ORDER BY sem_score DESC, updated_at DESC;
             """
         else:
             if not self.embedding_engine.is_ready():
@@ -682,7 +823,7 @@ class PostgresRetrievalBackend:
                 FROM search_retrieval_index
                 WHERE {where_clause}
                   AND embedding IS NOT NULL
-                ORDER BY (embedding <=> %(query_vector)s::vector) ASC, updated_at DESC
+                ORDER BY (embedding <=> %(query_vector)s::vector) ASC
                 LIMIT %(candidate_limit)s
             ),
             semantic AS (
@@ -713,7 +854,24 @@ class PostgresRetrievalBackend:
         hits: list[RetrievalHitItem] = []
         with self._get_connection() as conn:
             with conn.cursor() as cur:
+                # Query reads stop below the case-file client limit; index writes keep their own.
+                cur.execute(f"SET LOCAL statement_timeout = {int(QUERY_READ_STATEMENT_TIMEOUT_MS)}")
                 cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (effective_tenant,))
+                if mode in ("semantic", "hybrid"):
+                    # Semantic candidates order by distance alone so idx_search_retrieval_embedding
+                    # (HNSW) is used. Enable pgvector >= 0.8 transaction-local iterative index scans
+                    # with ef_search >= candidate_limit so filtered queries still return up to the
+                    # full candidate limit of eligible rows. Because the byte-identical eligibility
+                    # WHERE clause includes multiple JSONB/SubPlan predicates whose combined default
+                    # selectivity makes PostgreSQL underestimate row count below LIMIT, disable
+                    # sort-based full-table alternatives for this transaction (and JIT so disabled-sort
+                    # cost penalties on outer sorts do not trigger LLVM compilation).
+                    semantic_limit = int(params.get("candidate_limit", params["top_k"]))
+                    ef_search = min(1000, max(40, semantic_limit))
+                    cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+                    cur.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
+                    cur.execute("SET LOCAL enable_sort = off")
+                    cur.execute("SET LOCAL jit = off")
                 cur.execute(sql, params)
                 rows = cur.fetchall()
 
@@ -754,6 +912,8 @@ class PostgresRetrievalBackend:
                 ranker_ver = "postgres-hybrid-rrf-v1"
 
             query_tokens = [tok for tok in re.findall(r"\w+", query.lower()) if tok]
+            if term_queries:
+                query_tokens = list(dict.fromkeys([*query_tokens, *(str(t).strip().lower() for t in keyword_terms or () if str(t).strip())]))
             combined_text = f"{title} {text}".lower()
             matched_terms = tuple(tok for tok in query_tokens if tok in combined_text)
 

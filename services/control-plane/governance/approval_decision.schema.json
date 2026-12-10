@@ -38,7 +38,8 @@
         "evolution_execute",
         "lesson_gate_check_proposal",
         "pool_policy_parameter_proposal",
-        "persona_training_target"
+        "persona_training_target",
+        "tool_capability_request"
       ],
       "description": "The type of object being approved. Must match a valid governance target."
     },

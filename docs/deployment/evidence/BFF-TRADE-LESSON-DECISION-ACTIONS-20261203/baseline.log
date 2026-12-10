@@ -1,0 +1,298 @@
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+__ test_default_mounted_bff_path_with_real_isolated_owners_and_durable_stores __
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x781314ebddf0>
+
+    def test_default_mounted_bff_path_with_real_isolated_owners_and_durable_stores(monkeypatch) -> None:
+        import io, time, subprocess, sys
+        from concurrent.futures import ThreadPoolExecutor
+        from services.runtime_auth_inbound import encode_jwt_hs256
+        from services.persona.write_owner import (
+            create_app as create_persona_app,
+            PersistentPersonaOwner,
+            CreatePersonaRequest,
+        )
+        import services.persona.write_owner as write_owner_mod
+        from services.memory.main import app as memory_app
+
+        with tempfile.TemporaryDirectory() as td:
+            secret = "test-secret-key-32-chars-long-12345"
+            td_path = Path(td)
+            persona_store = td_path / "personas.json"
+            owner = PersistentPersonaOwner.from_json_path(persona_store)
+            owner.create(
+                CreatePersonaRequest(
+                    actor_id="test",
+                    persona_id="p1",
+                    name="Alpha",
+                    mandate="Mandate",
+                    tenant_id="tenant-alpha",
+                )
+            )
+
+            mem_dir = td_path / "memory"
+            mem_dir.mkdir(parents=True, exist_ok=True)
+            cand_store = mem_dir / "trade_lesson_candidates.json"
+            cand_id = "c1111111-1111-1111-1111-111111111111"
+            cand_store.write_text(json.dumps([{
+                "lesson_candidate_id": cand_id, "reflection_id": "r1111111-1111-1111-1111-111111111111",
+                "trade_episode_ids": ["e1111111-1111-1111-1111-111111111111"], "persona_id": "p1",
+                "tenant_id": "tenant-alpha", "scope": "execution", "proposed_change": "Tighten spread limit",
+                "confidence": 0.85, "review_state": "proposed", "created_at": "2026-10-01T00:00:00Z",
+                "updated_at": "2026-10-01T00:00:00Z", "expiry": "2026-12-31T00:00:00Z", "reflection_version": "v1.0"
+            }]))
+
+            monkeypatch.setenv("PERSONA_STORE_PATH", str(persona_store))
+            monkeypatch.setenv("PERSONA_JWT_SECRET", secret)
+            monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", secret)
+            monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", secret)
+            monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
+            monkeypatch.setenv("PANTHEON_RUNTIME_AUTH_MODE", "strict")
+            monkeypatch.setenv("PANTHEON_MEMORY_DATA_DIR", str(mem_dir))
+            monkeypatch.setenv("PANTHEON_TRADE_LESSON_CANDIDATE_STORE", str(cand_store))
+            monkeypatch.delenv("PANTHEON_TRADE_LESSON_IDEMPOTENCY_STORE", raising=False)
+            monkeypatch.setenv("PERSONA_URL", "http://persona:8002")
+            monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory:8086")
+            monkeypatch.setenv("PANTHEON_TELEMETRY_API_URL", "http://telemetry:8083")
+            monkeypatch.setenv("PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL", "http://openclaw-gateway-adapter:8104")
+            monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+            monkeypatch.delenv("PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL", raising=False)
+            monkeypatch.delenv("PANTHEON_BFF_TRADE_REFLECTIONS_STORE", raising=False)
+
+            persona_client = TestClient(create_persona_app(owner))
+            memory_client = TestClient(memory_app)
+
+            class UrlopenDispatcher:
+                def __init__(self, p_client, m_client):
+                    self.p_client = p_client
+                    self.m_client = m_client
+                def __call__(self, req, timeout=5):
+                    url = req.full_url
+                    method = req.get_method()
+                    headers = dict(req.headers)
+                    data = req.data
+                    if url.startswith("http://persona:8002"):
+                        path = url[len("http://persona:8002"):]
+                        resp = self.p_client.request(method, path, content=data, headers=headers)
+                    elif url.startswith("http://memory:8086"):
+                        path = url[len("http://memory:8086"):]
+                        resp = self.m_client.request(method, path, content=data, headers=headers)
+                    elif url.startswith("http://telemetry:8083"):
+                        path = url[len("http://telemetry:8083"):]
+                        if path == "/api/telemetry/trade-episodes/ep-100":
+                            body = json.dumps({
+                                "trade_episode_id": "ep-100", "persona_id": "p1", "tenant_id": "tenant-alpha",
+                                "orders": [{"order_id": "o1", "symbol": "BTC-USD", "side": "buy", "qty": 1.0, "price": 50000.0, "status": "filled", "timestamp": "2026-10-01T12:00:00Z"}],
+                                "fills": [{"fill_id": "f1", "order_id": "o1", "qty": 1.0, "price": 50000.0, "fee": 1.0, "timestamp": "2026-10-01T12:00:00Z"}],
+                                "pnl": {"realized": 100.0, "unrealized": 0.0}, "missing_refs": [],
+                            }).encode()
+                            return _TestUrlopenResp(200, body)
+                        raise urllib_error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b'{"detail":"Not found"}'))
+                    elif url.startswith("http://openclaw-gateway-adapter:8104"):
+                        body = json.dumps({
+                            "data": {"output": {"structured_data": {
+                                "expected_vs_actual": {"thesis": "supported", "entry_quality": "good"},
+                                "attribution": "process",
+                                "counterfactuals": [{"alternative_action": "wait", "estimated_impact": "higher", "assumptions": "same"}],
+                                "lesson_candidates": [{"scope": "strategy", "proposed_change": "fine tune", "confidence": 0.8}],
+                                "mistakes": [], "what_worked": ["timing"], "unknowns": [], "followups": [],
+                            }}}
+                        }).encode()
+                        return _TestUrlopenResp(200, body)
+                    else:
+                        raise urllib_error.URLError(f"unknown host: {url}")
+                    if resp.status_code >= 400:
+                        raise urllib_error.HTTPError(url, resp.status_code, resp.reason_phrase, resp.headers, io.BytesIO(resp.content))
+                    return _TestUrlopenResp(resp.status_code, resp.content)
+
+            class _TestUrlopenResp:
+                def __init__(self, status, content):
+                    self.status = status
+                    self._content = content
+                def read(self):
+                    return self._content
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    pass
+
+            dispatcher = UrlopenDispatcher(persona_client, memory_client)
+            monkeypatch.setattr(trade_journal.urllib_request, "urlopen", dispatcher)
+            monkeypatch.setattr(write_owner_mod, "urlopen", dispatcher)
+
+            now = int(time.time())
+            token_alpha = encode_jwt_hs256({"sub": "op1", "operator_id": "op1", "roles": ["operator", "reviewer"], "tenant_id": "tenant-alpha", "persona_ids": ["p1"], "exp": now + 3600}, secret=secret)
+            token_beta = encode_jwt_hs256({"sub": "op2", "operator_id": "op2", "roles": ["operator", "reviewer"], "tenant_id": "tenant-beta", "persona_ids": ["p1"], "exp": now + 3600}, secret=secret)
+            token_viewer = encode_jwt_hs256({"sub": "v1", "operator_id": "v1", "roles": ["viewer"], "tenant_id": "tenant-alpha", "persona_ids": ["p1"], "exp": now + 3600}, secret=secret)
+
+            client = _client(td)
+            monkeypatch.delenv("PANTHEON_BFF_TRADE_REFLECTIONS_STORE", raising=False)
+
+            # 1. Missing owner fails closed
+            monkeypatch.delenv("PERSONA_URL", raising=False)
+            monkeypatch.delenv("PANTHEON_PERSONA_SERVICE_URL", raising=False)
+            r_no_owner = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers={"Authorization": f"Bearer {token_alpha}", "Idempotency-Key": "k1"}, json={"reason": "retry"})
+            assert (r_no_owner.status_code, r_no_owner.json()["error"]["code"]) == (503, "DEPENDENCY_UNAVAILABLE")
+            monkeypatch.setenv("PERSONA_URL", "http://persona:8002")
+
+            # 2. Missing trusted identity fails closed (zero store effect)
+            r_no_auth = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers={"Idempotency-Key": "k1"}, json={"reason": "retry"})
+            assert r_no_auth.status_code == 401
+            r_bad_auth = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers={"Authorization": "Bearer bad.token.format", "Idempotency-Key": "k1"}, json={"reason": "retry"})
+            assert r_bad_auth.status_code == 401
+            assert not (owner.get("p1").metadata or {}).get("trade_reflections")
+
+            # 3. Cross-tenant denial (zero store effect)
+            r_cross = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers={"Authorization": f"Bearer {token_beta}", "Idempotency-Key": "k-cross"}, json={"reason": "retry"})
+            assert r_cross.status_code == 403
+            assert not (owner.get("p1").metadata or {}).get("trade_reflections")
+
+            # 4. Reflection retry accepted & durable receipt
+            headers_alpha = {"Authorization": f"Bearer {token_alpha}", "Idempotency-Key": "ref-key-1"}
+            r_retry = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers=headers_alpha, json={"reason": "manual retry"})
+>           assert r_retry.status_code == 202
+E           assert 503 == 202
+E            +  where 503 = <Response [503 Service Unavailable]>.status_code
+
+services/control-plane/bff/test_ptj_004_trade_journal.py:325: AssertionError
+________________ test_actual_telemetry_scope_pagination_and_dto ________________
+
+owners = (<starlette.testclient.TestClient object at 0x781313bb8170>, [('http://test-persona/api/personas', {'Accept': 'applica...Rlc3Qtb3BlcmF0b3IiLCJ0ZW5hbnRfaWQiOiJhbHBoYSJ9.d0Ge9TvMfHEy4m2unNN-lQLu2xs4hUYJzherJYZIPA8', 'X-tenant-id': 'alpha'})])
+
+    def test_actual_telemetry_scope_pagination_and_dto(owners):
+        client, calls = owners
+        response = client.get(PATH + "/trade-journal?limit=1&environment=paper", headers=headers())
+        assert response.status_code == 200, response.text
+        first = response.json()
+        assert first["meta"]["count"] == 2
+        assert first["data"][0]["trade_episode_id"] == "e1"
+        assert first["data"][0]["requested_qty"] == 4
+        assert first["data"][0]["invalidation_conditions"] == "halt"
+        assert first["data"][0]["rejects"] == 0
+>       assert first["data"][0]["coverage"]["telemetry"]["state"] == "complete"
+E       AssertionError: assert 'partial' == 'complete'
+E
+E         - complete
+E         + partial
+
+services/control-plane/bff/test_trade_journal_owner_reads.py:139: AssertionError
+______ test_pattern_review_producer_end_to_end_reads_through_mounted_bff _______
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x781314ebd910>
+tmp_path = PosixPath('/tmp/pantheon-worker-temp/4157474-codex-20261203T171348Z-fe85669b/pytest-of-chloe_ong_dev_cctech_support_com/pytest-1/test_pattern_review_producer_e0')
+
+    def test_pattern_review_producer_end_to_end_reads_through_mounted_bff(monkeypatch, tmp_path):
+        """Real producer entry -> mounted Persona owner -> real telemetry projection -> default BFF route."""
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "persona-evaluator-agent"))
+        import persona_evaluator_agent as agent
+        from services.persona.trade_pattern_review import telemetry_episode_lister
+        from services.telemetry import main as telemetry
+
+        for prefix in ("PANTHEON_BFF", "PANTHEON_RUNTIME", "PANTHEON_TELEMETRY", "PERSONA"):
+            monkeypatch.setenv(prefix + "_JWT_SECRET", SECRET)
+            monkeypatch.setenv(prefix + "_JWT_ISSUER", "")
+            monkeypatch.setenv(prefix + "_JWT_AUDIENCE", "")
+            monkeypatch.setenv(prefix + "_AUTH_MODE", "strict")
+        monkeypatch.delenv("PANTHEON_BFF_AUTH_STUB", raising=False)
+        monkeypatch.setenv("PANTHEON_BFF_DATA_DIR", str(tmp_path / "bff"))
+        monkeypatch.setenv("PANTHEON_TELEMETRY_API_URL", "http://test-telemetry")
+        monkeypatch.setenv("PERSONA_URL", "http://test-persona")
+        monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", "persona-svc-token")
+        monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", "telemetry-svc-token")
+        monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TENANTS", "alpha")
+
+        store = TradeEpisodeProjectionStore(projections_path=tmp_path / "episodes.json", events_path=tmp_path / "events.json")
+        sequence = 0
+        for episode, persona_id, tenant in (("e0", "p1", "alpha"), ("e1", "p1", "alpha"), ("e2", "p1", "beta"), ("e3", "p2", "alpha")):
+            for event_type in ("opened", "closed"):
+                sequence += 1
+                store.project_event({
+                    "event_id": f"event-{sequence}", "event_type": f"trade_episode.{event_type}", "schema_version": "1.0",
+                    "trade_episode_id": episode, "persona_id": persona_id, "tenant_id": tenant, "environment": "paper",
+                    "occurred_at": f"2026-10-05T00:00:{sequence:02d}Z", "sequence_number": sequence,
+                    "payload": {"instrument_id": "SPY", "requested_quantity": 4} if event_type == "opened" else {"realized_pnl": 5.0},
+                })
+        monkeypatch.setattr(telemetry, "_get_service", lambda: SimpleNamespace(
+            list_trade_episode_projections=store.list, get_trade_episode_projection=store.get,
+        ))
+        telemetry_client = telemetry.app.test_client()
+
+        class Provider:
+            name, model, calls = "stand-in", "stand-in-v1", 0
+
+            def reflect(self, *, facts, trigger):
+                Provider.calls += 1
+                assert trigger == "scheduled_pattern" and [e["trade_episode_id"] for e in facts["episodes"]] == ["e0", "e1"]
+                return {"attribution": "process", "mistakes": ["late exits"], "counterfactuals": [], "lesson_candidates": []}
+
+        def telemetry_transport(req, timeout=10):
+            response = telemetry_client.get(req.full_url.removeprefix("http://test-telemetry"), headers=dict(req.header_items()))
+            assert response.status_code == 200, response.data
+            return io.BytesIO(response.data)
+
+        persona = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+        for persona_id in ("p1", "p2"):
+            persona.create(CreatePersonaRequest(actor_id="fixture", persona_id=persona_id, name=persona_id, mandate="Test only", tenant_id="alpha"))
+        persona_client = TestClient(create_app(
+            persona, reflection_provider=Provider(),
+            pattern_episode_lister=telemetry_episode_lister("http://test-telemetry", "telemetry-svc-token", telemetry_transport),
+        ))
+
+        def producer_fetch(url, data=None, headers=None, timeout=20):
+            path = url.removeprefix("http://test-persona")
+            response = persona_client.post(path, json=data, headers=headers) if data is not None else persona_client.get(path, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def run():
+            return agent.pattern_review_once(persona_url="http://test-persona", token="persona-svc-token", tenant="alpha", fetch=producer_fetch)
+
+        def bff_transport(req, timeout=5):
+            response = persona_client.get(req.full_url.removeprefix("http://test-persona"), headers=dict(req.header_items()))
+            if response.status_code >= 400:
+                raise HTTPError(req.full_url, response.status_code, "test owner rejection", {}, io.BytesIO(response.content))
+            result = io.BytesIO(response.content)
+            result.status = response.status_code
+            return result
+
+        monkeypatch.setattr(trade_journal.urllib_request, "urlopen", bff_transport)
+        from services.control_plane.bff import main
+        bff = TestClient(main.app)
+        assert bff.get(PATH + "/trade-patterns", headers=headers()).json()["meta"]["coverage_state"] == "empty"
+
+        first = run()
+>       assert first == {"status": "ok", "reviewed": 1, "unchanged": 0, "no_op": 1, "failed": 0}  # p2 has one closed episode only
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: assert {'status': 'd...o_op': 1, ...} == {'status': 'o...o_op': 1, ...}
+E
+E         Omitting 2 identical items, use -vv to show
+E         Differing items:
+E         {'failed': 1} != {'failed': 0}
+E         {'status': 'degraded'} != {'status': 'ok'}
+E         {'reviewed': 0} != {'reviewed': 1}
+E         Use -v to get more diff
+
+services/control-plane/bff/test_trade_journal_owner_reads.py:306: AssertionError
+=============================== warnings summary ===============================
+../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/_pytest/config/__init__.py:1507
+  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/_pytest/config/__init__.py:1507: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; anyio
+    self._mark_plugins_for_rewrite(hook, disable_autoload)
+
+../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+services/control-plane/bff/test_trade_journal_owner_reads.py::test_actual_telemetry_scope_pagination_and_dto
+services/control-plane/bff/test_trade_journal_owner_reads.py::test_actual_telemetry_scope_pagination_and_dto
+  /tmp/pantheon-worker-worktrees/pantheon/bff-trade-lesson-decision-actions-20261203/services/research/strategy_spec/normalizer.py:21: DeprecationWarning: jsonschema.RefResolver is deprecated as of v4.18.0, in favor of the https://github.com/python-jsonschema/referencing library, which provides more compliant referencing behavior as well as more flexible APIs for customization. A future release will remove RefResolver. Please file a feature request (on referencing) if you are missing an API for the kind of customization you need.
+    from jsonschema import Draft7Validator, RefResolver
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED services/control-plane/bff/test_ptj_004_trade_journal.py::test_default_mounted_bff_path_with_real_isolated_owners_and_durable_stores
+FAILED services/control-plane/bff/test_trade_journal_owner_reads.py::test_actual_telemetry_scope_pagination_and_dto
+FAILED services/control-plane/bff/test_trade_journal_owner_reads.py::test_pattern_review_producer_end_to_end_reads_through_mounted_bff
+3 failed, 4 warnings in 11.67s

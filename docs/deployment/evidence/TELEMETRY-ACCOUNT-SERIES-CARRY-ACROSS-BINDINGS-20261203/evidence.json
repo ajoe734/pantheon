@@ -1,0 +1,94 @@
+{
+  "task_id": "TELEMETRY-ACCOUNT-SERIES-CARRY-ACROSS-BINDINGS-20261203",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "register_class": "RC2 binding replacement / persona-loop owner 77b586b6",
+  "source_status": "ready_for_independent_review",
+  "delivery_state": null,
+  "delivery_state_note": "No merged, deployed or accepted claim. Source delivery and hosted proof pending.",
+  "scope": "Only verified account-series carry, public lineage, and their regression tests; book recovery authority, BFF and corporate actions unchanged.",
+  "behavior": {
+    "verified_forward": "Keep the original two arrays through rollover; accept only sample binding IDs in the recovered verified oldest-to-current lineage; append new observations with their original binding/event IDs.",
+    "other_replacements": "Clear both histories and public lineage. A rejected reclaim continues to leave the current summary untouched.",
+    "public_field": "paper_account_lineage_binding_ids comes only from successful complete account recovery, survives same-binding events/restart, and is removed on recovery failure or an unverified rollover.",
+    "scalars": "Other rollover resets are unchanged. Latest fill_rate is still computed only from current-binding order facts; account consumers receive the separate carried arrays.",
+    "history": "No replay/backfill or repair of old observations. Unknown and invalid_ledger facts retain their exact values. Only foreign-lineage and expired facts leave the carried arrays; durable raw telemetry is untouched.",
+    "retention": "Previously neither series had a cap. Carried series retain current plus previous UTC calendar quarter by as_of (at most 184 calendar days), anchored at the newest event/series boundary. Same-binding delayed events use _binding_latest_event_at. Non-carried histories retain existing behavior. Undated legacy evidence stays fail-closed, rather than being assigned an invented date."
+  },
+  "validation": [
+    {
+      "command": "timeout 60s /tmp/paper-pause-r2-venv/bin/python -m pytest services/telemetry/test_runtime_summary_projection.py services/execution/lean_runtime/test_paper_runtime.py -q --disable-warnings",
+      "exit_status": 0,
+      "result": "318 passed, 137 subtests passed, 44 warnings, 35.66s"
+    },
+    {
+      "command": "timeout 60s /tmp/paper-pause-r2-venv/bin/python -m pytest services/telemetry/test_runtime_summary_projection.py -q --disable-warnings",
+      "exit_status": 0,
+      "result": "141 passed, 40 subtests passed, 8.54s"
+    },
+    {
+      "command": "timeout 60s /tmp/paper-pause-r2-venv/bin/python -m pytest services/telemetry/test_runtime_summary_projection.py -q -k 'PaperAccountSummaryCarry' --disable-warnings",
+      "exit_status": 0,
+      "result": "12 passed, 12 subtests passed, 1.98s; final fixture-reset correction validated"
+    },
+    {
+      "command": "Execute hosted_acceptance.probe_python against local before/after fixture captures and a foreign-binding negative capture",
+      "exit_status": 0,
+      "result": "Valid carry exits 0; foreign-binding mutation exits 1. Offline probe validation only, no hosted acceptance claim."
+    }
+  ],
+  "runtime_budget": {
+    "new_jobs_emitters_writers": 0,
+    "writer_registration": "Existing paper-account summary_projection under Paper account performance ledger across forward bindings in docs/operations/storage-manifest.json; existing RuntimeSummaryProjectionStore snapshot/delta writer, no new file/table/queue/cache.",
+    "cadence": "Existing accepted events only; no extra polling, GET-side recovery or durable reads. Existing 60s full-snapshot compaction unchanged. Time trimming runs on accepted carried-account events.",
+    "hosted_scale": "3 named trading accounts; one existing summary per runtime, no added summary rows or files. Other verified paper accounts use the same per-runtime bound.",
+    "count_and_growth_per_day": "For a runtime: equity rows/day = V + U (distinct valued pnl observations plus distinct unknown valuation attempts); execution rows/day <= O + J + 2F (submitted orders, rejections, fills including self-contained submission). At the existing 4/hour MTM-only snapshot limit, MTM-only unknown attempts contribute <=96/day/runtime, <=288/day across 3. Structural changes, valued samples and execution activity add actual admitted rows; this task adds 0 emissions/day. At an explicit planning envelope of 100 equity and 20 execution rows/day/runtime: <=18400 and <=3680 retained rows/runtime, <=55200 and <=11040 across 3. These are workload estimates, not an enforced event-rate limit.",
+    "maximum": "Enforced temporal horizon <=2 calendar quarters (<=184 days); each series holds at most the distinct admitted rows within that horizon. No fixed row-count or byte cap is claimed: ingest has no universal per-runtime admission-rate cap. Public lineage reuses the existing <=4096 verified binding limit. No count-based truncation silently removes in-window conflicts or invalid evidence.",
+    "offline_measurement_bytes": {
+      "quarter_equity_observations": 381,
+      "order_execution_observations": 157,
+      "paper_account_lineage_binding_ids": 13
+    },
+    "measurement_note": "Compact UTF-8 JSON of fixture arrays: 2 original unknown equity rows, 1 legacy fill row, 2 lineage IDs; offline fixture, not hosted measurement. Values include full provenance, not rewritten samples.",
+    "growth_bytes": "At the stated 100/20 daily-row planning envelope and measured fixture average sizes, daily content growth is 100*(equity bytes/2) + 20*(execution bytes/1) per runtime until quarter expiry; no new files/day. Values and provenance make actual bytes workload-dependent.",
+    "cleanup": "Every accepted carried-account event removes dated samples strictly before previous-quarter start and foreign lineage samples; old snapshot/delta bytes reclaimed by existing compaction. Unverified rollover clears arrays and lineage. Idle runtimes are trimmed on the next accepted event; reads do not mutate storage.",
+    "planning_envelope_bytes": {
+      "per_runtime_daily": 22190,
+      "three_runtimes_daily": 66570,
+      "per_runtime_184_days": 4082960,
+      "three_runtimes_184_days": 12248880,
+      "note": "Derived from fixture average row bytes and the explicit 100/20 row/day planning envelope, excluding object keys, lineage and other existing summary fields; not a hard byte cap."
+    }
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "prerequisites": "A Root serves the merged telemetry change, then the next natural trading-persona binding replacement. Capture authenticated tenant-scoped GET /api/telemetry/runtime-summaries/<runtime_id> before and after the replacement. Do not trigger a replacement or write product state.",
+    "probe_command": "python3 -c 'import json; exec(json.load(open(\"docs/deployment/evidence/TELEMETRY-ACCOUNT-SERIES-CARRY-ACROSS-BINDINGS-20261203/evidence.json\"))[\"hosted_acceptance\"][\"probe_python\"])' before.json after.json",
+    "probe_python": "import json, sys\nfrom datetime import datetime, timezone\nbefore, after = [json.load(open(path)) for path in sys.argv[1:3]]\nfor key in ('tenant_id', 'runtime_id', 'capital_pool_id'):\n    assert before[key] == after[key], ('identity_changed', key)\nlineage = after['paper_account_lineage_binding_ids']\nassert len(lineage) == len(set(lineage)) and 2 <= len(lineage) <= 4096\nassert lineage[-1] == after['binding_id'] != before['binding_id']\nassert before['binding_id'] in lineage[:-1]\nparse = lambda value: datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone.utc)\nreference = max(parse(after.get('_binding_latest_event_at') or after['last_event_at']), *(parse(row['as_of']) for key in ('quarter_equity_observations', 'order_execution_observations') for row in after.get(key, [])))\nmonth = ((reference.month - 1) // 3) * 3 + 1\nfloor = datetime(reference.year if month > 1 else reference.year - 1, month - 3 if month > 1 else 10, 1, tzinfo=timezone.utc)\ncounts = {}\nfor key in ('quarter_equity_observations', 'order_execution_observations'):\n    rows = after[key]\n    expected = [row for row in before.get(key, []) if row['binding_id'] in lineage and parse(row['as_of']) >= floor]\n    assert expected, ('predecessor_capture_required', key)\n    assert all(row in rows for row in expected), ('original_sample_changed_or_lost', key)\n    assert all(row['binding_id'] in lineage and parse(row['as_of']) >= floor for row in rows)\n    assert any(row['binding_id'] == before['binding_id'] for row in rows)\n    counts[key] = len(rows)\nprint(json.dumps({'status': 'passed', 'runtime_id': after['runtime_id'], 'lineage': lineage, 'counts': counts}))\n",
+    "ranking_dependency": "BFF-QUARTERLY-RANK-LEDGER-GAPS-20261203 must also be served; read Ranking Center quarterly tab and verify the persona ranks using samples across the lineage. This task does not change BFF filtering.",
+    "release_evidence_required": [
+      "exact served Root/backend SHA",
+      "natural predecessor/current binding IDs",
+      "tenant-scoped summary captures",
+      "probe exit status and stdout",
+      "BFF task served SHA and quarterly ranking read-only evidence"
+    ]
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 quarterly metrics",
+      "owner": "BFF-QUARTERLY-RANK-LEDGER-GAPS-20261203",
+      "finding": "The telemetry period_fill_rate utility still rejects cross-binding input by design; the latest scalar receives only current-binding facts. BFF quarterly aggregation must explicitly authorize public lineage samples as already assigned."
+    },
+    {
+      "class": "RC2 quarterly metrics / retention",
+      "owner": "BFF-QUARTERLY-RANK-LEDGER-GAPS-20261203",
+      "finding": "If a legacy fill falls inside the retained horizon but its request predates it and was not self-contained, its request provenance is unavailable; consumers must keep the result unknown rather than invent a submission. New self-contained fills retain their own dated submission fact."
+    },
+    {
+      "class": "RC3 existing runtime-summary writer",
+      "owner": "PAPER-RUNTIME-STATE-FILES-BOUND-20261117",
+      "finding": "Temporal retention is not an absolute count/byte cap under arbitrary ingest rates; non-carried series and undated legacy evidence keep existing behavior. Existing delta writer storage/compaction ownership is unchanged; no broader storage-bound claim."
+    }
+  ]
+}

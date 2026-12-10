@@ -1,0 +1,502 @@
+{
+  "task_id": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "register": {
+    "class": "RC2",
+    "row": "Member virtual books never record a fill (OPS-REGISTER-FREEZE-MET-20261201, PR #8186)",
+    "operator_decision": "2026-12-01, relayed by 5724fc3b: fix; option (i), official open completion; no dependence on the relay-open settlement proposal (cb4f6795)"
+  },
+  "root_cause": "paper_runtime observes the member book at signal generation with open_price=market_data.open. The decision bar is the collector same-day close, and source_ingestion/requirement_state.py sets open None whenever collector_close is set, so every mark is recorded with open null. next_open_fills fills the decision of row i-1 at rows[i].open, so every fill is no_open_price. A later re-observation of the same bar with an official open raised 'conflicting virtual mark', so nothing ever completed the row.",
+  "summary": "MemberVirtualBooks completes a recorded null open, once, with the official session open of the same Asia/Taipei session, read through governed_official_open_source. That source uses DailyBarsReader on the governed daily_bars store, the store the member book admission fill already reads on hosted (MEMBER-BOOK-FILL-HOSTED-READER-20261127; paper-fleet-reconciler mounts /data/source-ingest read only, with pyarrow in its lock). Only rows whose source_id starts with tw-official: are used. Completion runs inside observe, under the existing file lock and atomic write, before the mark is compared and after it is appended. It also runs once at paper runtime start-up via complete_official_opens(), so existing hosted rows are completed on the first pass after deploy. A book-level official_open record names the source of every completion, every session without an official open (with its reason), every open_mismatch, and the latest official bar read. The snapshot reports official_open, open_mismatch and no_official_open_reason on unfilled fills.",
+  "changed_files": [
+    "services/execution/lean_runtime/member_virtual_book.py",
+    "services/execution/lean_runtime/test_member_virtual_book.py",
+    "services/execution/lean_runtime/paper_runtime.py",
+    "services/execution/lean_runtime/test_paper_runtime.py",
+    "acceptance/probes/persona-member-book-official-open",
+    "scripts/test_dev_acceptance_stage.py",
+    "docs/operations/storage-manifest.json",
+    "docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json"
+  ],
+  "not_changed": "services/paper_fleet_reconciler/paper_fleet_reconciler.py and its test were not changed: the reconciler already keeps legacy *.member-books.json files and runs the paper runtime that owns the completion. The paper settlement path, source ingestion, the since_inception rule, the admission fill and the BFF projection (the book is passed through whole) were not changed either.",
+  "acceptance": {
+    "1_official_open_only_null_to_official": {
+      "status": "met",
+      "detail": "governed_official_open_source reads one session per call through DailyBarsReader.read_range(any_form=True, columns symbol/trade_date/open/source_id/trading_status). It keeps only rows whose source_id starts with tw-official:. MemberVirtualBooks accepts a result only when its source_ref is daily_bars:<same session>:tw-official:..., otherwise it is never used. The only row write is row['open'] = official open when the row's open is None. Close/price, exposure, direction, source_ref and event_time are untouched.",
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_null_open_is_completed_from_the_official_bar_and_fills_the_previous_decision",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_relay_or_collector_open_is_never_accepted_as_the_completion",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_governed_official_open_source_reads_only_tw_official_rows"
+      ]
+    },
+    "2_conflict_rule_mismatch_retry_no_official_open": {
+      "status": "met",
+      "detail": "_same_mark tolerates exactly one difference: a re-observation with a null open of a row whose open was completed from the official bar. Every other difference (close, exposure, direction, a different non-null open) still raises 'conflicting virtual mark for the same bar'. A recorded open that differs from the official open is left unchanged and reported as open_mismatch {recorded_open, official_open, source_ref}. A session not in the store stays null and is requested again on the next pass. A tw-official not_traded row, or one without a usable open, is recorded as no_official_open with its reason, stays no_open_price, and is not read again.",
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_close_or_exposure_difference_still_raises_conflicting_virtual_mark",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_differing_recorded_open_is_reported_and_never_overwritten",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_missing_official_bar_stays_null_and_completes_on_a_later_pass_then_a_pass_writes_nothing",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_suspended_session_stays_no_open_price_with_its_named_reason"
+      ]
+    },
+    "3_store_only_lock_atomic_legacy_read_only_idempotent": {
+      "status": "met",
+      "detail": "Writes go only to the store path through the existing <path>.lock flock and atomic_write_text. complete_official_opens writes only when the candidate differs from the stored books. Legacy *.member-books.json files are only read by _carry_legacy: carried rows are completed in member-books/<scope>.json and the legacy file stays byte for byte. PaperRuntimeService runs complete_official_opens() once at start-up for persona stores (first pass after deploy). A second pass with an unchanged official store writes nothing (bytes and mtime unchanged) and calls no reader for complete rows.",
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_book_carried_from_a_legacy_file_completes_in_member_books_and_the_legacy_file_stays_byte_for_byte",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_missing_official_bar_stays_null_and_completes_on_a_later_pass_then_a_pass_writes_nothing",
+        "services/execution/lean_runtime/test_paper_runtime.py::test_runtime_completes_recorded_null_opens_from_the_official_bar_on_its_first_pass"
+      ]
+    },
+    "4_fills_at_completed_open_equal_settlement": {
+      "status": "met_in_source; hosted equality pending acceptance 9",
+      "detail": "After completion, next_open_fills fills the decision of row i-1 at the completed open of row i. Returns, drawdown and the other snapshot metrics are computed by the unchanged code from those fills only. The paper settlement fills at the official D+1 first-bar open (official_daily_open_reader: official points that state their open; never a collector close), and the member fill is the tw-official daily bar open of the same session, so the two are equal. The test reproduces the hosted D=2026-11-27 decisions filled at the 2026-11-30 official open (0050.TW 95.35, 2317.TW 225.0, 2330.TW 2225.0): each gives fill price == official open, filled true, and fill_gaps empty. The release probe compares member fills with the persona's paper settlement prices from the journey detail DTO on hosted.",
+      "hosted_values_reproduced": {
+        "decision_session": "2026-11-27",
+        "fill_session": "2026-11-30",
+        "0050.TW": 95.35,
+        "2317.TW": 225.0,
+        "2330.TW": 2225.0
+      },
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_null_open_is_completed_from_the_official_bar_and_fills_the_previous_decision"
+      ]
+    },
+    "5_admitted_at_and_book_keys_and_existing_behaviour": {
+      "status": "met",
+      "detail": "Completion never touches admitted_at, binding/envelope keys or admission_fill. The carry across binding replacement and the admission gap fill (#7920) tests pass unchanged.",
+      "tests": [
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_completion_keeps_admitted_at_and_one_book_key_per_member",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_runtime_book_survives_a_binding_replacement_with_the_reconcilers_state_path",
+        "services/execution/lean_runtime/test_member_virtual_book.py::test_fill_runs_once_and_is_idempotent_across_restarts_and_envelope_replacements"
+      ]
+    },
+    "6_tests": {
+      "status": "met",
+      "detail": "All eight required cases are covered in test_member_virtual_book.py (see tests listed under 1 to 5), plus a test that a store with no official source is never completed."
+    },
+    "7_runtime_budget": {
+      "status": "met",
+      "persistent_writer": "existing member-books/<sha256(tenant, persona)>.json, one file per persona scope; no new file or directory. Registered in docs/operations/storage-manifest.json runtime_budgets (task MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201) next to the R2 member-book entry.",
+      "cadence": "existing cadence only: inside MemberVirtualBooks.observe (each signal_generation of a pool member mark), plus one complete_official_opens() pass at paper runtime start-up. No new loop, timer or process.",
+      "rows_touched": "at most one row per member per trading day (the null-open row of that session). Hosted: three trading members (persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, persona-6507750312870d03a241) plus the deploy probe members.",
+      "rows_and_files_added": "0 rows and 0 files: the open of an existing row goes from null to the official open.",
+      "bytes_added_measured": "Measured with the real MemberVirtualBooks store (scratch script driving _mark + complete_official_opens over 11 sessions, hosted-shape source_ref daily_bars:<date>:tw-official:twse_daily_quotes:TWSE:<code>:<12 hex>): 175 B for the first completion in a book (official_open record header), then 104 B per completed member-session (about 102 B for the completed[event_time] = source_ref entry plus 1-2 B for null -> open). A second pass adds 0 B (file bytes identical). A no_official_open or open_mismatch entry is the same order (one entry with a reason or both opens plus the source_ref).",
+      "growth_per_day": "about 104 B per trading member per trading day: about 312 B/day for the three hosted trading members, plus 104 B per deploy probe member that marks that day. One-off first pass after deploy: the hosted backlog of about 30 null-open rows (18 member-books rows, 12 carried legacy rows) adds about 3.2 KB in total. About 26 KB per member per year (250 sessions).",
+      "cap_and_cleanup": "No historical cap and no cleanup: the official_open record keeps one entry per completed, no-official-open or mismatched session for as long as the book exists, exactly like the book's observations themselves, which already have no retention or count cap (the RC3 residual recorded in the R2 member-book runtime budget, not introduced here). The record is bounded by the observation count (at most one entry per observation), so it at most doubles the per-row cost of that existing unbounded growth; it is not claimed bounded.",
+      "reader_calls": "at most one source call per symbol per pass and one DailyBarsReader.read_range of one day per incomplete row. A session not yet stored costs no read (trade_dates check only). Complete rows and named no-official-open rows are never read again. A recorded non-null open is compared at most once per process.",
+      "failure_mode": "a store fault is logged and leaves the rows as recorded; the mark, the signal and the runtime start are never blocked"
+    },
+    "8_release_probe": {
+      "status": "met",
+      "probe": "acceptance/probes/persona-member-book-official-open (post-switch acceptance stage, discovered from acceptance/probes, listed in scripts/test_dev_acceptance_stage.py; not in the pre-switch path; never rolls back)",
+      "coverage": "Every non-retired persona is read; a persona is trading when its owner lifecycle (ownerLifecycleState, else lifecycle_state/state) is paper_running or paper_owner. Every current member of a trading persona must have an ok memberVirtualBooks row with an official_open summary (including its unresolved and observations coverage lists). An unavailable strategy_pool or member_virtual_books surface, a missing or unavailable member book, or a book without official_open or its coverage lists fails by name with exit 1 (never a silent skip, even when no post-build official bar has arrived yet). When zero failures exist and the newest bar is not after the Taipei build session, the probe exits 77 (NO_BOOK). After the newest official bar is past the build session, a book still on an older bar is reported as pending and the probe exits 77 unless something failed, never passed.",
+      "settlement_source": "The authoritative journey detail DTO GET /bff/management/trade-journeys/{id} (stage_events.fill_management: succeeded paper_fill_simulated with price and fill_quantity > 0; session from stage_events.trade_decision.execution_target_bar_start), listed per persona with include_probe=true and from=<a week before the oldest judged fill>. The timeline DTO is not used: _timeline_event strips price and metadata. A truncated listing, a journey whose read_state is not formal or that cannot be attributed to a session, or two journeys with different prices for one session fail the member fills they could cover as settlement_unverified; they never prove equality.",
+      "rule": "Structural failures take precedence over skip states: any trading persona failure returns skipped=false, passed=false (exit 1) regardless of whether a post-build official bar exists. For books whose official_open.latest_official_bar is after the BFF build session (Asia/Taipei): every fill on a session older than latest_official_bar is filled or names no_official_open_reason, and every filled fill on any session the persona's paper settlement filled for the same symbol, including a fill on the latest official session itself, equals that settlement price (the older-than-latest rule applies only to null-open coverage). With zero failures, exits 77 before the first official bar after deploy, while books are pending that bar, and without viewer credentials.",
+      "tests": [
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_reads_the_settlement_price_from_the_real_bff_journey_detail",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_compares_a_fill_on_the_latest_official_session_with_the_settlement",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_does_not_fail_an_unfilled_latest_session_fill_without_a_reason",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_requires_a_completed_open_or_a_named_reason",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_reports_open_mismatch_without_failing_on_it",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_every_trading_member_without_a_ready_book",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_is_pending_while_a_book_has_not_read_the_latest_official_bar",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_keeps_a_book_behind_the_newest_official_bar_pending_even_after_the_build",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_never_proves_equality_from_an_incomplete_settlement_read",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_skips_before_the_first_official_bar_after_deploy",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_structural_errors_even_without_a_post_build_bar",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_waiting_and_qualifying_bar_controls",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_without_credentials_exits_77",
+        "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_an_older_unresolved_first_observation_of_the_real_snapshot",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_passes_a_completed_or_named_first_observation_of_the_real_snapshot",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_root_47182018543_post_switch_prior_session_receipt_via_real_bff",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_observed_at_waits",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_rejects_empty_non_official_pending_or_failed_receipts_and_handles_later_failure",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_retained_winner_counterexample_and_independent_job_proof",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_on_unavailable_or_missing_official_source_and_supports_list_fallback"
+      ],
+      "real_bff_serialization": "test_official_open_probe_reads_the_settlement_price_from_the_real_bff_journey_detail serves the recorded hosted journey tj_e6eb7d82 (persona-6507750312870d03a241, 45 x 2317.TWSE at the 2026-11-27 official open 217.5) through the real create_trade_journeys_router list and detail routes over TradeJourneyProjectionStore._projection_from_journey. The probe passes at member price 217.5, fails with settlement=217.5 at 217.0, and the test asserts that the timeline serialization carries no price.",
+      "observation_coverage": "fills omit each underlying's first observation (next_open_fills starts at index 1), so the snapshot's official_open now carries unresolved (every observation, the first included, whose open is still null without a named no-official-open reason, with its session) and observations (per underlying count and first_session). The probe fails every unresolved entry older than the book's latest_official_bar as open_not_completed:...:reason=unresolved_null_open, and a book without both fields as official_open_coverage_missing."
+    },
+    "9_hosted_acceptance": {
+      "status": "pending",
+      "detail": "Requires a Root serving this change and the first official daily bar after that deploy. Then, read only as the dev operator account: the probe passes, and BFF memberVirtualBooks for persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac and persona-6507750312870d03a241 shows filled true on settled days, with no_open_price only on sessions without an official open. This is not claimed by this source delivery."
+    }
+  },
+  "verification": {
+    "interpreter": ".venv-pantheon (scripts/dev/provision_python_distribution.py, dependencies from PANTHEON_DEPENDENCY_PYTHON)",
+    "commands": [
+      {
+        "cmd": "timeout 420 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py acceptance/test_persona_member_book_admission.py services/research/tests/test_governed_market_dataset.py scripts/test_dev_acceptance_stage.py services/control-plane/bff/tests/test_trade_journey_quantity_adjustment.py",
+        "result": "404 passed, 2 skipped, 69 subtests passed in 175.91s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; 11 tests OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ]
+  },
+  "review_response": {
+    "rejected_head": "96aed6c1bd490cf82bb3ca1e1b32fbc456c83b51",
+    "p1_settlement_source": "The probe no longer reads the timeline DTO (which strips price/metadata). It reads the journey detail DTO and is tested through the real BFF list/detail routes on the recorded hosted journey; incomplete, truncated, non-formal or conflicting settlement reads fail as settlement_unverified.",
+    "p1_coverage": "Every trading persona/member is accounted for: missing or unavailable books, unavailable surfaces and books without official_open fail by name; books behind the newest official bar are pending (exit 77). The reviewer's two-persona reproduction (one valid, one old null-open book without official_open) now fails with official_open_summary_missing.",
+    "runtime_budget": "Measured bytes per completed session (104 B, first 175 B), stated the absence of a historical cap and cleanup, and registered the writer in docs/operations/storage-manifest.json runtime_budgets."
+  },
+  "review_response_2": {
+    "rejected_head": "6917d310a179555d22c04d328257e271363bd2a7",
+    "p1_ac8_stale_watermark": "The probe judges only books whose latest_official_bar equals the newest official bar across trading books; any book behind it (even after the build) is pending with latest_official_bar=<book>:newest=<newest> and never counts toward a pass. The reviewer's mixed-watermark reproduction (build 2026-11-26, A latest 2026-12-02, B latest 2026-11-30 with an unfilled null-open 2026-11-30 fill and no named reason) now reports passed=false, skipped=true (exit 77), pending B, books_checked=1 (test_official_open_probe_keeps_a_book_behind_the_newest_official_bar_pending_even_after_the_build; fails on the rejected head).",
+    "p2_ac8_latest_session_settlement": "The probe judged only fills older than latest_official_bar for both null-open coverage and settlement equality, so a latest-session filled fill (2317 fill 217.0 vs settlement 217.5 on 2026-11-27 with latest bar 2026-11-27) passed unread. check_book now compares every filled fill against the settlement price including the latest official session; null-open coverage stays older-than-latest. Regression tests use the real BFF journey detail at equal and unequal prices; the pre-first-official-bar exit 77 test is unchanged.",
+    "p2_ac2_per_book_comparison": "The process-level comparison state of recorded opens is keyed by the immutable book identity (binding_id, envelope_checksum, member_id, symbol) plus event_time instead of (symbol, event_time). Official source reads stay shared per pass via the per-symbol cache. The reviewer's two-member reproduction (m1/m2, 2330.TW 2026-11-30 recorded 100, official 105) now records open_mismatch on both books with one source read in the pass (test_two_members_with_the_same_symbol_and_session_are_each_compared_and_completed; fails on the rejected head).",
+    "validation": [
+      {
+        "cmd": "pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "result": "90 passed, 6 subtests passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "pytest -q services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "result": "272 passed, 2 skipped, 63 subtests passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py",
+        "result": "passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ],
+    "runtime_budget": "Unchanged: no new rows, files or source reads; the comparison set grows by at most one entry per recorded-open row per book per process (previously per symbol/session), bounded by the store's existing rows."
+  },
+  "review_response_3": {
+    "rejected_head": "c257129068e607ac060cc919d605618f4535b5ee",
+    "p2_ac2_transactional_comparison_cache": "Recorded-open comparisons made by a pass are collected in a pass-local pending set and join the process-level per-book comparison set only after that pass's candidate is validated and atomically persisted (observe) or written/found unchanged (complete_official_opens). A rejected conflicting mark or a failed atomic write discards them with the candidate, so the row is compared again and its open_mismatch is reported. The per-book key (binding_id, envelope_checksum, member_id, symbol, event_time) and the per-pass shared source reads are kept. The reviewer's reproduction (2330.TW 2026-11-30 close 2230 open 2220, official 2225 made available, re-observe close 2231 -> conflicting ValueError, same instance complete_official_opens()) now records open_mismatch recorded=2220 official=2225 (test_open_mismatch_is_still_reported_after_a_rejected_observation_or_failed_write, which also covers a failed atomic write; fails on the rejected head).",
+    "validation": [
+      {
+        "cmd": "timeout 400 .venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py acceptance/test_persona_member_book_admission.py services/research/tests/test_governed_market_dataset.py services/control-plane/bff/tests/test_trade_journey_quantity_adjustment.py",
+        "result": "407 passed, 2 skipped, 69 subtests passed in 130.37s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed; 11 tests OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ],
+    "runtime_budget": "Unchanged: no new rows, files or source reads; the pending set is pass-local and bounded by the rows compared in that pass."
+  },
+  "review_response_4": {
+    "finding": "P2 AC8 false pass at 38feacbace46ecd3f46ccd978bc8fa7c17608483: the probe judged only fills, which omit observation index 0, and the snapshot exposed no unresolved-observation coverage.",
+    "fix": "_official_open_summary adds official_open.unresolved and official_open.observations; check_book fails unresolved null opens older than latest_official_bar and books without the coverage fields.",
+    "regression": "The reviewer's repro through the real MemberVirtualBooks.snapshot (build 2026-11-26; 2330.TW 2026-11-27 open null without reason, 2026-11-30 open 2225; latest 2026-12-02) now fails with open_not_completed:...:2330.TW:2026-11-27:reason=unresolved_null_open; the same book with the 11-27 open completed (2190.0) or named not_traded passes."
+  },
+  "review_response_5": {
+    "scope": "8192 ordered scope resume",
+    "detail": "Merged origin/dev d73d68a45 (includes #8203). Only build-input-inventory.json non_reader_audit sha256 updated to 363b50d2a8d62e71cc34d027eea76ced318f0c4d3524d12bb85c78ddc968d738 (count 320 unchanged) for the paper_runtime *.member-books.json scope; product source and official-bar predicates unchanged.",
+    "verification": "scripts/test_auto_deploy_dev_pair.py 231 passed; test_member_virtual_book/test_dev_acceptance_stage/test_paper_runtime pass; two paper_fleet_reconciler tests fail identically on origin/dev only for missing optional deps (flask/asyncpg) in the local venv."
+  },
+  "review_response_6": {
+    "rejected_head": "de5864ed27efcbcc7cf7e199c9edcd0973a3fd24",
+    "finding": "P2 AC8 false pass: latest_official_bar was max(reader.trade_dates()), which includes collector-only manifest dates.",
+    "fix": "governed_official_open_source derives latest_official_bar from the newest stored date (bounded lookback of 8) that has a tw-official row for the symbol; each date is read at most once per call, so the read budget is unchanged.",
+    "regression": "test_governed_official_open_watermark_ignores_collector_only_dates: official 2026-11-27 plus collector-only 2026-11-30 gives latest_official_bar=2026-11-27 (probe stays skipped, exit 77); no official rows gives None.",
+    "verification": "test_member_virtual_book, test_paper_runtime, paper_fleet_reconciler, test_dev_acceptance_stage: 371 passed, 2 skipped, 69 subtests."
+  },
+  "reopen_probe_precedence_fix": {
+    "scope_tag": "MEMBER_BOOK_8192_HOSTED_STRUCTURE_FAILURE_MUST_NOT_BE_A_SKIP",
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "base_ref": "3d373cc724e9983e18ed14448a3a3ab0a6fa1a5f",
+    "prior_functional_merge": {
+      "pr": 8192,
+      "approved_head_sha": "3c73aa4053bc6bf5c1a087acc16aadb55f9713e6",
+      "merge_commit_sha": "4c18bfa081c63eff3dcdd2fe195409f6b98d9016",
+      "first_release_root": 46898535632,
+      "first_release_artifact": 15630115024,
+      "first_release_pair": {
+        "frontend_sha": "f7e5191ebad908aa35e37a19c25e74b9bbca54f1",
+        "backend_sha": "9932edbc6d89d8f90e169c0fb1df8c7eafce7807",
+        "bff_build_time": "2026-12-02T14:15:49Z",
+        "probe_reason": "no_member_book_with_an_official_bar_after_bff_build"
+      }
+    },
+    "incident_provenance": {
+      "root_run": 46939789344,
+      "frontend_sha": "4a26edd76fa64e9bee8958394fcb6bc90bc6a7b9",
+      "backend_sha": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
+      "verdict_artifact": "https://github.com/ajoe734/pantheon/actions/runs/46939789344/artifacts/15647705339",
+      "readback_evidence": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/member-book-8192-root47-probe-masking-20261202/readback.json",
+      "readback_sha256": "90060c398be4c06a57c412fc103db6f03fa709a6c156d356ddf20658101d2e1f",
+      "defect": "Official live Dev Root 46939789344 reported official_open_summary_missing for all three trading personas (persona-2448c7053e33ea48da47, persona-6507750312870d03a241, persona-ee7112a829d38b9135ac) while latest_official_bar was null. Because run() evaluated newest is None or newest <= build_day before checking failed, the probe emitted skipped=true, reason=no_member_book_with_an_official_bar_after_bff_build, and exit 77, masking three structural failures as a skip."
+    },
+    "fix": "In acceptance/probes/persona-member-book-official-open: (1) run() now checks `if failed:` before `if newest is None or newest <= build_day:`, emitting skipped=false, passed=false (exit 1) with no skip reason whenever any trading persona failed; (2) member_books() also checks that official_open carries unresolved and observations lists (official_open_coverage_missing) so incomplete summary structures fail even before a post-build bar arrives. Strict Asia/Taipei build-session cutoff (newest > build_day), pending semantics, negative/settlement checks, and post-switch non-rollback execution are preserved.",
+    "scoped_changed_files": [
+      "acceptance/probes/persona-member-book-official-open",
+      "scripts/test_dev_acceptance_stage.py",
+      "docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json"
+    ],
+    "not_changed": "No runtime writer, paper action, BFF/reconciler source, workflow, manual release, storage-manifest, build-input-inventory, or authentication change.",
+    "runtime_budget": "Unchanged: read-only post-switch probe classification fix only; 0 new writers, rows, files, or recurring jobs.",
+    "hosted_acceptance": "Still external_wait (unchanged): new probe classification is not hosted acceptance. AC9 still requires a Dev Root serving #8192 and this probe plus the next genuine tw-official daily bar after deploy, then read-only BFF memberVirtualBooks verification for persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
+    "residual_finding": {
+      "class": "RC2",
+      "owner": "persona-loop coordinator 77b586b6",
+      "detail": "Hosted Root 46939789344 read-side official_open_summary_missing for persona-2448c7053e33ea48da47, persona-6507750312870d03a241, and persona-ee7112a829d38b9135ac belongs to RC2 persona-loop coordinator 77b586b6. Raw provenance preserved here without rewriting product data."
+    },
+    "verification": [
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py",
+        "result": "56 passed, 1 warning in 8.04s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py scripts/test_dev_acceptance_stage.py",
+        "result": "98 passed, 1 warning, 6 subtests passed in 27.93s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py -k test_repository_readers_are_covered_by_build_input_inventory",
+        "result": "1 passed, 248 deselected in 35.31s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; Ran 11 tests in 3.310s OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 -m py_compile acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py && git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ]
+  },
+  "reopen_post_switch_receipt_timing_fix": {
+    "scope_tag": "DEC04_MEMBER_BOOK_NATURAL_OFFICIAL_INGEST_EXPOSES_PROBE_DATE",
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "base_ref": "0dc89ced56efbfa181fadb35c9ac14637001cade",
+    "prior_merges": [
+      {
+        "pr": 8192,
+        "approved_head_sha": "3c73aa4053bc6bf5c1a087acc16aadb55f9713e6",
+        "merge_commit_sha": "4c18bfa081c63eff3dcdd2fe195409f6b98d9016"
+      },
+      {
+        "pr": 8277,
+        "approved_head_sha": "65f1d3484e744bffc71f22ba2b6da0c331e65194",
+        "merge_commit_sha": "ec057cff344905f2e1b3b92a363765a96c54dfa5"
+      }
+    ],
+    "incident_provenance": {
+      "root_run": 47182018543,
+      "frontend_sha": "c3e036c5a1b462a501679b81a518a51c3c15dd82",
+      "backend_sha": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+      "scheduled_run": 47227895999,
+      "official_ingest_run_id": "ingest-31008487183c",
+      "connector_id": "tw-twse-tpex-official-market",
+      "build_time": "2026-12-03T19:30:26+00:00",
+      "build_session_taipei": "2026-12-04",
+      "host_activation": "2026-12-03T21:00:33+00:00",
+      "receipt_finished_at": "2026-12-03T23:35:25Z",
+      "seconds_after_activation": 9292.0,
+      "official_trade_date": "2026-12-03",
+      "normalized_count": 100,
+      "rejected_count": 0,
+      "completed_evidence_path": "/tmp/pantheon-delivery-audit-20261201/root56-official-open-provenance.5CWU6pza/completed-47227895999.RmI02Qc6.json",
+      "completed_evidence_sha256": "684d899824b9594d7fbfab0fd09c2a96f93f6a937289682a932353803299e4f4",
+      "paper_after_evidence_path": "/tmp/pantheon-delivery-audit-20261201/root56-official-open-provenance.5CWU6pza/paper-after-47227895999.xmhZb9Rj.json",
+      "paper_after_evidence_sha256": "2a73a93f541698e6bc0603f096a1c54c67141c23d0c817cdb9ff4aa75e5708a1",
+      "defect": "The probe gated post-deploy arrival on Asia/Taipei session date (newest > build_day). Root 47182018543 was built at 2026-12-03T19:30:26Z (Taipei 2026-12-04 03:30:26) and activated at 2026-12-03T21:00:33Z; scheduled run 47227895999 completed official receipt ingest-31008487183c at 2026-12-03T23:35:25Z (9292s after activation) delivering real 0050, 2317, and 2330 tw-official bars for Taipei 2026-12-03. Because 2026-12-03 <= 2026-12-04, newest > build_day falsely skipped genuinely post-deploy official evidence (and also skipped any same-session bar arriving after build)."
+    },
+    "authoritative_witnesses_reused": {
+      "deploy_cutoff": "max(GET /bff/version build_time, GET {ACCEPTANCE_FE_URL}/deployment.json deployedAt), matching existing post-switch probes (trade-journey-parked-expired, paper-risk-journey).",
+      "official_source_receipt": "GET /bff/management/data-sources/src-tw-twse-tpex-official-market (viewer read role via require_read_role; falls back on HTTP 404 to paginated GET /bff/management/data-sources?page_size=200, and to GET /bff/management/data-sources/{id}/runs?limit=50 when a command snapshot or non-qualifying post-switch observation sits above a run-derived observation). Reads the existing SourceObservedState maintained by source_ingestion.pipeline -> record_run_observed_state (freshness.last_success_at, freshness.source_timestamp, last_run, usage.freshness_input, reasons).",
+      "persona_observation_freshness": "GET /bff/personas/{id} meta.surfaces.member_virtual_books.observed_at (existing persona_pool.py cycle updated_at) and book.official_open.latest_official_bar."
+    },
+    "fix": "In acceptance/probes/persona-member-book-official-open: (1) compute deploy_cutoff = max(build_time, deployment.json deployedAt); (2) read the authoritative tw-twse-tpex-official-market receipt and require freshness.last_success_at > deploy_cutoff, not pending_next_completed_run, tw-official: lineage on v2 run-derived snapshots (usage.freshness_input.source_id), non-empty delivery (row_count/normalized_count > 0 when last_run matches the receipt, rejecting same-run failed/rejected post-processing while allowing a different later failed run), and valid freshness.source_timestamp naming receipt_session; (3) fail closed (exit 1) on unavailable/missing official source surfaces, PR #8400 source_observation_unavailable payloads, missing deployedAt, or missing source_timestamp on a qualifying post-deploy delivery, while keeping structural failures ahead of skip states; (4) once a qualifying post-switch receipt arrives, set target_official_bar = max(newest book watermark, receipt_session), keep any persona whose member_virtual_books.observed_at <= deploy_cutoff or any book behind target_official_bar pending (exit 77), and preserve all per-member open, explicit no-open reason, first-observation unresolved, open_mismatch, paper settlement price comparison, legitimate pre-arrival wait, and read-only non-rollback behavior.",
+    "scoped_changed_files": [
+      "acceptance/probes/persona-member-book-official-open",
+      "scripts/test_dev_acceptance_stage.py",
+      "docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json"
+    ],
+    "not_changed": "No product route, runtime writer, fixture data, policy/gate, provider operation, storage-manifest, build-input-inventory, or broader runtime scope.",
+    "runtime_budget": "Unchanged: read-only post-switch probe timing fix only; 0 new persistent writers, rows, files, or recurring jobs; adds 1 public GET (/deployment.json) and 1 bounded read-only BFF GET (/bff/management/data-sources/src-tw-twse-tpex-official-market, with bounded fallback to /runs?limit=50 or paginated list on 404).",
+    "hosted_acceptance": "Still pending (not declared by this source delivery). AC9 still requires a Dev Root serving this probe plus hosted post-switch read-only verification of persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
+    "residual_findings": [
+      {
+        "class": "RC2 / build-input-inventory",
+        "owner": "DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 / repository reader inventory owners",
+        "detail": "Pre-existing scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory fails on three unrelated files outside this task scope: deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, and services/source_ingestion/survivorship_attestation.py:371. None of those files were modified by this change."
+      },
+      {
+        "class": "RC2",
+        "owner": "paper parked/retired decision chain",
+        "detail": "Root 47182018543 post-ingest readback paper-after-47227895999.xmhZb9Rj.json records three successor fills alongside waiting reason replacement_not_named:rb-23c9d71a91c5420dae77ca14eea9f988; preserved read-only outside this probe scope."
+      }
+    ],
+    "verification": [
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py",
+        "result": "75 passed, 1 warning in 19.34s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py",
+        "result": "42 passed, 6 subtests passed in 12.99s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; Ran 11 tests in 3.590s OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 -m py_compile acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py && git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ]
+  },
+  "reopen_retained_winner_delivery_proof_fix": {
+    "scope_tag": "DEC04_MEMBER_PROBE_RETAINED_WINNER_COUNTEREXAMPLE",
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "rejected_head": "d6bb42e17aa577ccb867a2d253985ac3ea9469e4",
+    "base_ref": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+    "counterexample_provenance": {
+      "replay_readback": "/tmp/pantheon-delivery-audit-20261201/pr8406-receipt-carry-review.27b9eyHe/readback.json",
+      "replay_script": "/tmp/pantheon-delivery-audit-20261201/pr8406-receipt-carry-review.27b9eyHe/verify-carry.py",
+      "source_functions": [
+        "SourceIngestionRuntime._note_run_winner_record",
+        "build_run_derived_observed_state"
+      ],
+      "defect": "An empty completed post-deploy ingest (ingest-empty-post-deploy, normalized_count=0) carries forward the prior pre-deploy TWSE winner record (2026-12-02) via _note_run_winner_record. When a different later failed run (ingest-later-failed) overwrote last_run, d6bb42e17 computed same_run=False, bypassed row_count without reading /runs or matching intake evidence, and returned passed=True (books_checked=1) on a complete old 2026-12-02 member book."
+    },
+    "fix": "In acceptance/probes/persona-member-book-official-open: (1) require positive run-bound delivery (row_count/normalized_count > 0) for every qualifying completed run and never bypass row_count when last_run differs from usage.freshness_input.run_id (or on legacy projections when last_run does not bind to finished_at); (2) when last_run belongs to another run (such as a later failed ingest), first inspect existing /bff/management/data-sources/{id}/runs?limit=50 observations for an earlier directly matching positive run-derived snapshot (delivery_proof=observed_last_run), and if absent verify the exact named run via existing read-only GET /bff/jobs/job-ingest-{ingest_run_id} (JobReadPort -> /api/source-ingest/jobs/{ingest_run_id}, viewer role), requiring both IngestRun and IngestReceipt for tw-twse-tpex-official-market with status=completed, typed_failure=null, finished_at > deploy_cutoff matching last_success_at, normalized_count > 0, valid source_timestamp, and tw-official: lineage (delivery_proof=bff_ingest_job); (3) never read /bff/management/data-sources/{id}/receipts (command receipts, distinct from ingest receipts); (4) keep unrecovered proof pending (HTTP 404 or missing receipt -> qualifies=False, reason=run_delivery_unverified, exit 77) while failing closed on 5xx/unavailable job surface outages (official_source_job_unavailable, exit 1).",
+    "replay_verification": {
+      "before_deploy_receipt": "qualifies=false, reason=before_deploy_cutoff, passed=false, skipped=true, books_checked=0, runs_read=false, job_read=false, command_receipts_read=false",
+      "empty_latest": "qualifies=false, reason=empty_official_delivery, passed=false, skipped=true, books_checked=0, runs_read=true, job_read=false, command_receipts_read=false",
+      "empty_then_later_failed": "qualifies=false, passed=false, skipped=true, books_checked=0, runs_read=true, job_read=true, command_receipts_read=false (reason=empty_official_delivery with real empty IngestRun/IngestReceipt; reason=run_delivery_unverified on 404)",
+      "positive_then_later_failed": "passes (exit 0) when independently proven via preserved /runs observation (delivery_proof=observed_last_run) or real BFF /bff/jobs/job-ingest-{run_id} (delivery_proof=bff_ingest_job, row_count=100); stays pending (exit 77) without independent proof"
+    },
+    "scoped_changed_files": [
+      "acceptance/probes/persona-member-book-official-open",
+      "scripts/test_dev_acceptance_stage.py",
+      "docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json"
+    ],
+    "not_changed": "Existing runtime, BFF/source-ingest routes, writers, gates, book/settlement-price checks, storage-manifest, build-input-inventory, historical #8192/#8277 receipts, and AC9 hosted obligations are unchanged.",
+    "runtime_budget": "Unchanged: read-only post-switch probe only; 0 new persistent writers, rows, files, or recurring jobs; adds at most MAX_JOB_PROOF_READS=5 (normally 0 on steady path, 1 after a later failed run) bounded GET /bff/jobs/job-ingest-{run_id} lookups.",
+    "hosted_acceptance": "Still external_wait (unchanged): AC9 requires a Dev Root serving this probe plus hosted post-switch read-only verification of persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
+    "residual_findings": [
+      {
+        "class": "RC2 / build-input-inventory",
+        "owner": "DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 / repository reader inventory owners",
+        "detail": "Pre-existing unrelated reader inventory gaps at backfill.py:85, dev_acceptance_stage.py:356, and survivorship_attestation.py:371 remain outside this task scope."
+      },
+      {
+        "class": "RC2",
+        "owner": "paper parked/retired decision chain",
+        "detail": "Root 47182018543 post-ingest readback paper-after-47227895999.xmhZb9Rj.json waiting reason replacement_not_named:rb-23c9d71a91c5420dae77ca14eea9f988 remains outside this probe scope."
+      }
+    ],
+    "verification": [
+      {
+        "cmd": "timeout 180 .venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "result": "118 passed, 1 warning, 6 subtests passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; Ran 11 tests OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 -m py_compile acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py && git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ]
+  },
+  "ci_red_classify_docs_only_retry": {
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "prior_approved_head": "fb8e54eecf3dd8f1a4127c86f8c3af621d77194f",
+    "prior_rejected_head": "12725092382131aa3e093db754d22c51e61dcee7",
+    "prior_frozen_base_ref": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+    "base_ref": "2cc66976f4af46a9d3e67d313f7271052e3793f6",
+    "pr": 8406,
+    "ci_return_provenance": {
+      "returned_at": "2026-12-04T01:15:29Z",
+      "workflow_run_id": 47239936743,
+      "job_id": 144728614449,
+      "job_name": "Classify docs-only change",
+      "runner_name": "GitHub Actions 1000614467",
+      "started_at": "2026-12-04T01:01:32Z",
+      "completed_at": "2026-12-04T01:10:08Z",
+      "conclusion": "cancelled",
+      "check_run_annotation": "The job has exceeded the maximum execution time of 5m0s",
+      "live_api_steps_count": 5,
+      "live_api_steps": [
+        "1: Set up job (success, 01:01:33Z-01:01:35Z)",
+        "2: Run actions/checkout@v6 (success, 01:01:35Z-01:01:48Z)",
+        "3: Classify the pull request diff (success, 01:01:48Z-01:01:49Z)",
+        "6: Post Run actions/checkout@v6 (success, 01:01:49Z-01:01:49Z)",
+        "7: Complete job (success, 01:01:49Z-01:01:49Z)"
+      ],
+      "downloaded_job_log_summary": "Classifier printed {\"docs_only\": false, \"reason\": \"acceptance/probes/persona-member-book-official-open: not markdown\"} at 01:01:49.098Z; Complete job evaluated and set output 'docs_only' at 01:01:49.286Z and logged 'Cleaning up orphan processes' at 01:01:49.286Z.",
+      "earlier_snapshot_note": "Rejected head 12725092382131aa3e093db754d22c51e61dcee7 recorded steps_count=0 and attributed the cancellation to a startup stall before step 1 based on an earlier transient empty API snapshot; independent live Actions jobs API and downloaded job logs instead show all five steps succeeded by 01:01:49Z.",
+      "cause": "Verified: check-run 144728614449 completed as cancelled at 2026-12-04T01:10:08Z with annotation 'The job has exceeded the maximum execution time of 5m0s' (timeout-minutes: 5), even though the live Actions jobs API reports all five steps succeeded between 01:01:33Z and 01:01:49Z and the downloaded job log confirms Complete job evaluated and set output 'docs_only' at 01:01:49.286Z. Unconfirmed: the underlying GitHub Actions infrastructure cause between the final log line at 01:01:49.286Z and the cancelled completion at 01:10:08Z is unconfirmed, and a pre-step-1 startup stall is not supported. Commit trailers (01:06:52Z) and Runtime mirror guard (01:09:26Z) succeeded in run 47239936743 prior to the 01:15:29Z return; the subsequent Branch CI Gate run on PR #8406 head 12725092382131aa3e093db754d22c51e61dcee7 completed Classify docs-only change with success in 20s."
+    },
+    "action_taken": "Preserved the Codex-approved probe and test diff (acceptance/probes/persona-member-book-official-open and scripts/test_dev_acceptance_stage.py unchanged), merged current origin/dev (2cc66976f4af46a9d3e67d313f7271052e3793f6), revised the run 47239936743 job 144728614449 cancellation/timeout provenance and residual finding here to distinguish any earlier transient empty API snapshot from the completed five-step and job-log evidence while leaving the underlying infrastructure cause unconfirmed, re-verified local tests and CI guards, and pushed a fresh head on PR #8406 for a clean Branch CI Gate run and fresh exact-head Codex review.",
+    "not_changed": "acceptance/probes/persona-member-book-official-open, scripts/test_dev_acceptance_stage.py, runtime writers, .github/workflows/branch-ci.yml, scripts/git/auto_integrator.py, storage-manifest.json, build-input-inventory.json, and AC9 hosted acceptance obligations are unchanged.",
+    "runtime_budget": "Unchanged: evidence record update only; 0 new writers, rows, files, or recurring jobs.",
+    "hosted_acceptance": "Still external_wait (unchanged): AC9 requires a Dev Root serving this probe plus hosted post-switch read-only verification of persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
+    "residual_findings": [
+      {
+        "class": "CI / auto-integrator",
+        "owner": "CI workflow / auto-integrator owners (outside MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201 scope)",
+        "detail": "In Branch CI Gate (.github/workflows/branch-ci.yml), optional non-required job 'Classify docs-only change' (timeout-minutes: 5; designed so downstream test jobs still run if its output is empty or it fails) finished as cancelled at 01:10:08Z with the 5m0s maximum-execution-time annotation on run 47239936743 job 144728614449 despite all five steps completing successfully by 01:01:49Z and Complete job setting docs_only at 01:01:49.286Z (underlying GitHub Actions infrastructure cause unconfirmed). Because scripts/git/auto_integrator.py treats CANCELLED on non-diagnostic Branch CI Gate jobs as a failing check, that optional classifier cancellation caused the approved task to be reopened as CI-red."
+      }
+    ],
+    "verification": [
+      {
+        "cmd": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py scripts/test_ci_docs_only_change.py",
+        "result": "159 passed, 1 warning, 6 subtests passed in 43.61s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; Ran 11 tests in 3.423s OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/dev/provision_python_distribution.py --check-only && python3 -m json.tool docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json >/dev/null && git diff fb8e54eecf3dd8f1a4127c86f8c3af621d77194f -- acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py",
+        "result": "provision verified; JSON valid; 0 diff lines against approved probe/test bytes",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto && git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status && python3 -m py_compile acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py && git diff --check origin/dev...HEAD",
+        "result": "all clean",
+        "exit_code": 0
+      }
+    ]
+  }
+}

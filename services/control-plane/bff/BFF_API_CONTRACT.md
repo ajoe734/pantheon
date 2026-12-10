@@ -645,7 +645,8 @@ when the backing store is unconfigured or unreachable (§7.2).
 
 | Route | Composes | Response Envelope | Degraded Behavior | Min Role |
 |---|---|---|---|---|
-| `GET /bff/management/data-sources` | source-ingest `/api/source-ingest/registry` | `DataSourcesEnvelope`; `data: { id, items, summary, status, source }`; typed `page_info`; typed `meta.surfaces.data_sources`; no top-level `items` | When source-ingest URL is unconfigured (`source:missing`) or unreachable (`source:unavailable`): empty `data.items`, `meta.status:unavailable`, `data.status:unavailable`, and surface `staleness` — never a bare `[]` | `operator` |
+| `GET /bff/management/data-sources` | source-ingest `/api/source-ingest/registry` (or compact summary when `?view=summary`) | `DataSourcesEnvelope`; `data: { id, items, summary, status, source }`; typed `page_info`; typed `meta.surfaces.data_sources`; no top-level `items` | When source-ingest URL is unconfigured (`source:missing`) or unreachable (`source:unavailable`): empty `data.items`, `meta.status:unavailable`, `data.status:unavailable`, and surface `staleness` — never a bare `[]` | `operator` |
+| `GET /bff/management/data-sources/summary` | source-ingest v2 `/api/source-ingest/management/sources` (+ bounded concurrent `get_source`) or legacy registry; bounded 30 s in-process single-flight cache | Compact `DataSourcesEnvelope`; each item contains only `{ id, name, status, observed_at, freshness, reason }` plus `data.summary` (`total_items`, `returned_items`, `degraded_items`, `excluded_test_items`, `observed_at`, `status`, `source`); excludes connectors whose stored connector metadata marks `is_real: false` or a non-empty `fixture` value (marker-only; no provider-name or ID matching) | Same unavailable/missing envelope as `/bff/management/data-sources`; unavailable reads are never cached; cache invalidated on source write commands | `operator` |
 | `GET /bff/management/permissions` | governance permission read surface (`governance_permissions`) | `ManagementRecordsEnvelope`; `data: { id, items, summary }`; typed `page_info`; typed `meta.surfaces.governance_permissions`; no top-level `items` | When the dataset is missing: empty `data.items`, `meta.status:unavailable`, surface `source:missing`, and `meta.degradation.reason` | `operator` |
 | `GET /bff/management/memory-governance` | memory governance read surface (`memory_governance_rules`) | `ManagementRecordsEnvelope`; `data: { id, items, summary }`; typed `page_info`; typed `meta.surfaces.memory_governance_rules`; no top-level `items` | When the dataset is missing: empty `data.items`, `meta.status:unavailable`, surface `source:missing`, and `meta.degradation.reason` | `operator` |
 | `GET /bff/management/consult-rules` | consult rule read surface (`consult_rules`) | `ManagementRecordsEnvelope`; `data: { id, items, summary }`; typed `page_info`; typed `meta.surfaces.consult_rules`; no top-level `items` | When the dataset is missing: empty `data.items`, `meta.status:unavailable`, surface `source:missing`, and `meta.degradation.reason` | `operator` |
@@ -1063,6 +1064,7 @@ Operator decision 2026-11-25 (RC6): the evidence library lists only references t
   - `"incident_severity"` when the only metric is `"severity1_incident_count"`.
   - `"unclassified"` otherwise.
 - `GET /bff/management/evolution-journal` accepts query parameter `view` with values `all`, `history`, and `auto_proposals` (default `all` when omitted so existing callers are unchanged; invalid values return HTTP 400 `VALIDATION_FAILED`):
+  - Response header `Server-Timing` (W3C) carries one entry per phase with its duration in milliseconds: `owner_lists`, `incident_classes`, `pool_versions`, `surfaces`, `page_projection`, `compose` (e.g. `owner_lists;dur=212.4, incident_classes;dur=0.0, ...`; `compose` is the remaining request time). The body is unchanged. Independent owner reads inside a phase (decision, postmortem, freeze order, rollback and persona lists; dataset surface statuses; strategy pool versions; page mutation-review reads) overlap on one per-request executor of at most 8 threads that copies the request context into every task; a failed or forbidden read keeps its existing `unavailable`/`degraded` surface result.
   - `view=history`: returns `freeze_order` and `rollback` items, `postmortem` items not in status `draft`, every decision row not in state `proposed`, and `proposed` decision rows with `evidence_class == "threshold_signal"`.
   - `view=auto_proposals`: returns the remaining `proposed` decision rows and the `draft` postmortems; `page_info.total` equals `data.auto_proposal_counts.total`.
   - The `view` filter runs before pagination so `page_info`, `next_page_token`, and `data.summary` describe the filtered set.
@@ -1223,6 +1225,43 @@ resumed in place at startup, so the same item reaches a terminal state.
 
 Read-only; no new route. These fields extend the existing `GET /bff/management/portfolio-book/holdings` items and the performance-attribution facts and `summary` from the telemetry runtime summary `positions` rows. A cash share row is unchanged apart from the new fields reading `null` / `1.0`.
 
+### Unavailable positions (BFF-PM12-POSITIONS-UNAVAILABLE-20261203)
+
+`GET /bff/management/portfolio-book/holdings` preserves a coverage placeholder
+when a runtime's telemetry summary reports `positions_status: "unavailable"`.
+Its `source_issues` contains `code: "POSITIONS_UNAVAILABLE"`, `reason` equal to
+`positions_unavailable_reason` before its first colon, and `detail` equal to the
+full original reason. For example, `fill_event_gap: runtime ledger fill_count=12
+but 7 fill event(s) projected` becomes reason `fill_event_gap` without discarding
+the counts in `detail`. Account recovery codes such as
+`paper_account_fill_costs_missing` remain intact. The issue is also carried in
+`meta.incidents[].source_issues`. `MISSING_HOLDING_ROW` applies only to a summary
+with neither a position row nor `positions_status`; absent telemetry continues
+to report `MISSING_TELEMETRY`. An explicitly flat book remains coverage only.
+
+Each item adds nullable `positions_status` and `positions_unavailable_reason`
+(the reason code, without the detail suffix). An unavailable placeholder keeps
+`symbol: ""`, `instrument_id: null`, `quantity: null`, and null prices, values,
+notional and PnL; runtime totals are never substituted for a withheld holding.
+It remains visible in `data.items` and source incidents.
+
+`data.summary.holding_count`, `page_info.total` and `meta.total` count only
+filtered rows identifying an instrument (`symbol` or `instrument_id`), including
+legacy telemetry's top-level symbol. The new
+`data.summary.positions_unavailable_runtime_count` counts distinct runtimes with
+instrument-less placeholders, including missing-row and missing-telemetry
+placeholders. Explicit-flat coverage is excluded from both counts. Summary and
+incident counts cover the full filtered set before pagination. Page tokens
+continue to page over all visible items, including placeholders; consequently
+`items.length` can exceed `page_info.total`, and a zero holding total can still
+have a next page token.
+
+`meta.surfaces.portfolio_book_holdings.status` is `unavailable` when telemetry
+is unreachable (missing/unavailable telemetry source or no summaries), otherwise
+`degraded` if any filtered coverage row, including an explicit-flat runtime,
+has degraded or stale source status, and `ok` otherwise. Quote availability
+continues to use the separate mark fields below.
+
 ### Holdings item fields
 
 | Field | Meaning |
@@ -1345,10 +1384,10 @@ Fail-closed `409` (reason recorded in the publish history, previous envelope kee
 
 ### Meetings execution truth (CONSULT-MEETING-RESEARCH-TRUTH-20261120)
 
-- Consultation `GET /api/consult/meetings` and `/{meeting_id}` attach `execution_state` (`status`, `attempt_count`, `max_attempts`, `last_error`, `updated_at`, matched by workflow `request_id` == `meeting_id` within the caller tenant, one tenant-scoped read per list) and `effective_status`. A triggered/convened round-0 meeting whose workflow is `dead_letter` has `effective_status = "execution_failed"` and is excluded from `status=upcoming` unless `include_failed=true`; `summary.dead_letter_count` reports how many were excluded.
+- Consultation `GET /api/consult/meetings` and `/{meeting_id}` attach `execution_state` (`status`, `attempt_count`, `max_attempts`, `last_error`, `updated_at`, matched by workflow `request_id` == `meeting_id` within the caller tenant, one tenant-scoped read per list) and `effective_status`. An active (triggered/convened/in_round) meeting whose workflow is `dead_letter`, at any round, has `effective_status = "execution_failed"` and is excluded from `status=upcoming` (or `open`) unless `include_failed=true`; `summary.dead_letter_count` counts only the active `execution_failed` meetings actually excluded by the owner within the request's scoped `tenant`, `type`/`meeting_type` (including catalogue aliases), and `persona_id` (chair, convenor, or participant) filters across the full filtered set before pagination (`0` when `include_failed=true`, on closed/history queries, or on all-status queries where the owner hides none; completed/closed meetings retain raw `execution_state` diagnostics and are never counted as excluded, `CONSULT-MTG-DEAD-LETTER-FILTER-COUNT-20261204`).
 - BFF meeting list/detail pass through `execution_state`, `effective_status`, and `summary.dead_letter_count` (list `data.summary.dead_letter_count`; `open_count` excludes `execution_failed`). `MeetingsOwnerClient.list_meetings(include_failed=...)` forwards the flag; the router does not yet expose it as a query parameter.
 - Meeting rows/detail add `topic_summary` = `{kind, subject_persona_id, period, lesson_count, has_note}` parsed from `Pool evolution review for persona-... (YYYY-Www)` (`pool_evolution_review`) and `Optimisation review for persona-...: lessons:N` (`optimisation_review`). A known template followed by free text still parses, with `has_note: true`; an exact template has `has_note: false`. The optimisation lesson number must end at a word boundary. Notes are not copied into the summary. Free-text topics without a known prefix return `null`; `topic` is unchanged. For example, `Optimisation review for persona-2448c7053e33ea48da47: lessons:4 (operator re-run after #8096 re-ask fix; prior mtg-4aa14e1dff8715bf dead-lettered)` returns kind `optimisation_review`, the subject persona id, `period: null`, `lesson_count: 4`, `has_note: true`.
-- Deliberative meeting list rows and detail (including their `data` aliases) add `conclusion: {proposal_count, adopted_action_count, rejected_action_count, has_dissent_memo, convened_by_kind}` (`BFF-MEETING-LIST-CONCLUSION-20261202`). It is `null` when stored `synthesis` is absent, null or not an object. Counts are lengths of the stored synthesis `proposals`, `actions` (adopted actions), and `rejected_actions` lists; a missing or non-list field counts as zero. An empty synthesis object therefore has zero counts. `has_dissent_memo` is true only for a nonblank string `synthesis.dissent_memo_id`. `convened_by_kind` is the stored `convened_by.kind` when it is `persona`, `operator`, `agora_user` or legacy `trader`, otherwise `null`. The fixed five-field object contains no item identities, memo ids, synthesis text or private text; it does not infer counts from outcome or top-level arrays. Both recorded W49 MT-2 rows `mtg-b6daec0bc86b1651` and `mtg-c7bc36c4e4522551` yield zero proposals, zero adopted actions, one rejected action and `has_dissent_memo: true`. This is response shaping from existing owner payloads, with no additional owner request, writer or job. Gate panels retain their separate existing projection.
+- Deliberative meeting list rows and detail (including their `data` aliases) add `conclusion: {proposal_count, adopted_action_count, rejected_action_count, has_dissent_memo, convened_by_kind}` (`BFF-MEETING-LIST-CONCLUSION-20261202`). It is `null` when stored `synthesis` is absent, null or not an object. Counts are lengths of the stored synthesis `proposals`, `actions` (adopted actions), and `rejected_actions` lists; a missing or non-list field counts as zero. An empty synthesis object therefore has zero counts. `has_dissent_memo` is true only for a nonblank string `synthesis.dissent_memo_id`. `convened_by_kind` is the stored `convened_by.kind` when it is `persona`, `operator`, `agora_user` or legacy `trader`, otherwise `null`. The fixed five-field object contains no item identities, memo ids, synthesis text or private text; it does not infer counts from outcome or top-level arrays. Both recorded W49 MT-2 rows `mtg-b6daec0bc86b1651` and `mtg-c7bc36c4e4522551` yield zero proposals, zero adopted actions, one rejected action and `has_dissent_memo: true`. Because consultation `GET /api/consult/meetings` list items omit raw `synthesis`, consultation attaches `conclusion_counts: {proposal_count, adopted_action_count, rejected_action_count, has_dissent_memo}` (or `null` when stored `synthesis` is absent or not an object; counts/booleans only, no item content or private text), and BFF list shaping consumes `conclusion_counts` when `synthesis` is absent while omitting the raw helper key from the shaped list row (`CONSULT-MTG-LIST-CONCLUSION-COUNTS-20261202`). The detail path continues to read stored `synthesis` directly. This is response shaping from existing owner payloads, with no additional owner request, writer or job. Gate panels retain their separate existing projection.
 
 ### Shared Persona OODA owner binding for packet detail and case-file reads (BFF-DECISION-CASE-FILE-OWNER-READ-20261121)
 
@@ -1440,3 +1479,122 @@ failed or retry with a fresh key. A legacy review without a key returns a null
 before retrying. Connection refused before sending remains HTTP 503
 `consultation_owner_unavailable`; an unconfigured owner retains HTTP 503
 `consultation_owner_unconfigured` (or its credential configuration reason).
+
+- Operator convene `evidence_refs` (`POST /bff/management/meetings` and `/bff/meetings`, forwarded to Consultation `POST /api/consult/meetings`, `CONSULT-OPERATOR-MTG-EVIDENCE-REFS-20261202`): accepted forms are an empty list (composes the subject persona's strategy pool, active pool member registry entries, member virtual books, history, lessons, and search excerpts normally), explicit objects with a non-empty `excerpt`/`description`, bare resolvable Registry artifact IDs, and recognised consultation case-file item IDs (`facts:<kind>:<id>`, `similar_history:<kind>:<id>`, `lessons:<kind>:<id>`, `evidence:<kind>:<id>`, `meeting_action:<id>`, `mem-<id>`, `pmem-<id>`, plus cycle trigger refs `harness-patch:<id>` and `attribution-record:<id>`; double-wrapped `facts:registry_entry:<case-file-item-id>` forms are rejected). Recognised case-file item IDs resolve through the subject's normal owner reads instead of triggering Registry `http_404` entries and remain attached as citations (`citations` / `cited_refs`) on their case-file items so the meeting record still lists what the operator cited. Any ref that is neither a resolvable Registry ID nor a recognised case-file item ID is refused at convene time with HTTP **422** and reason `unresolved_evidence_refs:<ref1>,<ref2>,...` naming each such ref; no meeting is stored and the weekly meeting budget is unchanged.
+
+## Paper resume of an operator pause (PAPER-RESUME-OWN-PAUSE-NO-APPROVAL-20261202)
+
+By operator decision 2026-12-02, `ResumePaperRuntime` on a paper runtime whose current binding is `paused` with `metadata.session_admission.reason_code == operator_requested_pause` needs the confirm token and the audit memo only; no governance approval evidence is required. Every other resume keeps the catalog rule (`requires_approval=True`, `409 HUMAN_GATE_PENDING` / `APPROVAL_EVIDENCE_MISSING`): a binding paused for any other reason, an active binding, a non-paper runtime, or a missing binding. `market_input_*` pauses are still refused by runtime-manager with `MARKET_ADMISSION_PAUSE`. Missing confirm token is still `428`; roles operator, approver or admin are still required (`403` otherwise). The exemption lives in `_is_operator_paused_paper_resume` (`command_adapters/preconditions.py`) and reuses the runtime binding read the resume validation already performs.
+
+## Control Room hosted-scale read shapes (BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201)
+
+- **Cockpit embedded `human_inbox` (`GET /bff/management/cockpit` -> `data.human_inbox`)**: embeds `data.summary` (counts by type/severity) and compact per-item objects containing **only** `{id, kind, title, severity, status, created_at, href, evidence_count}`. It never embeds `details`, `evidence_refs`, `reconciliation_ids`, `telemetry_event_ids`, or `reconciliation_summary`. Full item details remain unchanged field by field on `GET /bff/management/human-inbox` and `GET /bff/management/human-inbox/{item_id}` (and `_mgmt_nl_collect_context` continues to call `get_human_inbox` directly rather than `get_management_cockpit`).
+- **Control Room data-sources summary (`GET /bff/management/data-sources/summary` and `GET /bff/management/data-sources?view=summary`)**: returns per source **only** `{id, name, status, observed_at, freshness, reason}` plus `data.summary` (`total_items`, `returned_items`, `degraded_items`, `excluded_test_items`, `observed_at`, `status`, `source`) and `meta.surfaces.data_sources`. Leaves out every connector whose stored connector metadata marks `is_real: false` or carries a non-empty `fixture` value (reads `desired.connector_config.public.connector_metadata` from the existing per-source read on v2 or connector `metadata` on legacy registry with zero extra per-source network reads; never matches on provider name or connector ID), excluding them from `items`, `total_items`, `returned_items`, `degraded_items`, and `page_info` while reporting the count in `data.summary.excluded_test_items` (`BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202`). Backed by a bounded in-process single-flight cache (`_DATA_SOURCES_SUMMARY_CACHE`: 16 entries / 2 MiB cap, 30 s TTL, partitioned by caller/tenant/source-ingest URL, invalidated on write commands, unavailable results never cached). Full `GET /bff/management/data-sources`, `/catalog`, `/{source_instance_id}`, `/{source_instance_id}/runs`, and `/{source_instance_id}/receipts` remain unchanged field by field and continue to list all connectors including marked test connectors.
+
+### Control room opt-in read views (BFF-CONTROL-ROOM-SLIM-VIEWS-20261204)
+
+The default `GET /bff/management/quarterly-ranking`, `/quarterly-ranking/formula`,
+`/cockpit`, and `/portfolio-book` contracts are unchanged. Unknown `view` values
+on quarterly-ranking or cockpit return 422. Existing authentication and tenant
+scope apply to both views. Frontends must check `meta.view` before using a view
+and retain full-read fallback for older served BFF versions.
+
+- `GET /bff/management/quarterly-ranking?view=countdown`: `meta.view` and
+  `data.view` are `countdown`. `data` contains `quarter`, `formula_version`,
+  `eligible_count`, `disqualified_count`, `total_count`, and the entire trading
+  cohort in `items` (only `persona_id`, `quarter`, `eligible`). Counts cover the
+  cohort rather than the default page size. The view derives membership from
+  the canonical persona directory and runtime bindings, uses production quarter
+  eligibility, and reads neither the provisioning ledger nor evidence items.
+  Paging and display filters apply only to the default ranking view.
+- `GET /bff/management/cockpit?view=overview`: `meta.view` and `data.view` are
+  `overview`. It retains `system_health`, `runtime_health`, `today`,
+  `trading_pulse.rankings`, `attention.items`, and their source surfaces.
+  `trading_pulse.runtime_rows` and `.cards`, plus `attention.active_items` and
+  `.stale_items`, are omitted. `human_inbox`, `alerts`, `anomalies` and
+  `operator_home` are never computed and are omitted from `data`;
+  `meta.not_requested_sections` lists them. Their surfaces (including the
+  `management_anomalies` alias) have `status: not_requested`,
+  `source: view_selection`; they are excluded from aggregate health and
+  `incomplete_sections`. This status does not mean unavailable or degraded.
+- `data.portfolio_book_summary` in overview carries `totalNav`, `totalCash`,
+  `grossExposure`, `pnlToday`, `total_pnl`, `currency`, `as_of`,
+  `unavailable_reasons`, and `persona_breakdown` (`persona_id`, `persona_name`,
+  `nav`, `cash`, `gross_exposure`, `pnl`, `pnl_today`). It shares the exact scope,
+  telemetry matching and ledger valuation function with portfolio-book.
+  `meta.surfaces.capital_snapshot` names its state. Failure or deadline expiry
+  yields `unavailable`, null scalars, an empty breakdown, and a reason in
+  `unavailable_reasons.capital_snapshot`; no synthetic zero balances are used.
+
+**Tenant read model for the overview (BFF-COCKPIT-TENANT-READ-MODEL-20261209).**
+`GET /bff/management/cockpit?view=overview` never composes sections on the
+request path. It checks the caller with the existing read role and tenant
+verification, then returns the stored overview for its key: the verified tenant
+id, the caller's exact sorted role set and the view. Callers with the same
+tenant and role set share one copy whatever their credential; another tenant or
+another role set never receives it. The default cockpit (no `view`) is
+unchanged: per-request composition, its existing read deadline, nothing
+remembered.
+
+- *Contents.* Every overview section (`trading_pulse`, `today`, `attention`,
+  `portfolio_book_summary`, `system_health`, `runtime_health`) and
+  `meta.read_model`: `built_at`, `age_seconds`, `status` (`current`,
+  `refreshing` or `building`), `refresh_after_seconds`, `key` and, after a
+  failed refresh, `section_errors`. `meta.snapshot_at` and `data.snapshot_at`
+  equal `meta.read_model.built_at`. Each section surface in `meta.surfaces`
+  carries `built_at`, the time that section's value was computed.
+- *Refresh.* A read that finds the copy older than
+  `PANTHEON_BFF_COCKPIT_READ_MODEL_REFRESH_SECONDS` (default **30**, bounded
+  **10** to **300**) returns it at once with `status: refreshing` and starts one
+  background rebuild with a copy of that caller's credential and tenant
+  context. At most one rebuild runs per key and at most **2** process-wide; a
+  rebuild runs on the existing cockpit section executor. Nobody reading means
+  no rebuild.
+- *Cold start.* With no stored copy the read waits for the first build up to
+  `PANTHEON_BFF_COCKPIT_READ_MODEL_COLD_WAIT_SECONDS` (default **20**, at most
+  **60**). If it has not finished the answer is HTTP 200 with
+  `meta.read_model.status: building` and every section `unavailable` with
+  `reason: read_model_building`; the build continues. No overview answer
+  carries `reason: read_timeout`: the overview has no response deadline.
+- *`system_health.status`* (both cockpit views) is `ok` only when the `runtime`
+  group of `runtime_health.groups` was read with status `ok` and no kill switch
+  is active. It is `degraded` when that group is `degraded`, or is `ok` while a
+  kill switch is active. It is `unavailable` when the group is `unavailable`,
+  carries no status, or was not read (including the `building` answer and a
+  failed health read); the runtime counts are then null unless the unavailable
+  group reported them. In the default view, the `operator_home` `health` card is
+  `unavailable` with summary `System health read unavailable.` when
+  `runtime_health` has no groups.
+- *Section failure.* A rebuild runs the existing section builders under its own
+  build deadline of **30** s (not a response deadline). A section that fails or
+  misses the deadline keeps its previous value and `built_at` and gains
+  `last_refresh_error: {at, reason}` on its surface (reason
+  `build_deadline_exceeded`, `dependency_unavailable`, `section_error`,
+  `capital_read_error` or the section's own reason). A section never built is
+  `unavailable` with its reason. A rebuild whose credential an owner rejects
+  keeps the previous values and records the reason.
+- *Persona reads.* A rebuild reads persona records only for the personas that
+  the tenant's trading runtime bindings reference (and the bindings that open
+  incidents name); it never lists the persona directory.
+- *`last_fill_at`.* Each `trading_pulse.rankings` row and
+  `portfolio_book_summary` carry `last_fill_at` from the ledger performance
+  context (the latest over rows for the summary), apart from `as_of`, which is
+  the valuation time. `as_of` and every other existing field keep their shape.
+- *Removed.* The section last-good store, late completion with its grace
+  deadline and continuation cap, the overview response deadline path,
+  `meta.last_good_sections`, and the variables
+  `PANTHEON_BFF_COCKPIT_SECTION_LAST_GOOD_MAX_AGE_SECONDS` and
+  `PANTHEON_BFF_COCKPIT_LATE_COMPLETION_GRACE_SECONDS`. A remembered section is
+  never labelled with `staleness.served_from: cache` any more; staleness is the
+  section's `built_at`.
+- *Bounds.* In-process memory only; at most **32** keys with
+  least-recently-read eviction; no file, table, queue or timer thread.
+
+These views add no writers, recurring jobs or persistent caches. They reuse
+existing bounded owner snapshots; no additional snapshot keys are retained.
+Hosted performance acceptance belongs to the coordinated round-7 release,
+including its frontend consumer and the other two BFF optimizations.
+
+## Portfolio book flat exposure (BFF-PORTFOLIO-BOOK-FLAT-EXPOSURE-20261208)
+
+`GET /bff/management/portfolio-book` and the `capital_snapshot` section of `GET /bff/management/cockpit` share one ledger helper. Each persona row's `gross_exposure` equals the served `nav` minus the served `cash`, rounded to 6 decimals, so a flat book (nav equals cash) serves exactly `0.0` and never `-1e-06`. No money value served by this helper (`nav`, `cash`, `gross_exposure`, `pnl`, `realized_pnl`, `unrealized_pnl`, `pnl_today`, and the summary `totalNav`, `totalCash`, `grossExposure`, `leverage`, `unrealizedPnl`, `pnlToday`, `total_pnl`) is served as negative zero; a computed `-0.0` is served as `0.0`. When every row is flat the summary `grossExposure` and `leverage` are `0.0`. A real exposure where nav and cash differ is unchanged; unavailable reasons and currency rules are unchanged. Gross exposure is not redefined from position market values.

@@ -1,0 +1,569 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://pantheon/agora/library/v1_1",
+  "title": "AgoraLibraryV1_1",
+  "description": "Harmonized Library projections: exact-prefixed Registry pin (widget_registry.vN + sha256:<hex>) in dependency locks. Library v1 schema retained unchanged. OpenAPI member: openapi/agora_v1_14.openapi.yaml via bundle_index.v1_16.json.",
+  "definitions": {
+    "LibraryAsset": {
+      "type": "object",
+      "required": [
+        "assetId",
+        "assetKind",
+        "visibility",
+        "status",
+        "title",
+        "description",
+        "categories",
+        "tags",
+        "latestReleaseNumber",
+        "sensitivity",
+        "canExport",
+        "originType",
+        "attributionVerified",
+        "publisherUserId",
+        "createdAt",
+        "updatedAt",
+        "etag",
+        "releases"
+      ],
+      "properties": {
+        "assetId": {
+          "type": "string",
+          "pattern": "^liba_[a-z0-9]{12}$"
+        },
+        "assetKind": {
+          "enum": [
+            "widget",
+            "workspace_template"
+          ]
+        },
+        "visibility": {
+          "enum": [
+            "private",
+            "shared",
+            "tenant_published"
+          ]
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "active",
+            "deleted_tombstone"
+          ]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 48
+          },
+          "maxItems": 8
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 48
+          },
+          "maxItems": 16
+        },
+        "latestReleaseId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latestReleaseNumber": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sensitivity": {
+          "enum": [
+            "public_market",
+            "user_private",
+            "broker_sensitive",
+            "restricted"
+          ]
+        },
+        "canExport": {
+          "type": "boolean"
+        },
+        "originType": {
+          "enum": [
+            "authored",
+            "imported",
+            "copied"
+          ]
+        },
+        "originRef": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attributionVerified": {
+          "type": "boolean"
+        },
+        "publisherUserId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "etag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "currentDraftRevisionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "importReport": {
+          "type": "object"
+        },
+        "releases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/LibraryRelease"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "LibraryRelease": {
+      "type": "object",
+      "required": [
+        "releaseId",
+        "assetId",
+        "releaseNumber",
+        "releaseVersion",
+        "compatibilityClass",
+        "publicationState",
+        "visibility",
+        "listingTitle",
+        "contentSha256",
+        "dependencyLock",
+        "publisherUserId",
+        "publishedAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "releaseId": {
+          "type": "string",
+          "pattern": "^librel_[a-z0-9]{12}$"
+        },
+        "assetId": {
+          "type": "string",
+          "pattern": "^liba_[a-z0-9]{12}$"
+        },
+        "releaseNumber": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "releaseVersion": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "compatibilityClass": {
+          "enum": [
+            "patch",
+            "minor",
+            "major"
+          ]
+        },
+        "publicationState": {
+          "enum": [
+            "published",
+            "deprecated",
+            "unlisted",
+            "revoked",
+            "retired_tombstone"
+          ]
+        },
+        "visibility": {
+          "enum": [
+            "shared",
+            "tenant_published"
+          ]
+        },
+        "listingTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "listingSummary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "contentSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "dependencyLock": {
+          "$ref": "#/definitions/LibraryDependencyLockV1"
+        },
+        "replacementReleaseId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deprecationReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revocationReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "publisherUserId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "publishedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": true
+    },
+    "LibraryDependencyLockV1": {
+      "type": "object",
+      "required": [
+        "registry",
+        "content"
+      ],
+      "properties": {
+        "registry": {
+          "type": "object",
+          "required": [
+            "registry_version",
+            "registry_checksum"
+          ],
+          "properties": {
+            "registry_version": {
+              "type": "string",
+              "pattern": "^widget_registry\\.v[1-9][0-9]*$"
+            },
+            "registry_checksum": {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            }
+          }
+        },
+        "content": {
+          "type": "object",
+          "required": [
+            "canonical_schema_id"
+          ],
+          "properties": {
+            "canonical_schema_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "constituent_widgets": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "data_requirements": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "data_source_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "widget_definitions": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "factor_rules": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "LibraryAccessGrant": {
+      "type": "object",
+      "required": [
+        "grantId",
+        "assetId",
+        "principalType",
+        "principalId",
+        "permission"
+      ],
+      "properties": {
+        "grantId": {
+          "type": "string",
+          "pattern": "^libgr_[a-z0-9]{12}$"
+        },
+        "assetId": {
+          "type": "string",
+          "pattern": "^liba_[a-z0-9]{12}$"
+        },
+        "principalType": {
+          "enum": [
+            "user",
+            "role",
+            "group"
+          ]
+        },
+        "principalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "permission": {
+          "enum": [
+            "view",
+            "install",
+            "export"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "LibraryCollectionEntry": {
+      "type": "object",
+      "required": [
+        "entryId",
+        "assetId",
+        "folderName",
+        "personalTags",
+        "followUpdates",
+        "accessStatus",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "entryId": {
+          "type": "string",
+          "pattern": "^libcol_[a-z0-9]{12}$"
+        },
+        "assetId": {
+          "type": "string",
+          "pattern": "^liba_[a-z0-9]{12}$"
+        },
+        "pinnedReleaseId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "folderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "personalTags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 48
+          },
+          "maxItems": 16
+        },
+        "followUpdates": {
+          "type": "boolean"
+        },
+        "accessStatus": {
+          "enum": [
+            "available",
+            "unavailable"
+          ]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updateAvailable": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "LibraryInstallation": {
+      "type": "object",
+      "required": [
+        "installationId",
+        "assetId",
+        "releaseId",
+        "status"
+      ],
+      "properties": {
+        "installationId": {
+          "type": "string",
+          "pattern": "^libins_[a-z0-9]{12}$"
+        },
+        "assetId": {
+          "type": "string",
+          "pattern": "^liba_[a-z0-9]{12}$"
+        },
+        "releaseId": {
+          "type": "string",
+          "pattern": "^librel_[a-z0-9]{12}$"
+        },
+        "status": {
+          "enum": [
+            "active",
+            "upgraded",
+            "rolled_back",
+            "uninstalled",
+            "revoked_blocked",
+            "retired"
+          ]
+        },
+        "updateAvailable": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "LibraryInstallPreview": {
+      "description": "An install/upgrade/rollback/uninstall preview is a canonical TradingRoomWorkspaceProposal (sourceKind=library_install, proposalId libprev_*); there is no second preview store.",
+      "type": "object",
+      "required": [
+        "previewId",
+        "baseWorkspaceEtag",
+        "canActivate"
+      ],
+      "properties": {
+        "previewId": {
+          "type": "string",
+          "pattern": "^libprev_[a-z0-9]{12}$"
+        },
+        "baseWorkspaceEtag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canActivate": {
+          "type": "boolean"
+        },
+        "sourceKind": {
+          "const": "library_install"
+        }
+      },
+      "additionalProperties": true
+    },
+    "LibraryPreviewProposalEnvelope": {
+      "type": "object",
+      "required": [
+        "proposalId",
+        "status",
+        "sourceKind",
+        "workspaceId"
+      ],
+      "properties": {
+        "proposalId": {
+          "type": "string",
+          "pattern": "^libprev_"
+        },
+        "status": {
+          "enum": [
+            "preview",
+            "accepted",
+            "cancelled",
+            "superseded"
+          ]
+        },
+        "sourceKind": {
+          "const": "library_install"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expiresAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "LibraryPermission": {
+      "description": "Explicit revoke authority is the centrally mapped identity permission (identity/scope.py).",
+      "enum": [
+        "agora:security:revoke"
+      ]
+    }
+  },
+  "anyOf": [
+    {
+      "$ref": "#/definitions/LibraryAsset"
+    },
+    {
+      "$ref": "#/definitions/LibraryRelease"
+    },
+    {
+      "$ref": "#/definitions/LibraryAccessGrant"
+    },
+    {
+      "$ref": "#/definitions/LibraryCollectionEntry"
+    },
+    {
+      "$ref": "#/definitions/LibraryInstallation"
+    }
+  ]
+}

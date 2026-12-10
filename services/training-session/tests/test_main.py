@@ -145,3 +145,77 @@ def test_compose_wires_persona_target_templates() -> None:
         "${TRAINING_SESSION_PERSONA_AUTHORITY_TOKEN_FILE:-"
         "/run/pantheon-principals/TRAINING_SESSION_PERSONA_AUTHORITY_TOKEN}"
     )
+
+
+from fastapi.testclient import TestClient  # noqa: E402
+from test_http_service import _load_service_module  # noqa: E402
+
+
+def _test_tenant(module) -> str:
+    client = TestClient(module.app)
+    created = client.post("/api/training/sessions", json={
+        "persona_id": "persona-alpha", "objective": "tenant probe", "actor_id": "operator-1",
+        "created_at": "2026-04-28T18:00:00Z"})
+    assert created.status_code == 201, created.text
+    return created.json()["tenant_id"]
+
+
+def _seed_preview_jobs(module, monkeypatch, jobs):
+    tenant = _test_tenant(module)
+    monkeypatch.setattr(module.store, "list_preview_jobs", lambda: [{"tenant_id": tenant, **j} for j in jobs])
+
+
+def _pj(n: int, **extra):
+    return {"job_id": f"pj-{n:03d}", "session_id": "s-1" if n % 2 else "s-2", "status": "queued",
+            "requested_at": f"2026-12-01T00:{n // 60:02d}:{n % 60:02d}Z", **extra}
+
+
+def test_preview_jobs_paged_newest_first_stable_under_inserts(monkeypatch) -> None:
+    module = _load_service_module()
+    client = TestClient(module.app)
+    jobs = [_pj(n) for n in range(10)]
+    jobs.append(_pj(3, job_id="pj-003b"))  # same requested_at as pj-003: id tie-break
+    _seed_preview_jobs(module, monkeypatch, jobs)
+
+    first = client.get("/api/training/preview-jobs", params={"page_size": 4}).json()
+    ids = [j["job_id"] for j in first["jobs"]]
+    assert ids == ["pj-009", "pj-008", "pj-007", "pj-006"]
+    assert first["page_info"]["total"] == 11
+    token = first["page_info"]["next_page_token"]
+    assert token
+
+    # New (newer) jobs are inserted between page reads.
+    _seed_preview_jobs(module, monkeypatch, jobs + [_pj(50), _pj(51)])
+    seen = list(ids)
+    while token:
+        page = client.get("/api/training/preview-jobs", params={"page_size": 4, "page_token": token}).json()
+        seen.extend(j["job_id"] for j in page["jobs"])
+        token = page["page_info"]["next_page_token"]
+    assert seen == ["pj-009", "pj-008", "pj-007", "pj-006", "pj-005", "pj-004",
+                    "pj-003b", "pj-003", "pj-002", "pj-001", "pj-000"]
+
+
+def test_preview_jobs_paged_filters_apply_before_paging_and_cap(monkeypatch) -> None:
+    module = _load_service_module()
+    client = TestClient(module.app)
+    jobs = [_pj(n, status="completed" if n % 3 == 0 else "queued") for n in range(12)]
+    _seed_preview_jobs(module, monkeypatch, jobs)
+    body = client.get("/api/training/preview-jobs",
+                      params={"page_size": 2, "session_id": "s-1", "status": "queued,failed"}).json()
+    assert body["page_info"]["total"] == 4  # odd n, not multiple of 3: 1,5,7,11
+    assert [j["job_id"] for j in body["jobs"]] == ["pj-011", "pj-007"]
+    assert client.get("/api/training/preview-jobs", params={"page_size": 201}).status_code == 422
+    assert client.get("/api/training/preview-jobs", params={"page_token": "!!"}).status_code == 400
+
+
+def test_preview_jobs_legacy_callers_unchanged(monkeypatch) -> None:
+    module = _load_service_module()
+    client = TestClient(module.app)
+    _seed_preview_jobs(module, monkeypatch, [_pj(n) for n in (5, 1, 3)])
+    legacy = client.get("/api/training/preview-jobs").json()
+    assert [j["job_id"] for j in legacy] == ["pj-001", "pj-003", "pj-005"]  # bare list, oldest first
+    by_session = client.get("/api/training/preview-jobs", params={"session_id": "s-1"}).json()
+    assert isinstance(by_session, list) and len(by_session) == 3
+    claimable = client.get("/api/training/preview-jobs", params={"status": "claimable"}).json()
+    assert [j["job_id"] for j in claimable] == ["pj-001", "pj-003", "pj-005"]
+    assert [j["job_id"] for j in client.get("/api/training/preview-jobs", params={"limit": 2}).json()] == ["pj-001", "pj-003"]

@@ -1,0 +1,49 @@
+{
+  "bundle_version": "1.15",
+  "extends": {
+    "bundle_path": "services/control-plane/specs/agora/bundle_index.v1_14.json",
+    "bundle_version": "1.14",
+    "bundle_index_sha256": "8cf34fc05e08ca183dc1c86c44f59ada10e6983ed339c07802955cb2b0480b50"
+  },
+  "files": {
+    "specs/agora/v3_1/agora_library_v1.schema.json": "aee6d903dd1698494f322ae9ed9811c0120adba740bb1b1e1055587bce0baa68",
+    "specs/agora/v3_1/chart_spec_v2.schema.json": "5ac6f713c2bb23b44d6adb0f0c468d6ee47af2bce49165a1ca7bc3ed60f41816",
+    "specs/agora/v3_1/widget_registry_v2.schema.json": "659ffc92d5ac789c7ad18be9939bef2c917af7bb16dd689a081c3825a3727031",
+    "specs/agora/v3_1/widget_spec_v2_1.schema.json": "75d2b042041f39ab2a17ec80d78318d02c0cdeef13ee796fbed497c1973fb559"
+  },
+  "route_families": {
+    "agora.library.v1": [
+      "DELETE /bff/agora/library/assets/{asset_id}",
+      "DELETE /bff/agora/library/assets/{asset_id}/grants/{grant_id}",
+      "DELETE /bff/agora/library/collections/{entry_id}",
+      "GET /bff/agora/library/assets/{asset_id}",
+      "GET /bff/agora/library/collections",
+      "GET /bff/agora/library/installations",
+      "GET /bff/agora/library/installations/{installation_id}",
+      "GET /bff/agora/library/releases/{release_id}",
+      "GET /bff/agora/library/search",
+      "PATCH /bff/agora/library/assets/{asset_id}",
+      "PATCH /bff/agora/library/collections/{entry_id}",
+      "POST /bff/agora/library/assets",
+      "POST /bff/agora/library/assets/{asset_id}/export",
+      "POST /bff/agora/library/assets/{asset_id}/publish-preview",
+      "POST /bff/agora/library/assets/{asset_id}/releases",
+      "POST /bff/agora/library/collections",
+      "POST /bff/agora/library/import",
+      "POST /bff/agora/library/installations/apply",
+      "POST /bff/agora/library/installations/preview",
+      "POST /bff/agora/library/installations/{installation_id}/rollback-apply",
+      "POST /bff/agora/library/installations/{installation_id}/rollback-preview",
+      "POST /bff/agora/library/installations/{installation_id}/uninstall-apply",
+      "POST /bff/agora/library/installations/{installation_id}/uninstall-preview",
+      "POST /bff/agora/library/installations/{installation_id}/upgrade-apply",
+      "POST /bff/agora/library/installations/{installation_id}/upgrade-preview",
+      "POST /bff/agora/library/releases/{release_id}/deprecate",
+      "POST /bff/agora/library/releases/{release_id}/export",
+      "POST /bff/agora/library/releases/{release_id}/revoke",
+      "POST /bff/agora/library/releases/{release_id}/unlist",
+      "PUT /bff/agora/library/assets/{asset_id}/grants"
+    ]
+  },
+  "note": "AGORA-VIZ-P0-LIBRARY-POSTGRES-MIGRATION-20261208: single v1_15 bundle extending v1_14; unifies the v3_1 Library schema (agora_library_v1) with the v3_1 Registry/chart/widget members in one owner. Prior version bytes remain frozen. The Library schema lives in v3_1 (task brief), not the v16 directory named in SD_FREEZE_LIBRARY_PERSISTENCE \u00a75.2; the reconciliation is recorded in the task evidence."
+}

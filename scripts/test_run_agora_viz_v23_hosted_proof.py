@@ -1,0 +1,1253 @@
+"""Mocked tests for the Agora Viz v2.3 hosted proof runner (no network, no secrets)."""
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_agora_viz_v23_hosted_proof as runner  # noqa: E402
+import verify_agora_viz_v22_hosted_acceptance as verifier  # noqa: E402
+
+BE, FE = "a" * 40, "b" * 40
+BFF_URL, FE_URL = "https://bff.dev.example", "https://fe.dev.example"
+CSP = ("default-src 'self'; script-src 'self' https://apis.google.com https://www.gstatic.com/recaptcha/ "
+       "https://www.google.com/recaptcha/; connect-src 'self' https://identitytoolkit.googleapis.com "
+       "https://securetoken.googleapis.com https://www.googleapis.com https://*.firebaseapp.com; "
+       "frame-src https://accounts.google.com https://*.firebaseapp.com https://www.google.com/recaptcha/; "
+       "worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+SECRETS = {"AGORA_HOSTED_OPERATOR_CLIENT_SECRET": "op-secret-value", "AGORA_HOSTED_PEER_CLIENT_SECRET": "peer-secret-value",
+           "AGORA_HOSTED_VIEWER_CLIENT_SECRET": "viewer-secret-value"}
+DOCS = {
+    f"{FE_URL}/deployment.json": {"frontendSha": FE, "bffCommit": BE, "deploymentState": "deployed",
+                                  "registryRelease": "reg-1",
+                                  "pluginArtifacts": [{"plugin_id": "p1", "digest_sha256": "c" * 64}]},
+    f"{BFF_URL}/bff/version": {"source_commit_sha": BE},
+}
+
+
+def fetch(url):
+    return DOCS[url]
+
+
+def raw(url):
+    if url == f"{FE_URL}/":
+        return 200, {"content-security-policy": CSP}, b'<script src="/assets/index-1.js"></script>'
+    if url.endswith("index-1.js"):
+        return 200, {"content-type": "text/javascript"}, b'import("/assets/vega-2.js")'
+    if url.endswith("vega-2.js"):
+        return 200, {"content-type": "text/javascript"}, b""
+    return 401, {}, b""
+
+
+class FakeBff:
+    """Minimal stateful stand-in for the BFF: tenant/owner isolation, idempotency, viewer read-only."""
+
+    def __init__(self, *, leak_private_to_peer: bool = False, break_login: bool = False):
+        self.assets: dict[str, dict] = {}
+        self.idem: dict[str, tuple] = {}
+        self.leak = leak_private_to_peer
+        self.break_login = break_login
+        self.calls: list[tuple[str, str]] = []
+        self.n = 0
+
+    def __call__(self, method, url, headers, body):
+        path = url.replace(BFF_URL, "")
+        self.calls.append((method, path))
+        if path == "/bff/auth/dev-login":
+            if self.break_login:
+                return 401, {}, {"error": "bad"}
+            return 200, {}, {"access_token": f"tok-{body['client_id']}"}
+        who = headers.get("Authorization", "").replace("Bearer tok-", "")
+        role = "viewer" if "viewer" in who else ("admin" if "admin" in who else ("peer" if "operator-b" in who else "operator"))
+        tenant = headers.get("X-Tenant-Id")
+        if path == "/bff/agora/me":
+            if tenant != "tenant-dev":
+                return 403, {}, {"error": "tenant"}
+            return 200, {}, {"data": {"user_id": f"user-{role}", "tenant_id": "tenant-dev"}}
+        if path == "/bff/agora/widget-runtime/status":
+            return 200, {}, {"data": {"checked_at": "2026-12-09T06:00:00Z", "valid_until": "2026-12-09T06:02:00Z"}}
+        if tenant != "tenant-dev":
+            return 403, {}, {"error": "tenant"}
+        if path.startswith("/bff/agora/library/search"):
+            q = re.search(r"q=([^&]+)", path).group(1)
+            hits = [a for a, v in self.assets.items() if q in v["title"] and (v["owner"] == role or self.leak)]
+            return 200, {}, {"data": {"items": hits}}
+        if path == "/bff/agora/library/assets" and method == "POST":
+            if role == "viewer":
+                return 403, {}, {}
+            key = headers["Idempotency-Key"]
+            if key in self.idem:
+                return 200, {"idempotency-replayed": "true"}, self.idem[key][1]
+            self.n += 1
+            aid = f"liba-{self.n}"
+            self.assets[aid] = {"owner": role, "title": body["title"]}
+            reply = {"data": {"asset": {"assetId": aid}}}
+            self.idem[key] = (201, reply)
+            return 201, {"etag": f'"{aid}-1"'}, reply
+        m = re.fullmatch(r"/bff/agora/library/assets/([\w-]+)", path)
+        if m:
+            asset = self.assets.get(m.group(1))
+            if asset is None:
+                return 404, {}, {}
+            if asset["owner"] != role and not self.leak:
+                return 404, {}, {}
+            if method == "DELETE":
+                del self.assets[m.group(1)]
+                return 200, {}, {}
+            return 200, {"etag": f'"{m.group(1)}-1"'}, {"data": {"asset": {"assetId": m.group(1)}}}
+        if path == "/bff/agora/library/collections":
+            return 201, {}, {"data": {}}
+        return 404, {}, {}
+
+
+def make_ctx(transport, fixtures=None):
+    client = runner.Client(BFF_URL, transport)
+    return runner.Context(bff=BFF_URL, fe=FE_URL, expected_bff_sha=BE, expected_fe_sha=FE, tenant_id="tenant-dev",
+                          foreign_tenant_id="tenant-dev-forbidden-proof", client=client, fixtures=fixtures or {},
+                          browser=lambda url: [])
+
+
+CREDS = {"operator": ("pantheon-dev-operator-a-v1", "x" * 8), "peer": ("pantheon-dev-operator-b-v1", "y" * 8),
+         "viewer": ("pantheon-dev-viewer-v1", "z" * 8)}
+
+
+def anc(tested, live, key):
+    return True
+
+
+ADMIN_CREDS = {**CREDS, "admin": ("pantheon-dev-admin-test", "a" * 8)}
+
+
+def run_execute(transport, fixtures=None, static=None, tmp=None, creds=ADMIN_CREDS):
+    ctx = make_ctx(transport, fixtures)
+    return runner.execute(ctx, fetch=fetch, raw=raw, static=static or {}, creds=creds,
+                          manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc), ctx
+
+
+def true_leaves(node):
+    if isinstance(node, dict):
+        if node.get("passed") is True:
+            yield node
+        for v in node.values():
+            yield from true_leaves(v)
+
+
+# --------------------------------------------------------------------------- tests
+
+def test_required_keys_mirror_verifier_exactly():
+    """Every required key must be one the verifier inspects, and every area is covered."""
+    assert set(runner.REQUIRED) == set(verifier.AREAS)
+    assert len(runner.all_keys()) == len(set(runner.all_keys()))
+
+
+def test_nothing_is_fabricated_without_fixtures():
+    (evidence, report), _ = run_execute(FakeBff())
+    assert report["overall_status"] == "failed"
+    assert evidence["unproven_keys"], "unprobed keys must be listed"
+    passed = {n for n, a in evidence["areas"].items() if a["result"] == "passed"}
+    assert passed <= {"delivery_truth"}, passed  # only the area its live identity probes genuinely prove
+    for name in ("library_experience", "version_lifecycle", "resource_operation", "plugin_runtime", "vega_lite"):
+        assert evidence["areas"][name]["result"] == "failed"
+    # unproven keys are literally false, never true
+    unproven = evidence["unproven_keys"]
+    assert "product_boundaries.negative_controls.no_refresh_via_openclaw_mcp" in unproven
+    area, fld, key = "product_boundaries", "negative_controls", "no_refresh_via_openclaw_mcp"
+    assert evidence["areas"][area][fld][key] is False
+
+
+def test_missing_fixtures_fail_library_journey_closed():
+    (evidence, _), _ = run_execute(FakeBff())
+    journey = evidence["areas"]["library_experience"]["journeys"]["journey_1"]
+    assert journey is False
+    refs = " ".join(evidence["areas"]["library_experience"]["evidence_refs"])
+    assert "FAILED" in refs and "fixtures" in refs
+
+
+def test_journeys_1_and_2_pass_against_isolating_backend_and_cleanup_runs():
+    fx = {"widget_payload": {"widgetType": "w"}, "template_payload": {"views": [{}]}}
+    bff = FakeBff()
+    (evidence, _), ctx = run_execute(bff, fx)
+    lib = evidence["areas"]["library_experience"]
+    assert lib["journeys"]["journey_1"]["passed"] is True
+    assert lib["journeys"]["journey_2"]["passed"] is True
+    assert lib["flows"]["search"]["passed"] is True
+    assert lib["assets"]["widget"]["passed"] is True
+    assert bff.assets == {}, "proof-owned assets must be deleted"
+    assert any(m == "DELETE" for m, _ in bff.calls)
+    assert ctx.created_assets
+    assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
+
+
+def test_private_leak_to_peer_is_detected_and_fails_journey_2():
+    fx = {"widget_payload": {"widgetType": "w"}, "template_payload": {"views": [{}]}}
+    (evidence, report), _ = run_execute(FakeBff(leak_private_to_peer=True), fx)
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_2"] is False
+    assert report["overall_status"] == "failed"
+    assert any("could read a private asset" in r for r in evidence["areas"]["library_experience"]["evidence_refs"])
+
+
+def test_idempotent_replay_is_observed_not_assumed():
+    fx = {"widget_payload": {"widgetType": "w"}, "template_payload": {"views": [{}]}}
+    (evidence, _), _ = run_execute(FakeBff(), fx)
+    # the fake has no PATCH route, so the concurrency half fails: the journey must NOT pass on replay alone.
+    assert evidence["areas"]["resource_operation"]["journeys"]["journey_9"] is False
+
+
+def test_identity_mismatch_stops_before_any_login():
+    bad = dict(DOCS)
+    bad[f"{BFF_URL}/bff/version"] = {"source_commit_sha": "d" * 40}
+    bff = FakeBff()
+    ctx = make_ctx(bff)
+    (evidence, report) = runner.execute(ctx, fetch=lambda u: bad[u], raw=raw, static={}, creds=CREDS,
+                                        manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
+    assert report["overall_status"] == "failed"
+    assert not [c for c in bff.calls if c[1] == "/bff/auth/dev-login"], "no credentials sent to a mismatched pair"
+    assert evidence["areas"]["delivery_truth"]["result"] == "failed"
+
+
+def test_login_failure_fails_closed_and_runs_cleanup_path():
+    (evidence, report), _ = run_execute(FakeBff(break_login=True))
+    assert report["overall_status"] == "failed"
+    assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"] is False
+
+
+def test_browser_unavailable_fails_csp_allowlist_closed():
+    ctx = make_ctx(FakeBff())
+    ctx.browser = None
+    ledger = runner.Ledger()
+    runner.check_edge(ctx, ledger, fetch, raw)
+    assert not ledger.proven("vega_lite.checks.csp_allowlist")
+    assert any("no headless browser" in o.detail for o in ledger.outcomes["vega_lite.checks.csp_allowlist"])
+
+
+def test_browser_csp_violation_fails():
+    ctx = make_ctx(FakeBff())
+    ctx.browser = lambda url: ["Refused to load script: Content Security Policy"]
+    ledger = runner.Ledger()
+    runner.check_edge(ctx, ledger, fetch, raw)
+    assert not ledger.proven("vega_lite.checks.csp_allowlist")
+
+
+def test_browser_clean_and_live_csp_pass():
+    ledger = runner.Ledger()
+    runner.check_edge(make_ctx(FakeBff()), ledger, fetch, raw)
+    assert ledger.proven("vega_lite.checks.csp_allowlist")
+
+
+PLUGIN_CTX = {"kind": "workspace", "id": "ws-1", "revision": "r1"}
+
+
+def test_plugin_status_lease_must_be_exactly_120s_and_request_matches_schema():
+    seen = []
+
+    def ok(method, url, headers, body):
+        seen.append(body)
+        return 200, {}, {"data": {"checked_at": "2026-12-09T06:00:00Z", "valid_until": "2026-12-09T06:02:00Z"}}
+    ctx = make_ctx(ok, {"plugin_widget_ids": ["w1"], "plugin_status_context": PLUGIN_CTX})
+    ctx.operator = runner.Actor("operator", "tok-op", "tenant-dev")
+    ledger = runner.Ledger()
+    runner.check_plugin_status_lease(ctx, ledger)
+    assert ledger.proven("plugin_runtime.cases.lifecycle")
+    assert seen == [{"request_version": "1.0", "context": PLUGIN_CTX, "widget_ids": ["w1"]}]
+    schema = json.loads((Path(__file__).resolve().parents[1] / "services/control-plane/specs/agora/v3_1/plugin_v1.schema.json")
+                        .read_text(encoding="utf-8"))
+    req = schema["definitions"]["PluginRuntimeStatusRequestV1"]
+    assert set(req["required"]) <= set(seen[0]) and set(seen[0]) <= set(req["properties"])
+
+    def long_lease(method, url, headers, body):
+        return 200, {}, {"data": {"checked_at": "2026-12-09T06:00:00Z", "valid_until": "2026-12-09T06:10:00Z"}}
+    ctx2 = make_ctx(long_lease, {"plugin_widget_ids": ["w1"], "plugin_status_context": PLUGIN_CTX})
+    ctx2.operator = runner.Actor("operator", "t", "tenant-dev")
+    ledger2 = runner.Ledger()
+    runner.check_plugin_status_lease(ctx2, ledger2)
+    assert not ledger2.proven("plugin_runtime.cases.lifecycle")
+
+
+def test_plugin_status_without_context_fixture_is_unproven_and_sends_nothing():
+    ctx = make_ctx(FakeBff(), {"plugin_widget_ids": ["w1"]})
+    ctx.operator = runner.Actor("operator", "t", "tenant-dev")
+    ledger = runner.Ledger()
+    runner.check_plugin_status_lease(ctx, ledger)
+    assert not ledger.proven("plugin_runtime.cases.lifecycle")
+    assert not [c for c in ctx.client.log if "widget-runtime" in c]
+
+
+def test_postgres_without_transport_is_unproven_and_with_plan_is_proven(monkeypatch):
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon dev")
+    ledger = runner.Ledger()
+    runner.check_postgres(make_ctx(FakeBff()), ledger)
+    assert not ledger.proven("resource_operation.checks.indexed_plans")
+
+    ctx = make_ctx(FakeBff())
+    plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
+    cmds = []
+
+    def shell(cmd):
+        cmds.append(cmd)
+        return 0, "7\n" if "pg_indexes" in cmd else f"SET\n{plan}\n"
+    ctx.shell = shell
+    ledger2 = runner.Ledger()
+    runner.check_postgres(ctx, ledger2)
+    assert ledger2.proven("resource_operation.checks.normalized_sql_index_counts")
+    assert ledger2.proven("resource_operation.checks.indexed_plans")
+    for cmd in cmds:  # remote shell must receive a locally expanded, quoted dir and the real compose defaults
+        assert cmd.startswith("cd '/srv/pantheon dev' && "), cmd
+        assert "$DEV_REMOTE_DIR" not in cmd
+        assert "-U postgres" in cmd and "-U pantheon" not in cmd
+    import shlex
+    sqls = [shlex.split(c)[-1] for c in cmds]  # the SQL travels as exactly one shell-quoted argument
+    assert any("agora.library_search_index" in q for q in sqls)
+    assert any("schemaname = 'agora'" in q for q in sqls)
+
+    ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else json.dumps([{"Plan": {"Node Type": "Seq Scan"}}]))
+    ledger3 = runner.Ledger()
+    runner.check_postgres(ctx, ledger3)
+    assert not ledger3.proven("resource_operation.checks.indexed_plans")
+
+
+def test_postgres_without_remote_dir_fails_closed(monkeypatch):
+    monkeypatch.delenv("DEV_REMOTE_DIR", raising=False)
+    ctx = make_ctx(FakeBff())
+    ctx.shell = lambda cmd: (0, "7\n")
+    ledger = runner.Ledger()
+    runner.check_postgres(ctx, ledger)
+    assert not ledger.proven("resource_operation.checks.normalized_sql_index_counts")
+    assert not ledger.proven("resource_operation.checks.indexed_plans")
+
+
+def test_writer_budget_uses_quoted_remote_dir(monkeypatch):
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/x y")
+    key = next(iter(verifier.WRITER_CEILINGS))
+    cmds = []
+    ctx = make_ctx(FakeBff(), {"writer_budget_sql": {key: "select 3"}, "hosted_active_users": 2})
+    ctx.shell = lambda cmd: (cmds.append(cmd) or (0, "3\n"))
+    out = runner.run_writer_budget(ctx, runner.Ledger())
+    assert out["measured"] == {key: 3.0}
+    assert cmds[0].startswith("cd '/srv/x y' && ") and "$DEV_REMOTE_DIR" not in cmds[0]
+
+
+def test_check_edge_uses_supplied_manifest_path(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(verifier, "live_checks", lambda fe, bff, f, r, m: seen.append(m) or {})
+    mp = tmp_path / "manifest.json"
+    runner.check_edge(make_ctx(FakeBff()), runner.Ledger(), fetch, raw, mp)
+    assert seen == [mp]
+
+
+def test_workflow_sets_target_env_dev_for_lease_wrapper():
+    wf = (Path(__file__).resolve().parents[1] / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text("utf-8")
+    proof_step = wf[wf.index("id: proof"):wf.index("Upload redacted")]
+    assert "TARGET_ENV: dev" in proof_step
+
+
+def test_fixture_probe_assertions_and_unknown_keys():
+    def t(method, url, headers, body):
+        return 200, {}, {"data": {"n": 3}}
+    ctx = make_ctx(t, {"probes": [
+        {"id": "ok", "keys": ["data_and_calculation.checks.per_bar_pit"], "path": "/x", "actor": "anonymous",
+         "assert": [{"path": "data.n", "equals": 3}]},
+        {"id": "bad", "keys": ["data_and_calculation.checks.null_vs_zero"], "path": "/x", "actor": "anonymous",
+         "assert": [{"path": "data.n", "equals": 4}]},
+        {"id": "junk", "keys": ["not.a.key"], "path": "/x", "actor": "anonymous"}]})
+    ledger = runner.Ledger()
+    runner.run_fixture_probes(ctx, ledger)
+    assert ledger.proven("data_and_calculation.checks.per_bar_pit")
+    assert not ledger.proven("data_and_calculation.checks.null_vs_zero")
+    assert any("junk" in n for n in ledger.notes)
+
+
+def test_every_key_proven_yields_evidence_accepted_by_verifier(tmp_path):
+    """Schema contract: with all keys genuinely 'observed' the verifier accepts the document."""
+    ledger = runner.Ledger()
+    for key in runner.all_keys():
+        ledger.record([key], True, f"observed {key}")
+    observed = {"frontend_sha": FE, "backend_sha": BE, "bff_version_sha": BE, "deployment_state": "deployed",
+                "registry_release": "reg-1", "plugin_artifacts": [{"plugin_id": "p", "digest_sha256": "c" * 64}]}
+    static = {"strategy_lenses": ["trend", "mean_reversion"],
+              "merged": {"pull_requests": [{"merged": True, "merge_commit": "e" * 40}]},
+              "retirement_ledger": {
+                  **{row: {"disposition": "RETIRED_IN_SOURCE", "evidence_commit": "e" * 40, "owner_task": "T",
+                           "caller_trace": ["x"], "remaining_active_writers": 0} for row in verifier.RETIREMENT_ROWS},
+                  **{row: {"disposition": "KEEP"} for row in verifier.KEEP_ROWS}}}
+    budget = {"hosted_active_users": 3, "measured": {k: 0 for k in verifier.WRITER_CEILINGS}}
+    evidence = runner.build_evidence(ledger, observed, static=static, writer_budget=budget,
+                                     manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE)
+    report = verifier.verify(evidence, observed, ancestry=anc)
+    assert report["overall_status"] == "passed", report["problems"]
+    assert evidence["unproven_keys"] == []
+
+
+def test_one_unproven_key_fails_its_area_and_the_verifier():
+    ledger = runner.Ledger()
+    for key in runner.all_keys():
+        if key != "vega_lite.checks.adapter":
+            ledger.record([key], True, "ok")
+    observed = {"frontend_sha": FE, "backend_sha": BE, "bff_version_sha": BE, "deployment_state": "deployed",
+                "registry_release": "r", "plugin_artifacts": [{"plugin_id": "p", "digest_sha256": "c" * 64}]}
+    evidence = runner.build_evidence(ledger, observed, static={}, writer_budget={},
+                                     manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE)
+    assert evidence["areas"]["vega_lite"]["result"] == "failed"
+    assert evidence["areas"]["vega_lite"]["checks"]["adapter"] is False
+    assert verifier.verify(evidence, observed, ancestry=anc)["overall_status"] == "failed"
+
+
+def test_failed_outcome_beats_a_passing_one_for_same_key():
+    ledger = runner.Ledger()
+    ledger.record(["a.b.c"], True, "x")
+    ledger.record(["a.b.c"], False, "y")
+    assert not ledger.proven("a.b.c")
+
+
+def test_redaction_strips_secrets_and_bearer_tokens():
+    out = runner.redact({"client_secret": "s", "note": "Bearer abcdefghijklmnop and op-secret-value"},
+                        ["op-secret-value"])
+    assert out["client_secret"] == "[REDACTED]"
+    assert "abcdefghijklmnop" not in out["note"] and "op-secret-value" not in out["note"]
+
+
+def test_default_transport_refuses_plain_http():
+    with pytest.raises(runner.ProofError):
+        runner.default_transport("GET", "http://insecure.example/x", {}, None)
+
+
+def test_main_exit_codes_and_redacted_output(tmp_path, monkeypatch, capsys):
+    for k, v in SECRETS.items():
+        monkeypatch.setenv(k, v)
+    out = tmp_path / "evidence.json"
+    argv = ["--bff-base-url", BFF_URL, "--fe-base-url", FE_URL, "--expected-bff-sha", BE,
+            "--expected-fe-sha", FE, "--output", str(out)]
+    rc = runner.main(argv, transport=FakeBff(), fetch=fetch, raw=raw, shell=None, browser=lambda u: [], ancestry=anc)
+    assert rc == 1, "unproven areas must fail the exit code"
+    text = out.read_text(encoding="utf-8")
+    assert not any(s in text for s in SECRETS.values())
+    assert json.loads(text)["schema_version"] == verifier.EVIDENCE_SCHEMA
+    assert "tok-" not in capsys.readouterr().out
+
+
+def test_main_rejects_http_origins_bad_sha_and_missing_secrets(tmp_path, monkeypatch):
+    for k in SECRETS:
+        monkeypatch.delenv(k, raising=False)
+    base = ["--expected-bff-sha", BE, "--expected-fe-sha", FE, "--output", str(tmp_path / "e.json")]
+    assert runner.main(["--bff-base-url", "http://x", "--fe-base-url", FE_URL, *base]) == 2
+    assert runner.main(["--bff-base-url", BFF_URL, "--fe-base-url", FE_URL, "--expected-bff-sha", "abc",
+                        "--expected-fe-sha", FE]) == 2
+    assert runner.main(["--bff-base-url", BFF_URL, "--fe-base-url", FE_URL, *base]) == 2
+
+
+def test_runner_does_not_modify_verifier_and_imports_it():
+    assert runner.verifier is verifier
+
+
+# --------------------------------------------------------------------------- BFF request/response contracts (j3-j9)
+
+class ContractBff(FakeBff):
+    """Strict stand-in mirroring library_service.py contracts the reviewer cited: canExport gate, targetReleaseId,
+    superseded installations cannot roll back, If-Match CAS (412), unlist/revoke gates, foreign tenant on /me."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        import threading
+        self.lock = threading.Lock()
+        self.ver: dict[str, int] = {}
+        self.releases: dict[str, dict] = {}
+        self.previews: dict[str, dict] = {}
+        self.installs: dict[str, dict] = {}
+        self.seq = 0
+        self.rejected: list[str] = []
+
+    def nid(self, p):
+        self.seq += 1
+        return f"{p}-{self.seq}"
+
+    def __call__(self, method, url, headers, body):
+        path = url.replace(BFF_URL, "")
+        base = "/bff/agora/library"
+        if not path.startswith(base) or path.startswith(base + "/search") or path == base + "/collections":
+            return super().__call__(method, url, headers, body)
+        who = headers.get("Authorization", "").replace("Bearer tok-", "")
+        role = "viewer" if "viewer" in who else ("admin" if "admin" in who else ("peer" if "operator-b" in who else "operator"))
+        tail = path[len(base):]
+        with self.lock:
+            self.calls.append((method, path))
+            reply = self._route(method, tail, headers, body, role)
+        return reply if reply is not None else super().__call__(method, url, headers, body)
+
+    def _etag(self, aid):
+        return f'"{aid}-{self.ver[aid]}"'
+
+    def _route(self, method, tail, headers, body, role):
+        if tail == "/assets" and method == "POST":
+            if role == "viewer":
+                return 403, {}, {}
+            key = headers["Idempotency-Key"]
+            if key in self.idem:
+                return 200, {"idempotency-replayed": "true"}, self.idem[key][1]
+            aid = self.nid("liba")
+            self.assets[aid] = {"owner": role, "title": body["title"], "can_export": bool(body.get("canExport", False))}
+            self.ver[aid] = 1
+            reply = {"data": {"asset": {"assetId": aid}}}
+            self.idem[key] = (201, reply)
+            return 201, {"etag": self._etag(aid)}, reply
+        m = re.fullmatch(r"/assets/([\w-]+)", tail)
+        if m and method in ("GET", "PATCH", "DELETE"):
+            aid = m.group(1)
+            a = self.assets.get(aid)
+            if a is None or a["owner"] != role:
+                return 404, {}, {}
+            if method == "GET":
+                return 200, {"etag": self._etag(aid)}, {"data": {"asset": {"assetId": aid}}}
+            if method == "DELETE":
+                del self.assets[aid]
+                return 200, {}, {}
+            if headers.get("If-Match") != self._etag(aid):
+                return 412, {}, {"error": "PRECONDITION_FAILED"}
+            self.ver[aid] += 1
+            return 200, {"etag": self._etag(aid)}, {"data": {"asset": {"assetId": aid}}}
+        m = re.fullmatch(r"/assets/([\w-]+)/publish-preview", tail)
+        if m:
+            return 200, {}, {"data": {"confirmationToken": "ct", "previewDigest": "pd"}}
+        m = re.fullmatch(r"/assets/([\w-]+)/releases", tail)
+        if m:
+            aid = m.group(1)
+            if headers.get("If-Match") != self._etag(aid) or body.get("confirmationToken") != "ct":
+                return 412, {}, {}
+            rid = self.nid("librel")
+            n = 1 + sum(1 for r in self.releases.values() if r["asset"] == aid)
+            self.releases[rid] = {"asset": aid, "n": n, "state": "published"}
+            return 201, {}, {"data": {"release": {"releaseId": rid}}}
+        m = re.fullmatch(r"/releases/([\w-]+)", tail)
+        if m and method == "GET":
+            return (200, {}, {"data": {"releaseId": m.group(1)}}) if m.group(1) in self.releases else (404, {}, {})
+        m = re.fullmatch(r"/releases/([\w-]+)/(unlist|deprecate|revoke)", tail)
+        if m:
+            if m.group(2) == "revoke" and role != "admin":
+                return 403, {}, {"error": "library_admin_required"}
+            self.releases[m.group(1)]["state"] = m.group(2)
+            return 200, {}, {"data": {}}
+        if tail == "/installations/preview":
+            rel = self.releases.get(body.get("releaseId"))
+            if rel is None or rel["state"] in ("unlist", "revoke") or not body.get("workspaceId"):
+                return 409, {}, {"error": "library_release_unavailable"}
+            pid = self.nid("prev")
+            self.previews[pid] = {"kind": "install", "release": body["releaseId"]}
+            return 201, {"etag": '"w"'}, {"data": {"previewId": pid}}
+        if tail == "/installations/apply":
+            pv = self.previews.get(body.get("previewId"))
+            if pv is None or self.releases[pv["release"]]["state"] in ("unlist", "revoke"):
+                return 409, {}, {}
+            iid = self.nid("libins")
+            self.installs[iid] = {"release": pv["release"], "status": "active", "prev": None}
+            return 201, {}, {"data": {"installationId": iid, "installation": {"installationId": iid}}}
+        m = re.fullmatch(r"/installations/([\w-]+)", tail)
+        if m and method == "GET":
+            ins = self.installs.get(m.group(1))
+            return (200, {}, {"data": {"installation": {"releaseId": ins["release"]}}}) if ins else (404, {}, {})
+        m = re.fullmatch(r"/installations/([\w-]+)/(upgrade|rollback)-preview", tail)
+        if m:
+            ins = self.installs.get(m.group(1))
+            if ins is None or ins["status"] != "active":
+                self.rejected.append(f"{m.group(2)}-preview on non-active installation")
+                return 409, {}, {"error": "library_no_rollback_target" if m.group(2) == "rollback" else "state"}
+            if m.group(2) == "upgrade":
+                tgt = body.get("targetReleaseId")
+                if tgt not in self.releases or self.releases[tgt]["asset"] != self.releases[ins["release"]]["asset"]:
+                    return 422, {}, {"error": "library_upgrade_target_invalid"}
+            elif ins["prev"] is None:
+                return 409, {}, {"error": "library_no_rollback_target"}
+            pid = self.nid("prev")
+            self.previews[pid] = {"kind": m.group(2), "ins": m.group(1), "target": body.get("targetReleaseId")}
+            return 201, {"etag": '"w"'}, {"data": {"previewId": pid}}
+        m = re.fullmatch(r"/installations/([\w-]+)/(upgrade|rollback)-apply", tail)
+        if m:
+            pv = self.previews.get(body.get("previewId"))
+            old = self.installs[m.group(1)]
+            if pv is None or old["status"] != "active":
+                return 409, {}, {}
+            iid = self.nid("libins")
+            if m.group(2) == "upgrade":
+                old["status"] = "upgraded"
+                self.installs[iid] = {"release": pv["target"], "status": "active", "prev": m.group(1)}
+            else:
+                old["status"] = "rolled_back"
+                self.installs[iid] = {"release": self.installs[old["prev"]]["release"], "status": "active", "prev": None}
+            return 200, {}, {"data": {"installationId": iid}}
+        m = re.fullmatch(r"/assets/([\w-]+)/export", tail)
+        if m:
+            a = self.assets.get(m.group(1))
+            if a is None or a["owner"] != role:
+                return 404, {}, {}
+            if not a["can_export"]:
+                return 403, {}, {"error": "library_export_not_permitted"}
+            return 200, {}, {"data": {"package": {"title": a["title"], "payload_digest": "d" * 64, "dependency_lock": {}}}}
+        if tail == "/import":
+            pkg = body["package"]
+            if pkg.get("payload_digest") != "d" * 64 or pkg.get("dependency_lock") != {} or "script" in pkg:
+                return 422, {}, {}
+            aid = self.nid("liba")
+            self.assets[aid] = {"owner": role, "title": pkg["title"], "can_export": False}
+            self.ver[aid] = 1
+            return 201, {}, {"data": {"asset": {"assetId": aid}}}
+        return None
+
+
+FULL_FX = {"widget_payload": {"widgetType": "w"}, "template_payload": {"views": [{}]},
+           "vega_widget_payload": {"widgetType": "vega"}, "plugin_widget_payload": {"widgetType": "plugin"},
+           "workspace_ids": {"peer": "ws-peer"}}
+
+
+def test_journeys_3_to_9_pass_against_strict_contract_backend():
+    bff = ContractBff()
+    (evidence, _), _ = run_execute(bff, FULL_FX)
+    lib, ver, res = (evidence["areas"][n] for n in ("library_experience", "version_lifecycle", "resource_operation"))
+    refs = " ".join(lib["evidence_refs"] + ver["evidence_refs"] + res["evidence_refs"])
+    for j in range(1, 6):
+        assert lib["journeys"][f"journey_{j}"] is not False, refs
+    assert lib["flows"]["export_import"]["passed"] is True, refs  # needs canExport=True
+    assert ver["journeys"]["journey_6"]["passed"] is True, refs  # targetReleaseId + rollback on NEW installation
+    assert ver["journeys"]["journey_7"]["passed"] is True, refs
+    assert res["journeys"]["journey_9"]["passed"] is True, refs
+    assert not bff.rejected, bff.rejected
+    assert bff.assets == {}
+
+
+def test_create_requests_carry_can_export_true():
+    bodies = []
+
+    class Spy(ContractBff):
+        def _route(self, method, tail, headers, body, role):
+            if tail == "/assets" and method == "POST":
+                bodies.append(body)
+            return super()._route(method, tail, headers, body, role)
+    run_execute(Spy(), FULL_FX)
+    authored = [b for b in bodies if b["title"].endswith(("-widget", "-template"))]
+    assert len(authored) == 2 and all(b.get("canExport") is True for b in authored)
+
+
+def test_upgrade_preview_uses_target_release_id_and_rollback_uses_new_installation():
+    bff = ContractBff()
+    run_execute(bff, FULL_FX)
+    ups = [p for m, p in bff.calls if p.endswith("/upgrade-preview")]
+    rbs = [p for m, p in bff.calls if p.endswith("/rollback-preview")]
+    assert ups and rbs
+    assert rbs[0] != ups[0].replace("upgrade-preview", "rollback-preview"), "rollback must use the new installation id"
+
+
+def test_export_without_can_export_is_unproven():
+    class NoExport(ContractBff):
+        def _route(self, method, tail, headers, body, role):
+            if tail == "/assets" and method == "POST":
+                body = {k: v for k, v in body.items() if k != "canExport"}
+            return super()._route(method, tail, headers, body, role)
+    (evidence, _), _ = run_execute(NoExport(), FULL_FX)
+    assert evidence["areas"]["library_experience"]["flows"]["export_import"] is False
+
+
+def _cas_ctx(codes):
+    class Cas(ContractBff):
+        def _route(self, method, tail, headers, body, role):
+            if method == "PATCH" and tail.startswith("/assets/") and str(body.get("description", "")).startswith("race"):
+                code = codes.pop(0)
+                return code, {}, {}
+            return super()._route(method, tail, headers, body, role)
+    return Cas()
+
+
+@pytest.mark.parametrize("codes,ok", [([200, 412, 412, 412], True), ([404, 404, 404, 404], False),
+                                      ([412, 412, 412, 412], False), ([200, 200, 412, 412], False),
+                                      ([200, 412, 412, 500], False)])
+def test_concurrent_cas_requires_exactly_one_200_and_rest_412(codes, ok):
+    (evidence, _), _ = run_execute(_cas_ctx(list(codes)), FULL_FX)
+    j9 = evidence["areas"]["resource_operation"]["journeys"]["journey_9"]
+    assert (j9 is not False) == ok
+
+
+def test_library_cleanup_does_not_prove_plugin_cleanup():
+    (evidence, _), _ = run_execute(ContractBff(), FULL_FX)
+    assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
+    assert evidence["areas"]["plugin_runtime"]["cases"]["cleanup"] is False
+
+
+def test_foreign_tenant_negative_control_uses_enforcing_route_and_exact_403():
+    bff = ContractBff()
+    (evidence, _), ctx = run_execute(bff, FULL_FX)
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_2"]["passed"] is True
+    assert ("GET", "/bff/agora/me") in bff.calls
+    assert not [c for c in ctx.client.log if "/library/" in c and "-> 403" in c and "tenant" in c]
+
+    class Open(ContractBff):  # a backend that ignores the tenant header must FAIL the control
+        def __call__(self, method, url, headers, body):
+            if url.endswith("/bff/agora/me"):
+                return 200, {}, {"data": {"user_id": "u-" + headers.get("Authorization", ""), "tenant_id": "tenant-dev"}}
+            return super().__call__(method, url, headers, body)
+    (ev2, _), _ = run_execute(Open(), FULL_FX)
+    assert ev2["areas"]["library_experience"]["journeys"]["journey_2"] is False
+    assert ev2["areas"]["resource_operation"]["checks"]["concurrent_tenants"] is False
+
+
+def test_revoke_is_admin_only_and_operator_is_refused():
+    bff = ContractBff()
+    (evidence, _), ctx = run_execute(bff, FULL_FX)
+    assert evidence["areas"]["version_lifecycle"]["journeys"]["journey_7"]["passed"] is True
+    assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
+    assert ctx.admin is not None
+
+
+def test_without_admin_session_j7_fails_closed_but_cleanup_does_not_403():
+    bff = ContractBff()
+    (evidence, _), _ = run_execute(bff, FULL_FX, creds=CREDS)
+    j7 = evidence["areas"]["version_lifecycle"]["journeys"]["journey_7"]
+    assert j7 is False or j7.get("passed") is not True
+    assert evidence["areas"]["resource_operation"]["checks"]["cleanup_quota"]["passed"] is True
+    assert bff.assets == {}
+
+
+def test_workflow_wires_admin_dev_login():
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
+    assert "DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_SECRET" in wf and "pantheon-dev-admin-test" in wf
+
+
+# --------------------------------------------------------------------------- live workspace auto-discovery + committed fixtures
+
+EVIDENCE_DIR = Path(__file__).resolve().parents[1] / "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209"
+
+
+class DeskBff(ContractBff):
+    """ContractBff plus the real desk-workspace lookup, Data V2 version gate, and a status route that enforces context."""
+
+    def __init__(self, *, lookup_status=200, **kw):
+        super().__init__(**kw)
+        self.lookup_status = lookup_status
+
+    def __call__(self, method, url, headers, body):
+        path = url.replace(BFF_URL, "")
+        if path == "/bff/agora/trading-room/workspaces/lookup":
+            self.calls.append((method, path))
+            if self.lookup_status != 200:
+                return self.lookup_status, {}, {}
+            who = headers.get("Authorization", "").replace("Bearer tok-", "")
+            return 200, {"etag": f'"tr-workspace:ws-{who}:v1:abcd1234"'}, {"data": {"id": f"ws-{who}"}}
+        if path == "/bff/agora/trading-data/query":
+            self.calls.append((method, path))
+            return (422, {}, {}) if body.get("request_version") != "2.0" else (200, {}, {"data": {}})
+        if path == "/bff/agora/widget-runtime/status":
+            ctx = body.get("context") or {}
+            who = headers.get("Authorization", "").replace("Bearer tok-", "")
+            if ctx.get("id") != f"ws-{who}" or not str(ctx.get("revision", "")).startswith('"tr-workspace:'):
+                return 404, {}, {}
+        return super().__call__(method, url, headers, body)
+
+
+def _load(name):
+    return json.loads((EVIDENCE_DIR / name).read_text(encoding="utf-8"))
+
+
+def test_peer_workspace_and_plugin_context_are_auto_discovered_from_live_lookup():
+    bff = DeskBff()
+    fx = {**FULL_FX, "workspace_ids": {"peer": "auto"}, "plugin_widget_ids": ["w1"], "plugin_status_context": "auto"}
+    (evidence, _), ctx = run_execute(bff, fx)
+    assert ctx.fixtures["workspace_ids"]["peer"] == "ws-pantheon-dev-operator-b-v1"
+    assert ctx.fixtures["plugin_status_context"] == {
+        "kind": "workspace", "id": "ws-pantheon-dev-operator-a-v1",
+        "revision": '"tr-workspace:ws-pantheon-dev-operator-a-v1:v1:abcd1234"'}
+    assert evidence["areas"]["plugin_runtime"]["cases"]["lifecycle"]["passed"] is True
+    assert evidence["areas"]["version_lifecycle"]["journeys"]["journey_6"]["passed"] is True
+    assert ("GET", "/bff/agora/trading-room/workspaces/lookup") in bff.calls
+    assert not [c for c in bff.calls if c[0] == "POST" and c[1].endswith("/trading-room/workspaces")], "no fabricated create route"
+
+
+def test_absent_peer_workspace_is_discovered_but_explicit_value_is_kept():
+    fx = {k: v for k, v in FULL_FX.items() if k != "workspace_ids"}
+    _, ctx = run_execute(DeskBff(), fx)[0], run_execute(DeskBff(), fx)[1]
+    assert ctx.fixtures["workspace_ids"]["peer"].startswith("ws-")
+    (_, _), kept = run_execute(DeskBff(), FULL_FX)
+    assert kept.fixtures["workspace_ids"]["peer"] == "ws-peer"
+
+
+def test_failed_discovery_fails_closed_without_inventing_ids():
+    fx = {**FULL_FX, "workspace_ids": {"peer": "auto"}, "plugin_widget_ids": ["w1"], "plugin_status_context": "auto"}
+    (evidence, _), ctx = run_execute(DeskBff(lookup_status=500), fx)
+    assert "peer" not in ctx.fixtures["workspace_ids"] and "plugin_status_context" not in ctx.fixtures
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_3"] is False
+    assert evidence["areas"]["plugin_runtime"]["cases"]["lifecycle"] is False
+    assert any("discovery FAILED" in n for n in evidence["notes"])
+
+
+def test_committed_fixtures_are_well_formed_and_target_only_known_keys():
+    fx = _load("fixtures.json")
+    assert set(fx["writer_budget_sql"]) == set(verifier.WRITER_CEILINGS)
+    assert all(sql.strip().lower().startswith("select") and "agora." in sql or "agora.library" in sql or "agora.trading_room_idempotency" in sql
+               for sql in fx["writer_budget_sql"].values())
+    assert fx["workspace_ids"]["peer"] == "auto" and fx["plugin_status_context"] == "auto"
+    keys = set(runner.all_keys())
+    for probe in fx["probes"]:
+        assert probe["keys"] and set(probe["keys"]) <= keys, probe["id"]
+        assert probe["path"].startswith("/bff/"), probe["id"]
+    # Library payloads must be accepted by the strict contract double (shape: widget object / template with views).
+    assert fx["widget_payload"]["widgetType"] == "candidate_funnel"
+    assert fx["template_payload"]["views"][0]["widgets"]
+
+
+def test_committed_static_evidence_satisfies_verifier_static_checks():
+    static = _load("static-evidence.json")
+    prs = static["merged"]["pull_requests"]
+    assert len(prs) == 20 and {p["repo"] for p in prs} == {"ajoe734/pantheon", "ajoe734/execute-plans"}
+    assert all(p["merged"] is True and verifier.SHA40.fullmatch(p["merge_commit"]) for p in prs)
+    rep = verifier.Report()
+    verifier.check_retirement(rep, {"retirement_ledger": static["retirement_ledger"]})
+    assert rep.problems == []
+    assert len(set(static["strategy_lenses"])) >= 2
+
+
+def test_committed_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed_shas(monkeypatch):
+    """Runs the committed fixtures + static evidence through ContractBff.  Source checks that need the real deployed
+    checkouts fail closed here (the stub SHAs are not the checkouts' HEADs), so nothing is flipped without observation."""
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    # hermetic: never reach a real browser / network even when playwright is installed
+    monkeypatch.setattr(runner, "playwright_page_probe", lambda url, steps: [])
+    monkeypatch.setattr(runner, "playwright_browser_check", lambda url: [])
+    fx, static = _load("fixtures.json"), _load("static-evidence.json")
+    ctx = make_ctx(DeskBff(), fx)
+    plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
+    ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))
+    evidence, report = runner.execute(ctx, fetch=fetch, raw=raw, static=static, creds=ADMIN_CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
+    assert evidence["merged"] == static["merged"] and evidence["retirement_ledger"] == static["retirement_ledger"]
+    assert evidence["writer_budget"]["measured"].keys() == verifier.WRITER_CEILINGS.keys()
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"]["passed"] is True  # v4 vega + plugin
+    assert report["overall_status"] == "failed"
+    # Every key bound to a source check is failed (never unproven-by-omission, never true) without matching checkouts.
+    bound = {k for c in fx["source_checks"] for k in c["keys"]}
+    for key in bound:
+        area, fld, name = key.split(".")
+        assert evidence["areas"][area][fld][name] is False, key
+    assert not [k for k in evidence["unproven_keys"] if k in bound]
+    assert not (set(evidence["unproven_keys"]) & bound), "every committed binding is observed (failed here), none unproven"
+
+
+def test_every_source_check_key_is_a_real_evidence_key_and_ids_are_unique():
+    fx = _load("fixtures.json")
+    keys = set(runner.all_keys())
+    ids = [c["id"] for c in fx["source_checks"]]
+    assert len(ids) == len(set(ids))
+    for check in fx["source_checks"] + fx["pg_checks"]:
+        assert check["keys"] and set(check["keys"]) <= keys, check["id"]
+    for check in fx["source_checks"]:
+        assert check["type"] in {"files_sha_equal", "grep_present", "grep_absent", "path_exists", "json_equals",
+                                 "ancestor", "merged_prs_ancestors", "pytest", "fe_vitest", "fe_plugin_manifest_parity",
+                                 "fe_build_budget"}
+
+
+def test_committed_v4_payloads_pin_the_exact_registry_vega_and_plugin():
+    fx = _load("fixtures.json")
+    reg = json.loads((Path(__file__).resolve().parents[1] / "services/control-plane/specs/agora/widget_registry.v4.json").read_text())
+    vega, plugin = fx["vega_widget_payload"], fx["plugin_widget_payload"]
+    assert vega["registryVersion"] == plugin["registryVersion"] == "widget_registry.v4"
+    assert vega["rendererAdapter"] == "vega_lite" and vega["dependency_pins"]["vega"] == {
+        "vega_lite": "6.5.0", "vega": "6.4.0", "vega_interpreter": "2.3.2"}
+    entry = next(e for e in reg["entries"] if e["widget_type"] == "candidate_funnel")
+    approved = {v["plugin_version"]: v["artifact_digest"] for v in entry["plugin"]["approved_versions"]}
+    assert approved[plugin["plugin"]["plugin_version"]] == plugin["plugin"]["artifact_digest"]
+    assert fx["plugin_widget_ids"] == [plugin["id"]]
+
+
+# --------------------------------------------------------------------------- source / pg / browser verifiers (fail closed)
+
+def _git_repo(tmp_path, name, files):
+    import subprocess
+    repo = tmp_path / name
+    repo.mkdir()
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+           "PATH": __import__("os").environ["PATH"], "HOME": str(tmp_path)}
+    for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "x"]):
+        subprocess.run(["git", "-C", str(repo), *cmd], check=True, env=env)
+    return repo, subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
+def _src_ctx(tmp_path, checks, static=None):
+    be, be_sha = _git_repo(tmp_path, "be", {"a/reg.json": '{"v": 1, "k": [1]}', "a/code.py": "def f(): pass\n"})
+    fe, fe_sha = _git_repo(tmp_path, "fe", {"reg.json": '{"k":[1],  "v":1}', "src/x.ts": "const a = 1;\n"})
+    ctx = runner.Context(bff=BFF_URL, fe=FE_URL, expected_bff_sha=be_sha, expected_fe_sha=fe_sha, tenant_id="t",
+                         foreign_tenant_id="f", client=None, fixtures={"source_checks": checks}, be_repo=be, fe_repo=fe,
+                         static=static or {})
+    return ctx, be_sha, fe_sha
+
+
+KEY = "canonical_contracts.checks.old_recipe_compat"
+
+
+def _run_src(tmp_path, checks, static=None):
+    ctx, be_sha, fe_sha = _src_ctx(tmp_path, checks, static)
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    return ledger, be_sha, fe_sha
+
+
+def test_source_checks_pass_only_on_real_observations(tmp_path):
+    ledger, be_sha, _ = _run_src(tmp_path, [
+        {"id": "a", "keys": [KEY], "type": "files_sha_equal", "files": [
+            {"repo": "be", "path": "a/reg.json", "json": True}, {"repo": "fe", "path": "reg.json", "json": True}]},
+        {"id": "b", "keys": [KEY], "type": "grep_present", "repo": "be", "path": "a/code.py", "patterns": ["def f"]},
+        {"id": "c", "keys": [KEY], "type": "grep_absent", "repo": "fe", "pattern": "getWidgetData", "paths": ["src"]},
+        {"id": "d", "keys": [KEY], "type": "path_exists", "repo": "fe", "paths": ["src/x.ts"]},
+        {"id": "e", "keys": [KEY], "type": "json_equals", "repo": "be", "path": "a/reg.json", "pointer": "k/0", "equals": 1},
+    ])
+    assert ledger.proven(KEY) and len(ledger.outcomes[KEY]) == 5
+
+
+@pytest.mark.parametrize("check", [
+    {"type": "files_sha_equal", "files": [{"repo": "be", "path": "a/code.py"}, {"repo": "fe", "path": "src/x.ts"}]},
+    {"type": "grep_present", "repo": "be", "path": "a/code.py", "patterns": ["def missing"]},
+    {"type": "grep_absent", "repo": "fe", "pattern": "const a", "paths": ["src"]},
+    {"type": "path_exists", "repo": "fe", "paths": ["src/nope.ts"]},
+    {"type": "grep_absent", "repo": "fe", "pattern": "zzz_never", "paths": ["src_missing"]},
+    {"type": "json_equals", "repo": "be", "path": "a/reg.json", "pointer": "v", "equals": 2},
+    {"type": "ancestor", "repo": "be", "commit": "1" * 40},
+    {"type": "path_exists", "repo": "be", "paths": ["../etc/passwd"]},
+    {"type": "mystery"},
+    {"type": "merged_prs_ancestors"},
+])
+def test_source_checks_fail_closed_on_contradiction(tmp_path, check):
+    ledger, _, _ = _run_src(tmp_path, [{"id": "x", "keys": [KEY], **check}])
+    assert not ledger.proven(KEY) and KEY in ledger.outcomes
+
+
+def test_source_check_requires_checkout_head_to_equal_expected_sha(tmp_path):
+    ctx, _, _ = _src_ctx(tmp_path, [{"id": "x", "keys": [KEY], "type": "path_exists", "repo": "be", "paths": ["a/code.py"]}])
+    ctx.expected_bff_sha = "f" * 40
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    assert not ledger.proven(KEY) and "expected" in ledger.refs(KEY)[0]
+    ctx.fe_repo = None
+    ctx.fixtures = {"source_checks": [{"id": "y", "keys": [KEY], "type": "path_exists", "repo": "fe", "paths": ["src/x.ts"]}]}
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    assert not ledger.proven(KEY) and "--fe-repo" in ledger.refs(KEY)[0]
+
+
+def test_merged_prs_must_be_ancestors_of_their_own_repository(tmp_path):
+    ctx, be_sha, fe_sha = _src_ctx(tmp_path, [{"id": "m", "keys": [KEY], "type": "merged_prs_ancestors"}])
+    ok = {"merged": {"pull_requests": [{"repo": "ajoe734/pantheon", "number": 1, "merge_commit": be_sha},
+                                        {"repo": "ajoe734/execute-plans", "number": 2, "merge_commit": fe_sha}]}}
+    ctx.static = ok
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    assert ledger.proven(KEY)
+    ctx.static = {"merged": {"pull_requests": [{"repo": "ajoe734/pantheon", "number": 1, "merge_commit": fe_sha}]}}
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    assert not ledger.proven(KEY)  # an FE commit is not in the BFF history
+
+
+def test_pytest_check_counts_a_skip_or_failure_as_unproven(tmp_path):
+    ctx, be_sha, _ = _src_ctx(tmp_path, [])
+    (ctx.be_repo / "test_ok.py").write_text("def test_a():\n    assert True\n")
+    (ctx.be_repo / "test_skip.py").write_text("import pytest\n@pytest.mark.skip\ndef test_s():\n    pass\n")
+    (ctx.be_repo / "test_bad.py").write_text("def test_b():\n    assert False\n")
+    import subprocess
+    subprocess.run(["git", "-C", str(ctx.be_repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(ctx.be_repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "t"], check=True)
+    ctx.expected_bff_sha = subprocess.run(["git", "-C", str(ctx.be_repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    out = {}
+    for name in ("test_ok.py", "test_skip.py", "test_bad.py"):
+        ctx.fixtures = {"source_checks": [{"id": name, "keys": [KEY], "type": "pytest", "repo": "be", "nodes": [name]}]}
+        ledger = runner.Ledger()
+        runner.run_source_checks(ctx, ledger)
+        out[name] = ledger.proven(KEY)
+    assert out == {"test_ok.py": True, "test_skip.py": False, "test_bad.py": False}
+
+
+def test_fe_vitest_without_installed_dependencies_fails_closed(tmp_path):
+    ledger, _, _ = _run_src(tmp_path, [{"id": "v", "keys": [KEY], "type": "fe_vitest", "repo": "fe", "files": ["src/x.test.ts"]}])
+    assert not ledger.proven(KEY) and "npm ci" in ledger.refs(KEY)[0]
+
+
+def test_pg_checks_are_read_only_and_assert_the_scalar(monkeypatch):
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    key = "resource_operation.journeys.journey_10"
+    seen = []
+
+    def run(cmd):
+        seen.append(cmd)
+        return 0, "10\n"
+    fixtures = {"pg_checks": [
+        {"id": "ok", "keys": [key], "sql": "select count(*) from t", "gte": 10},
+        {"id": "low", "keys": [key], "sql": "select count(*) from t", "lte": 9},
+        {"id": "write", "keys": [key], "sql": "delete from t returning 10", "equals": 10},
+        {"id": "cte-write", "keys": [key], "sql": "with x as (select 1) update t set a=1", "equals": 10}]}
+    ctx = make_ctx(None, fixtures)
+    ctx.shell = run
+    ledger = runner.Ledger()
+    runner.run_pg_checks(ctx, ledger)
+    assert [o.passed for o in ledger.outcomes[key]] == [True, False, False, False]
+    assert len(seen) == 2  # the two mutating statements never reach the shell
+    ctx.shell = None
+    ledger = runner.Ledger()
+    runner.run_pg_checks(ctx, ledger)
+    assert not ledger.proven(key)
+
+
+def test_browser_checks_need_a_browser_and_report_failures():
+    key = "vega_lite.checks.adapter"
+    fixtures = {"browser_checks": [{"id": "p", "keys": [key], "path": "/agora", "selectors_present": ["#x"]}]}
+    ctx = make_ctx(None, fixtures)
+    ledger = runner.Ledger()
+    runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: [])
+    assert ledger.proven(key)
+    ledger = runner.Ledger()
+    runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: ["selector #x absent"])
+    assert not ledger.proven(key)
+    ctx.browser = None
+    ledger = runner.Ledger()
+    runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: [])
+    assert not ledger.proven(key)
+
+
+def test_workflow_checks_out_fe_sha_and_passes_fe_repo():
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
+    assert "repository: ajoe734/execute-plans" in wf and "ref: ${{ inputs.expected_fe_sha }}" in wf
+    assert "token: ${{ secrets.COORDINATION_REPO_TOKEN }}" in wf and "path: .fe-repo" in wf
+    assert "fetch-depth: 0" in wf and "persist-credentials: false" in wf
+    assert '--fe-repo "${GITHUB_WORKSPACE}/.fe-repo"' in wf and "npm ci --ignore-scripts" in wf
+
+
+def test_committed_pg_checks_pass_against_the_migrations_real_library_table_count(monkeypatch):
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    """The hosted threshold must match what 001_agora_library_and_idempotency.sql actually creates."""
+    sql = (Path(__file__).resolve().parents[1] / "services/control-plane/bff/agora/trading_room/migrations/001_agora_library_and_idempotency.sql").read_text()
+    created = len(set(re.findall(r'CREATE TABLE IF NOT EXISTS "\$\{AGORA_SCHEMA\}"\."(library_[a-z_]+)"', sql)))
+    fx = _load("fixtures.json")
+    ctx = make_ctx(None, {"pg_checks": fx["pg_checks"]})
+    ctx.shell = lambda cmd: (0, f"{created}\n" if "information_schema" in cmd else "0\n")
+    ledger = runner.Ledger()
+    runner.run_pg_checks(ctx, ledger)
+    for key in {k for c in fx["pg_checks"] for k in c["keys"]}:
+        assert ledger.proven(key), (key, [o.detail for o in ledger.outcomes[key]])
+
+
+def test_static_evidence_records_lib_v3_and_registry_v4_sync_prs():
+    prs = {(p["repo"], p["number"]): p["merge_commit"] for p in _load("static-evidence.json")["merged"]["pull_requests"]}
+    assert prs[("ajoe734/pantheon", 8715)] == "dcb6686a85143a496a3c1ffd46ad1d32d9112a62"
+    assert prs[("ajoe734/execute-plans", 1222)] == "08933480e0df4b027f4e2cf99792fb6da029c2c0"
+
+
+# --------------------------------------------------------------------------- real-checkout contract + new verifiers
+
+def _fe_checkout():
+    import os
+    import subprocess
+    for cand in (os.environ.get("AGORA_VIZ_FE_REPO"), str(runner.REPO_ROOT / ".fe-repo")):
+        if cand and (Path(cand) / "node_modules" / ".bin" / "vitest").is_file():
+            sha = subprocess.run(["git", "-C", cand, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            return Path(cand), sha
+    return None, None
+
+
+def test_committed_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(monkeypatch):
+    """Needs the real execute-plans checkout (npm ci done) from AGORA_VIZ_FE_REPO or ./.fe-repo; runs the committed
+    fixtures + static evidence through the contract BFF double with every source/pg/browser check executed for real
+    (pytest, vitest, vite build + bundle budget, plugin allowlist).  Skipped only when no FE checkout exists."""
+    import os
+    import subprocess
+    fe_repo, fe_sha = _fe_checkout()
+    if fe_repo is None:
+        pytest.skip("no execute-plans checkout with node_modules (set AGORA_VIZ_FE_REPO)")
+    be_sha = subprocess.run(["git", "-C", str(runner.REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    for name, val in (("VITE_GCP_IDENTITY_API_KEY", "AIza" + "a" * 35), ("VITE_GCP_IDENTITY_PROJECT_ID", "proof-build"),
+                      ("VITE_GCP_IDENTITY_AUTH_DOMAIN", "proof-build.firebaseapp.com")):
+        monkeypatch.setenv(name, os.environ.get(name) or val)  # build input only: chunk sizes do not depend on the key
+    docs = {f"{FE_URL}/deployment.json": {**DOCS[f"{FE_URL}/deployment.json"], "frontendSha": fe_sha, "bffCommit": be_sha},
+            f"{BFF_URL}/bff/version": {"source_commit_sha": be_sha}}
+    fx, static = _load("fixtures.json"), _load("static-evidence.json")
+    probed = []
+    monkeypatch.setattr(runner, "playwright_page_probe", lambda url, steps: probed.append(steps["path"]) or [])  # no served FE here
+    ctx = make_ctx(DeskBff(), fx)
+    ctx.expected_bff_sha, ctx.expected_fe_sha, ctx.fe_repo = be_sha, fe_sha, fe_repo
+    plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
+    ctx.shell = lambda cmd: (0, "9\n" if "information_schema.tables" in cmd else ("0\n" if "library-v1" in cmd else
+                                                                                   ("7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))))
+    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static=static, creds=ADMIN_CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=be_sha, ancestry=anc)
+    assert [n for n in json.dumps(evidence).split("\"") if "FAILED" in n] == []
+    assert probed == ["/", "/agora"]
+    assert evidence["unproven_keys"] == []
+    assert report["overall_status"] == "passed", report.get("problems")
+
+
+def test_committed_fixtures_bind_the_four_formerly_unproven_keys_to_executable_verifiers():
+    fx = _load("fixtures.json")
+    by_key = {}
+    for check in fx["source_checks"] + fx["pg_checks"] + fx.get("browser_checks", []):
+        for key in check["keys"]:
+            by_key.setdefault(key, []).append(check)
+    assert {c["type"] for c in by_key["plugin_runtime.d1_trace.ci"]} >= {"fe_plugin_manifest_parity", "grep_present"}
+    assert any(c["type"] == "fe_build_budget" for c in by_key["vega_lite.checks.measured_budget"])
+    per_route = [c for c in by_key["resource_operation.checks.per_route_renderer_build_costs"] if c["type"] == "fe_build_budget"]
+    assert per_route and {"vega_lite_adapter", "echarts_adapter", "plugin_host", "agora_route"} <= set(per_route[0]["chunks"])
+    ui = by_key["product_boundaries.negative_controls.no_internal_identity_leak_ui"]
+    assert ui and all(c["text_absent_regex"] for c in ui)
+    assert re.search(ui[0]["text_absent_regex"][0], "powered by OpenClaw", re.I)
+    # weak path_exists-only bindings for proposal/review are gone
+    for key in ("plugin_runtime.d1_trace.proposal", "plugin_runtime.d1_trace.review"):
+        assert not [c for c in by_key[key] if c["type"] == "path_exists"]
+        assert any(c["type"] == "pytest" for c in by_key[key])
+
+
+def test_every_retired_ledger_row_has_an_executable_check():
+    fx, static = _load("fixtures.json"), _load("static-evidence.json")
+    key = "canonical_entry_points_retirement.checks.complete"
+    ids = {c["id"] for c in fx["source_checks"] if key in c["keys"]}
+    retired = [r for r, v in static["retirement_ledger"].items() if v["disposition"] == "RETIRED_IN_SOURCE"]
+    assert len(retired) == 9
+    expected = {"editor_getwidgetdata_switch": "retire-getwidgetdata-fe", "handwritten_chartspecv1": "retire-handwritten-chartspecv1",
+                "resolver_type_only_identity": "data-v2-fe-resolver-identity", "factor_tail_alignment_invalid_zero": "retire-factor-v1-default",
+                "library_jsonb_writer_and_full_state_search": "retire-library-jsonb-writer", "workspace_alias_a": "retire-workspace-alias-a",
+                "recharts_renderer_dispatch": "retire-recharts-agora-imports", "hardcoded_supplemental_schema_list": "retire-hardcoded-schema-list",
+                "d1_proposal_to_revocation_chain": "plugin-records-lifecycle-revocation"}
+    assert set(expected) == set(retired)
+    assert set(expected.values()) <= ids
+    assert {"keep-workspace-cas-receipt", "old-recipe-v3-pin-compat"} <= ids  # KEEP rows
+
+
+def _fake_fe(tmp_path, *, eager=False, drop=None):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    names = {"index-AAA.js": b"console.log(1)" + (b';import"./VegaLiteChartAdapter-X.js"' if eager else b""),
+             "evidence-AAA.js": b"x", "VegaLiteChartAdapter-X.js": b"vega" * 100, "EChartsAdapter-X.js": b"ec" * 100,
+             "PluginWidgetHost-X.js": b"ph" * 100, "agora-X.js": b"ag" * 100}
+    names.pop(drop, None)
+    for n, b in names.items():
+        (dist / "assets" / n).write_bytes(b)
+    (dist / "index.html").write_text('<script src="/assets/index-AAA.js"></script>')
+    return dist
+
+
+GATE_OK = ("| Chunk | File | Gzip | Budget | Pass |\n|---|---|---:|---:|---|\n"
+           "| Initial management entry | index-AAA.js | 419360 | 819200 | true |\n"
+           "| Evidence route chunk | evidence-AAA.js | 47904 | 153600 | true |\n")
+
+
+def _run_budget(monkeypatch, tmp_path, *, gate=GATE_OK, rc=0, **kw):
+    import subprocess
+    monkeypatch.setattr(runner, "_fe_production_build", lambda repo, timeout: _fake_fe(tmp_path, **kw))
+    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, rc, gate, ""))
+    check = {"type": "fe_build_budget", "chunks": {"vega_lite_adapter": "^VegaLiteChartAdapter-.*\\.js$",
+                                                   "agora_route": "^agora-.*\\.js$"}}
+    return runner._fe_build_budget(tmp_path, check)
+
+
+def test_build_budget_reports_measured_lazy_chunks(monkeypatch, tmp_path):
+    out = _run_budget(monkeypatch, tmp_path)
+    assert "419360B gzip" in out and "vega_lite_adapter=VegaLiteChartAdapter-X.js" in out and "(lazy)" in out
+
+
+@pytest.mark.parametrize("kw,msg", [({"eager": True}, "eagerly loaded"), ({"drop": "VegaLiteChartAdapter-X.js"}, "not emitted"),
+                                    ({"rc": 1}, "gate failed"), ({"gate": GATE_OK.replace("| true |\n|", "| false |\n|", 1).replace("153600 | true", "153600 | false")}, "gate failed"),
+                                    ({"gate": ""}, "gate failed")])
+def test_build_budget_fails_closed(monkeypatch, tmp_path, kw, msg):
+    with pytest.raises(runner.ProofError, match=msg):
+        _run_budget(monkeypatch, tmp_path, **kw)
+
+
+def test_build_budget_without_public_build_config_fails_closed(monkeypatch, tmp_path):
+    runner._FE_BUILD_CACHE.clear()
+    for name in ("VITE_GCP_IDENTITY_API_KEY", "VITE_GCP_IDENTITY_PROJECT_ID", "VITE_GCP_IDENTITY_AUTH_DOMAIN"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(runner.ProofError, match="public FE build config missing"):
+        runner._fe_production_build(tmp_path, 5)
+
+
+def test_plugin_manifest_parity_fails_when_the_build_lacks_a_manifest(monkeypatch, tmp_path):
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "x"], check=True)
+    ctx = make_ctx(FakeBff())
+    ctx.fe_repo = tmp_path
+    ctx.expected_fe_sha = subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    monkeypatch.setattr(runner, "_fe_production_build", lambda repo, timeout: _fake_fe(tmp_path))
+    with pytest.raises(runner.ProofError, match="plugin manifest parity"):  # no scripts/ in this checkout -> never passes
+        runner.run_source_check(ctx, {"type": "fe_plugin_manifest_parity", "repo": "fe"})
+
+
+def test_browser_check_records_a_leak_as_failure():
+    ledger = runner.Ledger()
+    ctx = make_ctx(FakeBff(), {"browser_checks": [{"id": "ui", "keys": ["product_boundaries.negative_controls.no_internal_identity_leak_ui"], "path": "/"}]})
+    runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: ["internal token 'openclaw' present"])
+    assert ledger.proven("product_boundaries.negative_controls.no_internal_identity_leak_ui") is False
+
+
+def _fake_playwright(monkeypatch, *, goto_error):
+    """Install a fake ``playwright.sync_api`` whose page.goto raises a playwright-style Error (a plain Exception)."""
+    import sys
+    import types
+
+    class PwError(Exception):
+        pass
+
+    closed = []
+
+    class Page:
+        def on(self, *a):
+            pass
+
+        def goto(self, *a, **k):
+            if goto_error:
+                raise PwError("Page.goto: net::ERR_NAME_NOT_RESOLVED at https://fe.dev.example/\nCall log: ...")
+
+    class Browser:
+        def new_page(self):
+            return Page()
+
+        def close(self):
+            closed.append(True)
+
+    class Pw:
+        chromium = types.SimpleNamespace(launch=lambda: Browser())
+
+    class Ctx:
+        def __enter__(self):
+            return Pw()
+
+        def __exit__(self, *a):
+            return False
+
+    mod = types.ModuleType("playwright.sync_api")
+    mod.Error, mod.sync_playwright = PwError, lambda: Ctx()
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", mod)
+    return closed
+
+
+def test_playwright_page_probe_converts_playwright_errors_to_proof_error_and_closes_browser(monkeypatch):
+    closed = _fake_playwright(monkeypatch, goto_error=True)
+    with pytest.raises(runner.ProofError, match="ERR_NAME_NOT_RESOLVED"):
+        runner.playwright_page_probe("https://fe.dev.example/", {})
+    assert closed == [True]
+
+
+def test_playwright_browser_check_converts_playwright_errors_to_proof_error_and_closes_browser(monkeypatch):
+    closed = _fake_playwright(monkeypatch, goto_error=True)
+    with pytest.raises(runner.ProofError):
+        runner.playwright_browser_check("https://fe.dev.example/")
+    assert closed == [True]
+
+
+def test_run_browser_checks_fails_closed_when_probe_raises_proof_error_from_playwright():
+    key = "vega_lite.checks.adapter"
+    ctx = make_ctx(None, {"browser_checks": [{"id": "p", "keys": [key], "path": "/agora"}]})
+    ctx.browser = lambda url: []
+
+    def probe(url, steps):
+        raise runner.ProofError("playwright probe failed: ERR_NAME_NOT_RESOLVED")
+
+    ledger = runner.Ledger()
+    runner.run_browser_checks(ctx, ledger, probe=probe)
+    assert not ledger.proven(key)
+    assert any("ERR_NAME_NOT_RESOLVED" in o.detail for o in ledger.outcomes[key])

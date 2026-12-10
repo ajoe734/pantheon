@@ -1399,3 +1399,155 @@ def test_cycle_case_file_search_carries_decision_type_and_owned_packet_id(tmp_pa
     # Query and private-scope inputs are unchanged by attribution.
     assert searched[0]["retrieval_mode"] == "hybrid" and searched[0]["persona_id"] == "p1"
     assert searched[0]["request_id"] == f"case-file-{owned_packet_id}"
+
+
+TW_REQUIRED = [{"dataset": "tw-margin-balance", "market": "TW", "cadence": "daily", "source_class": "official",
+                "connector_candidates": ["twse"], "policy_gates": ["licence"]}]
+
+
+class TwPorts(PublishPorts):
+    """Real HttpPoolCyclePorts.missing_datasets over a fake registry entry."""
+    def __init__(self, required, **kw):
+        super().__init__(pins(("a", 1.0, False, "active"), version=2), **kw)
+        from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+        self.real = HttpPoolCyclePorts.__new__(HttpPoolCyclePorts)
+        self.real._entries = {("t1", "a"): {"metadata": {"data_sources": [{"dataset": "x"}, "y"]}}}
+        self.required = required
+
+    def missing_datasets(self, persona, pool):
+        out = self.real.missing_datasets({**persona, "tenant_id": "t1", "required_data_sources": self.required}, pool)
+        self.last_missing_reasons = self.real.last_missing_reasons
+        return out
+
+
+def test_tw_dict_required_sources_with_removed_only_member_opens_demand_and_publishes():
+    ports = TwPorts(TW_REQUIRED + [{"market": "TW"}, "str-ds"], families={"a": "trend"},
+                    pool_now=pool(member("a", "removed"), version=4))
+    result = PoolAutonomyCycle(ports, now=lambda: "2026-12-07T00:00:00Z").run(PERSONA, observe(pool(member("a")), LOW), "pk9")
+    assert result["status"] == "completed" and result["decide"]["kind"] == "open_demand"
+    assert ports.opened[0]["missing_datasets"] == ["str-ds", "tw-margin-balance"]
+    assert result["act"]["receipts"][0]["reasons"] == ["dataset_id_missing:item_1"]
+    assert any(e["outcome"] == "removed" and e["family"] == "trend" and e["artifact_ref"] == "a" for e in ports.memory)
+    # The empty version changes live membership: the consultation gate ran and publish was attempted.
+    assert ports.consults == [4] and ports.published == [4]
+    assert result["act"]["publication"]["status"] == "published"
+
+
+def test_live_member_data_sources_are_normalised_in_missing_datasets():
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+    real = HttpPoolCyclePorts.__new__(HttpPoolCyclePorts)
+    real._entries = {("t1", "a"): {"metadata": {"data_sources": [{"dataset": "tw-margin-balance"}, "y", {"market": "TW"}]}}}
+    persona = {**PERSONA, "tenant_id": "t1", "required_data_sources": TW_REQUIRED + ["y", "z"]}
+    assert real.missing_datasets(persona, pool(member("a"))) == ["z"]
+    assert real.last_missing_reasons == ["dataset_id_missing:item_2"]
+
+
+@pytest.mark.parametrize("family", ["trend", {"id": "trend", "kind": "mapping"}])
+def test_string_and_non_string_family_never_raise_in_learn(family):
+    ports = Ports(families={"a": family}, pool_now=pool(member("a", "removed"), version=4))
+    result = PoolAutonomyCycle(ports, now=lambda: "2026-12-07T00:00:00Z").run(PERSONA, observe(pool(member("a")), LOW), "pk9")
+    assert result["status"] == "completed" and result["learn"]["tried_families"] == [str(family)]
+
+
+def test_failure_records_step_reached_in_result_and_audit_ref():
+    class Boom(Ports):
+        def open_demand(self, persona, body): raise TypeError("nope")
+    result = PoolAutonomyCycle(Boom(), now=lambda: "2026-12-07T00:00:00Z").run(PERSONA, observe(pool(), LOW), "pk9")
+    assert result["status"] == "failed" and result["step"] == "act" and result["reason"].startswith("act: TypeError: nope")
+    packet = {"packet_id": "pk9", "audit_refs": []}
+    apply_to_packet(packet, result)
+    assert packet["audit_refs"] == ["pool-autonomy:failed:act: TypeError: nope"]
+
+
+# --- escalated trial admission -> operator decision the next cycle reads back (shares the publication gate) -------
+
+def _trial_world(monkeypatch, *, members_now=None):
+    from types import SimpleNamespace
+    from services.persona import consult_triggers as ct
+    from services.persona.pool_autonomy_cycle import HttpPoolCyclePorts
+
+    live = pool(member("a"), version=3)
+    world = SimpleNamespace(governance=GovernanceDouble(), decided=[], pool=live)
+    cand = {"artifact_ref": "cand", "checksum": "ck", "family": "momo"}
+    requirement = ct.trial_admission_requirement("t1", "p1", "cand", "ck", 3)
+    request = {"request_id": "consult-" + requirement.decision_id, "status": "published", "from_persona_id": "p1",
+               "metadata": {"panel": requirement.to_panel_metadata()}}
+
+    class Consultation:
+        def list_requests(self, **kw): return [request]
+        def list_memos(self, **kw): return [{"memo_id": "memo-9"}]
+
+    monkeypatch.setattr(ct, "verify_published_memo", lambda *a, **k: ct.MemoCheck(False, "risk_persona_requires_operator"))
+
+    def transport(method, service, path, tenant, body=None):
+        assert tenant == "t1" and service == "evolution"
+        if method == "POST" and path == "/api/evolution/proposals":
+            return world.governance.post(body)
+        if method == "GET" and path.startswith("/api/evolution/proposals/"):
+            return world.governance.get(path.rsplit("/", 1)[1])
+        raise AssertionError((method, path))
+
+    ports = HttpPoolCyclePorts(transport, pool_store=SimpleNamespace(version=lambda pid, t, n: live),
+                               consultation_factory=lambda t, a=None: Consultation(), env={})
+    ports.admission_dataset = lambda persona, c: {"records": []}
+    ports.candidate_book = lambda persona, c, d: {"checksum": c["checksum"], "since_inception": True}
+    ports.decide_pool = lambda persona, body: world.decided.append(body) or {
+        "pool_version": 4, "decision": {"status": "applied", "reasons": []}, "members": [member("a"), member("cand", "trial")]}
+    ports.candidates = lambda persona, p: [cand]
+    ports.missing_datasets = lambda persona, p: ["d"]
+    ports.recall_tried_families = lambda persona: set()
+    ports.write_memory = lambda persona, entry: None
+    ports.family = lambda persona, ref: "momo"
+    ports.current_pool = lambda persona: live
+    ports.reconcile_demands = lambda persona, members: []
+    world.ports, world.consult_decision_id = ports, requirement.decision_id
+    def run(packet):
+        cycle = PoolAutonomyCycle(ports, now=lambda: "2026-12-10T00:00:00Z")
+        cycle._discover, cycle._publish = (lambda *a: []), (lambda *a: {"status": "unchanged"})
+        out = cycle.run(PERSONA, observe(live), packet)
+        assert out.get("act"), {k: out.get(k) for k in ("status", "error", "reason", "step")}
+        return out["act"]["receipts"]
+    world.run = run
+    return world
+
+
+def test_escalated_trial_admission_queues_once_then_admits_on_operator_approval(monkeypatch):
+    world = _trial_world(monkeypatch)
+    first = world.run("pk-1")
+    queued = first[0]["operator_decision"]
+    assert first[0]["status"] == "operator_decision_required" and queued["status"] == "queued" and world.decided == []
+    assert queued["decision_id"].startswith("trial-admission-op-") and len(world.governance.posts) == 1
+    held = world.run("pk-2")  # pending: held, nothing more queued
+    assert held[0]["operator_decision"] == {"decision_id": queued["decision_id"], "status": "awaiting_operator",
+                                            "decision_state": "proposed"}
+    assert world.decided == [] and len(world.governance.posts) == 1
+    world.governance.operator(queued["decision_id"], "approve", "ok")
+    done = world.run("pk-3")
+    assert len(world.decided) == 1 and len(world.governance.posts) == 1
+    body = world.decided[0]
+    assert body["operator_decision_id"] == queued["decision_id"] and "consultation_memo_id" not in body
+    assert body["initiated_by"] == "persona" and body["consultation_pool_version"] == 3
+    assert done[-1]["status"] == "applied" and done[-1]["operator_decision_id"] == queued["decision_id"]
+
+
+def test_operator_rejection_of_trial_admission_is_named_and_not_escalated_again(monkeypatch):
+    world = _trial_world(monkeypatch)
+    decision_id = world.run("pk-1")[0]["operator_decision"]["decision_id"]
+    world.governance.operator(decision_id, "reject", "too correlated")
+    for packet in ("pk-2", "pk-3"):
+        receipt = world.run(packet)[0]
+        assert receipt["status"] == "operator_rejected" and receipt["reason"] == "too correlated"
+        assert receipt["operator_decision"] == {"decision_id": decision_id, "status": "rejected", "actor_id": "op-1"}
+    assert world.decided == [] and len(world.governance.posts) == 1
+
+
+def test_unreadable_or_mismatched_trial_operator_decision_is_never_an_approval(monkeypatch):
+    world = _trial_world(monkeypatch)
+    decision_id = world.run("pk-1")[0]["operator_decision"]["decision_id"]
+    world.governance.operator(decision_id, "approve", "ok")
+    world.governance.proposals[decision_id]["metadata"]["candidate"]["checksum"] = "other"
+    receipt = world.run("pk-2")[0]
+    assert receipt["operator_decision"]["status"] == "read_failed" and "binding_mismatch" in receipt["operator_decision"]["error"]
+    world.governance.get = lambda d: (_ for _ in ()).throw(_OwnerError(503, "down"))
+    assert world.run("pk-3")[0]["operator_decision"]["status"] == "read_failed"
+    assert world.decided == [] and len(world.governance.posts) == 1

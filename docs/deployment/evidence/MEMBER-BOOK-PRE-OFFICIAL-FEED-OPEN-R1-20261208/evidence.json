@@ -1,0 +1,61 @@
+{
+  "task_id": "MEMBER-BOOK-PRE-OFFICIAL-FEED-OPEN-R1-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "replaces": "MEMBER-BOOK-PRE-OFFICIAL-FEED-OPEN-COMPLETION-20261208",
+  "register_class": "member virtual books official-open completion (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201, PR #8406)",
+  "operator_decision": "2026-12-08T11:31:50Z (relayed by 5724fc3b): for sessions before the official feed started, member virtual books complete a null open from the governed exchange-published daily bar that the admission fill already uses and record that lineage in source_ref; from the first official session onward completion stays official-only (operator decision 2026-12-01).",
+  "feed_start_constant": {
+    "name": "OFFICIAL_FEED_START",
+    "value": "2026-11-20",
+    "source_scan": "2026-12-08T11:34Z read-only hosted daily_bars scan by 5724fc3b (~/claude-evidence/research-evolution-pages-20261125/checkpoint-e-20261208/official-first-1134.txt)",
+    "first_scheduled_run": "ingest-141a211ba11c of tw-twse-tpex-official-market (2026-11-20, gen 79, 96 tw-official rows; openapi STOCK_DAY_ALL serves only the latest day so earlier sessions can never arrive through it)",
+    "why_2026_11_16_excluded": "2026-11-16 (gen 13) holds 88 tw-official rows written by one-off capture repair run repair-available-time-2026-11-16 (not the scheduled feed), while 2026-10-27..2026-11-13 and 2026-11-17..2026-11-19 hold 0 tw-official rows; deriving the boundary from the first stored tw-official row would wrongly place it at 2026-11-16."
+  },
+  "changed_files": [
+    "services/execution/lean_runtime/member_virtual_book.py",
+    "services/execution/lean_runtime/test_member_virtual_book.py",
+    "docs/deployment/evidence/MEMBER-BOOK-PRE-OFFICIAL-FEED-OPEN-R1-20261208/evidence.json"
+  ],
+  "not_changed": "Paper settlement, source ingestion, admission fill, acceptance/probes/persona-member-book-official-open, BFF projection, latest_official_bar watermark logic, and docs/operations/storage-manifest.json are unchanged.",
+  "summary": "Added fixed sourced constant OFFICIAL_FEED_START = '2026-11-20' and PRE_OFFICIAL_FEED_EXCHANGE_LINEAGE_PREFIXES ('collector:collector-tw-twse-price-history:', 'collector:collector-tw-tpex-price-history:') in services/execution/lean_runtime/member_virtual_book.py. For sessions strictly before OFFICIAL_FEED_START, governed_official_open_source prefers a stored tw-official: row when present and otherwise uses the governed exchange-published daily_bars row (traded/v1-None with usable open, or not_traded -> no_official_open) with source_ref daily_bars:<session>:<row source_id>; _completion_ref enforces the same cutoff inside MemberVirtualBooks._apply_official_opens. Sessions on or after OFFICIAL_FEED_START remain strictly tw-official:-only. Non-null recorded opens are never overwritten, disagreements are recorded in open_mismatch, and latest_official_bar continues to track only tw-official: rows.",
+  "acceptance": {
+    "change_1_fixed_constant_and_pre_feed_completion": {
+      "status": "met",
+      "detail": "OFFICIAL_FEED_START = '2026-11-20' is documented with its exact provenance (ingest-141a211ba11c, official-first-1134.txt, why 2026-11-16 repair rows do not move it). Pre-feed null opens prefer tw-official: rows when stored and otherwise complete from traded governed exchange-published rows with source_ref daily_bars:<session>:<row source_id>; not_traded rows record no_official_open=not_traded."
+    },
+    "change_2_post_feed_official_only": {
+      "status": "met",
+      "detail": "Sessions >= OFFICIAL_FEED_START skip exchange-published rows in governed_official_open_source and are rejected by _completion_ref in _apply_official_opens; missing official rows remain pending."
+    },
+    "change_3_non_null_mismatch_and_watermark": {
+      "status": "met",
+      "detail": "Non-null recorded opens are never overwritten; disagreeing eligible bars are recorded in open_mismatch; latest_official_bar only inspects official_rows(day) and ignores collector-only days."
+    },
+    "tests": {
+      "status": "met",
+      "cases": [
+        "test_pre_official_feed_session_completes_from_governed_exchange_bar_and_preserves_watermark",
+        "test_pre_official_feed_repair_row_prefers_tw_official_over_exchange_row",
+        "test_session_on_or_after_official_feed_start_ignores_exchange_rows_and_stays_pending",
+        "test_pre_official_feed_non_null_open_is_unchanged_and_disagreement_lands_in_open_mismatch",
+        "test_pre_official_feed_not_traded_and_tpex_exchange_rows"
+      ]
+    },
+    "runtime_budget": "none (read path in existing book refresh; no new job, emitter, or persistent writer; book size unchanged apart from completed fields)",
+    "delivery": "not merged, deployed, or accepted; pending independent Claude review, supervisor integration merge, Root deployment, and post-settlement hosted verification of 衡岳 0050.TWSE 2026-11-19 (94.05, unresolved empty), removed 青禾/澄川 books (2330/2317), and probe:persona-member-book-official-open."
+  },
+  "verification": [
+    {
+      "cmd": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py",
+      "result": "50 passed, 6 subtests passed in 13.43s",
+      "exit_code": 0
+    },
+    {
+      "cmd": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k \"member_book or official\"",
+      "result": "2 passed, 198 deselected in 2.83s",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": []
+}

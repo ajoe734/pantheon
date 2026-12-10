@@ -21,6 +21,7 @@ import sys
 import threading
 import types
 import unittest
+from typing import Any, Optional
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
@@ -307,6 +308,65 @@ class TestMainRoutes(unittest.TestCase):
         cls._lineage_svc = lineage_svc
         cls.raw_client = _main.app.test_client()
         cls.client = _AuthorizedClient(cls.raw_client)
+
+    def test_paper_account_history_is_tenant_scoped_and_incomplete_is_typed(self):
+        from unittest.mock import Mock
+        binding = dict(vars(_KNOWN_BINDING), tenant_id=_TENANT_ID)
+        owner = Mock()
+        owner.get_binding.return_value = binding
+        owner.list_by_pool.return_value = [binding]
+        reader = Mock()
+        reader.complete_paper_account_history.return_value = {
+            'complete': True, 'initial_cash': 100000, 'events': []}
+        svc = types.SimpleNamespace(_binding_store=owner, _paper_account_history_reader=reader)
+        url = '/api/telemetry/paper-accounts/lean-worker-1/history?binding_id=' + _KNOWN_BINDING_ID
+        with patch.object(_main, '_get_service', return_value=svc):
+            result = self.client.get(url)
+            self.assertEqual(result.status_code, 200)
+            reader.complete_paper_account_history.assert_called_once_with(binding, [binding])
+            reader.reset_mock()
+            result = self.client.get(url.replace('lean-worker-1', 'foreign-runtime'))
+            self.assertEqual(result.status_code, 404)
+            reader.complete_paper_account_history.assert_not_called()
+            owner.get_binding.return_value = dict(binding, tenant_id='foreign-tenant')
+            self.assertEqual(self.client.get(url).status_code, 404)
+            owner.get_binding.return_value = binding
+            reader.complete_paper_account_history.return_value = {
+                'complete': False, 'reason': 'paper_account_history_page_limit'}
+            result = self.client.get(url)
+            self.assertEqual(result.status_code, 503)
+            self.assertEqual(result.json, {'complete': False, 'reason': 'paper_account_history_page_limit'})
+            self.assertEqual(self.raw_client.get(url).status_code, 401)
+
+    def test_built_service_exposes_recovered_account_through_summary_gets(self):
+        import tempfile
+        from unittest.mock import Mock
+        from services.telemetry.test_runtime_summary_projection import TestPaperAccountSummaryCarry
+        case = TestPaperAccountSummaryCarry()
+        case.setUp()
+        for binding in case.bindings:
+            binding["tenant_id"] = _TENANT_ID
+        case.rows[0]["tenant_id"] = _TENANT_ID
+        event = case.heartbeat()
+        env = {"TELEMETRY_BUFFER_BACKEND": "memory", "TELEMETRY_DB_DSN": "postgresql://unused/unused",
+               "PANTHEON_RUNTIME_MANAGER_URL": "http://owner.test"}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, dict(env, TELEMETRY_STORAGE_DIR=tmp)), \
+                patch.object(_main, "build_postgres_write_fn", return_value=None), \
+                patch.object(_main, "build_postgres_event_reader", return_value=(Mock(), case.source)), \
+                patch.object(_main, "_RuntimeBindingAdapter", return_value=case.owner):
+            svc = _main._build_service()
+            svc._runtime_summary_store.project_event(event)
+            calls = case.source.paper_account_snapshot.call_count
+            with patch.object(_main, "_get_service", return_value=svc):
+                result = self.client.get("/api/telemetry/runtime-summaries/runtime-a")
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json["executed_trade_count"], 1)
+                self.assertEqual(result.json["positions"][0]["quantity"], 6)
+                self.assertEqual(result.json["ledger_cash"], 99399)
+                rows = self.client.get("/api/telemetry/runtime-summaries").json["summaries"]
+                self.assertEqual(rows[0]["executed_trade_count"], 1)
+                self.assertEqual(case.source.paper_account_snapshot.call_count, calls)
+                self.assertEqual(calls, 1)  # GETs never cause recovery scans
 
     @classmethod
     def tearDownClass(cls):
@@ -1510,6 +1570,157 @@ class TestTelemetryFuturesEpisodeStartupBackfill(unittest.TestCase):
 
 
 class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
+    def test_complete_paper_account_snapshot_pages_and_detects_terminal_gap(self):
+        import asyncpg
+        import json
+        from datetime import datetime, timedelta, timezone
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+        bindings = PaperAccountCarryTest.bindings()
+        # Isolate from every other integration fixture's tenant and binding ids.
+        for index, binding in enumerate(bindings):
+            binding.update(tenant_id=self._TENANT, runtime_id='account-replay-runtime',
+                           capital_pool_id='account-replay-pool', binding_id=f'account-replay-{index}')
+        bindings[1]['metadata']['replacement_parent_binding_id'] = bindings[0]['binding_id']
+        rows = []
+        for i in range(126):
+            bid = bindings[0 if i < 125 else 1]['binding_id']
+            event = PaperAccountCarryTest.fill(f'account-replay-fill-{i:03}', bid, i + 1 if i < 125 else 1, 1, 100, 1)
+            event.update(tenant_id=self._TENANT, runtime_id='account-replay-runtime', capital_pool_id='account-replay-pool',
+                         created_at=(datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(seconds=i)).isoformat())
+            event['metadata']['ledger_initial_cash'] = 100000
+            rows.append(event)
+        checkpoint = dict(rows[0], event_id='account-replay-checkpoint', event_type='pnl_snapshot',
+                          metrics={'initial_cash': 100000, 'fill_count': 125})
+        async def insert(events):
+            connection = await asyncpg.connect(self.dsn)
+            try:
+                for event in events:
+                    await connection.execute(
+                        'INSERT INTO telemetry_events(event_id,event_type,created_at,payload) VALUES($1,$2,$3,$4::jsonb) '
+                        'ON CONFLICT(event_id) DO UPDATE SET payload=EXCLUDED.payload',
+                        event['event_id'], event['event_type'], datetime.fromisoformat(event['created_at']), json.dumps(event))
+            finally:
+                await connection.close()
+        asyncio.run(insert(rows + [checkpoint]))
+        _, source = build_postgres_event_reader(self.dsn)
+        reader = CanonicalFillHistoryReader(None, source)
+        history = reader.complete_paper_account_history(bindings[-1], bindings)
+        self.assertTrue(history['complete'], history)
+        self.assertEqual(len(history['events']), 126)
+        self.assertEqual(history['events'][125]['event_id'], 'account-replay-fill-125')
+        checkpoint['metrics']['fill_count'] = 126
+        asyncio.run(insert([checkpoint]))
+        history = reader.complete_paper_account_history(bindings[-1], bindings)
+        self.assertEqual(history, {'complete': False, 'reason': 'paper_account_committed_fill_history_gap'})
+    def test_account_cursor_uses_indexes_at_hosted_fill_scale(self):
+        """240k unrelated rows, default planner, real cursor and EXPLAIN BUFFERS."""
+        from pathlib import Path
+        import asyncpg
+        import json
+        import time
+        import uuid
+        from unittest.mock import patch
+        table = 'account_scale_' + uuid.uuid4().hex[:10]
+        queries, batches = [], []
+        original_cursor = asyncpg.Connection.cursor
+        original_fetch = asyncpg.cursor.Cursor.fetch
+
+        def cursor(connection, query, *args, **kwargs):
+            queries.append((query, args))
+            return original_cursor(connection, query, *args, **kwargs)
+
+        async def fetch(cursor, *args, **kwargs):
+            started = time.monotonic()
+            records = await original_fetch(cursor, *args, **kwargs)
+            batches.append({'rows': len(records), 'seconds': time.monotonic() - started})
+            return records
+
+        async def setup():
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                await conn.execute(f"CREATE TABLE {table} (LIKE telemetry_events INCLUDING DEFAULTS)")
+                await conn.execute(f"""
+                    INSERT INTO {table} (event_id, event_type, created_at, payload)
+                    SELECT 'noise-' || i, CASE WHEN i <= 120000 THEN 'paper_fill_simulated' ELSE 'pnl_snapshot' END,
+                           now(), jsonb_build_object('event_id', 'noise-' || i, 'tenant_id', 'scale-tenant',
+                           'binding_id', 'unrelated-' || (i % 4000),
+                           'runtime_binding_id', 'unrelated-' || (i % 4000),
+                           'metadata', jsonb_build_object('binding_id', 'unrelated-' || (i % 4000)))
+                    FROM generate_series(1, 240000) i;
+                    CREATE INDEX {table}_binding ON {table} ((payload->>'binding_id'), created_at DESC, ingested_seq DESC);
+                    CREATE INDEX {table}_payload ON {table} USING gin(payload);
+                    CREATE INDEX {table}_type ON {table}(event_type);
+                """)
+                # Alias-only and conflicting rows must remain visible for strict
+                # identity validation; redundant aliases must not duplicate fills.
+                for i in range(126):
+                    payload = {'event_id': f'scale-{i:03}', 'tenant_id': 'scale-tenant',
+                               'binding_id': 'old' if i < 125 else 'new'}
+                    if i < 3:
+                        payload['runtime_binding_id'] = payload['binding_id']
+                        payload['metadata'] = {'binding_id': payload['binding_id']}
+                    if i == 3:
+                        payload.pop('binding_id')
+                        payload['runtime_binding_id'] = 'old'
+                    if i == 4:
+                        payload.pop('binding_id')
+                        payload['metadata'] = {'binding_id': 'old'}
+                    if i == 5:
+                        payload.update(binding_id='foreign', runtime_binding_id='old')
+                    await conn.execute(f"INSERT INTO {table}(event_id,event_type,created_at,payload) "
+                                       "VALUES($1,'paper_fill_simulated',now(),$2::jsonb)",
+                                       payload['event_id'], json.dumps(payload))
+                await conn.execute(f'ANALYZE {table}')
+            finally:
+                await conn.close()
+
+        async def explain(query, args):
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                async with conn.transaction(readonly=True):
+                    return json.loads(await conn.fetchval(
+                        'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + query, *args, timeout=5.0))[0]
+            finally:
+                await conn.close()
+
+        async def cleanup():
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                await conn.execute(f'DROP TABLE IF EXISTS {table}')
+            finally:
+                await conn.close()
+
+        try:
+            asyncio.run(setup())
+            _, source = build_postgres_event_reader(self.dsn, table=table)
+            with patch.object(asyncpg.Connection, 'cursor', cursor), patch.object(asyncpg.cursor.Cursor, 'fetch', fetch):
+                history = source.paper_account_snapshot(['old', 'new', 'third'], 'scale-tenant')
+                empty = source.paper_account_snapshot(['no-history'], 'scale-tenant')
+            self.assertTrue(history['complete'], history)
+            self.assertEqual(len(history['events']), 126)
+            self.assertEqual(len({e['event_id'] for e in history['events']}), 126)
+            self.assertEqual([e['event_id'] for e in history['events']], [f'scale-{i:03}' for i in range(126)])
+            self.assertEqual(empty, {'complete': True, 'events': []})
+            self.assertEqual(len(queries), 2)  # one execution per account, no OFFSET reruns
+            plans = [asyncio.run(explain(*query)) for query in queries]
+            for plan in plans:
+                encoded = json.dumps(plan)
+                self.assertIn(table + '_binding', encoded)
+                self.assertIn(table + '_payload', encoded)
+                self.assertNotIn('"Node Type": "Seq Scan"', encoded)
+                self.assertLess(plan['Execution Time'], 1000)  # ample margin below 5s operation deadline
+            self.assertTrue(all(batch['seconds'] < 1 for batch in batches), batches)
+            report = {'rows': 240126, 'unrelated_fills': 120000, 'unrelated_anchors': 120000,
+                      'batches': batches, 'plans': plans}
+            output = os.getenv('PAPER_ACCOUNT_QUERY_EVIDENCE')
+            if output:
+                Path(output).write_text(json.dumps(report, indent=2) + '\n')
+            print('account query scale evidence: ' + json.dumps({
+                'batches': batches, 'explain_execution_ms': [plan['Execution Time'] for plan in plans]}))
+        finally:
+            asyncio.run(cleanup())
+
     """Reproduces and resolves the lineage read restart gap across telemetry restarts.
 
     Acceptance criteria:
@@ -1576,6 +1787,7 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         if explicit:
             return explicit
         import shutil, socket, subprocess, time, uuid, asyncpg
+        from scripts.disposable_container import label_args
         if shutil.which("docker") is None:
             return None
         probe = subprocess.run(["docker", "info"], check=False, capture_output=True, text=True)
@@ -1587,7 +1799,7 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         cls._container_name = f"pantheon-lineage-qa-{uuid.uuid4().hex[:10]}"
         started = subprocess.run(
             [
-                "docker", "run", "--rm", "-d",
+                "docker", "run", "--rm", "-d", *label_args("pantheon-lineage-qa"),
                 "--name", cls._container_name,
                 "-e", "POSTGRES_PASSWORD=postgres",
                 "-p", f"127.0.0.1:{port}:5432",
@@ -1839,10 +2051,76 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         self.assertIsNone(direct_proj.get("binding_status"))
         self.assertTrue(any(m.get("code") == "node_not_found" for m in direct_proj.get("conflict_markers", [])))
 
+    @staticmethod
+    def _recorded_pg_reads(captured: list, timeouts: Optional[list] = None) -> Any:
+        """Context manager recording (sql, args) of every asyncpg fetch the readers issue,
+        and the per-statement ``timeout`` passed to it when ``timeouts`` is given."""
+        import asyncpg
+        orig = asyncpg.Connection.fetch
+
+        async def _rec(conn, query, *args, **kwargs):
+            captured.append((query, args))
+            if timeouts is not None:
+                timeouts.append(kwargs.get("timeout"))
+            return await orig(conn, query, *args, **kwargs)
+
+        return patch.object(asyncpg.Connection, "fetch", _rec)
+
+    # Selective indexes a binding read may use. A scan of any other index on the event table
+    # (notably the created_at ordering index) is a full-table walk with a filter, not an indexed read.
+    _SELECTIVE_EVENT_INDEXES = frozenset({
+        "idx_telemetry_events_binding_id",
+        "idx_telemetry_events_payload_gin",
+        "telemetry_events_pkey",
+    })
+
+    def _unindexed_event_scans(self, sql: str, args: tuple) -> list:
+        """Plan nodes that read the event table without a selective binding/PK index (structural, not timed)."""
+        import asyncpg, json
+
+        async def _explain():
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                # Small test tables make the planner prefer a seq scan on cost grounds; disabling it
+                # makes an unindexed predicate fall back to a full Index Scan on the ordering index,
+                # so Seq Scan alone is not enough: the index used must also be a selective one.
+                await conn.execute("SET enable_seqscan = off")
+                raw = await conn.fetchval("EXPLAIN (FORMAT JSON) " + sql, *args)
+            finally:
+                await conn.close()
+            return json.loads(raw) if isinstance(raw, str) else raw
+
+        found: list = []
+
+        def _walk(node):
+            ntype = node.get("Node Type")
+            if ntype == "Seq Scan":
+                found.append(("Seq Scan", node.get("Relation Name"), None))
+            elif ntype in ("Index Scan", "Index Only Scan", "Bitmap Index Scan"):
+                idx = node.get("Index Name")
+                if idx not in self._SELECTIVE_EVENT_INDEXES:
+                    found.append((ntype, node.get("Relation Name"), idx))
+            for child in node.get("Plans", []) or []:
+                _walk(child)
+
+        _walk(asyncio.run(_explain())[0]["Plan"])
+        return found
+
+    def _assert_reads_are_indexed(self, captured: list) -> None:
+        """The binding read must plan without a sequential or full ordering-index scan of the event table."""
+        self.assertTrue(captured, "reader issued no PostgreSQL query")
+        for sql, args in captured:
+            self.assertEqual(self._unindexed_event_scans(sql, args), [], f"unindexed scan in: {sql}")
+
     def test_08_owned_pg_exclusive_lock_fetch_deadline_fails_closed_within_bounds(self):
-        """Under concurrent ACCESS EXCLUSIVE table lock, fetch fails closed within 5.5s with RuntimeError."""
-        import threading, time, asyncio, asyncpg
+        """Under concurrent ACCESS EXCLUSIVE table lock, fetch fails closed at its deadline with RuntimeError.
+
+        Event proof: the lock stays held until the test releases it. The fetch must raise while the
+        lock is still held, so it failed by its own deadline and not because the lock went away.
+        """
+        import threading, asyncio, asyncpg
         held = threading.Event()
+        release = threading.Event()
 
         async def _hold():
             conn = await asyncpg.connect(self.dsn)
@@ -1850,7 +2128,9 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
                 async with conn.transaction():
                     await conn.execute("LOCK TABLE telemetry_events IN ACCESS EXCLUSIVE MODE")
                     held.set()
-                    await asyncio.sleep(6.0)
+                    # Safety net only (not asserted): if the deadline were dropped the fetch
+                    # succeeds once this wait expires and assertRaises fails the test.
+                    await asyncio.get_running_loop().run_in_executor(None, release.wait, 30.0)
             finally:
                 await conn.close()
 
@@ -1859,13 +2139,15 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         try:
             self.assertTrue(held.wait(5.0))
             fetch_ev, _ = build_postgres_event_reader(self.dsn, table="telemetry_events")
-            start = time.monotonic()
-            with self.assertRaises(RuntimeError):
-                fetch_ev(self._E1_ID, tenant_id=self._TENANT)
-            elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 5.5, f"fetch did not time out within bounded deadline: {elapsed}s")
-            self.assertGreaterEqual(elapsed, 4.5, f"fetch deadline unexpectedly short: {elapsed}s")
+            timeouts: list = []
+            with self._recorded_pg_reads([], timeouts):
+                with self.assertRaises(RuntimeError):
+                    fetch_ev(self._E1_ID, tenant_id=self._TENANT)
+            # The statement was issued under the bounded 5s fetch deadline budget.
+            self.assertTrue(timeouts and all(t is not None and t <= 5.0 for t in timeouts), timeouts)
+            self.assertFalse(release.is_set(), "lock was released before the fetch failed")
         finally:
+            release.set()
             t.join()
 
     def test_09_mismatched_and_missing_provenance_fails_closed_with_404(self):
@@ -2281,10 +2563,10 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         asyncio.run(_seed_sparse())
 
         # 1. Cold historical owner read within original deadline (< 2s << 5s)
-        t0 = time.monotonic()
-        events = fetch_b(hist_bid, tenant_id=self._TENANT, limit=50)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 2.0, f"cold historical sparse read took too long: {elapsed}s")
+        captured: list = []
+        with self._recorded_pg_reads(captured):
+            events = fetch_b(hist_bid, tenant_id=self._TENANT, limit=50)
+        self._assert_reads_are_indexed(captured)
 
         # 2. Strict ordering and exact results: latest 3 valid events (ev3, ev2, ev1), no duplicates for bothalias ev3
         self.assertEqual(len(events), 3)
@@ -2513,10 +2795,10 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         asyncio.run(_seed_capacity())
 
         # 1. Realistic cold query performance under original 5s deadline budget
-        t0 = time.monotonic()
-        res_50 = fetch_b(target_bid, tenant_id=self._TENANT, limit=50)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.0, f"query exceeded 1.0s capacity threshold: {elapsed}s")
+        captured: list = []
+        with self._recorded_pg_reads(captured):
+            res_50 = fetch_b(target_bid, tenant_id=self._TENANT, limit=50)
+        self._assert_reads_are_indexed(captured)
 
         # 2. In-memory oracle construction: sort all valid rows by (created_at DESC, ingested_seq DESC)
         self.assertEqual(len(oracle_target_rows), 120)
@@ -2690,10 +2972,10 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         asyncio.run(_seed_skew_capacity())
 
         # 1. Cold query performance under original 5s deadline budget (proves capacity counter)
-        t0 = time.monotonic()
-        res_50_b2 = fetch_b(target_b2_only, tenant_id=self._TENANT, limit=50)
-        elapsed_b2 = time.monotonic() - t0
-        self.assertLess(elapsed_b2, 1.0, f"Branch-2 query exceeded 1.0s capacity threshold: {elapsed_b2}s")
+        captured: list = []
+        with self._recorded_pg_reads(captured):
+            res_50_b2 = fetch_b(target_b2_only, tenant_id=self._TENANT, limit=50)
+        self._assert_reads_are_indexed(captured)
 
         # 2. In-memory oracle comparison
         self.assertEqual(len(oracle_b2_rows), 60)

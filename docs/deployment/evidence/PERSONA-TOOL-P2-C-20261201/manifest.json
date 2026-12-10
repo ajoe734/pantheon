@@ -1,0 +1,377 @@
+{
+  "task_id": "PERSONA-TOOL-P2-C-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Antigravity2",
+  "review_independence_note": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family; Human/Ops formally recorded the cross-family capacity exception at 2026-12-07T03:13:01Z (event human-ops-task-reassigned-0dd4129613750ff22fc80d9697d080a10a3bde1486e393f43553ed15cd804fd0, no Claude/Codex capacity available) per AGENTS.md Review Independence (tracked in RES-P2C-001).",
+  "base_branch": "dev",
+  "base_dev_sha": "b60aa10b116562c2d8667b3537557c846d44c85d",
+  "source_head": "364feeb1eff80ed0852c5a4905dcfa4692092967",
+  "design_prs": [8196, 8268],
+  "prerequisite_tasks": [
+    "PERSONA-TOOL-P2-B-20261201"
+  ],
+  "requirements": [
+    "REQ-007",
+    "REQ-013",
+    "REQ-014",
+    "R01",
+    "R02",
+    "R03",
+    "L03",
+    "V05",
+    "P2C-01",
+    "P2C-02",
+    "P2C-03",
+    "P2C-04",
+    "P2C-05",
+    "P2C-06",
+    "P2C-07",
+    "SEC-01",
+    "SEC-02",
+    "CLEAN-01"
+  ],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "tool_contracts": {
+    "research_run_backtest": {
+      "tool_name": "research_run_backtest",
+      "canonical_aliases": ["backtest.run", "research.run_backtest"],
+      "server_id": "pantheon-research-authority-mcp",
+      "tool_version": "1.0.0",
+      "schema_digest": "sha256:2dad54a67622289ae9e0e0578e11a962ea48030b9ae372ffa793309841bd8c0c",
+      "underlying_oss": "vectorbt==1.1.1",
+      "worker_entrypoint": "services/research/vectorbt/worker.py",
+      "activation_proof_ref": "services/research/vectorbt/ACTIVATION_CRITERIA.md",
+      "side_effects": "read_only",
+      "production_activation": "disabled",
+      "default_enabled": false,
+      "enable_envs": [
+        "PERSONA_RESEARCH_BACKTEST_ENABLED=true",
+        "PANTHEON_VECTORBT_BACKEND=real",
+        "PERSONA_TOOL_BROKER_RESEARCH_ORCHESTRATOR_URL"
+      ],
+      "prespecified_protocol": {
+        "in_sample_fraction_default": 0.70,
+        "out_of_sample_fraction_default": 0.30,
+        "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+        "cost_model": "taiwan_statutory_fill_costs (0.1425% broker commission buy+sell, 0.3% equity sell tax, 0.1% ETF sell tax)",
+        "replay_tolerance": {
+          "abs_tol": 1e-09,
+          "rel_tol": 1e-07
+        },
+        "allowed_asset_classes": ["equity", "etf", "tw_equity", "tw_etf"],
+        "allowed_markets": ["TW", "TWSE", "TPEX", "TAIWAN"]
+      },
+      "research_paths": {
+        "exploratory": "Produces draft EvidenceBundle and StrategySpecSeed entering existing StrategySpecSeedStore (Seed Review inbox); formal_experiment_created=false.",
+        "formal_experiment": "Requires verified approved immutable StrategySpec (lifecycle_state=approved, exact sha256 checksum, approval_decision_id, approver, approved_at, tenant/asset/market scope); persists ExperimentTask, ExperimentRun, and draft ResearchArtifact via ResearchAuthorityHttpClient with independent GET readback and independent deterministic replay."
+      }
+    },
+    "pricing_run_analytics": {
+      "tool_name": "pricing_run_analytics",
+      "canonical_aliases": ["pricing.run_analytics"],
+      "server_id": "pantheon-research-authority-mcp",
+      "tool_version": "1.0.0",
+      "schema_digest": "sha256:677c377ee175b5a4dd8373512002f0c13d78aee6a5ff1a82e082bf46322ef48c",
+      "underlying_oss": "QuantLib==1.43",
+      "worker_entrypoint": "services/research/quantlib/adapter/quantlib_adapter.py",
+      "activation_proof_ref": "support/evidence/RES-ACT-QUANTLIB-001-V2/closeout.md",
+      "side_effects": "read_only",
+      "production_activation": "disabled",
+      "default_enabled": false,
+      "enable_envs": [
+        "PERSONA_QUANTLIB_PRICING_ENABLED=true",
+        "PANTHEON_QUANTLIB_BACKEND=real"
+      ]
+    }
+  },
+  "changed_files_and_symbols": {
+    "services/research/strategy_spec/models.py": [
+      "ApprovedStrategySpecVerificationError, ApprovedStrategySpecProof",
+      "strategy_spec_checksum (canonical sha256:<hex> digest over immutable StrategySpec)",
+      "verify_approved_immutable_strategy_spec (read-only fail-closed verifier enforcing lifecycle_state='approved', governance.approval_required=true, approval_decision_id/approver/approved_at, exact sha256 checksum, tenant, asset_class, venue, and symbol scopes)"
+    ],
+    "services/research/strategy_spec/__init__.py": [
+      "Re-exports ApprovedStrategySpecProof, ApprovedStrategySpecVerificationError, strategy_spec_checksum, verify_approved_immutable_strategy_spec"
+    ],
+    "services/source_ingestion/strategy_seed_builder.py": [
+      "build_exploratory_research_seed (composes existing StrategySpecSeedBuilder to emit exploratory EvidenceBundle + draft StrategySpecSeed entering existing Seed Review inbox; refuses stub/sample/unverified evidence; keeps formal_experiment_allowed=false and registry/execution untouched)"
+    ],
+    "services/research/vectorbt/adapter/vectorbt_adapter.py": [
+      "GOVERNED_BACKTEST_ABS_TOL, GOVERNED_BACKTEST_REL_TOL, ALLOWED_GOVERNED_BACKTEST_ASSET_CLASSES, ALLOWED_GOVERNED_BACKTEST_MARKETS, GovernedBacktestRefusal",
+      "_sanitize_json_numbers, _sha256_canonical_prefixed, _vectorbt_code_digest, _vectorbt_runtime_versions",
+      "run_governed_persona_backtest (real VectorbtBackend only; refuses StubVectorbtBackend, sample/fixture datasets, non-TW/non-equity-ETF scope, and legacy fill; enforces prespecified IS/OOS split, statutory Taiwan costs, next-open fills, strict RFC-8259 JSON metrics, and deterministic input/result/code/env digests)",
+      "verify_backtest_reproducibility (exact digest + abs_tol=1e-9 / rel_tol=1e-7 numeric reproducibility checker rejecting stub/non-real runs)"
+    ],
+    "services/research/vectorbt/adapter/__init__.py": [
+      "Re-exports governed backtest and reproducibility helpers"
+    ],
+    "services/research/vectorbt/worker.py": [
+      "_strict_governed_mode, main (adds VECTORBT_STRICT_GOVERNED_INPUT=1 strict governed mode refusing sample dataset fallback and stub backend even under pytest, emitting real_backend/stub/digests/OOS/governance assertions while preserving legacy smoke mode when unset)"
+    ],
+    "services/research/experiment_orchestrator/authority.py": [
+      "AuthoritativeArtifactReceipt, _STUB_BACKEND_IDS, _FORBIDDEN_MUTATION_KEYS, _reject_exploratory_or_mutation_metadata",
+      "ResearchAuthorityHttpClient.ensure_task (optional strategy_spec verification via verify_approved_immutable_strategy_spec; refuses exploratory tasks and forbidden mutation directives before HTTP write)",
+      "ResearchAuthorityHttpClient.ensure_run (refuses stub/non-real backend IDs and mutation directives)",
+      "ResearchAuthorityHttpClient.ensure_artifact, get_task, get_run, get_run_artifacts (persists and independently reads back draft ResearchArtifacts via existing research-orchestrator HTTP routes with tenant isolation verification)"
+    ],
+    "services/research/experiment_orchestrator/persona_research_workflow.py": [
+      "ACTIVATED_RESEARCH_WORKERS, DEFERRED_RESEARCH_WORKERS, STUB_RESEARCH_WORKERS, PersonaResearchWorkflowError, check_worker_activation_policy",
+      "run_exploratory_hypothesis_workflow (real vectorbt -> exploratory EvidenceBundle + draft StrategySpecSeed -> optional StrategySpecSeedStore readback; zero formal ExperimentTask/Run created)",
+      "run_formal_experiment_workflow (verified approved immutable StrategySpec -> real vectorbt -> ResearchAuthorityHttpClient ExperimentTask + ExperimentRun + ResearchArtifact with snapshot_id/dataset_manifest_digest persisted on domain_run.metadata -> independent GET readback & idempotency convergence)",
+      "verify_formal_experiment_replay (independent GET readback + independent real vectorbt replay verified within abs_tol=1e-9/rel_tol=1e-7, including metadata fallback when snapshot_id/dataset_manifest_digest args are omitted)",
+      "run_governed_quantlib_analytics (P2C-03 real QuantLibBackend reuse under PANTHEON_QUANTLIB_BACKEND=real & RES-ACT-QUANTLIB-001-V2 proof)",
+      "probe_p2c_research_workflow & CLI --probe (executable read-only acceptance probe mutating zero research-orchestrator state)"
+    ],
+    "services/research/experiment_orchestrator/__init__.py": [
+      "Re-exports AuthoritativeArtifactReceipt and persona_research_workflow symbols"
+    ],
+    "services/research/experiment_orchestrator/test_authority.py": [
+      "test_authority_rejects_exploratory_mutation_and_stub_run_and_verifies_artifact_readback"
+    ],
+    "services/research/tests/test_p2c_backtest_experiment_workflow.py": [
+      "test_strategy_spec_approval_verifier_enforces_immutability_scope_and_approval",
+      "test_worker_activation_policy_keeps_unactivated_deferred_and_blocks_stubs",
+      "test_exploratory_seed_builder_refuses_stub_and_sample_evidence",
+      "test_vectorbt_worker_strict_mode_refuses_sample_stub_and_reproduces_real_backtest",
+      "test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_and_probe",
+      "test_p2c_quantlib_real_analytics_and_negative_controls"
+    ],
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": [
+      "PERSONA_RESEARCH_BACKTEST_TOOL, RESEARCH_BACKTEST_TOOL_ALIASES, RESEARCH_BACKTEST_PARAMETERS_SCHEMA, RESEARCH_BACKTEST_SCHEMA_DIGEST",
+      "PERSONA_PRICING_ANALYTICS_TOOL, PRICING_ANALYTICS_TOOL_ALIASES, PRICING_ANALYTICS_PARAMETERS_SCHEMA, PRICING_ANALYTICS_SCHEMA_DIGEST",
+      "BrokerConfig (+research_backtest_connector_enabled=False, research_orchestrator_url, strategy_seed_store_path, quantlib_pricing_connector_enabled=False)",
+      "PersonaToolBroker._reject_forged_or_mutation_backtest_params, _reject_deferred_or_stub_backtest_worker_param, _reject_deferred_or_stub_pricing_worker_param, _verify_p2c_tool_grant, _verify_research_backtest_grant, _verify_pricing_analytics_grant, _research_run_backtest, _pricing_run_analytics",
+      "governed_research_backtest_call, governed_pricing_analytics_call"
+    ],
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
+      "test_p2c_broker_backtest_and_quantlib_governance_denials_and_mutations (pure-Python CI-safe suite)",
+      "test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_receipt (all 3 real tool types P2-A market_data.get_snapshot + P2-B quant_research.run_diagnostics over real HTTP RWG /mcp + P2-C backtest.run exploratory Seed Review & formal Experiment Authority over real HTTP research-orchestrator + independent replay + P2C-03 QuantLib + late/deduplicated/revoked child receipt & SQLite restart recovery in one Persona run)"
+    ]
+  },
+  "existing_oss_inventory_and_reuse_matrix": {
+    "baseline_sha": "b60aa10b116562c2d8667b3537557c846d44c85d",
+    "oss_component_inventory": [
+      {
+        "component": "Source DailyBarsStore / governed_market_dataset",
+        "owner": "services/source_ingestion/daily_bars_store.py + services/research/governed_market_dataset.py",
+        "backend_classification": "real",
+        "persona_tool": "market_data_get_snapshot (market_data.get_snapshot, P2-A)",
+        "disposition": "reused_unchanged"
+      },
+      {
+        "component": "statsmodels",
+        "owner": "services/research/statsmodels/worker.py + services/research-worker-gateway/mcp_facade.py",
+        "backend_classification": "real (PANTHEON_STATSMODELS_BACKEND=real; RES-ACT-STAT-001-V2)",
+        "persona_tool": "quant_research_run_diagnostics (quant_research.run_diagnostics, P2-B)",
+        "disposition": "reused_unchanged"
+      },
+      {
+        "component": "vectorbt",
+        "owner": "services/research/vectorbt/adapter/vectorbt_adapter.py + services/research/vectorbt/worker.py",
+        "backend_classification": "real (VectorbtBackend via PANTHEON_VECTORBT_BACKEND=real; vectorbt==1.1.1; EXEC-OSS-VECTORBT-001)",
+        "persona_tool": "research_run_backtest (backtest.run, P2-C; default fail-closed)",
+        "disposition": "reuse_and_extend_in_place"
+      },
+      {
+        "component": "QuantLib",
+        "owner": "services/research/quantlib/adapter/quantlib_adapter.py",
+        "backend_classification": "real (QuantLibBackend via PANTHEON_QUANTLIB_BACKEND=real; QuantLib==1.43; RES-ACT-QUANTLIB-001-V2)",
+        "persona_tool": "pricing_run_analytics (pricing.run_analytics, P2C-03; default fail-closed)",
+        "disposition": "reused_unchanged_via_governed_bridge"
+      },
+      {
+        "component": "Qlib",
+        "owner": "services/research/qlib/worker.py",
+        "backend_classification": "activation_deferred (upstream qlib package absent in worker-test-python)",
+        "persona_tool": "none (refused with 403 activation_deferred)",
+        "disposition": "kept_activation_deferred"
+      },
+      {
+        "component": "FinRL / RLlib / Ray Tune / TRL / W&B / OpenClaw",
+        "owner": "respective OSS adapters",
+        "backend_classification": "activation_deferred",
+        "persona_tool": "none (refused with 403 activation_deferred)",
+        "disposition": "kept_activation_deferred"
+      }
+    ],
+    "reuse_matrix": [
+      {
+        "surface": "services/research/main.py + services/research/store.py",
+        "disposition": "reused_unchanged",
+        "single_writer": "research-orchestrator",
+        "notes": "Persists ExperimentTask, ExperimentRun, and ResearchArtifact solely via existing /api/research-orchestrator/tasks, /runs, /complete, and /artifacts HTTP routes."
+      },
+      {
+        "surface": "services/source_ingestion/strategy_seed_builder.py + strategy_seed_store.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "StrategySpecSeedStore",
+        "notes": "Exploratory hypotheses enter the existing Seed Review inbox as draft StrategySpecSeed records; zero second seed store."
+      },
+      {
+        "surface": "services/research/experiment_orchestrator/authority.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "ResearchAuthorityHttpClient -> research-orchestrator",
+        "notes": "Enforces approved immutable StrategySpec verification, blocks exploratory/stub/mutation payloads, and adds tenant-verified artifact persistence and GET readback."
+      },
+      {
+        "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaToolBroker SQLite store",
+        "notes": "Composes P2-A, P2-B, and P2-C tools plus existing child delegation/late-announce/recovery store in one Persona run."
+      }
+    ]
+  },
+  "legacy_removal_report": {
+    "deleted_or_replaced_legacy_paths": [
+      "None deleted in this PR: full repository audit confirmed zero prior Persona-callable governed vectorbt backtest or QuantLib pricing broker tool existed on dev; existing stub/smoke paths (StubVectorbtBackend, vectorbt/smoke_test.py, worker.py legacy smoke fallback when VECTORBT_STRICT_GOVERNED_INPUT is unset) are retained strictly for CI contract/smoke tests and hard-blocked from Persona governed execution."
+    ],
+    "retained_consumers_with_retirement_conditions": [
+      {
+        "surface": "services/research/vectorbt/worker.py sample fallback when VECTORBT_STRICT_GOVERNED_INPUT is unset",
+        "named_consumers": [
+          "services/research/vectorbt/ACTIVATION_CRITERIA.md (step 7 container smoke)",
+          ".github/workflows/syntax-tests.yml (vectorbt-smoke job)"
+        ],
+        "owner": "Research vectorbt owner",
+        "retirement_condition": "Retained strictly for CI/container smoke tests; governed Persona invocation always runs real VectorbtBackend with strict governed validation and refuses sample/stub inputs."
+      },
+      {
+        "surface": "services/persona/oss_runtime.py (in-process Persona OSS harness)",
+        "named_consumers": [
+          "services/research/statsmodels/test_adapter.py",
+          "services/persona/tests/"
+        ],
+        "owner": "Persona OSS runtime owner",
+        "retirement_condition": "Not an MCP/broker server; retire in P3 cleanup once all Persona OSS composition tests migrate to broker + Research Authority."
+      }
+    ],
+    "duplicate_service_audit": "Zero new dispatchers, schedulers, catalogs, queues, research engines, persistent tables, or recurring jobs were created."
+  },
+  "verification": {
+    "service_integration_and_e2e_tests": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/research/tests/test_p2c_backtest_experiment_workflow.py services/research/experiment_orchestrator/ services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'not compiled_plugin and not real_http_node_e2e'",
+        "result": "74 passed, 4 skipped, 3 deselected, 0 failed (exit 0)",
+        "proves": "Real end-to-end Persona run exercising all 3 real tool types (P2-A governed DailyBarsStore snapshot + P2-B real HTTP uvicorn RWG /mcp isolated unshare statsmodels diagnostics + P2-C real vectorbt exploratory Seed Review & formal approved Experiment Authority over real HTTP uvicorn research-orchestrator) plus P2C-03 real QuantLib pricing/Greeks/fixed-income analytics, independent GET readback, independent deterministic replay (exact result_digest match, max_abs_diff=0.0 within abs_tol=1e-9/rel_tol=1e-7), idempotency deduplication, late/deduplicated/revoked child announce receipt & SQLite restart recovery, executable read-only acceptance probe CLI over live uvicorn, strict subprocess vectorbt/worker.py non-stub/non-sample enforcement, and all negative approval/stub/sample/scope/asset/mutation/deferred/schema-drift/quota/Consultation cases."
+      }
+    ],
+    "ci_environment_simulation": [
+      {
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, statsmodels, QuantLib>; pytest.main([\"-v\", \"services/research/tests/test_p2c_backtest_experiment_workflow.py\", \"services/research/experiment_orchestrator/test_authority.py\", \"services/openclaw-gateway-adapter/test_persona_tool_broker.py\", \"-k\", \"p2c or authority\"])'",
+        "result": "11 passed, 4 skipped, 63 deselected, 0 failed (exit 0)",
+        "proves": "Simulates pure-Python CI jobs without vectorbt/statsmodels/QuantLib installed: all 11 pure-Python contract, StrategySpec approval, exploratory seed builder, Experiment Authority, and broker governance/mutation/deferred/schema-drift/quota tests execute and pass without skipping while the 4 real-OSS E2E tests skip cleanly via pytest.importorskip."
+      }
+    ],
+    "unit_and_contract_regression_suites": [
+      {
+        "command": ".venv-pantheon/bin/python3 services/research/vectorbt/smoke_test.py",
+        "result": "passed (exit 0; assertions: OK)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/vectorbt/test_adapter.py services/research/strategy_spec/test_models.py services/research/strategy_spec/test_conversion.py services/source_ingestion/tests/test_strategy_seed_builder.py",
+        "result": "113 passed, 5 subtests passed, 0 failed (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; ci_stage0 validate passed)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m py_compile <all 13 touched Python files> && git diff --check origin/dev",
+        "result": "passed (exit 0)"
+      },
+      {
+        "command": "for i in 1 2 3; do .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py; done",
+        "result": "11 passed, 0 failed x3 (1.88s, 1.93s, 1.91s; exit 0)",
+        "proves": "Confirms the PR #8533 CI shard 0 failure on test_cockpit_shared_read_deadline.py (run 47796037991 / job 146550210221) is an out-of-scope BFF concurrent-load wall-clock timeout flake (tracked in RES-P2C-005), not caused by P2-C changes."
+      }
+    ],
+    "executable_readonly_acceptance_probe": {
+      "command": ".venv-pantheon/bin/python3 services/research/experiment_orchestrator/persona_research_workflow.py --probe --url http://127.0.0.1:8101",
+      "verified_in": "services/research/tests/test_p2c_backtest_experiment_workflow.py::test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_and_probe"
+    }
+  },
+  "negative_samples": [
+    "VECTORBT_STRICT_GOVERNED_INPUT=1 without VECTORBT_DATASET_PATH or pointing at examples/strategy_dataset_sample.json -> exit 2 sample_dataset_forbidden.",
+    "VECTORBT_STRICT_GOVERNED_INPUT=1 with PANTHEON_VECTORBT_BACKEND=stub -> exit 2 stub_worker_forbidden.",
+    "Exploratory hypothesis StrategySpec (draft/candidate/review/rejected/archived/superseded) or exploratory metadata entering formal Experiment Authority -> 403 strategy_spec_not_approved / exploratory_cannot_enter_formal_experiment with zero tasks/runs created.",
+    "Tampered approved StrategySpec failing canonical sha256 checksum -> 403 strategy_spec_checksum_mismatch.",
+    "Cross-tenant StrategySpec or cross-tenant Research Authority task/run/artifact GET readback -> 403 strategy_spec_tenant_mismatch / tenant_isolation_denied.",
+    "Unsupported asset class (crypto) or non-TW market scope -> 403 asset_scope_denied / market_scope_denied.",
+    "Sample/fixture dataset IDs or source_dataset_refs in vectorbt, QuantLib, or exploratory seed builder -> 403 sample_dataset_forbidden.",
+    "Deferred OSS workers (qlib, finrl, rllib, ray_tune, trl, wandb, openclaw) -> 403 activation_deferred.",
+    "Stub workers (stub, stub_backtest, stub_vectorbt, stub_quantlib, handoff_only, manual, fixture, smoke) -> 403 stub_worker_forbidden.",
+    "MCP schema_digest drift -> 403 schema_digest_mismatch.",
+    "Prohibited/revoked data_classes scope -> 403 data_entitlement_denied.",
+    "Mutation attempts (mutate_strategy_approval, promote_to_paper, promote_to_live, mutate_paper_pool, mutate_runtime_binding, place_order, broker_route, capital_allocation) -> 403 forbidden_capability with SQLite audit record.",
+    "Forged host-bound identity params (tenant_id, persona_id, governance_decision_id, allow_stub, dataset_path) -> 403 forged_identity_parameter.",
+    "Consultation (panel_interpretation), connector disabled default (503), and per-run quota exhaustion (429 run_call_limit_exceeded) -> all fail closed.",
+    "Duplicate late child announce -> duplicate_ignored (adopted=false); revoked child late announce -> revoked_ignored (adopted=false)."
+  ],
+  "rollback_and_readback": {
+    "mechanisms": [
+      "Set PERSONA_RESEARCH_BACKTEST_ENABLED=false and PERSONA_QUANTLIB_PRICING_ENABLED=false (both default false) on openclaw-gateway-adapter to disable Persona backtest and QuantLib invocation immediately (503) while keeping historical Research Authority GET readback and Seed Review inbox intact.",
+      "Set PANTHEON_VECTORBT_BACKEND=stub or PANTHEON_QUANTLIB_BACKEND=stub to fail-closed real backend execution (403 activation_deferred).",
+      "Set PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH=true or revoke the Governance tool_use_grant decision (revoked grants never resurrect on rollback)."
+    ],
+    "verified_by": [
+      "services/research/tests/test_p2c_backtest_experiment_workflow.py",
+      "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p2c_broker_backtest_and_quantlib_governance_denials_and_mutations",
+      "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_receipt"
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "storage_manifest_registered": true,
+    "storage_manifest_path": "docs/operations/storage-manifest.json",
+    "new_recurring_jobs": 0,
+    "new_storage_tables": 0,
+    "new_persistent_writers": 0,
+    "changed_existing_writers": [],
+    "notes": "Zero new tables, zero new files, and zero recurring jobs. Reuses existing bounded PersonaToolBroker SQLite store (MAX_RUNS=500, MAX_CALLS=10000, MAX_AUTHORIZATIONS=2000, run_ttl_seconds=3600s; default 4 calls/run cap for backtest/pricing), existing ResearchOrchestratorStore, and existing StrategySpecSeedStore."
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P2C-001",
+      "category": "review_independence",
+      "severity": "governance_policy",
+      "status": "exception_recorded",
+      "summary": "Task owner=Antigravity and assigned reviewer=Antigravity2 belong to the same model family. Per AGENTS.md Review Independence, Human/Ops formally recorded the cross-family capacity exception at 2026-12-07T03:13:01Z (event human-ops-task-reassigned-0dd4129613750ff22fc80d9697d080a10a3bde1486e393f43553ed15cd804fd0; no Claude/Codex capacity available).",
+      "recommended_owner": "Human/Ops / Supervisor coordinator"
+    },
+    {
+      "id": "RES-P2C-002",
+      "category": "hosted_deployment_and_acceptance",
+      "severity": "delivery_state",
+      "status": "open_post_merge",
+      "summary": "This PR delivers source implementation, real 3-tool E2E + real HTTP uvicorn Research Authority + real vectorbt/statsmodels/QuantLib + Seed Review + replay + late/dedup receipt tests, and executable read-only acceptance probe (persona_research_workflow.py --probe). Hosted dev deployment, live hosted Persona 3-tool invocation, independent owner readback with release SHA/digest and trace IDs, and hosted milestone publication follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages pass.",
+      "recommended_owner": "Deployment coordinator / Research & OpenClaw owners"
+    },
+    {
+      "id": "RES-P2C-003",
+      "category": "deferred_oss_workers",
+      "severity": "informational",
+      "status": "by_design_deferred",
+      "summary": "Qlib (package absent in worker-test-python), FinRL, RLlib, Ray Tune, TRL, W&B, and OpenClaw remain intentionally activation_deferred until each completes its dedicated activation gate, production data proof, and owner approval.",
+      "recommended_owner": "Respective OSS adapter owners"
+    },
+    {
+      "id": "RES-P2C-004",
+      "category": "hosted_compose_wiring",
+      "severity": "medium",
+      "status": "open_followup",
+      "summary": "Hosted compose files (outside P2-C artifact contract) do not yet enable PERSONA_RESEARCH_BACKTEST_ENABLED=true, PERSONA_QUANTLIB_PRICING_ENABLED=true, PANTHEON_VECTORBT_BACKEND=real, PANTHEON_QUANTLIB_BACKEND=real, or set PERSONA_TOOL_BROKER_RESEARCH_ORCHESTRATOR_URL on openclaw-gateway-adapter. Until explicitly wired on hosted, both P2-C broker tools remain fail-closed (503).",
+      "recommended_owner": "DevOps / OpenClaw & Research deployment owners"
+    },
+    {
+      "id": "RES-P2C-005",
+      "category": "out_of_scope_ci_flake",
+      "severity": "medium",
+      "status": "open_for_coordinator",
+      "summary": "PR #8533 Branch CI Gate run 47796037991 / job 146550210221 (Test sweep shard 0) failed 1/445 files on services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[persona_directory_timeout] (assert 'runtime_bindings_unavailable' == 'persona_directory_unavailable', with bff.human_inbox_persona_readiness late worker-thread TimeoutError). That test does not mock time.monotonic and uses real wall-clock 1.0s/3.0s budgets under 8 concurrent threads; locally it passed 11/11 in 3 consecutive runs (1.88s-1.93s) and P2-C touches zero BFF files. Coordinator should attach this instance to the RC1 required-check timing / BFF-COCKPIT-SHARED-READ-DEADLINE-20261203 class in docs/operations/problem-register.md.",
+      "recommended_owner": "BFF / RC1 required-check timing coordinator"
+    }
+  ]
+}

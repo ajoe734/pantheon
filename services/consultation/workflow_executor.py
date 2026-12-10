@@ -16,6 +16,7 @@ capital, or approval authority.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import importlib
 import json
@@ -829,6 +830,57 @@ CASE_FILE_RESEARCH_TOKEN_ENV = "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN"
 CASE_FILE_TOKEN_KEYS = {"research": CASE_FILE_RESEARCH_TOKEN_ENV}
 
 
+PUBLISH_HISTORY_URL_ENV = "PANTHEON_BFF_URL"
+CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV = "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN"
+
+
+def _removed_running_member_refs(
+    owners: Any, config: ExecutorConfig, persona: str, pool: Mapping[str, Any]
+) -> list[str]:
+    """Subject of an empty-pool envelope publication: the removed members it takes off the runtime.
+
+    Only owner reads: the persona pool owner's removed members, intersected with the pins of the
+    newest confirmed publication (the publish-history owner read). A member removed earlier and
+    no longer pinned by the running envelope is not included; nothing comes from the caller.
+    """
+    removed = [str(m["artifact_ref"]) for m in pool.get("members", [])
+               if m.get("stage") == "removed" and m.get("artifact_ref")]
+    if not removed:
+        return []
+    url = os.getenv(PUBLISH_HISTORY_URL_ENV, "").strip().rstrip("/")
+    if not url:
+        raise WorkflowBlocked(
+            f"panel_case_file: publish history owner unconfigured: {PUBLISH_HISTORY_URL_ENV} "
+            "is not set for consultation-svc, so the running envelope's members are unknown")
+    try:
+        token = decision_case.configured_service_token(CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV)
+    except RuntimeError:
+        token = ""
+    history = _owner_read(
+        decision_case.OwnerEndpoint(url, token), "publication", CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV,
+        f"/bff/personas/{urllib.parse.quote(persona, safe='')}/strategy-pool/publish-history",
+        tenant_id=config.tenant_id)
+    history = history.get("data", history) if isinstance(history, Mapping) else {}
+    confirmed = [e for e in (history.get("published") or {}).values()
+                 if isinstance(e, Mapping) and e.get("status") == "published"]
+    if not confirmed:
+        return []
+    running = max(confirmed, key=lambda e: int(e.get("pool_version") or 0))
+    pinned = {str(p.get("artifact_ref")) for p in running.get("members") or [] if isinstance(p, Mapping)}
+    return [ref for ref in dict.fromkeys(removed) if ref in pinned]
+
+
+def _trial_admission_candidate_ref(request: Mapping[str, Any]) -> str:
+    """The one candidate artifact_ref the request carries (the OODA packet ref is a URI, not a candidate)."""
+    refs = list(dict.fromkeys(
+        str(r) for r in (request.get("evidence_refs") or []) if r and "://" not in str(r)))
+    if len(refs) != 1:
+        raise WorkflowBlocked(
+            f"panel_case_file: trial admission needs exactly one candidate artifact_ref in "
+            f"evidence_refs, found {len(refs)}")
+    return refs[0]
+
+
 def _compose_panel_case_file(
     config: ExecutorConfig, request: Mapping[str, Any], decision: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -848,7 +900,7 @@ def _compose_panel_case_file(
     canary = "paper_canary_candidacy" in (panel.get("touches") or [])
     try:
         if decision["type"] == "trial_admission" and not canary:
-            refs = [str(decision["id"])]
+            refs = [_trial_admission_candidate_ref(request)]
         else:
             pool = _owner_read(
                 owners.pool, "persona", "PANTHEON_PERSONA_SERVICE_TOKEN",
@@ -856,6 +908,12 @@ def _compose_panel_case_file(
                 tenant_id=config.tenant_id)
             refs = [str(m["artifact_ref"]) for m in pool.get("members", [])
                     if m.get("stage") != "removed" and m.get("artifact_ref")]
+        if not refs and decision["type"] == "envelope_publication":
+            refs = _removed_running_member_refs(owners, config, persona, pool)
+            if not refs:
+                raise WorkflowBlocked(
+                    "panel_case_file: no subject member artifacts: pool has no live member and the "
+                    "running envelope holds no removed member")
         if not refs:
             raise WorkflowBlocked("panel_case_file: no subject member artifacts")
         if len(set(refs)) > decision_case.Budgets().max_items_per_group:
@@ -872,6 +930,13 @@ def _compose_panel_case_file(
                 raise WorkflowBlocked("panel_case_file: registry subject binding missing")
             if entry.get("owner_tenant", entry.get("tenant_id")) not in (config.tenant_id, "__builtin__"):
                 raise WorkflowBlocked("panel_case_file: registry tenant binding mismatch")
+            if decision["type"] == "trial_admission" and not canary:
+                expected = hashlib.sha256(
+                    f"{ref}|{entry.get('checksum') or ''}".encode()).hexdigest()
+                if expected != str(decision.get("candidate_digest") or ""):
+                    raise WorkflowBlocked(
+                        "panel_case_file: trial admission candidate digest mismatch: registry "
+                        "entry does not match gated_decision.candidate_digest")
             families.setdefault(str(entry["strategy_id"]), []).append(entry)
         if os.getenv(_READ_FILE_ENV, "").strip():
             _tok, caller_actor, caller_roles = memory_read_identity()
@@ -1684,6 +1749,7 @@ class _HttpMeetingStoreProxy:
         self.meeting_id = meeting_id
         self.trace_id = trace_id
         self._cached_meeting: dict[str, Any] | None = None
+        self._loaded_snapshot: dict[str, Any] | None = None
         self._attached_ids: set[str] = set()
 
     def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
@@ -1691,9 +1757,53 @@ class _HttpMeetingStoreProxy:
             return dict(self._cached_meeting)
         resp = _api_get(self.config, f"/api/consult/meetings/{meeting_id}")
         if isinstance(resp, Mapping):
-            self._cached_meeting = dict(resp)
-            return dict(resp)
+            meeting = dict(resp)
+            # The detail route adds display-only live owner progress and failed chair
+            # review enrichment to the frozen snapshot. Round inputs must be built from
+            # the stored snapshot alone, or a resumed round no longer matches its receipts.
+            _detail_only_action_keys = ("live_owner_status", "last_failed_chair_review")
+            meeting["prior_actions"] = [
+                {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                if isinstance(a, Mapping) else a
+                for a in meeting.get("prior_actions") or []
+            ]
+            if isinstance(meeting.get("actions"), list):
+                meeting["actions"] = [
+                    {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                    if isinstance(a, Mapping) else a
+                    for a in meeting["actions"]
+                ]
+            if isinstance(meeting.get("synthesis"), Mapping) and isinstance(meeting["synthesis"].get("actions"), list):
+                synth_copy = dict(meeting["synthesis"])
+                synth_copy["actions"] = [
+                    {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                    if isinstance(a, Mapping) else a
+                    for a in synth_copy["actions"]
+                ]
+                meeting["synthesis"] = synth_copy
+            meeting.pop("chair_review_readback", None)
+            meeting.pop("prior_action_review_failures", None)
+            self._cached_meeting = meeting
+            if self._loaded_snapshot is None:
+                self._loaded_snapshot = copy.deepcopy(meeting)
+            return dict(meeting)
         return None
+
+    def unchanged_since_load(self, meeting: Mapping[str, Any]) -> bool:
+        """True when the run left the meeting identical to the first owner read.
+
+        The detail view embeds volatile execution_state, so syncing an unchanged
+        projection back would append a full lifecycle snapshot on every wait poll.
+        """
+        return self._loaded_snapshot is not None and dict(meeting) == self._loaded_snapshot
+
+    def freeze_evidence(self, meeting_id: str) -> dict[str, Any] | None:
+        """Ask the owner to freeze the evidence set at the cutoff and return its record."""
+        self._cached_meeting = None
+        resp = _api_post(self.config, f"/api/consult/meetings/{meeting_id}/sync",
+                         {"freeze_evidence": True})
+        meeting = resp.get("meeting") if isinstance(resp, Mapping) else None
+        return dict(meeting) if isinstance(meeting, Mapping) else None
 
     def put_meeting(self, meeting: Mapping[str, Any]) -> None:
         self._cached_meeting = dict(meeting)
@@ -1899,6 +2009,40 @@ def _execute_meeting_claim(
             "request_id": claim.request_id,
             "outcome": "completed",
             "detail": f"meeting_refused={exc.reason}",
+        }
+
+    if completed_meeting.get("status") == "waiting_for_evidence":
+        if not proxy_store.unchanged_since_load(completed_meeting):
+            _api_post(
+                config,
+                f"/api/consult/meetings/{claim.request_id}/sync",
+                {
+                    "meeting": completed_meeting,
+                },
+            )
+        wait_state = completed_meeting.get("wait_state") if isinstance(completed_meeting.get("wait_state"), Mapping) else {}
+        now_ts = time.time()
+        deadline_ts = now_ts + max(1.0, float(config.retry_after_seconds))
+        raw_deadline = str(wait_state.get("deadline_at") or "").strip()
+        if raw_deadline:
+            try:
+                parsed_dt = datetime.fromisoformat(raw_deadline.replace("Z", "+00:00"))
+                deadline_ts = parsed_dt.timestamp()
+            except ValueError:
+                pass
+        if deadline_ts <= now_ts:
+            next_check_at = now_ts
+        else:
+            next_check_at = min(deadline_ts, now_ts + max(1.0, float(config.retry_after_seconds)))
+        state.park_waiting(nonlocal_claim, available_at=next_check_at, phase="waiting_for_evidence")
+        _phase_hook(phase_hook, "waiting_for_evidence")
+        return {
+            "request_id": claim.request_id,
+            "outcome": "waiting",
+            "detail": (
+                f"waiting_for_evidence ticket={wait_state.get('ticket_id') or 'none'} "
+                f"deadline={raw_deadline or 'unspecified'}"
+            ),
         }
 
     _api_post(
@@ -2250,6 +2394,7 @@ def run_tick(
         "completed": sum(
             item["outcome"] == "completed" for item in outcomes
         ),
+        "waiting": sum(item["outcome"] == "waiting" for item in outcomes),
         "blocked": sum(item["outcome"] == "blocked" for item in outcomes),
         "dead_lettered": sum(
             item["outcome"] == "dead_letter" for item in outcomes

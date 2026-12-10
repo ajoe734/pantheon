@@ -48,12 +48,14 @@ def test_baseline_is_guarded_and_uploaded_before_candidate_mutation():
     order = [item.get("id") for item in DEPLOY["steps"]]
     required = ["release_admission", "rollback_baseline", "lease", "artifact_baseline",
                 "artifact_baseline_upload", "deploy", "artifact_candidate_seal",
-                "artifact_candidate_upload", "paper_bootstrap", "public_smoke"]
+                "artifact_candidate_upload", "public_smoke"]
     assert sorted(required, key=order.index) == required
     capture = step(DEPLOY, "artifact_baseline")
     assert "run_with_dev_environment_lease.sh" in capture["run"]
-    assert "d0d9cc63a21bb1fbf4f5e2dc14c60a2418a598cfe608e7d0df0189818e3d74ac" in capture["run"]
-    assert "6c82021b93621f16776d5d67a9e20cb9d690f7ebfa257ebf8c329f7d158fb2c2" in capture["run"]
+    assert '"${DEV_LEASE_CLI_SHA256}"' in capture["run"]
+    assert '"${DEV_LEASE_WRAPPER_SHA256}"' in capture["run"]
+    assert WORKFLOW["env"]["DEV_LEASE_CLI_SHA256"] == "997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1"
+    assert WORKFLOW["env"]["DEV_LEASE_WRAPPER_SHA256"] == "cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9"
     assert "capture_dev_artifact_baseline.py" in capture["run"]
     assert "acquire" not in capture["run"]  # no replacement lease authority
     assert "CLIENT_SECRET" not in step(DEPLOY, "artifact_baseline_upload")["with"]["path"]
@@ -157,31 +159,27 @@ def evaluate(expression, values, cancelled=False):
     return eval(expression.strip(), {"__builtins__": {}}, {})
 
 
-# The stack-safety set. Functional checks (market refresh, paper baseline,
-# probes, Agora smoke) are advisory and deliberately absent: see ADVISORY.
+# The stack-safety set. Functional checks (Agora smoke) are advisory and deliberately absent: see ADVISORY.
 MANDATORY = ("heartbeat", "deploy", "public_smoke", "steady_restart_loop",
              "deploy-posture-evidence", "artifact_baseline_upload",
              "artifact_candidate_seal", "artifact_candidate_upload")
-ADVISORY = ("market_refresh", "paper_bootstrap", "evolution-dispatch-probe",
-            "loop-prod-tel-002-probe", "agora")
+ADVISORY = ("agora",)
 
 
-def run_completion(tmp_path, component, outcomes, cancelled=False, fault=None, requested=None, strict=False):
+def run_completion(tmp_path, component, outcomes, cancelled=False, fault=None, requested=None):
     """Run the production cleanup tail with only lease transport/stop stubbed."""
     cleanup = step(DEPLOY, "lease_cleanup")
     if requested is None:  # explicit paper request on auto/root unless a test says otherwise
         requested = component in ("auto", "root")
     values = {"env.TARGET_COMPONENT": component,
               "env.PAPER_BOOTSTRAP_REQUESTED": str(requested).lower(),
-              "env.FUNCTIONAL_CHECKS_STRICT": str(strict).lower(),
-              "steps.functional_gate.outcome": "success" if strict else "skipped",
+              "steps.functional_gate.outcome": "skipped",
               **{f"steps.{key}.outcome": value for key, value in outcomes.items()}}
     env = {**os.environ, "TARGET_COMPONENT": component,
-           "FUNCTIONAL_CHECKS_STRICT": str(strict).lower(),
            "PAPER_BOOTSTRAP_REQUESTED": values["env.PAPER_BOOTSTRAP_REQUESTED"]}
     for key, expression in cleanup["env"].items():
         if key.endswith("_OUTCOME"):
-            env[key] = values.get(expression[4:-3], "")
+            env[key] = values.get(expression[4:-3], "") if expression.startswith("${{ ") else expression
     env["ARTIFACTS_VERIFIED"] = str(evaluate(cleanup["env"]["ARTIFACTS_VERIFIED"], values, cancelled)).lower()
     for key in ("LEASE_PID_FILE", "LEASE_FAILURE_FILE", "LEASE_SHUTDOWN_FILE", "LEASE_STATE_FILE", "GITHUB_OUTPUT"):
         env[key] = str(tmp_path / key)
@@ -258,44 +256,6 @@ def test_compensation_needs_acquired_lease_and_captured_predecessor(prerequisite
 
 PAPER_FLAGS = ("ppl_alloc_009_dev_proof_enabled", "run_loop_prod_tel_002_probe",
                "run_evolution_dispatch_probe", "run_bounded_source_refresh", "bootstrap_empty_host")
-
-
-def paper_requested(component, **flags):
-    expression = DEPLOY["env"]["PAPER_BOOTSTRAP_REQUESTED"]
-    expression = expression.removeprefix("${{").removesuffix("}}").strip()
-    for name in ("component", *PAPER_FLAGS):
-        value = component if name == "component" else flags.get(name, False)
-        expression = expression.replace("inputs." + name, repr(value))
-    expression = expression.replace("&&", " and ").replace("||", " or ")
-    return eval(expression, {"__builtins__": {}}) == "true"
-
-
-@pytest.mark.parametrize("component", ["auto", "root", "bff"])
-def test_ordinary_release_does_not_request_paper_bootstrap(component):
-    assert paper_requested(component) is False
-
-
-@pytest.mark.parametrize("flag", PAPER_FLAGS)
-@pytest.mark.parametrize("component", ["auto", "root", "bff"])
-def test_each_explicit_flag_requests_paper_only_on_auto_or_root(component, flag):
-    assert paper_requested(component, **{flag: True}) is (component != "bff")
-
-
-def test_paper_step_and_retirement_share_the_one_applicability_decision():
-    assert step(DEPLOY, "paper_bootstrap")["if"] == "${{ env.PAPER_BOOTSTRAP_REQUESTED == 'true' }}"
-    assert "env.PAPER_BOOTSTRAP_REQUESTED == 'true'" in step(DEPLOY, "retire_release_cases")["if"]
-    assert DEPLOY["outputs"]["paper_bootstrap_requested"] == "${{ env.PAPER_BOOTSTRAP_REQUESTED }}"
-
-
-@pytest.mark.parametrize("component", ["auto", "root", "bff"])
-def test_ordinary_release_skipped_paper_completes_without_compensation(tmp_path, component):
-    outcomes = dict.fromkeys((*MANDATORY, "lease", "artifact_baseline"), "success")
-    outcomes["paper_bootstrap"] = "skipped"
-    result, admitted, compensate, calls = run_completion(tmp_path, component, outcomes, requested=False)
-    assert result.returncode == 0, result.stderr
-    assert admitted and not compensate and "release" in calls
-
-
 @pytest.mark.parametrize("failed", ADVISORY)
 @pytest.mark.parametrize("outcome", ["failure", "cancelled", "skipped", ""])
 @pytest.mark.parametrize("component", ["auto", "root", "bff"])
@@ -310,40 +270,10 @@ def test_advisory_failure_leaves_deploy_successful_and_does_not_compensate(tmp_p
 @pytest.mark.parametrize("name", ADVISORY)
 def test_compensation_and_completion_conditions_do_not_name_advisory_steps(name):
     cleanup = step(DEPLOY, "lease_cleanup")
-    for text in (step(DEPLOY, "deploy_compensation")["if"], step(DEPLOY, "retire_release_cases")["if"],
+    for text in (step(DEPLOY, "deploy_compensation")["if"],
                  "".join(cleanup["env"].values()), cleanup["run"]):
         assert f"steps.{name}." not in text
     assert "AGORA_OUTCOME" not in cleanup["run"] and "PAPER_BOOTSTRAP_OUTCOME" not in cleanup["run"]
-
-
-@pytest.mark.parametrize("component", ["auto", "root", "bff"])
-def test_strict_functional_gate_failure_still_blocks_and_compensates(tmp_path, component):
-    outcomes = dict.fromkeys((*MANDATORY, "lease", "artifact_baseline"), "success")
-    outcomes["functional_gate"] = "failure"
-    result, admitted, compensate, calls = run_completion(tmp_path, component, outcomes, requested=True, strict=True)
-    assert result.returncode == 0, result.stderr
-    assert not admitted and compensate and "release" not in calls
-
-
-def test_strict_dispatch_without_failures_completes(tmp_path):
-    outcomes = dict.fromkeys((*MANDATORY, "lease", "artifact_baseline"), "success")
-    result, admitted, compensate, calls = run_completion(tmp_path, "root", outcomes, requested=True, strict=True)
-    assert result.returncode == 0, result.stderr
-    assert admitted and not compensate and "release" in calls
-
-
-def test_strict_mode_is_a_repository_variable_and_defaults_to_advisory():
-    on_section = WORKFLOW.get(True) or WORKFLOW.get("on")
-    # A 26th dispatch input made GitHub reject the whole workflow on
-    # 2026-11-17, so strict mode is a repository variable, never an input.
-    assert "strict_functional_checks" not in on_section["workflow_dispatch"]["inputs"]
-    assert DEPLOY["env"]["FUNCTIONAL_CHECKS_STRICT"] == (
-        "${{ vars.DEV_DEPLOY_STRICT_FUNCTIONAL_CHECKS == 'true' && 'true' || 'false' }}"
-    )
-    assert "--strict-functional-checks" in step(DEPLOY, "deploy")["run"]
-    assert "strict_functional_checks" not in (ROOT / "scripts/auto_deploy_dev_pair.py").read_text()
-
-
 def test_no_workflow_exceeds_the_github_dispatch_input_limit():
     # GitHub accepts at most 25 workflow_dispatch inputs; one more invalidates
     # the workflow file for every trigger, including the automatic deployer.
@@ -360,36 +290,18 @@ def test_no_workflow_exceeds_the_github_dispatch_input_limit():
 def test_advisory_results_are_recorded_and_uploaded_without_failing_the_job():
     order = [item.get("id") for item in DEPLOY["steps"]]
     assert order.index("agora") < order.index("advisory_summary") < order.index("advisory_upload") \
-        < order.index("functional_gate") < order.index("retire_release_cases")
+        < order.index("deploy_compensation")
     summary = step(DEPLOY, "advisory_summary")
     assert "always()" in summary["if"] and "summary.json" in summary["run"]
     assert "ADVISORY_CHECK_RESULT" in summary["run"] and "GITHUB_STEP_SUMMARY" in summary["run"]
     assert '"advisoryStatus"' in summary["run"] and '"acceptance"' not in summary["run"]
     assert step(DEPLOY, "advisory_upload")["with"]["name"].startswith("pantheon-dev-advisory-checks-")
-    for name in ("evolution-dispatch-probe", "loop-prod-tel-002-probe"):
-        assert step(DEPLOY, name)["continue-on-error"] == "${{ env.FUNCTIONAL_CHECKS_STRICT != 'true' }}"
-    for name in ("market_refresh", "paper_bootstrap", "agora"):
+    for name in ("agora",):
         # Lease-guarded: continue-on-error is not enough, so the guarded child
         # must be wrapped to exit 0 (design finding 2).
         assert "guarded_advisory" in step(DEPLOY, name)["run"]
         assert "continue-on-error" not in step(DEPLOY, name)
     assert "run_with_dev_environment_lease.sh" not in step(DEPLOY, "advisory_summary")["run"]
-
-
-def test_inline_retirement_only_for_requested_case_after_compensation():
-    order = [item.get("id") for item in DEPLOY["steps"]]
-    assert order.index("retire_release_cases") < order.index("deploy_compensation") < order.index("lease_cleanup")
-    retire = step(DEPLOY, "retire_release_cases")
-    assert retire["env"]["RELEASE_OUTCOME"] == "pre_restore"
-    assert "steps.deploy_compensation.outcome" not in retire["if"]
-    base = {f"steps.{k}.outcome": "success" for k in (*MANDATORY, "lease", "artifact_baseline")}
-    failed = {**base, "steps.public_smoke.outcome": "failure"}
-    assert evaluate(retire["if"], {**failed, "env.PAPER_BOOTSTRAP_REQUESTED": "true"})
-    assert not evaluate(retire["if"], {**failed, "env.PAPER_BOOTSTRAP_REQUESTED": "false"})
-    assert not evaluate(retire["if"], {**base, "env.PAPER_BOOTSTRAP_REQUESTED": "true"})
-    assert not evaluate(retire["if"], {"env.PAPER_BOOTSTRAP_REQUESTED": "true"})
-
-
 STATUS_FUNCTIONS = re.compile(r"\b(?:cancelled|success|failure|always)\(\)")
 
 
@@ -439,412 +351,24 @@ def test_coordinate_dev_release_verifies_and_seals_final_candidate():
     assert verify_step["env"]["DEV_OPENCLAW_ADAPTER_SERVICE_TOKEN"] == "${{ secrets.DEV_OPENCLAW_ADAPTER_SERVICE_TOKEN }}"
     assert "PANTHEON_EXECUTE_PLANS_ROOT" in verify_step["env"]
     assert "PANTHEON_DEV_FE_DEPLOY_SCRIPT" in verify_step["env"]
-
-
-def test_coordinate_dev_release_roundtrip_opt_in_steps():
-    on_section = WORKFLOW.get(True) or WORKFLOW.get("on")
-    inputs = on_section["workflow_dispatch"]["inputs"]
-    assert "run_exact_artifact_roundtrip" in inputs
-    assert inputs["run_exact_artifact_roundtrip"]["type"] == "boolean"
-    assert inputs["run_exact_artifact_roundtrip"]["default"] is False
-
-    ids = [item.get("id") for item in COORDINATE["steps"]]
-    assert "roundtrip_baseline_restore" in ids
-    assert "roundtrip_final_return" in ids
-    assert ids.index("final_artifact_verify") < ids.index("roundtrip_baseline_restore") < ids.index("roundtrip_final_return") < ids.index("compensation")
-
-    base_step = step(COORDINATE, "roundtrip_baseline_restore")
-    assert "inputs.run_exact_artifact_roundtrip" in base_step["if"]
-    assert "steps.final_artifact_verify.outcome == 'success'" in base_step["if"]
-    assert base_step["env"]["PANTHEON_DEV_ARTIFACT_OPERATION"] == "restore"
-    assert base_step["env"]["PANTHEON_DEV_ARTIFACT_TARGET"] == "baseline"
-    assert "roundtrip-baseline-readback.json" in base_step["env"]["PANTHEON_ROLLBACK_EVIDENCE_OUT"]
-
-    final_step = step(COORDINATE, "roundtrip_final_return")
-    assert "inputs.run_exact_artifact_roundtrip" in final_step["if"]
-    assert "steps.roundtrip_baseline_restore.outcome == 'success'" in final_step["if"]
-    assert final_step["env"]["PANTHEON_DEV_ARTIFACT_OPERATION"] == "restore-final"
-    assert final_step["env"]["PANTHEON_DEV_ARTIFACT_TARGET"] == "final"
-    assert "roundtrip-final-readback.json" in final_step["env"]["PANTHEON_ROLLBACK_EVIDENCE_OUT"]
-
-    comp_step = step(COORDINATE, "compensation")
-    assert "steps.roundtrip_baseline_restore.outcome != 'success'" in comp_step["if"]
-    assert "steps.roundtrip_final_return.outcome != 'success'" in comp_step["if"]
-
-
-
-
-def _eval_gha(expression, outcomes, roundtrip, requested="true"):
-    import re
-
-    expr = expression.strip()
-    if expr.startswith("${{"):
-        expr = expr[3:-2].strip()
-    expr = re.sub(r"steps\.(\w+)\.outputs\.evidence_dir", "'x'", expr)
-    expr = re.sub(
-        r"steps\.(\w+)\.conclusion",
-        lambda m: repr("skipped" if outcomes.get(m.group(1), "skipped") == "skipped" else "failure"),
-        expr,
-    )
-    expr = re.sub(r"steps\.(\w+)\.outcome", lambda m: repr(outcomes.get(m.group(1), "skipped")), expr)
-    expr = expr.replace("inputs.run_exact_artifact_roundtrip", repr(roundtrip))
-    expr = expr.replace("needs.deploy-dev.outputs.paper_bootstrap_requested", repr(requested))
-    expr = expr.replace("always()", "True").replace("&&", " and ").replace("||", " or ")
-    expr = re.sub(r"!(?!=)", " not ", expr)
-    return eval(expr, {"__builtins__": {}}, {})  # noqa: S307 - fixed repo-owned expression
-
-
-def test_retirement_requires_complete_roundtrip_or_successful_compensation():
-    ids = [item.get("id") for item in COORDINATE["steps"]]
-    assert (
-        ids.index("final_artifact_verify")
-        < ids.index("roundtrip_retire_release_case")
-        < ids.index("roundtrip_baseline_restore")
-        < ids.index("roundtrip_final_return")
-        < ids.index("rollback_retire_release_case")
-        < ids.index("compensation")
-        < ids.index("retire_release_cases")
-        < ids.index("release_evidence_upload")
-    )
-    roundtrip_retire = step(COORDINATE, "roundtrip_retire_release_case")
-    rollback_retire = step(COORDINATE, "rollback_retire_release_case")
-    accepted_retire = step(COORDINATE, "retire_release_cases")
-    assert roundtrip_retire["env"]["RELEASE_OUTCOME"] == "pre_restore"
-    assert rollback_retire["env"]["RELEASE_OUTCOME"] == "pre_restore"
-    assert accepted_retire["env"]["RELEASE_OUTCOME"] == "accepted"
-    assert "steps.compensation.outcome" not in rollback_retire["if"]
-
-    base = {"frontend_release": "success", "final_artifact_verify": "success"}
-
-    # Roundtrip opt-in retires current run case before roundtrip_baseline_restore.
-    assert bool(_eval_gha(roundtrip_retire["if"], base, True, "true")) is True
-    assert bool(_eval_gha(roundtrip_retire["if"], base, False, "true")) is False
-    assert bool(_eval_gha(roundtrip_retire["if"], base, True, "false")) is False
-
-    # Rejected release retires current run case before compensation, without waiting for compensation success.
-    failed = {**base, "roundtrip_baseline_restore": "failure"}
-    assert bool(_eval_gha(rollback_retire["if"], failed, True, "true")) is True
-    assert bool(_eval_gha(rollback_retire["if"], {"frontend_release": "failure"}, False, "true")) is True
-    assert bool(_eval_gha(rollback_retire["if"], failed, True, "false")) is False
-    assert bool(_eval_gha(rollback_retire["if"], base, False, "true")) is False
-
-    # Accepted cleanup of non-served cases runs only on accepted non-roundtrip releases with paper requested.
-    assert bool(_eval_gha(accepted_retire["if"], base, False, "true")) is True
-    assert bool(_eval_gha(accepted_retire["if"], base, True, "true")) is False
-    assert bool(_eval_gha(accepted_retire["if"], failed, True, "true")) is False
-    assert bool(_eval_gha(accepted_retire["if"], base, False, "false")) is False
-
-
-def test_circular_wait_with_active_forward_case_and_recovery_via_pre_restore_retirement(tmp_path):
-    import json
-    import sys
-    from scripts import dev_release_artifacts as artifacts
-
-    store_file = tmp_path / "provisioning-store.json"
-    store_file.write_text(
-        json.dumps(
-            [
-                {
-                    "idempotency_key": "dev-paper-release-42390000000-1",
-                    "created_at": "2026-11-06T00:00:00Z",
-                    "state": "succeeded",
-                    "tenant_id": "tenant-dev",
-                    "persona_id": "persona-prior",
-                    "has_expression_policy": False,
-                },
-                {
-                    "idempotency_key": "dev-paper-release-42397678868-1",
-                    "created_at": "2026-11-07T18:00:00Z",
-                    "state": "succeeded",
-                    "tenant_id": "tenant-dev",
-                    "persona_id": "persona-current",
-                    "has_expression_policy": True,
-                },
-                {
-                    "idempotency_key": "operator-manual-case-1",
-                    "created_at": "2026-11-07T12:00:00Z",
-                    "state": "succeeded",
-                    "tenant_id": "tenant-dev",
-                    "persona_id": "persona-operator",
-                    "has_expression_policy": True,
-                },
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    bff_Img = "sha256:" + "1" * 64
-    prod_img = "sha256:" + "2" * 64
-    stack = {
-        "schema_version": artifacts.STACK_SCHEMA,
-        "source_sha": "e9a1a196805663b175423964c2ccdc21bf2d24ea",
-        "services": {
-            "operator-bff": {
-                "image_id": bff_Img,
-                "state": "running",
-                "has_healthcheck": True,
-                "env": {"PANTHEON_TENANT_ID": "tenant-dev", "GIT_SHA": "e9a1a196805663b175423964c2ccdc21bf2d24ea"},
-            },
-            "market-signal-producer": {
-                "image_id": prod_img,
-                "state": "running",
-                "has_healthcheck": True,
-                "env": {"PANTHEON_TENANT_ID": "tenant-dev", "GIT_SHA": "e9a1a196805663b175423964c2ccdc21bf2d24ea"},
-            },
-        },
+def test_all_four_compensate_script_callers_pass_workflow_lease_pin_and_hashes():
+    expected_env = {
+        "PANTHEON_LEASE_CONTROLLER_SHA": "${{ env.DEV_LEASE_CONTROLLER_SHA }}",
+        "PANTHEON_LEASE_CLI_SHA256": "${{ env.DEV_LEASE_CLI_SHA256 }}",
+        "PANTHEON_LEASE_WRAPPER_SHA256": "${{ env.DEV_LEASE_WRAPPER_SHA256 }}",
     }
-
-    class _BaselineDocker:
-        def call(self, *args):
-            records = json.loads(store_file.read_text(encoding="utf-8"))
-            unsupported_active = any(
-                r["idempotency_key"].startswith("dev-paper-release-")
-                and r["state"] != "retired"
-                and r.get("has_expression_policy")
-                for r in records
-            )
-            producer_health = "unhealthy" if unsupported_active else "healthy"
-            if args[:2] == ("ps", "--all"):
-                return f"{1:064x}\n{2:064x}\n"
-            if args[:2] == ("inspect", "--format") and "com.docker.compose.service" in args[2]:
-                if args[-1] == f"{1:064x}":
-                    return json.dumps(
-                        {
-                            "service": "operator-bff",
-                            "oneoff": "False",
-                            "image_id": bff_Img,
-                            "status": "running",
-                            "exit_code": 0,
-                            "health_test": ["CMD", "true"],
-                            "health": "healthy",
-                        }
-                    )
-                return json.dumps(
-                    {
-                        "service": "market-signal-producer",
-                        "oneoff": "False",
-                        "image_id": prod_img,
-                        "status": "running",
-                        "exit_code": 0,
-                        "health_test": ["CMD", "true"],
-                        "health": producer_health,
-                    }
-                )
-            return '"PANTHEON_TENANT_ID=tenant-dev"\n"GIT_SHA=e9a1a196805663b175423964c2ccdc21bf2d24ea"\n'
-
-    # 1. Without pre-restore retirement, older baseline producer rejects active expression_policy case.
-    ticks = iter([0.0, 10.0, 20.0])
-    with pytest.raises(artifacts.StackMixedError) as exc_info:
-        artifacts.readback_stack(
-            stack,
-            docker=_BaselineDocker(),
-            check_lease=lambda: None,
-            sleep=lambda _: None,
-            monotonic=lambda: next(ticks),
-            budget_seconds=5,
-        )
-    assert exc_info.value.services == ("market-signal-producer",)
-
-    # 2. Run the actual workflow pre-restore retirement steps against the store.
-    workspace = tmp_path / "ws"
-    for subdir in (".agora-gate-controller/scripts", ".target/scripts"):
-        ctrl_scripts = workspace / subdir
-        ctrl_scripts.mkdir(parents=True)
-        (ctrl_scripts / "retire_dev_paper_release_cases.py").write_bytes(
-            (ROOT / "scripts/retire_dev_paper_release_cases.py").read_bytes()
-        )
-    runner_py = tmp_path / "container_runner.py"
-    runner_py.write_text(
-        "import json, pathlib, sys, types\n"
-        "from dataclasses import dataclass\n"
-        f"store_path = pathlib.Path({str(store_file)!r})\n"
-        "@dataclass\n"
-        "class _Rec:\n"
-        "    idempotency_key: str\n"
-        "    created_at: str\n"
-        "    state: str\n"
-        "    tenant_id: str\n"
-        "    persona_id: str\n"
-        "class _Store:\n"
-        "    def list_all(self):\n"
-        "        return [\n"
-        "            _Rec(r['idempotency_key'], r['created_at'], r['state'], r['tenant_id'], r['persona_id'])\n"
-        "            for r in json.loads(store_path.read_text(encoding='utf-8'))\n"
-        "        ]\n"
-        "def _retire_case(tenant_id, persona_id, *, reason):\n"
-        "    rows = json.loads(store_path.read_text(encoding='utf-8'))\n"
-        "    for r in rows:\n"
-        "        if r['tenant_id'] == tenant_id and r['persona_id'] == persona_id:\n"
-        "            r['state'] = 'retired'\n"
-        "            r['retire_reason'] = reason\n"
-        "    store_path.write_text(json.dumps(rows), encoding='utf-8')\n"
-        "    return {'persona_id': persona_id, 'state': 'retired', 'retirement': {'status': 'retired'}}\n"
-        "code = sys.stdin.read()\n"
-        "mod = types.ModuleType('retire_mod')\n"
-        "exec(compile(code, 'retire_dev_paper_release_cases.py', 'exec'), mod.__dict__)\n"
-        "mod._build_runtime = lambda: (_Store(), _retire_case)\n"
-        "raise SystemExit(mod.main(sys.argv[1:]))\n",
-        encoding="utf-8",
-    )
-    for subdir in (".agora-gate-controller/scripts", ".target/scripts"):
-        transport = workspace / subdir / "dev_vm_ssh.sh"
-        transport.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            "if [[ \"${1:-}\" == \"prepare\" ]]; then\n"
-            "  mkdir -p \"$2\" && touch \"$2/deploy_key\" \"$2/known_hosts\"\n"
-            "  exit 0\n"
-            "fi\n"
-            "cmd=\"$2\"\n"
-            "args=\"${cmd#*python - }\"\n"
-            f"exec \"{sys.executable}\" \"{runner_py}\" ${{args}}\n",
-            encoding="utf-8",
-        )
-        transport.chmod(0o755)
-    creds = tmp_path / "pantheon-dev-ssh-42397678868-1"
-    creds.mkdir()
-    (creds / "deploy_key").write_text("k", encoding="utf-8")
-    (creds / "known_hosts").write_text("h", encoding="utf-8")
-    evidence_dir = tmp_path / "evidence"
-    summary_file = tmp_path / "summary.md"
-    initial_store_json = store_file.read_text(encoding="utf-8")
-    for job, step_id in (
-        (DEPLOY, "retire_release_cases"),
-        (COORDINATE, "roundtrip_retire_release_case"),
-        (COORDINATE, "rollback_retire_release_case"),
-    ):
-        store_file.write_text(initial_store_json, encoding="utf-8")
-        retire_step = step(job, step_id)
-        env = {
-            **os.environ,
-            "GITHUB_WORKSPACE": str(workspace),
-            "RUNNER_TEMP": str(tmp_path),
-            "GITHUB_RUN_ID": "42397678868",
-            "GITHUB_RUN_ATTEMPT": "1",
-            "RETIRE_EVIDENCE_DIR": str(evidence_dir),
-            "RELEASE_OUTCOME": retire_step["env"]["RELEASE_OUTCOME"],
-            "GITHUB_STEP_SUMMARY": str(summary_file),
-        }
-        proc = subprocess.run(
-            ["/bin/bash", "--noprofile", "--norc", "-uo", "pipefail", "-c", retire_step["run"]],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
-        evidence = json.loads((evidence_dir / "dev-paper-release-case-retire.json").read_text(encoding="utf-8"))
-        assert evidence["outcome"] == "pre_restore"
-        assert evidence["preparation_only"] is True
-        assert evidence["status"] == "retired"
-        assert evidence["retire"] == ["dev-paper-release-42397678868-1"]
-        assert evidence["results"] == {"dev-paper-release-42397678868-1": "retired"}
-
-    rows_after = {r["idempotency_key"]: r for r in json.loads(store_file.read_text(encoding="utf-8"))}
-    assert rows_after["dev-paper-release-42397678868-1"]["state"] == "retired"
-    assert rows_after["dev-paper-release-42390000000-1"]["state"] == "succeeded"
-    assert rows_after["operator-manual-case-1"]["state"] == "succeeded"
-
-    # 3. Baseline stack readback now succeeds without circular wait.
-    readback = artifacts.readback_stack(
-        stack,
-        docker=_BaselineDocker(),
-        check_lease=lambda: None,
-        sleep=lambda _: None,
-        monotonic=lambda: 0.0,
-        budget_seconds=5,
-    )
-    assert readback["scope"] == "stack"
-    assert set(readback["services"]) == {"operator-bff", "market-signal-producer"}
-
-
-def test_pre_restore_retirement_failure_records_error_evidence_and_never_blocks_restore(tmp_path):
-    import json
-    retire_step = step(DEPLOY, "retire_release_cases")
-    evidence_dir = tmp_path / "evidence"
-    summary_file = tmp_path / "summary.md"
-    env = {
-        **os.environ,
-        "GITHUB_WORKSPACE": str(tmp_path / "missing-ws"),
-        "RUNNER_TEMP": str(tmp_path),
-        "GITHUB_RUN_ID": "42397678868",
-        "GITHUB_RUN_ATTEMPT": "1",
-        "RETIRE_EVIDENCE_DIR": str(evidence_dir),
-        "RELEASE_OUTCOME": retire_step["env"]["RELEASE_OUTCOME"],
-        "GITHUB_STEP_SUMMARY": str(summary_file),
-    }
-    proc = subprocess.run(
-        ["/bin/bash", "--noprofile", "--norc", "-uo", "pipefail", "-c", retire_step["run"]],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0
-    evidence = json.loads((evidence_dir / "dev-paper-release-case-retire.json").read_text(encoding="utf-8"))
-    assert evidence["status"] == "error"
-    assert evidence["outcome"] == "pre_restore"
-    assert evidence["preparation_only"] is True
-    assert "retirement script or transport missing" in evidence["error"]
-
-    # Also verify remote runner failure records fallback error JSON and appends to GITHUB_STEP_SUMMARY without blocking.
-    workspace = tmp_path / "ws"
-    ctrl_scripts = workspace / ".agora-gate-controller/scripts"
-    ctrl_scripts.mkdir(parents=True)
-    (ctrl_scripts / "retire_dev_paper_release_cases.py").write_bytes(
-        (ROOT / "scripts/retire_dev_paper_release_cases.py").read_bytes()
-    )
-    transport = ctrl_scripts / "dev_vm_ssh.sh"
-    transport.write_text("#!/usr/bin/env bash\nexit 17\n", encoding="utf-8")
-    transport.chmod(0o755)
-    creds = tmp_path / "pantheon-dev-ssh-42397678868-1"
-    creds.mkdir()
-    (creds / "deploy_key").write_text("k", encoding="utf-8")
-    (creds / "known_hosts").write_text("h", encoding="utf-8")
-    env["GITHUB_WORKSPACE"] = str(workspace)
-    proc_fail = subprocess.run(
-        ["/bin/bash", "--noprofile", "--norc", "-uo", "pipefail", "-c", retire_step["run"]],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc_fail.returncode == 0
-    evidence_fail = json.loads((evidence_dir / "dev-paper-release-case-retire.json").read_text(encoding="utf-8"))
-    assert evidence_fail["status"] == "error"
-    assert evidence_fail["outcome"] == "pre_restore"
-    assert evidence_fail["preparation_only"] is True
-    assert evidence_fail["error"] == "retirement produced no parseable evidence"
-
-    # And when remote helper emits structured JSON error evidence, it is preserved and summarized without blocking.
-    transport.write_text(
-        "#!/usr/bin/env bash\n"
-        "printf '{\"schema_version\":\"pantheon.dev-paper-release-case-retire.v2\",\"status\":\"error\",\"outcome\":\"pre_restore\",\"preparation_only\":true,\"error\":\"RuntimeError: store unavailable\"}\\n'\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    proc_json_err = subprocess.run(
-        ["/bin/bash", "--noprofile", "--norc", "-uo", "pipefail", "-c", retire_step["run"]],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc_json_err.returncode == 0
-    evidence_json_err = json.loads((evidence_dir / "dev-paper-release-case-retire.json").read_text(encoding="utf-8"))
-    assert evidence_json_err["status"] == "error"
-    assert evidence_json_err["preparation_only"] is True
-    assert "pre_restore" in summary_file.read_text(encoding="utf-8")
-
-
-def test_roundtrip_legs_share_final_verify_candidate_compose_context():
-    verify = step(COORDINATE, "final_artifact_verify")["env"]
-    for step_id in ("roundtrip_baseline_restore", "roundtrip_final_return"):
-        env = step(COORDINATE, step_id)["env"]
-        for key in ("PANTHEON_DEV_ARTIFACT_CANDIDATE_COMPOSE_FILE", "PANTHEON_DEV_ARTIFACT_CANDIDATE_COMPONENT"):
-            assert env[key] == verify[key]
-
-
+    calling_steps = [
+        item for item in COORDINATE["steps"]
+        if "compensate_cross_repo_release.sh" in str(item.get("run") or "")
+    ]
+    assert [item["id"] for item in calling_steps] == [
+        "final_artifact_verify",
+        "compensation",
+    ]
+    for item in calling_steps:
+        step_env = item.get("env") or {}
+        for key, value in expected_env.items():
+            assert step_env.get(key) == value, f"{item['id']} must pass {key}={value}"
 def test_compensation_helper_binds_fe_controller_to_admitted_frontend_run():
     text = (ROOT / "scripts/compensate_cross_repo_release.sh").read_text()
     assert "release-controller-accepted.json" in text
@@ -865,9 +389,9 @@ def _guarded_advisory_source(step_id):
     return body[start:body.index(marker, start) + len(marker)]
 
 
-@pytest.mark.parametrize("step_id", ["market_refresh", "paper_bootstrap", "agora"])
-@pytest.mark.parametrize("strict,child_rc", [("false", 0), ("false", 7), ("true", 0), ("true", 7)])
-def test_guarded_advisory_never_makes_the_lease_guard_see_a_failure(tmp_path, step_id, strict, child_rc):
+@pytest.mark.parametrize("step_id", ["agora"])
+@pytest.mark.parametrize("child_rc", [0, 7])
+def test_guarded_advisory_never_makes_the_lease_guard_see_a_failure(tmp_path, step_id, child_rc):
     """The pinned guard quarantines the lease when its command exits non-zero, so
     advisory mode must hand the guard an exit 0 and still report the real code."""
     guard_dir = tmp_path / "ws/.lease-controller/scripts"
@@ -886,20 +410,17 @@ def test_guarded_advisory_never_makes_the_lease_guard_see_a_failure(tmp_path, st
         + f'rc=0\nguarded_advisory "{tmp_path}/child.rc" bash -c "exit {child_rc}" || rc=$?\necho "$rc"\n')
     result = subprocess.run(
         ["bash", "-c", script], text=True, capture_output=True, timeout=30,
-        env={**os.environ, "FUNCTIONAL_CHECKS_STRICT": strict, "GITHUB_WORKSPACE": str(tmp_path / "ws")})
+        env={**os.environ, "GITHUB_WORKSPACE": str(tmp_path / "ws")})
     assert result.stdout.strip() == str(child_rc), result.stderr
     guard_saw = int((tmp_path / "guard_saw").read_text())
-    if strict == "false":
-        assert guard_saw == 0 and not (tmp_path / "quarantine").exists()
-    else:
-        assert guard_saw == child_rc
+    assert guard_saw == 0 and not (tmp_path / "quarantine").exists()
 
 
 def test_steady_restart_loop_step_gates_compensation_and_release():
     import re
     body = (Path(__file__).resolve().parents[1] / ".github/workflows/nonprod-deploy.yml").read_text(encoding="utf-8")
     assert "id: steady_restart_loop" in body
-    assert body.count("steps.steady_restart_loop.outcome != 'success'") == 2
+    assert body.count("steps.steady_restart_loop.outcome != 'success'") == 1  # compensation condition (the retire step that also named it was removed)
     assert "STEADY_RESTART_LOOP_OUTCOME" in body
     step = body[body.index("id: steady_restart_loop\n"):body.index("Upload steady restart-loop evidence")]
     assert "sleep 90" in step and "--mode verify-restart-loop" in step
@@ -1064,3 +585,104 @@ def test_acceptance_viewer_credentials_only_in_probe_step_env():
     assert "steps.plan.outputs.redacts_output == 'true'" in env["ACCEPTANCE_VIEWER_CLIENT_SECRET"]
     assert text.count("ACCEPTANCE_VIEWER_CLIENT_SECRET") == 1
     assert "ACCEPTANCE_VIEWER" not in "".join(WORKFLOW[True]["workflow_dispatch"]["inputs"])
+
+
+def test_rollback_baseline_consumer_split_between_served_bff_and_fe_manifest():
+    """Served backend feeds capture/seal/compensation/rollback; FE manifest backend
+    stays the predecessor identity for cross_repo_release_controller.py."""
+    assert DEPLOY["permissions"]["actions"] == "read"
+    assert DEPLOY["outputs"]["previous_backend_sha"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert DEPLOY["outputs"]["previous_fe_manifest_backend_sha"] == "${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+    assert DEPLOY["outputs"]["previous_frontend_sha"] == "${{ steps.rollback_baseline.outputs.frontend_sha }}"
+
+    # Capture, deploy (seal), and deploy-job compensation take served backend + FE manifest backend.
+    assert step(DEPLOY, "artifact_baseline")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "artifact_baseline")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+    assert step(DEPLOY, "deploy")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "deploy")["env"]["PANTHEON_DEV_ROLLBACK_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "deploy")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+    assert step(DEPLOY, "deploy_compensation")["env"]["PANTHEON_ROLLBACK_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "deploy_compensation")["env"]["PANTHEON_DEV_ROLLBACK_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.sha }}"
+    assert step(DEPLOY, "deploy_compensation")["env"]["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ steps.rollback_baseline.outputs.manifest_backend_sha }}"
+
+    # Coordinate job: frontend_release keeps FE manifest backend for --predecessor-bff-sha,
+    # while final_artifact_verify and compensation use served backend + FE manifest backend.
+    fe_step = step(COORDINATE, "frontend_release")
+    assert fe_step["env"]["PREVIOUS_BACKEND_SHA"] == "${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}"
+    assert '--predecessor-bff-sha "${PREVIOUS_BACKEND_SHA}"' in fe_step["run"]
+    for name in ("final_artifact_verify", "compensation"):
+        env = step(COORDINATE, name)["env"]
+        assert env["PANTHEON_ROLLBACK_BACKEND_SHA"] == "${{ needs.deploy-dev.outputs.previous_backend_sha }}"
+        assert env["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] == "${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}"
+
+
+def test_deploy_nonprod_vm_forwards_and_validates_previous_fe_manifest_backend_sha():
+    deploy_script = ROOT / "scripts/deploy_nonprod_vm.sh"
+    text = deploy_script.read_text(encoding="utf-8")
+    assert subprocess.run(["bash", "-n", str(deploy_script)], capture_output=True).returncode == 0
+    assert "PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA" in text
+    assert '--previous-fe-manifest-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}"' in text
+    assert 'artifact restore requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA' in text
+    assert 'sealed artifact operation requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA' in text
+
+    # Malformed PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA fails closed in CLI preflight.
+    env = {
+        **os.environ,
+        "PANTHEON_DEV_ARTIFACT_MANIFEST_SHA256": "1" * 64,
+        "PANTHEON_DEV_ARTIFACT_DRIVER_SHA256": "2" * 64,
+        "PANTHEON_DEV_ARTIFACT_LIBRARY_SHA256": "3" * 64,
+        "PANTHEON_DEV_ARTIFACT_CANDIDATE_ID": "4" * 64,
+        "PANTHEON_DEV_ARTIFACT_CONTROLLER_SHA": "a" * 40,
+        "PANTHEON_DEV_ARTIFACT_CANDIDATE_BACKEND_SHA": "b" * 40,
+        "PANTHEON_DEV_ARTIFACT_CANDIDATE_FRONTEND_SHA": "c" * 40,
+        "PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA": "d" * 40,
+        "PANTHEON_DEV_ARTIFACT_PREVIOUS_FRONTEND_SHA": "e" * 40,
+        "PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA": "not-a-sha",
+        "PANTHEON_DEV_ARTIFACT_MANIFEST_PATH": "/tmp/manifest.json",
+        "PANTHEON_DEV_ARTIFACT_DRIVER_PATH": "/tmp/driver.py",
+        "PANTHEON_DEV_ARTIFACT_COMPOSE_FILE": "/tmp/docker-compose.yml",
+        "PANTHEON_DEV_ARTIFACT_RUN_ID": "12345",
+        "PANTHEON_DEV_ARTIFACT_ATTEMPT": "1",
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            str(deploy_script),
+            "--environment",
+            "dev",
+            "--component",
+            "bff",
+            "--sha",
+            "d" * 40,
+            "--artifact-verify",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode != 0
+    assert "artifact restore requires valid PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA" in res.stderr
+
+    # Valid mixed SHA passes CLI preflight --dry-run.
+    env["PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA"] = "f" * 40
+    ok = subprocess.run(
+        [
+            "bash",
+            str(deploy_script),
+            "--environment",
+            "dev",
+            "--component",
+            "bff",
+            "--sha",
+            "d" * 40,
+            "--artifact-verify",
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stderr

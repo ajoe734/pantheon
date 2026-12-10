@@ -1,0 +1,374 @@
+{
+ "task_id": "CI-STAGE0-ONLY-TESTS-ON-DEV-PATH-20261209",
+ "owner": "Claude2",
+ "reviewer": "Claude",
+ "implementation_commit": "17354dda580254c2e85a1941920115c7451e77cc",
+ "implementation_author": "Antigravity2 (ownership reassigned to Claude2 after terminal quota)",
+ "dev_merged_into_branch": {
+  "merge_commit": "caf068156",
+  "dev_head": "81af54f28b8b28e9ac27869d7594becf942a9858",
+  "conflicts": false
+ },
+ "pull_request": 8708,
+ "measured_ci_run": {
+  "run_id": 48334537546,
+  "event": "pull_request",
+  "head_sha": "17354dda580254c2e85a1941920115c7451e77cc",
+  "base_sha": "aee4e2a91097e614258aabc3955fab1b8040e690",
+  "conclusion": "success",
+  "note": "Per-file results and timings come from this run. The handed-off head adds a dev merge and this file; its own Branch CI run is separate and is not claimed here."
+ },
+ "listed_files_definition": "Tracked test files named by stage-0-ci.yml or pantheon-stage0-matrix.json and not named by branch-ci.yml on dev (the task's original list was overwritten in the next field; re-derived, count matches the 38 in the task summary).",
+ "listed_files": [
+  {
+   "file": "scripts/test_audit_management_list_contract.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "6 passed (batched/10 in 10.1s)",
+   "file_seconds": 0.6
+  },
+  {
+   "file": "scripts/test_check_service_lock_shared_deps.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "8 passed (batched/10 in 60.6s)",
+   "file_seconds": 39.9
+  },
+  {
+   "file": "scripts/test_ci_stage0.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "44 passed (batched/10 in 111.5s)",
+   "file_seconds": 8.8
+  },
+  {
+   "file": "scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "33 passed (batched/10 in 88.4s)",
+   "file_seconds": 11.4
+  },
+  {
+   "file": "scripts/test_dev_tw_market_refresh.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "223 passed, 1 warning in 338.90s (0:05:38)",
+   "file_seconds": 340.3
+  },
+  {
+   "file": "services/control-plane/bff/test_command_executor.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "26 passed (batched/10 in 14.9s)",
+   "file_seconds": 1.5
+  },
+  {
+   "file": "services/control-plane/bff/test_management_list_contract_guardrail.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "1 passed (batched/10 in 42.1s)",
+   "file_seconds": 0.2
+  },
+  {
+   "file": "services/control-plane/bff/test_persona_management.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "1 passed (batched/10 in 65.2s)",
+   "file_seconds": 0.1
+  },
+  {
+   "file": "services/control-plane/bff/test_read_store_deployment.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "3 passed (batched/10 in 14.3s)",
+   "file_seconds": 0.3
+  },
+  {
+   "file": "services/control-plane/bff/test_read_store_incident.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "2 passed (batched/10 in 20.0s)",
+   "file_seconds": 0.1
+  },
+  {
+   "file": "services/control-plane/bff/test_w3_surfaces.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "1 passed (batched/9 in 11.2s)",
+   "file_seconds": 0.0
+  },
+  {
+   "file": "services/control-plane/bff/test_w4_remaining_catalog.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "1 passed (batched/8 in 16.5s)",
+   "file_seconds": 0.1
+  },
+  {
+   "file": "services/control-plane/bff/tests/test_auth_jwks_strict.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "25 passed (batched/10 in 36.3s)",
+   "file_seconds": 2.2
+  },
+  {
+   "file": "services/control-plane/cron/test_cron.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "17 passed (batched/4 in 4.8s)",
+   "file_seconds": 0.5
+  },
+  {
+   "file": "services/control-plane/cron/test_exact_run_wait.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "20 passed (batched/4 in 4.8s)",
+   "file_seconds": 1.3
+  },
+  {
+   "file": "services/control-plane/cron/test_persona_cron_registrar.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "64 passed (batched/4 in 4.8s)",
+   "file_seconds": 2.0
+  },
+  {
+   "file": "services/control-plane/cron/test_service.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "1 passed (batched/4 in 4.8s)",
+   "file_seconds": 0.2
+  },
+  {
+   "file": "services/control-plane/feedback/test_feedback_api.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "8 passed (batched/2 in 2.0s)",
+   "file_seconds": 0.4
+  },
+  {
+   "file": "services/control-plane/feedback/test_feedback_store.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "10 passed (batched/2 in 2.0s)",
+   "file_seconds": 0.4
+  },
+  {
+   "file": "services/control-plane/governance/test_approval_decision.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "47 passed (batched/8 in 6.2s)",
+   "file_seconds": 1.4
+  },
+  {
+   "file": "services/control-plane/governance/test_capital_pool.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "26 passed (batched/7 in 9.5s)",
+   "file_seconds": 1.1
+  },
+  {
+   "file": "services/control-plane/governance/test_deployment_plan.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "35 passed (batched/8 in 6.2s)",
+   "file_seconds": 1.1
+  },
+  {
+   "file": "services/control-plane/governance/test_deployment_saga.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "15 passed (batched/7 in 9.5s)",
+   "file_seconds": 0.7
+  },
+  {
+   "file": "services/control-plane/governance/test_evolution_controller.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "12 passed (batched/8 in 6.2s)",
+   "file_seconds": 0.3
+  },
+  {
+   "file": "services/control-plane/governance/test_evolution_decision.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "31 passed (batched/7 in 9.5s)",
+   "file_seconds": 1.6
+  },
+  {
+   "file": "services/control-plane/governance/test_persona_capital_binding.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "56 passed (batched/7 in 9.5s)",
+   "file_seconds": 2.0
+  },
+  {
+   "file": "services/control-plane/persona/test_main.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "9 passed (batched/4 in 7.6s)",
+   "file_seconds": 1.0
+  },
+  {
+   "file": "services/control-plane/persona/test_panel_persona_bootstrap.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "2 passed (batched/4 in 7.6s)",
+   "file_seconds": 1.0
+  },
+  {
+   "file": "services/control-plane/persona/test_persona_data_sources.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "27 passed (batched/2 in 4.2s)",
+   "file_seconds": 1.0
+  },
+  {
+   "file": "services/control-plane/persona/test_persona_policy_resolver.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "33 passed (batched/4 in 7.6s)",
+   "file_seconds": 1.8
+  },
+  {
+   "file": "services/control-plane/persona/test_persona_registry.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "67 passed (batched/2 in 4.2s)",
+   "file_seconds": 2.4
+  },
+  {
+   "file": "services/control-plane/persona/test_persona_strategy_discovery.py",
+   "job": "Service suites (heavy installs)",
+   "job_id": 148428066198,
+   "result": "9 passed, 40 warnings in 25.54s"
+  },
+  {
+   "file": "services/control-plane/persona/test_persona_strategy_pool.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "50 passed, 801 warnings in 31.98s",
+   "file_seconds": 35.7
+  },
+  {
+   "file": "services/control-plane/persona/test_pool_policy.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "20 passed (batched/4 in 7.6s)",
+   "file_seconds": 1.6
+  },
+  {
+   "file": "services/control-plane/persona/tests/test_persona_strategy_pool_refusal_cap.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "2 passed (batched/2 in 5.5s)",
+   "file_seconds": 0.4
+  },
+  {
+   "file": "services/control-plane/persona/tests/test_pool_artifact_lister_real_registry.py",
+   "job": "Test sweep (shard 1)",
+   "job_id": 148428066349,
+   "result": "6 passed (batched/2 in 5.5s)",
+   "file_seconds": 3.1
+  },
+  {
+   "file": "tests/test_openclaw_credential_probe.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "6 passed (batched/3 in 1.5s)",
+   "file_seconds": 0.1
+  },
+  {
+   "file": "tests/test_release_gate_contract.py",
+   "job": "Test sweep (shard 0)",
+   "job_id": 148428066242,
+   "result": "9 passed (batched/3 in 1.5s)",
+   "file_seconds": 0.2
+  }
+ ],
+ "vectorbt": {
+  "file": "services/control-plane/persona/test_persona_strategy_discovery.py",
+  "job": "Service suites (heavy installs)",
+  "installs": "vectorbt==1.1.1 via services/training-session/requirements.txt",
+  "result": "9 passed, 40 warnings in 25.54s"
+ },
+ "sweep_wall_time": {
+  "pr_run": {
+   "run_id": 48334537546,
+   "shard_0": {
+    "files": 481,
+    "wall_seconds": 744
+   },
+   "shard_1": {
+    "files": 450,
+    "wall_seconds": 737
+   }
+  },
+  "exact_base_run": {
+   "run_id": 48326727254,
+   "head_sha": "aee4e2a91097e614258aabc3955fab1b8040e690",
+   "shard_0": {
+    "files": 457,
+    "wall_seconds": 763
+   },
+   "shard_1": {
+    "files": 437,
+    "wall_seconds": 578
+   }
+  },
+  "added_seconds_vs_exact_base": {
+   "shard_0": -19,
+   "shard_1": 159
+  },
+  "other_dev_push_runs_without_change": [
+   {
+    "run_id": 48406043363,
+    "shard_0": 586,
+    "shard_1": 483
+   },
+   {
+    "run_id": 48445635375,
+    "shard_0": 579,
+    "shard_1": 479
+   },
+   {
+    "run_id": 48446582993,
+    "shard_0": 618,
+    "shard_1": 459
+   }
+  ],
+  "added_seconds_vs_median_of_other_runs": {
+   "shard_0": 158,
+   "shard_1": 258
+  },
+  "interpretation": "One PR run only. Runs without the change vary by up to 184s on shard 0 and 119s on shard 1, so the added time is an estimate. The longest added file is scripts/test_dev_tw_market_refresh.py (340.3s, solo, shard 0).",
+  "per_file_timeout_change": "run-shard --timeout 300 -> 600 because of that file",
+  "new_jobs": 0,
+  "new_persistent_writers": 0
+ },
+ "unchanged": [
+  ".github/workflows/stage-0-ci.yml",
+  ".github/pantheon-stage0-matrix.json",
+  "docs/operations/ci-test-inventory.json"
+ ],
+ "regression_tests": [
+  "scripts/test_ci_test_inventory.py::test_stage0_only_commands_are_not_counted_as_required_coverage",
+  "scripts/test_ci_test_inventory.py::test_real_persona_strategy_discovery_runs_in_named_vectorbt_job"
+ ],
+ "local_verification_on_merged_tree": [
+  {
+   "command": "python3 scripts/ci_test_inventory.py check",
+   "result": "test inventory ok"
+  },
+  {
+   "command": "pytest -q -p no:cacheprovider scripts/test_ci_test_inventory.py scripts/test_branch_ci_gate_selection.py scripts/test_ci_docs_only_change.py scripts/test_ci_runtime_suite_bounds.py",
+   "result": "93 passed, 5 subtests passed"
+  }
+ ],
+ "residuals": [
+  {
+   "owner": "RC1 WP1.6 owner",
+   "item": "Decide whether to retire the nightly stage-0 schedule (17 3 * * *). Its test files listed here now run on dev pull requests and dev pushes; this task did not audit the schedule's other checks and did not change it."
+  }
+ ]
+}

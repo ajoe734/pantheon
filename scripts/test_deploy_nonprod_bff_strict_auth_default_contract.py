@@ -362,7 +362,7 @@ def test_openclaw_claude_oauth_token_reaches_the_deploy_export() -> None:
     assert export_line in env_func
 
     root_case = script.split("  root)\n", 1)[1].split("  bff)\n", 1)[0]
-    bff_case = script.split("  bff)\n", 1)[1].split("  exec)\n", 1)[0]
+    bff_case = script.split("  bff)\n", 1)[1].split("  refresh-only)\n", 1)[0]
     artifact_driver = script[
         script.index("run_dev_artifact_driver() {") : script.index("validate_dev_candidate_override()")
     ]
@@ -436,11 +436,7 @@ def test_auth_gate_checks_all_dedicated_identities_and_distinct_subjects() -> No
     ]
     deploy_step = workflow[
         workflow.index("- name: Deploy dev VM stack under lease") :
-        workflow.index("- name: Ensure governed dev paper baseline under lease")
-    ]
-    hosted_probe = workflow[
-        workflow.index("- name: Dev canonical paper lifecycle hosted probe") :
-        workflow.index("- name: Upload canonical paper lifecycle hosted evidence")
+        workflow.index("- name: Validate retained candidate image seal for evidence upload")
     ]
     artifact_capture = workflow[
         workflow.index("- name: Capture actual prior artifacts under pinned dev lease") :
@@ -451,7 +447,7 @@ def test_auth_gate_checks_all_dedicated_identities_and_distinct_subjects() -> No
         script.index("with_dev_bff_runtime_env() {") : script.index("run_dev_artifact_driver()")
     ]
     root_case = script.split("  root)\n", 1)[1].split("  bff)\n", 1)[0]
-    bff_case = script.split("  bff)\n", 1)[1].split("  exec)\n", 1)[0]
+    bff_case = script.split("  bff)\n", 1)[1].split("  refresh-only)\n", 1)[0]
     artifact_driver = script[
         script.index("run_dev_artifact_driver() {") : script.index("validate_dev_candidate_override()")
     ]
@@ -470,36 +466,16 @@ def test_auth_gate_checks_all_dedicated_identities_and_distinct_subjects() -> No
         assert auth_floor.count(secret_ref) == 1
         assert deploy_step.count(secret_ref) == 1
         if identity == "OPERATOR_A":
-            assert hosted_probe.count(secret_ref) == 1
-            assert (
-                "DEV_BFF_OIDC_CLIENT_SECRET: "
-                "${{ secrets.DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET }}"
-                in hosted_probe
-            )
-            # The strict bootstrap predecessor deploy also needs the dedicated
-            # operator credential, in addition to the regular deploy and
-            # hosted probe wiring, and the all-12 hosted chain phase job
-            # authenticates its segment driver with the same credential. The
-            # chain phase job selects it through an indexed secrets[...]
-            # expression (E_close uses the admin-test principal), so that
-            # site is not a literal secrets.<NAME> reference.
-            assert workflow.count(secret_ref) == 7  # +1: post-Root original read-only QA caller step
+            assert workflow.count(secret_ref) == 4
         elif identity == "VIEWER":
             # Exact artifact readback uses only the dedicated viewer login to
             # prove strict authenticated tenant/session behavior after restore;
             # it must not receive any write-capable identity.
             assert artifact_capture.count(secret_ref) == 1
-            assert workflow.count(secret_ref) == 8  # +1: post-Root original read-only QA caller step; +1: dev acceptance stage probe step
+            assert workflow.count(secret_ref) == 6  # includes the dev acceptance stage probe step
         else:
-            assert secret_ref not in hosted_probe
             assert secret_ref not in artifact_capture
-            # Bootstrap runs the same strict identity gate before the
-            # candidate switch, so each non-operator secret is wired once
-            # there as well.
-            # The post-Root original read-only QA caller also wires OPERATOR_B and TEST_ADMIN.
-            assert workflow.count(secret_ref) == (
-                6 if identity in {"OPERATOR_B", "TEST_ADMIN"} else 5
-            )
+            assert workflow.count(secret_ref) == 4
 
 
 def test_dev_deploy_plumbs_product_oidc_and_fail_closed_role_mapping() -> None:
@@ -914,7 +890,6 @@ def test_auth_gate_fails_fast_on_deployed_config_violation() -> None:
     """
     from http.server import ThreadingHTTPServer
     import threading
-    import time as _time
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockBffHandler)
     port = server.server_port
@@ -944,13 +919,11 @@ def test_auth_gate_fails_fast_on_deployed_config_violation() -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        started = _time.monotonic()
         result = _run_auth_gate_against_server(
             f"http://127.0.0.1:{port}",
             timeout_seconds=30,
             poll_interval_seconds=0.05,
         )
-        elapsed = _time.monotonic() - started
 
         assert result.returncode != 0, result.stdout
         assert "cannot be satisfied by retrying" in result.stderr, result.stderr
@@ -958,9 +931,8 @@ def test_auth_gate_fails_fast_on_deployed_config_violation() -> None:
         assert "within 30s timeout" not in result.stderr, (
             "a deterministic posture violation must not be reported as a timeout"
         )
-        assert elapsed < 15, (
-            f"gate polled for {elapsed:.1f}s on a violation that retrying cannot fix"
-        )
+        # Fail-fast is proven by the probe count, not by elapsed time: a gate
+        # that kept polling would call readiness more than once.
         assert _MockBffHandler.readiness_call_count == 1, (
             "a terminal violation must not be re-probed"
         )

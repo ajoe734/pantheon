@@ -1,0 +1,297 @@
+{
+  "task_id": "SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "register_classes": [
+    "RC2",
+    "RC3"
+  ],
+  "register_row": "RC3 WP3.1 remaining writers + RC2/RC3 bounded survivorship reads (market-data owner cb4f6795; resolves RESIDUAL-AUXILIARY-UNKEYED-AC2-AC7-LIMITATION from SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204)",
+  "delivery_state": "ready_for_independent_review",
+  "base_commit": "6ae45e5a9733b83d0e285d1cf20110a5819d1580",
+  "prerequisite": {
+    "task_id": "SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204",
+    "status": "done",
+    "pr": 8445,
+    "merge_commit": "cc01bd5f9"
+  },
+  "ac1_ac2_keyed_storage_and_summaries": {
+    "new_writer_process_job_cadence_or_cache": "none (uses existing KeyedDatasetStore under its existing manifest lock and existing collector schedules)",
+    "summary_schema": "keyed_survivorship_summary.v1 (embedded inline in keyed/<dataset>/_manifest/date=YYYY-MM-DD.json)",
+    "summary_binding": "Bound to content_digest, files, row_count, bytes, key_fields, and on-disk file_signatures ([path, size, mtime_ns, ctime_ns]); any rewrite invalidates binding and triggers fail-closed per-date recomputation from that partition only.",
+    "suspension_fetch_coverage": "Event-row content_hash excludes advancing api_endpoint and serial_no so historical partitions do not churn daily; write_records records each official TWSE/TPEx (venue, first, last, endpoint) as a fetch_coverage row in date=<last> so coverage survives deduplication and stale-summary recomputation.",
+    "datasets": {
+      "tw_trading_suspension": {
+        "key_fields": ["venue", "trade_date", "symbol", "suspended_date", "coverage_endpoint"],
+        "optional_key_fields": ["symbol", "suspended_date", "coverage_endpoint"],
+        "partition_field": "date",
+        "retention_days": 2555,
+        "day_budget_bytes": 500000
+      },
+      "tw_trading_holidays": {
+        "key_fields": ["venue", "trade_date", "holiday_name"],
+        "optional_key_fields": ["holiday_name"],
+        "partition_field": "date",
+        "retention_days": 2555,
+        "day_budget_bytes": 50000
+      },
+      "tw_market_status_capture": {
+        "key_fields": ["venue", "trade_date"],
+        "optional_key_fields": [],
+        "partition_field": "date",
+        "retention_days": 2555,
+        "day_budget_bytes": 512000
+      }
+    }
+  },
+  "ac3_reader_inventory_and_run_file_decision": {
+    "run_file_policy_chosen": "keyed_only_for_these_three_datasets",
+    "justification_with_numbers": "Keyed-only eliminates whole-history run-file copy amplification (hosted baseline: 12,893 files / 518 MB: 9,965 suspension / 406 MB, 1,925 holidays / 31 MB, 1,003 status_capture / 81 MB; ~1.2+ MB/intake) down to ~0.58 MiB suspension + ~0.17 MiB holidays + ~0.61-9.5 MiB status_capture (~1.4-10.3 MiB total, >50-380x reduction), yields 0 new files / 0 new bytes on identical re-delivered bundles, and updates only 1 boundary fetch_coverage partition (~1-2 KB) when TWSE endDate advances daily. A bounded run-file cache would still duplicate full-history JSONL files on every change and require a separate cache sweeper.",
+    "other_datasets_and_global_defaults_unchanged": true,
+    "global_defaults_verified": {
+      "PANTHEON_KEYED_DATASETS_WRITE": "dual (unchanged)",
+      "PANTHEON_KEYED_DATASET_READER": "run_files (unchanged)",
+      "PANTHEON_DAILY_PRICE_READER": "run_files (unchanged)",
+      "existing_legacy_run_files_deleted": 0
+    },
+    "production_reader_inventory": [
+      {
+        "file": "services/source_ingestion/candidate_pool_market_feed.py",
+        "functions": "_read_status_observations_from_store, _read_closed_days_from_store, _read_suspension_windows_from_store, _suspension_captures_from_store, build_candidate_pool_market",
+        "disposition": "moved_to_keyed_summaries_with_legacy_run_file_fallback_when_keyed_absent"
+      },
+      {
+        "file": "services/source_ingestion/survivorship_attestation.py",
+        "functions": "_window_evidence, attest_daily_bars_window, attest_daily_bars_window_full, _measure_main (--compare-run-files, --recollection-inventory)",
+        "disposition": "moved_to_keyed_summaries_with_per_date_fail_closed_partition_fallback"
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "functions": "_calendar_lists_session, _pull_ordered (identical-bundle skip + keyed persistence check)",
+        "disposition": "moved_to_keyed_store (_read_closed_days_from_store + _keyed_aux_bundle_persisted)"
+      },
+      {
+        "file": "services/source_ingestion/pipeline.py",
+        "functions": "collector_market_bundle_records, _persist_collector_market_storage",
+        "disposition": "moved_to_keyed_store (verifies keyed partitions via KeyedDatasetStore; passes aux records to idempotent keyed writer)"
+      },
+      {
+        "file": "services/source_ingestion/runtime.py",
+        "functions": "SourceIngestionRuntime.collector_market_record_from_partition",
+        "disposition": "moved_to_keyed_store (resolves committed keyed part(s) strictly via KeyedDatasetStore.read_manifest(day) + committed_part_paths, ignoring uncommitted higher-generation files, and fails closed with FileNotFoundError/503 when manifest or part is missing)"
+      },
+      {
+        "file": "services/source_ingestion/chip_publication_schedule.py",
+        "functions": "COLLECTOR_PUBLICATION_DUE_SCHEDULES['collector-tw-trading-suspension']",
+        "disposition": "stays_unchanged (schedule metadata string only; reads no dataset files)"
+      },
+      {
+        "file": "services/source_ingestion/connector_definitions.py and default_desired_state.json",
+        "functions": "Connector registration and admission declarations",
+        "disposition": "stays_unchanged (metadata declarations only; reads no dataset files)"
+      }
+    ]
+  },
+  "implementation": {
+    "services/source_ingestion/daily_bars_store.py": "Declared tw_trading_suspension, tw_trading_holidays, and tw_market_status_capture in KEYED_DATASETS; added fetch_coverage persistence, suspension content_hash volatility filtering, keyed_survivorship_summary.v1 builder/validator with file_signatures binding, inline write-time summary updates under the existing manifest lock, and public KeyedDatasetStore.read_partition and committed_part_paths helpers.",
+    "services/source_ingestion/market_data_storage.py": "Routed SURVIVORSHIP_AUX_KEYED_DATASETS to fail-closed batched keyed-only writes (0 new raw/normalized run files) while leaving all other datasets, global defaults, and legacy run files untouched.",
+    "services/source_ingestion/connectors/collector_bundle.py": "Moved _calendar_lists_session to _read_closed_days_from_store; added identical-bundle skip for survivorship aux bundles writing 0 files and 0 bytes (including healthy no-new-data boundary revalidation).",
+    "services/source_ingestion/candidate_pool_market_feed.py": "Added keyed per-date summary readers for all three datasets using KeyedDatasetStore.read_partition with fail-closed single-date partition fallback on missing/stale summaries and automatic legacy run-file fallback only when keyed/<dataset>/_manifest/ is empty.",
+    "services/source_ingestion/survivorship_attestation.py": "Updated _window_evidence and attest_daily_bars_window to consume keyed manifests/summaries in one pass (0 legacy run-file stats when keyed exists), keeping schema/flags/gaps/reasons/projection/evidence_digest/race-refusal identical; added aux_source='run_files' and --compare-run-files to CLI probe.",
+    "services/source_ingestion/pipeline.py": "Added keyed partition provenance verification via KeyedDatasetStore.read_partition in collector_market_bundle_records and idempotent keyed handoff in _persist_collector_market_storage.",
+    "services/source_ingestion/runtime.py": "Updated collector_market_record_from_partition to resolve keyed refs strictly via KeyedDatasetStore.read_manifest(day) + committed_part_paths (no directory glob; uncommitted higher generations ignored; missing manifest/part fails closed with FileNotFoundError/503).",
+    "scripts/backfill_keyed_aux_datasets.py": "Added dry-run-by-default backfill tool with repo-root sys.path bootstrap (directly runnable as python3 scripts/backfill_keyed_aux_datasets.py without PYTHONPATH) scanning normalized/<dataset>/date=*/*.jsonl*, reporting counts/bytes/runtime/per-date key disagreements, and building+verifying keyed partitions and summaries on --apply without deleting run files.",
+    "docs/operations/storage-manifest.json": "Registered bounded runtime budgets for all three keyed datasets + inline summaries under part-g{generation}.jsonl and stopped run-file writes under {result.run.ingest_run_id}.jsonl (docs/operations/problem-register.md untouched)."
+  },
+  "runtime_budget_and_measurements": {
+    "official_fixtures_and_hosted_shape": {
+      "tw_trading_suspension": {
+        "source": "Official 2024-2026 TWSE TWTAWU + TPEx sprcHis fixtures (2,480 event rows + coverage, 115 dates)",
+        "part_gz_bytes_min_avg_max": [305, 3553.5, 82239],
+        "manifest_bytes_min_avg_max": [833, 1742.2, 33726],
+        "summary_bytes_min_avg_max": [422, 1328.6, 33307],
+        "total_keyed_bytes": 609002,
+        "identical_redelivery_partitions_written": 0,
+        "advancing_enddate_partitions_unchanged": 113,
+        "advancing_enddate_partitions_written": 2,
+        "growth_per_day": "0 B on identical re-delivery; ~1-2 KB/trading day advancing endDate + ~3-5 KB/day on new suspension dates (~0.25-0.4 MiB/year)",
+        "cap_and_cleanup": "day_budget_bytes=500,000 B (6x headroom), retention_days=2555, retention.py + superseded part delete"
+      },
+      "tw_trading_holidays": {
+        "source": "Official 2024-2026 TWSE + TPEx holiday fixtures (145 rows, 74 dates)",
+        "part_gz_bytes_min_avg_max": [1296, 1496.8, 1676],
+        "manifest_bytes_min_avg_max": [672, 883.5, 936],
+        "summary_bytes_min_avg_max": [292, 503.5, 556],
+        "total_keyed_bytes": 176146,
+        "identical_redelivery_partitions_written": 0,
+        "growth_per_day": "0 B on identical re-delivery; ~25 holiday dates/year (~60 KB/year, ~165 B/day amortized)",
+        "cap_and_cleanup": "day_budget_bytes=50,000 B (~30x headroom), retention_days=2555, retention.py + superseded part delete"
+      },
+      "tw_market_status_capture": {
+        "source": "Hosted-shaped 502 sessions x 2 venues (1,004 rows, 502 dates) + hosted-heavy 2,000 non_traded symbols/day check",
+        "typical_30_non_traded_part_gz_bytes_min_avg_max": [595, 599.9, 603],
+        "typical_30_non_traded_manifest_bytes": 666,
+        "typical_30_non_traded_total_keyed_bytes": 635490,
+        "heavy_2000_non_traded_part_gz_bytes": 4571,
+        "heavy_2000_non_traded_manifest_bytes": 15340,
+        "heavy_2000_non_traded_projected_502d_manifests_mb": 7.34,
+        "heavy_2000_non_traded_projected_502d_parts_mb": 2.19,
+        "identical_redelivery_partitions_written": 0,
+        "growth_per_day": "0 B on identical re-delivery; ~1.3-19.9 KB/trading day (~0.32-5.0 MiB/year at 250 sessions/year)",
+        "cap_and_cleanup": "day_budget_bytes=512,000 B (112x headroom), retention_days=2555, retention.py + superseded part delete"
+      }
+    },
+    "hosted_scale_backfill_12893_files": {
+      "legacy_input": {
+        "total_files": 12893,
+        "total_bytes": 807657216,
+        "total_mib": 770.24,
+        "tw_trading_suspension_files": 9965,
+        "tw_trading_holidays_files": 1925,
+        "tw_market_status_capture_files": 1003
+      },
+      "dry_run": {
+        "elapsed_seconds": 19.0233,
+        "rows_read": 221430,
+        "rows_skipped_no_key": 0,
+        "projected_keyed_partitions": 690,
+        "projected_keyed_rows": 3629,
+        "projected_keyed_total_bytes": 1402631,
+        "disagreement_dates_count": 0,
+        "over_budget_partitions_count": 0
+      },
+      "apply": {
+        "elapsed_seconds": 23.5808,
+        "keyed_partitions_written_and_verified": 690,
+        "verification_failures_count": 0,
+        "keyed_part_bytes": 817908,
+        "keyed_manifest_bytes": 599213,
+        "keyed_total_bytes": 1417121,
+        "legacy_files_remaining_untouched": 12893
+      }
+    },
+    "hosted_scale_cold_read_502_sessions": {
+      "probe_cold_seconds": 0.328,
+      "probe_full_keyed_seconds": 0.627,
+      "probe_legacy_run_files_seconds": 7.248,
+      "probe_full_exact_match": true,
+      "probe_run_files_flags_gaps_match": true,
+      "probe_run_files_non_traded_match": true,
+      "cold_opened_manifest_bytes_total": 1074105,
+      "cold_opened_manifest_mb_total": 1.024,
+      "candidate_pool_aux_cold_seconds": 0.1137,
+      "projected_hosted_cold_read_disk_mb": "1.7-8.2 MiB total (daily_bars 0.62 MiB + suspension 0.19 MiB + holidays 0.06 MiB + status_capture 0.6-7.34 MiB; >12x under 100 MB budget vs 1,330 MB pre-fix / 518 MB aux baseline)",
+      "full_market_cold_read_peak_rss_no_symbols": {
+        "window": "2024-11-11..2026-10-13",
+        "sessions": 502,
+        "daily_bars_symbols_per_day": 1800,
+        "symbols_filter": null,
+        "pre_change_incident_reference": "2026-12-03 pre-change full-market cold read was OOM-killed at 512 MiB",
+        "hosted_probe_memory_limit_mib": 1536,
+        "typical_30_non_traded_per_day": {
+          "cold_only_process_peak_rss_mib": 145.89,
+          "baseline_rss_mib": 145.89,
+          "function_peak_increment_mib": 0.0,
+          "headroom_vs_1536_mib": 1390.11,
+          "cold_seconds": 0.8555,
+          "with_compare_full_process_peak_rss_mib": 145.89,
+          "with_compare_full_exact_match": true,
+          "includes_delisted": true,
+          "includes_suspended": true,
+          "passed": true
+        },
+        "heavy_2000_non_traded_per_day": {
+          "cold_only_process_peak_rss_mib": 274.59,
+          "baseline_rss_mib": 146.39,
+          "function_peak_increment_mib": 128.2,
+          "headroom_vs_1536_mib": 1261.41,
+          "cold_seconds": 1.8565,
+          "with_compare_full_process_peak_rss_mib": 274.07,
+          "with_compare_full_exact_match": true,
+          "includes_delisted": true,
+          "includes_suspended": true,
+          "passed": true
+        }
+      }
+    }
+  },
+  "ac7_hosted_proof_pending": {
+    "status": "pending_deploy_and_operator_approved_hosted_backfill",
+    "step_1_read_only_backfill_dry_run": "docker run --rm --memory 1536m --cpus 2 --network none --read-only -v pantheon_source-ingest-data:/data/source-ingest:ro <served-source-ingest-image> python3 scripts/backfill_keyed_aux_datasets.py /data/source-ingest/market_data_store",
+    "step_2_operator_approved_backfill_apply": "After coordinator/operator reviews dry-run counts, bytes, and disagreement dates (and prerequisite daily_bars survivorship_daily_bars_pending == 0), run scripts/backfill_keyed_aux_datasets.py --apply /data/source-ingest/market_data_store (leaves legacy run files untouched).",
+    "step_3_read_only_hosted_probe_command": "docker run --rm --memory 1536m --cpus 2 --network none --read-only -v pantheon_source-ingest-data:/data/source-ingest:ro <served-research-image> python3 -m services.source_ingestion.survivorship_attestation /data/source-ingest/market_data_store --first-session 2024-11-11 --cold-budget-seconds 10 --cold-disk-budget-mb 100 --compare-full --compare-run-files --require-complete --no-warm --omit-attestation",
+    "acceptance_assertions": [
+      "passed == true, cold_seconds <= 10.0, cold_disk_read_mb <= 100.0",
+      "includes_delisted == true and includes_suspended == true",
+      "full_comparison.exact_match == true and full_comparison.flags_gaps_match == true",
+      "run_files_comparison.flags_gaps_match == true and run_files_comparison.non_traded_match == true",
+      "After next collector intake of an unchanged suspension/holiday bundle, 0 new files and 0 new bytes are written under normalized/ and keyed/ for that dataset"
+    ]
+  },
+  "tests": {
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_market_data_storage.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
+        "exit_code": 0,
+        "result": "117 passed, 1 warning in 82.45s (includes clean-env no-PYTHONPATH backfill CLI test and runtime manifest-resolved keyed readback + uncommitted-gen-ignored + missing-manifest fail-closed tests)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_retention.py services/source_ingestion/tests/test_scheduled_connector.py",
+        "exit_code": 0,
+        "result": "217 passed, 2 skipped, 1 warning in 554.13s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py",
+        "exit_code": 0,
+        "result": "217 passed, 1 skipped, 1 warning in 97.31s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_chip_publication_schedule.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
+        "exit_code": 0,
+        "result": "145 passed, 1 warning in 84.74s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/research/tests/test_screen_survivorship_gate_integration.py",
+        "exit_code": 0,
+        "result": "30 passed, 3 skipped, 78 warnings in 51.69s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py services/source_ingestion/tests/test_runtime_isolation.py services/source_ingestion/tests/test_runtime_latest_source_record.py scripts/test_rebuild_keyed_broker_top.py",
+        "exit_code": 0,
+        "result": "112 passed across 4 batches (31 + 63 + 14 + 4)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && env -u PYTHONPATH /usr/bin/python3 scripts/backfill_keyed_aux_datasets.py --help",
+        "exit_code": 0,
+        "result": "check_storage_manifest passed=true, entries=390, failures=[]; bare /usr/bin/python3 runs scripts/backfill_keyed_aux_datasets.py without PYTHONPATH"
+      }
+    ],
+    "new_focused_tests": [
+      "test_daily_bars_store.py::test_keyed_aux_datasets_write_time_summaries_coverage_and_stale_refusal",
+      "test_market_data_storage.py::test_survivorship_aux_datasets_write_keyed_only_without_changing_other_datasets_or_defaults",
+      "test_market_data_storage.py::test_runtime_collector_market_source_record_readback_supports_keyed_gzip",
+      "test_collector_bundle_connector.py::test_identical_suspension_bundle_redelivery_writes_zero_files_and_keeps_healthy_boundary",
+      "test_survivorship_attestation.py::test_keyed_aux_equivalence_all_ac5_shapes_and_single_date_stale_fallback (full-market and projected)",
+      "test_survivorship_attestation.py::test_backfill_keyed_aux_datasets_dry_run_apply_and_disagreements",
+      "test_candidate_pool_market_feed.py::test_auxiliary_writers_keep_existing_file_layout_without_new_file_family (updated for keyed-only + zero part reads)"
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-AUX-RAW-CACHE-DAILY-ENDDATE-RETENTION",
+      "owner_domain": "market-data (owner cb4f6795)",
+      "register_class": "RC3",
+      "location": "services/source_ingestion/connectors/collector_bundle.py:_write_raw and services/source_ingestion/retention.py",
+      "finding": "Identical re-delivered survivorship aux bundles now write 0 files and 0 bytes (skipping raw cache, boundary ack, and keyed writes). However, when a daily suspension bundle's item payload changes (e.g. TWSE TWTAWU endDate advances by 1 day, producing a new raw_sha256), CollectorBundleAdapter still writes a new raw/collector-tw-trading-suspension/tw_trading_suspension/date=*/bundle-* cache directory, and retention.py does not currently sweep raw/.",
+      "action": "Attach to RC3 WP3.1 (raw bundle cache retention) for market-data coordinator disposition."
+    },
+    {
+      "id": "RESIDUAL-AUX-LEGACY-NORMALIZED-RUN-FILES-CLEANUP",
+      "owner_domain": "market-data (owner cb4f6795)",
+      "register_class": "RC3",
+      "location": "hosted /data/source-ingest/market_data_store/normalized/{tw_trading_suspension,tw_trading_holidays,tw_market_status_capture}/",
+      "finding": "Per AC3/AC6, this task stops new run-file writes for the three datasets and intentionally leaves the existing ~12,893 legacy run files (~518 MB on hosted) untouched.",
+      "action": "After hosted backfill (--apply) and the AC7 read-only equivalence probe pass, open or authorize a separate operator cleanup step to reclaim the ~518 MB of legacy normalized run files."
+    }
+  ]
+}

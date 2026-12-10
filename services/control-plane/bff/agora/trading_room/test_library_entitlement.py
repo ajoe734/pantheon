@@ -1,0 +1,450 @@
+"""Governed Library entitlement: derived from verified identity claims, fail-closed, never allow-all."""
+from __future__ import annotations
+
+from ..router import make_fail_closed_entitlement_fn  # noqa: F401  (agora.router)
+from .library_entitlement import claimed_data_sources, make_governed_library_entitlement_provider
+
+
+def test_claims_grant_only_declared_sources_and_ignore_wildcard():
+    ident = {"user_id": "u", "tenant_id": "t", "claims": {
+        "scope": "agora:data:market_ohlcv agora:data:*", "data_sources": ["paper_book", "bad!id"]}}
+    assert claimed_data_sources(ident) == {"market_ohlcv", "paper_book"}
+    assert claimed_data_sources({"user_id": "u"}) == frozenset()
+
+
+def test_provider_positive_negative_and_fail_closed():
+    prov = make_governed_library_entitlement_provider(lambda: {"market_ohlcv", "paper_book"})
+    fn = make_fail_closed_entitlement_fn(prov)
+    assert fn("t", "u", claimed_sources={"market_ohlcv", "secret_src"}) == {"market_ohlcv"}  # positive + unknown denied
+    assert fn("t", "u") == set()  # unclaimed => deny
+    assert fn("", "u", claimed_sources={"market_ohlcv"}) == set()
+
+    def boom():
+        raise RuntimeError("registry down")
+    assert make_fail_closed_entitlement_fn(make_governed_library_entitlement_provider(boom))(
+        "t", "u", claimed_sources={"market_ohlcv"}) == set()
+    assert make_fail_closed_entitlement_fn(None)("t", "u", claimed_sources={"x"}) == set()
+
+
+def test_workspace_route_translates_receipt_413_429(monkeypatch):
+    import pytest
+    from .library_models import LibraryError, quota_error
+    from .library_test_support import Clock, h, idem, make_app
+    from .store import TradingRoomStore
+
+    for exc, status in ((quota_error("library_quota_reached", "q"), 429),
+                        (LibraryError(413, "REQUEST_TOO_LARGE", "idempotency_response_too_large", "big"), 413)):
+        store = TradingRoomStore()
+        client = make_app(store, Clock())
+        orig = store._record_receipt
+
+        def boom(*a, _exc=exc, **k):
+            raise _exc
+        monkeypatch.setattr(store, "_record_receipt", boom)
+        r = client.post("/bff/agora/strategies/strat-wb/trading-room/proposals",
+                        headers=h("u1", "t1", **{"Idempotency-Key": idem()}), json={"strategyVersion": "V4"})
+        assert r.status_code == status, r.text
+        monkeypatch.setattr(store, "_record_receipt", orig)
+
+
+def test_user_retained_payload_bytes_counts_idempotency_receipts():
+    from .library_models import IdempotencyContext
+    from .store import TradingRoomStore
+
+    store = TradingRoomStore()
+    before = store.user_retained_payload_bytes("t1", "u1")
+    ctx = IdempotencyContext("library.test", "res", "k1", "sha")
+    store.record_idempotency_receipt("t1", "u1", ctx, status=200, etag=None,
+                                     body={"x": "y" * 2000}, ref={}, now="2026-06-22T10:00:00Z")
+    after = store.user_retained_payload_bytes("t1", "u1")
+    assert after - before >= 2000
+    assert store.user_retained_payload_bytes("t1", "u2") == 0
+
+
+def test_dependency_lock_populates_plugins_vega_and_factor_rules():
+    import pytest
+    from .library_models import LibraryError
+    from .library_service import LibraryService
+
+    svc = LibraryService.__new__(LibraryService)
+    digest = "a" * 64
+    widgets = [
+        {"widgetType": "factor_series", "id": "w1", "query": {"rule_ref": "r1", "rule_digest": digest},
+         "rendererAdapter": "vega_lite",
+         "dependencyPins": {"vega": {"vega_lite": "5.21.0", "vega": "5.30.0", "vega_interpreter": "1.0.0"}}},
+        {"widgetType": "plug", "id": "w2", "query": {}, "plugin": {
+            "plugin_id": "p", "plugin_version": "1.2.3", "artifact_digest": "sha256:" + "b" * 64,
+            "host_api_version": "1.0.0"}},
+    ]
+    assert svc._factor_rule_pins(widgets)[0]["rule_digest"] == digest
+    assert svc._vega_runtime(widgets)["adapter_contract_version"] == "1.0.0"
+    assert svc._plugin_pins(widgets, {})[0]["plugin_version"] == "1.2.3"
+    assert svc._vega_runtime([{"widgetType": "x", "query": {}}]) is None
+    with pytest.raises(LibraryError):
+        svc._vega_runtime([{"rendererAdapter": "vega_lite"}])
+    with pytest.raises(LibraryError):
+        svc._factor_rule_pins([{"query": {"rule_ref": "r", "rule_digest": "latest"}}])
+
+
+def test_vega_runtime_rejects_unpinned_versions():
+    import pytest
+    from .library_models import LibraryError
+    from .library_service import LibraryService
+
+    svc = LibraryService.__new__(LibraryService)
+    for bad in ("latest", "^5.30.0", "*"):
+        for key in ("vega_lite", "vega", "vega_interpreter"):
+            pins = {"vega_lite": "5.21.0", "vega": "5.30.0", "vega_interpreter": "1.0.0", key: bad}
+            with pytest.raises(LibraryError):
+                svc._vega_runtime([{"rendererAdapter": "vega_lite", "dependencyPins": {"vega": pins}}])
+    with pytest.raises(LibraryError):
+        svc._assert_pinned({"registry": {"registry_version": "widget_registry.v3"},
+                            "vega_runtime": {"adapter_contract_version": "^1.0.0",
+                                             "release_build_manifest_ref": "vega-lite@5.21.0+vega@5.30.0"}})
+
+
+def test_replay_snapshot_missing_translates_to_409_not_500():
+    from .library_models import LibraryError
+    err = LibraryError(409, "RESOURCE_CONFLICT", "library_replay_snapshot_missing", "missing")
+    assert err.status == 409
+    import inspect
+    from .routes import library as routes_library
+    assert "guard(lambda: library.workspace_for_receipt" in inspect.getsource(routes_library)
+
+
+def test_library_known_sources_cover_all_registry_releases():
+    import inspect
+    from ...core import app_factory
+    src = inspect.getsource(app_factory)
+    assert "for version in REGISTRY_RELEASE_FILES" in src
+    from ..widget_registry import REGISTRY_RELEASE_FILES, load_registry
+    union = set()
+    for v in REGISTRY_RELEASE_FILES:
+        entries, _ = load_registry(v)
+        union.update(s for e in entries.values() for s in (e.get("allowed_data_sources") or []))
+    assert "agora.factor.series" in union
+
+
+# --------------------------------------------------------------------------------------------------
+# Registry v4: Library vega_lite / approved plugin admission, immutability, /bff/version identity
+# --------------------------------------------------------------------------------------------------
+
+_LIB = "/bff/agora/library"
+_V4 = "widget_registry.v4"
+_VEGA_PINS = {"vega_lite": "6.5.0", "vega": "6.4.0", "vega_interpreter": "2.3.2"}
+_PLUGIN_ID = "candidate-funnel-bars"
+_PLUGIN_DIGESTS = {
+    "1.0.0": "sha256:ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d",
+    "1.1.0": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f",
+}
+
+
+def _checksum(version):
+    from ..widget_registry import load_registry
+    return load_registry(version)[1]
+
+
+def _common(widget_id, widget_type, source, chart, interactions):
+    return {
+        "id": widget_id, "widgetType": widget_type, "title": widget_id, "purpose": "proof",
+        "whyIncluded": "proof", "dataSource": source,
+        "query": {"filters": {"strategy_id": "strat-1"}, "sort": {}, "limit": 200, "window": "20d"},
+        "chartSpec": chart, "interactions": interactions,
+        "placement": {"x": 0, "y": 0, "width": 4, "height": 3, "minWidth": 3, "minHeight": 2, "maxWidth": 12, "maxHeight": 8},
+        "minSize": {"width": 3, "height": 2}, "maxSize": {"width": 12, "height": 8},
+        "sensitivity": "user_private", "visible": True,
+    }
+
+
+def _vega_chart():
+    return {
+        "spec_version": "2.1",
+        "chart": {"node_type": "layer", "node_id": "flow_layer", "children": [
+            {"node_type": "leaf", "node_id": "price_line", "kind": "line", "encodings": {
+                "x": {"field": "trade_date", "type": "temporal"}, "y": {"field": "close", "type": "quantitative"}}},
+            {"node_type": "leaf", "node_id": "flow_area", "kind": "area", "encodings": {
+                "x": {"field": "trade_date", "type": "temporal"}, "y": {"field": "cumulative_net_value", "type": "quantitative"}}},
+        ]},
+        "selections": [{"selection_id": "brush", "type": "interval", "fields": ["trade_date"], "encodings": ["x"],
+                        "resolve": "global", "group_id": "desk_sync"}],
+        "interactions": [{"kind": "request_widget_revision"}],
+    }
+
+
+def _vega_widget(*, version=_V4, **override):
+    widget = _common("v4_vega_overlay", "branch_flow_price_overlay", "winner_branch.branch_flow_daily", _vega_chart(),
+                     [{"kind": "request_widget_revision"}])
+    pins = {"registry": {"version": version, "checksum": _checksum(version)}, "vega": dict(_VEGA_PINS)}
+    widget.update(rendererAdapter="vega_lite", renderer_adapter="vega_lite", registryVersion=version,
+                  registry_version=version, registryChecksum=_checksum(version), dependency_pins=pins)
+    widget.update(override)
+    return widget
+
+
+def _factor_widget():
+    chart = {"spec_version": "2.1", "chart": {"node_type": "leaf", "node_id": "series", "kind": "line", "encodings": {
+        "x": {"field": "timestamp", "type": "temporal"}, "y": {"field": "value", "type": "quantitative"}}}}
+    widget = _common("v4_factor_series", "factor_series", "agora.factor.series", chart, [{"kind": "request_widget_revision"}])
+    widget["query"] = {"rule_ref": "factor_momentum_20d", "rule_digest": "7" * 64, "dataset_ref": "tw_price_daily"}
+    widget.update(rendererAdapter="vega_lite", registryVersion=_V4, registryChecksum=_checksum(_V4),
+                  dependencyPins={"registry": {"version": _V4, "checksum": _checksum(_V4)}, "vega": dict(_VEGA_PINS)})
+    return widget
+
+
+def _plugin_pin(version="1.1.0", **override):
+    pin = {"plugin_id": _PLUGIN_ID, "plugin_version": version, "artifact_digest": _PLUGIN_DIGESTS[version],
+           "host_api_version": "1.0.0"}
+    pin.update(override)
+    return pin
+
+
+def _plugin_widget(version="1.1.0", *, plugin_override=None, **override):
+    chart = {"spec_version": "1.0", "kind": "sankey", "encodings": {
+        "source": {"field": "source", "type": "nominal"}, "target": {"field": "target", "type": "nominal"},
+        "value": {"field": "flow", "type": "quantitative"}}, "transforms": [], "tooltip_fields": [],
+        "thresholds": [], "click_action": {"kind": "request_widget_revision"}, "options": {}}
+    widget = _common("v4_candidate_funnel", "candidate_funnel", "agora.candidate.members", chart,
+                     [{"kind": "filter_workspace"}, {"kind": "open_candidate"}, {"kind": "request_widget_revision"}])
+    pin = _plugin_pin(version, **(plugin_override or {}))
+    widget.update(renderMode="plugin", registryVersion=_V4, registryChecksum=_checksum(_V4),
+                  plugin={**pin, "config": {}},
+                  dependencyPins={"registry": {"version": _V4, "checksum": _checksum(_V4)}, "plugin": pin})
+    widget.update(override)
+    return widget
+
+
+def _client():
+    from .library_test_support import Clock, make_app
+    from .store import TradingRoomStore
+    return make_app(TradingRoomStore(), Clock())
+
+
+def _create(client, payload, kind="widget"):
+    from .library_test_support import h, idem
+    return client.post(f"{_LIB}/assets", headers=h(**{"Idempotency-Key": idem()}),
+                       json={"assetKind": kind, "title": "v4 proof", "payload": payload})
+
+
+def _publish(client, created):
+    from .library_test_support import h, idem
+    asset_id = created.json()["data"]["asset"]["assetId"]
+    pre = client.post(f"{_LIB}/assets/{asset_id}/publish-preview", headers=h(), json={"targetVisibility": "tenant_published"})
+    assert pre.status_code == 200, pre.text
+    data = pre.json()["data"]
+    return client.post(f"{_LIB}/assets/{asset_id}/releases",
+                       headers=h(**{"Idempotency-Key": idem(), "If-Match": created.headers["etag"]}),
+                       json={"targetVisibility": "tenant_published", "confirmationToken": data["confirmationToken"],
+                             "previewDigest": data["previewDigest"]})
+
+
+def test_v4_registry_is_immutable_successor_with_approved_plugin():
+    import hashlib
+    import json
+    from ..widget_registry import REGISTRY_RELEASE_FILES, _SPECS_DIR, check_registry_drift, load_registry
+
+    pinned = {
+        "widget_registry.v1": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+        "widget_registry.v2": "b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+        "widget_registry.v3": "54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f",
+    }
+    for version, sha in pinned.items():
+        with open(REGISTRY_RELEASE_FILES[version], "rb") as fh:
+            assert hashlib.sha256(fh.read()).hexdigest() == sha, version
+    v3, _ = load_registry("widget_registry.v3")
+    v4, checksum = load_registry(_V4)
+    assert len(v4) == 43 and set(v4) == set(v3)
+    assert {k for k in v4 if v4[k] != v3[k]} == {"candidate_funnel"}
+    funnel = v4["candidate_funnel"]
+    assert funnel["allowed_renderer_adapters"] == ["echarts", "plugin"] and funnel["renderer"] == "plugin"
+    plugin = funnel["plugin"]
+    assert (plugin["plugin_id"], plugin["host_api_version"]) == (_PLUGIN_ID, "1.0.0")
+    assert {v["plugin_version"]: v["artifact_digest"] for v in plugin["approved_versions"]} == _PLUGIN_DIGESTS
+    with open(f"{_SPECS_DIR}/widget_registry.release.json") as fh:
+        releases = {r["registry_version"]: r for r in json.load(fh)["releases"]}
+    assert releases[_V4]["state"] == "active" and releases[_V4]["sha256"] == checksum
+    assert check_registry_drift() == []
+
+
+def test_vega_lite_widget_saves_and_publishes_with_explicit_v4_pin():
+    client = _client()
+    created = _create(client, _vega_widget())
+    assert created.status_code == 201, created.text
+    release = _publish(client, created)
+    assert release.status_code == 201, release.text
+    lock = release.json()["data"]["release"]["dependencyLock"]
+    assert lock["registry"] == {"registry_version": _V4, "registry_checksum": _checksum(_V4)}
+    assert lock["vega_runtime"]["release_build_manifest_ref"] == "vega-lite@6.5.0+vega@6.4.0"
+
+
+def test_vega_lite_resolves_v4_without_pin_and_keeps_v3_pin_compatible():
+    client = _client()
+    bare = _vega_widget()
+    for key in ("registryVersion", "registry_version", "registryChecksum", "registry_checksum"):
+        bare.pop(key, None)
+    bare["dependency_pins"] = {"vega": dict(_VEGA_PINS)}
+    inferred = _publish(client, _create(client, bare))
+    assert inferred.json()["data"]["release"]["dependencyLock"]["registry"]["registry_version"] == _V4
+    v3 = _vega_widget(version="widget_registry.v3")
+    published = _publish(client, _create(client, v3))
+    assert published.status_code == 201, published.text
+    assert published.json()["data"]["release"]["dependencyLock"]["registry"]["registry_version"] == "widget_registry.v3"
+
+
+def test_factor_series_vega_widget_saves_and_publishes():
+    client = _client()
+    created = _create(client, _factor_widget())
+    assert created.status_code == 201, created.text
+    release = _publish(client, created)
+    assert release.status_code == 201, release.text
+    assert release.json()["data"]["release"]["dependencyLock"]["factor_rules"][0]["rule_ref"] == "factor_momentum_20d"
+
+
+def test_plugin_widget_saves_and_publishes_for_each_approved_version():
+    client = _client()
+    for version in ("1.1.0", "1.0.0"):
+        created = _create(client, _plugin_widget(version))
+        assert created.status_code == 201, created.text
+        release = _publish(client, created)
+        assert release.status_code == 201, release.text
+        lock = release.json()["data"]["release"]["dependencyLock"]
+        assert lock["registry"]["registry_version"] == _V4
+        assert lock["plugins"] == [{"widget_type": "candidate_funnel", **_plugin_pin(version)}]
+
+
+def test_workspace_template_with_vega_and_plugin_widgets_publishes_on_v4():
+    client = _client()
+    view = {"id": "v4_view", "title": "v4", "purpose": "proof", "order": 1, "layoutTemplate": "grid",
+            "widgets": [_vega_widget(), _plugin_widget()], "widgetCount": 2}
+    created = _create(client, {"views": [view]}, kind="workspace_template")
+    assert created.status_code == 201, created.text
+    release = _publish(client, created)
+    assert release.status_code == 201, release.text
+    lock = release.json()["data"]["release"]["dependencyLock"]
+    assert lock["registry"]["registry_version"] == _V4 and lock["plugins"] and lock["vega_runtime"]
+
+
+def _reason(response):
+    detail = response.json()["detail"]
+    return detail.get("reason"), detail.get("message", "")
+
+
+def test_unapproved_plugins_are_rejected():
+    client = _client()
+    for override in ({"plugin_id": "rogue-bars"}, {"artifact_digest": "sha256:" + "0" * 64},
+                     {"host_api_version": "2.0.0"}):
+        r = _create(client, _plugin_widget(plugin_override=override))
+        assert r.status_code == 422 and _reason(r)[0] == "library_schema_or_registry_incompatible", (override, r.text)
+    unapproved = _plugin_widget()
+    unapproved["plugin"].update(plugin_version="1.2.0")
+    unapproved["dependencyPins"]["plugin"]["plugin_version"] = "1.2.0"
+    assert _create(client, unapproved).status_code == 422
+    configured = _plugin_widget()
+    configured["plugin"]["config"] = {"remote_url": "x"}
+    assert _create(client, configured).status_code == 422
+    wrong_widget = _factor_widget()
+    wrong_widget.pop("rendererAdapter")
+    wrong_widget["plugin"] = {**_plugin_pin(), "config": {}}
+    assert _create(client, wrong_widget).status_code == 422
+    mismatch = _plugin_widget()
+    mismatch["dependencyPins"]["plugin"]["artifact_digest"] = _PLUGIN_DIGESTS["1.0.0"]
+    assert _create(client, mismatch).status_code == 422
+    on_v3 = _plugin_widget(registryVersion="widget_registry.v3", registryChecksum=_checksum("widget_registry.v3"))
+    on_v3["dependencyPins"]["registry"] = {"version": "widget_registry.v3", "checksum": _checksum("widget_registry.v3")}
+    assert _create(client, on_v3).status_code == 422
+    adapter_only = _plugin_widget()
+    adapter_only.pop("plugin")
+    adapter_only.pop("dependencyPins")
+    assert _create(client, adapter_only).status_code == 422
+
+
+def test_unpinned_vega_dependencies_are_rejected():
+    client = _client()
+    no_pins = _vega_widget()
+    no_pins["dependency_pins"].pop("vega")
+    r = _create(client, no_pins)
+    assert r.status_code == 422 and _reason(r)[0] == "library_unpinned_dependency_rejected", r.text
+    for bad in ("latest", "^6.5.0", "6", "~6.5.0"):
+        widget = _vega_widget()
+        widget["dependency_pins"]["vega"]["vega_lite"] = bad
+        r = _create(client, widget)
+        assert r.status_code == 422 and _reason(r)[0] == "library_unpinned_dependency_rejected", (bad, r.text)
+    partial = _vega_widget()
+    partial["dependency_pins"]["vega"].pop("vega_interpreter")
+    assert _create(client, partial).status_code == 422
+    on_echarts = _vega_widget(rendererAdapter="echarts", renderer_adapter="echarts")
+    assert _create(client, on_echarts).status_code == 422
+
+
+def test_registry_pin_conflicts_and_checksum_mismatch_fail_closed():
+    client = _client()
+    wrong = "sha256:" + "0" * 64
+    for override in ({"registryChecksum": wrong, "registry_checksum": wrong}, {"registryVersion": "widget_registry.v3"},
+                     {"registryVersion": "widget_registry.v9", "registry_version": "widget_registry.v9"},
+                     {"rendererAdapter": "echarts"}):
+        r = _create(client, _vega_widget(**override))
+        assert r.status_code == 422 and _reason(r)[0] == "library_schema_or_registry_incompatible", (override, r.text)
+    pins_wrong = _vega_widget()
+    pins_wrong["dependency_pins"]["registry"]["checksum"] = wrong
+    assert _create(client, pins_wrong).status_code == 422
+    view = {"id": "v", "title": "v", "purpose": "p", "order": 1, "layoutTemplate": "grid", "widgetCount": 2,
+            "widgets": [_vega_widget(), _vega_widget(version="widget_registry.v3", id="other")]}
+    assert _create(client, {"views": [view]}, kind="workspace_template").status_code == 422
+
+
+def test_plain_widgets_keep_default_registry_and_vega_specs_stay_out_of_v2():
+    from ..widget_registry import DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS, load_registry
+    from .library_test_support import make_workspace, sample_widget
+    assert DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS == "widget_registry.v2"
+    client = _client()
+    ws = make_workspace(client)
+    created = _create(client, sample_widget(ws["workspace"]))
+    assert created.status_code == 201, created.text
+    lock = _publish(client, created).json()["data"]["release"]["dependencyLock"]
+    assert lock["registry"]["registry_version"] == "widget_registry.v2"
+    v2_entries, _ = load_registry("widget_registry.v2")
+    assert "vega_lite" in v2_entries["branch_flow_price_overlay"]["allowed_renderer_adapters"]
+    # an explicit v2 pin stays honoured (v2 immutability), never silently upgraded to v4
+    pinned_v2 = _create(client, _vega_widget(version="widget_registry.v2"))
+    assert pinned_v2.status_code == 201, pinned_v2.text
+    assert _publish(client, pinned_v2).json()["data"]["release"]["dependencyLock"]["registry"][
+        "registry_version"] == "widget_registry.v2"
+
+
+def test_bff_version_publishes_registry_release_matching_manifest():
+    import json
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ...core.app_factory import create_core_router, create_version_handler, sem_bff_version_default
+    from ..widget_registry import _RELEASE_MANIFEST_PATH
+
+    with open(_RELEASE_MANIFEST_PATH) as fh:
+        latest = [r for r in json.load(fh)["releases"] if r["state"] == "active"][-1]
+    for handler in (sem_bff_version_default, create_version_handler(source_commit_fn=lambda: "a" * 40)):
+        app = FastAPI()
+        app.include_router(create_core_router({"sem_bff_version": handler}))
+        body = TestClient(app).get("/bff/version").json()
+        assert body["registry_release"] == latest["registry_version"] == _V4
+        assert body["registry_release_sha256"] == latest["sha256"] == _checksum(_V4)
+        assert body["service"] == "operator-bff" and body["version"] == "0.2.0"
+
+
+def test_v4_plugin_and_vega_widgets_install_into_a_workspace_and_revalidate():
+    from .library_test_support import h, idem, make_workspace
+    client = _client()
+    ws = make_workspace(client)
+    for payload in (_plugin_widget(), _vega_widget()):
+        release = _publish(client, _create(client, payload))
+        assert release.status_code == 201, release.text
+        release_id = release.json()["data"]["release"]["releaseId"]
+        preview = client.post(f"{_LIB}/installations/preview", headers=h(**{"Idempotency-Key": idem()}),
+                              json={"releaseId": release_id, "workspaceId": ws["workspace"]["id"]})
+        assert preview.status_code == 201, preview.text
+        assert preview.json()["data"]["canActivate"] is True
+        applied = client.post(f"{_LIB}/installations/apply",
+                              headers=h(**{"Idempotency-Key": idem(), "If-Match": ws["etag"]}),
+                              json={"previewId": preview.json()["data"]["previewId"]})
+        assert applied.status_code == 200, applied.text
+        data = applied.json()["data"]
+        installed = [w for v in data["workspace"]["views"] for w in v["widgets"] if w["id"].startswith(payload["id"])]
+        assert len(installed) == 1 and installed[0]["registryVersion"] == _V4
+        ws = {"workspace": data["workspace"], "etag": applied.headers["etag"]}

@@ -781,6 +781,7 @@ def _fixture_paper_policy(pool_id: str, *, policy_id: str | None = None, version
         "max_leverage": 2.0,
         "max_single_name_weight": 0.2,
         "min_cash_reserve_pct": 0.1,
+        "drawdown_actions": {"warn": 0.04, "risk_off": 0.08},
         "allowed_asset_classes": ["equity", "future"],
     }
 
@@ -5755,7 +5756,8 @@ def test_old_request_requires_verified_matching_real_persona(mismatch):
 # --- paper automated gate for pool risk-policy proposals (operator decision P-4) ---------------------
 
 _GATE_LOW_POLICY = {"risk_policy_id": "rp-pool", "version": "2.0", "gross_limit": 1.0, "net_limit": 1.0,
-                    "max_leverage": 1.0, "max_single_name_weight": 0.20, "min_cash_reserve_pct": 0.10}
+                    "max_leverage": 1.0, "max_single_name_weight": 0.20, "min_cash_reserve_pct": 0.10,
+                    "drawdown_actions": {"warn": 0.04, "risk_off": 0.08}}
 
 
 def _gate_coordinator(monkeypatch, *, fail=False):

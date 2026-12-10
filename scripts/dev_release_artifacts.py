@@ -61,6 +61,8 @@ STACK_POLL_SECONDS = 5
 STACK_FORMAT = (
     '{"service":{{json (index .Config.Labels "com.docker.compose.service")}},'
     '"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},'
+    '"container_number":{{json (index .Config.Labels "com.docker.compose.container-number")}},'
+    '"name":{{json .Name}},"image":{{json .Config.Image}},'
     '"image_id":{{json .Image}},"status":{{json .State.Status}},"exit_code":{{json .State.ExitCode}},'
     '"started_at":{{json .State.StartedAt}},'
     '"health_test":{{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{else}}null{{end}},'
@@ -361,12 +363,16 @@ def _duration_seconds(value):
 
 def restore_up_deadline(model, names):
     """Largest selected-service health budget + 120 s margin, 300..900 s."""
-    declared = model.get("services") if isinstance(model, dict) else None
+    # Compose omits "services" when no profile selects any: the services asked for are then absent.
+    declared = model.get("services", {}) if isinstance(model, dict) else None
     if not isinstance(declared, dict):
         raise ArtifactError("Compose configuration has no services")
+    absent = sorted(set(names) - set(declared))
+    if absent:
+        raise StackError("Compose configuration omits services to start: " + ", ".join(absent), absent)
     budgets = [0]
     for name in names:
-        row = declared.get(name, {})
+        row = declared[name]
         health = row.get("healthcheck", {})
         if not health or health.get("disable") or health.get("test") == ["NONE"]:
             continue
@@ -513,6 +519,26 @@ def _document_bytes(path: Path) -> bytes:
         return raw
 
 
+STACK_OPTIONAL_KEYS = ("started_at", "container_number", "name", "image")
+
+
+def _not_compose_created(row: dict) -> str | None:
+    """Why a project-labelled container is not a Compose-created service container, else None.
+
+    A `docker run` from a service image inherits the image's project and service
+    labels, so only oneoff exactly False plus a container-number label counts.
+    """
+    if row.get("oneoff") == "True":
+        return "compose one-off (oneoff True)"
+    if row.get("oneoff") != "False":
+        return "not created by Compose (oneoff label is not False)"
+    # STACK_FORMAT always emits the key ("" when the label is absent); a row
+    # without it comes from a pre-label inspect shape and is not judged on it.
+    if "container_number" in row and not row["container_number"]:
+        return "not created by Compose (no container-number label)"
+    return None
+
+
 def _current(docker: Docker, service: str, *, require_healthy: bool = True) -> dict:
     ids = docker.call("ps", "--all", "--quiet", "--filter", "label=com.docker.compose.project=pantheon",
                       "--filter", f"label=com.docker.compose.service={service}").split()
@@ -520,7 +546,7 @@ def _current(docker: Docker, service: str, *, require_healthy: bool = True) -> d
         rows = {service: []}
         for container_id in ids:
             row = _json(docker.call("inspect", "--format", STACK_FORMAT, container_id))
-            if isinstance(row, dict) and row.get("oneoff") != "True":
+            if isinstance(row, dict) and _not_compose_created(row) is None:
                 rows[service].append({**row, "container_id": container_id})
         try:
             _drop_never_started(docker, rows)
@@ -679,18 +705,28 @@ def _drop_never_started(docker: Docker, rows: dict[str, list[dict]], check_lease
     return removed
 
 
-def _stack_rows(docker: Docker) -> dict[str, list[dict]]:
-    """Every non-one-off Compose container of the project, by service."""
+def _stack_rows(docker: Docker, ignored: list | None = None) -> dict[str, list[dict]]:
+    """Every Compose-created (oneoff False, numbered) container of the project, by service.
+
+    Other project-labelled containers are left out; when `ignored` is given each
+    is appended as a name/service/image/reason record (no env, config or command).
+    """
     ids = docker.call("ps", "--all", "--quiet", "--filter", "label=com.docker.compose.project=pantheon").split()
     rows: dict[str, list[dict]] = {}
     for container_id in ids:
         _match(container_id, re.compile(r"[0-9a-f]{12,64}"), "container ID")
         row = _json(docker.call("inspect", "--format", STACK_FORMAT, container_id))
         # started_at is optional on input: absent means "treat as started" (never removable).
-        _keys({k: v for k, v in row.items() if k != "started_at"},
+        _keys({k: v for k, v in row.items() if k not in STACK_OPTIONAL_KEYS},
               ("service", "oneoff", "image_id", "status", "exit_code", "health_test", "health"), "stack container")
-        if row["oneoff"] == "True":
+        reason = _not_compose_created(row)
+        if reason:
+            if ignored is not None:
+                ignored.append({"name": str(row.get("name") or container_id).lstrip("/"), "service": row["service"],
+                                "image": str(row.get("image") or row["image_id"]), "reason": reason})
             continue
+        for key in ("container_number", "name", "image"):
+            row.pop(key, None)
         _match(row["service"], SERVICE_NAME, "Compose service name")
         _match(row["image_id"], IMAGE, "container image ID")
         row["container_id"] = container_id
@@ -927,7 +963,10 @@ def capture_stack(*, docker: Docker, source_sha: str, check_lease: Callable[[], 
     """
     _match(source_sha, SHA, "source SHA")
     check_lease()
-    first = _stack_rows(docker)
+    ignored: list[dict] = []
+    first = _stack_rows(docker, ignored)
+    for entry in ignored:
+        print(f"ignored container {entry['name']} service {entry['service']} image {entry['image']}: {entry['reason']}", flush=True)
     removed = _drop_never_started(docker, first, check_lease)
     for entry in removed:
         print(f"removed never-started container {entry['container_id'][:12]} of service {entry['service']}", flush=True)
@@ -1272,7 +1311,10 @@ def restore_images(raw: bytes, *, expected_sha256: str, expected_source_sha: str
             command.extend(("-f", str(path)))
         command.extend(("-f", str(override)))
         check_lease()
-        model = _json(docker.call(*command, "config", "--format", "json").encode())
+        # Every service is profiled and the driver empties COMPOSE_PROFILES, so
+        # a render without --profile has no services and hides every health budget.
+        model = _json(docker.call(*command[:3], "--profile", "*", *command[3:],
+                                  "config", "--format", "json").encode())
         seconds = restore_up_deadline(model, names)
         command.extend(("up", "-d", "--no-build", "--pull", "never", *tail, *names))
         check_lease()
