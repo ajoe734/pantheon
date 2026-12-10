@@ -1932,7 +1932,9 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                             if row.get("history_window")
                             else {}
                         ),
-                        "body": json.dumps(normalized_row, ensure_ascii=False, sort_keys=True),
+                        **({} if dataset == "tw_industry_classification" else
+                           {"body": json.dumps(normalized_row, ensure_ascii=False, sort_keys=True)}),
+                        **({"raw_storage_policy": {"compression": "gzip"}} if dataset == "tw_industry_classification" else {}),
                         "access_scope": ["public", "research"],
                         "license_scope": "official_reference",
                         "schema_hash": _DATASET_SCHEMA_HASHES[dataset],
@@ -3999,9 +4001,9 @@ def normalize_industry_classification_rows(
         item.update(industry_code=int(code), industry_code_raw=code, observed_at=observed,
                     source_report_date=_roc_date_to_iso(_first(row, "出表日期", "Date")))
         # Only what the readers need plus provenance: the provider row carries 32-33 company fields (~1.2 KB) of which
-        # none but the code, the name and the report date is read; storing them four times (raw, normalized, record,
-        # body) would be the whole disk cost of this dataset.
-        item["raw_row"] = {k: row[k] for k in (symbol_key, industry_key, "出表日期", "Date") if k in row}
+        # none but the code, the name and the report date is read; storing them in every copy (raw, normalized,
+        # record, body) would be the whole disk cost of this dataset.
+        item.pop("raw_row", None)  # code, name, report date and provenance are already fields of the row
         out.append(item)
     return tuple(out)
 

@@ -327,18 +327,16 @@ def _industry_codes(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     return codes
 
 
-def latest_stored_industry_codes(root: str | Path, venue: str) -> dict[str, str] | None:
-    """Complete list of ``venue`` from its newest stored run file, or None when nothing is stored.
+INDUSTRY_RETAINED_LISTS_PER_VENUE = 60
 
-    Reads only ``normalized/tw_industry_classification/date=*/``: newest partition first and, inside one
-    partition, the newest file that holds the venue.
-    """
+
+def _industry_venue_files(root: str | Path, venue: str) -> list[tuple[str, int, Path, dict[str, str]]]:
+    """Stored run files of ``venue``, newest first: (partition, mtime_ns, path, {symbol: code})."""
     base = Path(root) / "normalized" / INDUSTRY_CLASSIFICATION_DATASET
+    found: list[tuple[str, int, Path, dict[str, str]]] = []
     if not base.is_dir():
-        return None
-    for partition in sorted((p for p in base.iterdir() if p.is_dir() and p.name.startswith("date=")),
-                            key=lambda p: p.name, reverse=True):
-        candidates: list[tuple[int, str, dict[str, str]]] = []
+        return found
+    for partition in (p for p in base.iterdir() if p.is_dir() and p.name.startswith("date=")):
         for path in partition.glob("*.jsonl"):
             rows: list[Mapping[str, Any]] = []
             try:
@@ -349,13 +347,36 @@ def latest_stored_industry_codes(root: str | Path, venue: str) -> dict[str, str]
                     row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else meta
                     if str(row.get("venue") or meta.get("venue") or "").upper() == venue.upper():
                         rows.append(row)
+                mtime = path.stat().st_mtime_ns
             except (OSError, ValueError):
                 continue
             if rows:
-                candidates.append((path.stat().st_mtime_ns, path.name, _industry_codes(rows)))
-        if candidates:
-            return max(candidates, key=lambda c: (c[0], c[1]))[2]
-    return None
+                found.append((partition.name, mtime, path, _industry_codes(rows)))
+    return sorted(found, key=lambda f: (f[0], f[1], f[2].name), reverse=True)
+
+
+def latest_stored_industry_codes(root: str | Path, venue: str) -> dict[str, str] | None:
+    """Complete list of ``venue`` from its newest stored run file, or None when nothing is stored."""
+    files = _industry_venue_files(root, venue)
+    return files[0][3] if files else None
+
+
+def prune_industry_history(root: str | Path, venue: str, keep: int = INDUSTRY_RETAINED_LISTS_PER_VENUE) -> int:
+    """Keep the newest ``keep`` stored lists of a venue; delete older normalized and raw run files (the cap)."""
+    removed = 0
+    for _partition, _mtime, path, _codes in _industry_venue_files(root, venue)[max(1, int(keep)):]:
+        run = path.stem
+        raw_dir = Path(root) / "raw"
+        targets = [path, *raw_dir.glob(f"*/{INDUSTRY_CLASSIFICATION_DATASET}/{path.parent.name}/{run}.*")]
+        for target in targets:
+            try:
+                target.unlink()
+                removed += 1
+                if not any(target.parent.iterdir()):
+                    target.parent.rmdir()
+            except OSError:
+                continue
+    return removed
 
 
 class MarketDataStorageWriter:
@@ -840,7 +861,8 @@ class MarketDataStorageWriter:
                 }
             )
             raw_only = {str(v) for v in (connector.metadata or {}).get("raw_only_datasets") or ()}
-            for feature_dataset in () if (dataset in raw_only or not feature_files_enabled()) else _feature_targets(dataset_records, connector):
+            for feature_dataset in () if (dataset in raw_only or dataset_slug == INDUSTRY_CLASSIFICATION_DATASET
+                                          or not feature_files_enabled()) else _feature_targets(dataset_records, connector):
                 feature_path = (
                     self.root
                     / "features"
@@ -880,6 +902,9 @@ class MarketDataStorageWriter:
             protected_corporate_action_paths.update(extra_protected_corporate_action_paths)
             self._cleanup_corporate_action_run_files(source=source, protected=protected_corporate_action_paths)
         self._dual_write_daily_bars(grouped, result=result, connector=connector)
+        for venue in sorted({str(_industry_row(r).get("venue") or "").upper() for r in records
+                             if _slug(_dataset_for_record(r, connector)) == INDUSTRY_CLASSIFICATION_DATASET} - {""}):
+            prune_industry_history(self.root, venue)
         return MarketDataStorageManifest(
             ingest_run_id=result.run.ingest_run_id,
             raw_refs=tuple(raw_refs),
