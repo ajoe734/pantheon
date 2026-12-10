@@ -170,7 +170,10 @@ def _base_row(day: date, valuation: Mapping[str, Any], metadata: Mapping[str, An
         cash = _finite((metadata or {}).get("ledger_cash"))
     if cash is None:
         nulls["cash"] = "cash_missing"
+    seen_unavailable = policy.get("_unavailable") if "risk_policy_id" in ref else None
+    extra = {"policy_unavailable": dict(seen_unavailable)} if isinstance(seen_unavailable, Mapping) else {}
     return {
+        **extra,
         "as_of": day.isoformat(), "pool_id": str(pool_id),
         "persona_capital_binding_id": binding, "policy_ref": ref,
         "equity": equity, "initial_cash": _finite((valuation or {}).get("initial_cash")),
@@ -332,13 +335,32 @@ def attach_risk_budget_factor(rows: list[dict[str, Any]], *, budget_full: Option
         row["risk_budget_factor_inputs"] = inputs
 
 
-def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int) -> tuple[list[dict[str, Any]], str]:
+_POLICY_ROW_FIELDS = ("policy_ref", "gross_limit", "drawdown_limit", "drawdown_warn_limit")
+_POLICY_NULL_KEYS = ("gross_limit", "drawdown_limit")
+
+
+def _policy_resolved(row: Mapping[str, Any]) -> bool:
+    ref = row.get("policy_ref")
+    return isinstance(ref, Mapping) and bool(ref.get("risk_policy_id")) and not ref.get("unavailable_reason")
+
+
+def _policy_unavailable(row: Mapping[str, Any]) -> bool:
+    ref = row.get("policy_ref")
+    return isinstance(ref, Mapping) and bool(ref.get("unavailable_reason"))
+
+
+def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int,
+           observed_at: Any = None) -> tuple[list[dict[str, Any]], str]:
     """Insert or replace the one row of (pool, day). Returns (rows, outcome).
 
     Outcomes: inserted, unchanged (duplicate/replay), replaced (late correction, previous digest kept),
     ignored_stale (an older or weaker observation of a day that already has a better one).
     ``rank``: 2 owner valuation, 1 flat/idle derivation. A better-ranked or later valuation wins
     regardless of arrival order.
+
+    Policy facts: for the same pool and day a row whose policy is unavailable never replaces
+    resolved policy facts; the resolved facts stay and ``policy_unavailable`` (reason, observed_at)
+    is kept beside them. A resolved observation replaces an unavailable one of equal or lower rank.
     """
     base = {**base, "_rank": rank}
     new_digest = _digest(base)
@@ -349,6 +371,37 @@ def upsert(rows: list[dict[str, Any]], base: dict[str, Any], *, rank: int) -> tu
             return rows, "unchanged"
         old_key = (row.get("_rank", 1), row.get("valuation_as_of") or "")
         new_key = (rank, base.get("valuation_as_of") or "")
+        if _policy_unavailable(base) and _policy_resolved(row):
+            seen = {"reason": base["policy_ref"]["unavailable_reason"],
+                    "observed_at": observed_at or base.get("valuation_as_of")}
+            kept = row.get("policy_unavailable")
+            if isinstance(kept, Mapping) and str(kept.get("observed_at") or "") > str(seen["observed_at"] or ""):
+                seen = dict(kept)
+            if new_key >= old_key and row.get("_rank", 1) != 0:
+                merged = {**base, **{k: row.get(k) for k in _POLICY_ROW_FIELDS}}
+                nulls = {k: v for k, v in (base.get("nulls_base") or {}).items() if k not in _POLICY_NULL_KEYS}
+                nulls.update({k: v for k, v in (row.get("nulls_base") or {}).items() if k in _POLICY_NULL_KEYS})
+                merged["nulls_base"] = nulls
+            else:
+                merged = {k: v for k, v in row.items()
+                          if k not in ("policy_unavailable", "previous_digest", "revision", "digest")}
+                merged["_rank"] = row.get("_rank", 1)
+            merged["policy_unavailable"] = seen
+            if _digest(merged) == _digest(row) and row.get("policy_unavailable") == seen:
+                return rows, "unchanged"
+            if _digest(merged) == _digest(row):
+                rows[index] = {**row, "policy_unavailable": seen}
+                return rows, "replaced"
+            rows[index] = {**merged, "previous_digest": row.get("digest"),
+                           "revision": int(row.get("revision") or 1) + 1}
+            return rows, "replaced"
+        if _policy_resolved(base) and _policy_unavailable(row) and rank >= row.get("_rank", 1):
+            carried = {"policy_unavailable": row["policy_unavailable"]} if row.get("policy_unavailable") else {}
+            rows[index] = {**base, **carried, "previous_digest": row.get("digest"),
+                           "revision": int(row.get("revision") or 1) + 1}
+            return rows, "replaced"
+        if isinstance(row.get("policy_unavailable"), Mapping) and _policy_resolved(base):
+            base = {**base, "policy_unavailable": row["policy_unavailable"]}
         if new_key < old_key:
             return rows, "ignored_stale"
         if row.get("_rank", 1) == 0 and rank > 0:
@@ -429,6 +482,17 @@ def _taipei_day_after_close(created_at: Any) -> Optional[date]:
     return local.date() if local.time() >= _CLOSES[_DEFAULT_MARKET][1] else None
 
 
+def _store_policy(current: dict[str, Any], raw: Mapping[str, Any], basis: str, observed_at: Any) -> None:
+    """Keep the last resolved policy facts; an unavailable read is recorded beside them, not over them."""
+    stored = current.get(POLICY_KEY)
+    if (raw.get("unavailable_reason") and not raw.get("risk_policy_digest")
+            and isinstance(stored, Mapping) and stored.get("risk_policy_digest")):
+        current[POLICY_KEY] = {**stored, "_unavailable": {"reason": raw["unavailable_reason"],
+                                                          "observed_at": observed_at}}
+        return
+    current[POLICY_KEY] = {**{k: raw[k] for k in _POLICY_FACT_KEYS if k in raw}, "_basis": basis}
+
+
 def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observation: Optional[Mapping[str, Any]],
                 metadata: Mapping[str, Any]) -> None:
     """Fold one event into the summary's snapshot rows. Never raises into the projection path."""
@@ -489,24 +553,18 @@ def _apply_event(current, event, *, observation, metadata) -> None:
             raw_policy.get("risk_policy_digest") or raw_policy.get("unavailable_reason")
         ):
             basis_name = "runtime_state_snapshot" if event_type == "runtime_state_snapshot" else "last_valuation_event"
-            current[POLICY_KEY] = {
-                **{k: raw_policy[k] for k in _POLICY_FACT_KEYS if k in raw_policy},
-                "_basis": basis_name,
-            }
+            _store_policy(current, raw_policy, basis_name, event.get("created_at"))
 
     if (event_type == "pnl_snapshot" and observation and observation.get("status") == "known"):
         new_holidays, _ = holidays_from_marks(observation.get("mark_refs") or [])
         holidays |= new_holidays
         facts = metadata.get("risk_policy_facts")
         if isinstance(facts, Mapping) and (facts.get("risk_policy_digest") or facts.get("unavailable_reason")):
-            current[POLICY_KEY] = {
-                **{k: facts[k] for k in _POLICY_FACT_KEYS if k in facts},
-                "_basis": "last_valuation_event",
-            }
+            _store_policy(current, facts, "last_valuation_event", event.get("created_at"))
         base, reason = build_base(valuation=observation, metadata=metadata, pool_id=pool_id,
                                   binding=binding, event_created_at=event.get("created_at"))
         if base is not None:
-            rows, outcome = upsert(rows, base, rank=2)
+            rows, outcome = upsert(rows, base, rank=2, observed_at=event.get("created_at"))
             if outcome in ("inserted", "replaced"):
                 outcomes.append((base["as_of"], outcome))
         else:
@@ -604,7 +662,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                                               pool_id=pool_id, binding=binding, holidays=holidays,
                                               never_filled=True)
                     if back is not None:
-                        rows, outcome = upsert(rows, back, rank=1)
+                        rows, outcome = upsert(rows, back, rank=1, observed_at=event.get("created_at"))
                         if outcome in ("inserted", "replaced"):
                             outcomes.append((back["as_of"], outcome))
         else:
@@ -627,7 +685,7 @@ def _apply_event(current, event, *, observation, metadata) -> None:
                                  "owner_valuation_missing")
                 rank = 0
         if base is not None:
-            rows, outcome = upsert(rows, base, rank=rank)
+            rows, outcome = upsert(rows, base, rank=rank, observed_at=event.get("created_at"))
             if outcome in ("inserted", "replaced"):
                 outcomes.append((base["as_of"], outcome))
 

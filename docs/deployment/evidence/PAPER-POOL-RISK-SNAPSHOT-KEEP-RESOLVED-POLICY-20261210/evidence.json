@@ -1,0 +1,47 @@
+{
+  "task": "PAPER-POOL-RISK-SNAPSHOT-KEEP-RESOLVED-POLICY-20261210",
+  "root_cause_class": "RC2",
+  "delivery_state": "merged only after PR; not deployed, not accepted",
+  "defect": "upsert replaced an equal-rank same-day row by a row whose policy was unavailable, and POLICY_KEY was overwritten by unavailable facts, nulling drawdown_limit, gross_limit and ladder_state (hosted 2026-12-10, four pools).",
+  "fix": [
+    "services/telemetry/pool_risk_snapshot.py upsert: a row whose policy_ref has unavailable_reason never replaces resolved policy facts of the same pool and day. Policy fields (policy_ref, gross_limit, drawdown_limit, drawdown_warn_limit and their nulls) stay; other newer facts (equity) still apply by the existing rank/valuation_as_of order; the unavailability is recorded as row.policy_unavailable {reason, observed_at}.",
+    "A resolved observation replaces an unavailable row of equal or lower rank (policy_unavailable kept for the record). Unavailable-only rows stay fail-closed with null limits and no policy_unavailable key.",
+    "POLICY_KEY: _store_policy keeps the last resolved facts and records _unavailable {reason, observed_at} separately; a later resolved read replaces it and clears _unavailable; idle rows built from POLICY_KEY carry it as row.policy_unavailable."
+  ],
+  "tests": {
+    "new": [
+      "test_resolved_then_unavailable_same_day_keeps_policy_and_records_reason",
+      "test_resolved_then_unavailable_for_an_idle_pool_keeps_policy",
+      "test_policy_key_keeps_last_resolved_facts_and_records_unavailability_separately",
+      "test_unavailable_then_resolved_gives_the_resolved_row",
+      "test_unavailable_only_stays_null_fail_closed"
+    ],
+    "fail_on_old_code": "the first three fail on dev HEAD source; the last two pin unchanged behaviour",
+    "suite": "services/telemetry + acceptance/test_pool_risk_snapshot_day.py + acceptance/test_paper_pool_drawdown_ladder.py: 788 passed, 1 failed (the assertion below), 3 skipped; after updating it, test_runtime_summary_projection.py + test_pool_risk_snapshot.py: 180 passed",
+    "contract_change_for_reviewer": "services/telemetry/test_runtime_summary_projection.py::test_runtime_state_snapshot_account_and_policy_facts_are_bounded_and_replay_idempotent asserted the defect itself (a resolved 01:00 snapshot then an unavailable 06:00 snapshot gave policy_ref unavailable and POLICY_KEY unavailable-only). Acceptance 3 requires the opposite, so that one block was changed to assert the new contract (resolved facts kept, _unavailable / policy_unavailable recorded). Not weakened: it asserts more fields. No test deleted."
+  },
+  "readers": {
+    "acceptance/probes/paper-pool-drawdown-ladder": "reads the newest served row drawdown_limit and ladder_state against the policy; it needed the resolved values, did not rely on the null overwrite",
+    "acceptance/pool_risk_snapshot_day.py": "reads served rows for presence and nulls; did not rely on the overwrite",
+    "services/persona/persona_cycle_controller.py and integrations/openclaw/persona_ooda_runtime.py": "read pool_observations / pool_risk_snapshots as a daily series; extra row key policy_unavailable is ignored, no reliance on null",
+    "services/telemetry/runtime_summary.py": "only carries POLICY_KEY in the retained key list; _unavailable lives inside the same dict",
+    "services/telemetry/heartbeat_retention.py": "invariance of pool_risk_snapshots only",
+    "cockpit": "no reader of these rows or POLICY_KEY exists in this repository (execute-plans frontend consumes the served summary; extra key is additive); coordinator to confirm on hosted",
+    "conclusion": "none relied on the null overwrite"
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_tables": 0,
+    "row_size_change": "+0 bytes normally; +~90 bytes only on a row that saw an unavailable read (policy_unavailable {reason, observed_at}); at most 400 rows per pool, ~36 KB worst case per pool, within existing retention",
+    "policy_key_size_change": "+~90 bytes, one dict replaced in place, cleared on the next resolved read"
+  },
+  "hosted_acceptance": "Pending a release containing this task: the next day with a policy read failure after a resolved row keeps that row and the drawdown-ladder probe stays green. Done by the coordinator. Until then merged or deployed only.",
+  "review_independence": {
+    "owner": "Antigravity",
+    "reviewer": "Codex2",
+    "cross_family": true
+  },
+  "residuals": [
+    "The 2026-12-10 rows already written null stay null until a resolved event for that day replaces them (existing rule); no backfill was done."
+  ]
+}
