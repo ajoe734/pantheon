@@ -11337,8 +11337,10 @@ class PaperRuntimeService:
             signal_metadata = self._signal_lifecycle_metadata(event.metadata)
             parked_event = signal_metadata.pop("parked_decision_event", None)
             member_views = signal_metadata.get("portfolio_member_views")
+            # A released daily decision carries its decision bar: the books date it on that session.
+            decision_bar = signal_metadata.pop("decision_market_data", None)
             if isinstance(member_views, dict) and member_views:
-                mark = signal_metadata.get("market_data") or {}
+                mark = decision_bar or signal_metadata.get("market_data") or {}
                 self._member_virtual_books.observe(
                     binding_id=signal_metadata["binding_id"],
                     envelope_checksum=signal_metadata["artifact_checksum"],

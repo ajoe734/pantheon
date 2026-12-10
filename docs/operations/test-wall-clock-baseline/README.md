@@ -48,6 +48,9 @@ dependence on the machine. They are not accepted as the replacement.
 * Polling waits with deadlines and real sleeps used to order events are not in scope of the rule, but
   `assert time.monotonic() < deadline` is an assertion on a clock and is flagged like any other; replace it with
   a failing wait (`pytest.fail` after the loop) instead of an assertion on the clock.
+* A test that freezes a module clock must also make sure that real waits derived from that clock (for example
+  `Event.wait`, `Lock.acquire`, or `future.result` timeouts computed from a frozen logical deadline) and the
+  thread pools it blocks cannot run out on a slow runner; the assertion guard does not detect this form.
 
 ## The baseline
 

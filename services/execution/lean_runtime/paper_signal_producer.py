@@ -3506,6 +3506,11 @@ class PaperSignalProducer:
                 # open (never D's close); the stale decision-bar market_data is replaced.
                 fill_price = float(settled_fill["price"])
                 out["metadata"].pop("close", None)
+                decision_bar = out["metadata"].get("market_data")
+                if out["metadata"].get("portfolio_member_views") and isinstance(decision_bar, Mapping):
+                    # The member virtual books date the decision on its own session, not on the
+                    # settlement's; the order path below only ever sees the settlement price.
+                    out["metadata"]["decision_market_data"] = dict(decision_bar)
                 out["metadata"]["market_price"] = fill_price
                 out["metadata"]["market_data"] = {
                     "price": fill_price,
