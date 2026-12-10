@@ -75,6 +75,39 @@ cfg_node() {
 openclaw() {
   cfg_node dist/index.js "$@"
 }
+# One keyRef-only auth profile per present API route (public plugin SDK, see
+# the inline ROUTE_AUTH_JS below) so a billing failure puts that
+# route's profile into cooldown and the gateway skips it. Only the env NAME is
+# passed; the key value never enters argv, logs or the store.
+IFS= read -r -d '' route_auth_script <<'ROUTE_AUTH_JS' || true
+// Registers / removes ONE keyRef-only auth profile for an API route through the
+// public plugin SDK. Run inside the one-off configure container:
+//   node --input-type=module -e "<this file>" upsert <provider> <ENV_NAME>
+//   node --input-type=module -e "<this file>" remove <provider>
+// upsert prints the {profiles, order} config fragment for the caller to write.
+// The credential is {type: api_key, provider, keyRef: {source: env, provider:
+// default, id: ENV_NAME}}: the key value is never read, logged or persisted.
+const [action, provider, envName] = process.argv.slice(1);
+const sdkModule = (process.env.OPENCLAW_PROVIDER_AUTH_MODULE || "").trim() || "openclaw/plugin-sdk/provider-auth";
+const sdk = await import(sdkModule);
+const profileId = `${provider}:pantheon-env`;
+if (!provider || !["upsert", "remove"].includes(action)) throw new Error("usage: upsert|remove <provider> [env]");
+if (action === "remove") {
+  await sdk.removeProviderAuthProfilesWithLock({ provider });
+  process.stdout.write(JSON.stringify({ profileId, provider }));
+} else {
+  if (!/^[A-Z][A-Z0-9_]*$/.test(envName || "")) throw new Error("env name required");
+  await sdk.upsertAuthProfileWithLock({
+    profileId,
+    credential: { type: "api_key", provider, keyRef: { source: "env", provider: "default", id: envName } },
+  });
+  const cfg = sdk.applyAuthProfileConfig({}, { profileId, provider, mode: "api_key", preferProfileFirst: true });
+  process.stdout.write(JSON.stringify({ profileId, provider, auth: cfg.auth || {} }));
+}
+ROUTE_AUTH_JS
+route_auth_profile() {
+  cfg_node --input-type=module -e "$route_auth_script" "$@"
+}
 
 parse_chain() {
   tr -s ', \t\r\n' '\n' \
@@ -118,9 +151,16 @@ from services.persona.runtime_profile import api_route_provider_value
 print(json.dumps(api_route_provider_value(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], {sys.argv[4]: sys.argv[5]} if sys.argv[4] else {}), separators=(",", ":")))
 ' "$route_env" "$route_models" "$route_provider" "$route_ws_env" "$route_ws")"
     openclaw config set --batch-json "$(jq -n -c --arg p "models.providers.$route_provider" --argjson v "$route_value" '[{"path":$p,"value":$v}]')" >/dev/null
+    profile_result="$(route_auth_profile upsert "$route_provider" "$route_env")"
+    openclaw config set --batch-json "$(jq -c --arg id "$route_provider:pantheon-env" --arg p "$route_provider" \
+      '[{"path":("auth.profiles[\"" + $id + "\"]"),"value":(.auth.profiles[$id] // {provider:$p,mode:"api_key"})},
+        {"path":("auth.order[\"" + $p + "\"]"),"value":(.auth.order[$p] // [$id])}]' <<<"$profile_result")" >/dev/null
   else
     printf 'API route %s: %s is empty; provider not registered.\n' "$route_provider" "$route_env" >&2
     openclaw config unset "models.providers.$route_provider" >/dev/null 2>&1 || true
+    route_auth_profile remove "$route_provider" >/dev/null 2>&1 || true
+    openclaw config unset "auth.profiles[\"$route_provider:pantheon-env\"]" >/dev/null 2>&1 || true
+    openclaw config unset "auth.order[\"$route_provider\"]" >/dev/null 2>&1 || true
   fi
 done < <(jq -c '.[]' <<<"$api_routes")
 default_chain="$(jq -c --argjson p "$present_routes" --argjson r "$api_routes" \

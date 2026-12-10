@@ -254,10 +254,29 @@ def test_toolsearch_override_matches_adapter_admission_and_keeps_defaults() -> N
     assert values[prefix + "args"][len(defaults):] == ["--tools", "ToolSearch"]
 
 
+# Stand-in for openclaw/plugin-sdk/provider-auth: same exports, persists to a JSON file.
+STUB_PROVIDER_AUTH_SDK = """
+import fs from "node:fs";
+const f = process.env.TEST_AUTH_STORE;
+const load = () => JSON.parse(fs.readFileSync(f, "utf8"));
+export async function upsertAuthProfileWithLock({ profileId, credential }) {
+  const s = load(); s[profileId] = credential; fs.writeFileSync(f, JSON.stringify(s));
+}
+export async function removeProviderAuthProfilesWithLock({ provider }) {
+  const s = load();
+  for (const k of Object.keys(s)) if (s[k].provider === provider) delete s[k];
+  fs.writeFileSync(f, JSON.stringify(s));
+}
+export function applyAuthProfileConfig(cfg, { profileId, provider, mode }) {
+  return { ...cfg, auth: { profiles: { [profileId]: { provider, mode } }, order: { [provider]: [profileId] } } };
+}
+"""
+
+
 def _run_model_pool_script(
     tmp_path, *, token_present: bool, workspace_present: bool = False,
     reject_binding: bool = False, agents=None, get_fail: bool = False, raw_state=None,
-    extra_env=None, config=None, state_dir=None,
+    extra_env=None, config=None, state_dir=None, auth_store_seed=None,
 ):
     config_store = tmp_path / "gateway-config.json"
     config_store.write_text(json.dumps(
@@ -269,6 +288,10 @@ def _run_model_pool_script(
     state = tmp_path / "agents-state.json"
     state.write_text(raw_state if raw_state is not None else json.dumps(agents) if agents is not None else "")
     command_log = tmp_path / "docker-commands.jsonl"
+    auth_store = tmp_path / "agent-auth-store.json"
+    auth_store.write_text(auth_store_seed if auth_store_seed is not None else "{}")
+    stub_sdk = tmp_path / "provider-auth-stub.mjs"
+    stub_sdk.write_text(STUB_PROVIDER_AUTH_SDK, encoding="utf-8")
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(
         f"#!{sys.executable}\n" + r'''
@@ -281,6 +304,9 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as stream:
 if "-e" in args:
     e_idx = args.index("-e")
     expr = args[e_idx + 1]
+    if "upsert|remove" in expr:
+        proc = subprocess.run(["node", "--input-type=module", "-e", expr, *args[e_idx + 2:]], env=os.environ, text=True)
+        sys.exit(proc.returncode)
     if "RETIRE_STOCK_FIRST_RUN" in expr:
         env = {**os.environ, "OPENCLAW_STATE_DIR": os.environ["TEST_OPENCLAW_STATE_DIR"]}
         proc = subprocess.run(["node", "-e", expr, *args[e_idx + 2:]], env=env, text=True)
@@ -305,7 +331,10 @@ elif cli[:2] == ["config", "set"]:
     store = json.load(open(os.environ["TEST_CONFIG"]))
     for op in batch:
         pth = op["path"]
-        if pth.startswith("models.providers."):
+        if pth.startswith("auth."):
+            kind, key = pth[len("auth."):].split('["', 1)
+            store.setdefault("auth", {}).setdefault(kind, {})[key.rstrip('"]')] = op["value"]
+        elif pth.startswith("models.providers."):
             store["providers"][pth[len("models.providers."):]] = op["value"]
         elif pth == "agents.defaults.skipBootstrap":
             store["skipBootstrap"] = op["value"]
@@ -322,7 +351,11 @@ elif cli[:2] == ["config", "set"]:
     json.dump(store, open(os.environ["TEST_CONFIG"], "w"))
 elif cli[:2] == ["config", "unset"]:
     store = json.load(open(os.environ["TEST_CONFIG"]))
-    store["providers"].pop(cli[2].split("models.providers.", 1)[1], None)
+    if cli[2].startswith("auth."):
+        kind, key = cli[2][len("auth."):].split('["', 1)
+        store.setdefault("auth", {}).setdefault(kind, {}).pop(key.rstrip('"]'), None)
+    else:
+        store["providers"].pop(cli[2].split("models.providers.", 1)[1], None)
     json.dump(store, open(os.environ["TEST_CONFIG"], "w"))
 elif cli[:2] == ["config", "get"]:
     path = cli[2]
@@ -367,6 +400,8 @@ elif cli[:2] == ["config", "get"]:
             "TEST_WORKSPACE_PRESENT": "1" if workspace_present else "0",
             "TEST_REJECT_BINDING": "1" if reject_binding else "0",
             "TEST_STATE": str(state),
+            "TEST_AUTH_STORE": str(auth_store),
+            "OPENCLAW_PROVIDER_AUTH_MODULE": str(stub_sdk),
             "TEST_CONFIG": str(config_store),
             "TEST_OPENCLAW_STATE_DIR": str(openclaw_state_dir),
             "OPENCLAW_MODEL_CHAIN": ",".join(CHAIN),
@@ -382,6 +417,7 @@ elif cli[:2] == ["config", "get"]:
     assert "test-workspace-never-in-argv-or-output" not in raw_log + result.stdout + result.stderr
     calls = [json.loads(line) for line in raw_log.splitlines()]
     result.final_config = json.loads(config_store.read_text())
+    result.final_auth_store = json.loads(auth_store.read_text())
     final_state = state.read_text()
     try:
         result.final_agents = json.loads(final_state or "null")
@@ -695,3 +731,52 @@ def test_anthropic_route_workspace_header_is_per_route_literal_only_when_set() -
     blank = api_route_provider_value("OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1", ids, "anthropic-api",
                                      {"ANTHROPIC_WORKSPACE_ID": "  "})
     assert "headers" not in blank
+
+
+ROUTE_ENVS = {
+    "anthropic-api": "OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1", "anthropic-api-2": "OPENCLAW_ANTHROPIC_API_ROUTE_KEY_2",
+    "openai-api": "OPENCLAW_API_ROUTE_KEY_1", "openai-api-2": "OPENCLAW_API_ROUTE_KEY_2",
+}
+SENTINELS = {name: f"sk-sentinel-{i}" for i, name in enumerate(ROUTE_ENVS.values())}
+
+
+def test_present_routes_get_one_keyref_only_auth_profile_and_rerun_is_idempotent(tmp_path) -> None:
+    env = {"OPENCLAW_MODEL_CHAIN": "", **ROUTE_KEYS, **SENTINELS}
+    first, calls = _run_model_pool_script(tmp_path, token_present=False, config={"models": {}, "providers": {}}, extra_env=env)
+    assert first.returncode == 0, first.stderr
+    expected = {
+        f"{pid}:pantheon-env": {"type": "api_key", "provider": pid,
+                                "keyRef": {"source": "env", "provider": "default", "id": name}}
+        for pid, name in ROUTE_ENVS.items()
+    }
+    assert first.final_auth_store == expected
+    assert all("key" not in cred and "apiKey" not in cred for cred in first.final_auth_store.values())
+    auth = first.final_config["auth"]
+    assert set(auth["profiles"]) == set(expected)
+    assert auth["order"] == {pid: [f"{pid}:pantheon-env"] for pid in ROUTE_ENVS}
+    blob = json.dumps(calls) + first.stdout + first.stderr + json.dumps(first.final_auth_store) + json.dumps(first.final_config)
+    assert not any(v in blob for v in SENTINELS.values())
+    (tmp_path / "again").mkdir()
+    second, _ = _run_model_pool_script(
+        tmp_path / "again", token_present=False, config=first.final_config, extra_env=env,
+        auth_store_seed=json.dumps(first.final_auth_store),
+    )
+    assert second.returncode == 0, second.stderr
+    assert second.final_auth_store == expected
+    assert second.final_config["auth"] == auth
+
+
+def test_route_without_key_has_its_profile_and_order_removed(tmp_path) -> None:
+    env = {"OPENCLAW_MODEL_CHAIN": "", "TEST_OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1": "1", **SENTINELS}
+    seed = {f"{pid}:pantheon-env": {"type": "api_key", "provider": pid,
+                                    "keyRef": {"source": "env", "provider": "default", "id": name}}
+            for pid, name in ROUTE_ENVS.items()}
+    config = {"models": {}, "providers": {}, "auth": {
+        "profiles": {k: {"provider": v["provider"], "mode": "api_key"} for k, v in seed.items()},
+        "order": {pid: [f"{pid}:pantheon-env"] for pid in ROUTE_ENVS}}}
+    result, _ = _run_model_pool_script(tmp_path, token_present=False, config=config, extra_env=env,
+                                       auth_store_seed=json.dumps(seed))
+    assert result.returncode == 0, result.stderr
+    assert set(result.final_auth_store) == {"anthropic-api:pantheon-env"}
+    assert set(result.final_config["auth"]["profiles"]) == {"anthropic-api:pantheon-env"}
+    assert set(result.final_config["auth"]["order"]) == {"anthropic-api"}
