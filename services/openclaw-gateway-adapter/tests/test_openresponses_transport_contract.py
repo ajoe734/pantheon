@@ -1778,6 +1778,8 @@ def run_pinned_gateway_replay():
         (tmp / "config.json").write_text(json.dumps(config))
         (tmp / "workspace").mkdir()
 
+        from scripts.disposable_container import label_args
+
         def docker(*args, **kw):
             return subprocess.run(
                 ["docker", *args],
@@ -1791,6 +1793,7 @@ def run_pinned_gateway_replay():
             started = docker(
                 "run",
                 "-d",
+                *label_args("openresponses-contract"),
                 "--name",
                 name,
                 "--network",
@@ -2116,7 +2119,7 @@ def run_pinned_gateway_replay():
 
         finally:
             # Only fixture-owned state is mounted; no credentials or existing service is changed.
-            cleanup = docker("rm", "-f", name)
+            cleanup = docker("rm", "-f", "-v", name)
             print("CLEANUP", cleanup.returncode, flush=True)
             assert cleanup.returncode == 0, cleanup.stderr
             server.shutdown()

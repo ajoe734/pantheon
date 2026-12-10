@@ -1787,6 +1787,7 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         if explicit:
             return explicit
         import shutil, socket, subprocess, time, uuid, asyncpg
+        from scripts.disposable_container import label_args
         if shutil.which("docker") is None:
             return None
         probe = subprocess.run(["docker", "info"], check=False, capture_output=True, text=True)
@@ -1798,7 +1799,7 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         cls._container_name = f"pantheon-lineage-qa-{uuid.uuid4().hex[:10]}"
         started = subprocess.run(
             [
-                "docker", "run", "--rm", "-d",
+                "docker", "run", "--rm", "-d", *label_args("pantheon-lineage-qa"),
                 "--name", cls._container_name,
                 "-e", "POSTGRES_PASSWORD=postgres",
                 "-p", f"127.0.0.1:{port}:5432",

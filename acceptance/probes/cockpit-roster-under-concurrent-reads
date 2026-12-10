@@ -7,7 +7,8 @@ One login POST, /bff/me GET, then 1..5 rounds of four concurrent GETs
 data-sources/summary), 20 seconds between round starts, followed by a second
 login POST of the same account reading the overview once and one standalone
 default cockpit GET checked for wrong data only. Round 1 may answer
-meta.read_model.status=building and is reported as cold; from round 2 every
+meta.read_model.status=building and is reported as cold, but fails if it
+carries system_health.status=ok; from round 2 every
 overview must be current or refreshing with every overview section present,
 no section unavailable with reason read_model_building or read_timeout,
 built_at <= probe clock + 5 s and age <= refresh_after_seconds + 60 s,
@@ -234,6 +235,9 @@ def check(body, *, allow_building=False, now=None):
         )
         if unavail_reasons.get("capital_snapshot") == "read_timeout":
             _add_failure(failures, "capital_snapshot_unavailable_read_timeout")
+        # Nothing has been read yet, so health cannot be ok.
+        if health.get("status") == "ok":
+            _add_failure(failures, "system_health_ok_while_building")
 
         if capital_status == "ok" and not _is_number(total_nav):
             _add_failure(failures, "capital_snapshot_total_nav_not_numeric")

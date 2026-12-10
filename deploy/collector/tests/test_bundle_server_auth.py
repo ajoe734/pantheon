@@ -5,10 +5,14 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from scripts.disposable_container import label_args  # noqa: E402
 
 COLLECTOR_DIR = Path(__file__).resolve().parent.parent
 IMAGE = "caddy:2.8-alpine"
@@ -55,7 +59,7 @@ def server(tmp_path_factory):
     name = f"caddy-auth-test-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
-            "docker", "run", "-d", "--rm", "--name", name,
+            "docker", "run", "-d", "--rm", *label_args("caddy-auth-test"), "--name", name,
             "-e", "COLLECTOR_DOMAIN=http://:8080",
             "-e", f"COLLECTOR_BUNDLE_TOKEN={TOKEN}",
             "-v", f"{COLLECTOR_DIR / 'Caddyfile'}:/etc/caddy/Caddyfile:ro",
@@ -74,7 +78,7 @@ def server(tmp_path_factory):
                 continue
         yield
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
 
 
 @pytest.mark.parametrize("path", ["/status.json", "/bundles/b1.json"])

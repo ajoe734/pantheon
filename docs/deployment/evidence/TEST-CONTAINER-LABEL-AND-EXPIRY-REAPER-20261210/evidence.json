@@ -1,0 +1,75 @@
+{
+  "task_id": "TEST-CONTAINER-LABEL-AND-EXPIRY-REAPER-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "base": "dced98806",
+  "delivery_state": "not merged; host unit not changed",
+  "changes": {
+    "labels": "scripts/disposable_container.py: pantheon.disposable.purpose and pantheon.disposable.expires-at (epoch seconds); test default 6 h; above 72 h refused; CLI `<purpose> <hours> <docker run arguments>`",
+    "shared_postgres_fixture": "postgres_container() replaces six near-identical start/stop copies; env overrides, image, readiness bound and skip behaviour kept",
+    "cleanup": "deploy/dev-host/reap_disposable_containers.sh, appended as a fourth ExecStart after the three existing commands; timer file is a byte copy of the installed one",
+    "fixtures": "labels added to every named test file; removals use -v. test_embedding_cpu_bound.py removes through `docker stop` of a --rm container, which already drops anonymous volumes. test_redis_proof_fixture_cleanup.py needed no change and passes."
+  },
+  "ci_real_docker_proof": {
+    "workflow": "Branch CI Gate (.github/workflows/branch-ci.yml)",
+    "job": "Test sweep (shard 1)",
+    "test": "scripts/test_disposable_container.py::test_real_daemon_reaps_a_killed_owners_container_and_volume_only",
+    "selection": "crc32 shard of the path is 1; the file is picked up by the default sweep"
+  },
+  "local_verification": {
+    "docker": "29.7.2 on the development host",
+    "results": {
+      "scripts/test_disposable_container.py": "37 passed (includes the real daemon SIGKILL test)",
+      "scripts/test_db_migrate.py": "15 passed",
+      "scripts/test_telemetry_heartbeat_reclaim.py": "4 passed",
+      "scripts/test_redis_proof_fixture_cleanup.py": "7 passed",
+      "scripts/test_openclaw_gateway_plugin_rollback_contract.py": "5 passed, 4 skipped (no PANTHEON_GATEWAY_TEST_IMAGE)",
+      "scripts/test_journal_compose_contract.py": "static contract PASS; --runtime not run (needs a built BFF image)",
+      "scripts/test_dev_tw_market_refresh_workflow.py -k 'readme or README or dispatch or timer'": "15 passed, 77 deselected",
+      "deploy/collector/tests/test_bundle_server_auth.py": "4 passed with a real caddy container",
+      "services/paper_fleet_reconciler/test_paper_fleet_reconciler.py": "116 passed with a real Redis container",
+      "services/execution/lean_runtime/test_signal_isolation.py": "45 passed with a real Redis container",
+      "services/telemetry/test_heartbeat_retention.py": "21 passed",
+      "services/telemetry/test_main_routes.py": "55 passed",
+      "services/trade_journey/test_projection_store.py": "46 passed",
+      "services/trade_journey/test_lifecycle_projector.py": "177 passed",
+      "services/control-plane/bff/tests/test_trade_journey_readable_residuals.py": "17 passed",
+      "services/openclaw-gateway-adapter (bridge and openresponses files)": "84 passed, 1 skipped (opt-in container probe)",
+      "services/memory/test_hindsight_integration.py": "8 skipped (opt-in, images absent)",
+      "services/search/tests/test_embedding_cpu_bound.py": "6 passed, 2 skipped",
+      "persona_tool_runtime_schema_probe.py --help": "imports; gateway scenario not run (image absent)",
+      "scripts/ci_test_inventory.py check": "ok",
+      "scripts/check_test_wall_clock.py check": "ok"
+    },
+    "not_exercised_with_real_containers": [
+      "openclaw rollback contract",
+      "openresponses gateway contract",
+      "persona tool runtime probe",
+      "memory LLM bridge probe",
+      "hindsight layered stack",
+      "embedding benchmark",
+      "journal compose --runtime"
+    ],
+    "host_objects": "docker ps -a and docker volume ls were identical before and after the test runs"
+  },
+  "guard": {
+    "test": "scripts/test_disposable_container.py::test_every_detached_container_in_a_test_file_is_labelled",
+    "injected_sample": "untracked-intent file scripts/test_zz_injected_unlabelled.py: FAILED naming scripts/test_zz_injected_unlabelled.py:4; removed afterwards",
+    "task_head": "passed",
+    "pre_change_sources": "flags 16 of the changed test files at 7aac1e894",
+    "limit": "static check of Python argument lists for detached starts; foreground `docker run` and shell strings are not checked"
+  },
+  "runtime_budget": {
+    "cadence": "existing hourly pantheon-docker-gc.timer; no new recurring job",
+    "persistent_writer": "none; the install step copies one script to ~/.local/lib/pantheon/",
+    "added_steps_duration": "0.47 s, 0.49 s, 0.61 s for the whole script removing one expired container and pruning (scoped to the test's own objects); listing labelled containers on the host took 0.06 s with none present",
+    "max_abandoned_lifetime": "the container's expiry (6 h for tests, at most 72 h) plus about one hour (hourly timer with up to 5 min random delay)",
+    "limit_of_bound": "the reaper is the fourth ExecStart of a oneshot unit, so an hour in which one of the three earlier commands fails skips it until the next run"
+  },
+  "acceptance_pending": "After merge the coordinator installs the unit (deploy/dev-host/README.md). Accepted when one hourly run on the host removes an expired labelled container and its volume and leaves an unlabelled container untouched.",
+  "residual_findings": [
+    "Named volumes (ocrb-*) and Docker networks created by tests still leak when the test process is killed; this task deliberately never deletes named volumes and does not touch networks.",
+    "services/paper_fleet_reconciler TestRedisFencedLeaderLease::test_two_real_reconciler_processes_converge_and_stale_token_is_fenced failed once under load (2 leaders): two spawned processes race a 0.4 s lease TTL. It passed 4/4 alone on both base 7aac1e894 and this change, and the whole file passed on rerun.",
+    "Two unlabelled containers from November are still on the development host (secb-20261114-neighbor, rp-search); the cleanup will not remove them."
+  ]
+}

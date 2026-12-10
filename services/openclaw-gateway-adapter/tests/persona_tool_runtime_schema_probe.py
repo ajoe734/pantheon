@@ -61,6 +61,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT))
+from scripts.disposable_container import label_args  # noqa: E402
+
 PLUGIN_DIR = REPO_ROOT / "integrations" / "openclaw" / "plugins" / "pantheon-persona-tools"
 PINNED_OPENCLAW_IMAGE = (
     "ghcr.io/openclaw/openclaw:2026.7.1"
@@ -402,6 +405,7 @@ def _run_gateway_scenario(
         "run",
         "-d",
         "--rm",
+        *label_args("persona-tool-probe"),
         "--name",
         container_name,
         "--network",
@@ -793,7 +797,7 @@ def run_local_gateway_e2e(image: str) -> Dict[str, Any]:
             assert "tool_not_allowed_for_purpose" in json.dumps(panel_tool_res), panel_tool_res
 
             # Scenario D: Live plugin version bump (1.0.0 -> 1.0.1) in Gateway #2 reflected via OpenClawPluginApi.version.
-            subprocess.run(["docker", "rm", "-f", c1_name], capture_output=True)
+            subprocess.run(["docker", "rm", "-f", "-v", c1_name], capture_output=True)
             containers.remove(c1_name)
 
             plugin_v2 = tmp_root / "plugin-v1.0.1"
@@ -889,7 +893,7 @@ def run_local_gateway_e2e(image: str) -> Dict[str, Any]:
             }
     finally:
         for cname in containers:
-            subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+            subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True)
         for srv in servers:
             srv.should_exit = True
         if mock_http is not None:
