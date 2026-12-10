@@ -33,11 +33,12 @@ GCLOUD_SHA = "e427ad8a34f8676edf47cf7d7925499adf3eb74f"
 
 
 # Explicit offline staging identity; no developer-machine deployment defaults.
-STAGING_ENV = {
+DEV_DRY_RUN_ENV = {
     "PROJECT_ID": "contract-test-project", "REMOTE_USER": "contract-test",
-    "STAGING_EXEC_VM": "contract-exec", "STAGING_EXEC_ZONE": "test-zone",
-    "STAGING_EXEC_REMOTE_DIR": "/tmp/contract-exec",
-    "STAGING_EXEC_HEALTH_URL": "http://127.0.0.1:9/health",
+    "DEV_VM": "contract-dev-vm", "DEV_ZONE": "test-zone",
+    "DEV_REMOTE_DIR": "/tmp/contract-dev", "DEV_DEPLOY_SSH_HOST": "192.0.2.50",
+    "DEV_BFF_PUBLIC_HOST": "api.synthetic.invalid", "DEV_FE_PUBLIC_HOST": "app.synthetic.invalid",
+    "DEV_FE_STATIC_ROOT": "/var/www/pantheon-dev-fe", "DEV_BFF_CORS_ORIGINS": "https://app.synthetic.invalid",
 }
 
 
@@ -312,7 +313,7 @@ def test_provider_live_acceptance_is_not_a_dev_deployment_gate() -> None:
     assert "OPENCLAW_OUTCOME" not in dev
     cleanup = next(step for step in _dev_steps() if step.get("id") == "lease_cleanup")
     assert cleanup["env"]["PAPER_BOOTSTRAP_REQUESTED"] == "${{ env.PAPER_BOOTSTRAP_REQUESTED }}"
-    assert "success:success:${expected_gate}:success:success:success" in cleanup["run"]
+    assert "success:success:skipped:success:success:success" in cleanup["run"]
 
 
 @pytest.mark.parametrize(("component", "paper_requested"), [
@@ -334,14 +335,13 @@ def test_deployment_completion_retains_real_checks_without_provider_gate(
         "PUBLIC_SMOKE_OUTCOME", "DEPLOY_POSTURE_EVIDENCE_OUTCOME",
         "STEADY_RESTART_LOOP_OUTCOME",
     )}
-    # Advisory (non-strict) run: the functional gate step is skipped.
+    # Functional checks are advisory: the functional gate step is skipped.
     outcomes["FUNCTIONAL_GATE_OUTCOME"] = "skipped"
     if failed_step:
         outcomes[failed_step] = "failure"
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", body[start:end] + '\nprintf "%s" "$complete_success"'],
         env={**os.environ, **outcomes, "TARGET_COMPONENT": component,
-             "FUNCTIONAL_CHECKS_STRICT": "false",
              "PAPER_BOOTSTRAP_REQUESTED": str(paper_requested).lower(), "ARTIFACTS_VERIFIED": "true"},
         capture_output=True, text=True, check=True, timeout=10,
     )
@@ -542,36 +542,6 @@ def test_dev_deploy_rejects_guard_lease_id_mismatch_before_mutation(
     assert "ssh " not in result.stdout
 
 
-def test_staging_dry_run_does_not_require_dev_lease() -> None:
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith("PANTHEON_DEV_ENVIRONMENT_LEASE")
-    }
-    env.update(STAGING_ENV)
-    result = subprocess.run(
-        [
-            "bash",
-            str(DEPLOY),
-            "--environment",
-            "staging-live",
-            "--component",
-            "exec",
-            "--sha",
-            "a" * 40,
-            "--dry-run",
-        ],
-        cwd=ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "environment=staging-live" in result.stdout
-
-
 def test_dev_deploy_job_has_explicit_timeout_and_command_deadline() -> None:
     workflow = _workflow()
     dev = _job(workflow, "deploy-dev", "coordinate-dev-release")
@@ -697,7 +667,7 @@ def test_dev_deploy_validates_deadline_configuration_positive(
 ) -> None:
     env = {
         **os.environ,
-        **STAGING_ENV,
+        **DEV_DRY_RUN_ENV,
         **extra_env,
     }
     result = subprocess.run(
@@ -705,9 +675,9 @@ def test_dev_deploy_validates_deadline_configuration_positive(
             "bash",
             str(DEPLOY),
             "--environment",
-            "staging-live",
+            "dev",
             "--component",
-            "exec",
+            "root",
             "--sha",
             "a" * 40,
             "--dry-run",
@@ -742,7 +712,7 @@ def test_dev_deploy_validates_deadline_configuration_negative(
 ) -> None:
     env = {
         **os.environ,
-        **STAGING_ENV,
+        **DEV_DRY_RUN_ENV,
         **extra_env,
     }
     result = subprocess.run(
@@ -750,9 +720,9 @@ def test_dev_deploy_validates_deadline_configuration_negative(
             "bash",
             str(DEPLOY),
             "--environment",
-            "staging-live",
+            "dev",
             "--component",
-            "exec",
+            "root",
             "--sha",
             "a" * 40,
             "--dry-run",
@@ -1388,8 +1358,8 @@ def test_dev_root_post_up_failure_rolls_back_to_captured_baseline_negative(tmp_p
         assert post_up_gate in root_section, f"Missing {post_up_gate} in root deploy path"
 
     # The four in-script functional checks are advisory: they run through
-    # run_dev_advisory_check and no longer roll back directly. Only a strict
-    # dispatch maps a failure to the named rollback stage.
+    # run_dev_advisory_check and never roll back (the strict dispatch that mapped
+    # a failure to the named rollback stage was deleted 2026-12-09).
     for check, stage, command in (
         ("bounded_source_refresh_readback", "source_refresh_readback", "verify_bounded_source_refresh_readback"),
         ("dev_paper_fleet", "paper_fleet", "verify_dev_paper_fleet"),
@@ -1400,7 +1370,7 @@ def test_dev_root_post_up_failure_rolls_back_to_captured_baseline_negative(tmp_p
         assert command in root_section.split(f"run_dev_advisory_check {check} {stage}", 1)[1].split("\n    ", 3)[0] \
             or command in root_section.split(f"run_dev_advisory_check {check} {stage}", 1)[1][:200]
         assert f'rollback_dev_bff_on_failure "{stage}"' not in root_section
-    assert 'rollback_dev_bff_on_failure "${rollback_stage}"' in deploy_script
+    assert 'rollback_dev_bff_on_failure "${rollback_stage}"' not in deploy_script
     assert 'run_dev_advisory_check bounded_source_refresh_readback' not in bff_section
     # The stack-safety gates stay blocking in the root path.
     assert 'rollback_dev_bff_on_failure "exact_component_deployment"' in root_section
@@ -2974,7 +2944,7 @@ def _run_bff_candidate(tmp_path: Path, *, fail_bootstrap: bool = False,
     def function(name):
         start = source.index(name + "() {\n")
         return source[start:source.index("\n}\n", start) + 3]
-    block = source.split("\n  bff)", 1)[1].split("\n  exec)", 1)[0].rsplit(";;", 1)[0]
+    block = source.split("\n  bff)", 1)[1].split("\n  refresh-only)", 1)[0].rsplit(";;", 1)[0]
     helpers = "\n".join(function(name) for name in (
         "with_dev_bff_runtime_env", "run_dev_candidate_compose", "bootstrap_dev_lifecycle_projection"))
     env = {**os.environ, **dict.fromkeys(re.findall(r"\$\{([A-Z_][A-Z0-9_]*)", helpers + block), "")}
@@ -2989,7 +2959,8 @@ def _run_bff_candidate(tmp_path: Path, *, fail_bootstrap: bool = False,
         "cleanup_stale_compose_replacement_containers", "wait_for_exact_bff_lifecycle_readiness",
         "assert_bff_source_sha", "assert_bff_auth_gate", "assert_ppl_alloc_009_dev_proof_gate",
         "ensure_dev_caddy_ingress", "verify_exact_component_deployment",
-        "validate_dev_candidate_override", "dump_dev_root_failure_diagnostics", "info"))
+        "validate_dev_candidate_override", "dump_dev_root_failure_diagnostics", "info",
+        "cap_dev_docker_builder_cache_after_build", "retire_unselected_one_shot_service_containers"))
     docker = f'''docker() {{
       printf '%s|%s|%s\\n' "$*" "${{GIT_SHA:-}}" "${{LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS:-}}" >> "{log}"
       if [[ "$*" == *"config --format json"* ]]; then echo '{{}}'; fi

@@ -166,18 +166,16 @@ MANDATORY = ("heartbeat", "deploy", "public_smoke", "steady_restart_loop",
 ADVISORY = ("agora",)
 
 
-def run_completion(tmp_path, component, outcomes, cancelled=False, fault=None, requested=None, strict=False):
+def run_completion(tmp_path, component, outcomes, cancelled=False, fault=None, requested=None):
     """Run the production cleanup tail with only lease transport/stop stubbed."""
     cleanup = step(DEPLOY, "lease_cleanup")
     if requested is None:  # explicit paper request on auto/root unless a test says otherwise
         requested = component in ("auto", "root")
     values = {"env.TARGET_COMPONENT": component,
               "env.PAPER_BOOTSTRAP_REQUESTED": str(requested).lower(),
-              "env.FUNCTIONAL_CHECKS_STRICT": str(strict).lower(),
-              "steps.functional_gate.outcome": "success" if strict else "skipped",
+              "steps.functional_gate.outcome": "skipped",
               **{f"steps.{key}.outcome": value for key, value in outcomes.items()}}
     env = {**os.environ, "TARGET_COMPONENT": component,
-           "FUNCTIONAL_CHECKS_STRICT": str(strict).lower(),
            "PAPER_BOOTSTRAP_REQUESTED": values["env.PAPER_BOOTSTRAP_REQUESTED"]}
     for key, expression in cleanup["env"].items():
         if key.endswith("_OUTCOME"):
@@ -392,8 +390,8 @@ def _guarded_advisory_source(step_id):
 
 
 @pytest.mark.parametrize("step_id", ["agora"])
-@pytest.mark.parametrize("strict,child_rc", [("false", 0), ("false", 7), ("true", 0), ("true", 7)])
-def test_guarded_advisory_never_makes_the_lease_guard_see_a_failure(tmp_path, step_id, strict, child_rc):
+@pytest.mark.parametrize("child_rc", [0, 7])
+def test_guarded_advisory_never_makes_the_lease_guard_see_a_failure(tmp_path, step_id, child_rc):
     """The pinned guard quarantines the lease when its command exits non-zero, so
     advisory mode must hand the guard an exit 0 and still report the real code."""
     guard_dir = tmp_path / "ws/.lease-controller/scripts"
@@ -412,13 +410,10 @@ def test_guarded_advisory_never_makes_the_lease_guard_see_a_failure(tmp_path, st
         + f'rc=0\nguarded_advisory "{tmp_path}/child.rc" bash -c "exit {child_rc}" || rc=$?\necho "$rc"\n')
     result = subprocess.run(
         ["bash", "-c", script], text=True, capture_output=True, timeout=30,
-        env={**os.environ, "FUNCTIONAL_CHECKS_STRICT": strict, "GITHUB_WORKSPACE": str(tmp_path / "ws")})
+        env={**os.environ, "GITHUB_WORKSPACE": str(tmp_path / "ws")})
     assert result.stdout.strip() == str(child_rc), result.stderr
     guard_saw = int((tmp_path / "guard_saw").read_text())
-    if strict == "false":
-        assert guard_saw == 0 and not (tmp_path / "quarantine").exists()
-    else:
-        assert guard_saw == child_rc
+    assert guard_saw == 0 and not (tmp_path / "quarantine").exists()
 
 
 def test_steady_restart_loop_step_gates_compensation_and_release():

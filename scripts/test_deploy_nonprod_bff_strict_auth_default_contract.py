@@ -362,7 +362,7 @@ def test_openclaw_claude_oauth_token_reaches_the_deploy_export() -> None:
     assert export_line in env_func
 
     root_case = script.split("  root)\n", 1)[1].split("  bff)\n", 1)[0]
-    bff_case = script.split("  bff)\n", 1)[1].split("  exec)\n", 1)[0]
+    bff_case = script.split("  bff)\n", 1)[1].split("  refresh-only)\n", 1)[0]
     artifact_driver = script[
         script.index("run_dev_artifact_driver() {") : script.index("validate_dev_candidate_override()")
     ]
@@ -447,7 +447,7 @@ def test_auth_gate_checks_all_dedicated_identities_and_distinct_subjects() -> No
         script.index("with_dev_bff_runtime_env() {") : script.index("run_dev_artifact_driver()")
     ]
     root_case = script.split("  root)\n", 1)[1].split("  bff)\n", 1)[0]
-    bff_case = script.split("  bff)\n", 1)[1].split("  exec)\n", 1)[0]
+    bff_case = script.split("  bff)\n", 1)[1].split("  refresh-only)\n", 1)[0]
     artifact_driver = script[
         script.index("run_dev_artifact_driver() {") : script.index("validate_dev_candidate_override()")
     ]

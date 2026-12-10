@@ -333,7 +333,8 @@ def _nov28_pre_rollout(tmp_path):
     segment = source[start:end]
     # Ordering regression must include bootstrap: it can recreate postgres too.
     assert segment.index("capture_steady_service_baseline") < segment.index("bootstrap_dev_lifecycle_projection")
-    inert = ("validate_source_refresh_profile validate_required_loop_workers ensure_dev_management_ai_bucket "
+    inert = ("validate_source_refresh_profile validate_required_loop_workers "
+             "cap_dev_docker_builder_cache_after_build retire_unselected_one_shot_service_containers "
              "ensure_dev_management_ai_postgres_role prune_dev_management_ai_telemetry_for_disk "
              "retire_dormant_and_one_off_profile_containers prune_dev_release_artifacts_for_build "
              "prune_dev_docker_storage_for_build check_dev_deploy_disk_preflight seal_dev_candidate_images "

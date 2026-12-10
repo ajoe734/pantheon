@@ -157,12 +157,13 @@ scripts/deploy_nonprod_vm.sh
 
 For dev, the script SSHes directly to the fixed VM address through
 `scripts/dev_vm_ssh.sh`, using the CI-only key and pinned host record from the
-protected `dev` GitHub Environment. Staging-live retains `gcloud compute ssh`.
+protected `dev` GitHub Environment. The script accepts only `--environment dev`;
+the staging-live environment and its `control` and `exec` components were
+deleted from it on 2026-12-09 (DEV-DEPLOY-SCRIPT-DEAD-PATH-DELETION-20261209).
 The script snapshots the current human-facing remote checkout, prepares a managed clean deploy
 worktree, starts the expected Compose stack from the pinned commit, and runs
 health checks. Dev worktrees live under `DEV_DEPLOY_WORKTREE_ROOT` (script
-default when unset: `~/pantheon-ci-deploy/managed-deploy-worktrees`); the independently configured
-staging paths retain their established `~/pantheon-ci-deploy` layout. This
+default when unset: `~/pantheon-ci-deploy/managed-deploy-worktrees`). This
 keeps CI deploys from overwriting operator or agent work in the human-facing
 checkout (the `DEV_REMOTE_DIR` checkout of [§ 3.1](vm-dev-staging-prod-management-plan.md#31-dev)).
 
@@ -193,12 +194,6 @@ scripts/deploy_nonprod_vm.sh \
   --component root \
   --sha <commit-sha>
 
-# Staging-live full dual-VM stack: VM2 exec first, then VM1 control
-scripts/deploy_nonprod_vm.sh \
-  --environment staging-live \
-  --component all \
-  --sha <commit-sha>
-
 # Dev bounded Taiwan market refresh without redeploying
 scripts/deploy_nonprod_vm.sh --refresh-only [--force] [--output <path>]
 
@@ -210,8 +205,9 @@ Emergency flags:
 
 - `--allow-dirty`: permits a dirty remote checkout, but does not reset or
   discard files. Use only for an explicit hotfix.
-- `--allow-example-env`: lets staging use `env/*.env.example` when real
-  machine-local env files are missing. This is for rehearsal only.
+- `--allow-example-env`: accepted and forwarded, but nothing reads it since the
+  staging `exec` and `control` components were deleted; recorded as a residual
+  finding for a later step.
 
 ## Dev Lane
 
@@ -292,9 +288,16 @@ and in the run summary, so a release with failed checks is visible as deployed
 with acceptance not passed.
 
 Dev functional checks are always advisory. The strict mode that a repository
-variable could switch on was removed on 2026-12-09 (the variable was never set);
-the workflow keeps the advisory behaviour only. Staging and production are
-unchanged.
+variable could switch on was removed on 2026-12-09 (the variable was never set),
+and on the same date the `--strict-functional-checks` option and the
+`PANTHEON_DEV_STRICT_FUNCTIONAL_CHECKS` remote variable were removed from
+`scripts/deploy_nonprod_vm.sh`; advisory result files keep their fields and
+record mode `advisory`. The empty-host `PANTHEON_DEV_BOOTSTRAP_PREDECESSOR`
+lease override, the controller's `bootstrap_predecessor` admission, the
+Management AI attachment bucket preflight and create path (no `nonprod-deploy`
+run since 2026-12-01 had the bucket configured; the local attachment store is the
+only path), and the `declare -F` guards around functions the same script always
+defines were removed with it.
 
 The existing release workflow admits the exact current pair before any switch.
 Once admitted, new dev merges queue work for the next tick: the active release
