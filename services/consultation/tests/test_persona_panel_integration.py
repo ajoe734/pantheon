@@ -209,6 +209,7 @@ def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str,
     def registry_entry(ref: str, tenant_id: str = Header(alias="X-Tenant-Id")):
         return {"registry_id": ref, "tenant_id": tenant_id, "strategy_id": "momentum",
                 "artifact_type": "strategy_spec", "version": "1", "artifact_state": "candidate",
+                "checksum": CANDIDATE_CHECKSUM,
                 "metadata": {"underlyings": ["2330"], "instrument_class": "equity"},
                 "evaluation_summary": {"sharpe": 1.1}}
 
@@ -287,6 +288,11 @@ def _run_panel(
     touches: tuple[str, ...],
     decision_id: str,
 ) -> tuple[dict[str, Any], dict[str, Any], ProviderFake]:
+    # A trial admission (not canary) is about the candidate artifact the request carries.
+    candidate, evidence_refs = {}, None
+    if decision_type == triggers.DECISION_TRIAL_ADMISSION and "paper_canary_candidacy" not in touches:
+        candidate = {"candidate_digest": _candidate_digest()}
+        evidence_refs = ["ooda://packet-1", CANDIDATE_REF]
     with _provider_fake(answers) as fake:
         cfg = _config(stack, f"http://127.0.0.1:{fake.server_address[1]}/contribute")
         requirement = triggers.required_consultation(
@@ -294,13 +300,15 @@ def _run_panel(
             decision_id,
             initiator_persona_id=INITIATOR,
             touches=touches,
+            **candidate,
         )
         assert requirement is not None
         client = ConsultationServiceClient(
             base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT
         )
         created = client.open_persona_panel(
-            requirement, persona_id=INITIATOR, trace_id=f"trace-{decision_id}"
+            requirement, persona_id=INITIATOR, trace_id=f"trace-{decision_id}",
+            evidence_refs=evidence_refs,
         )
         result = run_tick(config=cfg, state=WorkflowStateStore(cfg.state_path), provider=_provider(cfg))
         return created, result, fake
@@ -474,7 +482,7 @@ def _gov_post(stack: dict[str, Any], path: str, body: dict, sub: str, roles: lis
 
 def _propose_and_review(
     stack: dict[str, Any], decision_id: str, target_id: str,
-    target_type: str = "registry_entry",
+    target_type: str = "registry_entry", candidate_digest: str = "a" * 64,
 ) -> None:
     status, body = _gov_post(
         stack, "",
@@ -483,7 +491,7 @@ def _propose_and_review(
             "target_type": target_type, "target_id": target_id,
             "target_version": "1", "tenant_id": TENANT,
             "owner_user_id": "proposer-1", "risk_level": "low",
-            "candidate_digest": "a" * 64, "expires_at": "2099-01-01T00:00:00Z",
+            "candidate_digest": candidate_digest, "expires_at": "2099-01-01T00:00:00Z",
         },
         "proposer-1", ["approval_proposer"],
     )
@@ -523,10 +531,11 @@ def test_risk_veto_refuses_real_auto_adoption_at_decision_owner(
     )
     assert result["completed"] == 1, result
     stored = stack["handoffs"].list_all()[0]
-    assert stored["gated_decision"] == {"type": "trial_admission", "id": "trial-veto"}
+    assert stored["gated_decision"] == {"type": "trial_admission", "id": "trial-veto",
+                                        "candidate_digest": _candidate_digest()}
     assert stored["operator_decision"]["status"] == "pending"
     # Real adoption attempts through the owning approval ``decide`` command.
-    _propose_and_review(stack, "apv-veto", "trial-veto")
+    _propose_and_review(stack, "apv-veto", "trial-veto", candidate_digest=_candidate_digest())
     status, body = _decide(
         stack, "apv-veto", actor="auto-gate", roles=["automated_gate"],
         actor_role="automated_gate",
@@ -547,7 +556,7 @@ def test_risk_veto_refuses_real_auto_adoption_at_decision_owner(
     assert resolved["decided_by"] == "op-1"
     assert resolved["approval_decision_id"] == "apv-veto"
     # A target with no veto is adopted by the unchanged owner path.
-    _propose_and_review(stack, "apv-clean", "trial-clean")
+    _propose_and_review(stack, "apv-clean", "trial-clean", candidate_digest=_candidate_digest())
     status, body = _decide(stack, "apv-clean", actor="rev-1", roles=["governance_reviewer"])
     assert status == 200, body
 
@@ -693,11 +702,13 @@ def test_memory_outage_after_risk_veto_still_holds_adoption_then_retry_adopts(
         from dataclasses import replace
         cfg = replace(_config(stack, f"http://127.0.0.1:{fake.server_address[1]}/contribute"), batch_size=1)
         requirement = triggers.required_consultation(
-            "trial_admission", "trial-outage", initiator_persona_id=INITIATOR
+            "trial_admission", "trial-outage", initiator_persona_id=INITIATOR,
+            candidate_digest=_candidate_digest(),
         )
         ConsultationServiceClient(
             base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT
-        ).open_persona_panel(requirement, persona_id=INITIATOR, trace_id="trace-outage")
+        ).open_persona_panel(requirement, persona_id=INITIATOR, trace_id="trace-outage",
+                            evidence_refs=["ooda://packet-1", CANDIDATE_REF])
         first = run_tick(config=cfg, state=WorkflowStateStore(cfg.state_path), provider=_provider(cfg))
         assert first["completed"] == 0
         assert len(fake.calls) == 2
@@ -709,7 +720,7 @@ def test_memory_outage_after_risk_veto_still_holds_adoption_then_retry_adopts(
         # The hold exists even though memory failed.
         held = stack["handoffs"].list_all()
         assert len(held) == 1 and held[0]["operator_decision"]["status"] == "pending"
-        _propose_and_review(stack, "apv-outage", "trial-outage")
+        _propose_and_review(stack, "apv-outage", "trial-outage", candidate_digest=_candidate_digest())
         status, body = _decide(
             stack, "apv-outage", actor="auto-gate", roles=["automated_gate"],
             actor_role="automated_gate",
@@ -747,7 +758,7 @@ def test_unrelated_target_type_cannot_consume_or_clear_veto(stack: dict[str, Any
     status, body = _decide(stack, "model-approval", actor="op-1", roles=["governance_reviewer", "operator"])
     assert status == 200, body
     assert stack["handoffs"].list_all()[0]["operator_decision"]["status"] == "pending"
-    _propose_and_review(stack, "trial-approval", "shared-id")
+    _propose_and_review(stack, "trial-approval", "shared-id", candidate_digest=_candidate_digest())
     status, body = _decide(
         stack, "trial-approval", actor="auto-gate", roles=["automated_gate"],
         actor_role="automated_gate",
@@ -824,6 +835,24 @@ def test_intake_persists_version_and_digest_bindings(stack: dict[str, Any]) -> N
 
 _POOL_SECRET = "pool-principal-secret-0123456789abcdef"
 _POOL_CHECKSUM = "sha256:" + "a" * 64
+# Registry entry id of the shape PoolAutonomyCycle.candidates() returns, and its checksum.
+CANDIDATE_REF = "reg-cand-momentum-v3"
+CANDIDATE_CHECKSUM = "sha256:" + "c" * 64
+
+
+def _candidate_digest(ref=CANDIDATE_REF, checksum=CANDIDATE_CHECKSUM):
+    import hashlib
+    return hashlib.sha256(f"{ref}|{checksum}".encode()).hexdigest()
+
+
+def trial_admission_panel(persona_id=None, ref=CANDIDATE_REF, checksum=CANDIDATE_CHECKSUM, pool_version=1):
+    """(requirement, open kwargs) built exactly as PoolAutonomyCycle.trial_admission_consultation builds them."""
+    from services.persona.consult_triggers import trial_admission_requirement
+    persona_id = persona_id or INITIATOR
+    requirement = trial_admission_requirement(TENANT, persona_id, ref, checksum, pool_version)
+    return requirement, {"persona_id": persona_id, "tenant_id": TENANT,
+                         "evidence_refs": ["ooda://packet-1", ref],
+                         "request_id": "consult-" + requirement.decision_id}
 
 
 def _issued_pool_reader_token() -> str:

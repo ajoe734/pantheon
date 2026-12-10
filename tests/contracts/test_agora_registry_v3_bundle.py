@@ -12,6 +12,7 @@ from services.control_plane.bff.agora import widget_registry as wr
 SPECS = bundle.AGORA_SPECS
 V3_1 = SPECS / "v3_1"
 V2_SHA = "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225"
+V3_SHA = "sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f"
 V1_SHA = "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
 
 
@@ -68,9 +69,32 @@ def test_pin_negatives_fail_closed(version, checksum, code):
 def test_manifest_and_drift_clean():
     manifest = json.loads((SPECS / "widget_registry.release.json").read_text())
     assert {r["registry_version"]: r["sha256"] for r in manifest["releases"]} == {
-        "widget_registry.v1": V1_SHA, "widget_registry.v2": V2_SHA, "widget_registry.v3": _sha(SPECS / "widget_registry.v3.json")}
+        "widget_registry.v1": V1_SHA, "widget_registry.v2": V2_SHA, "widget_registry.v3": V3_SHA,
+        "widget_registry.v4": _sha(SPECS / "widget_registry.v4.json")}
     assert wr.check_registry_drift() == []
     assert wr.DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS == "widget_registry.v2"
+
+
+def test_v1_v2_v3_stay_byte_identical_and_v4_is_v3_plus_the_approved_plugin():
+    assert _sha(SPECS / "widget_registry.v3.json") == V3_SHA
+    v3, _ = wr.load_registry("widget_registry.v3")
+    v4, checksum = wr.resolve_registry_pin("widget_registry.v4", _sha(SPECS / "widget_registry.v4.json"))
+    assert len(v4) == 43 and {k for k in v4 if v4[k] != v3[k]} == {"candidate_funnel"}
+    funnel = v4["candidate_funnel"]
+    assert "plugin" in funnel["allowed_renderer_adapters"] and funnel["plugin"]["plugin_id"] == "candidate-funnel-bars"
+    assert {v["plugin_version"] for v in funnel["plugin"]["approved_versions"]} == {"1.0.0", "1.1.0"}
+    assert checksum not in (V1_SHA, V2_SHA, V3_SHA)
+    with pytest.raises(wr.RegistryPinError):
+        wr.resolve_registry_pin("widget_registry.v4", V3_SHA)
+
+
+def test_v4_plugin_descriptor_pins_the_reviewed_catalog_digests():
+    # The reviewed catalog lives in the frontend repo; the descriptor pins its exact digests.
+    funnel = wr.load_registry("widget_registry.v4")[0]["candidate_funnel"]["plugin"]
+    assert {v["plugin_version"]: v["artifact_digest"] for v in funnel["approved_versions"]} == {
+        "1.0.0": "sha256:ddf23df16870634563a922d3fad0a33012ef32cc0b2a330e05d12b3d701e069d",
+        "1.1.0": "sha256:f474cdac54732f94ebd8607cf9bbf0502502415c9320246323f207f0904c714f"}
+    assert funnel["plugin_version"] == "1.1.0" and funnel["host_api_version"] == "1.0.0"
 
 
 # ── v2.3 schemas ───────────────────────────────────────────────────────────
@@ -180,9 +204,15 @@ def test_bundle_v1_16_complete_and_verified():
     assert idx["bundle_version"] == "1.16" and idx["extends"]["bundle_version"] == "1.15"
     assert idx["openapi"]["path"].endswith("agora_v1_14.openapi.yaml")
     members = set(idx["files"])
-    for key in ("chart_v2_1", "widget_v2_2", "data_v2", "plugin_v1", "library_v1_1", "registry_v3"):
+    idx17 = json.loads((SPECS / "bundle_index.v1_17.json").read_text())
+    members |= set(idx17["files"])
+    assert idx17["extends"]["bundle_version"] == "1.16" and bundle.verify_index(idx17)
+    assert idx17["registry_releases"]["widget_registry.v4"] == _sha(SPECS / "widget_registry.v4.json")
+    # the superseded manifest pin is only tolerated because v1_17 re-pins the current bytes
+    assert idx17["files"]["specs/agora/widget_registry.release.json"] == _sha(SPECS / "widget_registry.release.json").split(":")[1]
+    for key in ("chart_v2_1", "widget_v2_2", "data_v2", "plugin_v1", "library_v1_1", "registry_v3", "registry_v4"):
         assert "specs/agora/" + str(Path(wr._SUCCESSOR_SCHEMA_FILES.get(key) or wr._SCHEMA_FILES[key]).relative_to(SPECS)) in members, key
-    for v in ("v1", "v2", "v3"):
+    for v in ("v1", "v2", "v3", "v4"):
         assert f"specs/agora/widget_registry.{v}.json" in members
     assert "specs/agora/widget_registry.release.json" in members
     assert idx["registry_releases"]["widget_registry.v2"] == V2_SHA

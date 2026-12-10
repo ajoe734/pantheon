@@ -4979,3 +4979,21 @@ def test_terminal_readback_finmind_monthly_revenue_publication_window(available_
     assert ("tw-finmind-monthly-revenue:source_data_stale" in tokens) is stale
     if not stale:
         assert tokens == ""  # fully accepted, not vacuously passing on another refusal
+
+
+@pytest.mark.parametrize(
+    "now,expected",
+    [
+        ("2027-01-01T02:00:00Z", "2026-12-31"),  # 01-01 closed
+        ("2027-01-04T02:00:00Z", "2026-12-31"),  # Monday 10:00 Taipei, before the 13:30 close
+        ("2027-01-04T05:30:00Z", "2027-01-04"),  # first 2027 session is a session
+        ("2027-02-10T02:00:00Z", "2027-02-01"),  # 02-02..02-10 closed
+        ("2027-02-11T02:00:00Z", "2027-02-01"),
+        ("2027-02-11T05:30:00Z", "2027-02-11"),
+    ],
+)
+def test_latest_eligible_session_2027_governed_closures(now: str, expected: str) -> None:
+    from services.source_ingestion.controller_worker import _latest_eligible_session
+
+    parsed = datetime.fromisoformat(now.replace("Z", "+00:00"))
+    assert _latest_eligible_session("tw-taifex-futures-options-chip", parsed).isoformat() == expected

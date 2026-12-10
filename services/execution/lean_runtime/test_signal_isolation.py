@@ -20,6 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
+from scripts.disposable_container import label_args
 from services.execution.lean_runtime.signal_consumer import SignalConsumer
 from services.execution.lean_runtime.pending_signal_store import (
     InMemoryPendingSignalStore,
@@ -97,6 +98,7 @@ class _RealRedisDockerTestCase(unittest.TestCase):
                     "run",
                     "--rm",
                     "-d",
+                    *label_args("l12-cap-redis"),
                     "--name",
                     cls._container_name,
                     "-p",
