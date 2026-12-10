@@ -774,6 +774,60 @@ def test_consultation_persona_pool_read_principal_is_pool_get_only_file_delivere
     assert "dev-paper-consultation-tokens" in compose["volumes"]
 
 
+def test_consultation_registry_read_principal_is_registry_reader_only_file_delivered_and_mounted():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    variable = "CONSULTATION_REGISTRY_READ_TOKEN"
+    assert variable in CONSUMER_FILES["consultation-svc"]
+    assert all(variable not in names for consumer, names in CONSUMER_FILES.items() if consumer != "consultation-svc")
+    values = issue_environment(configured(), now=NOW)
+    claims = verify(values[variable])
+    assert claims["sub"] == "pantheon-dev-consultation-registry-reader"
+    assert claims["roles"] == ["registry-reader"] and claims["scope"] == "pantheon:dev-owner-read"
+    assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
+    assert values[variable + "_FILE"] == "/run/pantheon-principals/" + variable
+    # Own subject: not the persona/other registry principals.
+    assert claims["sub"] != verify(values["PERSONA_REGISTRY_SERVICE_TOKEN"])["sub"]
+    revoked = issuer.revoked_environment({**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})
+    assert revoked[variable] == ""
+    compose = yaml.safe_load((root / "docker-compose.yml").read_text())
+    env = compose["services"]["consultation-svc"]["environment"]
+    assert "dev-paper-consultation-tokens:/run/pantheon-principals:ro" in compose["services"]["consultation-svc"]["volumes"]
+    expected = "${" + variable + "_FILE:-/run/pantheon-principals/" + variable + "}"
+    assert env[variable + "_FILE"] == expected and env["PANTHEON_REGISTRY_SERVICE_TOKEN_FILE"] == expected
+    assert "PANTHEON_REGISTRY_SERVICE_TOKEN" not in env
+
+
+def test_consultation_research_value_is_the_same_principal_delivered_as_a_file():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    assert "PERSONA_RESEARCH_SERVICE_TOKEN" in CONSUMER_FILES["consultation-svc"]
+    values = issue_environment(configured(), now=NOW)
+    # Identity unchanged: what the bare PANTHEON_RESEARCH_SERVICE_TOKEN carried is what the file carries.
+    assert values["PANTHEON_RESEARCH_SERVICE_TOKEN"] == values["PERSONA_RESEARCH_SERVICE_TOKEN"]
+    claims = verify(values["PERSONA_RESEARCH_SERVICE_TOKEN"])
+    assert claims["sub"] == "persona-pool-cycle" and claims["roles"] == ["viewer"]
+    env = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]["consultation-svc"]["environment"]
+    expected = "${PERSONA_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/PERSONA_RESEARCH_SERVICE_TOKEN}"
+    assert env["PANTHEON_RESEARCH_SERVICE_TOKEN_FILE"] == expected
+    assert "PANTHEON_RESEARCH_SERVICE_TOKEN" not in env
+    # The panel case file keeps its own distinct reader.
+    assert "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN_FILE" in env
+
+
+def test_consultation_svc_receives_no_issuer_minted_token_as_a_bare_value_without_a_file():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    env = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]["consultation-svc"]["environment"]
+    exported = set(issue_environment(configured(), now=NOW))
+    # The service's own inbound API credentials are what it accepts, not owner-read tokens it presents.
+    inbound = {"CONSULTATION_SERVICE_TOKEN", "CONSULTATION_API_TOKEN"}
+    bare = [name for name in env if name in exported and not name.endswith("_FILE") and name not in inbound]
+    assert [name for name in bare if name + "_FILE" not in env] == []
+    # The two deploy-time values that went stale (or empty after a restore) are gone.
+    assert "PANTHEON_REGISTRY_SERVICE_TOKEN" not in env and "PANTHEON_RESEARCH_SERVICE_TOKEN" not in env
+
+
 def test_consultation_persona_directory_principal_is_viewer_only_file_delivered_and_mounted():
     import yaml
     root = Path(__file__).resolve().parents[1]
@@ -1514,3 +1568,69 @@ def test_persistent_secret_file_does_not_chmod_preexisting_parent_dir(tmp_path):
     assert len(env["PERSONA_TOOL_BROKER_TOKEN"]) >= 32
     assert token_path.stat().st_mode & 0o777 == 0o600
     assert existing_parent.stat().st_mode & 0o777 == 0o755
+
+
+def _runtime_env(tmp_path, with_broker=True, with_mcp=True):
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(mode=0o700)
+    env = {"PANTHEON_ENV": "dev", "PANTHEON_SECRETS_DIR": str(secrets),
+           "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(secrets / "broker.token")}
+    if with_broker:
+        (secrets / "broker.token").write_text("b" * 40)
+        (secrets / "broker.token").chmod(0o600)
+    if with_mcp:
+        for _, _, default in issuer.DEV_P2_MCP_SECRET_SPECS:
+            path = secrets / Path(default).name
+            path.write_text("m" * 40)
+            path.chmod(0o600)
+    return env, secrets
+
+
+def test_runtime_environment_reads_existing_files_without_jwt(tmp_path):
+    env, _ = _runtime_env(tmp_path)
+    values = issuer.runtime_environment(env)
+    assert values["PERSONA_TOOL_BROKER_ENABLED"] == "true"
+    assert values["PERSONA_TOOL_BROKER_TOKEN"] == "b" * 40
+    assert values["PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED"] == "true"
+    for variable, _, _ in issuer.DEV_P2_MCP_SECRET_SPECS:
+        assert values[variable] == "m" * 40
+    assert not any("JWT" in key or "PRINCIPAL" in key for key in values)
+
+
+def test_runtime_environment_never_creates_files_and_omits_partial_groups(tmp_path):
+    env, secrets = _runtime_env(tmp_path, with_broker=False, with_mcp=False)
+    assert issuer.runtime_environment(env) == {}
+    assert list(secrets.iterdir()) == []
+    env, secrets = _runtime_env(tmp_path / "x", with_broker=True, with_mcp=True) if (tmp_path / "x").mkdir() is None else (None, None)
+    (secrets / Path(issuer.DEV_P2_MCP_SECRET_SPECS[0][2]).name).unlink()
+    values = issuer.runtime_environment(env)
+    assert "PERSONA_TOOL_BROKER_TOKEN" in values
+    assert "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED" not in values
+
+
+def test_runtime_environment_rejects_symlink_empty_and_non_dev(tmp_path):
+    env, secrets = _runtime_env(tmp_path)
+    (secrets / "broker.token").write_text("")
+    assert "PERSONA_TOOL_BROKER_TOKEN" not in issuer.runtime_environment(env)
+    (secrets / "broker.token").unlink()
+    (secrets / "real").write_text("z" * 40)
+    (secrets / "broker.token").symlink_to(secrets / "real")
+    assert "PERSONA_TOOL_BROKER_TOKEN" not in issuer.runtime_environment(env)
+    with pytest.raises(ValueError):
+        issuer.runtime_environment({**env, "PANTHEON_ENV": "prod"})
+
+
+def test_cli_output_runtime_env_is_exclusive_and_hides_values(tmp_path, monkeypatch, capsys):
+    env, _ = _runtime_env(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    out = tmp_path / "rt.env"
+    monkeypatch.setattr("sys.argv", ["x", "--output-runtime-env", str(out)])
+    assert issuer.main() == 0
+    assert "export PERSONA_TOOL_BROKER_ENABLED=true" in out.read_text()
+    assert oct(out.stat().st_mode & 0o777) == "0o600"
+    assert "b" * 40 not in capsys.readouterr().out
+    monkeypatch.setattr("sys.argv", ["x", "--output-runtime-env", str(out), "--revoke"])
+    with pytest.raises(SystemExit) as exc:
+        issuer.main()
+    assert exc.value.code == 2
