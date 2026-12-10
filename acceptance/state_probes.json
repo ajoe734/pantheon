@@ -2,6 +2,7 @@
   "schemaVersion": "pantheon.acceptance-state-probes.v1",
   "criterion": "A release probe is answered by the release itself right after the switch from data that existed before it. A probe whose answer waits for or depends on the daily cycle, a daily ledger, a natural market or meeting event, data accumulated after the deploy, or an operator decision is a state probe.",
   "probes": [
+    {"id": "persona-pool-refill", "owner": "PROBE-PERSONA-POOL-REFILL-CHAIN-20261209", "reason": "judges whether an emptied persona pool reaches a new running member; answer depends on daily pool cycles and operator decisions"},
     {"id": "discovery-pipeline", "owner": "DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125", "reason": "judges the latest discovery daily-cycle outcome (strategies passed, last success); answer comes from the daily cycle, not the release"},
     {"id": "case-file-research-evidence", "owner": "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207", "reason": "needs case files created by daily cycles or meetings after a fixed instant citing research excerpts; accumulates after the deploy"},
     {"id": "case-file-research-demand-evidence", "owner": "RD-CASE-FILE-SEARCH-GRANT-20261208", "reason": "waits for a natural research-demand citation after a fixed instant"},
@@ -14,6 +15,7 @@
     {"id": "persona-tool-profile-revision-readback", "owner": "PERSONA-TOOL-P1-B-20261201", "reason": "needs persona tool-profile revision evidence produced after the deploy by cycles"},
     {"id": "persona-risk-profile-change", "owner": "PAPER-PERSONA-RISK-PROFILE-CHANGE-20261123", "reason": "needs operator-named isolated paper Personas (ACCEPTANCE_EXPECTED_PERSONA_IDS); an operator decision"},
     {"id": "agora-viz-v22-hosted-acceptance", "owner": "AGORA-VIZ-PROGRAM-HOSTED-ACCEPTANCE-20261207", "reason": "waits for hosted runs to produce per-area evidence for the exact pair, accumulated after the deploy"},
-    {"id": "daily-bars-volume", "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125", "reason": "judges stored days collected after the fix date; depends on the daily bars ledger"}
+    {"id": "daily-bars-volume", "owner": "DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125", "reason": "judges stored days collected after the fix date; depends on the daily bars ledger"},
+    {"id": "paper-parked-decision-superseded", "owner": "PROBE-PARKED-SUPERSEDED-CHAINED-RETIREMENT-20261209", "reason": "waits for a natural publication retirement and a replacement settlement recorded in a daily ledger"}
   ]
 }

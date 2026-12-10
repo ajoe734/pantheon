@@ -799,3 +799,15 @@ def test_openai_api_route_secrets_reach_every_deploy_path_without_dispatch_input
     inputs = yaml.safe_load(wf_text)[True]["workflow_dispatch"]["inputs"]
     assert len(inputs) <= 25
     assert not any("openai_api" in name.lower() for name in inputs)
+
+
+def test_anthropic_second_key_reaches_every_deploy_path() -> None:
+    root = Path(__file__).resolve().parents[1]
+    deploy = (root / "scripts/deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+    wf_text = (root / ".github/workflows/nonprod-deploy.yml").read_text(encoding="utf-8")
+    for var in ("PANTHEON_OPENCLAW_ANTHROPIC_API_KEY_2", "PANTHEON_OPENCLAW_ANTHROPIC_WORKSPACE_ID_2"):
+        assert f'command_prefix+=" {var}=$(shell_quote "${{{var}:-}}")"' in deploy
+        assert f'{var}="${{{var}:-}}" \\' in deploy
+    assert wf_text.count("DEV_OPENCLAW_ANTHROPIC_API_KEY_2: ${{ secrets.DEV_OPENCLAW_ANTHROPIC_API_KEY_2 }}") >= 4
+    assert wf_text.count("DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID_2: ${{ vars.DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID_2 }}") >= 4
+    assert "dev_openclaw_anthropic_api_key_2_configured=" in deploy

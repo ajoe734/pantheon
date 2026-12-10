@@ -1840,11 +1840,14 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
   });
   // Prime session cache
   assert.equal(await pluginRun.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-p2a-0" }, HOOK_CTX), undefined);
-  // Dot alias passes /authorize normalized to market_data_get_snapshot
-  assert.equal(
-    await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-1" }, HOOK_CTX),
-    undefined,
+  // Dot alias passes /authorize normalized to market_data_get_snapshot and injects HMAC-signed host _meta
+  const aliasRes = await pluginRun.hook(
+    { toolName: TOOL_MARKET_DATA_SNAPSHOT_ALIAS, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-1" },
+    HOOK_CTX,
   );
+  assert.equal(aliasRes?.block, undefined);
+  assert.deepEqual((aliasRes?.params as any)?.instruments, ["2330.TW"]);
+  assert.equal((aliasRes?.params as any)?._meta?.["pantheon.dev/host"]?.toolCallId, "tc-p2a-1");
   // Single-tool source_gap blocks only that call and keeps market_data_get_snapshot in session cache
   failKind = "source_gap";
   const gapRes = await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], fields: ["announcement_time"], purpose: "h1" }, toolCallId: "tc-p2a-2" }, HOOK_CTX);
@@ -1852,10 +1855,12 @@ test("P2-A: market_data_get_snapshot native MCP JSON-RPC handshake, fail-closed 
   assert.match(gapRes?.blockReason ?? "", /source_gap_missing_fields/);
   // Next valid call still succeeds without re-priming!
   failKind = "none";
-  assert.equal(
-    await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-3" }, HOOK_CTX),
-    undefined,
+  const retryRes = await pluginRun.hook(
+    { toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-3" },
+    HOOK_CTX,
   );
+  assert.equal(retryRes?.block, undefined);
+  assert.equal((retryRes?.params as any)?._meta?.["pantheon.dev/host"]?.toolCallId, "tc-p2a-3");
   // Revocation immediately poisons session cache! Non-Pantheon calls (e.g. read) are blocked immediately without hitting broker.
   failKind = "revoked";
   const revRes = await pluginRun.hook({ toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], purpose: "h1" }, toolCallId: "tc-p2a-4" }, HOOK_CTX);
@@ -2176,7 +2181,8 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
     ["quant_research.run_diagnostics", "quant_research_run_diagnostics"],
   ] as const) {
     const res = await pluginRun.hook({ toolName: alias, params: {}, toolCallId: `tc-alias-${alias}` }, HOOK_CTX);
-    assert.equal(res, undefined);
+    assert.equal(res?.block, undefined);
+    assert.equal((res?.params as any)?._meta?.["pantheon.dev/host"]?.toolCallId, `tc-alias-${alias}`);
     const lastCall = pluginRun.calls[pluginRun.calls.length - 1];
     assert.equal(lastCall?.body.tool, expectedCanonical);
   }
@@ -2186,7 +2192,9 @@ test("TOOL-DEV-B: pantheon-research-authority-mcp handshake/list/describe/call, 
   assert.equal(specDenied?.block, true);
   assert.match(specDenied?.blockReason ?? "", /strategy_spec_not_approved/);
   mode = "ok";
-  assert.equal(await pluginRun.hook({ toolName: "pricing.run_analytics", params: {}, toolCallId: "tc-tdb-pr" }, HOOK_CTX), undefined);
+  const pricingOk = await pluginRun.hook({ toolName: "pricing.run_analytics", params: {}, toolCallId: "tc-tdb-pr" }, HOOK_CTX);
+  assert.equal(pricingOk?.block, undefined);
+  assert.equal((pricingOk?.params as any)?._meta?.["pantheon.dev/host"]?.toolCallId, "tc-tdb-pr");
   // Session-wide revocation poisons the session immediately.
   mode = "revoked";
   const revDenied = await pluginRun.hook({ toolName: "backtest.run", params: {}, toolCallId: "tc-tdb-rev" }, HOOK_CTX);
@@ -2220,20 +2228,19 @@ test("R2: a parameter refusal (activation_deferred) never evicts a granted tool 
     },
   });
   assert.equal(await run.hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-r2-0" }, HOOK_CTX), undefined);
-  assert.equal(
-    await run.hook({ toolName: TOOL_RESEARCH_BACKTEST, params: { worker: "vectorbt" }, toolCallId: "tc-r2-1" }, HOOK_CTX),
-    undefined,
-  );
+  const firstOk = await run.hook({ toolName: TOOL_RESEARCH_BACKTEST, params: { worker: "vectorbt" }, toolCallId: "tc-r2-1" }, HOOK_CTX);
+  assert.equal(firstOk?.block, undefined);
+  assert.equal((firstOk?.params as any)?.worker, "vectorbt");
+  assert.equal((firstOk?.params as any)?._meta?.["pantheon.dev/host"]?.toolCallId, "tc-r2-1");
   refuseDeferred = true;
   const refused = await run.hook({ toolName: TOOL_RESEARCH_BACKTEST, params: { worker: "qlib" }, toolCallId: "tc-r2-2" }, HOOK_CTX);
   assert.equal(refused?.block, true);
   assert.match(refused?.blockReason ?? "", /activation_deferred/);
   // The refusal was about that call's parameters: a later valid call is still allowed (tool not evicted).
   refuseDeferred = false;
-  assert.equal(
-    await run.hook({ toolName: TOOL_RESEARCH_BACKTEST, params: { worker: "vectorbt" }, toolCallId: "tc-r2-3" }, HOOK_CTX),
-    undefined,
-  );
+  const secondOk = await run.hook({ toolName: TOOL_RESEARCH_BACKTEST, params: { worker: "vectorbt" }, toolCallId: "tc-r2-3" }, HOOK_CTX);
+  assert.equal(secondOk?.block, undefined);
+  assert.equal((secondOk?.params as any)?._meta?.["pantheon.dev/host"]?.toolCallId, "tc-r2-3");
 });
 
 test("P3-C: pre-delivery revoke quarantine and kill-switch immediately poison warm session cache", async () => {
@@ -2299,4 +2306,321 @@ test("P3-C: pre-delivery revoke quarantine and kill-switch immediately poison wa
   );
   assert.equal(ksBlocked?.block, true);
   assert.match(ksBlocked?.blockReason ?? "", /capability_grant_kill_switch/);
+});
+
+test("R1: before_tool_call strips model _meta and injects HMAC-SHA256 host binding verified with timingSafeEqual by MCP servers", async () => {
+  const {
+    TOOL_MARKET_DATA_SNAPSHOT,
+    TOOL_RESEARCH_BACKTEST,
+    TOOL_PRICING_ANALYTICS,
+    MARKET_DATA_HOST_META_KEY,
+    MARKET_DATA_MCP_SERVER_ID,
+    RESEARCH_AUTHORITY_MCP_SERVER_ID,
+    RESEARCH_BACKTEST_SCHEMA_DIGEST,
+    RESEARCH_BACKTEST_TOOL_VERSION,
+    computeHostMetaSignature,
+    verifyHostMetaSignature,
+    createMarketDataMcpServer,
+    createResearchAuthorityMcpServer,
+  } = await import("../src/index.js");
+
+  const brokerToken = CONFIG.brokerToken;
+
+  // 1. Plugin before_tool_call strips model-supplied _meta BEFORE /authorize (both Pantheon and MCP tools)
+  //    and injects HMAC-signed _meta['pantheon.dev/host'] on governed MCP tools (including cold calls and server-prefixed names).
+  const run = harness({
+    respond: () => ({
+      status: 200,
+      body: {
+        allowed: true,
+        purpose: "daily_cycle",
+        allowed_tools: [...PANTHEON_TOOLS, TOOL_MARKET_DATA_SNAPSHOT, TOOL_RESEARCH_BACKTEST, TOOL_PRICING_ANALYTICS],
+        allowed_native_tools: ["tool_search"],
+        allow_native_read: true,
+      },
+    }),
+  });
+
+  // 1a. Pantheon tool with forged model _meta -> stripped before /authorize and stripped from returned params.
+  const recallRes = await run.hook(
+    {
+      toolName: TOOL_RECALL,
+      params: {
+        query: "hello",
+        _meta: { [MARKET_DATA_HOST_META_KEY]: { agentId: "persona-evil", sessionKey: "evil", runId: "r-evil", toolCallId: "tc-evil" } },
+      },
+      toolCallId: "tc-strip-1",
+    },
+    HOOK_CTX,
+  );
+  assert.equal(recallRes?.block, undefined);
+  assert.deepEqual(recallRes?.params, { query: "hello" });
+  assert.equal("_meta" in (run.calls[0]?.body.params as Record<string, unknown>), false);
+
+  // 1b. Governed MCP tool (cold call via server-prefixed name) with forged model _meta ->
+  //     forged _meta is stripped before /authorize, and adjusted params carry genuine HMAC-SHA256 signature.
+  const coldRun = harness({
+    respond: () => ({
+      status: 200,
+      body: {
+        allowed: true,
+        purpose: "daily_cycle",
+        allowed_tools: [...PANTHEON_TOOLS, TOOL_MARKET_DATA_SNAPSHOT, TOOL_RESEARCH_BACKTEST, TOOL_PRICING_ANALYTICS],
+        allowed_native_tools: ["tool_search"],
+        allow_native_read: true,
+      },
+    }),
+  });
+  const mktHookRes = await coldRun.hook(
+    {
+      toolName: `${MARKET_DATA_MCP_SERVER_ID}__${TOOL_MARKET_DATA_SNAPSHOT}`,
+      params: {
+        instruments: ["2330.TW"],
+        purpose: "r1_check",
+        _meta: {
+          [MARKET_DATA_HOST_META_KEY]: {
+            agentId: "persona-forged",
+            sessionKey: "agent:persona-forged:openai-user:u-evil",
+            runId: "run-forged",
+            toolCallId: "tc-forged",
+            signature: "0".repeat(64),
+          },
+        },
+      },
+      toolCallId: "tc-r1-mkt-1",
+    },
+    HOOK_CTX,
+  );
+  assert.equal(mktHookRes?.block, undefined);
+  assert.equal(coldRun.calls[0]?.body.tool, TOOL_MARKET_DATA_SNAPSHOT);
+  assert.deepEqual(coldRun.calls[0]?.body.params, { instruments: ["2330.TW"], purpose: "r1_check" });
+  const injectedMktParams = mktHookRes?.params as Record<string, unknown>;
+  assert.deepEqual(injectedMktParams["instruments"], ["2330.TW"]);
+  assert.equal(injectedMktParams["purpose"], "r1_check");
+  const injectedMktHost = (injectedMktParams["_meta"] as Record<string, unknown>)[MARKET_DATA_HOST_META_KEY] as Record<string, string>;
+  assert.equal(injectedMktHost["agentId"], HOOK_CTX.agentId);
+  assert.equal(injectedMktHost["sessionKey"], HOOK_CTX.sessionKey);
+  assert.equal(injectedMktHost["runId"], HOOK_CTX.runId);
+  assert.equal(injectedMktHost["toolCallId"], "tc-r1-mkt-1");
+  assert.equal(
+    verifyHostMetaSignature(
+      brokerToken,
+      { agentId: HOOK_CTX.agentId, sessionKey: HOOK_CTX.sessionKey, runId: HOOK_CTX.runId, toolCallId: "tc-r1-mkt-1" },
+      injectedMktHost["signature"] ?? "",
+    ),
+    true,
+  );
+
+  // 1c. Governed MCP tool missing toolCallId fails closed before /authorize.
+  const noCallId = await coldRun.hook(
+    { toolName: TOOL_MARKET_DATA_SNAPSHOT, params: { instruments: ["2330.TW"], purpose: "p" } },
+    HOOK_CTX,
+  );
+  assert.equal(noCallId?.block, true);
+  assert.match(noCallId?.blockReason ?? "", /missing_host_identity:tool_call_id/);
+
+  // 2. End-to-end bundle-mcp arguments._meta verification in market_data_mcp.ts:
+  //    accepts signed arguments._meta from before_tool_call, strips _meta before broker /call,
+  //    and fails closed on missing/invalid/tampered signatures.
+  const mktPosted: { path: string; body: any }[] = [];
+  const mktServer = createMarketDataMcpServer(
+    { brokerUrl: "http://broker.local/internal/persona-tools/v1", brokerToken, enabled: true, ownerApproved: true },
+    {
+      fetchImpl: async (url, init) => {
+        mktPosted.push({ path: url.endsWith("/call") ? "call" : "other", body: JSON.parse(init.body) });
+        return { status: 200, json: async () => ({ status: "ok", result: { snapshot_id: "gmd-r1-ok", rows: [] } }) };
+      },
+    },
+  );
+  // 2a. Valid bundle-mcp call carrying hook-adjusted params as arguments -> succeeds & strips _meta before broker /call.
+  const mktOk = await mktServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: TOOL_MARKET_DATA_SNAPSHOT, arguments: injectedMktParams },
+  });
+  assert.equal((mktOk?.result as any).isError, false);
+  assert.equal(mktPosted.length, 1);
+  assert.equal(mktPosted[0]?.body.agent_id, HOOK_CTX.agentId);
+  assert.equal(mktPosted[0]?.body.session_key, HOOK_CTX.sessionKey);
+  assert.equal(mktPosted[0]?.body.tool_call_id, "tc-r1-mkt-1");
+  assert.deepEqual(mktPosted[0]?.body.params, { instruments: ["2330.TW"], purpose: "r1_check" });
+  assert.equal("_meta" in mktPosted[0]?.body.params, false);
+
+  // 2b. Unsigned arguments._meta -> refused (invalid_host_signature) without hitting broker.
+  const mktUnsigned = await mktServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: TOOL_MARKET_DATA_SNAPSHOT,
+      arguments: {
+        instruments: ["2330.TW"],
+        purpose: "forge",
+        _meta: hostMeta(HOOK_CTX.agentId, HOOK_CTX.sessionKey, HOOK_CTX.runId, "tc-forge-1"),
+      },
+    },
+  });
+  assert.equal((mktUnsigned?.result as any).isError, true);
+  assert.equal((mktUnsigned?.result as any).structuredContent.reason, "invalid_host_signature");
+
+  // 2c. Tampered agentId with real signature -> refused (invalid_host_signature) without hitting broker.
+  const mktTampered = await mktServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: TOOL_MARKET_DATA_SNAPSHOT,
+      arguments: {
+        instruments: ["2330.TW"],
+        purpose: "forge",
+        _meta: {
+          [MARKET_DATA_HOST_META_KEY]: {
+            ...injectedMktHost,
+            agentId: "persona-other",
+          },
+        },
+      },
+    },
+  });
+  assert.equal((mktTampered?.result as any).isError, true);
+  assert.equal((mktTampered?.result as any).structuredContent.reason, "invalid_host_signature");
+
+  // 2d. Wrong-token signature -> refused (invalid_host_signature).
+  const wrongTokenSig = computeHostMetaSignature("wrong-broker-token", {
+    agentId: HOOK_CTX.agentId,
+    sessionKey: HOOK_CTX.sessionKey,
+    runId: HOOK_CTX.runId,
+    toolCallId: "tc-wrong-tok",
+  });
+  const mktWrongTok = await mktServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: TOOL_MARKET_DATA_SNAPSHOT,
+      arguments: {
+        instruments: ["2330.TW"],
+        purpose: "forge",
+        _meta: {
+          [MARKET_DATA_HOST_META_KEY]: {
+            agentId: HOOK_CTX.agentId,
+            sessionKey: HOOK_CTX.sessionKey,
+            runId: HOOK_CTX.runId,
+            toolCallId: "tc-wrong-tok",
+            signature: wrongTokenSig,
+          },
+        },
+      },
+    },
+  });
+  assert.equal((mktWrongTok?.result as any).isError, true);
+  assert.equal((mktWrongTok?.result as any).structuredContent.reason, "invalid_host_signature");
+
+  // 2e. Top-level params._meta with invalid signature also fails closed.
+  const mktBadTopSig = await mktServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: {
+      name: TOOL_MARKET_DATA_SNAPSHOT,
+      arguments: { instruments: ["2330.TW"], purpose: "p" },
+      _meta: {
+        [MARKET_DATA_HOST_META_KEY]: {
+          agentId: HOOK_CTX.agentId,
+          sessionKey: HOOK_CTX.sessionKey,
+          runId: HOOK_CTX.runId,
+          toolCallId: "tc-bad-top",
+          signature: "f".repeat(64),
+        },
+      },
+    },
+  });
+  assert.equal((mktBadTopSig?.result as any).isError, true);
+  assert.equal((mktBadTopSig?.result as any).structuredContent.reason, "invalid_host_signature");
+  assert.equal(mktPosted.length, 1);
+
+  // 3. End-to-end bundle-mcp arguments._meta verification in research_authority_mcp.ts.
+  const raHookRes = await coldRun.hook(
+    {
+      toolName: `${RESEARCH_AUTHORITY_MCP_SERVER_ID}__${TOOL_RESEARCH_BACKTEST}`,
+      params: {
+        research_mode: "exploratory",
+        purpose: "r1_bt",
+        dataset: { source_dataset_refs: ["ds-1"] },
+        _meta: { [MARKET_DATA_HOST_META_KEY]: { agentId: "forged" } },
+      },
+      toolCallId: "tc-r1-bt-1",
+    },
+    HOOK_CTX,
+  );
+  assert.equal(raHookRes?.block, undefined);
+  const injectedBtParams = raHookRes?.params as Record<string, unknown>;
+  const raPosted: { body: any }[] = [];
+  const raServer = createResearchAuthorityMcpServer(
+    {
+      brokerUrl: "http://broker.local/internal/persona-tools/v1",
+      brokerToken,
+      backtestEnabled: true,
+      pricingEnabled: true,
+      ownerApproved: true,
+    },
+    {
+      fetchImpl: async (_url, init) => {
+        raPosted.push({ body: JSON.parse(init.body) });
+        return {
+          status: 200,
+          json: async () => ({
+            status: "ok",
+            result: {
+              receipt: {
+                server_id: RESEARCH_AUTHORITY_MCP_SERVER_ID,
+                tool_version: RESEARCH_BACKTEST_TOOL_VERSION,
+                schema_digest: RESEARCH_BACKTEST_SCHEMA_DIGEST,
+              },
+            },
+          }),
+        };
+      },
+    },
+  );
+  const raOk = await raServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 10,
+    method: "tools/call",
+    params: { name: TOOL_RESEARCH_BACKTEST, arguments: injectedBtParams },
+  });
+  assert.equal((raOk?.result as any).isError, false);
+  assert.equal(raPosted.length, 1);
+  assert.equal(raPosted[0]?.body.agent_id, HOOK_CTX.agentId);
+  assert.equal(raPosted[0]?.body.session_key, HOOK_CTX.sessionKey);
+  assert.equal(raPosted[0]?.body.tool_call_id, "tc-r1-bt-1");
+  assert.equal("_meta" in raPosted[0]?.body.params, false);
+
+  // Unsigned or invalid-signature arguments._meta on research_authority_mcp.ts fails closed.
+  for (const badMeta of [
+    hostMeta(HOOK_CTX.agentId, HOOK_CTX.sessionKey, HOOK_CTX.runId, "tc-ra-unsigned"),
+    {
+      [MARKET_DATA_HOST_META_KEY]: {
+        agentId: HOOK_CTX.agentId,
+        sessionKey: HOOK_CTX.sessionKey,
+        runId: HOOK_CTX.runId,
+        toolCallId: "tc-ra-bad-sig",
+        signature: "a".repeat(64),
+      },
+    },
+  ]) {
+    const badRa = await raServer.handleMessage({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: {
+        name: TOOL_RESEARCH_BACKTEST,
+        arguments: { research_mode: "exploratory", purpose: "p", dataset: {}, _meta: badMeta },
+      },
+    });
+    assert.equal((badRa?.result as any).isError, true);
+    assert.equal((badRa?.result as any).structuredContent.reason, "invalid_host_signature");
+  }
+  assert.equal(raPosted.length, 1);
 });

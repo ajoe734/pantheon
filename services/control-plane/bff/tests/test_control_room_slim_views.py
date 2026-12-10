@@ -28,21 +28,22 @@ OMITTED = {"human_inbox", "operator_home", "alerts", "anomalies"}
 
 
 @pytest.fixture(autouse=True)
-def _isolated_section_last_good():
-    # Section last-good values are process-wide; keep one test's complete read
-    # from standing in for another test's deliberately failed read.
-    from services.control_plane.bff.management_read_models import service as msvc
-    msvc._COCKPIT_SECTION_LAST_GOOD.clear()
+def _isolated_cockpit_read_model():
+    # The tenant read model is process-wide; one test's stored overview must not
+    # stand in for another test's fixture.
+    from services.control_plane.bff.management_read_models.cockpit_read_model import COCKPIT_READ_MODEL
+    COCKPIT_READ_MODEL.clear()
     yield
-    msvc._COCKPIT_SECTION_LAST_GOOD.clear()
+    COCKPIT_READ_MODEL.clear()
 
 
 # Only six wall-clock metadata fields differ across independent reads. Business
 # as_of values and all other source facts remain part of every parity assertion.
 def stable(value):
     if isinstance(value, dict):
+        # built_at is the read model's own stamp (absent from the per-request default view).
         return {key: "<TIMESTAMP>" if key in {"snapshot_at", "observed_time", "last_known_at", "last_confirmed_at", "checked_at", "computed_at"} and isinstance(item, str)
-                else stable(item) for key, item in value.items()}
+                else stable(item) for key, item in value.items() if key != "built_at"}
     if isinstance(value, list):
         return [stable(item) for item in value]
     return value
@@ -147,23 +148,27 @@ def test_capital_failure_has_named_state_and_nulls(calibrated_control_room_clien
     assert payload["meta"]["surfaces"]["capital_snapshot"]["status"] == "unavailable"
     capital = payload["data"]["portfolio_book_summary"]
     assert capital["totalNav"] is None and capital["pnlToday"] is None
-    assert capital["unavailable_reasons"]["capital_snapshot"] == ("read_timeout" if isinstance(failure, TimeoutError) else "capital_read_error")
+    assert capital["unavailable_reasons"]["capital_snapshot"] == ("build_deadline_exceeded" if isinstance(failure, TimeoutError) else "capital_read_error")
 
 
-def test_overview_timeout_preserves_completed_sections(calibrated_control_room_client):
+def test_overview_building_state_replaces_timeout_partial(calibrated_control_room_client):
+    """Replaces test_overview_timeout_preserves_completed_sections: the overview has no response
+    deadline, so its unfinished state is the read model's `building` answer."""
     client, server = calibrated_control_room_client
+    from services.control_plane.bff.management_read_models.cockpit_read_model import COCKPIT_READ_MODEL
     complete = get(client, FOUR_READS[0])
-    # Route fallback receives only completed owner sections. No capital result
-    # may be invented when its queued contributor did not finish.
-    partial = server.cockpit_service.get_management_cockpit_degraded_payload(
-        snapshot_at="2026-12-04T08:00:00Z", reason="read_timeout", view="overview", completed_sections={},
-    )
-    assert partial["meta"]["view"] == "overview"
-    assert partial["meta"]["surfaces"]["capital_snapshot"]["reason"] == "read_timeout"
-    assert partial["data"]["portfolio_book_summary"]["totalNav"] is None
-    assert partial["data"]["portfolio_book_summary"]["unavailable_reasons"] == {"capital_snapshot": "read_timeout"}
-    assert set(partial["meta"]["not_requested_sections"]) == OMITTED
-    assert not OMITTED.intersection(partial["meta"]["incomplete_sections"])
+    assert complete["meta"]["read_model"]["status"] in {"current", "refreshing"}
+    COCKPIT_READ_MODEL.clear()
+    building = COCKPIT_READ_MODEL._building(
+        lambda sections, at: server.cockpit_service.compose_management_cockpit_sections(
+            dict(sections), snapshot_at=at, view="overview"))
+    assert building["meta"]["read_model"]["status"] == "building"
+    assert building["meta"]["surfaces"]["capital_snapshot"]["reason"] == "read_model_building"
+    assert building["data"]["portfolio_book_summary"]["totalNav"] is None
+    assert building["data"]["portfolio_book_summary"]["unavailable_reasons"] == {"capital_snapshot": "read_model_building"}
+    assert set(building["meta"]["not_requested_sections"]) == OMITTED
+    assert not OMITTED.intersection(building["meta"]["incomplete_sections"])
+    assert "read_timeout" not in json.dumps(building)
     assert complete["data"]["portfolio_book_summary"]["totalNav"] is not None
 
 

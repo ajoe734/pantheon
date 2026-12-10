@@ -1148,7 +1148,12 @@ services:
       # Only models.providers.openai-api[-2] reference these through SecretRef env.
       OPENCLAW_API_ROUTE_KEY_1: ${PANTHEON_OPENCLAW_OPENAI_API_KEY:-}
       OPENCLAW_API_ROUTE_KEY_2: ${PANTHEON_OPENCLAW_OPENAI_API_KEY_2:-}
+      # Anthropic API routes (anthropic-api / anthropic-api-2, Gateway-native). Key 1
+      # falls back to the legacy single key so a deploy that only sets that one still works.
+      OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1: ${PANTHEON_OPENCLAW_ANTHROPIC_API_KEY:-}
+      OPENCLAW_ANTHROPIC_API_ROUTE_KEY_2: ${PANTHEON_OPENCLAW_ANTHROPIC_API_KEY_2:-}
       ANTHROPIC_WORKSPACE_ID: ${PANTHEON_OPENCLAW_ANTHROPIC_WORKSPACE_ID:-}
+      ANTHROPIC_WORKSPACE_ID_2: ${PANTHEON_OPENCLAW_ANTHROPIC_WORKSPACE_ID_2:-}
       OPENCLAW_OPENAI_OAUTH_TOKEN: ${PANTHEON_OPENCLAW_OPENAI_OAUTH_TOKEN:-}
       PANTHEON_ASSISTANT_CODEX_HOST_HOME: ${PANTHEON_ASSISTANT_CODEX_HOST_HOME:-/srv/pantheon-assistant/.codex}
       PANTHEON_ASSISTANT_CODEX_CONTAINER_HOME: ${PANTHEON_ASSISTANT_CODEX_CONTAINER_HOME:-/home/pantheon-assistant/.codex}
@@ -3416,10 +3421,11 @@ services:
     # research-worker-gateway-svc image carries no statsmodels/numpy/pandas/pyarrow, so the real backend failed
     # there. This runs the same gateway app inside the dependency-bearing research image (same lock as the
     # orchestrator), with the sandbox memory bounded below the container limit.
-    # Deliberately NOT in the "root" profile: every root service needs a measured peak in
-    # docs/deployment/evidence/dev-container-memory-budget (test_compose_memory_limits), and this worker has no
-    # measurement yet. Hosted activation adds the root profile together with that evidence.
-    profiles: ["research"]
+    # PERSONA-TOOL-R1-HOSTED-MCP-ACTIVATION-20261209: joined the "root" profile with measured Dev VM cgroup
+    # memory.peak=57589760 bytes (54.92 MiB, recorded as 55 MiB in
+    # docs/deployment/evidence/DEV-COMPOSE-MEMORY-LIMITS-PEAK-SIZED-20261117/evidence.json and
+    # docs/deployment/dev-container-memory-budget.md). 1536m (>= 1.5x peak) reserves the 1024m statsmodels sandbox.
+    profiles: ["root", "research"]
     mem_limit: ${DEV_MEM_LIMIT_RESEARCH_WORKER_GATEWAY_COMPUTE_SVC:-1536m}
     build:
       context: .

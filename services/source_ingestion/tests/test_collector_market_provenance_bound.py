@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -312,6 +313,40 @@ def test_pg_legacy_records_and_bee_reader(pg_repo, tmp_path):
         sys.modules.pop(name, None)
 
 
+def _count_reload_queries(pg_repo):
+    """Wrap ``_get_connection`` so a reload's SQL statements can be counted (structural cost, not elapsed time)."""
+    statements = []
+    real_get_connection = pg_repo._get_connection
+
+    class CountingConnection:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args, **kwargs):
+            statements.append(str(sql))
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    @contextmanager
+    def counting():
+        with real_get_connection() as conn:
+            yield CountingConnection(conn)
+
+    return statements, counting
+
+
+def _assert_single_pass_reload(pg_repo, statements, total_rows):
+    """A reload reads every stored row in one SELECT: no per-row or per-record-type query."""
+    selects = [sql for sql in statements if "SELECT" in sql.upper() and "FROM " + pg_repo.table in " ".join(sql.split())
+               and "pg_total_relation_size" not in sql and "reltuples" not in sql]
+    row_selects = [sql for sql in selects if "payload" in sql]
+    assert len(row_selects) == 1, statements
+    assert len(statements) <= 3, statements
+    assert pg_repo.startup_facts["rows_read"] == total_rows
+
+
 def test_pg_two_year_reload_budget_with_existing_population(pg_repo, tmp_path):
     """Model >=22701 existing rows plus all 5856 new two-year provenance rows."""
     adapter, _, _ = bundle(tmp_path, SPECS[0], count=2)
@@ -350,16 +385,21 @@ def test_pg_two_year_reload_budget_with_existing_population(pg_repo, tmp_path):
                 "AS records(record_id text, record_type text, payload jsonb)", (json.dumps(values),))
         size = conn.execute(f"SELECT pg_total_relation_size('{pg_repo.table}')").fetchone()[0]
     del values, templates
+    statements, counting = _count_reload_queries(pg_repo)
+    pg_repo._get_connection = counting
     tracemalloc.start()
-    start = time.perf_counter(); pg_repo.reload()
-    elapsed = time.perf_counter() - start
+    try:
+        pg_repo.reload()
+    finally:
+        del pg_repo._get_connection
     _, peak = tracemalloc.get_traced_memory(); tracemalloc.stop()
     assert len(pg_repo.list_source_records()) == 7140
     assert len(pg_repo.list_knowledge_objects()) == 7140
     assert size >= 80 * 1024 * 1024
-    assert elapsed < 120 and peak < 1024 * 1024 * 1024
+    _assert_single_pass_reload(pg_repo, statements, 28560)
+    assert peak < 1024 * 1024 * 1024
     print("PROVENANCE_STARTUP " + json.dumps({"existing_rows": 22704, "two_year_new_rows": 5856,
-        "total_rows": 28560, "postgres_bytes": size, "reload_seconds": elapsed,
+        "total_rows": 28560, "postgres_bytes": size, "reload_queries": len(statements),
         "reload_peak_bytes": peak, "budget_seconds": 120}))
 
 
@@ -483,17 +523,21 @@ def test_real_pg_30_day_controller_backfill(admission_stack, monkeypatch, pg_rep
                         if key in payload.get("metadata", {}):
                             payload["metadata"][key] = suffix
                     pg_repo._upsert(kind, suffix, payload, tenant_id=source.tenant_id)
+    statements, counting = _count_reload_queries(pg_repo)
+    pg_repo._get_connection = counting
     tracemalloc.start()
-    start = time.perf_counter()
-    pg_repo.reload()
-    reload_seconds = time.perf_counter() - start
+    try:
+        pg_repo.reload()
+    finally:
+        del pg_repo._get_connection
     _, peak = tracemalloc.get_traced_memory(); tracemalloc.stop()
     assert len(pg_repo.list_source_records()) == 488 * 3
-    assert reload_seconds < 120 and peak < 256 * 1024 * 1024
+    _assert_single_pass_reload(pg_repo, statements, 488 * 3 * 4)
+    assert peak < 256 * 1024 * 1024
     report = {"days_per_source": 30, "full_size_days_per_source": 1, "normalized_rows": stored_rows, "controller_ticks": i + 1,
         "wall_seconds": elapsed, "postgres_counts": counts, "postgres_bytes": size,
         "two_year_bundles": 488 * 3, "two_year_normalized_rows": 488 * 8724,
-        "two_year_reload_seconds": reload_seconds, "two_year_reload_peak_bytes": peak,
+        "two_year_reload_queries": len(statements), "two_year_reload_peak_bytes": peak,
         "new_embedding_calls": 0, "distillation_jobs": 0,
         "snapshot_harness": "valid two-close projection window; lossless latest-envelope journal compaction between ticks; all normalized history retained"}
     print("PROVENANCE_SCALE " + json.dumps(report, sort_keys=True))

@@ -22,6 +22,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 from integrations.openclaw.persona_agent_sync import (
+    merge_agent_governance_metadata,
     PERSONA_AGENT_TOOL_PROFILE,
     PERSONA_CAPABILITY_SNAPSHOT_TOOL,
     PERSONA_MEMORY_RECALL_TOOL,
@@ -186,6 +187,7 @@ def _make_gateway_cli_runner(agents_state: list[dict[str, Any]]):
 
 
 def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, clock: list[datetime] | None = None) -> dict[str, Any]:
+    monkeypatch.setenv("PANTHEON_OPENCLAW_GOVERNANCE_METADATA_PATH", str(tmp_path / "pantheon-agent-governance-metadata.json"))
     monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
     monkeypatch.setenv("PERSONA_JWT_SECRET", JWT_SECRET)
     monkeypatch.setenv("PERSONA_JWT_ISSUER", "pantheon-test-iss")
@@ -526,7 +528,8 @@ def _build_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, clock: list
         def _agent_lookup(agent_id: str) -> dict[str, Any] | None:
             for item in agents_state:
                 if item.get("id") == agent_id:
-                    return copy.deepcopy(item)
+                    merged, _drift = merge_agent_governance_metadata(item)
+                    return merged
             return None
 
         return PersonaToolBroker(
