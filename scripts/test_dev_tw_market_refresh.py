@@ -5323,3 +5323,20 @@ def test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_cale
         for sym in active_paper:
             dates = [r.metadata["normalized_row"]["date"] for r in bound if r.metadata["symbol_canonical"] == sym]
             assert len(dates) == 32 and dates[-1] == session
+
+
+def test_calendar_coverage_notice_names_last_date_and_never_fails(tmp_path, capsys):
+    from datetime import date
+    from scripts import tw_refresh_outcome_summary as summary
+
+    assert summary.calendar_coverage_notice(date(2027, 1, 1)) is None  # 364 days left
+    assert summary.calendar_coverage_notice(date(2027, 11, 16)) is None  # exactly 45 days
+    notice = summary.calendar_coverage_notice(date(2027, 11, 17))
+    assert notice and notice.startswith("::notice::") and "2027-12-31" in notice
+    before = summary.main(["--outcomes-dir", str(tmp_path)], run_date=date(2027, 1, 1))
+    out_before = capsys.readouterr().out
+    after = summary.main(["--outcomes-dir", str(tmp_path)], run_date=date(2027, 12, 1))
+    out_after = capsys.readouterr().out
+    assert before == after  # the notice never changes the run result
+    assert "Governed TWSE calendar coverage" not in out_before
+    assert out_after.count("Governed TWSE calendar coverage ends 2027-12-31") == 1
