@@ -169,6 +169,39 @@ CARD_EVALUATION_MAX_SECONDS = 1200  # the controller heartbeat stops after this:
 MAX_CARD_EVALUATIONS_PER_TICK = 1
 
 
+# --- the two whole-market evaluations that share one worker container -----------------------------------------
+# CARD-GATE-EVALUATION-READY-20261210: the scheduled AlphaTemplate evaluation (a thread of the alpha-replication
+# worker, wrapped by ``replication_controller.start_template_evaluation``) and one hypothesis-card gate evaluation
+# each hold a 60-symbol governed dataset in memory. The container limit is 768 MB, so the two never run at the same
+# time. The weekly batch waits for a card evaluation (a background cycle with hours of slack); a card evaluation
+# never waits: it is deferred, with a named reason and nothing spent, while a batch runs.
+MARKET_EVALUATION_LOCK = threading.Lock()
+TEMPLATE_BATCH_RUNNING_REASON = "template_evaluation_batch_running"
+
+
+def memory_refusal(probe: Callable[[], tuple[int | None, int | None]] | None = None,
+                   increment_bytes: int | None = None) -> str | None:
+    """Template search's own memory check, before one whole-market evaluation starts.
+
+    ``process_rss_bytes`` + the 60-symbol evaluation increment must stay within 90% of
+    ``container_memory_limit_bytes``; an unreadable RSS or limit refuses too. Returns the named reason
+    (``market_evaluation_over_memory:<rss>+<increment>:<limit>``) or ``None`` when the evaluation may start."""
+    from services.research import template_demand_search as tds
+
+    increment = increment_bytes or tds.EVALUATION_MEMORY_INCREMENT_BYTES
+    if probe is not None:
+        rss, limit = probe()
+    else:
+        rss = tds.process_rss_bytes()
+        limit = tds.container_memory_limit_bytes(
+            tds.CGROUP_MEMORY_MAX_PATH,
+            os.getenv("ALPHA_REPLICATION_MEMORY_LIMIT_BYTES") or tds.DEFAULT_MEMORY_LIMIT_BYTES)
+    if rss is None or limit is None or (rss + increment) * 10 > limit * 9:
+        return (f"market_evaluation_over_memory:{'unreadable' if rss is None else rss}+{increment}:"
+                f"{'unreadable' if limit is None else limit}")
+    return None
+
+
 def _is_card_spec(spec: Mapping[str, Any]) -> bool:
     meta = spec.get("metadata")
     return isinstance(meta, Mapping) and isinstance(meta.get("card_wiring"), Mapping)
@@ -726,8 +759,6 @@ class AlphaRevalidationWorker:
                 ) from exc
         finally:
             if holds_market_lock:
-                from services.research.alpha_replication.market_evaluation_guard import MARKET_EVALUATION_LOCK
-
                 MARKET_EVALUATION_LOCK.release()
         lineage_errors = validate_experiment_run_against_task(
             run_receipt.run,
@@ -750,11 +781,6 @@ class AlphaRevalidationWorker:
         evaluation never holds its dataset beside a card's, applies template search's own memory check
         (RSS plus a 60-symbol evaluation increment must stay within 90% of the container limit), and lengthens the
         claim lease past the slowest evaluation (screen control run included)."""
-        from services.research.alpha_replication.market_evaluation_guard import (
-            MARKET_EVALUATION_LOCK,
-            TEMPLATE_BATCH_RUNNING_REASON,
-        )
-
         if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
             raise EvaluationDeferred(TEMPLATE_BATCH_RUNNING_REASON)
         try:
@@ -771,8 +797,6 @@ class AlphaRevalidationWorker:
             raise
 
     def _memory_refusal(self) -> str | None:
-        from services.research.alpha_replication.market_evaluation_guard import memory_refusal
-
         return memory_refusal(self._memory_probe, self._memory_increment_bytes)
 
     def _fetch_strategy_spec_entry(

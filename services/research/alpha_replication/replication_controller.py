@@ -231,7 +231,7 @@ def card_evaluation_readiness(config: "ReplicationControllerConfig") -> Any:
         GOVERNED_MARKET_DATASET_ID,
         WHOLE_MARKET_SCOPE,
     )
-    from services.research.alpha_replication.market_evaluation_guard import (
+    from services.research.alpha_replication.revalidation_worker import (
         MARKET_EVALUATION_LOCK,
         TEMPLATE_BATCH_RUNNING_REASON,
         memory_refusal,
@@ -704,11 +704,28 @@ def build_production_config() -> ReplicationControllerConfig:
 def start_template_evaluation(config: ReplicationControllerConfig) -> Any:
     """Run the scheduled AlphaTemplate evaluation beside the controller loop (own thread, never blocks a tick).
 
+    Every batch holds ``MARKET_EVALUATION_LOCK``, so it never runs beside a hypothesis-card gate evaluation (the two
+    would not fit the 768 MB container together); a card evaluation that finds the lock taken is deferred, nothing
+    spent. Same thread and ``ALPHA_TEMPLATE_EVAL_ENABLED`` switch as ``alpha_templates.schedule.start_background``.
     A failure to start is reported and never stops the controller."""
     try:
-        from services.research.alpha_templates.schedule import start_background
+        from services.research.alpha_replication.revalidation_worker import MARKET_EVALUATION_LOCK
+        from services.research.alpha_templates.schedule import build_production_scheduler
 
-        return start_background(config.data_dir)
+        if os.getenv("ALPHA_TEMPLATE_EVAL_ENABLED", "1").strip().lower() in ("0", "false", "no"):
+            return None
+        scheduler = build_production_scheduler(config.data_dir)
+        run_batch = scheduler._run_batch
+
+        def exclusive_batch(*args: Any, **kwargs: Any) -> Any:
+            with MARKET_EVALUATION_LOCK:
+                return run_batch(*args, **kwargs)
+
+        scheduler._run_batch = exclusive_batch
+        stop = threading.Event()
+        threading.Thread(target=scheduler.run_forever, args=(stop, print), name="alpha-template-evaluation",
+                         daemon=True).start()
+        return stop
     except Exception as exc:  # noqa: BLE001
         print(f"alpha template evaluation not started: {type(exc).__name__}: {exc}", file=sys.stderr)
         return None

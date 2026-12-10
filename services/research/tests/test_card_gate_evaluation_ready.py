@@ -25,11 +25,6 @@ from services.research.alpha_replication.admission import (
     persist_card_evaluation,
 )
 from services.research.alpha_replication.controller_state import ControllerState, ControllerStateStore
-from services.research.alpha_replication.market_evaluation_guard import (
-    MARKET_EVALUATION_LOCK,
-    TEMPLATE_BATCH_RUNNING_REASON,
-    memory_refusal,
-)
 from services.research.alpha_replication.queue import AlphaReplicationQueue
 from services.research.alpha_replication.replication_controller import (
     ReplicationControllerConfig,
@@ -41,7 +36,10 @@ from services.research.alpha_replication.replication_controller import (
 from services.research.alpha_replication.revalidation_worker import (
     CARD_EVALUATION_LEASE_SECONDS,
     CARD_EVALUATION_MAX_SECONDS,
+    MARKET_EVALUATION_LOCK,
+    TEMPLATE_BATCH_RUNNING_REASON,
     AlphaRevalidationWorker,
+    memory_refusal,
 )
 from services.research.alpha_replication.test_revalidation_worker import (
     FakeAuthority,
@@ -521,40 +519,39 @@ def test_a_card_never_starts_while_the_weekly_template_evaluation_runs_a_batch(t
     assert result["deferred"][0]["reason"] == TEMPLATE_BATCH_RUNNING_REASON
 
 
-def test_the_scheduled_template_batch_holds_the_same_lock_and_waits_for_a_card(tmp_path):
-    from services.research.alpha_templates.schedule import ScheduleConfig, TemplateEvaluationScheduler
+def test_the_scheduled_template_batch_holds_the_same_lock_and_waits_for_a_card(tmp_path, monkeypatch):
+    from services.research.alpha_replication import replication_controller as rc
 
-    scheduler = TemplateEvaluationScheduler(
-        ScheduleConfig(data_dir=tmp_path), registry_service_factory=mock.Mock(), research_store_factory=mock.Mock())
     held_inside: list[bool] = []
-
-    def locked(state, cycle, batch, store):
-        held_inside.append(MARKET_EVALUATION_LOCK.locked())
-        return {"action": "batch_evaluated"}
-
-    cycle = {"cycle_id": "c", "batches": []}
-    batch = {"index": 0, "run_id": "r", "template_ids": []}
-    with mock.patch.object(scheduler, "_cycle_store", return_value=mock.Mock(get_run=lambda rid: None)), \
-         mock.patch.object(scheduler, "_run_batch_locked", locked):
-        scheduler._run_batch({}, cycle, batch)
-    assert held_inside == [True]
-    started = threading.Event()
     done = threading.Event()
 
-    def batch_thread() -> None:
-        with mock.patch.object(scheduler, "_cycle_store", return_value=mock.Mock(get_run=lambda rid: None)), \
-             mock.patch.object(scheduler, "_run_batch_locked", lambda *a: done.set() or {"action": "batch_evaluated"}):
-            started.set()
-            scheduler._run_batch({}, cycle, batch)
+    class Scheduler:
+        def _run_batch(self, *args: Any) -> dict[str, str]:
+            held_inside.append(MARKET_EVALUATION_LOCK.locked())
+            done.set()
+            return {"action": "batch_evaluated"}
 
-    with MARKET_EVALUATION_LOCK:  # a card evaluation in progress
-        thread = threading.Thread(target=batch_thread)
+        def run_forever(self, stop: Any, log: Any) -> None:
+            pass  # the thread body is not under test: the batch wrapper is
+
+    scheduler = Scheduler()
+    monkeypatch.setattr("services.research.alpha_templates.schedule.build_production_scheduler",
+                        lambda data_dir: scheduler)
+    monkeypatch.delenv("ALPHA_TEMPLATE_EVAL_ENABLED", raising=False)
+    config = mock.Mock(data_dir=tmp_path)
+    assert rc.start_template_evaluation(config) is not None
+    scheduler._run_batch({}, {}, {})
+    assert held_inside == [True] and not MARKET_EVALUATION_LOCK.locked()
+    done.clear()
+    with MARKET_EVALUATION_LOCK:  # a card evaluation in progress: the batch waits for it
+        thread = threading.Thread(target=scheduler._run_batch, args=({}, {}, {}))
         thread.start()
-        started.wait(2)
         time.sleep(0.2)
         assert not done.is_set()
     thread.join(2)
     assert done.is_set()
+    monkeypatch.setenv("ALPHA_TEMPLATE_EVAL_ENABLED", "0")
+    assert rc.start_template_evaluation(config) is None
 
 
 # --- 5. storage ----------------------------------------------------------------------------------------------------
