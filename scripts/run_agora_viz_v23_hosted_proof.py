@@ -968,7 +968,11 @@ def run_source_check(ctx: Context, check: Mapping[str, Any]) -> str:
         out = proc.stdout + proc.stderr
         summary = " | ".join(line.strip() for line in out.splitlines() if re.match(r"\s*(Test Files|Tests)\s", line))
         if proc.returncode != 0:
-            raise ProofError(f"vitest rc={proc.returncode}: {summary or out.strip()[-160:]}")
+            detail = summary
+            if not detail:  # e.g. globalSetup threw: the headline sits far above the stack tail
+                headlines = dict.fromkeys(l.strip()[:200] for l in out.splitlines() if re.search(r"Error:|\bFAIL\b", l))
+                detail = " | ".join([*list(headlines)[:5], out.strip()[-320:]])
+            raise ProofError(f"vitest rc={proc.returncode}: {detail}")
         if not re.search(r"Tests\s+\d+ passed", out) or re.search(r"\b(skipped|todo|failed)\b", summary):
             raise ProofError(f"vitest did not pass every test: {summary}")
         return f"vitest {len(files)} file(s): {summary}"

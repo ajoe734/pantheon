@@ -969,6 +969,27 @@ def test_fe_vitest_without_installed_dependencies_fails_closed(tmp_path):
     assert not ledger.proven(KEY) and "npm ci" in ledger.refs(KEY)[0]
 
 
+def test_fe_vitest_failure_without_summary_keeps_the_error_headline(tmp_path, monkeypatch):
+    ctx, _, _ = _src_ctx(tmp_path, [{"id": "v", "keys": [KEY], "type": "fe_vitest", "repo": "fe", "files": ["src/x.test.ts"]}])
+    vitest = ctx.fe_repo / "node_modules" / ".bin" / "vitest"
+    vitest.parent.mkdir(parents=True)
+    vitest.write_text("")
+    stderr = "Error: Playwright browser executable(s) missing\n" + "    at file:///node_modules/cac/dist/cac.js:1:1\n" * 40
+    real_run = runner.subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[0] == "npx":
+            return runner.subprocess.CompletedProcess(cmd, 1, "", stderr)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    ref = ledger.refs(KEY)[0]
+    assert not ledger.proven(KEY)
+    assert "vitest rc=1: Error: Playwright browser executable(s) missing" in ref and "cac.js" in ref
+
+
 def test_pg_checks_are_read_only_and_assert_the_scalar(monkeypatch):
     monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
     key = "resource_operation.journeys.journey_10"
@@ -1411,3 +1432,14 @@ def test_workflow_runs_dev_runner_against_exact_backend_checkout():
     assert '[[ "$(git -C .be-repo rev-parse HEAD)" == "${EXPECTED_BFF_SHA}" ]]' in wf
     assert 'git merge-base --is-ancestor "${EXPECTED_BFF_SHA}" HEAD' in wf
     assert '--be-repo "${GITHUB_WORKSPACE}/.be-repo"' in wf
+
+
+def test_workflow_installs_fe_node_playwright_browsers_on_node_22():
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
+    node = wf.index("uses: actions/setup-node@v4")
+    install = wf.index("- name: Install execute-plans test dependencies")
+    assert node < install
+    assert "node-version: '22'" in wf[node:install]
+    step = wf[install:wf.index("- name: Require the dispatched revision")]
+    assert ("(cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund && "
+            "npx --no-install playwright install chromium chromium-headless-shell)") in step
