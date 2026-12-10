@@ -1,7 +1,7 @@
 # SD: research evidence in decision case files
 
-Status: proposal. On 2026-12-10 the operator approved writing this document and
-adding its class to the problem register. No implementation task is approved.
+Status: step 1 approved by the operator on 2026-12-10; later steps are proposals.
+Updated the same day after the step 1 questions were measured (2.3, 2.4, section 4).
 Author: Meeting Center coordinator (`e181450a`).
 Code read on `origin/dev` `dced98806a`; hosted dev read on 2026-12-10, read-only.
 
@@ -10,14 +10,16 @@ Code read on `origin/dev` `dced98806a`; hosted dev read on 2026-12-10, read-only
 案卷到現在還沒有引用過一則有用的研究資料。我們連續修了來源類型、授權、索引，
 每一個都是真的缺陷，但都不是主因。
 
-1. **問錯問題。** 案卷拿內部代號去搜尋，例如
+1. **每次搜尋都先做一次沒人用的大統計。** Search 在查詢前後各統計一次全部來源資料，
+   實測共 8 到 10 秒；案卷最多等 8 秒，所以怎麼問都會逾時。
+2. **問錯問題。** 案卷拿內部代號去搜尋，例如
    `daily_learning_paper_momentum weight change`。沒有任何新聞會寫這種字。
-2. **索引裡大多是沒人查的資料。** 約 83% 是行情列，案卷從來不查行情列，
-   但搜尋時要先掃過它們再丟掉，所以又慢又不相關。
-3. **資料其實有。** 近 14 天標題提到台積電的新聞有 85 則、鴻海 21 則、0050 37 則
-   （不重複標題）。
+3. **索引裡大多是沒人查的資料。** 約 83% 是行情列，案卷從來不查。
+   另外同一個論壇頁面每抓一次就多一列，有一頁存了 971 列，會把結果洗版。
+4. **資料其實有。** 近 14 天標題提到台積電的新聞有 85 則、鴻海 21 則、0050 37 則
+   （不重複標題）。用真問題、去掉重複後模擬，大多拿到相關內容。
 
-建議順序：先問對問題，再清索引，再刪沒人用的程式，最後才收斂授權和開嚴格驗證。
+順序：先拿掉那個統計並問對問題，再清索引，再刪沒人用的程式，最後才收斂授權和開嚴格驗證。
 每一步上線並在 hosted 驗證後，才開下一步。
 
 原本提的「案卷改由一個服務組」撤回：已核准的設計寫的是共用程式庫、不新增服務，
@@ -81,31 +83,69 @@ Market rows are 83% of the index. 15,471 of them were updated in the last seven
 days, each with an embedding. No code outside `services/search` reads the index
 table, and case files take market data from the facts group.
 
-There are also repeats: one social post title appears 971 times and another 609
-times, and 663 paper rows hold 164 distinct titles.
+There are also repeats. A forum board page is indexed again each time it is
+collected, and earlier snapshots stay active. `cmoney.tw/forum/stock/2330` has 971
+active rows, all with the same `source_dedupe_key`.
 
-### 2.3 Slow and irrelevant probably share a cause
+| Source type | Active rows | Distinct `source_dedupe_key` |
+|---|---|---|
+| news | 6,895 | 5,681 |
+| social | 3,536 | 1,692 |
+| paper | 663 | 164 |
 
-The production hybrid SQL, run read-only with the vectors of existing rows:
+Macro rows (849 rows, 3 keys) are a time series behind one address, so that key
+must not be used to collapse them.
 
-| Query vector taken from | First run | Second run | Rows scanned and discarded |
-|---|---|---|---|
-| a news row | 423 ms | 14 ms | none seen |
-| a market row (official reference) | 8,027 ms | 289 ms | 19,882 |
-| a market row (collector public web) | 2,853 ms | 320 ms | 19,893 |
-| a market row (vendor research) | 1,502 ms | 32 ms | 2,598 |
+### 2.3 Every query pays for two whole-table summaries
 
-pgvector applies filters after an approximate index scan. A query vector that
-lands among market rows walks through thousands of them before it finds a row
-it may return. The scan stops at 20,000 tuples by default.
+Before each query Search computes the newest time per source type over all
+source records. After it, Search summarises all knowledge objects. Both only fill
+a diagnostic field in the response, and no reader of that field was found outside
+the Search tests.
 
-This fits the 2026-12-09 meeting, which timed out although the index fix #8624
-was served. It is an inference: that meeting's own vector was not measured.
+| Summary | Rows | Measured |
+|---|---|---|
+| source records | 88,517 | 6,962 ms and 5,501 ms |
+| knowledge objects | 98,762 | 2,487 ms and 2,999 ms |
 
-The time limits are also in the wrong order. The database stops at 10 s and the
-case-file client at 8 s, so the client gives up while the database still works.
+The result is cached for 30 seconds, but case-file queries are minutes apart. The
+sum exceeds the 8 s client limit whatever the question is. The query log does not
+include this time, which is why it showed 859 ms on 2026-12-07 for a case file that
+timed out.
 
-### 2.4 Authorization is in the wrong place
+The first search also uses up the 5 s budget for checking results. On 2026-12-10
+three queries logged 5.1, 9.3 and 6.3 s and served 2, 1 and 1 rows of 8. Replaying
+the access check on the first 40 candidates accepted all of them, so rows were
+dropped for lack of time, not by policy.
+
+The time limits are in the wrong order as well. The database stops at 10 s and the
+case-file client at 8 s, so the database keeps working for a caller that has gone.
+
+### 2.4 A wrong question is also expensive
+
+The production SQL, run read-only with the real vectors of the old questions and
+of candidate new ones. Pages read do not depend on what is cached; times do, so
+they are not compared here.
+
+| Question | Pages read | First results |
+|---|---|---|
+| 2026-12-10 meeting topic (as sent) | 60,467 | events with codes and no text |
+| 2026-12-09 meeting topic (as sent) | 60,153 | the same, and unrelated papers |
+| `daily_learning_paper_momentum weight change` | 5,905 | mostly unrelated papers |
+| `鴻海 2317` | 4,386 | mostly Hon Hai news |
+| a sentence about 2317 | 2,474 | six of eight are the repeated forum page |
+| a sentence about 2330 | 2,131 | all eight are the repeated forum page |
+| a sentence about 0050 | 2,581 | mostly 0050 news and posts |
+
+pgvector applies filters after an approximate index scan. The meeting topics land
+among market rows and discard about 19,800 of them.
+
+A simulation with one row per page, any-term keywords and a real sentence returned
+mostly relevant items for 2317, 2330 and 0050, and the 1993 paper on buying
+winners and selling losers for the momentum mechanism. So the question alone is
+not enough: the repeats must go too.
+
+### 2.5 Authorization is in the wrong place
 
 - The issuer holds one constant grant and copies it into two tokens
   (`PERSONA_SEARCH_SERVICE_TOKEN`, `RESEARCH_CASE_FILE_SEARCH_READ_TOKEN`).
@@ -116,7 +156,7 @@ case-file client at 8 s, so the client gives up while the database still works.
   declares its own grants. Staging and production compose files define no
   `search-svc` today.
 
-### 2.5 Code without a live caller
+### 2.6 Code without a live caller
 
 Found by searching non-test callers. Each item is checked again before removal.
 
@@ -128,7 +168,7 @@ Found by searching non-test callers. Each item is checked again before removal.
 | `/api/search/query` (v1) | smoke scripts and the dead memory client only |
 | `qdrant_backend.py` (261 lines) | no importer; kept by the older design as an evaluation baseline |
 
-### 2.6 Corrections to earlier statements
+### 2.7 Corrections to earlier statements
 
 The coordinator told the operator the following on 2026-12-09. They were wrong.
 
@@ -167,19 +207,25 @@ terms plus a semantic string) by asking a model to write it. Our owners already
 hold the structured values, so a model call would add cost and errors for
 nothing.
 
-To settle on hosted before writing code:
+Settled on hosted on 2026-12-10:
 
-- which current pool members have a hypothesis or mechanism on record;
-- where names come from. `l2_relevance_vocabulary.json` already maps 50 names,
-  including 2330 and 2317 but not 0050, and the official listing rows carry
-  names. Use one of these; do not add a third list.
+- Two of the three trading personas have an empty pool. The persona record still
+  names the instrument (`traits.instruments`, for example `0050.TWSE`), so it is the
+  fallback when no member gives one.
+- The registry entry of a member holds the symbol and the kind of logic
+  (`close_to_close_momentum`). The composer already reads that entry before it
+  searches, so the question is built in one place, not at five call sites.
+- Names come from `l2_relevance_vocabulary.json` (50 names, including 2330 and
+  2317). A code without a name, such as 0050, is used as it is. No new list.
 
 ### 3.2 The index
 
 Stop indexing market rows and retire the existing ones. The pipeline already
 skips one kind (`collector_market_bundle`) as "not semantic documents"; this
-extends that rule to the source type. Also collapse repeated content to one
-active row.
+extends that rule to the source type.
+
+Keep one active row per `source_dedupe_key` for news, social and paper: the newest
+snapshot. The key is already stored on every row.
 
 | Option | Effect | Choice |
 |---|---|---|
@@ -214,20 +260,22 @@ check has passed on hosted dev.
 
 | Step | Change | Check on hosted dev |
 |---|---|---|
-| 1 | Real question (3.1); database limit below the client limit; relevance probe | No logged query contains an internal id. Every case file either cites an excerpt that names its company or mechanism, or records `no_question` |
-| 2 | Index scope and repeats (3.2) | No active market rows; natural case-file queries finish without a timeout for five trading days; p95 published |
-| 3 | Remove the code in 2.5 | Services healthy, smoke passes, net deletion |
+| 1a | Search: no whole-table summary on the query path, limits in order, any-term keywords | A natural case-file query completes without a timeout, and the logged time matches the caller's wait |
+| 1b | Composer: real question (3.1); relevance probe | No logged query contains an internal id. Every case file cites excerpts from different pages that name its company or mechanism, or records `no_question` |
+| 1c | Index: one row per page (3.2) | No page has more than one active news, social or paper row |
+| 2 | Index: market rows (3.2) | No active market rows; natural case-file queries finish without a timeout for five trading days; p95 published |
+| 3 | Remove the code in 2.6 | Services healthy, smoke passes, net deletion |
 | 4 | One policy in Search (3.3), remove token claims and the echo | The same readers get the same rows; a reader outside the table gets none |
 | 5 | Strict mode on dev | A request without a token is refused; scheduler, source-ingest, BFF and evolution still work |
 
-Step 1 is first because better speed or authorization cannot make a wrong
-question useful. Step 3 comes before 4 and 5 so that dead callers need no
-identity.
+Step 1 is first because better authorization cannot make a wrong question useful.
+1b cannot pass its check for 2330 before 1c is served. Step 3 comes before 4 and 5
+so that dead callers need no identity.
 
 Two existing items change with step 1:
 
 - `probe:case-file-research-evidence` passes on any non-test excerpt, so an
-  irrelevant paper would turn it green. It takes the step 1 check instead.
+  irrelevant paper would turn it green. It takes the 1b check instead.
 - `RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113` waits for 150 real queries. The
   80 recorded so far must not count; counting starts when step 1 is served.
 
@@ -240,16 +288,18 @@ space recovered is measured in step 2, not assumed here.
 
 ## 6. Decisions for the operator
 
-1. Open step 1, and later steps in this order.
-2. Take market rows out of the research search index (step 2).
-3. Delete the code in 2.5 after the second check (step 3).
+1. Step 1: approved on 2026-12-10 (1a and 1b).
+2. Retire the older snapshots of the same page from the search index (1c). Source
+   records stay.
+3. Take market rows out of the research search index (step 2).
+4. Delete the code in 2.6 after the second check (step 3).
 
 ## 7. Not covered
 
 - The 2026-12-09 daily cycles of all three personas failed with
-  `agent_ensure_unavailable:http_503` before composing a case file. The
-  persona-loop owner has that; step 1 cannot be checked on a daily cycle until
-  cycles run.
+  `agent_ensure_unavailable:http_503` before composing a case file. On 2026-12-10
+  two of three composed one and then failed at the tool broker. The persona-loop
+  owner has both.
 - 952 of 6,893 news rows are GDELT events with codes and no text. Whether to
   collect them is a source decision.
 
