@@ -21,6 +21,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -31,6 +32,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from services.governance.approval_targets import GRANTABLE_PERSONA_BROKERED_TOOLS
 from services.persona.runtime_profile import build_persona_runtime_profile, chain_from_gateway_model
+
+_LOG = logging.getLogger(__name__)
 
 # Workspaces for synced persona agents live under the gateway state dir.
 PERSONA_WORKSPACE_ROOT = "/home/node/.openclaw/workspaces"
@@ -1039,6 +1042,52 @@ GOVERNANCE_METADATA_KEYS = (
     "parent_persona_id",
 )
 TOP_LEVEL_TOOL_SEARCH = {"enabled": True, "mode": "tools"}
+# ``tools.toolSearch`` is Gateway-wide in 2026.7.1 and OpenClaw adds these controls to every agent's allow
+# list while it is on; an agent that sees them gets all its tools moved behind tool_call. Only ``deny``
+# keeps an agent out, so every agent whose own allow list does not name them carries these denies.
+TOOL_SEARCH_CONTROL_TOOLS = (*NATIVE_TOOL_SEARCH_TOOLS, "tool_search_code")
+
+
+def deny_tool_search_controls(tools: Any) -> Dict[str, Any]:
+    """Copy of one agent's live ``tools`` block that keeps Tool Search off unless its allow list names it."""
+    out: Dict[str, Any] = json.loads(json.dumps(dict(tools))) if isinstance(tools, Mapping) else {}
+    deny = list(out.get("deny") or [])
+    if "*" in deny or set(out.get("allow") or []) & set(NATIVE_TOOL_SEARCH_TOOLS):
+        return out
+    missing = [name for name in TOOL_SEARCH_CONTROL_TOOLS if name not in deny]
+    if missing:
+        out["deny"] = [*deny, *missing]
+    return out
+
+
+def _governed_tools_view(tools: Mapping[str, Any]) -> Dict[str, Any]:
+    """Inverse of ``deny_tool_search_controls``: the governed profile, so revisions and digests ignore the denies."""
+    out: Dict[str, Any] = json.loads(json.dumps(dict(tools)))
+    if isinstance(out.get("deny"), list):
+        out["deny"] = [name for name in out["deny"] if name not in TOOL_SEARCH_CONTROL_TOOLS]
+    return out
+
+
+def _confine_tool_search(agents: List[Any], doc: Mapping[str, Any], *, skip: Any = None) -> tuple[bool, bool]:
+    """Apply ``deny_tool_search_controls`` to every agent but ``skip``; returns (agents changed, sidecar changed).
+
+    A sidecar digest moves with the agent only when it matched before, so out-of-band drift stays visible.
+    """
+    agents_changed = sidecar_changed = False
+    for agent in agents:
+        if not isinstance(agent, dict) or agent is skip:
+            continue
+        before = agent.get("tools") if isinstance(agent.get("tools"), Mapping) else {}
+        after = deny_tool_search_controls(before)
+        if after == before:
+            continue
+        record = doc["agents"].get(str(agent.get("id") or ""))
+        if isinstance(record, dict) and record.get("openclaw_tools_digest") == openclaw_tools_digest(before):
+            record["openclaw_tools_digest"] = openclaw_tools_digest(after)
+            sidecar_changed = True
+        agent["tools"] = after
+        agents_changed = True
+    return agents_changed, sidecar_changed
 
 
 def agent_governance_metadata_path() -> str:
@@ -1096,6 +1145,9 @@ def merge_agent_governance_metadata(
     and ``drift_reason`` names the drift.
     """
     merged: Dict[str, Any] = json.loads(json.dumps(dict(agent)))
+    tools = merged.get("tools")
+    if isinstance(tools, Mapping):
+        merged["tools"] = _governed_tools_view(tools)
     if any(key in merged for key in GOVERNANCE_METADATA_KEYS):
         return merged, None
     doc = metadata if metadata is not None else load_governance_metadata(path)
@@ -1103,14 +1155,13 @@ def merge_agent_governance_metadata(
     record = agents_doc.get(str(merged.get("id") or "")) if isinstance(agents_doc, Mapping) else None
     if not isinstance(record, Mapping):
         return merged, None
-    tools = merged.get("tools")
     if not isinstance(tools, Mapping) or record.get("openclaw_tools_digest") != openclaw_tools_digest(tools):
         return merged, "governance_metadata_digest_mismatch"
     for key in GOVERNANCE_METADATA_KEYS:
         if key in record:
             merged[key] = json.loads(json.dumps(record[key]))
     if isinstance(record.get("tool_search"), Mapping):
-        merged["tools"] = {**dict(tools), "toolSearch": json.loads(json.dumps(record["tool_search"]))}
+        merged["tools"]["toolSearch"] = json.loads(json.dumps(record["tool_search"]))
     return merged, None
 
 
@@ -1141,6 +1192,26 @@ def _converge_top_level_tool_search(run: CliRunner) -> Optional[str]:
     return None
 
 
+def model_drift_refusal(
+    spec: PersonaAgentSpec, current_model: str, served_chain: Optional[Sequence[str]],
+) -> Optional[Dict[str, str]]:
+    """Refusal for an existing agent on another primary, or None when the write may go ahead.
+
+    A pool-default persona has no model of its own, so it follows the chain the Gateway serves; with that
+    chain unreadable the desired primary is a guess and nothing moves. A primary that comes from a persona
+    route policy is not rewritten here.
+    """
+    if not current_model or current_model == spec.model or (spec.routing_mode == "pool_default" and served_chain):
+        return None
+    return {
+        "persona_id": spec.persona_id,
+        "error": "model_drift_update_unavailable",
+        "current_model": current_model[:120],
+        "desired_model": spec.model[:120],
+        "repair_action": "recreate_openclaw_agent_or_add_set_model_support",
+    }
+
+
 def _reconcile_agent_model_policy(
     run: CliRunner,
     spec: PersonaAgentSpec,
@@ -1148,6 +1219,7 @@ def _reconcile_agent_model_policy(
     *,
     persona: Optional[Mapping[str, Any]] = None,
     profile_scope: str = "ordinary",
+    served_chain: Optional[Sequence[str]] = None,
 ) -> Optional[Dict[str, str]]:
     """Persist `{primary, fallbacks}` into `agents.list` via the existing config owner."""
 
@@ -1188,15 +1260,9 @@ def _reconcile_agent_model_policy(
             "persona_id": spec.persona_id,
             "error": "agent missing from agents.list config",
         }
-    target_model = _agent_model(target)
-    if target_model and target_model != spec.model:
-        return {
-            "persona_id": spec.persona_id,
-            "error": "model_drift_update_unavailable",
-            "current_model": target_model[:120],
-            "desired_model": spec.model[:120],
-            "repair_action": "recreate_openclaw_agent_or_add_set_model_support",
-        }
+    drift = model_drift_refusal(spec, _agent_model(target), served_chain)
+    if drift is not None:
+        return drift
     desired_policy = spec.model_policy()
     effective_target, _drift = merge_agent_governance_metadata(target)
     if runtime_policy and profile_scope == "ordinary" and isinstance(runtime_policy.get("tools"), Mapping):
@@ -1210,7 +1276,10 @@ def _reconcile_agent_model_policy(
         policy_extra = json.loads(json.dumps(dict(runtime_policy))) if runtime_policy else {}
     entry_extra, gov, tool_search = _split_runtime_policy(policy_extra)
     want_tools = isinstance(entry_extra.get("tools"), Mapping)
+    if want_tools:
+        entry_extra["tools"] = deny_tool_search_controls(entry_extra["tools"])
     doc = load_governance_metadata()
+    swept, rebound = _confine_tool_search(agents, doc, skip=target if want_tools else None)
     record = doc["agents"].get(spec.persona_id)
     desired_record: Optional[Dict[str, Any]] = None
     if want_tools:
@@ -1229,32 +1298,33 @@ def _reconcile_agent_model_policy(
         and target.get("model") == desired_policy
         and all(target.get(key) == value for key, value in entry_extra.items())
     )
-    record_ok = desired_record is None or record == desired_record
-    if not (entry_ok and record_ok):
-        if not entry_ok:
-            for key in GOVERNANCE_METADATA_KEYS:
-                target.pop(key, None)
-            if isinstance(target.get("tools"), dict):
-                target["tools"].pop("toolSearch", None)
-            target["model"] = desired_policy
-            target.update(entry_extra)
-            set_proc = run([
-                "openclaw", "config", "set", "agents.list",
-                json.dumps(agents, sort_keys=True, separators=(",", ":")),
-                "--strict-json", "--replace",
-            ])
-            if set_proc.returncode != 0:
-                return {
-                    "persona_id": spec.persona_id,
-                    "error": (set_proc.stderr or set_proc.stdout or "agents.list model policy write failed")[:300],
-                }
-        if desired_record is not None and record != desired_record:
-            doc["agents"][spec.persona_id] = desired_record
-            doc["version"] = 1
-            try:
-                _write_governance_metadata(doc)
-            except OSError as exc:
-                return {"persona_id": spec.persona_id, "error": f"governance_metadata_write_failed:{exc}"[:300]}
+    if not entry_ok:
+        for key in GOVERNANCE_METADATA_KEYS:
+            target.pop(key, None)
+        if isinstance(target.get("tools"), dict):
+            target["tools"].pop("toolSearch", None)
+        target["model"] = desired_policy
+        target.update(entry_extra)
+    if swept or not entry_ok:
+        set_proc = run([
+            "openclaw", "config", "set", "agents.list",
+            json.dumps(agents, sort_keys=True, separators=(",", ":")),
+            "--strict-json", "--replace",
+        ])
+        if set_proc.returncode != 0:
+            return {
+                "persona_id": spec.persona_id,
+                "error": (set_proc.stderr or set_proc.stdout or "agents.list model policy write failed")[:300],
+            }
+    if desired_record is not None and record != desired_record:
+        doc["agents"][spec.persona_id] = desired_record
+        doc["version"] = 1
+        rebound = True
+    if rebound:
+        try:
+            _write_governance_metadata(doc)
+        except OSError as exc:
+            return {"persona_id": spec.persona_id, "error": f"governance_metadata_write_failed:{exc}"[:300]}
     if tool_search is not None:
         ts_error = _converge_top_level_tool_search(run)
         if ts_error:
@@ -1262,7 +1332,7 @@ def _reconcile_agent_model_policy(
     return None
 
 
-def _gateway_model_registry(run: CliRunner) -> tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
+def gateway_model_registry(run: CliRunner) -> tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
     """(default chain, registered models) as the gateway reports them at sync time.
 
     Persona routing and route-policy validation follow these instead of any list
@@ -1565,7 +1635,7 @@ def _sync_persona_agents_locked(
     except Exception as exc:  # noqa: BLE001
         report.failed.append({"persona_id": "*", "error": f"agents list failed: {exc}"})
         return report
-    gateway_chain, gateway_models = _gateway_model_registry(run)
+    gateway_chain, gateway_models = gateway_model_registry(run)
 
     for persona in personas:
         try:
@@ -1582,14 +1652,9 @@ def _sync_persona_agents_locked(
             existing_agent = existing.get(spec.persona_id)
             if existing_agent is not None:
                 current_model = str(existing_agent.get("model") or "").strip()
-                if current_model and current_model != spec.model:
-                    report.failed.append({
-                        "persona_id": spec.persona_id,
-                        "error": "model_drift_update_unavailable",
-                        "current_model": current_model[:120],
-                        "desired_model": spec.model[:120],
-                        "repair_action": "recreate_openclaw_agent_or_add_set_model_support",
-                    })
+                drift = model_drift_refusal(spec, current_model, gateway_chain)
+                if drift is not None:
+                    report.failed.append(drift)
                     continue
                 proc = run([
                     "openclaw", "agents", "set-identity", "--agent", spec.persona_id,
@@ -1603,10 +1668,14 @@ def _sync_persona_agents_locked(
                     continue
                 policy_failure = _reconcile_agent_model_policy(
                     run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
+                    served_chain=gateway_chain,
                 )
                 if policy_failure is not None:
                     report.failed.append(policy_failure)
                     continue
+                if current_model and current_model != spec.model:
+                    _LOG.warning("persona agent %s follows the pool default primary: %s -> %s",
+                                 spec.persona_id, current_model, spec.model)
                 write_soul(spec.workspace, spec.soul)
                 report.updated.append(spec.persona_id)
                 _try_materialize_memory(report, memory_materializer, spec, persona)
@@ -1625,6 +1694,7 @@ def _sync_persona_agents_locked(
                     continue
                 policy_failure = _reconcile_agent_model_policy(
                     run, spec, runtime_policy, persona=persona, profile_scope=profile_scope,
+                    served_chain=gateway_chain,
                 )
                 if policy_failure is not None:
                     report.failed.append(policy_failure)

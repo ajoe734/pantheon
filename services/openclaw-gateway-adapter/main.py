@@ -147,6 +147,7 @@ from integrations.openclaw.persona_agent_sync import (
     persona_research_readonly_runtime_policy,
     persona_tool_profile_revision,
     agent_governance_metadata_path,
+    gateway_model_registry,
     merge_agent_governance_metadata,
     readback_agent_tool_profile,
     readback_agent_tool_profile_from_agents,
@@ -3892,6 +3893,7 @@ def _apply_persona_opinion_runtime_policy(
     agent_id: str,
     *,
     model_policy: Optional[Dict[str, Any]] = None,
+    routing_mode: str = "",
 ) -> Dict[str, Any]:
     proc = _gateway_state_agent_runner(["openclaw", "config", "get", "agents.list", "--json"])
     if proc.returncode != 0:
@@ -3914,7 +3916,12 @@ def _apply_persona_opinion_runtime_policy(
                 )
                 desired_primary = str(model_policy.get("primary") or "").strip()
                 if current_primary and desired_primary and current_primary != desired_primary:
-                    raise RuntimeError("model_drift_update_unavailable")
+                    # A pool-default agent follows the chain the Gateway serves, which can differ from this
+                    # process's configured chain. A primary from a persona route policy is not rewritten.
+                    chain = gateway_model_registry(_gateway_state_agent_runner)[0] if routing_mode == "pool_default" else None
+                    if not chain:
+                        raise RuntimeError("model_drift_update_unavailable")
+                    model_policy = {"primary": chain[0], "fallbacks": chain[1:]}
                 item["model"] = json.loads(json.dumps(model_policy))
             item.update(json.loads(json.dumps(_PERSONA_OPINION_RUNTIME_POLICY)))
             found = True
@@ -4270,10 +4277,11 @@ def _sync_persona_opinion_agent(req: OpenClawPersonaOpinionEnsureRequest) -> Dic
         soul_writer=constrained_soul_writer,
         route_policy=req.model_routing,
     )
-    model_policy = spec.model_policy()
-    _apply_persona_opinion_runtime_policy(req.agent_id, model_policy=model_policy)
-    agent["model"] = spec.model
-    agent["fallback_models"] = list(spec.fallback_models)
+    model_policy = _apply_persona_opinion_runtime_policy(
+        req.agent_id, model_policy=spec.model_policy(), routing_mode=spec.routing_mode,
+    )["model"]
+    agent["model"] = model_policy["primary"]
+    agent["fallback_models"] = list(model_policy["fallbacks"])
     agent["model_policy"] = model_policy
     agent["routing_mode"] = spec.routing_mode
     agent["runtime_policy"] = json.loads(json.dumps(_PERSONA_OPINION_RUNTIME_POLICY))
@@ -4290,10 +4298,11 @@ def _reconcile_persona_opinion_replay(
         return
     persona = _persona_opinion_persona_record(req)
     spec = desired_agent_spec(persona, route_policy=req.model_routing)
-    model_policy = spec.model_policy()
-    _apply_persona_opinion_runtime_policy(req.agent_id, model_policy=model_policy)
-    agent["model"] = spec.model
-    agent["fallback_models"] = list(spec.fallback_models)
+    model_policy = _apply_persona_opinion_runtime_policy(
+        req.agent_id, model_policy=spec.model_policy(), routing_mode=spec.routing_mode,
+    )["model"]
+    agent["model"] = model_policy["primary"]
+    agent["fallback_models"] = list(model_policy["fallbacks"])
     agent["model_policy"] = model_policy
     agent["routing_mode"] = spec.routing_mode
     response_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
