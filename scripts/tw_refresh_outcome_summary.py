@@ -586,6 +586,10 @@ def _whole_market_row(wm: dict) -> tuple[str, str, bool]:
     if wm.get("collection_mode") == "per_symbol":
         parts.append(f"progress={wm.get('symbols_done')}/{wm.get('symbols_total')}")
         parts.append(f"due={wm.get('completion_due_at')}")
+        if wm.get("transient_failures"):
+            parts.append(f"transient_failures={wm.get('transient_failures')}")
+        if wm.get("symbols_pending") is not None:
+            parts.append(f"pending={wm.get('symbols_pending')}")
     if wm.get("fallback_required"):
         parts.append("per-symbol fallback")
     if wm.get("reason"):
