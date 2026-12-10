@@ -498,3 +498,17 @@ def test_fresh_official_connector_not_clobbered_by_prior_session_cover():
     actual = json.loads(json.dumps(actual).replace("2026-11-27", "2026-11-26"))
     tokens = _official_tokens_at(actual, tcw, _utc(2026, 11, 27, 23, 30))
     assert OFFICIAL + ":freshness_outside_cadence" not in tokens, tokens
+
+
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210: a daily price is available from its publication, so the
+# fetch proofs and the connector freshness read the capture time.
+def test_close_lineage_fetch_proof_and_freshness_use_the_capture_time(tmp_path):
+    from services.source_ingestion.pipeline import source_timestamp_state_for_result
+    from types import SimpleNamespace
+
+    records = _collector_records(tmp_path, [_row("2026-06-11", 950.0)])
+    meta = records[0].metadata
+    assert meta["available_time"] == meta["event_time"] and "collector_capture_time" in meta
+    stamp, status = source_timestamp_state_for_result(
+        SimpleNamespace(records=records), now=datetime(2026, 12, 1, tzinfo=timezone.utc))
+    assert stamp == meta["collector_capture_time"] and status == "valid"

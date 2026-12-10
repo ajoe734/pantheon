@@ -48,6 +48,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
 
 from services.external_egress import GuardedKeepAliveClient, open_external_url
 
+from ..daily_bars_store import COLLECTOR_CAPTURE_TIME_FIELD, PRICE_HISTORY_SOURCE_IDS
 from ..external_sources import validate_external_source_record
 from .base import (
     AuthPolicy,
@@ -2604,6 +2605,12 @@ class CollectorBundleAdapter:
             if str(row.get("dataset") or "") == "tw_market_status_capture" or bundle.run_id.startswith("status-recollect-"):
                 market_row = self._status_capture_row(row, manifest_item)
                 metadata["dataset"] = "tw_market_status_capture"
+            if (self.source_id in PRICE_HISTORY_SOURCE_IDS and self.dataset in PRIORITY_LATEST_DATASETS
+                    and row.get("trade_date") and metadata.get("dataset", self.dataset) == self.dataset):
+                # An official daily price is available from its publication (the validated event time), the
+                # same as the official OpenAPI path; when the collector fetched it is kept separately.
+                metadata["available_time"] = metadata["event_time"]
+                metadata[COLLECTOR_CAPTURE_TIME_FIELD] = _iso(fetched_at)
             if market_row:
                 metadata.setdefault("normalized_row", market_row)
             if self.dataset in PRIORITY_LATEST_DATASETS:

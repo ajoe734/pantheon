@@ -2580,6 +2580,7 @@ class SourceIngestionRuntime:
             "symbol",
             "event_time",
             "available_time",
+            "collector_capture_time",
             "api_endpoint",
             "access_scope",
             "license_scope",
