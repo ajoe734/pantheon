@@ -28,10 +28,12 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -259,6 +261,10 @@ class Context:
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     shell: ShellRunner | None = None
     browser: BrowserCheck | None = None
+    discovery_errors: list[str] = field(default_factory=list)
+    be_repo: Path = REPO_ROOT
+    static: Mapping[str, Any] = field(default_factory=dict)
+    fe_repo: Path | None = None
 
 
 def login(ctx: Context, name: str, client_id: str, secret: str) -> Actor:
@@ -299,6 +305,48 @@ def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> t
     if not observed["plugin_artifacts"]:
         problems.append("no plugin artifact identities published (pluginArtifacts / plugin_artifacts)")
     return observed, problems
+
+
+def lookup_desk_workspace(ctx: Context, actor: Actor) -> tuple[str, str]:
+    """(workspace_id, etag) of ``actor``'s own desk workspace via the real read route.
+
+    The BFF exposes no workspace list/create route; ``GET /trading-room/workspaces/lookup`` without a
+    strategy returns the caller's desk workspace (built on first read, scoped to that caller), which is
+    exactly the recipient-owned workspace an install binds to.  Nothing is fabricated: no id => ProofError.
+    """
+    reply = ctx.client.call(actor, "GET", "/bff/agora/trading-room/workspaces/lookup")
+    body = expect(reply, (200,), f"{actor.name} workspace lookup")
+    workspace_id = str(dig(body, "data.id") or "")
+    etag = str(reply[1].get("etag") or "")
+    if not workspace_id or not etag:
+        raise ProofError(f"{actor.name} workspace lookup returned no id/etag")
+    return workspace_id, etag
+
+
+def resolve_auto_fixtures(ctx: Context) -> None:
+    """Resolve ``workspace_ids.peer`` and ``plugin_status_context`` when absent or ``"auto"``.
+
+    Failures are recorded in ``ctx.discovery_errors`` (not raised) so only the keys that depend on the
+    unresolved fixture fail closed; an explicitly supplied value is never overwritten.
+    """
+    fx = dict(ctx.fixtures)
+    ids = dict(fx.get("workspace_ids") or {})
+    if ids.get("peer") in (None, "", "auto") and ctx.peer is not None:
+        try:
+            ids["peer"], _ = lookup_desk_workspace(ctx, ctx.peer)
+        except ProofError as exc:
+            ids.pop("peer", None)
+            ctx.discovery_errors.append(f"peer workspace discovery FAILED: {exc}")
+    fx["workspace_ids"] = ids
+    pctx = fx.get("plugin_status_context")
+    if pctx == "auto" and ctx.operator is not None:
+        try:
+            workspace_id, etag = lookup_desk_workspace(ctx, ctx.operator)
+            fx["plugin_status_context"] = {"kind": "workspace", "id": workspace_id, "revision": etag}
+        except ProofError as exc:
+            fx.pop("plugin_status_context", None)
+            ctx.discovery_errors.append(f"plugin_status_context discovery FAILED: {exc}")
+    ctx.fixtures = fx
 
 
 def check_library(ctx: Context, ledger: Ledger) -> None:
@@ -695,6 +743,300 @@ def run_fixture_probes(ctx: Context, ledger: Ledger) -> None:
             ledger.record(keys, False, f"probe {label} FAILED: {exc}")
 
 
+
+# --------------------------------------------------------------------------- source / PG / browser verifiers
+# Fixture-declared, fail-closed checks.  Source checks read the *checked-out* trees, and only after proving the
+# tree's HEAD is exactly the expected deployed SHA of that repo (BFF = this repo, FE = --fe-repo); a missing or
+# mismatched tree fails every check bound to it.  Nothing here reads area_attestations.
+
+def _git(repo: Path, *argv: str) -> "tuple[int, str]":
+    proc = subprocess.run(["git", "-C", str(repo), *argv], capture_output=True, text=True, timeout=60, check=False)
+    return proc.returncode, proc.stdout
+
+
+def _repo_for(ctx: Context, name: str) -> "tuple[Path, str]":
+    if name == "be":
+        repo, expected = ctx.be_repo, ctx.expected_bff_sha
+    elif name == "fe":
+        repo, expected = ctx.fe_repo, ctx.expected_fe_sha
+    else:
+        raise ProofError(f"unknown repo {name!r}")
+    if repo is None or not Path(repo).is_dir():
+        raise ProofError(f"{name} checkout unavailable (pass --fe-repo for execute-plans)")
+    rc, head = _git(Path(repo), "rev-parse", "HEAD")
+    if rc != 0 or head.strip() != expected:
+        raise ProofError(f"{name} checkout HEAD {head.strip()[:12] or '?'} != expected {expected[:12]}")
+    return Path(repo), expected
+
+
+def _safe_rel(path: str) -> str:
+    if not path or path.startswith("/") or ".." in Path(path).parts:
+        raise ProofError(f"unsafe repo path {path!r}")
+    return path
+
+
+def _read_blob(repo: Path, sha: str, path: str) -> bytes:
+    proc = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{_safe_rel(path)}"], capture_output=True,
+                          timeout=60, check=False)
+    if proc.returncode != 0:
+        raise ProofError(f"{path} not present at {sha[:12]}")
+    return proc.stdout
+
+
+def _git_tree_exists(repo: Path, sha: str, rel: str) -> None:
+    rc, _ = _git(repo, "cat-file", "-e", f"{sha}:{_safe_rel(rel)}")
+    if rc != 0:
+        raise ProofError(f"{rel} not present at {sha[:12]}; grep_absent fails closed")
+
+
+def _canonical_json_sha(raw_bytes: bytes) -> str:
+    return hashlib.sha256(json.dumps(json.loads(raw_bytes), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _pointer(doc: Any, pointer: str) -> Any:
+    cur = doc
+    for part in [p for p in pointer.split("/") if p]:
+        cur = cur[int(part)] if isinstance(cur, list) else cur[part]
+    return cur
+
+
+_FE_BUILD_CACHE: dict[str, Path] = {}
+_GZIP_RE = re.compile(r"^\|\s*(Initial management entry|Evidence route chunk)\s*\|\s*(\S+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(true|false)\s*\|", re.M)
+
+
+def _fe_production_build(repo: Path, timeout: int) -> Path:
+    """One real ``vite build`` of the pinned FE checkout (cached per run). Fails closed without the public build config."""
+    key = str(repo)
+    if key in _FE_BUILD_CACHE:
+        return _FE_BUILD_CACHE[key]
+    missing = [n for n in ("VITE_GCP_IDENTITY_API_KEY", "VITE_GCP_IDENTITY_PROJECT_ID", "VITE_GCP_IDENTITY_AUTH_DOMAIN")
+               if not os.environ.get(n)]
+    if missing:
+        raise ProofError("public FE build config missing (" + ", ".join(missing) + "); cannot run the production build")
+    out = Path(tempfile.mkdtemp(prefix="agora-viz-fe-dist-"))
+    proc = subprocess.run(["npx", "--no-install", "vite", "build", "--outDir", str(out), "--emptyOutDir"], cwd=str(repo),
+                          capture_output=True, text=True, timeout=timeout, check=False,
+                          env={**os.environ, "CI": "1", "NO_COLOR": "1"})
+    if proc.returncode != 0 or not (out / "assets").is_dir():
+        raise ProofError(f"vite build rc={proc.returncode}: {(proc.stdout + proc.stderr).strip()[-200:]}")
+    _FE_BUILD_CACHE[key] = out
+    return out
+
+
+def _fe_build_budget(repo: Path, check: Mapping[str, Any]) -> str:
+    """SD_FREEZE_VEGA_LITE 2.3: production build + existing bundle-budget gate + measured lazy chunk costs."""
+    dist = _fe_production_build(repo, int(check.get("timeout", 900)))
+    gate = subprocess.run(["node", "scripts/bundle-budget-check.mjs"], cwd=str(repo), capture_output=True, text=True,
+                          timeout=300, check=False,
+                          env={**os.environ, "PANTHEON_BUNDLE_SKIP_BUILD": "1", "PANTHEON_BUNDLE_DIST_DIR": str(dist),
+                               "PANTHEON_LOAD_BASELINE_OUT_DIR": str(dist / "audit")})
+    rows = {m.group(1): m for m in _GZIP_RE.finditer(gate.stdout)}
+    if gate.returncode != 0 or len(rows) != 2 or any(m.group(5) != "true" for m in rows.values()):
+        raise ProofError(f"bundle-budget-check gate failed rc={gate.returncode}: {gate.stdout.strip()[-200:]}")
+    parts = [f"{name}={m.group(3)}B gzip (budget {m.group(4)}B)" for name, m in rows.items()]
+    assets = dist / "assets"
+    entry_name = rows["Initial management entry"].group(2)
+    entry_text = (assets / entry_name).read_text("utf-8", "replace")
+    index_html = (dist / "index.html").read_text("utf-8", "replace")
+    for label, pattern in (check.get("chunks") or {}).items():
+        names = [p for p in assets.iterdir() if p.suffix == ".js" and re.search(pattern, p.name)]
+        if not names:
+            raise ProofError(f"lazy chunk {label} /{pattern}/ not emitted by the production build")
+        chunk = max(names, key=lambda p: p.stat().st_size)
+        if chunk.name == entry_name:
+            raise ProofError(f"{label} is the entry chunk, not a lazy chunk")
+        if re.search(r"(?:from|import)\s*[\"']\./" + re.escape(chunk.name) + r"[\"']", entry_text) or chunk.name in index_html:
+            raise ProofError(f"{label} chunk {chunk.name} is eagerly loaded by the entry")
+        parts.append(f"{label}={chunk.name} {len(zlib.compress(chunk.read_bytes(), 9))}B gzip (lazy)")
+    return "; ".join(parts)
+
+
+def run_source_check(ctx: Context, check: Mapping[str, Any]) -> str:
+    """Return a human-readable observation, or raise ProofError."""
+    kind = check.get("type")
+    if kind == "files_sha_equal":
+        digests = {}
+        for ref in check["files"]:
+            repo, sha = _repo_for(ctx, ref["repo"])
+            data = _read_blob(repo, sha, ref["path"])
+            digests[f"{ref['repo']}:{ref['path']}"] = _canonical_json_sha(data) if ref.get("json") else hashlib.sha256(data).hexdigest()
+        if len(set(digests.values())) != 1:
+            raise ProofError("digest disagreement: " + ", ".join(f"{k}={v[:12]}" for k, v in digests.items()))
+        return f"{len(digests)} files share sha256 {next(iter(digests.values()))[:12]}"
+    repo, sha = _repo_for(ctx, check.get("repo", "be"))
+    if kind == "grep_present":
+        text = _read_blob(repo, sha, check["path"]).decode("utf-8", "replace")
+        for pattern in check["patterns"]:
+            if not re.search(pattern, text, re.M):
+                raise ProofError(f"{check['path']} lacks /{pattern}/")
+        return f"{check['path']} contains {len(check['patterns'])} required pattern(s)"
+    if kind == "grep_absent":
+        for rel in check["paths"]:
+            _git_tree_exists(repo, sha, rel)
+        rc, out = _git(repo, "grep", "-I", "-l", "-E", check["pattern"], sha, "--", *[_safe_rel(p) for p in check["paths"]])
+        if rc == 0:
+            raise ProofError(f"/{check['pattern']}/ still present in {out.strip().splitlines()[:3]}")
+        if rc != 1:
+            raise ProofError(f"git grep failed rc={rc}")
+        return f"/{check['pattern']}/ absent from {', '.join(check['paths'])}"
+    if kind == "path_exists":
+        for rel in check["paths"]:
+            _read_blob(repo, sha, rel)
+        return f"{len(check['paths'])} path(s) present at {sha[:12]}"
+    if kind == "json_equals":
+        got = _pointer(json.loads(_read_blob(repo, sha, check["path"])), check["pointer"])
+        if got != check["equals"]:
+            raise ProofError(f"{check['path']}#{check['pointer']}={got!r} != {check['equals']!r}")
+        return f"{check['path']}#{check['pointer']} == {check['equals']!r}"
+    if kind == "ancestor":
+        commit = str(check["commit"])
+        if not SHA40.fullmatch(commit):
+            raise ProofError("ancestor commit must be 40-hex")
+        rc, _ = _git(repo, "merge-base", "--is-ancestor", commit, sha)
+        if rc != 0:
+            raise ProofError(f"{commit[:12]} is not an ancestor of {sha[:12]} (rc={rc})")
+        return f"{commit[:12]} is an ancestor of deployed {sha[:12]}"
+    if kind == "merged_prs_ancestors":
+        prs = (ctx.static.get("merged") or {}).get("pull_requests") or []
+        if not prs:
+            raise ProofError("static-evidence merged.pull_requests missing")
+        for pr in prs:
+            name = {"ajoe734/pantheon": "be", "ajoe734/execute-plans": "fe"}.get(pr.get("repo"))
+            if name is None or not SHA40.fullmatch(str(pr.get("merge_commit"))):
+                raise ProofError(f"malformed merged PR record {pr.get('number')!r}")
+            prepo, psha = _repo_for(ctx, name)
+            rc, _ = _git(prepo, "merge-base", "--is-ancestor", pr["merge_commit"], psha)
+            if rc != 0:
+                raise ProofError(f"{pr['repo']}#{pr.get('number')} {pr['merge_commit'][:12]} not an ancestor of deployed {psha[:12]}")
+        return f"{len(prs)} merged PR commits are ancestors of their deployed revisions"
+    if kind == "pytest":
+        nodes = [_safe_rel(n.split("::")[0]) and n for n in check["nodes"]]
+        proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *nodes],
+                              cwd=str(repo), capture_output=True, text=True, timeout=int(check.get("timeout", 600)),
+                              check=False)
+        tail = (proc.stdout.strip().splitlines() or ["no output"])[-1]
+        if proc.returncode != 0:
+            raise ProofError(f"pytest rc={proc.returncode}: {tail}")
+        if re.search(r"\bskipped\b|no tests ran", tail):
+            raise ProofError(f"pytest did not execute every selected test: {tail}")  # a skip is not a pass
+        return f"pytest {len(nodes)} node(s): {tail}"
+    if kind == "fe_vitest":
+        files = [_safe_rel(f) for f in check["files"]]
+        if not (Path(repo) / "node_modules" / ".bin" / "vitest").is_file():
+            raise ProofError("FE dependencies are not installed (npm ci) in the execute-plans checkout")
+        proc = subprocess.run(["npx", "--no-install", "vitest", "run", "--maxWorkers=2", *files], cwd=str(repo),
+                              capture_output=True, text=True, timeout=int(check.get("timeout", 900)), check=False,
+                              env={**os.environ, "CI": "1", "NO_COLOR": "1", "FORCE_COLOR": "0"})
+        out = proc.stdout + proc.stderr
+        summary = " | ".join(line.strip() for line in out.splitlines() if re.match(r"\s*(Test Files|Tests)\s", line))
+        if proc.returncode != 0:
+            raise ProofError(f"vitest rc={proc.returncode}: {summary or out.strip()[-160:]}")
+        if not re.search(r"Tests\s+\d+ passed", out) or re.search(r"\b(skipped|todo|failed)\b", summary):
+            raise ProofError(f"vitest did not pass every test: {summary}")
+        return f"vitest {len(files)} file(s): {summary}"
+    if kind == "fe_plugin_manifest_parity":
+        dist = _fe_production_build(Path(repo), int(check.get("timeout", 900)))
+        proc = subprocess.run(["node", "scripts/generate-plugin-manifest.mjs", "--check", str(dist)], cwd=str(repo),
+                              capture_output=True, text=True, timeout=120, check=False)
+        out = (proc.stdout + proc.stderr).strip()
+        if proc.returncode != 0:
+            raise ProofError(f"plugin manifest parity rc={proc.returncode}: {out[-200:]}")
+        return f"production build matches the plugin catalog, loader map and manifest: {out.splitlines()[-1] if out else 'ok'}"
+    if kind == "fe_build_budget":
+        return _fe_build_budget(Path(repo), check)
+    raise ProofError(f"unknown source check type {kind!r}")
+
+
+def run_source_checks(ctx: Context, ledger: Ledger) -> None:
+    for check in ctx.fixtures.get("source_checks") or []:
+        keys = [k for k in check.get("keys", []) if k in all_keys()]
+        label = str(check.get("id") or check.get("type"))
+        if not keys:
+            ledger.notes.append(f"source check {label} declares no valid evidence keys; ignored")
+            continue
+        try:
+            ledger.record(keys, True, f"source:{label}: {run_source_check(ctx, check)}")
+        except (ProofError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            ledger.record(keys, False, f"source:{label} FAILED: {exc}")
+
+
+def run_pg_checks(ctx: Context, ledger: Ledger) -> None:
+    """Scalar PG16 assertions through remote_psql (read-only SELECT/EXPLAIN only)."""
+    for check in ctx.fixtures.get("pg_checks") or []:
+        keys = [k for k in check.get("keys", []) if k in all_keys()]
+        label = str(check.get("id"))
+        if not keys:
+            continue
+        try:
+            sql = str(check["sql"])
+            if not re.match(r"^\s*(select|with|show)\b", sql, re.I) or re.search(r"\b(insert|update|delete|drop|alter|truncate|create|grant)\b", sql, re.I):
+                raise ProofError("pg check must be a read-only SELECT")
+            got = remote_psql(ctx, sql).splitlines()[-1].strip()
+            if "equals" in check and got != str(check["equals"]):
+                raise ProofError(f"{got!r} != {check['equals']!r}")
+            if "gte" in check and not float(got) >= float(check["gte"]):
+                raise ProofError(f"{got} < {check['gte']}")
+            if "lte" in check and not float(got) <= float(check["lte"]):
+                raise ProofError(f"{got} > {check['lte']}")
+            ledger.record(keys, True, f"pg:{label}={got}")
+        except (ProofError, KeyError, ValueError, IndexError) as exc:
+            ledger.record(keys, False, f"pg:{label} FAILED: {exc}")
+
+
+def playwright_page_probe(url: str, steps: Mapping[str, Any]) -> list[str]:
+    """Open ``url`` in Chromium; return a list of failures (empty = every assertion held).
+
+    Any playwright error (navigation failure, timeout, ...) becomes a ProofError so the runner fails closed."""
+    try:
+        from playwright.sync_api import Error as PlaywrightError  # type: ignore[import-not-found]
+        from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ProofError("playwright is not installed") from exc
+    failures: list[str] = []
+    errors: list[str] = []
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.on("pageerror", lambda e: errors.append(str(e)[:200]))
+                page.goto(url, wait_until="networkidle", timeout=45_000)
+                for selector in steps.get("selectors_present", []):
+                    if page.locator(selector).count() < 1:
+                        failures.append(f"selector {selector} absent")
+                for text in steps.get("text_absent", []):
+                    if text in page.content():
+                        failures.append(f"text {text!r} present")
+                for rx in steps.get("text_absent_regex", []):
+                    hit = re.search(rx, page.inner_text("body") + page.content(), re.I)
+                    if hit:
+                        failures.append(f"internal token {hit.group(0)!r} present")
+                expr = steps.get("evaluate_true")
+                if expr and page.evaluate(expr) is not True:
+                    failures.append(f"evaluate {expr!r} not true")
+            finally:
+                browser.close()
+    except PlaywrightError as exc:
+        raise ProofError(f"playwright probe of {url} failed: {str(exc).splitlines()[0][:200]}") from exc
+    return failures + ([f"pageerror: {e}" for e in errors] if steps.get("fail_on_pageerror") else [])
+
+
+def run_browser_checks(ctx: Context, ledger: Ledger,
+                       probe: Callable[[str, Mapping[str, Any]], "list[str]"] | None = None) -> None:
+    for check in ctx.fixtures.get("browser_checks") or []:
+        keys = [k for k in check.get("keys", []) if k in all_keys()]
+        if not keys:
+            continue
+        label = str(check.get("id"))
+        try:
+            if ctx.browser is None:
+                raise ProofError("no headless browser available; fail closed")
+            failures = (probe or playwright_page_probe)(ctx.fe + str(check.get("path", "/")), check)
+            ledger.record(keys, not failures, f"browser:{label}: " + ("ok" if not failures else "; ".join(failures[:3])))
+        except (ProofError, OSError, RuntimeError) as exc:
+            ledger.record(keys, False, f"browser:{label} FAILED: {exc}")
+
+
 def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
     measured: dict[str, float] = {}
     for key, sql in (ctx.fixtures.get("writer_budget_sql") or {}).items():
@@ -705,6 +1047,12 @@ def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
         except (ProofError, ValueError, IndexError):
             ledger.notes.append(f"writer_budget.{key} not measurable")
     users = ctx.fixtures.get("hosted_active_users")
+    users_sql = ctx.fixtures.get("hosted_active_users_sql")
+    if users is None and users_sql and ctx.shell is not None:  # measured count, never a hard-coded guess
+        try:
+            users = int(remote_psql(ctx, str(users_sql)).splitlines()[-1])
+        except (ProofError, ValueError, IndexError):
+            ledger.notes.append("writer_budget.hosted_active_users not measurable")
     return {"hosted_active_users": users if isinstance(users, int) and not isinstance(users, bool) else None,
             "measured": measured}
 
@@ -734,17 +1082,23 @@ def check_edge(ctx: Context, ledger: Ledger, fetch: Callable[[str], Mapping[str,
 
 def playwright_browser_check(fe_url: str) -> list[str]:
     try:
+        from playwright.sync_api import Error as PlaywrightError  # type: ignore[import-not-found]
         from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ProofError("playwright is not installed") from exc
     violations: list[str] = []
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        page = browser.new_page()
-        page.on("console", lambda m: violations.append(m.text[:200])
-                if "content security policy" in m.text.lower() else None)
-        page.goto(fe_url, wait_until="networkidle", timeout=45_000)
-        browser.close()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.on("console", lambda m: violations.append(m.text[:200])
+                        if "content security policy" in m.text.lower() else None)
+                page.goto(fe_url, wait_until="networkidle", timeout=45_000)
+            finally:
+                browser.close()
+    except PlaywrightError as exc:
+        raise ProofError(f"playwright check of {fe_url} failed: {str(exc).splitlines()[0][:200]}") from exc
     return violations
 
 
@@ -814,6 +1168,7 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
             static: Mapping[str, Any], creds: Mapping[str, tuple[str, str]], manifest_path: Path,
             head_sha: str, ancestry: verifier.Ancestry) -> tuple[dict[str, Any], dict[str, Any]]:
     ledger = Ledger()
+    ctx.static = static or ctx.static
     try:
         observed, problems = check_identity(ctx, fetch)
     except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
@@ -826,12 +1181,17 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
                 setattr(ctx, name, login(ctx, name, cid, secret))
             if len({getattr(ctx, n).subject for n in creds}) != len(creds):  # type: ignore[attr-defined]
                 raise ProofError("operator/peer/viewer dev-login identities must be distinct")
+            resolve_auto_fixtures(ctx)
+            ledger.notes.extend(ctx.discovery_errors)
             check_edge(ctx, ledger, fetch, raw, manifest_path)
             check_library(ctx, ledger)
             check_concurrent_tenants(ctx, ledger)
             check_plugin_status_lease(ctx, ledger)
             check_postgres(ctx, ledger)
             run_fixture_probes(ctx, ledger)
+            run_source_checks(ctx, ledger)
+            run_pg_checks(ctx, ledger)
+            run_browser_checks(ctx, ledger)
         except (ProofError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
             ledger.notes.append(f"run aborted: {exc}")
         finally:
@@ -895,7 +1255,8 @@ def main(argv: Sequence[str] | None = None, *, transport: Transport | None = Non
                   expected_bff_sha=args.expected_bff_sha, expected_fe_sha=args.expected_fe_sha,
                   tenant_id=args.tenant_id, foreign_tenant_id=args.foreign_tenant_id, client=client,
                   fixtures=_load_json(args.fixtures), shell=shell if shell is not None else make_ssh_shell(),
-                  browser=browser if browser is not None else playwright_browser_check)
+                  browser=browser if browser is not None else playwright_browser_check,
+                  fe_repo=args.fe_repo, static=_load_json(args.static_evidence))
     head = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
                           check=False).stdout.strip()
     evidence, report = execute(

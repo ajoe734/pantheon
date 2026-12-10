@@ -65,6 +65,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Checkout deployed execute-plans revision
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: ajoe734/execute-plans
+          ref: ${{ inputs.expected_fe_sha }}
+          token: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          path: .fe-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install execute-plans test dependencies
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          (cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund)
+
       - name: Require the dispatched revision and safe dev origins
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
@@ -75,6 +90,7 @@ jobs:
           [[ "${BFF_BASE_URL%/}" == "${CANONICAL_DEV_BFF_URL%/}" ]]
           [[ "${FE_BASE_URL%/}" == "${CANONICAL_DEV_FE_URL%/}" ]]
           [[ "$(git rev-parse HEAD)" == "${EXPECTED_BFF_SHA}" ]]
+          [[ "$(git -C .fe-repo rev-parse HEAD)" == "${EXPECTED_FE_SHA}" ]]
           [[ -n "${AGORA_HOSTED_OPERATOR_CLIENT_SECRET}" ]]
           [[ -n "${AGORA_HOSTED_PEER_CLIENT_SECRET}" ]]
           [[ -n "${AGORA_HOSTED_VIEWER_CLIENT_SECRET}" ]]
@@ -195,6 +211,9 @@ jobs:
         id: proof
         env:
           TARGET_ENV: dev
+          VITE_GCP_IDENTITY_API_KEY: ${{ vars.VITE_GCP_IDENTITY_API_KEY }}
+          VITE_GCP_IDENTITY_PROJECT_ID: ${{ vars.VITE_GCP_IDENTITY_PROJECT_ID }}
+          VITE_GCP_IDENTITY_AUTH_DOMAIN: ${{ vars.VITE_GCP_IDENTITY_AUTH_DOMAIN }}
           PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
           PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
           PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE: ${{ steps.lease.outputs.pid_file }}
@@ -216,6 +235,7 @@ jobs:
             --fe-base-url "${FE_BASE_URL}"
             --expected-bff-sha "${EXPECTED_BFF_SHA}"
             --expected-fe-sha "${EXPECTED_FE_SHA}"
+            --fe-repo "${GITHUB_WORKSPACE}/.fe-repo"
             --tenant-id "${TENANT_ID}"
             --foreign-tenant-id "${FOREIGN_TENANT_ID}"
             --output "${artifacts}/evidence.json"
