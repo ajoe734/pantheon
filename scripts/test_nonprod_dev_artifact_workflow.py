@@ -686,3 +686,41 @@ def test_deploy_nonprod_vm_forwards_and_validates_previous_fe_manifest_backend_s
         timeout=30,
     )
     assert ok.returncode == 0, ok.stderr
+
+
+def test_restore_reloads_non_jwt_runtime_env_only_for_restore_operations():
+    script = (ROOT / "scripts/deploy_nonprod_vm.sh").read_text()
+    start = script.index("prepare_dev_restore_runtime_env() {")
+    helper = script[start:script.index("run_dev_artifact_driver() {", start)]
+    assert "--output-runtime-env" in helper
+    assert "--output-env" not in helper.replace("--output-runtime-env", "")
+    assert 'rm -f -- "${env_file}"' in helper and "mktemp -d" in helper
+    driver = script[script.index("run_dev_artifact_driver() {"):]
+    driver = driver[:driver.index("\nvalidate_dev_candidate_override()")]
+    guard = '[[ "${operation}" == restore || "${operation}" == restore-final ]]'
+    assert guard in driver
+    assert driver.index(guard) < driver.index('with_dev_bff_runtime_env "${runtime_sha}" false')
+    assert driver.count("prepare_dev_restore_runtime_env") == 1
+
+
+def test_prepare_runtime_env_exports_broker_and_cleans_up(tmp_path):
+    secrets = tmp_path / "s"
+    secrets.mkdir(mode=0o700)
+    token = secrets / "broker.token"
+    token.write_text("t" * 40)
+    token.chmod(0o600)
+    script = (ROOT / "scripts/deploy_nonprod_vm.sh").read_text()
+    start = script.index("prepare_dev_restore_runtime_env() {")
+    helper = script[start:script.index("run_dev_artifact_driver() {", start)]
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    code = f'info() {{ :; }}\n{helper}\nprepare_dev_restore_runtime_env\nprintf "%s|%s" "$PERSONA_TOOL_BROKER_ENABLED" "$PERSONA_TOOL_BROKER_TOKEN"\n'
+    result = subprocess.run(
+        ["bash", "-c", code], capture_output=True, text=True, timeout=30,
+        env={**os.environ, "PANTHEON_DEPLOY_ENV": "dev", "PANTHEON_REMOTE_DIR": str(ROOT),
+             "PANTHEON_SECRETS_DIR": str(secrets),
+             "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(token), "TMPDIR": str(tmp)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "true|" + "t" * 40
+    assert list(tmp.iterdir()) == []

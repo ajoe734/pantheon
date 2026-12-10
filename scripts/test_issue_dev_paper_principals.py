@@ -1514,3 +1514,69 @@ def test_persistent_secret_file_does_not_chmod_preexisting_parent_dir(tmp_path):
     assert len(env["PERSONA_TOOL_BROKER_TOKEN"]) >= 32
     assert token_path.stat().st_mode & 0o777 == 0o600
     assert existing_parent.stat().st_mode & 0o777 == 0o755
+
+
+def _runtime_env(tmp_path, with_broker=True, with_mcp=True):
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(mode=0o700)
+    env = {"PANTHEON_ENV": "dev", "PANTHEON_SECRETS_DIR": str(secrets),
+           "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(secrets / "broker.token")}
+    if with_broker:
+        (secrets / "broker.token").write_text("b" * 40)
+        (secrets / "broker.token").chmod(0o600)
+    if with_mcp:
+        for _, _, default in issuer.DEV_P2_MCP_SECRET_SPECS:
+            path = secrets / Path(default).name
+            path.write_text("m" * 40)
+            path.chmod(0o600)
+    return env, secrets
+
+
+def test_runtime_environment_reads_existing_files_without_jwt(tmp_path):
+    env, _ = _runtime_env(tmp_path)
+    values = issuer.runtime_environment(env)
+    assert values["PERSONA_TOOL_BROKER_ENABLED"] == "true"
+    assert values["PERSONA_TOOL_BROKER_TOKEN"] == "b" * 40
+    assert values["PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED"] == "true"
+    for variable, _, _ in issuer.DEV_P2_MCP_SECRET_SPECS:
+        assert values[variable] == "m" * 40
+    assert not any("JWT" in key or "PRINCIPAL" in key for key in values)
+
+
+def test_runtime_environment_never_creates_files_and_omits_partial_groups(tmp_path):
+    env, secrets = _runtime_env(tmp_path, with_broker=False, with_mcp=False)
+    assert issuer.runtime_environment(env) == {}
+    assert list(secrets.iterdir()) == []
+    env, secrets = _runtime_env(tmp_path / "x", with_broker=True, with_mcp=True) if (tmp_path / "x").mkdir() is None else (None, None)
+    (secrets / Path(issuer.DEV_P2_MCP_SECRET_SPECS[0][2]).name).unlink()
+    values = issuer.runtime_environment(env)
+    assert "PERSONA_TOOL_BROKER_TOKEN" in values
+    assert "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED" not in values
+
+
+def test_runtime_environment_rejects_symlink_empty_and_non_dev(tmp_path):
+    env, secrets = _runtime_env(tmp_path)
+    (secrets / "broker.token").write_text("")
+    assert "PERSONA_TOOL_BROKER_TOKEN" not in issuer.runtime_environment(env)
+    (secrets / "broker.token").unlink()
+    (secrets / "real").write_text("z" * 40)
+    (secrets / "broker.token").symlink_to(secrets / "real")
+    assert "PERSONA_TOOL_BROKER_TOKEN" not in issuer.runtime_environment(env)
+    with pytest.raises(ValueError):
+        issuer.runtime_environment({**env, "PANTHEON_ENV": "prod"})
+
+
+def test_cli_output_runtime_env_is_exclusive_and_hides_values(tmp_path, monkeypatch, capsys):
+    env, _ = _runtime_env(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    out = tmp_path / "rt.env"
+    monkeypatch.setattr("sys.argv", ["x", "--output-runtime-env", str(out)])
+    assert issuer.main() == 0
+    assert "export PERSONA_TOOL_BROKER_ENABLED=true" in out.read_text()
+    assert oct(out.stat().st_mode & 0o777) == "0o600"
+    assert "b" * 40 not in capsys.readouterr().out
+    monkeypatch.setattr("sys.argv", ["x", "--output-runtime-env", str(out), "--revoke"])
+    with pytest.raises(SystemExit) as exc:
+        issuer.main()
+    assert exc.value.code == 2
