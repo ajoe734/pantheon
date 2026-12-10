@@ -9,6 +9,7 @@ independent authority readback succeeds.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -140,6 +141,55 @@ class RevalidationAttemptError(RuntimeError):
         self.authority_run_id = authority_run_id
 
 
+class EvaluationDeferred(RuntimeError):
+    """The evaluation could not start for a reason that is neither the spec's nor a failed attempt.
+
+    Governed evaluation data unavailable, memory pressure, the weekly template evaluation running a batch: the
+    queue entry stays ``pending`` with ``reason`` on it, and neither an attempt nor a family trial is spent."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class TerminalSpecRejection(RuntimeError):
+    """A deterministic precondition of the spec itself fails before the gate runs (no trial is spent).
+
+    Retrying cannot change it, so the queue entry ends ``rejected`` after one look (never DLQ)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+# A dataset refusal that comes from the binding itself and cannot heal when the store catches up.
+_BINDING_DATASET_CODES = frozenset({"dataset_id_not_governed_market"})
+CARD_EVALUATION_LEASE_SECONDS = 3600  # longer than the slowest card evaluation, screen control run included
+CARD_EVALUATION_MAX_SECONDS = 2400  # the controller heartbeat stops after this: a hung evaluation turns unhealthy
+MAX_CARD_EVALUATIONS_PER_TICK = 1
+
+
+def _is_card_spec(spec: Mapping[str, Any]) -> bool:
+    meta = spec.get("metadata")
+    return isinstance(meta, Mapping) and isinstance(meta.get("card_wiring"), Mapping)
+
+
+def _gate_result_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
+    """The gate verdict as kept on a rejected queue entry: bounded, no raw evaluation."""
+    return {
+        "gate_run_id": gate.get("gate_run_id"),
+        "admission_status": gate.get("admission_status"),
+        "replication_status": gate.get("replication_status"),
+        "summary": str(gate.get("summary") or "")[:1000],
+        "criteria": [
+            {"criterion_id": r.get("criterion_id"), "passed": r.get("passed"),
+             "evidence": str(r.get("evidence") or "")[:300]}
+            for r in (gate.get("results") or []) if isinstance(r, Mapping)
+        ],
+        "timestamp": gate.get("timestamp"),
+    }
+
+
 class AlphaRevalidationWorker:
     """Drain leased queue work into authoritative ExperimentTask/Run state."""
 
@@ -155,10 +205,25 @@ class AlphaRevalidationWorker:
         training_session_url: str | None = None,
         lease_seconds: int | None = None,
         dataset_resolver: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
+        evaluation_guard: Callable[[], Any] | None = None,
+        memory_probe: Callable[[], tuple[int | None, int | None]] | None = None,
+        memory_increment_bytes: int | None = None,
+        card_lease_seconds: int | None = None,
+        max_card_evaluations_per_tick: int = MAX_CARD_EVALUATIONS_PER_TICK,
     ) -> None:
         # Resolves a governed dataset *reference* (dataset_id binding without
         # records) into the governed dataset version; absent means fail closed.
         self._dataset_resolver = dataset_resolver
+        # Context manager factory held around one card evaluation (the controller keeps its health file fresh
+        # inside it, bounded by CARD_EVALUATION_MAX_SECONDS); memory_probe() -> (rss_bytes, limit_bytes).
+        self._evaluation_guard = evaluation_guard or contextlib.nullcontext
+        self._memory_probe = memory_probe
+        self._memory_increment_bytes = memory_increment_bytes
+        self._card_lease_seconds = int(
+            card_lease_seconds
+            or os.getenv("ALPHA_REPLICATION_CARD_EVALUATION_LEASE_SECONDS", str(CARD_EVALUATION_LEASE_SECONDS))
+        )
+        self._max_card_evaluations_per_tick = int(max_card_evaluations_per_tick)
         self._queue = queue
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
@@ -243,7 +308,10 @@ class AlphaRevalidationWorker:
         authority_receipts: list[dict[str, Any]] = []
         skipped_run_ids: list[str] = []
         insufficient_history_strategy_spec_ids: list[str] = []
+        rejected_strategy_spec_ids: list[str] = []
+        deferred: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
+        card_evaluations = 0
         processed_count = 0
         attempted: set[tuple[str, str]] = set()
         tick_at = _utc_now()
@@ -256,9 +324,14 @@ class AlphaRevalidationWorker:
                         claimant=self._worker_id,
                         lease_seconds=self._lease_seconds,
                         ignore_keys=attempted,
+                        # at most max_card_evaluations_per_tick card evaluations a tick: later cards wait pending
+                        exclude_source_kinds=(
+                            {"card"} if card_evaluations >= self._max_card_evaluations_per_tick else None
+                        ),
                     )
                     if entry is None:
                         break
+                    is_card_entry = str(entry.get("source_kind") or "spec") == "card"
                     key = (tenant, str(entry["strategy_spec_id"]))
                     attempted.add(key)
                     processed_count += 1
@@ -304,6 +377,36 @@ class AlphaRevalidationWorker:
                             insufficient_history_strategy_spec_ids.append(
                                 str(entry["strategy_spec_id"])
                             )
+                            continue
+                        if is_card_entry:
+                            card_evaluations += 1
+                        run_meta = run_receipt.run.metadata or {}
+                        if (
+                            run_receipt.run.status != "completed"
+                            and run_meta.get("replication_status") == "rejected"
+                            and run_meta.get("terminal_verdict") is True
+                        ):
+                            # A gate verdict is final: one evaluation, no retry, no DLQ, the gate result kept.
+                            acknowledged = self._queue.mark_rejected(
+                                tenant,
+                                entry["strategy_spec_id"],
+                                claim_token=entry["claim_token"],
+                                reason=run_receipt.run.failure_reason or "replication gate rejected",
+                                gate_result=_gate_result_summary(run_meta.get("replication_gate") or {}),
+                                authority_task_id=authority_task_id,
+                                authority_run_id=authority_run_id,
+                                experiment_task_id=task_id,
+                                experiment_run_id=run_id,
+                            )
+                            if not acknowledged:
+                                raise RevalidationAttemptError(
+                                    "claim lease expired before rejected acknowledgement",
+                                    task_id=task_id,
+                                    run_id=run_id,
+                                    authority_task_id=authority_task_id,
+                                    authority_run_id=authority_run_id,
+                                )
+                            rejected_strategy_spec_ids.append(str(entry["strategy_spec_id"]))
                             continue
                         if run_receipt.run.status != "completed":
                             raise RevalidationAttemptError(
@@ -399,6 +502,20 @@ class AlphaRevalidationWorker:
                                 "owner_worker_identity": self._worker_id,
                             }
                         )
+                    except EvaluationDeferred as exc:
+                        # Not the spec's fault and not an attempt: stays pending, nothing spent. The cause is
+                        # shared (store, memory, weekly evaluation), so the tick stops instead of trying the rest.
+                        self._queue.defer_claim(
+                            tenant, entry["strategy_spec_id"], claim_token=entry["claim_token"], reason=exc.reason)
+                        deferred.append({"tenant_id": tenant, "strategy_spec_id": entry["strategy_spec_id"],
+                                         "reason": exc.reason})
+                        break
+                    except TerminalSpecRejection as exc:
+                        self._queue.mark_rejected(
+                            tenant, entry["strategy_spec_id"], claim_token=entry["claim_token"],
+                            reason=exc.reason,
+                            gate_result={"admission_status": "rejected", "evaluated": False, "summary": exc.reason})
+                        rejected_strategy_spec_ids.append(str(entry["strategy_spec_id"]))
                     except Exception as exc:  # noqa: BLE001 - bounded retry owns failures.
                         if isinstance(exc, RevalidationAttemptError):
                             task_id = exc.task_id or task_id
@@ -472,6 +589,9 @@ class AlphaRevalidationWorker:
             "loop_records": created_loop_records,
             "skipped_run_ids": skipped_run_ids,
             "insufficient_history_strategy_spec_ids": insufficient_history_strategy_spec_ids,
+            "rejected_strategy_spec_ids": rejected_strategy_spec_ids,
+            "deferred": deferred,
+            "card_evaluations": card_evaluations,
             "errors": errors,
             "dispatch_mode": self._dispatch_mode,
             "configured_mode": self._configured_mode,
@@ -543,43 +663,72 @@ class AlphaRevalidationWorker:
             str(entry["strategy_spec_id"])
         )
         spec = self._validate_registry_binding(entry, registry_entry)
-        attempt_number = int(entry.get("attempt_count") or 0) + 1
-        task = self._build_experiment_task(entry, spec, attribution=registry_entry.get("metadata"))
-        task_receipt = self._authority.ensure_task(
-            task,
-            approval_decision_id=str(entry["approval_decision_id"]),
-            approver=str(entry["approver"]),
-            approved_at=str(entry["approved_at"]),
-            checksum=str(entry["checksum"]),
-        )
-
-        if not self._queue.renew_claim(
-            str(entry["tenant_id"]),
-            str(entry["strategy_spec_id"]),
-            claim_token=str(entry["claim_token"]),
-            lease_seconds=self._lease_seconds,
-        ):
-            raise RevalidationAttemptError(
-                "claim lease lost before replication gate evaluation",
-                task_id=task.task_id,
-                authority_task_id=task_receipt.authority_task_id,
-            )
-
+        is_card = _is_card_spec(spec)
+        holds_market_lock = False
         try:
-            run = self._evaluate(task, entry, spec, attempt_number, tick_at=tick_at)
-            run_receipt = self._authority.ensure_run(
-                task_receipt.authority_task_id,
-                run,
+            if is_card:
+                # Before any governed read, task or Governance-visible effect: the evaluation may not start yet.
+                self._begin_card_evaluation(entry)
+                holds_market_lock = True
+            # Resolve the dataset first. Unavailable evaluation data defers the entry (nothing spent).
+            raw_spec = self._lift_card_inputs(spec)
+            evaluated_dataset_id: str | None = None
+            if is_card:
+                artifact = raw_spec.get("strategy_artifact")
+                logic = artifact.get("strategy_logic") if isinstance(artifact, Mapping) else None
+                if not isinstance(logic, Mapping) or "screen" not in logic:
+                    # A screened artifact trades candidate_pool_market, not parameters.symbols; an unscreened one
+                    # would trade symbols pinned at compile time that the current dataset need not hold.
+                    raise TerminalSpecRejection("card_artifact_not_screened")
+                dataset = raw_spec.get("backtest_dataset")
+                if isinstance(dataset, Mapping) and dataset.get("records"):
+                    evaluated_dataset_id = str(dataset.get("dataset_id") or "") or None
+            attempt_number = int(entry.get("attempt_count") or 0) + 1
+            task = self._build_experiment_task(
+                entry, spec, attribution=registry_entry.get("metadata"),
+                evaluated_dataset_id=evaluated_dataset_id)
+            task_receipt = self._authority.ensure_task(
+                task,
                 approval_decision_id=str(entry["approval_decision_id"]),
+                approver=str(entry["approver"]),
+                approved_at=str(entry["approved_at"]),
+                checksum=str(entry["checksum"]),
             )
-        except RevalidationAttemptError:
-            raise
-        except Exception as exc:
-            raise RevalidationAttemptError(
-                str(exc) or exc.__class__.__name__,
-                task_id=task.task_id,
-                authority_task_id=task_receipt.authority_task_id,
-            ) from exc
+
+            if not self._queue.renew_claim(
+                str(entry["tenant_id"]),
+                str(entry["strategy_spec_id"]),
+                claim_token=str(entry["claim_token"]),
+                lease_seconds=self._card_lease_seconds if is_card else self._lease_seconds,
+            ):
+                raise RevalidationAttemptError(
+                    "claim lease lost before replication gate evaluation",
+                    task_id=task.task_id,
+                    authority_task_id=task_receipt.authority_task_id,
+                )
+
+            try:
+                with self._evaluation_guard() if is_card else contextlib.nullcontext():
+                    run = self._evaluate(
+                        task, entry, spec, attempt_number, tick_at=tick_at, raw_spec=raw_spec)
+                run_receipt = self._authority.ensure_run(
+                    task_receipt.authority_task_id,
+                    run,
+                    approval_decision_id=str(entry["approval_decision_id"]),
+                )
+            except RevalidationAttemptError:
+                raise
+            except Exception as exc:
+                raise RevalidationAttemptError(
+                    str(exc) or exc.__class__.__name__,
+                    task_id=task.task_id,
+                    authority_task_id=task_receipt.authority_task_id,
+                ) from exc
+        finally:
+            if holds_market_lock:
+                from services.research.alpha_replication.market_evaluation_guard import MARKET_EVALUATION_LOCK
+
+                MARKET_EVALUATION_LOCK.release()
         lineage_errors = validate_experiment_run_against_task(
             run_receipt.run,
             task_receipt.task,
@@ -593,6 +742,38 @@ class AlphaRevalidationWorker:
                 authority_run_id=run_receipt.authority_run_id,
             )
         return task_receipt, run_receipt
+
+    def _begin_card_evaluation(self, entry: Mapping[str, Any]) -> None:
+        """Gate the start of one card evaluation; raises ``EvaluationDeferred`` (nothing spent) when it may not run.
+
+        Takes the process-wide market-evaluation lock (released by ``_process_entry``) so the weekly template
+        evaluation never holds its dataset beside a card's, applies template search's own memory check
+        (RSS plus a 60-symbol evaluation increment must stay within 90% of the container limit), and lengthens the
+        claim lease past the slowest evaluation (screen control run included)."""
+        from services.research.alpha_replication.market_evaluation_guard import (
+            MARKET_EVALUATION_LOCK,
+            TEMPLATE_BATCH_RUNNING_REASON,
+        )
+
+        if not MARKET_EVALUATION_LOCK.acquire(blocking=False):
+            raise EvaluationDeferred(TEMPLATE_BATCH_RUNNING_REASON)
+        try:
+            reason = self._memory_refusal()
+            if reason:
+                raise EvaluationDeferred(reason)
+            if not self._queue.renew_claim(
+                str(entry["tenant_id"]), str(entry["strategy_spec_id"]),
+                claim_token=str(entry["claim_token"]), lease_seconds=self._card_lease_seconds,
+            ):
+                raise RevalidationAttemptError("claim lease lost before card evaluation")
+        except BaseException:
+            MARKET_EVALUATION_LOCK.release()
+            raise
+
+    def _memory_refusal(self) -> str | None:
+        from services.research.alpha_replication.market_evaluation_guard import memory_refusal
+
+        return memory_refusal(self._memory_probe, self._memory_increment_bytes)
 
     def _fetch_strategy_spec_entry(
         self,
@@ -678,11 +859,21 @@ class AlphaRevalidationWorker:
         entry: Mapping[str, Any],
         spec: Mapping[str, Any],
         attribution: Mapping[str, Any] | None = None,
+        evaluated_dataset_id: str | None = None,
     ) -> ExperimentTask:
         tenant_id = str(entry["tenant_id"])
         strategy_spec_id = str(entry["strategy_spec_id"])
-        task_hash = _short_hash(tenant_id, strategy_spec_id)
-        dataset_version_id = self._dataset_version_id(spec)
+        # A card is evaluated on the governed snapshot read at gate time, not the one pinned when it was compiled
+        # (kept as provenance on the run). The task names the snapshot actually read, so the run, the backtest
+        # record and the gate's dataset binding all agree; the task is per snapshot (a later retry on a newer
+        # snapshot is a new immutable task intent, never a rewrite of the earlier one).
+        if evaluated_dataset_id:
+            task_hash = _short_hash(tenant_id, strategy_spec_id, evaluated_dataset_id)
+            dataset_version_id = evaluated_dataset_id
+            self._dataset_version_id(spec)  # the spec still has to carry its pinned dependency
+        else:
+            task_hash = _short_hash(tenant_id, strategy_spec_id)
+            dataset_version_id = self._dataset_version_id(spec)
         code_version = self._code_version(spec)
         created_at = str(entry["enqueued_at"])
         return ExperimentTask(
@@ -699,7 +890,10 @@ class AlphaRevalidationWorker:
             code_version=code_version,
             priority="normal",
             status="ready",
-            idempotency_key=f"alpha-task:{tenant_id}:{strategy_spec_id}",
+            idempotency_key=(
+                f"alpha-task:{tenant_id}:{strategy_spec_id}:{evaluated_dataset_id}"
+                if evaluated_dataset_id else f"alpha-task:{tenant_id}:{strategy_spec_id}"
+            ),
             trace_id=f"trace-alpha-{task_hash}",
             created_at=created_at,
             metadata={
@@ -863,12 +1057,6 @@ class AlphaRevalidationWorker:
             run_id=f"bt-{run_id}",
         )
         self._backtest_run_store.record(evaluated)
-        if isinstance(raw_spec.get("card_wiring"), Mapping):
-            # Candidate registration needs the full evaluation the gate verdict is
-            # bound to; the run store keeps only its digest.
-            from services.research.alpha_replication.admission import persist_card_evaluation
-
-            persist_card_evaluation(self._data_dir, evaluated)
         return evaluated
 
     def _publish_research_finding(
@@ -969,6 +1157,7 @@ class AlphaRevalidationWorker:
         attempt_number: int,
         *,
         tick_at: str,
+        raw_spec: Mapping[str, Any] | None = None,
     ) -> ExperimentRun:
         from services.registry.promotion.gate import PromotionGate, PromotionState
         from services.registry.strategy_artifact import strategy_artifact_checksum
@@ -988,7 +1177,8 @@ class AlphaRevalidationWorker:
             str(attempt_number),
         )
         run_id = f"erun-alpha-{run_hash}"
-        raw_spec = self._lift_card_inputs(spec)
+        if raw_spec is None:
+            raw_spec = self._lift_card_inputs(spec)
         evaluation_spec = dict(spec)
         # Registry approval is validated against the immutable envelope above.
         # ReplicationGate is a candidate-content validator and intentionally
@@ -1104,6 +1294,13 @@ class AlphaRevalidationWorker:
         )
         gate_response = gate.evaluate_candidate(request)
 
+        if gate_response.passed and isinstance(raw_spec.get("card_wiring"), Mapping) and isinstance(backtest_eval, Mapping):
+            # Candidate registration needs the full evaluation the gate verdict is bound to (the run store keeps
+            # only its digest). Only a passed run can be registered, so only a passed run keeps its evaluation.
+            from services.research.alpha_replication.admission import persist_card_evaluation
+
+            persist_card_evaluation(self._data_dir, backtest_eval)
+
         entry_only_registration: dict[str, Any] | None = None
         for gate_result in getattr(gate_response, "results", None) or []:
             contribution = (getattr(gate_result, "details", None) or {}).get(
@@ -1174,6 +1371,13 @@ class AlphaRevalidationWorker:
             "backtest_run_id": backtest_run_id,
             "backtest_summary": dict(backtest_summary),
         }
+        evaluated_dataset = raw_spec.get("backtest_dataset") if isinstance(raw_spec, Mapping) else None
+        if isinstance(evaluated_dataset, Mapping) and evaluated_dataset.get("compiled_dataset_ref"):
+            # The snapshot pinned when the card was compiled is provenance only; the run evaluated this one.
+            run_metadata["dataset_provenance"] = {
+                "evaluated_snapshot_id": evaluated_dataset.get("snapshot_id") or evaluated_dataset.get("dataset_id"),
+                "compiled_dataset_ref": evaluated_dataset.get("compiled_dataset_ref"),
+            }
         if entry_only_registration is not None:
             run_metadata["entry_only_registration"] = {
                 k: entry_only_registration[k]
@@ -1272,6 +1476,11 @@ class AlphaRevalidationWorker:
                     f"research-authority://experiment-runs/{run_id}"
                 ),
             )
+        # A gate verdict on this candidate: final. The ExperimentRun keeps the schema's ``failed`` status; the
+        # queue ends ``rejected`` (no retry, no DLQ) because ``terminal_verdict`` says the gate itself decided.
+        if admission_status == CandidateAdmissionStatus.REJECTED:
+            run_metadata["replication_status"] = "rejected"
+            run_metadata["terminal_verdict"] = True
         return ExperimentRun(
             **common,
             status="failed",
@@ -1298,24 +1507,27 @@ class AlphaRevalidationWorker:
                     raw[key] = meta[key]
         dataset = raw.get("backtest_dataset")
         if isinstance(dataset, Mapping) and not dataset.get("records"):
-            resolved = None
-            if self._dataset_resolver is not None:
-                try:
-                    artifact = raw.get("strategy_artifact")
-                    params = artifact.get("parameters") if isinstance(artifact, Mapping) else None
-                    symbols = params.get("symbols") if isinstance(params, Mapping) else None
-                    # the rule's own symbols tell the resolver which bars the gate needs
-                    resolved = self._dataset_resolver({**dataset, **({"symbols": list(symbols)} if symbols else {})})
-                except Exception:  # noqa: BLE001 - unavailable governed data fails closed
-                    resolved = None
-            if (
-                isinstance(resolved, Mapping)
-                and resolved.get("records")
-                and resolved.get("dataset_id") == dataset.get("dataset_id")
-            ):
-                raw["backtest_dataset"] = dict(resolved)
-            else:
-                raw.pop("backtest_dataset", None)
+            if self._dataset_resolver is None:
+                raw.pop("backtest_dataset", None)  # no resolver configured: fail closed, the gate refuses
+                return raw
+            artifact = raw.get("strategy_artifact")
+            params = artifact.get("parameters") if isinstance(artifact, Mapping) else None
+            symbols = params.get("symbols") if isinstance(params, Mapping) else None
+            try:
+                # the rule's own symbols tell the resolver which bars the gate needs
+                resolved = self._dataset_resolver({**dataset, **({"symbols": list(symbols)} if symbols else {})})
+            except Exception as exc:  # noqa: BLE001 - named, never discarded
+                code = getattr(exc, "code", None)
+                if code in _BINDING_DATASET_CODES:
+                    raise TerminalSpecRejection(f"card_dataset_binding_invalid:{exc}"[:500]) from exc
+                raise EvaluationDeferred(
+                    f"evaluation_data_unavailable:{type(exc).__name__}:{exc}"[:500]) from exc
+            if not isinstance(resolved, Mapping) or not resolved.get("records"):
+                raise EvaluationDeferred("evaluation_data_unavailable:dataset_resolver_returned_no_records")
+            bound = dataset.get("dataset_id")
+            if resolved.get("dataset_id") != bound and resolved.get("compiled_dataset_ref") != bound:
+                raise TerminalSpecRejection("card_dataset_binding_invalid:resolved_dataset_does_not_answer_binding")
+            raw["backtest_dataset"] = dict(resolved)
         return raw
 
     @staticmethod

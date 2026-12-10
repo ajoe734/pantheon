@@ -229,10 +229,14 @@ class CardSpecAdmissionOwner:
     """
 
     def __init__(self, *, registrar: Any, store: ReplicationAdmissionStore,
-                 matcher: Callable[[Mapping[str, Any], Mapping[str, Any]], bool]) -> None:
+                 matcher: Callable[[Mapping[str, Any], Mapping[str, Any]], bool],
+                 readiness: Callable[[Mapping[str, Any], Mapping[str, Any]], str | None] | None = None) -> None:
         if registrar.proposer_id == registrar.gate_id:
             raise CardAdmissionError("proposer_and_gate_principals_must_differ")
         self._r, self._store, self._matcher = registrar, store, matcher
+        # readiness(entry, demand) -> None when the card can be evaluated now, else a readable reason. Asked after
+        # the demand match and before the Governance proposal, so no card is approved while its data is unavailable.
+        self._readiness = readiness
 
     def admit(self, entry: Mapping[str, Any], demands: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         registry_id = str(entry.get("registry_id") or "")
@@ -248,6 +252,10 @@ class CardSpecAdmissionOwner:
         existing = self._store.get_admission(tenant_id, registry_id)
         if existing is not None:
             return {"status": "admitted", "admission": existing, "registry_id": registry_id}
+        if self._readiness is not None:
+            not_ready = self._readiness(entry, demand)
+            if not_ready:
+                return {"status": "deferred", "reason": not_ready, "registry_id": registry_id}
 
         import hashlib, urllib.parse
         r = self._r
@@ -320,29 +328,59 @@ class CardSpecAdmissionOwner:
                     admission = dict(row)
             self._store._rewrite_durable(rows)
         return {"status": "admitted", "admission": admission, "registry_id": registry_id,
-                "demand_ref": demand["demand_id"]}
+                "demand_ref": demand["demand_id"], "newly_admitted": True}
 
 
 _CARD_EVALUATIONS = "card_backtest_evaluations.json"
+_CARD_REGISTERED = "card_registered_runs.json"
+# Only a passed run that is not yet registered keeps its full evaluation here; one tick evaluates at most one
+# card, so this bound is a backstop (oldest entries beyond it are dropped, a bounded loss: that pass can be
+# re-evaluated by an operator replay), never the normal cleanup.
+MAX_PENDING_CARD_EVALUATIONS = 50
 
 
-def persist_card_evaluation(data_dir: str | Path, evaluation: Mapping[str, Any]) -> None:
-    """Keep the full evaluation of a card-derived run (the run store keeps only a digest)."""
-    run_id = str(evaluation.get("backtest_run_id") or "")
-    if not run_id:
-        return
-    path = Path(data_dir) / _CARD_EVALUATIONS
+def _locked_json_update(path: Path, mutate: Callable[[dict[str, Any]], Any]) -> Any:
     lock = path.with_suffix(".lock")
     with lock.open("w", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             rows = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            rows[run_id] = json.loads(json.dumps(dict(evaluation), default=str))
+            result = mutate(rows)
             tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(rows, sort_keys=True), encoding="utf-8")
             os.replace(tmp, path)
+            return result
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def persist_card_evaluation(data_dir: str | Path, evaluation: Mapping[str, Any]) -> None:
+    """Keep the full evaluation of a PASSED card-derived run until it is registered (the run store keeps a digest)."""
+    run_id = str(evaluation.get("backtest_run_id") or "")
+    if not run_id:
+        return
+
+    def mutate(rows: dict[str, Any]) -> None:
+        rows.pop(run_id, None)  # re-inserted last: insertion order is age
+        rows[run_id] = json.loads(json.dumps(dict(evaluation), default=str))
+        while len(rows) > MAX_PENDING_CARD_EVALUATIONS:
+            rows.pop(next(iter(rows)))
+
+    _locked_json_update(Path(data_dir) / _CARD_EVALUATIONS, mutate)
+
+
+def discard_card_evaluation(data_dir: str | Path, run_id: str) -> None:
+    """Drop a registered run's evaluation and remember that the run is registered (a few bytes per pass)."""
+    def forget(rows: dict[str, Any]) -> None:
+        rows.pop(run_id, None)
+
+    _locked_json_update(Path(data_dir) / _CARD_EVALUATIONS, forget)
+    _locked_json_update(Path(data_dir) / _CARD_REGISTERED, lambda rows: rows.__setitem__(run_id, True))
+
+
+def card_run_registered(data_dir: str | Path, run_id: str) -> bool:
+    path = Path(data_dir) / _CARD_REGISTERED
+    return bool(path.exists() and json.loads(path.read_text(encoding="utf-8")).get(run_id))
 
 
 def load_card_evaluation(data_dir: str | Path, run_id: str) -> dict[str, Any] | None:
@@ -423,4 +461,5 @@ def evaluate_template_candidate(*, gate, artifact, dataset, demand, family_id, s
 
 
 __all__ = ["CardAdmissionError", "CardSpecAdmissionOwner", "ReplicationAdmissionStore",
-           "evaluate_template_candidate", "register_card_pass"]
+           "card_run_registered", "discard_card_evaluation", "evaluate_template_candidate", "load_card_evaluation",
+           "persist_card_evaluation", "register_card_pass"]

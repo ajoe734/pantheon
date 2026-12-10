@@ -226,29 +226,38 @@ class TemplateEvaluationScheduler:
         return cycle
 
     def _run_batch(self, state: dict[str, Any], cycle: dict[str, Any], batch: dict[str, Any]) -> dict[str, Any]:
-        from services.research.alpha_templates.evaluator import run_alpha_template_evaluation
-
         store = self._cycle_store(cycle["cycle_id"])
         existing = store.get_run(batch["run_id"])
         if existing is None:  # a batch whose run record exists finished before the restart: not repeated
-            universe = self._load_universe(cycle)
-            counts = self._universe[2]
-            context = {
-                "governed_snapshot_id": cycle["governed_snapshot_id"], "window_start": cycle["window_start"],
-                "window_end": cycle["window_end"], "symbol_count": len(universe),
-                "history_depth": cycle["history_depth"], "symbol_selection": cycle["symbol_selection"],
-                "skipped_cross_sectional_count": len(cycle["skipped_cross_sectional"]), **counts,
-            }
-            result = run_alpha_template_evaluation(
-                research_store=store, registry_service=self._registry_service_factory(),
-                template_ids=batch["template_ids"], universe=universe, run_id=batch["run_id"],
-                task_id=f"rtask-alpha-eval-{cycle['cycle_id']}", evaluation_context=context,
-                actor={"id": "alpha-template-evaluation-schedule", "role": "service", "tenant": "__builtin__"})
-            evaluated = len(result["evaluations"])
-            duplicates = {k: v for k, v in result["duplicates_detected"].items() if k in batch["template_ids"]}
-        else:
-            evaluated = int(existing.get("evaluated_count") or 0)
-            duplicates = dict(existing.get("duplicates_detected") or {})
+            from services.research.alpha_replication.market_evaluation_guard import MARKET_EVALUATION_LOCK
+
+            with MARKET_EVALUATION_LOCK:  # never beside a hypothesis-card gate evaluation (memory limit)
+                return self._run_batch_locked(state, cycle, batch, store)
+        return self._record_batch(state, cycle, batch, int(existing.get("evaluated_count") or 0),
+                                  dict(existing.get("duplicates_detected") or {}))
+
+    def _run_batch_locked(self, state: dict[str, Any], cycle: dict[str, Any], batch: dict[str, Any], store: Any) -> dict[str, Any]:
+        from services.research.alpha_templates.evaluator import run_alpha_template_evaluation
+
+        universe = self._load_universe(cycle)
+        counts = self._universe[2]
+        context = {
+            "governed_snapshot_id": cycle["governed_snapshot_id"], "window_start": cycle["window_start"],
+            "window_end": cycle["window_end"], "symbol_count": len(universe),
+            "history_depth": cycle["history_depth"], "symbol_selection": cycle["symbol_selection"],
+            "skipped_cross_sectional_count": len(cycle["skipped_cross_sectional"]), **counts,
+        }
+        result = run_alpha_template_evaluation(
+            research_store=store, registry_service=self._registry_service_factory(),
+            template_ids=batch["template_ids"], universe=universe, run_id=batch["run_id"],
+            task_id=f"rtask-alpha-eval-{cycle['cycle_id']}", evaluation_context=context,
+            actor={"id": "alpha-template-evaluation-schedule", "role": "service", "tenant": "__builtin__"})
+        evaluated = len(result["evaluations"])
+        duplicates = {k: v for k, v in result["duplicates_detected"].items() if k in batch["template_ids"]}
+        return self._record_batch(state, cycle, batch, evaluated, duplicates)
+
+    def _record_batch(self, state: dict[str, Any], cycle: dict[str, Any], batch: dict[str, Any],
+                      evaluated: int, duplicates: dict[str, Any]) -> dict[str, Any]:
         cycle["done_batches"].append(batch["index"])
         cycle["evaluated_count"] += evaluated
         cycle["duplicates"].update(duplicates)
