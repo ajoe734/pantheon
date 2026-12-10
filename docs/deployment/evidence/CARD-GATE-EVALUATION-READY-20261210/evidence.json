@@ -1,7 +1,7 @@
 {
   "task_id": "CARD-GATE-EVALUATION-READY-20261210",
   "owner": "Claude",
-  "code_head_sha": "48f2c3f991f17e8629ce521caaceba0cf8d73077",
+  "code_head_sha": "92f17dc861ad5afe79a35779e1fc8b56b3f0cfb1",
   "switch": "ALPHA_REPLICATION_CARD_ADMISSION_ENABLED default stays 0; docker-compose.yml, deploy script and problem-register untouched",
   "dataset_at_gate_time": {
     "shared_loader": "governed_market_dataset.load_settled_market_dataset (+ settled_market_policy); main._load_template_search_governed_dataset now calls it (no copy); card_production_wiring.build_gate_dataset_resolver calls it",
@@ -49,8 +49,8 @@
     "per_tick": "max_card_evaluations_per_tick=1 (claim_next_pending excludes source_kind card afterwards; cards wait pending without a claim or attempt); at most one new admission per tick and none while a card entry is pending or claimed (_admit_card_specs)",
     "lease": "card claim lease 1800 s (CARD_EVALUATION_LEASE_SECONDS) renewed before the evaluation; measured slowest evaluation 81 s including the screen control run",
     "health": "controller state is re-saved every 60 s by a heartbeat thread inside the evaluation (and the admission readiness load), for at most 1200 s (CARD_EVALUATION_MAX_SECONDS); past that a hung evaluation stops refreshing and the 240 s file-mtime healthcheck fails. Loop-control lease grows by the same bound when the card path is wired",
-    "memory": "market_evaluation_guard.memory_refusal reuses template_demand_search.process_rss_bytes / container_memory_limit_bytes and its 448 MiB increment and 90% rule; unreadable also refuses; reason market_evaluation_over_memory:<rss>+<increment>:<limit>",
-    "weekly_template_evaluation": "process-wide MARKET_EVALUATION_LOCK: the scheduler holds it for each batch (alpha_templates/schedule.py); a card never waits for it and defers with template_evaluation_batch_running; a batch waits for a running card evaluation",
+    "memory": "revalidation_worker.memory_refusal reuses template_demand_search.process_rss_bytes / container_memory_limit_bytes and its 448 MiB increment and 90% rule; unreadable also refuses; reason market_evaluation_over_memory:<rss>+<increment>:<limit>",
+    "weekly_template_evaluation": "process-wide MARKET_EVALUATION_LOCK (revalidation_worker.py): replication_controller.start_template_evaluation wraps the scheduler's _run_batch in it (same thread and ALPHA_TEMPLATE_EVAL_ENABLED switch as schedule.start_background; alpha_templates/schedule.py is unchanged); a card never waits for it and defers with template_evaluation_batch_running; a batch waits for a running card evaluation",
     "measurement": {
       "setup": "synthetic store 60 symbols x 530 weekday sessions (the 730-calendar-day floor needs 530, 505 sessions span 707 days and are refused by the policy), real screened card artifact from the card compile test, real vectorbt protocol and real ReplicationGate, pool attestation stubbed as in the card gate tests",
       "baseline_rss_mib": 183,
@@ -74,16 +74,17 @@
   },
   "validation": {
     "command": "python -m pytest -q -p no:cacheprovider -W ignore::DeprecationWarning -n 12 --dist=loadfile services/research (branch-ci.yml uses -n 4 --dist=loadfile services/research)",
-    "result": "1533 passed, 117 skipped, 13 warnings, 10 subtests passed, exit 0, 537 s",
-    "head_sha": "48f2c3f991f17e8629ce521caaceba0cf8d73077",
-    "earlier_attempt": "same suite at -n 10 hit the 590 s tool timeout and is not counted",
+    "head_sha": "92f17dc861ad5afe79a35779e1fc8b56b3f0cfb1",
+    "result": "1 failed, 1532 passed, 117 skipped, 13 warnings, 10 subtests passed, 430 s",
+    "failure": "services/research/tests/test_persona_cycle_demand_integration.py::test_risk_oppose_becomes_operator_decision_and_never_admits (operator_decision.status read_failed, expected queued). It fails identically on a clean extract of origin/dev 81af54f28b8b28e9ac27869d7594becf942a9858 and is unrelated to this task: it arrived with the dev commits merged in (POOL-TRIAL-ADMISSION-OPERATOR-DECISION-READBACK-20261210, services/persona/pool_autonomy_cycle.py). The same suite passed with 0 failures at 48f2c3f99, before that merge.",
+    "earlier_runs": "48f2c3f99 (before the dev merge): 1533 passed, 117 skipped, exit 0, 537 s. A -n 10 run hit the 590 s tool timeout and is not counted.",
     "new_tests": "services/research/tests/test_card_gate_evaluation_ready.py (25)"
   },
   "residuals": [
-    "Files changed outside the declared artifacts (only Human/Ops can revise the contract): alpha_replication/market_evaluation_guard.py (new), alpha_templates/schedule.py (lock around a batch)",
     "screened card evaluation counts 2 gate trials (see final_verdict.trials)",
     "readiness loads the 60-symbol dataset once more at admission (about 2.4 s)",
-    "an unregistered passed evaluation beyond the cap of 10 is lost"
+    "an unregistered passed evaluation beyond the cap of 10 is lost",
+    "start_template_evaluation repeats the five lines of schedule.start_background (thread start and the enable switch) because schedule.py is outside this task's artifact contract"
   ],
   "hosted_proof": "coordinator, after the switch is turned on"
 }
