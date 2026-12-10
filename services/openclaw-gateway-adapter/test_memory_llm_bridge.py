@@ -304,6 +304,7 @@ def test_real_container_bridge_probe(monkeypatch):
     import uvicorn
     import main as adapter
     from assistant_openclaw_provider import AssistantOpenClawProvider
+    from scripts.disposable_container import label_args
 
     hs_image = os.getenv("HINDSIGHT_IMAGE", "pantheon-case-file-hindsight:local")
     pg_image = os.getenv("PG_IMAGE", "pantheon-hindsight-eval-pg:pgroonga-pgvector")
@@ -347,7 +348,7 @@ def test_real_container_bridge_probe(monkeypatch):
         assert server.started
         try:
             _sh("docker", "network", "create", net)
-            _sh("docker", "run", "-d", "--name", pg, "--network", net, "-e", "POSTGRES_USER=u",
+            _sh("docker", "run", "-d", *label_args("bridge-probe-pg"), "--name", pg, "--network", net, "-e", "POSTGRES_USER=u",
                 "-e", "POSTGRES_PASSWORD=p", "-e", "POSTGRES_DB=mem", pg_image)
             for _ in range(60):
                 if _sh("docker", "exec", pg, "pg_isready", "-U", "u", "-d", "mem", check=False).returncode == 0:
@@ -377,7 +378,7 @@ def test_real_container_bridge_probe(monkeypatch):
                 env[f"HINDSIGHT_API_{op}_LLM_MODEL"] = "memory-index"
                 env[f"HINDSIGHT_API_{op}_LLM_API_KEY"] = bridge_token
                 env[f"HINDSIGHT_API_{op}_LLM_BASE_URL"] = base
-            args = ["docker", "run", "-d", "--name", hs, "--network", net,
+            args = ["docker", "run", "-d", *label_args("bridge-probe-hindsight"), "--name", hs, "--network", net,
                     "--add-host", "host.docker.internal:host-gateway"]
             for k, v in env.items():
                 args += ["-e", f"{k}={v}"]
@@ -406,7 +407,7 @@ def test_real_container_bridge_probe(monkeypatch):
             assert {r["agent_id"] for r in double.requests} == {"memory-index"}
         finally:
             for c in (hs, pg):
-                _sh("docker", "rm", "-f", c, check=False)
+                _sh("docker", "rm", "-f", "-v", c, check=False)
             _sh("docker", "network", "rm", net, check=False)
             server.should_exit = True
             thread.join(timeout=5)

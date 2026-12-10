@@ -1,4 +1,6 @@
-# Development-Host GitHub Workflow Dispatch Timers
+# Development-Host systemd User Units
+
+## GitHub Workflow Dispatch Timers
 
 GitHub Actions `schedule` triggers currently start 7 to 14 hours late or are dropped, so time-sensitive Taiwan market refresh slots are dispatched on time from the development host via systemd user timers (`~/.config/systemd/user/`).
 
@@ -50,4 +52,52 @@ rm -f \
   ~/.config/systemd/user/pantheon-tw-broker-window-dispatch.service
 systemctl --user daemon-reload
 systemctl --user list-timers --all 'pantheon-tw-*'
+```
+
+## Docker Cleanup (`pantheon-docker-gc`)
+
+`pantheon-docker-gc.timer` runs `pantheon-docker-gc.service` hourly (`OnCalendar=hourly`, `RandomizedDelaySec=5min`, `Persistent=true`).
+
+| Step | Deletes | Never deletes |
+| --- | --- | --- |
+| `docker builder prune -f --max-used-space 20GB` | Build cache above 20 GB | |
+| `docker image prune -f` | Dangling images | Images used by a container |
+| `docker image prune -a -f --filter until=72h` | Unused images created more than 72 h ago | Images used by a container |
+| `reap_disposable_containers.sh`, containers | Containers (running or stopped) whose `pantheon.disposable.expires-at` label has passed, with their anonymous volumes | Containers without that label, with an unreadable value or with a future value; named volumes; networks |
+| `reap_disposable_containers.sh`, volumes | Every anonymous volume that no container uses, labelled or not | Named volumes; volumes used by any container, including a stopped one |
+
+An abandoned labelled container stays at most until its expiry plus about one hour.
+
+Start a throwaway container by hand with a purpose and a lifetime in hours (at most 72); everything after them goes to `docker run`:
+
+```bash
+python3 scripts/disposable_container.py debug-migration 4 -d -e POSTGRES_PASSWORD=postgres postgres:16-alpine
+```
+
+### Install (after merge to `dev`)
+
+Run from a clean `origin/dev` checkout containing the merged commit. The script is copied to a fixed path because the host checkout is not kept current; repeat this step after the script changes.
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.local/lib/pantheon
+install -m 0755 deploy/dev-host/reap_disposable_containers.sh ~/.local/lib/pantheon/
+install -m 0644 \
+  deploy/dev-host/systemd/pantheon-docker-gc.service \
+  deploy/dev-host/systemd/pantheon-docker-gc.timer \
+  ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now pantheon-docker-gc.timer
+systemctl --user list-timers --all pantheon-docker-gc.timer
+journalctl --user -u pantheon-docker-gc.service -n 50
+```
+
+### Uninstall
+
+```bash
+systemctl --user disable --now pantheon-docker-gc.timer
+rm -f \
+  ~/.config/systemd/user/pantheon-docker-gc.timer \
+  ~/.config/systemd/user/pantheon-docker-gc.service \
+  ~/.local/lib/pantheon/reap_disposable_containers.sh
+systemctl --user daemon-reload
 ```

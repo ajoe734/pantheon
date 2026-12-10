@@ -30,6 +30,9 @@ for _p in (REPO_ROOT, SERVICE_DIR):
         sys.path.insert(0, str(_p))
 
 
+from scripts.disposable_container import label_args  # noqa: E402
+
+
 def _unit_leader_store():
     from services.paper_fleet_reconciler.paper_fleet_reconciler import InMemoryFencedLeaderStore
 
@@ -102,6 +105,7 @@ class _RealRedisDockerTestCase(unittest.TestCase):
                     "run",
                     "--rm",
                     "-d",
+                    *label_args("l12-cap-leader"),
                     "--name",
                     cls._container_name,
                     "-p",
