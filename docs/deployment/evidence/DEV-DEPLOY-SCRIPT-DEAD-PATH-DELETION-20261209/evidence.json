@@ -216,6 +216,13 @@
   "removed_options": "deploy script command line in job 149464310081: --environment dev --component root --sha --project-id --deadline-seconds --rollback-sha (ALLOW_DIRTY false). grep for strict-functional-checks, STRICT_FUNCTIONAL, BOOTSTRAP_PREDECESSOR, staging-live returns no line in jobs 149464310081 and 149498616819. ADVISORY_CHECK_RESULT lines still record mode advisory.",
   "release_verdict_outside_this_task": "Human/Ops reports the release-level acceptance verdict of 48633732654 as failed on product probes meeting-review-disposition and paper-pool-drawdown-ladder, owned elsewhere (the acceptance job itself concluded success)."
  },
+ "ci_return_20261210": {
+  "head": "5ecca727885ee05c9b68e53d45ec7ca75671857a",
+  "run": "Branch CI 48671237026, job 149597871509 (Service suites (postgres)): 1 failed, 630 passed",
+  "failure": "services/consultation/tests/test_panel_lease_renewal.py::test_a_call_hanging_past_its_budget_stops_refreshing; last refresh stamp 1001610.0, allowed at most 1000410.0",
+  "assessment": "Outside this task: its diff against dev at that head was this evidence file only. From reading the code, the likely cause is a timing race in the test: its thread advances the fake clock 5 s per millisecond, so a stall between the budget check in _await_with_lease and the progress stamp records a late time. Not reproduced locally (no pytest on this runner).",
+  "follow_up": "The test came with CONSULT-PANEL-LEASE-RENEWAL-AND-LIVENESS-20261210 (#8764, archived done); it is not edited here and needs its own fix."
+ },
  "merge_of_8703": "#8703 changed nonprod-deploy.yml, deploy_nonprod_vm.sh and test_dev_environment_lease_deploy_contract.py after the earlier head. Merged with no conflicts; its served-backend baseline (capture/compensation steps, 15 lines in the deploy script, new contract tests) is intact: git diff origin/dev HEAD shows no line of #8703 removed.",
  "artifact_list_check": "every file in git diff --name-only origin/dev...HEAD is in the task artifact list (24 entries); no other file changed"
 }
