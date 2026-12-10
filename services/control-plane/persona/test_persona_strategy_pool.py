@@ -1113,3 +1113,22 @@ def test_operator_decision_does_not_cover_a_pool_whose_membership_changed(env):
     out = _decision(client, 2, "admit", initiated_by="persona", consultation_pool_version=1,
                     operator_decision_id="trial-admission-op-x", **body).json()
     assert out["decision"]["reasons"] == ["consultation_stale_pool_membership_changed"]
+
+
+def test_instruments_route_is_narrow_scoped_and_leaves_full_record_closed(env):
+    client, _reg, owner = env
+    rec = dict(owner._records.get("persona-1"))
+    rec["metadata"] = {"traits": {"instruments": ["2330.TWSE", " "]}, "secret": "x"}
+    owner._records.put("persona-1", rec)
+    ok = client.get("/api/personas/persona-1/instruments", headers=_auth(["persona_pool_reader"]))
+    assert ok.status_code == 200
+    assert ok.json() == {"persona_id": "persona-1", "instruments": ["2330.TWSE"]}
+    # a persona with no traits reads as an empty list, not an error
+    assert client.get("/api/personas/persona-2/instruments",
+                      headers=_auth(["persona_pool_reader"], tenant="tenant-b")).json()["instruments"] == []
+    # other tenant: hidden; no credential: refused
+    assert client.get("/api/personas/persona-1/instruments",
+                      headers=_auth(["persona_pool_reader"], tenant="tenant-b")).status_code == 404
+    assert client.get("/api/personas/persona-1/instruments").status_code in (401, 403)
+    # the full persona record route still refuses the pool-reader role
+    assert client.get("/api/personas/persona-1", headers=_auth(["persona_pool_reader"])).status_code in (401, 403)
