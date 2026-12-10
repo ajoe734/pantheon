@@ -546,6 +546,25 @@ class BranchCiRunnerBudgetAndRequiredChecksTests(unittest.TestCase):
         self.assertIn("::group::tooling-smoke/pytest", run_script)
 
 
+class TestWallClockGuardWiringTests(unittest.TestCase):
+    """The wall-clock check runs inside the existing Test inventory guard job, after the inventory check."""
+
+    def test_wall_clock_check_is_a_step_of_the_inventory_guard_job_after_the_inventory_check(self) -> None:
+        workflow = _load_workflow()
+        job = workflow["jobs"]["test-inventory-guard"]
+        self.assertEqual(job["name"], "Test inventory guard")
+        run_script = "\n".join(step.get("run", "") for step in job["steps"])
+        inventory = run_script.index("python3 scripts/ci_test_inventory.py check")
+        wall_clock = run_script.index("python3 scripts/check_test_wall_clock.py check")
+        self.assertLess(inventory, wall_clock)
+        self.assertIn("scripts/test_check_test_wall_clock.py", run_script)
+        # No second job for it: the check name set is unchanged.
+        self.assertEqual(
+            [name for name, j in workflow["jobs"].items() if "check_test_wall_clock" in json.dumps(j)],
+            ["test-inventory-guard"],
+        )
+
+
 class CiTestInventoryBatchingParityTests(unittest.TestCase):
     """Prove ci_test_inventory batching keeps selection, failure/timeout, and isolation parity."""
 

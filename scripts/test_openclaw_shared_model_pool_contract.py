@@ -46,7 +46,10 @@ def test_chain_is_written_as_primary_and_fallbacks_with_native_runtime(tmp_path)
     assert any("restart" in a for a in calls[set_idx:])
 
 
-ROUTE_KEYS = {"TEST_OPENCLAW_API_ROUTE_KEY_1": "1", "TEST_OPENCLAW_API_ROUTE_KEY_2": "1"}
+ROUTE_KEYS = {
+    "TEST_OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1": "1", "TEST_OPENCLAW_ANTHROPIC_API_ROUTE_KEY_2": "1",
+    "TEST_OPENCLAW_API_ROUTE_KEY_1": "1", "TEST_OPENCLAW_API_ROUTE_KEY_2": "1",
+}
 
 
 def test_unset_variable_keeps_the_shipped_default_chain(tmp_path) -> None:
@@ -67,28 +70,40 @@ def test_default_chain_orders_api_route_after_anthropic_and_before_subscription(
     from services.persona.runtime_profile import default_chain
 
     chain = default_chain()
-    assert chain[0].startswith("anthropic/")
-    assert chain[1:3] == ["openai-api/gpt-6.2-sol", "openai-api-2/gpt-6.2-sol"]
-    assert chain[3:] == ["openai/gpt-5.6-sol", "openai/gpt-5.5"]
+    assert chain == [
+        "anthropic-api/claude-opus-5-5", "anthropic-api-2/claude-opus-5-5",
+        "openai-api/gpt-6.2-sol", "openai-api-2/gpt-6.2-sol", "openai/gpt-5.6-sol",
+    ]
 
 
 def test_api_route_registers_one_provider_per_key_with_env_secretref(tmp_path) -> None:
     result, calls = _run_model_pool_script(
         tmp_path, token_present=False, config={"models": {}, "providers": {}},
         extra_env={"OPENCLAW_MODEL_CHAIN": "", **ROUTE_KEYS,
+                   "OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1": "sk-ant-sentinel-1",
                    "OPENCLAW_API_ROUTE_KEY_1": "sk-proj-sentinel-1", "OPENCLAW_API_ROUTE_KEY_2": "sk-proj-sentinel-2"},
     )
     assert result.returncode == 0, result.stderr
     providers = result.final_config["providers"]
-    assert set(providers) == {"openai-api", "openai-api-2"}  # never the built-in "openai"
+    assert set(providers) == {"anthropic-api", "anthropic-api-2", "openai-api", "openai-api-2"}  # never built-in "openai"
+    for pid, env_name in (("anthropic-api", "OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1"),
+                          ("anthropic-api-2", "OPENCLAW_ANTHROPIC_API_ROUTE_KEY_2")):
+        assert providers[pid] == {
+            "baseUrl": "https://api.anthropic.com", "api": "anthropic-messages",
+            "apiKey": {"source": "env", "provider": "default", "id": env_name},
+            "models": [{"id": "claude-opus-5-5", "name": "claude-opus-5-5",
+                        "input": ["text", "image"], "reasoning": False,
+                        "contextWindow": 1000000, "maxTokens": 64000}],
+        }
     for pid, env_name in (("openai-api", "OPENCLAW_API_ROUTE_KEY_1"), ("openai-api-2", "OPENCLAW_API_ROUTE_KEY_2")):
         assert providers[pid] == {
             "baseUrl": "https://api.openai.com/v1", "api": "openai-responses",
             "apiKey": {"source": "env", "provider": "default", "id": env_name},
-            "models": [{"id": "gpt-6.2-sol", "name": "gpt-6.2-sol"}],
+            "models": [{"id": "gpt-6.2-sol", "name": "gpt-6.2-sol",
+                        "input": ["text", "image"], "reasoning": True}],
         }
     blob = json.dumps(calls) + result.stdout + result.stderr
-    assert "sk-proj-sentinel" not in blob
+    assert "sk-proj-sentinel" not in blob and "sk-ant-sentinel" not in blob
 
 
 def test_second_route_is_registered_and_null_apikey_entry_gets_secretref(tmp_path) -> None:
@@ -99,7 +114,7 @@ def test_second_route_is_registered_and_null_apikey_entry_gets_secretref(tmp_pat
     )
     assert result.returncode == 0, result.stderr
     providers = result.final_config["providers"]
-    assert set(providers) == {"openai-api", "openai-api-2"}
+    assert set(providers) == {"anthropic-api", "anthropic-api-2", "openai-api", "openai-api-2"}
     assert providers["openai-api-2"]["apiKey"] == {
         "source": "env", "provider": "default", "id": "OPENCLAW_API_ROUTE_KEY_2"}
 
@@ -111,18 +126,19 @@ def test_missing_or_empty_api_key_drops_its_route_and_gateway_still_configures(t
     stale = {"openai-api-2": {"apiKey": {"source": "env", "provider": "default", "id": "OPENCLAW_API_ROUTE_KEY_2"}}}
     result, _ = _run_model_pool_script(
         tmp_path, token_present=False, config={"models": {}, "providers": stale},
-        extra_env={"OPENCLAW_MODEL_CHAIN": "", "TEST_OPENCLAW_API_ROUTE_KEY_1": "1"},
+        extra_env={"OPENCLAW_MODEL_CHAIN": "", "TEST_OPENCLAW_API_ROUTE_KEY_1": "1",
+                   "TEST_OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1": "1"},
     )
     assert result.returncode == 0, result.stderr
-    chain = [r for r in default_chain() if not r.startswith("openai-api-2/")]
+    chain = [r for r in default_chain() if not r.startswith(("openai-api-2/", "anthropic-api-2/"))]
     assert result.final_config["model"] == {"primary": chain[0], "fallbacks": chain[1:]}
-    assert set(result.final_config["providers"]) == {"openai-api"}
+    assert set(result.final_config["providers"]) == {"anthropic-api", "openai-api"}
     result, _ = _run_model_pool_script(
         tmp_path / "none" if (tmp_path / "none").mkdir() is None else tmp_path,
         token_present=False, config={"models": {}, "providers": {}}, extra_env={"OPENCLAW_MODEL_CHAIN": ""},
     )
     assert result.returncode == 0, result.stderr
-    chain = [r for r in default_chain() if not r.startswith("openai-api")]
+    chain = [r for r in default_chain() if not r.startswith(("openai-api", "anthropic-api"))]
     assert result.final_config["model"] == {"primary": chain[0], "fallbacks": chain[1:]}
     assert result.final_config["providers"] == {}
 
@@ -144,7 +160,9 @@ def test_api_keys_use_non_ambient_names_never_openai_api_key() -> None:
     gateway = compose.split("openclaw-gateway:\n", 1)[1].split("\n  openclaw-gateway-adapter:", 1)[0]
     for ambient in (*AMBIENT_OPENAI_KEY_ENV_NAMES, "OPENAI_ACCESS_TOKEN"):
         assert not re.search(rf"^\s+{ambient}:", gateway, re.M), ambient
-    for route, host in zip(API_ROUTES, ("PANTHEON_OPENCLAW_OPENAI_API_KEY", "PANTHEON_OPENCLAW_OPENAI_API_KEY_2")):
+    hosts = ("PANTHEON_OPENCLAW_ANTHROPIC_API_KEY", "PANTHEON_OPENCLAW_ANTHROPIC_API_KEY_2",
+             "PANTHEON_OPENCLAW_OPENAI_API_KEY", "PANTHEON_OPENCLAW_OPENAI_API_KEY_2")
+    for route, host in zip(API_ROUTES, hosts):
         assert f"{route['env']}: ${{{host}:-}}" in gateway  # empty default: gateway starts without it
         assert not route["env"].startswith(("OPENAI_", "CODEX_"))
     for path in ("scripts/deploy_nonprod_vm.sh", ".github/workflows/nonprod-deploy.yml", "scripts/openclaw-configure-shared-model-pool.sh"):
@@ -536,27 +554,13 @@ STOCK_AGENTS_MD = (
 )
 
 
-def test_skip_bootstrap_readback_and_isolated_bootstrap_parity(tmp_path) -> None:
-    import hashlib
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import openclaw_isolated_model_bootstrap as isolated_bootstrap
-
+def test_skip_bootstrap_readback(tmp_path) -> None:
     result, calls = _run_model_pool_script(tmp_path, token_present=False, extra_env=CHAIN_ENV)
     assert result.returncode == 0, result.stderr
     assert result.final_config["skipBootstrap"] is True
     assert any(args[-4:] == ["dist/index.js", "config", "get", "agents.defaults.skipBootstrap"] or
                args[-5:] == ["dist/index.js", "config", "get", "agents.defaults.skipBootstrap", "--json"]
                for args in calls)
-
-    iso_batch = isolated_bootstrap.render_batch({
-        isolated_bootstrap.API_KEY_SOURCE_ENV: "k",
-        isolated_bootstrap.WORKSPACE_SOURCE_ENV: "w",
-        isolated_bootstrap.OPENAI_OAUTH_TOKEN_SOURCE_ENV: "oauth-tok",
-        "OPENCLAW_MODEL_CHAIN": ",".join(CHAIN),
-    })
-    iso_values = {str(item["path"]): item["value"] for item in iso_batch}
-    assert iso_values["agents.defaults.skipBootstrap"] is True
-    assert hashlib.sha256(STOCK_BOOTSTRAP_MD.encode()).hexdigest() != ""
 
 
 def test_retires_stock_first_run_files_installs_service_agents_and_is_idempotent(tmp_path) -> None:
@@ -660,3 +664,34 @@ def test_retires_stock_first_run_files_installs_service_agents_and_is_idempotent
         json.loads(line) for line in receipts_file.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
     assert receipts_after == receipts
+
+
+def test_configure_cli_never_runs_in_the_serving_gateway_cgroup() -> None:
+    text = (REPO_ROOT / "scripts/openclaw-configure-shared-model-pool.sh").read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    # No compose exec into the serving gateway may start node / the openclaw CLI.
+    for match in re.finditer(r"compose exec[^\n]*", code):
+        assert "node" not in match.group(0).split(), match.group(0)
+        assert "dist/index.js" not in match.group(0), match.group(0)
+    assert not re.search(r"compose exec -T -u node openclaw-gateway", code)
+    # The CLI goes through one one-off container of the same service.
+    run = re.search(r"compose run [^\n]*openclaw-gateway[^\n]*", code)
+    assert run, "one-off compose run missing"
+    assert "--rm" in run.group(0) and "--no-deps" in run.group(0)
+    assert "docker rm -f" in code  # removed on failure too
+
+
+def test_anthropic_route_workspace_header_is_per_route_literal_only_when_set() -> None:
+    sys.path.insert(0, str(REPO_ROOT))
+    from services.persona.runtime_profile import api_route_provider_value
+
+    ids = ["claude-opus-5-5"]
+    one = api_route_provider_value("OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1", ids, "anthropic-api",
+                                   {"ANTHROPIC_WORKSPACE_ID": "wrkspc_1"})
+    two = api_route_provider_value("OPENCLAW_ANTHROPIC_API_ROUTE_KEY_2", ids, "anthropic-api-2",
+                                   {"ANTHROPIC_WORKSPACE_ID": "wrkspc_1"})
+    assert one["headers"] == {"anthropic-workspace-id": "wrkspc_1"}
+    assert "headers" not in two  # Account 1's workspace never leaks to Account 2
+    blank = api_route_provider_value("OPENCLAW_ANTHROPIC_API_ROUTE_KEY_1", ids, "anthropic-api",
+                                     {"ANTHROPIC_WORKSPACE_ID": "  "})
+    assert "headers" not in blank

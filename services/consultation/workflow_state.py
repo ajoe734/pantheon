@@ -425,6 +425,54 @@ class WorkflowStateStore:
         )
         return status
 
+    def park_waiting(
+        self,
+        claim: WorkflowClaim,
+        *,
+        available_at: float,
+        phase: str = "waiting_for_evidence",
+    ) -> None:
+        """Release the worker lease for an explicit in-round wait without burning fault retries."""
+        next_at = max(self._now(), float(available_at))
+        self._update_claim(
+            claim,
+            """
+            UPDATE consultation_work_items
+               SET status = 'pending',
+                   phase = ?,
+                   available_at = ?,
+                   lease_owner = NULL,
+                   lease_token = NULL,
+                   lease_expires_at = NULL,
+                   last_error = NULL,
+                   updated_at = ?
+             WHERE tenant_id = ?
+               AND request_id = ?
+               AND lease_token = ?
+               AND status = 'leased'
+               AND lease_expires_at > ?
+            """,
+            (phase, next_at),
+        )
+
+    def wake_waiting(self, *, tenant_id: str, request_id: str) -> bool:
+        """Make a parked waiting_for_evidence work item immediately claimable when evidence arrives."""
+        now = self._now()
+        with self._connect() as connection:
+            changed = connection.execute(
+                """
+                UPDATE consultation_work_items
+                   SET available_at = ?,
+                       updated_at = ?
+                 WHERE tenant_id = ?
+                   AND request_id = ?
+                   AND status = 'pending'
+                   AND phase = 'waiting_for_evidence'
+                """,
+                (now, now, tenant_id, request_id),
+            ).rowcount
+        return changed == 1
+
     def complete(
         self,
         claim: WorkflowClaim,

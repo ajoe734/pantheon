@@ -802,3 +802,760 @@ def test_reconcile_outcome_and_volume_basis_are_the_same_from_daily_bars(tmp_pat
     # the named provenance difference: the official ref is the manifest and row hash instead of file and line
     assert old.source_refs["official"]["path"] != new.source_refs["official"]["path"]
     assert new.source_refs["official"]["reader"] == "daily_bars"
+
+
+# ---------------------------------------------------------------------------
+# INTRADAY-EXISTING-OWNER-WRITER-20261204: end-to-end scheduled HTTP intake
+# ---------------------------------------------------------------------------
+
+
+def _kbar_raw_rows(symbol: str = "2330", day: str = DAY, *, close: float = 104.0, vol: int = 100, extra_minutes: tuple[str, ...] = ()):
+    start = datetime.fromisoformat(f"{day}T09:00:00")
+    rows = [
+        {
+            "date": day,
+            "minute": (start + timedelta(minutes=i)).strftime("%H:%M:%S"),
+            "stock_id": symbol,
+            "open": 100.0,
+            "high": 110.0 if i == 5 else 105.0,
+            "low": 95.0 if i == 7 else 99.0,
+            "close": close if i == 270 else 100.5,
+            "volume": vol,
+        }
+        for i in range(271)
+    ]
+    for minute in extra_minutes:
+        rows.append({**rows[-1], "minute": minute})
+    return rows
+
+
+def _write_official_daily_partition(market_root: Path, rows: list[dict[str, object]], day: str = DAY) -> None:
+    part = market_root / "normalized" / "tw_price_daily" / f"date={day}"
+    part.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps({"source_id": f"twse:{day}:{row['symbol']}", "metadata": {"body": json.dumps(row)}})
+        for row in rows
+    ]
+    (part / "official-run.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _setup_scheduled_intraday_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    disk_free_bytes: int = 150 * 1024**3,
+    token: str | None = "offline-test-token",
+    fetch_overrides: dict[str, object] | None = None,
+    set_intraday_root: bool = True,
+):
+    import shutil
+    from fastapi.testclient import TestClient
+    from services.source_ingestion.connectors import finmind_taiwan as fm
+    from services.source_ingestion.connectors.base import SourceRecord
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanKBarAdapter, KBarHourlyBudget
+    from services.source_ingestion.main import create_app
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    data_dir = tmp_path / "data"
+    market_root = tmp_path / "market"
+    intraday_root = tmp_path / "intraday"
+    monkeypatch.setenv("SOURCE_INGEST_STARTUP_STAGE_LOG", "0")
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(market_root))
+    if set_intraday_root:
+        monkeypatch.setenv("INTRADAY_STORE_ROOT", str(intraday_root))
+    else:
+        monkeypatch.delenv("INTRADAY_STORE_ROOT", raising=False)
+    if token is None:
+        monkeypatch.delenv("FINMIND_API_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("FINMIND_API_TOKEN", token)
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _p: SimpleNamespace(total=200 * 1024**3, used=max(0, 200 * 1024**3 - disk_free_bytes), free=disk_free_bytes),
+    )
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+    monkeypatch.setattr(fm, "_SHARED_KBAR_BUDGET", budget)
+
+    rt = SourceIngestionRuntime(data_dir=data_dir)
+    app = create_app(rt)
+    client = TestClient(app)
+
+    # Seed daily latest close for 2330 to assert byte-for-byte isolation across every minute run
+    daily_rec = SourceRecord(
+        source_id=f"daily-{DAY}-2330",
+        connector_id="tw-twse-tpex-official-market",
+        source_type="market",
+        title="2330 daily",
+        content_ref=f"ref://daily/{DAY}/2330",
+        metadata={"dataset": "tw_price_daily", "symbol": "2330", "close": 104.0, "event_time": f"{DAY}T06:30:00Z", "market": "TW"},
+    )
+    rt.latest_market_snapshot_store.append_normalized_records(
+        [daily_rec], ingest_run_id="run-daily-seed", observed_at=f"{DAY}T06:30:00Z"
+    )
+
+    adapter = FinMindTaiwanKBarAdapter()
+    raw_fetch = dict(adapter.fetch_config())
+    fetch_cfg = {k: raw_fetch[k] for k in ("mode", "adapter", "max_records", "adapter_config", "request") if k in raw_fetch}
+    if fetch_overrides:
+        fetch_cfg.update(fetch_overrides)
+    rt.connector_store.upsert_config(adapter.connector(), fetch_cfg)
+    return rt, client, intraday_root, market_root, budget
+
+
+def test_scheduled_active_universe_post_close_connects_k1_k2_k3_and_projection_idempotently(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+    from services.source_ingestion.intraday_reconcile import read_record
+
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path, monkeypatch)
+    _write_official_daily_partition(
+        market_root,
+        [
+            {
+                "symbol": "2330", "symbol_canonical": "2330.TWSE", "date": DAY, "market": "TWSE",
+                "open": 100.0, "high": 110.0, "low": 95.0, "close": 104.0,
+                "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
+            }
+        ],
+    )
+    daily_before = client.get("/api/source-ingest/snapshots/latest?symbol=2330").content
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 404
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch_kbar(self, symbol: str, day: str):
+        calls.append((symbol, day))
+        return (
+            {"status": 200, "data": _kbar_raw_rows(symbol, day)},
+            {"fetched_at": f"{day}T08:00:00Z", "request_url": "https://api.finmindtrade.com/x?token=SECRET"},
+        )
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar)
+
+    sched = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330.TWSE", "tier": "core_universe"}], "enqueue": True},
+    )
+    assert sched.status_code == 200 and sched.json()["summary"]["enqueued_count"] == 1
+
+    run1 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run1.status_code == 200, run1.text
+    body1 = run1.json()
+    assert len(body1["ran"]) == 1 and body1["failed"] == []
+    assert calls == [("2330", DAY)]
+
+    istore = IntradayStore(intraday_root)
+    assert istore.symbol_day_status("2330", DAY) == "accepted"
+    raw_bytes_before = istore.raw_path("2330", DAY).read_bytes()
+    shard_bytes_before = istore.shard_path("2330", DAY).read_bytes()
+    manifest_bytes_before = istore.manifest_path(DAY).read_bytes()
+    assert b"SECRET" not in raw_bytes_before
+
+    rec1 = read_record(istore, "2330", DAY)
+    assert rec1 is not None and rec1["outcome"] == "pass" and rec1["config_hash"] == CFG.config_hash
+    assert rec1["bar_availability_ts"] >= rec1["reconciled_at"]
+    assert rec1["bar_availability_ts"] > f"{DAY}T05:31:00Z"  # never backdated to 13:31 bar_end
+    reconciled_rows = read_reconciled_rows(istore, "2330", DAY)
+    assert len(reconciled_rows) == 271 and all(r["session_date"] == DAY for r in reconciled_rows)
+
+    snap_1m = client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m")
+    assert snap_1m.status_code == 200, snap_1m.text
+    snap_body = snap_1m.json()
+    assert snap_body["dataset"] == "tw_price_1m"
+    assert snap_body["closes"][-1] == 104.0
+    assert snap_body["event_time"] == f"{DAY}T05:31:00Z"
+    assert (
+        datetime.fromisoformat(snap_body["observed_at"].replace("Z", "+00:00"))
+        == datetime.fromisoformat(rec1["bar_availability_ts"].replace("Z", "+00:00")).replace(microsecond=0)
+    )
+    assert snap_body["lineage"]["connector_ids"] == ["tw-finmind-kbar-1m"]
+
+    # Daily close snapshot untouched; no second raw/normalized store under market_data_store
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330").content == daily_before
+    assert list(market_root.rglob("*tw_price_1m*")) == []
+    assert list(market_root.rglob("*kbar*")) == []
+
+    # Idempotent rerun: 0 provider calls, immutable raw/shard/manifest, preserved reconciled_at
+    sched2 = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330.TWSE", "tier": "core_universe"}], "enqueue": True},
+    )
+    assert sched2.status_code == 200 and sched2.json()["summary"]["enqueued_count"] == 1
+    run2 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run2.status_code == 200 and len(run2.json()["ran"]) == 1 and run2.json()["failed"] == []
+    assert calls == [("2330", DAY)]  # zero new provider requests
+    assert istore.raw_path("2330", DAY).read_bytes() == raw_bytes_before
+    assert istore.shard_path("2330", DAY).read_bytes() == shard_bytes_before
+    assert istore.manifest_path(DAY).read_bytes() == manifest_bytes_before
+    assert read_record(istore, "2330", DAY)["reconciled_at"] == rec1["reconciled_at"]
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330").content == daily_before
+
+
+def test_scheduled_intraday_unavailable_official_stays_pending_then_reconciles_on_arrival(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path, monkeypatch)
+    daily_before = client.get("/api/source-ingest/snapshots/latest?symbol=2330").content
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch_kbar(self, symbol: str, day: str):
+        calls.append((symbol, day))
+        return {"status": 200, "data": _kbar_raw_rows(symbol, day)}, {"fetched_at": f"{day}T08:00:00Z"}
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar)
+
+    # Pass 1: official daily snapshot directory absent -> pending_official, NOT quarantined, NOT projected
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    run1 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run1.status_code == 200 and len(run1.json()["ran"]) == 1 and run1.json()["failed"] == []
+    istore = IntradayStore(intraday_root)
+    assert istore.symbol_day_status("2330", DAY) == "accepted"
+    assert not istore.quarantine_path("2330", DAY).exists()
+    assert read_reconciled_rows(istore, "2330", DAY) == []
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 404
+    outcome1 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome1["status"] == "pending_official"
+    assert outcome1["official_daily_status"] == "unavailable"
+    assert outcome1["reconciliation"]["outcome_counts"] == {"pending_official": 1}
+    assert outcome1["projection"]["projected_symbol_days"] == 0
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value is None
+
+    # Pass 2: official daily exists but available_time is in the future -> still pending_official (PIT)
+    _write_official_daily_partition(
+        market_root,
+        [
+            {
+                "symbol": "2330", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "close": 104.0, "volume": 271 * 100 * 1000, "available_time": "2099-01-01T06:30:00Z",
+            }
+        ],
+    )
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    run2 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run2.status_code == 200 and len(run2.json()["ran"]) == 1
+    assert calls == [("2330", DAY)]  # idempotent: 0 extra provider calls
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 404
+    assert rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]["status"] == "pending_official"
+
+    # Pass 3: official daily becomes available -> 0 provider calls, reconciles to pass, projects 1m snapshot
+    _write_official_daily_partition(
+        market_root,
+        [
+            {
+                "symbol": "2330", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
+            }
+        ],
+    )
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    run3 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run3.status_code == 200 and len(run3.json()["ran"]) == 1
+    assert calls == [("2330", DAY)]  # still 0 extra provider calls
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 200
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330").content == daily_before
+
+
+def test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_retry(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path, monkeypatch)
+    _write_official_daily_partition(
+        market_root,
+        [
+            {
+                "symbol": "2317", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
+            },
+            {
+                "symbol": "2330", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "close": 150.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
+            },
+            {
+                "symbol": "2454", "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
+            },
+        ],
+    )
+    daily_before = client.get("/api/source-ingest/snapshots/latest?symbol=2330").content
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch_kbar(self, symbol: str, day: str):
+        calls.append((symbol, day))
+        extra = ("13:33:00",) if symbol == "2454" else ()
+        return {"status": 200, "data": _kbar_raw_rows(symbol, day, extra_minutes=extra)}, {"fetched_at": f"{day}T08:00:00Z"}
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar)
+
+    members = [
+        {"symbol": "2317", "tier": "core_universe"},
+        {"symbol": "2330", "tier": "core_universe"},
+        {"symbol": "2454", "tier": "candidate_universe"},
+    ]
+    client.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": members, "enqueue": True})
+    run1 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run1.status_code == 200 and len(run1.json()["ran"]) == 1 and run1.json()["failed"] == []
+    assert calls == [("2317", DAY), ("2330", DAY), ("2454", DAY)]
+
+    istore = IntradayStore(intraday_root)
+    assert istore.symbol_day_status("2317", DAY) == "accepted"
+    assert istore.symbol_day_status("2330", DAY) == "quarantined"
+    assert istore.symbol_day_status("2454", DAY) == "quarantined"
+    assert istore.quarantine_path("2330", DAY).exists()
+    assert istore.quarantine_path("2454", DAY).exists()
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2317&frequency=1m").status_code == 200
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 404
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2454&frequency=1m").status_code == 404
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330").content == daily_before
+
+    # Retry preserves both quarantines with 0 provider calls
+    q2330_before = istore.quarantine_path("2330", DAY).read_bytes()
+    q2454_before = istore.quarantine_path("2454", DAY).read_bytes()
+    client.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": members, "enqueue": True})
+    run2 = client.post("/api/source-ingest/run-scheduled", json={})
+    assert run2.status_code == 200 and len(run2.json()["ran"]) == 1
+    assert calls == [("2317", DAY), ("2330", DAY), ("2454", DAY)]
+    assert istore.quarantine_path("2330", DAY).read_bytes() == q2330_before
+    assert istore.quarantine_path("2454", DAY).read_bytes() == q2454_before
+    outcome2 = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]
+    assert outcome2["reconciliation"]["outcome_counts"] == {"already_quarantined": 2, "pass": 1}
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 404
+
+
+def test_scheduled_intraday_typed_failures_for_credential_quota_disk_root_and_cap(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher, FinMindQuotaError
+
+    # 1. Missing FINMIND_API_TOKEN -> typed credential_unavailable, 0 calls, 0 requests, 0 budget, 0 manifests
+    rt1, c1, root1, _m1, b1 = _setup_scheduled_intraday_app(tmp_path / "c1", monkeypatch, token=None)
+    calls1: list[tuple[str, str]] = []
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", lambda self, s, d: calls1.append((s, d)))
+    c1.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True})
+    r1 = c1.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert calls1 == [] and len(r1["failed"]) == 1
+    tf1 = r1["failed"][0]["receipt"]["typed_failure"]
+    assert tf1["category"] == "credential" and tf1["code"] == "credential_unavailable" and tf1["retryable"] is False
+    assert b1.snapshot()["used_this_hour"] == 0
+    fs1 = rt1.connector_store.get_fetch_state("tw-finmind-kbar-1m")
+    assert fs1["attempts"] == 1 and fs1["failed_attempts"] == 1 and fs1["successful_attempts"] == 0
+    assert fs1["intraday_outcome"]["request_sent"] is False
+    assert fs1["intraday_outcome"]["backfill"]["status"] == "credential_error"
+    assert fs1["intraday_outcome"]["backfill"]["requests"] == 0
+    assert fs1["intraday_outcome"]["budget"]["used_this_hour"] == 0
+    assert not (root1 / "normalized").exists()
+
+    # 2. HTTP 402 quota -> typed provider_quota_or_rate_limit, same-hour retry makes 0 network calls
+    rt2, c2, root2, _m2, budget2 = _setup_scheduled_intraday_app(tmp_path / "c2", monkeypatch)
+    calls2: list[tuple[str, str]] = []
+
+    def boom_402(self, s, d):
+        calls2.append((s, d))
+        raise FinMindQuotaError("HTTP 402 quota")
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", boom_402)
+    c2.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True})
+    r2 = c2.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert len(calls2) == 1 and len(r2["failed"]) == 1
+    tf2 = r2["failed"][0]["receipt"]["typed_failure"]
+    assert tf2["code"] == "provider_quota_or_rate_limit" and tf2["error_type"] == "FinMindQuotaError"
+    assert budget2.snapshot()["blocked_by_402"] is True
+    # Another scheduled attempt in the same hour makes zero calls
+    c2.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True})
+    c2.post("/api/source-ingest/run-scheduled", json={})
+    assert len(calls2) == 1
+
+    # 3. Low disk (< 20 GB floor) -> DiskBudgetExhausted, 0 calls, 0 writes
+    rt3, c3, root3, _m3, _b3 = _setup_scheduled_intraday_app(tmp_path / "c3", monkeypatch, disk_free_bytes=1 * 1024**3)
+    calls3: list[tuple[str, str]] = []
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", lambda self, s, d: calls3.append((s, d)))
+    c3.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True})
+    r3 = c3.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert calls3 == [] and len(r3["failed"]) == 1
+    assert r3["failed"][0]["receipt"]["typed_failure"]["error_type"] == "DiskBudgetExhausted"
+    assert "disk_budget_exhausted" in r3["failed"][0]["error"]
+    assert not (root3 / "normalized").exists()
+
+    # 4. Missing INTRADAY_STORE_ROOT -> IntradayStoreError, 0 calls
+    rt4, c4, _root4, _m4, _b4 = _setup_scheduled_intraday_app(tmp_path / "c4", monkeypatch, set_intraday_root=False)
+    calls4: list[tuple[str, str]] = []
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", lambda self, s, d: calls4.append((s, d)))
+    c4.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True})
+    r4 = c4.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert calls4 == [] and len(r4["failed"]) == 1
+    assert r4["failed"][0]["receipt"]["typed_failure"]["error_type"] == "IntradayStoreError"
+
+    # 5. Configured fetch.max_records=100 (< 271) -> fails closed without truncation, writes, or inner retry
+    rt5, c5, root5, _m5, _b5 = _setup_scheduled_intraday_app(
+        tmp_path / "c5", monkeypatch, fetch_overrides={"max_records": 100}
+    )
+    calls5: list[tuple[str, str]] = []
+
+    def cap_fetch(self, s, d):
+        calls5.append((s, d))
+        return {"status": 200, "data": _kbar_raw_rows(s, d)}, {"fetched_at": f"{d}T08:00:00Z"}
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", cap_fetch)
+    c5.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True})
+    r5 = c5.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert len(calls5) == 1 and len(r5["failed"]) == 1
+    fs5 = rt5.connector_store.get_fetch_state("tw-finmind-kbar-1m")
+    assert fs5["attempts"] == 1 and fs5["intraday_outcome"]["backfill"]["requests"] == 1
+    assert r5["failed"][0]["receipt"]["typed_failure"]["category"] == "validation"
+    assert IntradayStore(root5).read_manifest(DAY) is None
+
+
+def test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_other_connectors(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError, FinMindLiveFetcher
+
+    # 1. Single 2330 provider FinMindFetchError (e.g. HTTP 502) -> exactly 1 provider call, 1 fetch attempt, 1 DLQ attempt
+    rt1, c1, root1, _m1, budget1 = _setup_scheduled_intraday_app(tmp_path / "err502", monkeypatch)
+    calls1: list[tuple[str, str]] = []
+
+    def fail_502(self, symbol: str, day: str):
+        calls1.append((symbol, day))
+        raise FinMindFetchError("HTTP 502 bad gateway")
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fail_502)
+    s1 = c1.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    ).json()
+    assert s1["summary"]["enqueued_count"] == 1 and s1["enqueued"][0]["max_attempts"] == 1
+    r1 = c1.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert r1["ran"] == [] and len(r1["failed"]) == 1
+    assert calls1 == [("2330", DAY)]
+    assert budget1.snapshot()["used_this_hour"] == 1
+    fs1 = rt1.connector_store.get_fetch_state("tw-finmind-kbar-1m")
+    assert fs1["attempts"] == 1 and fs1["failed_attempts"] == 1 and fs1["successful_attempts"] == 0
+    assert fs1["intraday_outcome"]["status"] == "failed"
+    assert fs1["intraday_outcome"]["backfill"]["requests"] == 1
+    assert fs1["intraday_outcome"]["backfill"]["fetch_error_count"] == 1
+    assert r1["failed"][0]["frontier"]["status"] == "failed"
+    assert r1["failed"][0]["frontier"]["attempts"] == 1
+    assert r1["failed"][0]["frontier"]["max_attempts"] == 1
+    dlq1 = rt1.dead_letter_queue.entries()
+    assert len(dlq1) == 1 and dlq1[0].event.payload["attempts"] == 1
+    assert IntradayStore(root1).read_manifest(DAY) is None
+
+    # 2. 2317 + 2330 with fetch.request.max_requests=1 -> exactly 1 provider call, ran=0/failed=1, truthful usage
+    rt2, c2, root2, m2, budget2 = _setup_scheduled_intraday_app(
+        tmp_path / "maxreq", monkeypatch, fetch_overrides={"request": {"max_requests": 1}}
+    )
+    _write_official_daily_partition(
+        m2,
+        [
+            {
+                "symbol": sym, "date": DAY, "open": 100.0, "high": 110.0, "low": 95.0,
+                "close": 104.0, "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
+            }
+            for sym in ("2317", "2330")
+        ],
+    )
+    calls2: list[tuple[str, str]] = []
+
+    def ok_fetch(self, symbol: str, day: str):
+        calls2.append((symbol, day))
+        return {"status": 200, "data": _kbar_raw_rows(symbol, day)}, {"fetched_at": f"{day}T08:00:00Z"}
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", ok_fetch)
+    members = [{"symbol": "2317", "tier": "core_universe"}, {"symbol": "2330", "tier": "core_universe"}]
+    c2.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": members, "enqueue": True})
+    r2 = c2.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert r2["ran"] == [] and len(r2["failed"]) == 1
+    assert calls2 == [("2317", DAY)]
+    assert budget2.snapshot()["used_this_hour"] == 1
+    fs2 = rt2.connector_store.get_fetch_state("tw-finmind-kbar-1m")
+    assert fs2["attempts"] == 1 and fs2["failed_attempts"] == 1 and fs2["successful_attempts"] == 0
+    assert fs2["intraday_outcome"]["status"] == "failed"
+    assert fs2["intraday_outcome"]["error_type"] == "SourceEvidenceError"
+    assert fs2["intraday_outcome"]["backfill"]["status"] == "max_requests_reached"
+    assert fs2["intraday_outcome"]["backfill"]["requests"] == 1
+    assert fs2["intraday_outcome"]["backfill"]["written"] == 1
+    istore2 = IntradayStore(root2)
+    assert istore2.symbol_day_status("2317", DAY) == "accepted"
+    assert istore2.symbol_day_status("2330", DAY) is None
+    assert rt2.dead_letter_queue.entries()[0].event.payload["attempts"] == 1
+
+    # Subsequent explicit scheduled run resumes cleanly for the remaining symbol and reconciles both
+    c2.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": members, "enqueue": True})
+    r2_next = c2.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert len(r2_next["ran"]) == 1 and r2_next["failed"] == []
+    assert calls2 == [("2317", DAY), ("2330", DAY)]
+    assert c2.get("/api/source-ingest/snapshots/latest?symbol=2317&frequency=1m").status_code == 200
+    assert c2.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 200
+
+    # 3. Unrelated connector in the SAME runtime keeps its inner max_attempts=2 retry behavior
+    other_conn = SourceConnector(
+        connector_id="other-retry-connector",
+        source_type="market",
+        provider="OfflineTest",
+        license_scope="public",
+    )
+    rt2.connector_store.upsert_config(
+        other_conn,
+        {
+            "mode": "static_records",
+            "fail_until_attempt": 1,
+            "failure_reason": "transient attempt 1 error",
+            "records": [
+                {
+                    "source_id": "other-rec-1",
+                    "title": "Retryable record",
+                    "content_ref": "https://example.com/retry-1",
+                    "metadata": {"body": "ok"},
+                }
+            ],
+        },
+    )
+    rt2.schedule_config_store.upsert_schedule("other-retry-connector", interval_seconds=60, enabled=True)
+    r_other = c2.post(
+        "/api/source-ingest/run-scheduled",
+        json={"exclusive_connector_ids": ["other-retry-connector"]},
+    ).json()
+    assert len(r_other["ran"]) == 1 and r_other["failed"] == []
+    other_fs = rt2.connector_store.get_fetch_state("other-retry-connector")
+    assert other_fs["attempts"] == 2 and other_fs["failed_attempts"] == 1 and other_fs["successful_attempts"] == 1
+
+
+def test_scheduled_intraday_prepublication_and_early_empty_preserve_later_run_eligibility(tmp_path, monkeypatch):
+    from zoneinfo import ZoneInfo
+    from services.source_ingestion import intraday_backfill as ib
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+    from services.source_ingestion.intraday_reconcile import read_record
+
+    taipei = ZoneInfo("Asia/Taipei")
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path, monkeypatch)
+    _write_official_daily_partition(
+        market_root,
+        [
+            {
+                "symbol": "2330", "symbol_canonical": "2330.TWSE", "date": DAY, "market": "TWSE",
+                "open": 100.0, "high": 110.0, "low": 95.0, "close": 104.0,
+                "volume": 271 * 100 * 1000, "available_time": f"{DAY}T06:30:00Z",
+            }
+        ],
+    )
+    daily_before = client.get("/api/source-ingest/snapshots/latest?symbol=2330").content
+
+    state = {"now": datetime(2026, 11, 10, 10, 0, tzinfo=taipei), "rows": []}
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(ib, "_utc_now", lambda: state["now"])
+
+    def fake_fetch_kbar(self, symbol: str, day: str):
+        calls.append((symbol, day))
+        fetched = state["now"].astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        return {"status": 200, "data": list(state["rows"])}, {"fetched_at": fetched}
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar)
+
+    # 1. 10:00 Taipei (pre-publication): 0 provider calls, 0 writes, not_yet_published
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330.TWSE", "tier": "core_universe"}], "enqueue": True},
+    )
+    run_10 = client.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert len(run_10["ran"]) == 1 and run_10["failed"] == []
+    assert calls == []
+    istore = IntradayStore(intraday_root)
+    assert istore.read_manifest(DAY) is None
+    assert not istore.is_symbol_day_complete("2330", DAY)
+    assert rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]["status"] == "not_yet_published"
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value is None
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 404
+
+    # 2. 15:55 Taipei (after 15:50, delayed empty): 1 call, NOT persisted terminal provider_empty
+    state["now"] = datetime(2026, 11, 10, 15, 55, tzinfo=taipei)
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330.TWSE", "tier": "core_universe"}], "enqueue": True},
+    )
+    run_1555 = client.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert len(run_1555["ran"]) == 1 and run_1555["failed"] == []
+    assert calls == [("2330", DAY)]
+    assert istore.read_manifest(DAY) is None
+    assert not istore.is_symbol_day_complete("2330", DAY)
+    assert rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")["intraday_outcome"]["status"] == "provider_empty"
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value is None
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 404
+
+    # 3. 17:00 Taipei (271-bar fixture now published): SAME store fetches, reconciles pass, projects 1m snapshot
+    state["now"] = datetime(2026, 11, 10, 17, 0, tzinfo=taipei)
+    state["rows"] = _kbar_raw_rows("2330", DAY)
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330.TWSE", "tier": "core_universe"}], "enqueue": True},
+    )
+    run_1700 = client.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert len(run_1700["ran"]) == 1 and run_1700["failed"] == []
+    assert calls == [("2330", DAY), ("2330", DAY)]
+    assert istore.symbol_day_status("2330", DAY) == "accepted"
+    rec = read_record(istore, "2330", DAY)
+    assert rec is not None and rec["outcome"] == "pass"
+    snap_1m = client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m")
+    assert snap_1m.status_code == 200 and snap_1m.json()["closes"][-1] == 104.0
+    assert rt.store.get_watermark("tw-finmind-kbar-1m").value == DAY
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330").content == daily_before
+
+
+def test_scheduled_intraday_works_with_daily_bars_reader_and_refuses_invalid_reader(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+
+    off = _backfilled_named_day(tmp_path / "dailybars_src")
+    rt, client, intraday_root, market_root, _budget = _setup_scheduled_intraday_app(tmp_path / "svc", monkeypatch)
+    # Copy the backfilled daily_bars + volume components into this runtime's market_data_store
+    import shutil
+    shutil.copytree(off / "daily_bars", market_root / "daily_bars")
+    if (off / "normalized" / "tw_price_daily_volume_components").is_dir():
+        shutil.copytree(
+            off / "normalized" / "tw_price_daily_volume_components",
+            market_root / "normalized" / "tw_price_daily_volume_components",
+        )
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+
+    # Minute bar volume matches REGULAR (271 bars * 100 lots * 1000 = 27_100_000 shares)
+    def fake_fetch_kbar(self, symbol: str, day: str):
+        return {"status": 200, "data": _kbar_raw_rows(symbol, day, vol=100)}, {"fetched_at": f"{day}T08:00:00Z"}
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar)
+
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    run_ok = client.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert len(run_ok["ran"]) == 1 and run_ok["failed"] == []
+    assert client.get("/api/source-ingest/snapshots/latest?symbol=2330&frequency=1m").status_code == 200
+
+    # Invalid reader name must fail closed (never silently treated as pending_official)
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "bogus_reader")
+    client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
+    )
+    run_bad = client.post("/api/source-ingest/run-scheduled", json={}).json()
+    assert len(run_bad["failed"]) == 1
+    assert run_bad["failed"][0]["receipt"]["typed_failure"]["error_type"] == "ValueError"
+
+
+@pytest.mark.parametrize(
+    "mode,status_code,provider_msg",
+    [
+        ("app_json", 403, "Your level is not permitted"),
+        ("app_json", 401, "Token invalid or expired"),
+        ("http_error", 401, "Invalid API token"),
+        ("http_error", 403, "Your level is not permitted"),
+    ],
+)
+def test_scheduled_intraday_real_shaped_401_and_403_credential_refusals_account_once_with_no_retries(
+    tmp_path, monkeypatch, mode, status_code, provider_msg
+):
+    import io
+    import urllib.error
+    from email.message import Message
+    from services.source_ingestion.connectors import finmind_taiwan as fm
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+
+    secret_token = f"finmind-live-secret-{mode}-{status_code}"
+    rt, client, intraday_root, _market_root, budget = _setup_scheduled_intraday_app(
+        tmp_path / f"{mode}_{status_code}", monkeypatch, token=secret_token
+    )
+    calls: list[str] = []
+
+    if mode == "app_json":
+        def fake_fetch_kbar(self, symbol: str, day: str):
+            calls.append(f"{symbol}:{day}")
+            raw = json.dumps(
+                {"status": status_code, "msg": f"{provider_msg} token_tail=tail{status_code}"}
+            ).encode("utf-8")
+            return self.parse_json_payload(
+                raw,
+                {
+                    "http_status": 200,
+                    "ratelimit_remaining": 4499,
+                    "request_url": f"https://api.finmindtrade.com/api/v4/data?token={secret_token}",
+                },
+            )
+
+        monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar)
+        expected_http_status = 200
+        expected_remaining = 4499
+    else:
+        def fake_open_external_url(request, *, caller, timeout):
+            calls.append(request.full_url)
+            headers = Message()
+            headers["X-RateLimit-Remaining"] = "5999"
+            body = json.dumps(
+                {"status": status_code, "msg": f"{provider_msg} {secret_token} token_tail=tail{status_code}"}
+            ).encode("utf-8")
+            raise urllib.error.HTTPError(
+                request.full_url, status_code, "Unauthorized" if status_code == 401 else "Forbidden", headers, io.BytesIO(body)
+            )
+
+        monkeypatch.setattr(fm, "open_external_url", fake_open_external_url)
+        expected_http_status = status_code
+        expected_remaining = 5999
+
+    members = [
+        {"symbol": "2317.TWSE", "tier": "core_universe"},
+        {"symbol": "2330.TWSE", "tier": "core_universe"},
+    ]
+    sched = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": members, "enqueue": True},
+    )
+    assert sched.status_code == 200 and sched.json()["summary"]["enqueued_count"] == 1
+    assert sched.json()["enqueued"][0]["max_attempts"] == 1
+
+    res = client.post("/api/source-ingest/run-scheduled", json={})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["ran"] == [] and len(body["failed"]) == 1
+    # Exactly 1 provider/fixture call: stopped immediately on first symbol, no second symbol, no inner retry
+    assert len(calls) == 1
+    assert budget.snapshot()["used_this_hour"] == 1
+
+    failed_row = body["failed"][0]
+    tf = failed_row["receipt"]["typed_failure"]
+    assert tf["category"] == "credential"
+    assert tf["code"] == "credential_unavailable"
+    assert tf["error_type"] == "FinMindCredentialError"
+    assert tf["retryable"] is False
+    assert failed_row["frontier"]["status"] == "failed"
+    assert failed_row["frontier"]["attempts"] == 1
+    assert failed_row["frontier"]["max_attempts"] == 1
+
+    dlq = rt.dead_letter_queue.entries()
+    assert len(dlq) == 1 and dlq[0].event.payload["attempts"] == 1
+
+    fs = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")
+    assert fs["attempts"] == 1 and fs["failed_attempts"] == 1 and fs["successful_attempts"] == 0
+    outcome = fs["intraday_outcome"]
+    assert outcome["status"] == "failed"
+    assert outcome["error_type"] == "FinMindCredentialError"
+    assert outcome["request_sent"] is True
+    assert provider_msg in outcome["provider_msg"]
+    assert outcome["quota_meta"]["http_status"] == expected_http_status
+    assert outcome["quota_meta"]["ratelimit_remaining"] == expected_remaining
+    assert "request_url" not in outcome["quota_meta"]
+    assert outcome["backfill"]["status"] == "credential_error"
+    assert outcome["backfill"]["requests"] == 1
+    assert outcome["budget"]["used_this_hour"] == 1
+    assert IntradayStore(intraday_root).read_manifest(DAY) is None
+
+    # No secret token or token_tail leaked in persisted fetch state, receipt, or DLQ
+    persisted_text = rt.connector_store.path.read_text(encoding="utf-8")
+    assert secret_token not in persisted_text and f"tail{status_code}" not in persisted_text
+    assert secret_token not in json.dumps(failed_row) and f"tail{status_code}" not in json.dumps(failed_row)
+    assert "request_url" not in json.dumps(outcome)

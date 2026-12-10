@@ -1,0 +1,1108 @@
+"""Unit, contract, service-integration, and live HTTP E2E tests for PERSONA-TOOL-P3-A-20261201.
+
+Verifies:
+1. Zero-with-source cost semantics vs unknown cost & owner-billing vs model-estimate separation.
+2. Failure taxonomy (refused, rate_limited, timeout, upstream_error, no_data, validation_failed,
+   pending, success) strictly separated from strategy_alpha_status (strategy_no_alpha != tool failure).
+3. Reproducibility states (pending, verified, diverged, unavailable) and independent replay linkage
+   without double-counting execution attempts or costs.
+4. Owner-only 4-dimension evidence quality (Persona self-assessment rejected 403; missing checks
+   explicitly listed).
+5. Privacy, natural-language rejection, direct PATCH/HarnessPatch protection, and cross-tenant
+   isolation (403/404 with zero leakage).
+6. Replay deduplication vs real retry, concurrent/out-of-order CAS convergence (timeout-then-success),
+   restart persistence, legacy pre-P3-A record readback, bounded compaction caps, and rollback switch.
+7. Real multi-producer HTTP E2E reconciliation (Gateway Broker SQLite + real HTTP Research Authority
+   uvicorn + real vectorbt backtest & replay + Persona owner FastAPI uvicorn) for 1 real success,
+   1 real failure/timeout, and 1 controlled retry, plus executable read-only CLI --probe.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services.foundation.reliable_delivery import AtomicJsonRecordStore
+from services.persona.harness import HarnessSurface, PersistentHarnessOwner
+from services.persona.tool_usage_measurements import (
+    MAX_RECEIPT_RECORDS_PER_PERSONA,
+    MAX_WORK_SUMMARIES_PER_PERSONA,
+    PersistentToolMeasurementOwner,
+    ToolMeasurementError,
+    classify_tool_outcome,
+    normalize_cost_measurement,
+    normalize_evidence_quality,
+    normalize_reproducibility,
+    probe_p3a_tool_measurements,
+    reconcile_tool_measurements,
+    validate_and_normalize_receipt,
+)
+from services.persona.write_owner import (
+    CreatePersonaRequest,
+    PersistentPersonaOwner,
+    create_app,
+)
+from services.runtime_auth_inbound import encode_jwt_hs256
+
+_ADAPTER_DIR = str(Path(__file__).resolve().parents[1] / "openclaw-gateway-adapter")
+if _ADAPTER_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR)
+from persona_tool_broker import (  # noqa: E402
+    DEFAULT_RUN_LIMITS,
+    PERSONA_AGENT_TOOL_PROFILE,
+    PERSONA_MARKET_DATA_SNAPSHOT_TOOL,
+    PERSONA_QUANT_DIAGNOSTICS_TOOL,
+    PERSONA_RESEARCH_BACKTEST_TOOL,
+    PURPOSE_DAILY_CYCLE,
+    QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+    QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+    QUANT_DIAGNOSTICS_TOOL_VERSION,
+    RESEARCH_BACKTEST_MCP_SERVER_ID,
+    RESEARCH_BACKTEST_SCHEMA_DIGEST,
+    RESEARCH_BACKTEST_TOOL_VERSION,
+    BrokerConfig,
+    BrokerRefusal,
+    PersonaToolBroker,
+    ResearchWorkerCallError,
+)
+
+
+JWT_SECRET = "test-p3a-jwt-secret-0123456789abcdef"
+
+
+def _mint_jwt(*, sub: str, roles: list[str], tenant_id: str, token_kind: str = "operator") -> str:
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    return encode_jwt_hs256(
+        {
+            "sub": sub,
+            "roles": roles,
+            "tenant_id": tenant_id,
+            "token_kind": token_kind,
+            "iss": "pantheon-test-iss",
+            "aud": "pantheon-test-aud",
+            "iat": now_ts - 10,
+            "exp": now_ts + 3600,
+        },
+        secret=JWT_SECRET,
+    )
+
+
+def _configure_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_ISSUER", "pantheon-test-iss")
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_AUDIENCE", "pantheon-test-aud")
+    monkeypatch.setenv("PANTHEON_AUTH_REQUIRED", "true")
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _make_receipt(
+    *,
+    source_event_id: str,
+    attempt_id: str,
+    work_ref: str,
+    tenant_id: str = "tenant-alpha",
+    persona_id: str = "persona-alpha",
+    producer: str = "research-experiment-authority",
+    producer_revision: str = "vectorbt:1.1.1",
+    source_kind: str = "research_owner_receipt",
+    effective_tool: str = "research_run_backtest",
+    tool_version: str = "1.0.0",
+    outcome_category: str = "success",
+    reason: str = "",
+    strategy_alpha_status: str = "strategy_no_alpha",
+    cost: dict[str, Any] | None = None,
+    duration_ms: int | str = 42,
+    evidence_quality: dict[str, Any] | None = None,
+    reproducibility: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "source_event_id": source_event_id,
+        "attempt_id": attempt_id,
+        "work_ref": work_ref,
+        "run_ref": "ptr-run-1",
+        "run_id": "run-host-1",
+        "tenant_id": tenant_id,
+        "persona_id": persona_id,
+        "producer": producer,
+        "producer_revision": producer_revision,
+        "source_kind": source_kind,
+        "effective_tool": effective_tool,
+        "tool_version": tool_version,
+        "profile_revision": "rev-1",
+        "outcome": outcome_category,
+        "outcome_category": outcome_category,
+        "reason": reason,
+        "strategy_alpha_status": strategy_alpha_status,
+        "cost": (
+            cost
+            if cost is not None
+            else {
+                "unit": "compute_run",
+                "quantity": 1,
+                "amount": 0.0,
+                "currency": "USD",
+                "source": "pantheon_research_local_compute_zero_marginal",
+                "billing_kind": "owner_metered",
+                "is_estimated": False,
+            }
+        ),
+        "timing": {
+            "queued_at": "2026-12-07T10:00:00Z",
+            "started_at": "2026-12-07T10:00:01Z",
+            "completed_at": None if outcome_category == "pending" else "2026-12-07T10:00:02Z",
+            "monotonic_duration_ms": duration_ms,
+            "owner_duration_ms": duration_ms,
+        },
+        "reproducibility": (
+            reproducibility
+            if reproducibility is not None
+            else {
+                "status": "pending",
+                "input_digest": "sha256:" + "a" * 64,
+                "result_digest": "sha256:" + "b" * 64,
+                "code_digest": "sha256:" + "c" * 64,
+                "env_digest": "sha256:" + "d" * 64,
+                "tolerance": {"abs_tol": 1e-9, "rel_tol": 1e-7},
+            }
+        ),
+        "evidence_quality": (
+            evidence_quality
+            if evidence_quality is not None
+            else {
+                "assessed_by": "owner:research-experiment-authority",
+                "persona_self_assessment_allowed": False,
+                "checks": {
+                    "provenance_traceable": {"status": "pass", "reason": "real_owner_receipt", "evidence_refs": ["run:1"]},
+                    "pit_and_entitlement_complete": {"status": "pass", "reason": "pit_verified", "evidence_refs": ["snap:1"]},
+                    "independent_readback": {"status": "pass", "reason": "get_readback_ok", "evidence_refs": ["art:1"]},
+                    "sample_and_method_fit": {"status": "pass", "reason": "prespecified_oos", "evidence_refs": ["run:1"]},
+                },
+            }
+        ),
+        "artifact_refs": ["authority_run:run-1", "result_digest:sha256:" + "b" * 64],
+    }
+
+
+def _make_persona_owner(tmp_path: Path, *, tenant_id: str = "tenant-alpha", persona_id: str = "persona-alpha") -> tuple[PersistentPersonaOwner, Any]:
+    store_path = tmp_path / "personas.json"
+    owner = PersistentPersonaOwner.from_json_path(store_path)
+    owner.create(
+        CreatePersonaRequest(
+            persona_id=persona_id,
+            name="Alpha Quant",
+            mandate="Taiwan equity research",
+            tenant_id=tenant_id,
+            actor_id="owner-admin",
+            lifecycle_state="draft",
+            strategy_family="momentum",
+            workspace_ref=f"/workspaces/{persona_id}",
+            tool_profile_id="tp-1",
+            route_policy_id="rp-1",
+            consult_policy_id="cp-1",
+        )
+    )
+    return owner, store_path
+
+
+def test_cost_zero_with_source_vs_unknown_and_model_estimate_separation():
+    # Free (0) with explicit owner-metered source stays numeric 0.0.
+    zero_valid = normalize_cost_measurement({
+        "unit": "compute_run",
+        "quantity": 1,
+        "amount": 0.0,
+        "currency": "USD",
+        "source": "pantheon_research_local_compute_zero_marginal",
+        "billing_kind": "owner_metered",
+        "is_estimated": False,
+    })
+    assert zero_valid["amount"] == 0.0
+    assert zero_valid["is_estimated"] is False
+    assert zero_valid["source"] == "pantheon_research_local_compute_zero_marginal"
+
+    # Zero WITHOUT explicit source or without owner_metered billing_kind is coerced to "unknown".
+    zero_no_source = normalize_cost_measurement({
+        "unit": "call",
+        "quantity": 1,
+        "amount": 0.0,
+        "currency": "USD",
+        "source": "",
+        "billing_kind": "owner_metered",
+    })
+    assert zero_no_source["amount"] == "unknown"
+    assert zero_no_source["is_estimated"] is True
+
+    zero_model_est = normalize_cost_measurement({
+        "unit": "call",
+        "quantity": 1,
+        "amount": 0.0,
+        "currency": "USD",
+        "source": "model_estimate",
+        "billing_kind": "model_estimate",
+    })
+    assert zero_model_est["amount"] == "unknown"
+    assert zero_model_est["is_estimated"] is True
+
+    # Absent cost -> explicit unknown + is_estimated=True.
+    absent = normalize_cost_measurement(None)
+    assert absent["amount"] == "unknown"
+    assert absent["unit"] == "unknown"
+    assert absent["currency"] == "unknown"
+    assert absent["is_estimated"] is True
+
+
+def test_outcome_taxonomy_strategy_alpha_separation_and_privacy_guards():
+    assert classify_tool_outcome(outcome="ok") == ("success", False)
+    assert classify_tool_outcome(outcome="refused", reason="tenant_mismatch", status_code=403) == ("refused", False)
+    assert classify_tool_outcome(outcome="refused", reason="run_call_limit_exceeded", status_code=429) == ("rate_limited", True)
+    assert classify_tool_outcome(outcome="unavailable", reason="research_worker_gateway_timeout", status_code=504) == ("timeout", True)
+    assert classify_tool_outcome(outcome="unavailable", reason="research_worker_gateway_unreachable", status_code=503) == ("upstream_error", True)
+    assert classify_tool_outcome(outcome="refused", reason="dataset_records_missing", status_code=422) == ("no_data", False)
+    assert classify_tool_outcome(outcome="refused", reason="invalid_parameters", status_code=422) == ("validation_failed", False)
+    assert classify_tool_outcome(outcome="delegated") == ("pending", False)
+
+    # Tool success + strategy_no_alpha stays separated (tool succeeded, strategy had no alpha).
+    rec_no_alpha = validate_and_normalize_receipt(
+        _make_receipt(
+            source_event_id="ev-no-alpha",
+            attempt_id="att-no-alpha",
+            work_ref="work-no-alpha",
+            outcome_category="success",
+            strategy_alpha_status="strategy_no_alpha",
+        ),
+        expected_tenant_id="tenant-alpha",
+        expected_persona_id="persona-alpha",
+    )
+    assert rec_no_alpha["outcome_category"] == "success"
+    assert rec_no_alpha["strategy_alpha_status"] == "strategy_no_alpha"
+
+    # Tool timeout must NOT report strategy_no_alpha.
+    rec_timeout = validate_and_normalize_receipt(
+        _make_receipt(
+            source_event_id="ev-timeout",
+            attempt_id="att-timeout",
+            work_ref="work-timeout",
+            outcome_category="timeout",
+            strategy_alpha_status="strategy_no_alpha",
+        ),
+        expected_tenant_id="tenant-alpha",
+        expected_persona_id="persona-alpha",
+    )
+    assert rec_timeout["outcome_category"] == "timeout"
+    assert rec_timeout["strategy_alpha_status"] == "unknown"
+
+    # Natural language / model self-report provenance rejected fail-closed.
+    for bad_kind in ("natural_language", "llm_text", "model_claim", "persona_self_report"):
+        with pytest.raises(ToolMeasurementError) as exc_info:
+            validate_and_normalize_receipt(
+                _make_receipt(
+                    source_event_id="ev-nl",
+                    attempt_id="att-nl",
+                    work_ref="work-nl",
+                    source_kind=bad_kind,
+                ),
+                expected_tenant_id="tenant-alpha",
+                expected_persona_id="persona-alpha",
+            )
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.reason == "unverified_receipt_provenance"
+
+    # Persona self-assessed evidence quality rejected fail-closed.
+    with pytest.raises(ToolMeasurementError) as exc_info:
+        normalize_evidence_quality({"assessed_by": "persona:alpha", "checks": {}})
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.reason == "persona_self_assessment_forbidden"
+
+    with pytest.raises(ToolMeasurementError) as exc_info:
+        normalize_evidence_quality({"assessed_by": "owner:research", "persona_self_assessment_allowed": True})
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.reason == "persona_self_assessment_forbidden"
+
+    # Missing quality dimension explicitly surfaced.
+    eq_partial = normalize_evidence_quality({
+        "assessed_by": "owner:research",
+        "checks": {
+            "provenance_traceable": {"status": "pass", "reason": "ok"},
+            "pit_and_entitlement_complete": {"status": "pass", "reason": "ok"},
+            # independent_readback & sample_and_method_fit intentionally omitted
+        },
+    })
+    assert eq_partial["overall_status"] == "incomplete"
+    assert set(eq_partial["missing_dimensions"]) == {"independent_readback", "sample_and_method_fit"}
+
+    # Privacy guard rejects raw parameters, memory text, raw rows, credentials/secrets.
+    for forbidden_key in ("raw_params", "params", "rows", "memory_text", "token", "secret", "api_key", "authorization"):
+        bad = _make_receipt(source_event_id="ev-priv", attempt_id="att-priv", work_ref="work-priv")
+        bad[forbidden_key] = "sensitive-value"
+        with pytest.raises(ToolMeasurementError) as exc_info:
+            validate_and_normalize_receipt(
+                bad, expected_tenant_id="tenant-alpha", expected_persona_id="persona-alpha"
+            )
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.reason == "privacy_violation_forbidden_field"
+
+    # Reproducibility states distinguishable: pending / verified / diverged / unavailable.
+    assert normalize_reproducibility(None)["status"] == "unavailable"
+    assert normalize_reproducibility({"input_digest": "sha256:1234"})["status"] == "pending"
+    assert normalize_reproducibility({"status": "verified", "result_digest": "sha256:1234"})["status"] == "verified"
+    assert normalize_reproducibility({"status": "diverged", "result_digest": "sha256:1234"})["status"] == "diverged"
+
+
+def test_http_dedup_retry_concurrency_restart_legacy_isolation_rollback_and_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _configure_auth_env(monkeypatch)
+    owner, store_path = _make_persona_owner(tmp_path, tenant_id="tenant-alpha", persona_id="persona-alpha")
+    app = create_app(owner=owner)
+    client = TestClient(app)
+
+    tok_a_mut = _mint_jwt(sub="ops-a", roles=["persona.admin", "operator"], tenant_id="tenant-alpha")
+    tok_a_read = _mint_jwt(sub="reader-a", roles=["operator"], tenant_id="tenant-alpha")
+    tok_b_read = _mint_jwt(sub="reader-b", roles=["operator"], tenant_id="tenant-beta")
+    hdr_a_mut = {"Authorization": f"Bearer {tok_a_mut}", "X-Tenant-Id": "tenant-alpha", "Idempotency-Key": "idem-1"}
+    hdr_a_read = {"Authorization": f"Bearer {tok_a_read}", "X-Tenant-Id": "tenant-alpha"}
+    hdr_b_read = {"Authorization": f"Bearer {tok_b_read}", "X-Tenant-Id": "tenant-beta"}
+
+    # 1. Legacy persona with zero tool_usage_measurements metadata reads cleanly.
+    r_legacy = client.get("/api/personas/persona-alpha/tool-measurements", headers=hdr_a_read)
+    assert r_legacy.status_code == 200, r_legacy.text
+    assert r_legacy.json()["legacy_record_without_measurements"] is True
+    assert r_legacy.json()["aggregates"]["work_denominator"] == 0
+    assert r_legacy.json()["aggregates"]["work_success_rate"] == "unknown"
+
+    # 2. Direct PATCH /api/personas and HarnessPatch cannot forge tool_usage_measurements.
+    r_patch = client.patch(
+        "/api/personas/persona-alpha",
+        headers=hdr_a_mut,
+        json={"actor_id": "ops-a", "metadata": {"tool_usage_measurements": {"receipts": []}}},
+    )
+    assert r_patch.status_code in {400, 422}
+
+    from services.persona.harness import validate_harness_learning_change
+
+    harness_reasons = validate_harness_learning_change(
+        "tool_profile",
+        {"tool_usage_measurements": {"forged": True}},
+    )
+    assert harness_reasons and "use_tool_capability_request" in harness_reasons
+
+    # 3. Real success (work-1), real failure/timeout (work-2 attempt 1), controlled retry (work-2 attempt 2),
+    #    plus missing-cost attempt (work-3) — with metered costs on work-2 to prove exact billing!
+    r_w1 = _make_receipt(
+        source_event_id="ev-w1-a1",
+        attempt_id="att-w1-1",
+        work_ref="work-1",
+        outcome_category="success",
+        strategy_alpha_status="strategy_signal_observed",
+        duration_ms=120,
+    )
+    r_w2_timeout = _make_receipt(
+        source_event_id="ev-w2-a1",
+        attempt_id="att-w2-1",
+        work_ref="work-2",
+        outcome_category="timeout",
+        reason="research_worker_gateway_timeout",
+        strategy_alpha_status="unknown",
+        cost={
+            "unit": "compute_second",
+            "quantity": 15,
+            "amount": 0.15,
+            "currency": "USD",
+            "source": "rwg_metered_compute",
+            "billing_kind": "owner_metered",
+            "is_estimated": False,
+        },
+        duration_ms=15000,
+    )
+    r_w2_retry_ok = _make_receipt(
+        source_event_id="ev-w2-a2",
+        attempt_id="att-w2-2",
+        work_ref="work-2",
+        outcome_category="success",
+        strategy_alpha_status="strategy_no_alpha",
+        cost={
+            "unit": "compute_second",
+            "quantity": 4,
+            "amount": 0.04,
+            "currency": "USD",
+            "source": "rwg_metered_compute",
+            "billing_kind": "owner_metered",
+            "is_estimated": False,
+        },
+        duration_ms=400,
+    )
+    # Deliberately omit cost and independent_readback on work-3 -> must surface unknown & incomplete.
+    r_w3_missing = _make_receipt(
+        source_event_id="ev-w3-a1",
+        attempt_id="att-w3-1",
+        work_ref="work-3",
+        outcome_category="upstream_error",
+        reason="upstream_503",
+        cost=None,
+        duration_ms="unknown",
+        evidence_quality={
+            "assessed_by": "owner:openclaw-gateway-adapter",
+            "persona_self_assessment_allowed": False,
+            "checks": {
+                "provenance_traceable": {"status": "pass", "reason": "recorded"},
+            },
+        },
+    )
+    r_w3_missing["cost"] = None  # Explicitly absent
+
+    # Out-of-order + concurrent delivery across threads: deliver retry_ok BEFORE timeout alongside replays!
+    def _post_one(payload: dict[str, Any], idem: str) -> int:
+        res = client.post(
+            "/api/personas/persona-alpha/tool-measurements/receipts",
+            headers={**hdr_a_mut, "Idempotency-Key": idem},
+            json={"receipts": [payload]},
+        )
+        return res.status_code
+
+    batch = [
+        (r_w2_retry_ok, "idem-o1"),
+        (r_w2_timeout, "idem-o2"),
+        (r_w2_retry_ok, "idem-o3-replay"),  # Exact replay of retry_ok!
+        (r_w2_timeout, "idem-o4-replay"),   # Exact replay of timeout!
+        (r_w1, "idem-o5"),
+        (r_w3_missing, "idem-o6"),
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        codes = list(pool.map(lambda item: _post_one(item[0], item[1]), batch))
+    assert all(c in {200, 201} for c in codes), codes
+
+    # Conflicting payload with same source_event_id -> 409 receipt_conflict.
+    r_conflict = copy.deepcopy(r_w1)
+    r_conflict["timing"]["monotonic_duration_ms"] = 9999
+    res_conflict = client.post(
+        "/api/personas/persona-alpha/tool-measurements/receipts",
+        headers={**hdr_a_mut, "Idempotency-Key": "idem-conflict"},
+        json={"receipts": [r_conflict]},
+    )
+    assert res_conflict.status_code == 409
+    assert res_conflict.json()["detail"]["reason"] == "receipt_conflict"
+
+    # Attach an independent replay receipt for work-1 -> verified without adding attempt or cost!
+    res_replay = client.post(
+        "/api/personas/persona-alpha/tool-measurements/replays",
+        headers={**hdr_a_mut, "Idempotency-Key": "idem-rep-1"},
+        json={
+            "replay_receipt": {
+                "replay_receipt_id": "replay-w1-1",
+                "original_attempt_id": "att-w1-1",
+                "original_source_event_id": "ev-w1-a1",
+                "work_ref": "work-1",
+                "tenant_id": "tenant-alpha",
+                "persona_id": "persona-alpha",
+                "verifier": "verifier:research-experiment-authority-replay",
+                "status": "verified",
+                "input_digest": "sha256:" + "a" * 64,
+                "result_digest": "sha256:" + "b" * 64,
+                "tolerance": {"abs_tol": 1e-9, "rel_tol": 1e-7},
+            }
+        },
+    )
+    assert res_replay.status_code == 201, res_replay.text
+    assert res_replay.json()["work_summary"]["reproducibility_status"] == "verified"
+    assert res_replay.json()["work_summary"]["attempt_count"] == 1
+
+    # Readback & independent reconciliation.
+    view = client.get("/api/personas/persona-alpha/tool-measurements", headers=hdr_a_read).json()
+    agg = view["aggregates"]
+    assert agg["work_denominator"] == 3
+    assert agg["successful_works"] == 2  # work-1 + work-2 (timeout-then-success converged!)
+    assert agg["failed_works"] == 1      # work-3
+    assert agg["attempt_denominator"] == 4  # w1(1) + w2(2) + w3(1), replays did NOT double-count!
+    assert agg["receipt_count"] == 4
+    assert agg["replay_receipt_count"] == 1
+    assert agg["attempt_outcome_counts"]["timeout"] == 1
+    assert agg["attempt_outcome_counts"]["success"] == 2
+    assert agg["attempt_outcome_counts"]["upstream_error"] == 1
+    assert agg["owner_metered_cost_by_currency"]["USD"] == pytest.approx(0.19)  # 0.0 + 0.15 + 0.04, no double-count!
+    assert agg["zero_with_source_attempts"] == 1
+    assert agg["unknown_cost_attempts"] == 1
+
+    w2 = view["works"]["work-2"]
+    assert w2["work_outcome"] == "success"
+    assert w2["attempt_count"] == 2
+    assert w2["retry_count"] == 1
+    assert w2["cost_summary"]["owner_metered_totals_by_currency"]["USD"] == pytest.approx(0.19)
+
+    w3 = view["works"]["work-3"]
+    assert w3["cost_summary"]["has_unknown_cost"] is True
+    assert w3["timing_summary"]["total_monotonic_duration_ms"] == "unknown"
+    assert w3["evidence_quality_status"] == "incomplete"
+    assert "independent_readback" in w3["evidence_quality_missing_dimensions"]
+
+    # Independent cross-producer reconciliation passes even when producer list contains duplicate replays.
+    recon = reconcile_tool_measurements(
+        producer_receipts=[r_w1, r_w2_timeout, r_w2_retry_ok, r_w2_retry_ok, r_w3_missing],
+        persona_measurement_view=view,
+        expected_tenant_id="tenant-alpha",
+        expected_persona_id="persona-alpha",
+    )
+    assert recon["passed"] is True, recon
+    assert recon["expected_deduplicated_receipts"] == 4
+    assert recon["expected_work_count"] == 3
+
+    # 4. Cross-tenant isolation: tenant-beta cannot read tenant-alpha's summary or work.
+    r_x1 = client.get("/api/personas/persona-alpha/tool-measurements", headers=hdr_b_read)
+    assert r_x1.status_code == 404
+    r_x2 = client.get("/api/personas/persona-alpha/tool-measurements/works/work-2", headers=hdr_b_read)
+    assert r_x2.status_code == 404
+
+    # 5. Service restart persistence: new PersistentPersonaOwner + FastAPI app from same store file.
+    restarted_owner = PersistentPersonaOwner.from_json_path(store_path)
+    restarted_client = TestClient(create_app(owner=restarted_owner))
+    restarted_view = restarted_client.get("/api/personas/persona-alpha/tool-measurements", headers=hdr_a_read).json()
+    assert restarted_view["aggregates"] == view["aggregates"]
+    assert restarted_view["works"]["work-2"]["work_outcome"] == "success"
+
+    # 6. Rollback drill: disabling projection stops new writes (503) while keeping readback intact (zero recompute).
+    monkeypatch.setenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "false")
+    r_disabled_write = restarted_client.post(
+        "/api/personas/persona-alpha/tool-measurements/receipts",
+        headers={**hdr_a_mut, "Idempotency-Key": "idem-rollback"},
+        json={"receipts": [_make_receipt(source_event_id="ev-rb", attempt_id="att-rb", work_ref="work-rb")]},
+    )
+    assert r_disabled_write.status_code == 503
+    assert r_disabled_write.json()["detail"]["reason"] == "measurement_projection_disabled"
+    after_rb = restarted_client.get("/api/personas/persona-alpha/tool-measurements", headers=hdr_a_read).json()
+    assert after_rb["projection_enabled"] is False
+    assert after_rb["aggregates"] == view["aggregates"]
+    monkeypatch.setenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "true")
+
+    # 7. Bounded compaction cap: ingest > MAX_RECEIPT_RECORDS_PER_PERSONA receipts in batches.
+    meas_owner = PersistentToolMeasurementOwner(restarted_owner)
+    for start in range(0, MAX_RECEIPT_RECORDS_PER_PERSONA + 30, 50):
+        chunk = [
+            _make_receipt(
+                source_event_id=f"ev-cap-{i}",
+                attempt_id=f"att-cap-{i}",
+                work_ref=f"work-cap-{i}",
+            )
+            for i in range(start, min(start + 50, MAX_RECEIPT_RECORDS_PER_PERSONA + 30))
+        ]
+        meas_owner.record_receipts(
+            persona_id="persona-alpha",
+            tenant_id="tenant-alpha",
+            receipts=chunk,
+            actor_id="ops-a",
+        )
+    capped_view = meas_owner.get_measurements(persona_id="persona-alpha", tenant_id="tenant-alpha")
+    assert len(capped_view["receipts"]) <= MAX_RECEIPT_RECORDS_PER_PERSONA
+    assert len(capped_view["works"]) <= MAX_WORK_SUMMARIES_PER_PERSONA
+
+
+def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Real E2E reconciliation across Broker SQLite + HTTP Research Authority (vectorbt) + HTTP Persona Owner + CLI --probe."""
+    pytest.importorskip("vectorbt")
+    import importlib.util
+    from unittest import mock
+
+    import uvicorn
+
+    from services.research.experiment_orchestrator.authority import ResearchAuthorityHttpClient
+    from services.research.experiment_orchestrator.persona_research_workflow import (
+        extract_authority_run_measurement,
+        probe_p2c_research_workflow,
+        verify_formal_experiment_replay,
+    )
+    from services.research.strategy_spec.models import StrategySpec, strategy_spec_checksum
+
+    _configure_auth_env(monkeypatch)
+    monkeypatch.setenv("PANTHEON_VECTORBT_BACKEND", "real")
+    monkeypatch.setenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "true")
+
+    # 1. Start REAL HTTP uvicorn research-orchestrator service.
+    repo_root = Path(__file__).resolve().parents[2]
+    research_dir = str(repo_root / "services" / "research")
+    research_port = _free_port()
+    research_url = f"http://127.0.0.1:{research_port}"
+    orch_env = {
+        "RESEARCH_ORCHESTRATOR_DATA_DIR": str(tmp_path / "research-orch"),
+        "RESEARCH_ORCHESTRATOR_MAX_ACTIVE_RUNS": "8",
+        "RESEARCH_ORCHESTRATOR_ENABLE_PRODUCTION_ADAPTERS": "false",
+        "PANTHEON_OFFLINE_GATE_ENABLED": "false",
+    }
+    mod_name = f"p3a_research_main_{research_port}"
+    with mock.patch.dict(os.environ, orch_env):
+        sys.modules.pop("store", None)
+        sys.path.insert(0, research_dir)
+        try:
+            spec_mod = importlib.util.spec_from_file_location(mod_name, repo_root / "services" / "research" / "main.py")
+            assert spec_mod and spec_mod.loader
+            research_module = importlib.util.module_from_spec(spec_mod)
+            sys.modules[mod_name] = research_module
+            spec_mod.loader.exec_module(research_module)
+        finally:
+            sys.modules.pop("store", None)
+            try:
+                sys.path.remove(research_dir)
+            except ValueError:
+                pass
+    r_server = uvicorn.Server(
+        uvicorn.Config(research_module.app, host="127.0.0.1", port=research_port, log_level="warning")
+    )
+    r_thread = threading.Thread(target=r_server.run, daemon=True)
+    r_thread.start()
+
+    # 2. Start REAL HTTP uvicorn Persona owner service.
+    persona_owner, _ = _make_persona_owner(tmp_path, tenant_id="tenant-e2e", persona_id="persona-e2e")
+    persona_app = create_app(owner=persona_owner)
+    persona_port = _free_port()
+    persona_url = f"http://127.0.0.1:{persona_port}"
+    p_server = uvicorn.Server(
+        uvicorn.Config(persona_app, host="127.0.0.1", port=persona_port, log_level="warning")
+    )
+    p_thread = threading.Thread(target=p_server.run, daemon=True)
+    p_thread.start()
+
+    # Wait for both live servers.
+    import urllib.request
+
+    for url in (f"{research_url}/health", f"{persona_url}/health"):
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(url, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        break
+            except Exception:  # noqa: BLE001
+                time.sleep(0.05)
+        else:
+            pytest.fail(f"uvicorn server did not become ready at {url}")
+
+    try:
+        # 3. Real PersonaToolBroker backed by SQLite with real vectorbt+Research Authority + controlled timeout-then-retry RWG.
+        rwg_calls = {"count": 0}
+
+        def controlled_rwg_call(**kwargs: Any) -> dict[str, Any]:
+            rwg_calls["count"] += 1
+            if rwg_calls["count"] == 1:
+                raise ResearchWorkerCallError(504, "research_worker_gateway_timeout", "simulated upstream timeout")
+            return {
+                "job_id": f"job-rwg-{rwg_calls['count']}",
+                "readback_path": f"/api/research-worker-gateway/jobs/job-rwg-{rwg_calls['count']}",
+                "status": "completed",
+                "tenant_id": kwargs["tenant_id"],
+                "real_backend": True,
+                "stub": False,
+                "workspace_cleaned": True,
+                "artifact_id": f"art-sm-{rwg_calls['count']}",
+                "artifact_family": "regime_report",
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+                "analysis_path": "cointegration",
+                "seed": 0,
+                "source_dataset_ref": kwargs["arguments"]["source_dataset_ref"],
+                "input_digest": "sha256:" + "1" * 64,
+                "result_digest": "sha256:" + "2" * 64,
+                "code_digest": "sha256:" + "3" * 64,
+                "env_digest": "sha256:" + "4" * 64,
+                "results_summary": {"cointegrated": True},
+                "governance": {"direct_live_influence": False},
+                "duration_ms": 85,
+                "trace_id": kwargs["trace_id"],
+                "cost": {
+                    "unit": "compute_run",
+                    "quantity": 1,
+                    "amount": 0.02,
+                    "currency": "USD",
+                    "source": "rwg_sandbox_metered",
+                    "billing_kind": "owner_metered",
+                    "is_estimated": False,
+                },
+            }
+
+        grants = {
+            PERSONA_RESEARCH_BACKTEST_TOOL: {
+                "governance_decision_id": "dec-bt-e2e",
+                "read_write_behavior": "read_only",
+                "schema_digest": RESEARCH_BACKTEST_SCHEMA_DIGEST,
+                "tool_version": RESEARCH_BACKTEST_TOOL_VERSION,
+                "server_id": RESEARCH_BACKTEST_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "governed_research"],
+            },
+            PERSONA_QUANT_DIAGNOSTICS_TOOL: {
+                "governance_decision_id": "dec-sm-e2e",
+                "read_write_behavior": "read_only",
+                "schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+                "tool_version": QUANT_DIAGNOSTICS_TOOL_VERSION,
+                "server_id": QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "governed_research"],
+            },
+        }
+        profile = {
+            **PERSONA_AGENT_TOOL_PROFILE,
+            "allow": [*PERSONA_AGENT_TOOL_PROFILE["allow"], PERSONA_RESEARCH_BACKTEST_TOOL, PERSONA_QUANT_DIAGNOSTICS_TOOL],
+            "deny": list(PERSONA_AGENT_TOOL_PROFILE["deny"]),
+        }
+        agent_entry = {
+            "id": "persona-e2e",
+            "tenant_id": "tenant-e2e",
+            "profile_revision": "rev-e2e-1",
+            "tools": profile,
+            "pantheon_tool_grants": grants,
+        }
+
+        def cap_get(pid: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None) -> dict[str, Any]:
+            return {
+                "persona_id": pid,
+                "tenant_id": tenant_id,
+                "run_purpose": run_purpose,
+                "snapshot_id": snapshot_id or "snap-e2e-1",
+                "profile_revision": "rev-e2e-1",
+                "status": "allowed",
+                "executable": True,
+                "can_mutate_trading_state": False,
+                "effective_tools": list(profile["allow"]),
+                "tool_pins": grants,
+            }
+
+        broker_db = tmp_path / "broker-e2e.sqlite3"
+        broker = PersonaToolBroker(
+            BrokerConfig(
+                enabled=True,
+                token="tok-e2e",
+                state_path=str(broker_db),
+                limits={**DEFAULT_RUN_LIMITS, PERSONA_RESEARCH_BACKTEST_TOOL: 10, PERSONA_QUANT_DIAGNOSTICS_TOOL: 10},
+                research_worker_mcp_enabled=True,
+                research_backtest_connector_enabled=True,
+                research_orchestrator_url=research_url,
+            ),
+            agent_lookup=lambda aid: agent_entry if aid == "persona-e2e" else None,
+            memory_get=lambda *a, **k: {},
+            capability_get=cap_get,
+            research_worker_call=controlled_rwg_call,
+        )
+        reg = broker.register_run(
+            "persona-e2e",
+            PURPOSE_DAILY_CYCLE,
+            "u-e2e",
+            tenant_id="tenant-e2e",
+            snapshot_id="snap-e2e-1",
+        )
+        skey = "agent:persona-e2e:openai-user:u-e2e"
+
+        def _invoke(tool_name: str, tc_id: str, params: dict[str, Any]):
+            a = broker.handle(
+                authorization="Bearer tok-e2e",
+                authorize_only=True,
+                body={
+                    "tool": tool_name,
+                    "agent_id": "persona-e2e",
+                    "session_key": skey,
+                    "run_id": "run-e2e-1",
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+            assert a.status_code == 200, a.body
+            return broker.handle(
+                authorization="Bearer tok-e2e",
+                authorize_only=False,
+                body={
+                    "tool": tool_name,
+                    "agent_id": "persona-e2e",
+                    "session_key": skey,
+                    "run_id": "run-e2e-1",
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+
+        # Build deterministic governed Taiwan equity OHLCV dataset (40 trading days, 2 instruments).
+        start_d = date(2026, 9, 1)
+        records = []
+        price_a = 100.0
+        price_b = 50.0
+        for i in range(40):
+            d = (start_d + timedelta(days=i)).isoformat()
+            price_a = round(price_a * (1.008 if (i % 5) != 0 else 0.992), 4)
+            price_b = round(price_b * (1.005 if (i % 4) != 0 else 0.995), 4)
+            for sym, px in (("2330.TW", price_a), ("2317.TW", price_b)):
+                records.append({
+                    "date": d,
+                    "instrument": sym,
+                    "open": round(px * 0.999, 4),
+                    "high": round(px * 1.01, 4),
+                    "low": round(px * 0.99, 4),
+                    "close": px,
+                    "volume": 10000 + i * 100,
+                    "traded_value": px * (10000 + i * 100),
+                })
+        dataset = {
+            "dataset_id": "dataset:twse-2330-p3a-2026",
+            "strategy_id": "tw-2330-p3a-mom",
+            "data_frequency": "daily",
+            "source_dataset_refs": ["daily_bars:gmd-p3a-e2e-001"],
+            "records": records,
+        }
+        spec_dict = {
+            "spec_version": "1.0",
+            "strategy_id": "tw-2330-p3a-mom",
+            "title": "TW 2330 P3-A Momentum",
+            "hypothesis": "Governed TWSE momentum persists net of statutory fill costs.",
+            "objective": "Validate net-of-cost OOS Sharpe on governed TWSE daily bars.",
+            "lifecycle_state": "approved",
+            "market_scope": {
+                "symbols": ["2330.TW", "2317.TW"],
+                "asset_classes": ["equity"],
+                "venues": ["TWSE"],
+                "frequency": "1d",
+            },
+            "data_dependencies": [{"ref": "daily_bars:gmd-p3a-e2e-001", "kind": "dataset"}],
+            "execution_profile": {
+                "signal_schema_version": "research-signal-v1",
+                "quantity_type": "SHARES",
+                "rebalance_cadence": "daily",
+                "execution_mode_hint": "research",
+            },
+            "evaluation_plan": {
+                "metrics": ["sharpe_ratio", "total_return", "max_drawdown"],
+                "candidate_gate": "seed-review-gate",
+                "paper_gate": "paper-admission-gate",
+                "live_gate": "live-risk-gate",
+            },
+            "governance": {
+                "approval_required": True,
+                "policy_id": "research-experiment-authority-v1",
+                "risk_profile": "research_only",
+            },
+            "provenance": {
+                "source_kind": "workflow",
+                "created_at": "2026-12-01T00:00:00Z",
+                "source_refs": ["seed:seed-p3a-001"],
+                "created_by": "persona-e2e",
+            },
+            "metadata": {
+                "tenant_id": "tenant-e2e",
+                "strategy_spec_id": "spec-p3a-e2e-1",
+                "approval_decision_id": "dec-spec-p3a-1",
+            },
+        }
+        spec_checksum = strategy_spec_checksum(StrategySpec.from_dict(spec_dict))
+
+        # A) 1 REAL SUCCESS: formal vectorbt Experiment via Broker -> Research Authority HTTP!
+        r_bt = _invoke(
+            "backtest.run",
+            "tc-bt-success",
+            {
+                "research_mode": "formal_experiment",
+                "purpose": "p3a_reconciliation_success",
+                "dataset": dataset,
+                "strategy_params": {"short_window": 4, "long_window": 10},
+                "strategy_spec": spec_dict,
+                "strategy_spec_id": "spec-p3a-e2e-1",
+                "strategy_spec_checksum": spec_checksum,
+                "approval_decision_id": "dec-spec-p3a-1",
+                "approver": "risk-approver",
+                "approved_at": "2026-12-07T08:00:00Z",
+                "snapshot_id": "gmd-p3a-e2e-001",
+                "dataset_manifest_digest": "sha256:" + "e" * 64,
+                "asset_class": "equity",
+                "market": "TWSE",
+                "seed": 0,
+            },
+        )
+        assert r_bt.status_code == 200, r_bt.body
+        bt_res = r_bt.body["result"]
+        authority_run_id = bt_res["authority_run_id"]
+        assert bt_res["owner_measurement"]["cost"]["amount"] == 0.0
+        assert bt_res["owner_measurement"]["cost"]["source"] == "pantheon_research_local_compute_zero_marginal"
+
+        # Independent GET readback + independent deterministic replay from Research Authority!
+        authority_client = ResearchAuthorityHttpClient(research_url, actor_id="p3a-verifier")
+        auth_readback = extract_authority_run_measurement(
+            authority=authority_client,
+            tenant_id="tenant-e2e",
+            authority_run_id=authority_run_id,
+            persona_id="persona-e2e",
+        )
+        assert auth_readback["legacy_run_without_measurement"] is False
+        replay_res = verify_formal_experiment_replay(
+            authority=authority_client,
+            tenant_id="tenant-e2e",
+            authority_run_id=authority_run_id,
+            dataset=dataset,
+            strategy_params={"short_window": 4, "long_window": 10},
+            asset_class="equity",
+            market="TWSE",
+            seed=0,
+        )
+        assert replay_res["verified"] is True
+        replay_receipt = replay_res["replay_measurement_receipt"]
+        assert replay_receipt["status"] == "verified"
+
+        # B) 1 REAL FAILURE/TIMEOUT + 1 CONTROLLED REAL RETRY on the SAME work (same idempotency_key, distinct tool_call_id)!
+        diag_params = {
+            "purpose": "p3a_retry_diagnostics",
+            "source_dataset_ref": "daily_bars:gmd-p3a-e2e-001",
+            "price_series": {"2330.TW": [100.0 + i for i in range(15)], "2317.TW": [50.0 + 0.5 * i for i in range(15)]},
+            "factor_series": {"mkt": [0.01 * i for i in range(15)]},
+            "idempotency_key": "diag-work-p3a-1",
+        }
+        r_fail = _invoke("quant_research.run_diagnostics", "tc-sm-timeout-1", diag_params)
+        assert r_fail.status_code == 504
+        assert r_fail.body["reason"] == "research_worker_gateway_timeout"
+
+        r_retry = _invoke("quant_research.run_diagnostics", "tc-sm-retry-2", diag_params)
+        assert r_retry.status_code == 200, r_retry.body
+
+        # C) Extract authorized Broker receipts (cross-tenant denied!).
+        with pytest.raises(BrokerRefusal) as exc_info:
+            broker.extract_receipt_measurements(reg["run_ref"], tenant_id="tenant-other")
+        assert exc_info.value.status_code == 403
+
+        broker_receipts = broker.extract_receipt_measurements(
+            reg["run_ref"], tenant_id="tenant-e2e", persona_id="persona-e2e"
+        )
+        assert len(broker_receipts) == 3
+
+        # Push broker receipts to REAL HTTP Persona owner (including an intentional duplicate replay!).
+        tok_e2e_mut = _mint_jwt(sub="ops-e2e", roles=["persona.admin", "operator"], tenant_id="tenant-e2e")
+        tok_e2e_read = _mint_jwt(sub="reader-e2e", roles=["operator"], tenant_id="tenant-e2e")
+        tok_other_read = _mint_jwt(sub="reader-other", roles=["operator"], tenant_id="tenant-other")
+
+        def _http_post(path: str, body: dict[str, Any], idem: str) -> tuple[int, dict[str, Any]]:
+            req = urllib.request.Request(
+                f"{persona_url}{path}",
+                data=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {tok_e2e_mut}",
+                    "X-Tenant-Id": "tenant-e2e",
+                    "Idempotency-Key": idem,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        st1, body1 = _http_post(
+            "/api/personas/persona-e2e/tool-measurements/receipts",
+            {"receipts": broker_receipts},
+            "e2e-ingest-1",
+        )
+        assert st1 == 201 and body1["added"] == 3 and body1["deduplicated"] == 0
+
+        # Replay exact same receipts -> deduplicated=3, added=0, zero double-counting!
+        st2, body2 = _http_post(
+            "/api/personas/persona-e2e/tool-measurements/receipts",
+            {"receipts": broker_receipts},
+            "e2e-ingest-replay",
+        )
+        assert st2 == 200 and body2["added"] == 0 and body2["deduplicated"] == 3
+
+        # Attach independent Research Authority replay receipt!
+        bt_broker_receipt = next(r for r in broker_receipts if r["effective_tool"] == PERSONA_RESEARCH_BACKTEST_TOOL)
+        replay_receipt["original_attempt_id"] = bt_broker_receipt["attempt_id"]
+        replay_receipt["work_ref"] = bt_broker_receipt["work_ref"]
+        st_rep, body_rep = _http_post(
+            "/api/personas/persona-e2e/tool-measurements/replays",
+            {"replay_receipt": replay_receipt},
+            "e2e-replay-1",
+        )
+        assert st_rep == 201
+        assert body_rep["work_summary"]["reproducibility_status"] == "verified"
+
+        # Independent GET readback from Persona owner + 3-producer reconciliation!
+        req_get = urllib.request.Request(
+            f"{persona_url}/api/personas/persona-e2e/tool-measurements",
+            headers={"Authorization": f"Bearer {tok_e2e_read}", "X-Tenant-Id": "tenant-e2e"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req_get, timeout=5.0) as resp:
+            persona_view = json.loads(resp.read().decode("utf-8"))
+
+        recon = reconcile_tool_measurements(
+            producer_receipts=broker_receipts,
+            persona_measurement_view=persona_view,
+            expected_tenant_id="tenant-e2e",
+            expected_persona_id="persona-e2e",
+        )
+        assert recon["passed"] is True, recon
+        assert persona_view["aggregates"]["work_denominator"] == 2  # 1 backtest work + 1 diagnostics work (2 attempts)
+        assert persona_view["aggregates"]["attempt_denominator"] == 3
+        assert persona_view["aggregates"]["successful_works"] == 2
+        assert persona_view["aggregates"]["attempt_outcome_counts"]["timeout"] == 1
+        assert persona_view["aggregates"]["attempt_outcome_counts"]["success"] == 2
+        assert persona_view["aggregates"]["owner_metered_cost_by_currency"]["USD"] == pytest.approx(0.02)
+        assert persona_view["aggregates"]["zero_with_source_attempts"] == 1
+        assert persona_view["aggregates"]["unknown_cost_attempts"] == 1  # timeout attempt had unknown upstream cost
+
+        # Verify Research Authority readback tool_version & result_digest match Persona owner readback!
+        bt_work = persona_view["works"][bt_broker_receipt["work_ref"]]
+        assert bt_work["tool_versions"] == ["1.0.0"]
+        assert bt_work["reproducibility_status"] == "verified"
+        assert auth_readback["owner_measurement"]["reproducibility"]["result_digest"] == bt_res["result_digest"]
+
+        # D) Execute read-only CLI acceptance probe against BOTH live uvicorn servers + cross-tenant check!
+        probe_report = probe_p3a_tool_measurements(
+            persona_url=persona_url,
+            persona_id="persona-e2e",
+            tenant_id="tenant-e2e",
+            auth_token=tok_e2e_read,
+            other_tenant_id="tenant-other",
+            other_tenant_auth_token=tok_other_read,
+            research_url=research_url,
+        )
+        assert probe_report["ok"] is True, probe_report
+        assert probe_report["read_only"] is True
+        assert probe_report["checks"]["cross_tenant_denied"] is True
+        assert probe_report["checks"]["research_health_ok"] is True
+
+        cli_proc = subprocess.run(
+            [
+                sys.executable,
+                "services/persona/tool_usage_measurements.py",
+                "--probe",
+                "--persona-url",
+                persona_url,
+                "--persona-id",
+                "persona-e2e",
+                "--tenant-id",
+                "tenant-e2e",
+                "--auth-token",
+                tok_e2e_read,
+                "--other-tenant-id",
+                "tenant-other",
+                "--other-tenant-auth-token",
+                tok_other_read,
+                "--research-url",
+                research_url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert cli_proc.returncode == 0, cli_proc.stdout + cli_proc.stderr
+        cli_json = json.loads(cli_proc.stdout)
+        assert cli_json["ok"] is True and cli_json["read_only"] is True
+    finally:
+        r_server.should_exit = True
+        p_server.should_exit = True
+        r_thread.join(timeout=5)
+        p_thread.join(timeout=5)

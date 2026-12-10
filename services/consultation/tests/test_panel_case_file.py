@@ -11,8 +11,8 @@ from services.consultation import workflow_executor as wf
 from services.consultation.client import ConsultationServiceClient
 from services.consultation.provider import QualifiedContribution
 from services.consultation.tests.test_persona_panel_integration import (
-    INITIATOR, SERVICE_TOKEN, TENANT, _bootstrap, _config, _get,
-    _provider, _provider_fake, stack, triggers,
+    CANDIDATE_CHECKSUM, CANDIDATE_REF, INITIATOR, SERVICE_TOKEN, TENANT, _bootstrap, _config, _get,
+    _provider, _provider_fake, stack, trial_admission_panel, triggers,
 )
 from services.consultation.workflow_state import WorkflowStateStore
 
@@ -27,6 +27,10 @@ from consultation_provider import create_app, consult_agent_id, CONSULTATION_CON
 from main import _OPENCLAW_AGENT_WORKSPACE_ROOT, _PERSONA_OPINION_RUNTIME_POLICY
 
 
+def _digest(ref=CANDIDATE_REF, checksum=CANDIDATE_CHECKSUM):
+    return hashlib.sha256(f"{ref}|{checksum}".encode()).hexdigest()
+
+
 @pytest.mark.parametrize("canary", [False, True], ids=["trial-admission", "canary-candidacy"])
 def test_panel_composes_case_and_rejects_uncited_answer(stack, canary):
     _bootstrap(stack)
@@ -34,18 +38,22 @@ def test_panel_composes_case_and_rejects_uncited_answer(stack, canary):
     risk = triggers.RISK_PERSONA_ID
     # Canary's target is a persona, NOT a member registry id. No case fields
     # are added by the caller (same shape as persona-evaluator candidacy_panel).
-    target = INITIATOR if canary else "reg-trial"
-    requirement = triggers.required_consultation(
-        "trial_admission", target, initiator_persona_id=INITIATOR,
-        touches=("paper_canary_candidacy",) if canary else (),
-        target_version="ranking-snapshot-7" if canary else "1")
+    if canary:
+        target = INITIATOR
+        requirement = triggers.required_consultation(
+            "trial_admission", target, initiator_persona_id=INITIATOR,
+            touches=("paper_canary_candidacy",), target_version="ranking-snapshot-7")
+        panel_kwargs = {"persona_id": INITIATOR}
+    else:
+        target = CANDIDATE_REF
+        requirement, panel_kwargs = trial_admission_panel()
     answers = {p.persona_id: "approve" for p in requirement.participants}
     invalid_persona = red if canary else risk
     with _provider_fake(answers, uncited=(invalid_persona,)) as fake:
         config = _config(stack, f"http://127.0.0.1:{fake.server_address[1]}/contribute")
         created = ConsultationServiceClient(
             base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT
-        ).open_persona_panel(requirement, persona_id=INITIATOR, trace_id="trace-case")
+        ).open_persona_panel(requirement, trace_id="trace-case", **panel_kwargs)
         state = WorkflowStateStore(config.state_path)
         result = wf.run_tick(config=config, state=state, provider=_provider(config))
     assert result["completed"] == 1, result
@@ -58,7 +66,7 @@ def test_panel_composes_case_and_rejects_uncited_answer(stack, canary):
     from pathlib import Path
     jsonschema.validate(case, json.loads((Path(wf.decision_case.__file__).with_name("case_file.schema.json")).read_text()))
     assert "momentum" in case["lesson_query"]["query"]
-    assert target in case["lesson_query"]["query"]
+    assert (target if canary else requirement.decision_id) in case["lesson_query"]["query"]
     if canary:
         assert "paper_canary_candidacy" in case["lesson_query"]["query"]
     body = {k: v for k, v in case.items() if k not in {"case_file_id", "digest"}}
@@ -144,11 +152,11 @@ def test_all_invalid_participants_leave_operator_hold():
 
 def test_missing_owner_records_reason_and_calls_no_agent(stack, monkeypatch):
     monkeypatch.delenv("PANTHEON_REGISTRY_API_URL")
-    requirement = triggers.required_consultation("trial_admission", "reg-x", initiator_persona_id=INITIATOR)
+    requirement, panel_kwargs = trial_admission_panel()
     with _provider_fake({INITIATOR: "approve", triggers.RISK_PERSONA_ID: "approve"}) as fake:
         config = _config(stack, f"http://127.0.0.1:{fake.server_address[1]}/contribute")
         created = ConsultationServiceClient(base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT).open_persona_panel(
-            requirement, persona_id=INITIATOR, trace_id="trace-missing")
+            requirement, trace_id="trace-missing", **panel_kwargs)
         result = wf.run_tick(config=config, state=WorkflowStateStore(config.state_path), provider=_provider(config))
     assert result["completed"] == 0 and not fake.calls
     transcript = _get(stack["api"], f"/api/consult/requests/{created['request_id']}/transcript")
@@ -162,9 +170,13 @@ def test_real_adapter_receives_case_and_queries_each_personas_own_memory(stack, 
     from types import SimpleNamespace
     from services.consultation.tests.test_persona_panel_integration import _serve, PROVIDER_TOKEN
 
-    requirement = triggers.required_consultation(
-        "trial_admission", INITIATOR if canary else "reg-trial", initiator_persona_id=INITIATOR,
-        touches=("paper_canary_candidacy",) if canary else ())
+    if canary:
+        requirement = triggers.required_consultation(
+            "trial_admission", INITIATOR, initiator_persona_id=INITIATOR,
+            touches=("paper_canary_candidacy",))
+        panel_kwargs = {"persona_id": INITIATOR}
+    else:
+        requirement, panel_kwargs = trial_admission_panel()
     personas = [p.persona_id for p in requirement.participants]
     queries, prompts = [], []
 
@@ -222,7 +234,7 @@ def test_real_adapter_receives_case_and_queries_each_personas_own_memory(stack, 
     with _serve(adapter) as url:
         config = _config(stack, url + CONSULTATION_CONTRIBUTION_PATH)
         created = ConsultationServiceClient(base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT).open_persona_panel(
-            requirement, persona_id=INITIATOR, trace_id="trace-gateway")
+            requirement, trace_id="trace-gateway", **panel_kwargs)
         result = wf.run_tick(config=config, state=WorkflowStateStore(config.state_path), provider=_provider(config))
     if not memory_available:
         assert result["completed"] == 0 and not prompts
@@ -251,7 +263,9 @@ def test_cross_tenant_registry_subject_is_rejected(stack, monkeypatch):
     with pytest.raises(wf.WorkflowBlocked, match="tenant binding mismatch"):
         wf._compose_panel_case_file(config, {
             "from_persona_id": INITIATOR, "request_id": "r1",
-            "metadata": {"panel": {"touches": []}}}, {"type": "trial_admission", "id": "reg-x"})
+            "evidence_refs": ["ooda://p", CANDIDATE_REF],
+            "metadata": {"panel": {"touches": []}}},
+            {"type": "trial_admission", "id": "trial-admission-x", "candidate_digest": _digest()})
 
 
 def test_deployed_consultation_supplies_case_file_owners():
@@ -274,8 +288,8 @@ def test_case_composition_requires_explicit_caller_context(stack, monkeypatch, k
     with pytest.raises(wf.WorkflowBlocked, match="caller_context_missing"):
         wf._compose_panel_case_file(_config(stack, "http://unused"), {
             "request_id": "missing-context", "from_persona_id": INITIATOR,
-            "metadata": {"panel": {"touches": []}},
-        }, {"type": "trial_admission", "id": "reg-trial"})
+            "evidence_refs": ["ooda://p", CANDIDATE_REF], "metadata": {"panel": {"touches": []}},
+        }, {"type": "trial_admission", "id": "trial-admission-x", "candidate_digest": _digest()})
 
 
 # ---- RETRIEVAL-CASE-FILE-QUERY-ATTRIBUTION-20261130 -------------------------
@@ -298,14 +312,13 @@ def _capture_search(monkeypatch):
 def test_panel_case_file_search_carries_decision_type_and_owned_request_id(stack, monkeypatch):
     searched = _capture_search(monkeypatch)
     _bootstrap(stack)
-    requirement = triggers.required_consultation(
-        "trial_admission", "reg-trial", initiator_persona_id=INITIATOR, target_version="1")
+    requirement, panel_kwargs = trial_admission_panel()
     answers = {p.persona_id: "approve" for p in requirement.participants}
     with _provider_fake(answers) as fake:
         config = _config(stack, f"http://127.0.0.1:{fake.server_address[1]}/contribute")
         created = ConsultationServiceClient(
             base_url=stack["api"], token=SERVICE_TOKEN, tenant_id=TENANT
-        ).open_persona_panel(requirement, persona_id=INITIATOR, trace_id="trace-attr")
+        ).open_persona_panel(requirement, trace_id="trace-attr", **panel_kwargs)
         wf.run_tick(config=config, state=WorkflowStateStore(config.state_path), provider=_provider(config))
     assert searched, "the panel case file must issue its Search query"
     for body in searched:
@@ -344,3 +357,150 @@ def test_meeting_case_file_search_carries_consult_and_owned_meeting_id(tmp_path,
     assert searched[0]["caller_decision_type"] == "consult"
     assert searched[0]["source_event_id"] == created["meeting_id"]
     assert searched[0]["request_id"] == f"case-file-meeting-{created['meeting_id']}"
+
+
+# --- envelope_publication of an empty pool: the subject is the removed members still running ---
+
+def _publication_owners(monkeypatch, members, pins, *, history_status="published"):
+    calls = []
+
+    def owners_http(endpoint, path, **kwargs):
+        calls.append(path)
+        if path.endswith("/strategy-pool"):
+            return {"pool_version": 17, "members": members}
+        if path.endswith("/strategy-pool/publish-history"):
+            return {"data": {"published": {"16": {
+                "pool_version": 16, "status": history_status,
+                "members": [{"artifact_ref": r} for r in pins]}}}}
+        if path.startswith("/api/registry/entries/"):
+            ref = path.rsplit("/", 1)[1]
+            return {"registry_id": ref, "tenant_id": TENANT, "strategy_id": "drawdown",
+                    "metadata": {"underlyings": ["2330"], "instrument_class": "equity"}}
+        return {}
+
+    monkeypatch.setattr(wf.decision_case, "http_json", owners_http)
+    monkeypatch.setenv("PANTHEON_PERSONA_API_URL", "http://persona.invalid")
+    monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", "http://registry.invalid")
+    monkeypatch.setenv(wf.PUBLISH_HISTORY_URL_ENV, "http://bff.invalid")
+    return calls
+
+
+def _compose_publication(stack):
+    return wf._compose_panel_case_file(_config(stack, "http://unused"), {
+        "from_persona_id": INITIATOR, "request_id": "r-pub",
+        "metadata": {"panel": {"touches": []}}},
+        {"type": "envelope_publication", "id": "envelope-publication-x", "target_version": "17"})
+
+
+def test_empty_pool_publication_subject_is_removed_member_still_running(stack, monkeypatch):
+    _publication_owners(monkeypatch, [{"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone"])
+    case = _compose_publication(stack)
+    assert case["subject"]["member_artifact_refs"] == ["reg-gone"]
+
+
+def test_live_pool_publication_subject_is_unchanged(stack, monkeypatch):
+    calls = _publication_owners(monkeypatch, [
+        {"artifact_ref": "reg-live", "stage": "active"},
+        {"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone", "reg-live"])
+    case = _compose_publication(stack)
+    assert case["subject"]["member_artifact_refs"] == ["reg-live"]
+    assert not any(c.endswith("/publish-history") for c in calls)
+
+
+def test_member_removed_earlier_and_not_running_is_not_in_subject(stack, monkeypatch):
+    _publication_owners(monkeypatch, [
+        {"artifact_ref": "reg-old", "stage": "removed"},
+        {"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone"])
+    assert _compose_publication(stack)["subject"]["member_artifact_refs"] == ["reg-gone"]
+
+
+@pytest.mark.parametrize("pins,status", [([], "published"), (["reg-old"], "dispatched")])
+def test_empty_pool_with_nothing_running_blocks_with_named_reason(stack, monkeypatch, pins, status):
+    _publication_owners(monkeypatch, [{"artifact_ref": "reg-gone", "stage": "removed"}], pins,
+                        history_status=status)
+    with pytest.raises(wf.WorkflowBlocked, match="running envelope holds no removed member"):
+        _compose_publication(stack)
+
+
+def test_empty_pool_without_publish_history_owner_names_the_gap(stack, monkeypatch):
+    _publication_owners(monkeypatch, [{"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone"])
+    monkeypatch.delenv(wf.PUBLISH_HISTORY_URL_ENV)
+    with pytest.raises(wf.WorkflowBlocked, match="publish history owner unconfigured"):
+        _compose_publication(stack)
+
+
+# --- trial_admission subject is the candidate artifact the request carries, not the decision id ---
+
+def _registry_paths(monkeypatch):
+    real, paths = wf.decision_case.http_json, []
+
+    def spy(endpoint, path, **kwargs):
+        paths.append(path)
+        return real(endpoint, path, **kwargs)
+
+    monkeypatch.setattr(wf.decision_case, "http_json", spy)
+    return paths
+
+
+def _request(evidence_refs):
+    return {"from_persona_id": INITIATOR, "request_id": "r-trial", "evidence_refs": evidence_refs,
+            "metadata": {"panel": {"touches": []}}}
+
+
+def _decision(**over):
+    requirement, kwargs = trial_admission_panel()
+    gated = requirement.to_panel_metadata()["gated_decision"]
+    return {**gated, **over}, kwargs
+
+
+def test_trial_admission_composes_on_the_candidate_not_the_decision_id(stack, monkeypatch):
+    paths = _registry_paths(monkeypatch)
+    decision, kwargs = _decision()
+    assert decision["id"].startswith("trial-admission-") and decision["candidate_digest"] == _digest()
+    case = wf._compose_panel_case_file(_config(stack, "http://unused"), _request(kwargs["evidence_refs"]), decision)
+    assert case["subject"]["member_artifact_refs"] == [CANDIDATE_REF]
+    registry_reads = [p for p in paths if p.startswith("/api/registry/entries/")]
+    assert set(registry_reads) == {"/api/registry/entries/" + CANDIDATE_REF}
+    assert not any("trial-admission-" in p for p in paths)
+
+
+def test_trial_admission_candidate_digest_mismatch_blocks(stack):
+    decision, kwargs = _decision(candidate_digest=_digest(checksum="sha256:" + "d" * 64))
+    with pytest.raises(wf.WorkflowBlocked, match="candidate digest mismatch"):
+        wf._compose_panel_case_file(_config(stack, "http://unused"), _request(kwargs["evidence_refs"]), decision)
+
+
+@pytest.mark.parametrize("refs", [["ooda://packet-1"], [], ["ooda://packet-1", "reg-a", "reg-b"]],
+                         ids=["no-candidate", "empty", "two-candidates"])
+def test_trial_admission_without_exactly_one_candidate_ref_blocks(stack, monkeypatch, refs):
+    paths = _registry_paths(monkeypatch)
+    decision, _ = _decision()
+    with pytest.raises(wf.WorkflowBlocked, match="exactly one candidate artifact_ref"):
+        wf._compose_panel_case_file(_config(stack, "http://unused"), _request(refs), decision)
+    assert not any(p.startswith("/api/registry/entries/") for p in paths)
+
+def test_publish_history_read_sends_the_issued_reader_token(stack, monkeypatch, tmp_path):
+    seen = {}
+    _publication_owners(monkeypatch, [{"artifact_ref": "reg-gone", "stage": "removed"}], ["reg-gone"])
+
+    def owners_http(endpoint, path, **kwargs):
+        if path.endswith("/publish-history"):
+            seen["url"], seen["token"] = endpoint.base_url if hasattr(endpoint, "base_url") else endpoint.url, endpoint.token
+            return {"data": {"published": {"16": {"pool_version": 16, "status": "published",
+                                                  "members": [{"artifact_ref": "reg-gone"}]}}}}
+        if path.endswith("/strategy-pool"):
+            return {"pool_version": 17, "members": [{"artifact_ref": "reg-gone", "stage": "removed"}]}
+        if path.startswith("/api/registry/entries/"):
+            return {"registry_id": "reg-gone", "tenant_id": TENANT, "strategy_id": "drawdown",
+                    "metadata": {"underlyings": ["2330"], "instrument_class": "equity"}}
+        return {}
+
+    monkeypatch.setattr(wf.decision_case, "http_json", owners_http)
+    token_file = tmp_path / "history-token"
+    token_file.write_text("issued-history-reader")
+    token_file.chmod(0o600)
+    monkeypatch.delenv(wf.CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(wf.CASE_FILE_PUBLISH_HISTORY_TOKEN_ENV + "_FILE", str(token_file))
+    case = _compose_publication(stack)
+    assert case["subject"]["member_artifact_refs"] == ["reg-gone"]
+    assert seen["token"] == "issued-history-reader"

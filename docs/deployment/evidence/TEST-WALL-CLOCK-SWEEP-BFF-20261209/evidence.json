@@ -1,0 +1,296 @@
+{
+  "schema_version": 1,
+  "task_id": "TEST-WALL-CLOCK-SWEEP-BFF-20261209",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "generated_at_utc": "2026-12-09T03:56:21Z",
+  "rule": "docs/operations/test-wall-clock-baseline/README.md",
+  "baseline_area": "bff",
+  "baseline_summary": {
+    "pending_entries_before": 44,
+    "pending_assertions_before": 59,
+    "static_guard_false_negatives_also_swept": 9,
+    "total_wall_clock_assertions_removed": 68,
+    "pending_entries_after": 0,
+    "allowed_entries_retained": 2,
+    "allowed_functions": [
+      "services/control-plane/bff/tests/test_meetings_human_inbox.py::test_common_owner_deadline_never_extends_parent",
+      "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py::test_gen2_servant_paper_book_drawdown_actions_redraft_passes_gen2_binding_id_and_renews"
+    ],
+    "check_command": ".venv-pantheon/bin/python3 scripts/check_test_wall_clock.py check",
+    "check_status": "ok"
+  },
+  "test_only_scope": {
+    "product_files_modified": 0,
+    "changed_test_files_count": 24,
+    "baseline_file_updated": "docs/operations/test-wall-clock-baseline/bff.json",
+    "retries_or_flaky_markers_added": false,
+    "thresholds_raised": false,
+    "new_skips_added": false,
+    "tests_removed": 0
+  },
+  "regression_injection_summary": {
+    "total_changed_files": 24,
+    "all_caught_and_reverted_passed": true,
+    "injections_committed": false,
+    "raw_proofs_sha256": "f16dffc6b2ab4df2c21039a01f17ff611cb20602a282b53851312d144bfe69d7"
+  },
+  "duration_comparison_same_host": {
+    "command_per_file": "PYTHONPATH=.:services/control-plane/bff .venv-pantheon/bin/python3 -m pytest -q --durations=0 <file>",
+    "before_total_pytest_seconds": 409.41,
+    "after_total_pytest_seconds": 335.24,
+    "delta_total_pytest_seconds": -74.17,
+    "before_total_wall_seconds": 507.61,
+    "after_total_wall_seconds": 437.59,
+    "total_did_not_grow": true,
+    "before_raw_sha256": "f9b465e9ed02987cc6ec589dbf3fa1e22fa257c4aa7b9fede6b4c91e8ea0a0d7",
+    "after_raw_sha256": "803eabb8695e5d342e2e3f0c413f1499deb6d9792e24d6fa4a6dee7c0119d9f0"
+  },
+  "cpu_load_stress_verification": {
+    "command": "python3 scratch/run_cpu_stress.py scratch/cpu_stress.json 5 5 (12 multiprocessing CPU burners saturating all 12 host cores while running 5 consecutive passes of all 24 changed test files via isolated .venv-pantheon/bin/python3 -m pytest -q <file>)",
+    "host_cores": 12,
+    "cpu_burner_processes": 12,
+    "runs_requested": 5,
+    "all_passed": true,
+    "raw_runs_sha256": "10c3fa6f0e7c2c023fb59c89ed7b1904b86c1f9fdfd7fe4c8effb49085f2d2cd",
+    "runs": [
+      "run=1 passed=True files=24/24 wall=237.937s loadavg=[21.95, 19.18, 13.38]",
+      "run=2 passed=True files=24/24 wall=197.419s loadavg=[22.25, 20.84, 15.16]",
+      "run=3 passed=True files=24/24 wall=182.787s loadavg=[20.43, 20.64, 16.12]",
+      "run=4 passed=True files=24/24 wall=184.59s loadavg=[21.09, 20.98, 17.08]",
+      "run=5 passed=True files=24/24 wall=221.806s loadavg=[20.98, 21.41, 18.11]"
+    ]
+  },
+  "remaining_polling_waits_and_ordering_sleeps_for_next_stage": {
+    "total_polling_waits_with_deadlines": 1,
+    "total_ordering_or_delay_sleeps": 17,
+    "raw_scan_sha256": "dac9e819a687574aceb2bfed2b9d64b61fab8b21506f76dd8e355a583271e69a"
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-QUARTER-EVIDENCE-PG-ADMISSION-DRIFT-20261209",
+      "register_class": "RC1 / BFF trading-scope admission test drift",
+      "file": "services/control-plane/bff/tests/test_quarter_evidence_linked_filter.py",
+      "summary": "Pre-existing failure on untouched dev when real PostgreSQL is configured (SOURCE_INGEST_TEST_POSTGRES_DSN set): BFF-COCKPIT-TRADING-OVERVIEW-20261201 (7c9c7161d) narrowed quarterly-ranking admission to trading-scope personas and updated test_quarterly_ranking_read_latency.py from >= 166 to >= 1, but missed test_quarter_evidence_linked_filter.py::test_real_postgres_owner_and_four_concurrent_bff_routes because CI skips it without Postgres. Reconciled on line 161 so /bff/management/persona-league keeps >= 166 while trading-scope-admitted ranking routes assert >= 1.",
+      "disposition": "reconciled in test_quarter_evidence_linked_filter.py and logged in handoff for coordinator register review"
+    }
+  ],
+  "files": [
+    {
+      "path": "services/control-plane/bff/evolution/test_journal_phases.py",
+      "assertions_removed": 1,
+      "replacement_kind": "event_proof_barrier",
+      "rewrite": "Replaced wall/Server-Timing bounds + 200ms sleeps with threading.Barrier proofs (owner_lists=5, pool_versions=4, surfaces=8, page_projection=5, forbidden=8).",
+      "duration_s": {"before": 10.96, "after": 3.87, "delta": -7.09, "after_summary": "5 passed, 1 warning in 3.87s"},
+      "regression_injection": {"nodeid": "test_independent_owner_phases_overlap", "product_files": ["services/control-plane/bff/evolution/router.py"], "injected": "Serialize _parallel_map in evolution/router.py so independent journal owner phases run sequentially instead of overlapping", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/test_bff_downstream_health_monitor.py",
+      "assertions_removed": 10,
+      "replacement_kind": "event_proof_and_patched_clock",
+      "rewrite": "Replaced 7 flagged + 3 hidden wall-clock bounds (write-lock/maintenance/SQLite loop-gap/flush elapsed) with Event proofs; patched downstream_health_monitor.time.time for prune cadence and 60s/15m backoff ceilings.",
+      "duration_s": {"before": 64.53, "after": 36.83, "delta": -27.7, "after_summary": "97 passed, 1 warning in 36.83s"},
+      "regression_injection": {"nodeid": "TestIncidentDeliveryRetryWindow::test_incident_backoff_hard_ceiling_is_sixty_seconds", "product_files": ["services/control-plane/bff/downstream_health_monitor.py"], "injected": "Drop INCIDENT_MAX_BACKOFF_SECONDS 60s hard cap in fail_delivery so large incident_max_backoff_seconds exceeds 60s", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 4}
+    },
+    {
+      "path": "services/control-plane/bff/test_downstream_health_monitor.py",
+      "assertions_removed": 3,
+      "replacement_kind": "structural_count_and_event_proof",
+      "rewrite": "Removed writer_waits_ms/prune_holds_ms wall checks; kept bounded batch size (<=_DELIVERY_PRUNE_BATCH_SIZE), total pruned, and Condition-gated writer count > 10.",
+      "duration_s": {"before": 73.27, "after": 54.23, "delta": -19.04, "after_summary": "84 passed in 54.23s"},
+      "regression_injection": {"nodeid": "TestBoundedHealthPruneAtHostedScale::test_500k_plus_outbox_and_870k_dead_letter_backlog_drain_under_500ms", "product_files": ["services/control-plane/bff/downstream_health_monitor.py"], "injected": "Double prune_retained_history batch limit so a single prune call removes more than _DELIVERY_PRUNE_BATCH_SIZE rows", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 1}
+    },
+    {
+      "path": "services/control-plane/bff/test_mgmt_load_005_read_concurrency.py",
+      "assertions_removed": 19,
+      "replacement_kind": "event_proof_and_structural_count",
+      "rewrite": "Replaced 19 elapsed bounds across 13 tests with entered/release/finished Event proofs, narrow-port call count == 1 + legacy guard, and default evidence budget > 0.62s.",
+      "duration_s": {"before": 12.65, "after": 10.12, "delta": -2.53, "after_summary": "19 passed, 1 warning in 10.12s"},
+      "regression_injection": {"nodeid": "test_alerts_timeout_returns_degraded_envelope_without_hanging", "product_files": ["services/control-plane/bff/personas/routes/common.py"], "injected": "Drop timeout=budget on asyncio.wait in run_management_read so slow reads block until completion instead of degrading", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 1}
+    },
+    {
+      "path": "services/control-plane/bff/test_tj_e2e_005_trade_journeys_read_api.py",
+      "assertions_removed": 1,
+      "replacement_kind": "structural_count",
+      "rewrite": "Replaced elapsed < 2.0s with spy proving 1 reader.page_journeys(page_size=50) call, 50 items, next_page_token set, and 0 N+1 get_journey calls.",
+      "duration_s": {"before": 8.04, "after": 7.59, "delta": -0.45, "after_summary": "38 passed, 1 warning in 7.59s"},
+      "regression_injection": {"nodeid": "test_tj_e2e_005_list_pagination_handles_many_journeys_within_budget", "product_files": ["services/control-plane/bff/trade_journeys.py"], "injected": "Ignore requested page_size in trade_journeys list route and fetch MAX_PAGE_SIZE instead of 50", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_agora_interaction_worker_runtime_wiring.py",
+      "assertions_removed": 1,
+      "replacement_kind": "non_asserted_wait_timeout_and_structural_import_guard",
+      "rewrite": "Replaced elapsed < 5.0s with non-asserted subprocess timeout=10.0 and sys.modules check proving --healthcheck never imports fastapi/sqlalchemy/psycopg/agora.",
+      "duration_s": {"before": 4.17, "after": 4.4, "delta": 0.23, "after_summary": "8 passed, 2 warnings in 4.40s"},
+      "regression_injection": {"nodeid": "test_healthcheck_cold_start_under_5s_deadline", "product_files": ["scripts/run_agora_interaction_worker.py"], "injected": "Import heavy fastapi framework at top level of scripts/run_agora_interaction_worker.py before --healthcheck", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_artifact_catalog_indexed_paging.py",
+      "assertions_removed": 1,
+      "replacement_kind": "structural_count",
+      "rewrite": "Removed 31-iteration timing loop and median_ms ratio; proved flat 1-call-per-owner and <= 21 rows-read-per-page across 1x and 10x population.",
+      "duration_s": {"before": 2.1, "after": 1.88, "delta": -0.22, "after_summary": "18 passed, 2 warnings in 1.88s"},
+      "regression_injection": {"nodeid": "test_ten_times_population_keeps_per_page_rows_and_latency_flat", "product_files": ["services/control-plane/bff/research/service.py"], "injected": "Over-fetch 5x page_size from registry owner in _list_artifact_catalog_paged", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_artifact_catalog_registry.py",
+      "assertions_removed": 1,
+      "replacement_kind": "structural_count",
+      "rewrite": "Replaced first_page_latency_ms < 1000ms with owner call counts (1 registry HTTP call, <=2 research list calls, 0 detail fetches) and < 16 KB first page.",
+      "duration_s": {"before": 2.08, "after": 1.99, "delta": -0.09, "after_summary": "4 passed, 3 warnings in 1.99s"},
+      "regression_injection": {"nodeid": "test_artifact_catalog_merges_251_registry_bundles_and_2_research_outputs_newest_first_and_pages_all", "product_files": ["services/control-plane/bff/ports/research_knowledge_source.py"], "injected": "Issue a duplicate _registry_http_get inside read_registry_strategy_artifacts_page so first page makes 2 registry HTTP calls instead of 1", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_attribution_views.py",
+      "assertions_removed": 1,
+      "replacement_kind": "structural_count",
+      "rewrite": "Replaced perf_counter < budget with per-route bounded owner HTTP call counts (<=1 for 200-record list, <=2 for detail and shadow) and status == ok.",
+      "duration_s": {"before": 35.6, "after": 34.36, "delta": -1.24, "after_summary": "12 passed, 3 warnings in 34.36s"},
+      "regression_injection": {"nodeid": "test_reads_complete_within_management_gate_budget", "product_files": ["services/control-plane/bff/attribution/client.py"], "injected": "Issue a duplicate owner HTTP call inside AttributionServiceClient.list_records", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_bff_lifespan_background_work.py",
+      "assertions_removed": 4,
+      "replacement_kind": "event_proof_and_structural_cycle_count",
+      "rewrite": "Replaced polling-loop elapsed assertions in 3 lifespan tests with asyncio.Event on _probe_all and probe cycle count checks (<=2 observed, ==1 reconcile).",
+      "duration_s": {"before": 3.05, "after": 2.96, "delta": -0.09, "after_summary": "4 passed, 2 warnings in 2.96s"},
+      "regression_injection": {"nodeid": "test_lifespan_monitor_reconciles_orphaned_infrastructure_incidents_within_one_interval", "product_files": ["services/control-plane/bff/downstream_health_monitor.py"], "injected": "Skip reconcile_orphaned_incidents_sync at the end of _probe_targets", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py",
+      "assertions_removed": 4,
+      "replacement_kind": "event_proof",
+      "rewrite": "Swept static-guard false negative (reported in TEST-WALL-CLOCK-GUARD-20261209): replaced 5s/4s sleeps and 4 timings<1.0s checks with entered/release/finished Events proving /bff/me, /bff/auth/readiness, and /livez finish while blocking reads stay held.",
+      "duration_s": {"before": 23.8, "after": 15.37, "delta": -8.43, "after_summary": "5 passed, 123 warnings in 15.37s"},
+      "regression_injection": {"nodeid": "test_me_and_readiness_stay_responsive_while_persona_league_blocks", "product_files": ["services/control-plane/bff/personas/routes/ranking.py"], "injected": "Convert /bff/management/persona-league handler from def to async def so blocking PersonaService.get_persona_league stalls the event loop", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 2}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_evidence_source_backend.py",
+      "assertions_removed": 1,
+      "replacement_kind": "event_proof",
+      "rewrite": "Replaced 12s sleep + elapsed bound with entered/release/finished Events on _RealHttpOwnerServer proving unavailable + null summary while owner is still held.",
+      "duration_s": {"before": 22.95, "after": 22.71, "delta": -0.24, "after_summary": "12 passed, 3 warnings in 22.71s"},
+      "regression_injection": {"nodeid": "test_hung_owner_is_unavailable_inside_route_budget_with_null_summary", "product_files": ["services/control-plane/bff/management_read_models/router.py", "services/control-plane/bff/ports/research_knowledge_source.py"], "injected": "Raise route and owner evidence read timeouts past the 12s hung-owner hold so route waits for hung owner instead of returning unavailable", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 1}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_human_inbox_governance_latency.py",
+      "assertions_removed": 4,
+      "replacement_kind": "event_proof_barrier_and_hold",
+      "rewrite": "Replaced 0.35-0.6s sleeps and 4 elapsed bounds with 3-party threading.Barrier overlap proofs (in-process + real HTTP) and entered/release/finished timeout holds.",
+      "duration_s": {"before": 7.41, "after": 4.83, "delta": -2.58, "after_summary": "6 passed, 3 warnings in 4.83s"},
+      "regression_injection": {"nodeid": "test_three_delayed_governance_sources_complete_within_one_second_budget_and_dedupe_approvals", "product_files": ["services/control-plane/bff/management_read_models/service.py"], "injected": "Disable concurrent prewarm of the 3 governance review readers in ManagementService.get_human_inbox so they serialize", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 3}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_human_inbox_truth.py",
+      "assertions_removed": 2,
+      "replacement_kind": "structural_count_and_event_proof",
+      "rewrite": "Replaced elapsed < 2.5s with owner.rows_returned == [7, 7] (open_only filter); replaced elapsed < budget with Event proof while StalledSocket stays held.",
+      "duration_s": {"before": 18.09, "after": 18.45, "delta": 0.36, "after_summary": "30 passed, 3 warnings in 18.45s"},
+      "regression_injection": {"nodeid": "test_open_incidents_and_proposed_approvals_are_listed_with_one_filtered_owner_read", "product_files": ["services/control-plane/bff/ports/lifecycle_telemetry_governance.py"], "injected": "Drop open_only=true query parameter in DomainIncidentPort.list_incidents so all 2600 incidents are fetched unfiltered", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 2}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_management_read_budget.py",
+      "assertions_removed": 1,
+      "replacement_kind": "event_proof",
+      "rewrite": "Replaced 0.30s sleeps and elapsed < 0.25s with entered/release/finished Events proving typed unavailable/read_timeout while slow_registry stays held.",
+      "duration_s": {"before": 1.44, "after": 1.12, "delta": -0.32, "after_summary": "4 passed, 4 warnings in 1.12s"},
+      "regression_injection": {"nodeid": "test_data_sources_times_out_as_typed_unavailable_not_a_healthy_cache", "product_files": ["services/control-plane/bff/console_gap/datasources.py"], "injected": "Bypass bounded async read_source_connector_registry in /bff/management/data-sources and call store.get_source_connector_registry() synchronously", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_meetings_views.py",
+      "assertions_removed": 1,
+      "replacement_kind": "structural_count",
+      "rewrite": "Removed elapsed < budget; kept exact owner HTTP call counts (2 meetings list, 1 proposals/catalogue/detail) plus non-degraded check.",
+      "duration_s": {"before": 12.09, "after": 11.31, "delta": -0.78, "after_summary": "43 passed, 3 warnings in 11.31s"},
+      "regression_injection": {"nodeid": "test_200_meetings_reads_complete_within_management_gate_budget", "product_files": ["services/control-plane/bff/meetings/client.py"], "injected": "Issue an extra owner HTTP call inside ConsultationServiceClient.list_meetings", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_persona_fleet_current_latency.py",
+      "assertions_removed": 1,
+      "replacement_kind": "event_proof_barrier",
+      "rewrite": "Replaced 0.4s sleeps and elapsed < _DELAY * 4 with 3-party threading.Barrier across include_market_persona_defaults=True calls (personas/league/pools).",
+      "duration_s": {"before": 2.08, "after": 0.87, "delta": -1.21, "after_summary": "4 passed, 3 warnings in 0.87s"},
+      "regression_injection": {"nodeid": "test_delayed_defaults_league_and_pools_overlap_instead_of_serializing", "product_files": ["services/control-plane/bff/personas/service.py"], "injected": "Remove _fleet_capital_pools_with_defaults from concurrent fleet prefetch so it runs serially after directory", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_quarter_evidence_linked_filter.py",
+      "assertions_removed": 2,
+      "replacement_kind": "structural_count",
+      "rewrite": "Removed elapsed/seconds/wall bounds; asserted 4 filtered pages for 1800 linked rows, 0 summary calls, include_summary=false & linked_entity_types hints, <=16 pages across 4 routes; reconciled stale Postgres persona_count>=166 on trading-scope-admitted ranking routes.",
+      "duration_s": {"before": 11.27, "after": 9.56, "delta": -1.71, "after_summary": "8 passed, 3 warnings in 9.56s"},
+      "regression_injection": {"nodeid": "test_real_postgres_owner_and_four_concurrent_bff_routes", "product_files": ["services/control-plane/bff/personas/service.py"], "injected": "Drop include_summary=False hint in _pm12_read_all_evidence_pages so owner computes summary on every quarter page", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py",
+      "assertions_removed": 3,
+      "replacement_kind": "event_proof_and_patched_clock",
+      "rewrite": "Replaced sleeps and 3 took < 0.25s bounds with entered/release/finished Events on single/multi-page offset paths and patched time.monotonic + held 4th page on opaque path.",
+      "duration_s": {"before": 25.22, "after": 21.58, "delta": -3.64, "after_summary": "36 passed, 3 warnings in 21.58s"},
+      "regression_injection": {"nodeid": "test_deadline_is_enforced_on_every_path", "product_files": ["services/control-plane/bff/personas/service.py"], "injected": "Drop timeout enforcement in _pm12_read_all_evidence_pages._wait so stalled owner pages block until completion", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 1}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_shell_summary_jobs_read.py",
+      "assertions_removed": 2,
+      "replacement_kind": "event_proof_and_structural_count",
+      "rewrite": "Replaced stalled elapsed < 1.2s with Event hold on HTTP training_session source; replaced shell_elapsed < 2.0s with spy proving 1 filtered active call (18 vs 9000 runs).",
+      "duration_s": {"before": 24.37, "after": 22.57, "delta": -1.8, "after_summary": "13 passed, 3 warnings in 22.57s"},
+      "regression_injection": {"nodeid": "test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner_pages", "product_files": ["services/control-plane/bff/ports/job_read.py"], "injected": "Drop active status query parameter on bounded source_ingestion job reads so shell summary pages all 9000 runs instead of 1 filtered page of 18", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 1, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_strategies_list_fanout_read.py",
+      "assertions_removed": 1,
+      "replacement_kind": "structural_count",
+      "rewrite": "Swept static-guard false negative (reported in TEST-WALL-CLOCK-GUARD-20261209): replaced latency=0.54s + p95_seconds<2.0s in test_nine_read_fanout_p95 with structural len(calls)==1 memo-reuse proof across all 20 nine-read fanout rounds.",
+      "duration_s": {"before": 21.81, "after": 22.89, "delta": 1.08, "after_summary": "9 passed, 3 warnings in 22.89s"},
+      "regression_injection": {"nodeid": "test_nine_read_fanout_p95", "product_files": ["services/control-plane/bff/ports/research_knowledge_source.py"], "injected": "Set STRATEGY_SUMMARY_MEMO_SECONDS = 0.0 so 20 nine-read fanout rounds bypass memo and hit the registry owner repeatedly", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 1}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_strategy_list_latency.py",
+      "assertions_removed": 1,
+      "replacement_kind": "event_proof_barrier_and_structural_count",
+      "rewrite": "Replaced 0.3s sleep and elapsed_ms < 1200 with 2-party threading.Barrier proving continuation + exclude_state=draft overlap alongside len(calls) <= 3.",
+      "duration_s": {"before": 4.15, "after": 6.34, "delta": 2.19, "after_summary": "8 passed, 1 skipped, 3 warnings in 6.34s"},
+      "regression_injection": {"nodeid": "test_scale_7500_default_page_bounded_overlapped_reads_within_sla", "product_files": ["services/control-plane/bff/strategies/service.py"], "injected": "Ignore submit_overlap_fn in _hide_retired_unfiltered_page_impl so draft-excluded read runs serially instead of overlapping", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_strategy_operational_status.py",
+      "assertions_removed": 2,
+      "replacement_kind": "event_proof_and_barrier",
+      "rewrite": "Removed Timer(0.8)+elapsed<0.6s (asserted blockers unfinished on 503); swept hidden overlap span bound (0.4s sleeps + max(r0,d0)<min(r1,d1)) using 2-party threading.Barrier.",
+      "duration_s": {"before": 8.26, "after": 9.34, "delta": 1.08, "after_summary": "39 passed, 3 warnings in 9.34s"},
+      "regression_injection": {"nodeid": "test_default_list_pool_contention_fails_truthfully_within_request_deadline", "product_files": ["services/control-plane/bff/strategies/routes/collection.py"], "injected": "Drop remaining_management_read_budget timeout in _join_owner_read so saturated pool waits past the request deadline", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 1}
+    },
+    {
+      "path": "services/control-plane/bff/tests/test_strategy_registry_owner_prerequisite.py",
+      "assertions_removed": 1,
+      "replacement_kind": "event_proof",
+      "rewrite": "Replaced 2s stall and 0.8 <= elapsed < 1.9 with accepted/release/closed Events and timeout=0.1s proving TimeoutError fired after TCP accept while peer stayed stalled.",
+      "duration_s": {"before": 10.02, "after": 10.07, "delta": 0.05, "after_summary": "54 passed, 2 warnings in 10.07s"},
+      "regression_injection": {"nodeid": "TestHttpRequestJsonMethodDispatch::test_timeout_raises_when_owner_does_not_respond", "product_files": ["services/control-plane/bff/command_adapters/base.py"], "injected": "Ignore explicit caller timeout in http_request_json fallback path and always use _DEFAULT_REQUEST_TIMEOUT", "inj_rc": 1, "rev_rc": 0},
+      "remaining_next_stage": {"polling_waits": 0, "ordering_sleeps": 0}
+    }
+  ]
+}

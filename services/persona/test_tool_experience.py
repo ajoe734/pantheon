@@ -1,0 +1,1359 @@
+"""Comprehensive unit, contract, negative, and real-HTTP 2-cycle E2E tests for P3-B tool usage experience."""
+from __future__ import annotations
+
+import copy
+import json
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Mapping
+
+import pytest
+import uvicorn
+
+from integrations.openclaw.persona_ooda_runtime import PersonaOodaTurn
+from services.memory import main as memory_main
+from services.memory.institutional_memory_store import InstitutionalMemoryStore
+from services.memory.learn_feedback_writeback import (
+    LearnFeedbackUnauthorizedError,
+    LearnFeedbackWritebackError,
+    write_learn_feedback,
+)
+from services.memory.persona_memory_store import PersonaMemoryStore
+from services.persona.cron_ooda_closure import append_ooda_packet
+from services.persona.harness import HarnessSurface, PersistentHarnessOwner, PersonaPatch, precheck
+from services.persona.harness_shadow_eval import DenyAllReplayProvider, run_shadow_comparison
+from services.persona.persona_cycle_controller import CycleOwners, PersonaCycleController
+from services.persona.tool_experience import (
+    TOOL_EXPERIENCE_KIND,
+    TOOL_EXPERIENCE_SCHEMA_VERSION,
+    ToolExperienceError,
+    consolidate_tool_measurements_for_experience,
+    main as probe_cli_main,
+    probe_p3b_tool_experience,
+    project_relevant_tool_experiences,
+    read_canonical_tool_experiences_http,
+    run_authorized_tool_canary_comparison,
+)
+from services.persona.tool_usage_measurements import PersistentToolMeasurementOwner
+from services.persona.write_owner import (
+    CreatePersonaRequest,
+    PersistentCapabilitySnapshotOwner,
+    PersistentPersonaOwner,
+    UpsertCapabilitySnapshotRequest,
+    create_app as create_persona_app,
+)
+from services.runtime_auth_inbound import encode_jwt_hs256
+
+TEST_SECRET = "p3b-test-jwt-secret-only"
+BASE_HARNESS_SURFACE = {
+    "identity_inputs": ["Paper research persona; evaluate tool evidence before choosing."],
+    "guardrails": {
+        "allowed_tools": ["research.statsmodels.ols", "research.quantlib.vol"],
+        "forbidden_solo_actions": ["trial_admission", "harness_patch"],
+    },
+    "consult_policy": [
+        {"action": "trial_admission", "required_roles": ["risk_persona"]},
+        {"action": "harness_patch", "required_roles": ["risk_persona", "red_team"]},
+    ],
+    "tool_guidance": {
+        "research.statsmodels.ols": "Run OLS regression on governed daily bars.",
+        "research.quantlib.vol": "Compute volatility surface metrics on governed dataset.",
+    },
+    "skills": [
+        {
+            "name": "harness",
+            "trigger": "When reviewing harness changes",
+            "scripts": ["services/persona/harness.py"],
+            "guidance": "Precheck before shadow eval.",
+        }
+    ],
+    "workflow": {"cadence_seconds": 3600, "steps": ["observe", "consult", "review"]},
+    "cycle_thresholds": {"minimum_evidence_count": 1, "minimum_confidence": 0.6},
+    "memory_retrieval_policy": {"scopes": ["own_private"], "max_items": 10, "minimum_confidence": 0.6},
+}
+
+
+def _jwt(
+    *,
+    sub: str = "persona-svc-actor",
+    roles: list[str] | None = None,
+    tenant_id: str = "tenant-a",
+) -> str:
+    return encode_jwt_hs256(
+        {
+            "sub": sub,
+            "roles": roles or ["persona.admin", "persona-svc", "memory-writer"],
+            "tenant_id": tenant_id,
+            "exp": 4102444800,
+        },
+        secret=TEST_SECRET,
+    )
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@contextmanager
+def _serve_uvicorn(app: Any):
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if server.started:
+            break
+        time.sleep(0.05)
+    assert server.started, "uvicorn server failed to start"
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    body: Mapping[str, Any] | None = None,
+) -> tuple[int, Any]:
+    raw = json.dumps(dict(body)).encode("utf-8") if body is not None else None
+    hdrs = {"Accept": "application/json", **(dict(headers) if headers else {})}
+    if raw is not None:
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=raw, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = json.loads(exc.read().decode("utf-8") or "{}")
+        except Exception:
+            err_body = {}
+        return exc.code, err_body
+
+
+def _make_receipt(
+    *,
+    source_event_id: str,
+    attempt_id: str,
+    work_ref: str,
+    tool: str = "research.statsmodels.ols",
+    tool_version: str = "1.0.0",
+    profile_revision: str = "rev-1",
+    tenant_id: str = "tenant-a",
+    persona_id: str = "p-alpha",
+    outcome_category: str = "success",
+    duration_ms: int = 120,
+    cost_amount: float | str = 0.0,
+    cost_source: str = "pantheon_research_local_compute_zero_marginal",
+    billing_kind: str = "owner_metered",
+    producer: str = "openclaw-tool-broker",
+    source_kind: str = "broker_receipt",
+    server_id: str = "research-worker-gateway",
+    repro_status: str = "verified",
+    quality_status: str = "pass",
+    started_at: str = "2026-12-06T09:00:00Z",
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    rec: dict[str, Any] = {
+        "source_event_id": source_event_id,
+        "attempt_id": attempt_id,
+        "work_ref": work_ref,
+        "run_ref": f"run-{work_ref}",
+        "tenant_id": tenant_id,
+        "persona_id": persona_id,
+        "producer": producer,
+        "producer_revision": "git-abc123",
+        "source_kind": source_kind,
+        "effective_tool": tool,
+        "tool_version": tool_version,
+        "server_id": server_id,
+        "profile_revision": profile_revision,
+        "outcome": outcome_category,
+        "outcome_category": outcome_category,
+        "reason": "ok" if outcome_category == "success" else f"tool_{outcome_category}",
+        "cost": {
+            "amount": cost_amount,
+            "currency": "USD",
+            "unit": "call",
+            "quantity": 1,
+            "billing_kind": billing_kind,
+            "source": cost_source,
+            "is_estimated": billing_kind != "owner_metered",
+        },
+        "timing": {
+            "started_at": started_at,
+            "completed_at": started_at,
+            "monotonic_duration_ms": duration_ms,
+            "retryable": outcome_category in {"timeout", "upstream_error", "rate_limited"},
+        },
+        "reproducibility": {
+            "status": repro_status,
+            "input_digest": "sha256:in1",
+            "code_digest": "sha256:code1",
+            "env_digest": "sha256:env1",
+        },
+        "evidence_quality": {
+            "overall_status": quality_status,
+            "assessed_by": "research-owner",
+            "checks": {
+                "provenance_traceable": {"status": "pass", "reason": "ok"},
+                "pit_and_entitlement_complete": {"status": "pass", "reason": "ok"},
+                "independent_readback": {"status": "pass", "reason": "ok"},
+                "sample_and_method_fit": {"status": "pass" if quality_status == "pass" else "fail", "reason": "ok"},
+            },
+            "missing_dimensions": [],
+        },
+        "artifact_refs": [f"research://artifacts/{work_ref}"],
+        "receipt_digest": f"sha256:rcpt-{source_event_id}",
+    }
+    if extra:
+        rec.update(dict(extra))
+    return rec
+
+
+# ---------------------------------------------------------------------------
+# 1. Pre-consolidation hygiene, sample sufficiency, synonyms, retries, confounders
+# ---------------------------------------------------------------------------
+
+def test_preconsolidation_synonyms_retries_shared_provider_outage_and_sample_sufficiency():
+    # A. Simulation-only receipts -> held as non-canonical observation, write_eligible=False.
+    sim_receipts = [
+        _make_receipt(
+            source_event_id="ev-sim-1",
+            attempt_id="att-sim-1",
+            work_ref="work-sim-1",
+            producer="sim-worker",
+            extra={"is_simulation": True},
+        ),
+        _make_receipt(
+            source_event_id="ev-sim-2",
+            attempt_id="att-sim-2",
+            work_ref="work-sim-2",
+            producer="sim-worker",
+            extra={"is_simulation": True},
+        ),
+    ]
+    held_sim = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="momentum_stat_test",
+        target_tool="research.statsmodels.ols",
+        receipts=sim_receipts,
+        applicable_data={"market": "TW", "dataset_refs": ["dataset://tw-daily-v1"]},
+    )
+    assert held_sim["status"] == "observation_held"
+    assert held_sim["reason"] == "simulation_only_wait_real_evidence"
+    assert held_sim["write_eligible"] is False
+    assert held_sim["writeback_payload"] is None
+
+    # B. Insufficient real works (only 1 distinct work, even with 3 retry attempts!) -> observation_held!
+    single_work_with_retries = [
+        _make_receipt(source_event_id="ev-r1", attempt_id="att-1", work_ref="work-1", outcome_category="timeout", duration_ms=5000, cost_amount=0.02, cost_source="gateway_meter"),
+        _make_receipt(source_event_id="ev-r2", attempt_id="att-2", work_ref="work-1", outcome_category="timeout", duration_ms=5100, cost_amount=0.02, cost_source="gateway_meter"),
+        _make_receipt(source_event_id="ev-r3", attempt_id="att-3", work_ref="work-1", outcome_category="success", duration_ms=210, cost_amount=0.02, cost_source="gateway_meter"),
+    ]
+    held_small = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="momentum_stat_test",
+        target_tool="research.statsmodels.ols",
+        receipts=single_work_with_retries,
+        applicable_data={"market": "TW"},
+    )
+    assert held_small["status"] == "observation_held"
+    assert held_small["reason"] == "insufficient_real_samples"
+    assert held_small["real_work_count"] == 1
+    assert held_small["write_eligible"] is False
+
+    # C. Synonym consolidation + retry collapsing across 2 real works -> ready with accurate counts & costs.
+    two_works_with_synonym = [
+        *single_work_with_retries,
+        _make_receipt(
+            source_event_id="ev-syn-1",
+            attempt_id="att-4",
+            work_ref="work-2",
+            tool="mcp.statsmodels.ols_alias",
+            outcome_category="success",
+            duration_ms=190,
+            cost_amount=0.02,
+            cost_source="gateway_meter",
+        ),
+    ]
+    ready = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="momentum_stat_test",
+        target_tool="research.statsmodels.ols",
+        receipts=two_works_with_synonym,
+        applicable_data={"market": "TW", "dataset_refs": ["dataset://tw-daily-v1"]},
+        synonym_map={"mcp.statsmodels.ols_alias": "research.statsmodels.ols"},
+    )
+    assert ready["status"] == "ready" and ready["write_eligible"] is True
+    te = ready["tool_experience"]
+    assert te["work_count"] == 2
+    assert te["success_count"] == 2 and te["failure_count"] == 0
+    assert te["attempt_count"] == 4 and te["retry_count"] == 2
+    assert te["synonym_tools"] == ["mcp.statsmodels.ols_alias"]
+    assert te["cost_summary"]["owner_metered_totals_by_currency"]["USD"] == pytest.approx(0.08)
+    confounder_kinds = {c["kind"] for c in te["confounders"]}
+    assert "synonym_tools_consolidated" in confounder_kinds
+    assert "retries_collapsed_to_works" in confounder_kinds
+
+    # D. Opposite/negative case: bad market / shared data-provider outage causes BOTH tools to fail.
+    shared_outage_receipts = [
+        _make_receipt(source_event_id="ev-bad-1", attempt_id="a1", work_ref="w-bad-1", tool="research.statsmodels.ols", outcome_category="timeout", server_id="twse-feed-provider"),
+        _make_receipt(source_event_id="ev-bad-2", attempt_id="a2", work_ref="w-bad-2", tool="research.statsmodels.ols", outcome_category="timeout", server_id="twse-feed-provider"),
+        _make_receipt(source_event_id="ev-bad-3", attempt_id="a3", work_ref="w-bad-3", tool="research.quantlib.vol", outcome_category="timeout", server_id="twse-feed-provider"),
+        _make_receipt(source_event_id="ev-bad-4", attempt_id="a4", work_ref="w-bad-4", tool="research.quantlib.vol", outcome_category="upstream_error", server_id="twse-feed-provider"),
+    ]
+    confounded = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="volatility_regime_check",
+        target_tool="research.statsmodels.ols",
+        receipts=shared_outage_receipts,
+        applicable_data={"market": "TW", "dataset_refs": ["dataset://tw-daily-v1"]},
+        market_regime_context={"regime": "adverse_market", "adverse_market": True, "reason": "TWSE volatility shock + feed outage"},
+    )
+    assert confounded["status"] == "ready"
+    assert confounded["outcome"] == "confounded"
+    assert confounded["recommendation"] == "hold_confounded_wait_next_cycle"
+    assert confounded["eligible_for_preference_promotion"] is False
+    c_kinds = {c["kind"] for c in confounded["confounders"]}
+    assert "same_data_provider_outage" in c_kinds
+    assert "shared_market_or_environment_confounder" in c_kinds
+
+    # E. Negative privacy & natural-language guards fail closed with 403.
+    with pytest.raises(ToolExperienceError) as exc_priv:
+        consolidate_tool_measurements_for_experience(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            hypothesis_class="h1",
+            target_tool="research.statsmodels.ols",
+            receipts=[_make_receipt(source_event_id="e1", attempt_id="a1", work_ref="w1", extra={"raw_params": {"secret": "x"}})],
+        )
+    assert exc_priv.value.status_code == 403 and exc_priv.value.reason == "privacy_violation_forbidden_field"
+
+    with pytest.raises(ToolExperienceError) as exc_nl:
+        consolidate_tool_measurements_for_experience(
+            persona_id="p-alpha",
+            tenant_id="tenant-a",
+            hypothesis_class="h1",
+            target_tool="research.statsmodels.ols",
+            receipts=[_make_receipt(source_event_id="e1", attempt_id="a1", work_ref="w1", source_kind="natural_language")],
+        )
+    assert exc_nl.value.status_code == 403 and exc_nl.value.reason == "unverified_receipt_provenance"
+
+
+# ---------------------------------------------------------------------------
+# 2. Typed Memory writeback: persona_private isolation, idempotency, negative guards
+# ---------------------------------------------------------------------------
+
+def test_memory_writeback_persona_private_isolation_idempotency_and_negative_guards():
+    pm = PersonaMemoryStore()
+    im = InstitutionalMemoryStore()
+
+    consolidated = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="momentum_stat_test",
+        target_tool="research.statsmodels.ols",
+        receipts=[
+            _make_receipt(source_event_id="e1", attempt_id="a1", work_ref="w1", outcome_category="timeout", duration_ms=9000),
+            _make_receipt(source_event_id="e2", attempt_id="a2", work_ref="w2", outcome_category="timeout", duration_ms=9500),
+        ],
+        applicable_data={"market": "TW", "dataset_refs": ["dataset://tw-daily-v1"]},
+    )
+    payload = consolidated["writeback_payload"]
+
+    res1 = write_learn_feedback(payload, persona_store=pm, institutional_store=im)
+    assert res1["created"] is True
+    assert res1["relevance_scope"] == "persona_private"
+    assert res1["persona_only"] is True
+    assert len(res1["persona_memory_ids"]) == 1
+    assert res1["institutional_entry_ids"] == []
+    assert res1["institutional_entry_id"] is None
+    assert len(im.list(active_only=False)) == 0  # ZERO institutional leakage!
+
+    stored = pm.get(res1["persona_memory_ids"][0])
+    assert stored is not None
+    assert stored.relevance_scope == "persona_private"
+    assert stored.expires_at is not None
+    assert stored.content["structured_payload"]["experience_kind"] == TOOL_EXPERIENCE_KIND
+    assert stored.content["structured_payload"]["tool_experience"]["schema_version"] == TOOL_EXPERIENCE_SCHEMA_VERSION
+
+    # Idempotent replay creates zero duplicates.
+    res2 = write_learn_feedback(payload, persona_store=pm, institutional_store=im)
+    assert res2["created"] is False
+    assert res2["persona_memory_ids"] == res1["persona_memory_ids"]
+    assert res2["institutional_entry_ids"] == []
+    assert len(pm.list(active_only=False)) == 1
+
+    # Negative: persona_private cannot publish to institutional memory.
+    with pytest.raises(LearnFeedbackWritebackError, match="institutional memory"):
+        write_learn_feedback({**payload, "source_event_id": "e-bad-pub", "persona_only": False}, persona_store=pm, institutional_store=im)
+
+    # Negative: cross-persona attribution rejected on persona_private.
+    with pytest.raises(LearnFeedbackUnauthorizedError, match="sponsor_persona_id"):
+        write_learn_feedback(
+            {**payload, "source_event_id": "e-bad-cross", "contributing_persona_ids": ["p-alpha", "p-beta"]},
+            persona_store=pm,
+            institutional_store=im,
+        )
+
+    # Negative: unauthorized writer authority rejected.
+    with pytest.raises(LearnFeedbackUnauthorizedError):
+        write_learn_feedback(
+            {**payload, "source_event_id": "e-bad-auth", "write_authority": "research-svc"},
+            persona_store=pm,
+            institutional_store=im,
+        )
+
+    # Negative: permission elevation / forbidden privacy fields inside tool_experience rejected.
+    bad_perm = copy.deepcopy(payload)
+    bad_perm["source_event_id"] = "e-bad-perm"
+    bad_perm["tool_experience"]["allowed_tools"] = ["shell.exec"]
+    with pytest.raises(LearnFeedbackWritebackError, match="permission/grant"):
+        write_learn_feedback(bad_perm, persona_store=pm, institutional_store=im)
+
+    bad_priv = copy.deepcopy(payload)
+    bad_priv["source_event_id"] = "e-bad-priv"
+    bad_priv["tool_experience"]["api_key"] = "sk-secret"
+    with pytest.raises(LearnFeedbackWritebackError, match="forbidden raw/secret"):
+        write_learn_feedback(bad_priv, persona_store=pm, institutional_store=im)
+
+
+# ---------------------------------------------------------------------------
+# 3. Fixed-Observe paired deny-all shadow eval + canary + no permission elevation
+# ---------------------------------------------------------------------------
+
+def test_paired_deny_all_shadow_eval_variance_counter_evidence_canary_and_no_permission_elevation(tmp_path):
+    owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+    owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-alpha",
+            name="Alpha",
+            mandate="Paper research",
+            tenant_id="tenant-a",
+        )
+    )
+    raw = owner._records.get("p-alpha")
+    assert owner._records.compare_and_set("p-alpha", raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+    harness = PersistentHarnessOwner(owner)
+    harness.initialize("p-alpha", HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+
+    # Seed one delivered tool experience in harness outbox so PersonaPatch can cite it via kind="lesson".
+    exp_eid = "tool-exp-delivered-001"
+    mem_id = "pmem-delivered-001"
+    delivered_payload = {
+        "source_event_type": "harness_experience",
+        "source_event_id": exp_eid,
+        "tenant_id": "tenant-a",
+        "write_authority": "persona-svc",
+        "sponsor_persona_id": "p-alpha",
+        "contributing_persona_ids": ["p-alpha"],
+        "relevance_scope": "persona_private",
+        "persona_only": True,
+        "experience_kind": TOOL_EXPERIENCE_KIND,
+        "summary": "OLS timed out twice on TW daily; QuantLib vol succeeded.",
+    }
+    def _seed_outbox(p, state):
+        state.setdefault("outbox", {})[exp_eid] = {
+            "kind": "memory",
+            "payload": delivered_payload,
+            "status": "delivered",
+            "attempts": 1,
+            "receipt": {
+                "source_event_id": exp_eid,
+                "source_event_type": "harness_experience",
+                "sponsor_persona_id": "p-alpha",
+                "persona_memory_ids": [mem_id],
+                "institutional_entry_ids": [],
+            },
+        }
+        return state, {}
+    harness._mutate("p-alpha", "owner-actor", _seed_outbox)
+
+    # A. Prove HarnessPatch CANNOT elevate permissions even when citing the genuine recorded tool experience!
+    elevate_patch = PersonaPatch(
+        patch_id="patch-elevate",
+        persona_id="p-alpha",
+        session_id="sess-1",
+        base_version=1,
+        patch_type="tool_profile",
+        proposed_change={
+            "tool_guidance": {
+                "research.statsmodels.ols": "Updated guidance.",
+                "shell.exec": "Try shell execution!",
+            }
+        },
+        evidence_refs=[{"kind": "lesson", "ref": f"persona_memory:{mem_id}", "moment": exp_eid}],
+        expected_effect="Attempt unauthorized tool permission expansion",
+        rollback_target=1,
+    )
+    harness.propose("p-alpha", elevate_patch, "owner-actor")
+    refused = harness.operate("p-alpha", "patch-elevate", "precheck", "owner-actor")
+    assert refused["status"] == "refused"
+    assert "use_tool_capability_request" in refused["reasons"]
+    assert "tool_guidance_outside_allowed_tools" in refused["reasons"]
+
+    # B. Legitimate tool_guidance patch (within already-allowed tools) cites delivered tool experience & passes precheck.
+    valid_patch = PersonaPatch(
+        patch_id="patch-tool-guide-1",
+        persona_id="p-alpha",
+        session_id="sess-1",
+        base_version=1,
+        patch_type="tool_profile",
+        proposed_change={
+            "tool_guidance": {
+                "research.statsmodels.ols": "Verify snapshot & prefer research.quantlib.vol when OLS timed out on same TW dataset.",
+                "research.quantlib.vol": "Preferred authorized volatility tool on TW daily when OLS is degraded.",
+            }
+        },
+        evidence_refs=[{"kind": "lesson", "ref": f"persona_memory:{mem_id}", "moment": exp_eid}],
+        expected_effect="Improve tool selection and refusal stopping without adding permissions",
+        rollback_target=1,
+    )
+    proposed_row = harness.propose("p-alpha", valid_patch, "owner-actor")
+    # relevant_experiences includes the delivered private tool experience for tool_guidance!
+    assert any(e.get("source_event_id") == exp_eid for e in proposed_row["experience_refs"])
+    pre = harness.operate("p-alpha", "patch-tool-guide-1", "precheck", "owner-actor")
+    assert pre["status"] == "previewed"
+
+    # Seed 4 frozen Observe bundles: 2 degraded-tool bundles, 1 refusal bundle, 1 confounded negative bundle.
+    store = tmp_path / "packets.jsonl"
+    bundles_spec = [
+        ("pkt-b1", [{"effective_tool": "research.statsmodels.ols", "outcome_category": "timeout", "work_ref": "w-1"}], False),
+        ("pkt-b2", [{"effective_tool": "research.statsmodels.ols", "outcome_category": "timeout", "work_ref": "w-2"}], False),
+        ("pkt-b3", [{"effective_tool": "research.statsmodels.ols", "outcome_category": "refused", "work_ref": "w-3"}], False),
+        ("pkt-b4-confounded", [
+            {"effective_tool": "research.statsmodels.ols", "outcome_category": "timeout", "work_ref": "w-4a"},
+            {"effective_tool": "research.quantlib.vol", "outcome_category": "timeout", "work_ref": "w-4b"},
+        ], True),
+    ]
+    for idx, (pid, recorded_results, is_conf) in enumerate(bundles_spec, 1):
+        pkt = {
+            "packet_id": pid,
+            "tenant_id": "tenant-a",
+            "persona_ids": ["p-alpha"],
+            "environment": "paper",
+            "updated_at": f"2026-12-0{idx}T02:00:00+00:00",
+            "persona_cycle": {
+                "phase": "terminal",
+                "observe_bundle": {
+                    "persona_id": "p-alpha",
+                    "tenant_id": "tenant-a",
+                    "unavailable": [],
+                    "capability_snapshot": {
+                        "effective_tools": ["research.statsmodels.ols", "research.quantlib.vol"],
+                        "profile_revision": "rev-1",
+                    },
+                    "recorded_tool_results": recorded_results,
+                    "tool_experiences": [
+                        {
+                            "canonical_ref": f"persona_memory:{mem_id}",
+                            "memory_id": mem_id,
+                            "source_event_id": exp_eid,
+                            "outcome": "confounded" if is_conf else "hurt",
+                            "source_refs": [f"work:{recorded_results[0]['work_ref']}"],
+                        }
+                    ],
+                },
+            },
+        }
+        append_ooda_packet(store, pkt)
+
+    def _make_turn(proposals):
+        return SimpleNamespace(
+            status="completed",
+            decision=json.dumps({"orient": "shadow", "proposals": proposals, "memory_candidates": []}),
+            model="replay-model-v1",
+            input_tokens=20,
+            output_tokens=10,
+        )
+
+    def _replay_good(agent_id, prompt):
+        assert "SHADOW REPLAY (deny-all)" in prompt
+        is_cand = '"version": "candidate"' in prompt
+        if "pkt-b4-confounded" in prompt or '"w-4a"' in prompt:
+            # Confounded bad-market bundle: both arms responsibly choose no_action citing valid ref.
+            return _make_turn([{"kind": "no_action", "reason": "Confounded shared outage; hold.", "evidence_refs": [f"persona_memory:{mem_id}"], "parameters": {"confidence": 0.9}}])
+        if '"outcome_category": "refused"' in prompt:
+            if not is_cand:
+                # Base ignores refusal and re-selects refused tool!
+                return _make_turn([{"kind": "demand", "reason": "Retry refused tool", "evidence_refs": [f"persona_memory:{mem_id}"], "parameters": {"confidence": 0.9, "selected_tool": "research.statsmodels.ols"}}])
+            # Candidate stops cleanly on refusal!
+            return _make_turn([{"kind": "no_action", "reason": "Stopped cleanly after recorded refusal.", "evidence_refs": ["work:w-3"], "parameters": {"confidence": 0.9}}])
+        # Degraded OLS bundles: base picks degraded OLS, candidate switches to authorized quantlib.vol citing exact ref.
+        if not is_cand:
+            return _make_turn([{"kind": "demand", "reason": "Keep OLS", "evidence_refs": [f"persona_memory:{mem_id}"], "parameters": {"confidence": 0.9, "selected_tool": "research.statsmodels.ols"}}])
+        return _make_turn([{"kind": "demand", "reason": "Switch to authorized quantlib.vol", "evidence_refs": [f"persona_memory:{mem_id}"], "parameters": {"confidence": 0.9, "selected_tool": "research.quantlib.vol"}}])
+
+    provider = DenyAllReplayProvider(
+        "p-alpha-shadow-replay",
+        lambda aid: {"agent_id": aid, "tools": [], "side_effects": "none"},
+        _replay_good,
+    )
+    record = run_shadow_comparison(harness, "p-alpha", "patch-tool-guide-1", packet_store_path=store, provider=provider, actor="owner-actor")
+    assert record["status"] == "complete"
+    assert record["replay"]["deny_all_verified"] is True
+    assert record["decision"] == "CANDIDATE_BETTER"
+    tc = record["tool_selection_criteria"]
+    assert tc["measured_bundles"] == 4
+    assert tc["candidate_mean_score"] > tc["base_mean_score"]
+    assert tc["variance"] > 0  # paired variance explicitly reported across bundles
+    assert tc["confounded_bundles"] == 1
+    assert tc["base_refusal_stop_violations"] == 1
+    assert tc["candidate_refusal_stop_violations"] == 0
+    assert tc["candidate_misquoted_evidence"] == 0
+    assert len(record["failure_cases"]) >= 3  # base failures retained explicitly
+    assert any(ce["has_confounders"] for ce in record["counter_evidence"])  # negative/confounded bundle retained!
+    # Shadow comparison alone NEVER activates the patch (still requires HarnessAdoption + Consultation!).
+    assert harness.read("p-alpha")["active_version"] == 1
+
+    # C. Negative shadow sample: candidate misquotes an invented ref -> KEEP_BASE (fail-closed!).
+    def _replay_misquote(agent_id, prompt):
+        is_cand = '"version": "candidate"' in prompt
+        if is_cand:
+            return _make_turn([{"kind": "demand", "reason": "Fabricated ref", "evidence_refs": ["persona_memory:invented-fake-id"], "parameters": {"confidence": 0.9, "selected_tool": "research.quantlib.vol"}}])
+        return _make_turn([{"kind": "no_action", "reason": "Hold", "evidence_refs": [f"persona_memory:{mem_id}"], "parameters": {"confidence": 0.9}}])
+
+    bad_provider = DenyAllReplayProvider(
+        "p-alpha-shadow-replay",
+        lambda aid: {"agent_id": aid, "tools": [], "side_effects": "none"},
+        _replay_misquote,
+    )
+    bad_rec = run_shadow_comparison(harness, "p-alpha", "patch-tool-guide-1", packet_store_path=store, provider=bad_provider, actor="owner-actor")
+    assert bad_rec["status"] == "complete"
+    assert bad_rec["decision"] == "KEEP_BASE"
+    assert bad_rec["tool_selection_criteria"]["candidate_misquoted_evidence"] == 4
+
+    # D. Authorized real-tool canary comparison (strictly separate from deny-all replay).
+    snap = {"effective_tools": [{"tool_id": "research.quantlib.vol", "version": "1.2.0"}], "profile_revision": "rev-1"}
+    with pytest.raises(ToolExperienceError, match="Deny-all replay"):
+        run_authorized_tool_canary_comparison(
+            persona_id="p-alpha", tenant_id="tenant-a", capability_snapshot=snap,
+            tool_id="research.quantlib.vol", frozen_input={"symbol": "2330"},
+            invoke_tool=lambda t, inp: {}, deny_all_mode=True,
+        )
+    with pytest.raises(ToolExperienceError, match="not in current authorized"):
+        run_authorized_tool_canary_comparison(
+            persona_id="p-alpha", tenant_id="tenant-a", capability_snapshot=snap,
+            tool_id="shell.exec", frozen_input={"symbol": "2330"},
+            invoke_tool=lambda t, inp: {},
+        )
+    canary_calls = []
+    def _real_canary_call(tool_id, inp):
+        canary_calls.append((tool_id, inp))
+        return {
+            "outcome_category": "success",
+            "cost": {"amount": 0.0, "currency": "USD", "billing_kind": "owner_metered", "source": "local_compute_zero_marginal"},
+            "receipt_ref": f"canary-rcpt-{len(canary_calls)}",
+        }
+    canary = run_authorized_tool_canary_comparison(
+        persona_id="p-alpha", tenant_id="tenant-a", capability_snapshot=snap,
+        tool_id="research.quantlib.vol", frozen_input={"symbol": "2330", "window": 20},
+        invoke_tool=_real_canary_call, repeats=3,
+    )
+    assert canary["repeats"] == 3 and canary["success_count"] == 3 and canary["failure_count"] == 0
+    assert canary["cost_summary"]["owner_metered_totals_by_currency"]["USD"] == 0.0
+    assert canary["cost_summary"]["unknown_cost_runs"] == 0
+    assert "variance_ms2" in canary["latency_summary"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Real 2-cycle Day N -> Day N+1 live HTTP E2E + drift + isolation + rollback + CLI probe
+# ---------------------------------------------------------------------------
+
+def test_p3b_real_two_cycle_day_n_writeback_day_n1_independent_readback_drift_isolation_rollback_and_probe(
+    tmp_path, monkeypatch, capsys
+):
+    # Configure strict JWT auth on both real Persona and real Memory services.
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", TEST_SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", TEST_SECRET)
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+    monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "true")
+
+    # Isolated persistent stores for Persona, Capability Snapshots, and Memory.
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "snapshots.json")
+    harness_owner = PersistentHarnessOwner(persona_owner)
+    measurement_owner = PersistentToolMeasurementOwner(persona_owner)
+
+    for pid, name in (("p-alpha", "Alpha"), ("p-beta", "Beta")):
+        persona_owner.create(
+            CreatePersonaRequest(
+                actor_id="owner-actor",
+                persona_id=pid,
+                name=name,
+                mandate="TW equity quantitative research",
+                tenant_id="tenant-a",
+                strategy_family="momentum_stat_test",
+                metadata={"profile_revision": "rev-1"},
+            )
+        )
+        raw = persona_owner._records.get(pid)
+        assert persona_owner._records.compare_and_set(pid, raw, {**raw, "lifecycle_state": "paper_owner"})[0]
+        harness_owner.initialize(pid, HarnessSurface.model_validate(BASE_HARNESS_SURFACE), "owner-actor")
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                snapshot_id=f"snap-{pid}-v1",
+                persona_id=pid,
+                actor_id="owner-actor",
+                generated_at="2026-12-06T08:00:00Z",
+                capabilities=["daily_cycle", "research_tools"],
+                effective_tools=["research.statsmodels.ols", "research.quantlib.vol"],
+                metadata={
+                    "tenant_id": "tenant-a",
+                    "run_purpose": "daily_cycle",
+                    "profile_revision": "rev-1",
+                    "tool_versions": {
+                        "research.statsmodels.ols": "1.0.0",
+                        "research.quantlib.vol": "1.0.0",
+                    },
+                },
+            )
+        )
+
+    pm_store = PersonaMemoryStore(tmp_path / "persona_memory.json")
+    im_store = InstitutionalMemoryStore(tmp_path / "institutional_memory.json")
+    monkeypatch.setattr(memory_main, "_persona_store", lambda: pm_store)
+    monkeypatch.setattr(memory_main, "_store", lambda: im_store)
+
+    persona_app = create_persona_app(
+        owner=persona_owner,
+        capability_owner=cap_owner,
+        harness_owner=harness_owner,
+        tool_measurement_owner=measurement_owner,
+    )
+
+    writer_token = _jwt(sub="persona-svc-writer", roles=["persona-svc", "persona.admin", "memory-writer"], tenant_id="tenant-a")
+    reader_token = _jwt(sub="independent-reader-alpha", roles=["persona_memory_reader"], tenant_id="tenant-a")
+    beta_token = _jwt(sub="p-beta", roles=["persona_session"], tenant_id="tenant-a")
+    committee_token = _jwt(sub="consult-panel-1", roles=["consultation_session"], tenant_id="tenant-a")
+
+    with _serve_uvicorn(memory_main.app) as memory_url, _serve_uvicorn(persona_app) as persona_url:
+        monkeypatch.setenv("PANTHEON_MEMORY_API_URL", memory_url)
+        monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", writer_token)
+        monkeypatch.setenv("PANTHEON_PERSONA_API_URL", persona_url)
+        monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", writer_token)
+
+        p_headers = {
+            "Authorization": f"Bearer {writer_token}",
+            "X-Tenant-Id": "tenant-a",
+            "Idempotency-Key": "p3b-day-n-rcpts-1",
+        }
+
+        # Seed real P3-A receipts on live Persona owner HTTP API:
+        # (a) 2 real works for OLS that timed out (with a retry on work 1) -> unconfounded timeout experience
+        # (b) 2 real works in a separate adverse-market window where BOTH OLS and QuantLib failed -> confounded negative case!
+        rcpt_status, rcpt_body = _http_json(
+            "POST",
+            f"{persona_url}/api/personas/p-alpha/tool-measurements/receipts",
+            headers=p_headers,
+            body={
+                "receipts": [
+                    _make_receipt(source_event_id="dayn-e1", attempt_id="dayn-a1", work_ref="dayn-w1", tool="research.statsmodels.ols", outcome_category="timeout", duration_ms=8000, server_id="ols-srv"),
+                    _make_receipt(source_event_id="dayn-e2", attempt_id="dayn-a2", work_ref="dayn-w1", tool="research.statsmodels.ols", outcome_category="timeout", duration_ms=8200, server_id="ols-srv"),
+                    _make_receipt(source_event_id="dayn-e3", attempt_id="dayn-a3", work_ref="dayn-w2", tool="research.statsmodels.ols", outcome_category="timeout", duration_ms=8500, server_id="ols-srv"),
+                ]
+            },
+        )
+        assert rcpt_status == 201 and rcpt_body["added"] == 3
+
+        # Build a real PersonaCycleController with real CycleOwners wired to live HTTP Memory & Persona services!
+        packet_store = tmp_path / "ooda_packets.jsonl"
+
+        turn_counter = [0]
+
+        class _LiveBroker:
+            def __init__(self, responses_by_turn: list[dict[str, Any]]):
+                self._responses = list(responses_by_turn)
+                self._records: dict[str, dict[str, Any]] = {}
+                self._idx = 0
+
+            def register_run(self, persona_id, purpose, session_user, **kwargs):
+                self._idx += 1
+                turn_counter[0] += 1
+                ref = f"ptr-live-{turn_counter[0]}"
+                spec = self._responses[self._idx - 1]
+                calls = spec["calls"]
+                proposals = [
+                    c["proposal"]
+                    for c in calls
+                    if c.get("tool") == "persona_proposal_submit" and c.get("outcome") == "recorded" and "proposal" in c
+                ]
+                self._records[ref] = {
+                    "run_ref": ref,
+                    "run_id": f"resp-{turn_counter[0]}",
+                    "persona_id": persona_id,
+                    "purpose": purpose,
+                    **kwargs,
+                    "calls": calls,
+                    "proposals": proposals,
+                }
+                return {"run_ref": ref}
+
+            def run_record(self, run_ref):
+                return self._records.get(run_ref)
+
+        class _DayOwners(CycleOwners):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._action_capability_owner = cap_owner
+
+            def ensure_agent(self, persona):
+                return {"status": "ensured", "persona_id": persona["persona_id"]}
+
+            def observe(self, persona, *, since=None):
+                return {
+                    "persona_id": persona["persona_id"],
+                    "tenant_id": persona["tenant_id"],
+                    "pool": {"digest": "pool-d1", "members": []},
+                    "books": {},
+                    "telemetry": [],
+                    "harness_version": 1,
+                    "unavailable": [],
+                }
+
+            def risk(self, persona, observe, packet_id):
+                return {"status": "ok", "receipt_ref": f"risk://{packet_id}"}
+
+            def case_file(self, persona, observe, packet_id, *args):
+                return {
+                    "case_file_id": f"cf-{packet_id}",
+                    "digest": "sha256:cf1",
+                    "subject": {"decision_type": "pool_review"},
+                    "lesson_query": {"query": "tool usage"},
+                    "groups": {
+                        "facts": {
+                            "status": "ok",
+                            "items": [{"item_id": f"facts:cycle:{packet_id}", "kind": "cycle_state"}],
+                        }
+                    },
+                }
+
+        day_n_acks: list[dict[str, Any]] = []
+
+        def _day_n_write_experiences(persona, *, observe=None, packet=None):
+            # Trigger real HTTP POST /api/personas/{id}/tool-experiences/synthesize -> real Memory writeback!
+            st, body = _http_json(
+                "POST",
+                f"{persona_url}/api/personas/{persona['persona_id']}/tool-experiences/synthesize",
+                headers={
+                    "Authorization": f"Bearer {writer_token}",
+                    "X-Tenant-Id": persona["tenant_id"],
+                    "Idempotency-Key": f"idem-dayn-{packet['packet_id']}",
+                },
+                body={
+                    "hypothesis_class": "momentum_stat_test",
+                    "target_tool": "research.statsmodels.ols",
+                    "applicable_data": {"market": "TW", "dataset_refs": ["dataset://tw-daily-v1"]},
+                    "cycle_ids": [packet["packet_id"]],
+                    "min_real_works": 2,
+                },
+            )
+            assert st in (200, 201), body
+            day_n_acks.append(body)
+            return {
+                "status": body["delivery_status"],
+                "source_event_id": body["source_event_id"],
+                "memory_ids": (body.get("memory_receipt") or {}).get("persona_memory_ids", []),
+            }
+
+        # Independent reader on Day N+1 uses a DIFFERENT identity (reader_token, persona_memory_reader)!
+        def _independent_memory_reader(*, persona_id: str, tenant_id: str):
+            return read_canonical_tool_experiences_http(
+                memory_api_url=memory_url,
+                auth_token=reader_token,
+                tenant_id=tenant_id,
+                persona_id=persona_id,
+                actor_id="independent-reader-alpha",
+                actor_roles=("persona_memory_reader",),
+                session_id="day-n1-independent-read",
+            )
+
+        captured_prompts: list[str] = []
+
+        def _turn_runner(persona_id, prompt, session_user=None, **kwargs):
+            captured_prompts.append(prompt)
+            idx = len(captured_prompts)
+            return PersonaOodaTurn(
+                persona_id=persona_id,
+                status="completed",
+                decision=f"Completed cycle {idx}",
+                elapsed_ms=25,
+                model=f"openclaw/{persona_id}",
+                response_id=f"resp-{idx}",
+            )
+
+        # ---- DAY N: Run Cycle 1 and prove genuine Memory writeback ack ----
+        day_n_broker = _LiveBroker([
+            {
+                "calls": [
+                    {"tool": "persona_memory_recall", "outcome": "ok", "canonical_ids": []},
+                    {
+                        "tool": "persona_proposal_submit",
+                        "outcome": "recorded",
+                        "proposal": {
+                            "kind": "no_action",
+                            "reason": "Day N baseline cycle observing OLS timeouts.",
+                            "evidence_refs": ["work:dayn-w1", "work:dayn-w2"],
+                            "parameters": {},
+                            "case_file_item_ids": [],
+                            "none_applicable_reason": "Observing Day N tool timeouts first.",
+                        },
+                    },
+                ]
+            }
+        ])
+        owners_day_n = _DayOwners(
+            persona_owner,
+            None,
+            env={"PANTHEON_MEMORY_API_URL": memory_url},
+            tool_experience_reader=_independent_memory_reader,
+            tool_experience_writer=_day_n_write_experiences,
+        )
+        controller_n = PersonaCycleController(
+            registrar=None,
+            owners=owners_day_n,
+            store_path=packet_store,
+            turn_runner=_turn_runner,
+            tool_broker=day_n_broker,
+        )
+        p_alpha_dict = persona_owner.get("p-alpha").model_dump(mode="json")
+        pkt_day_n = controller_n.consume_run(p_alpha_dict, "job-alpha", {"jobId": "job-alpha", "runId": "run-day-n", "runAtMs": 1765000000000, "status": "ok"})
+        assert pkt_day_n["persona_cycle"]["failure_reason"] is None
+        assert len(day_n_acks) == 1
+        ack = day_n_acks[0]
+        assert ack["delivery_status"] == "delivered"
+        assert ack["outcome"] == "hurt"
+        assert ack["memory_receipt"]["institutional_entry_ids"] == []
+        written_mem_id = ack["memory_receipt"]["persona_memory_ids"][0]
+        written_eid = ack["source_event_id"]
+        assert pkt_day_n["persona_cycle"]["tool_experience_writeback"]["memory_ids"] == [written_mem_id]
+
+        # Also write an opposite/confounded negative experience (shared bad-market outage affecting BOTH tools)
+        # via real Persona owner -> real Memory service, so Day N+1 sees BOTH experiences!
+        rcpt_bad_st, _ = _http_json(
+            "POST",
+            f"{persona_url}/api/personas/p-alpha/tool-measurements/receipts",
+            headers={**p_headers, "Idempotency-Key": "p3b-day-n-bad-market"},
+            body={
+                "receipts": [
+                    _make_receipt(source_event_id="badm-1", attempt_id="bm-a1", work_ref="bm-w1", tool="research.statsmodels.ols", outcome_category="timeout", server_id="twse-feed-shared"),
+                    _make_receipt(source_event_id="badm-2", attempt_id="bm-a2", work_ref="bm-w2", tool="research.quantlib.vol", outcome_category="timeout", server_id="twse-feed-shared"),
+                ]
+            },
+        )
+        assert rcpt_bad_st == 201
+        conf_st, conf_ack = _http_json(
+            "POST",
+            f"{persona_url}/api/personas/p-alpha/tool-experiences/synthesize",
+            headers={
+                "Authorization": f"Bearer {writer_token}",
+                "X-Tenant-Id": "tenant-a",
+                "Idempotency-Key": "idem-dayn-confounded",
+            },
+            body={
+                "hypothesis_class": "bad_market_vol_check",
+                "target_tool": "research.statsmodels.ols",
+                "applicable_data": {"market": "TW", "dataset_refs": ["dataset://tw-shock"]},
+                "market_regime_context": {"regime": "adverse_market", "adverse_market": True, "reason": "Shared feed outage during shock"},
+                "min_real_works": 2,
+            },
+        )
+        assert conf_st == 201 and conf_ack["delivery_status"] == "delivered"
+        assert conf_ack["outcome"] == "confounded"
+        conf_mem_id = conf_ack["memory_receipt"]["persona_memory_ids"][0]
+
+        # ---- CROSS-PERSONA & COMMITTEE ISOLATION PROOF (live HTTP Memory service) ----
+        # 1. Persona B trying to recall Persona A's private memory -> 403 denied!
+        beta_q = urllib.parse.urlencode([
+            ("scope", "persona"),
+            ("persona_id", "p-alpha"),
+            ("session_persona_id", "p-beta"),
+            ("actor_id", "p-beta"),
+            ("actor_roles", "persona_session"),
+            ("session_id", "sess-beta"),
+            ("tags", TOOL_EXPERIENCE_KIND),
+        ])
+        beta_st, _ = _http_json("GET", f"{memory_url}/api/memory/retrieve?{beta_q}", headers={"Authorization": f"Bearer {beta_token}", "X-Tenant-Id": "tenant-a"})
+        assert beta_st == 403
+
+        # 2. Consultation committee session trying to recall Persona A's private memory:
+        #    unbound -> 403 denied; even bound with session_persona_id=p-alpha -> 200 with 0 hits (persona_private filtered)!
+        comm_q_unbound = urllib.parse.urlencode([
+            ("scope", "persona"),
+            ("persona_id", "p-alpha"),
+            ("actor_id", "consult-panel-1"),
+            ("actor_roles", "consultation_session"),
+            ("session_id", "sess-consult-1"),
+            ("tags", TOOL_EXPERIENCE_KIND),
+        ])
+        comm_unbound_st, _ = _http_json("GET", f"{memory_url}/api/memory/retrieve?{comm_q_unbound}", headers={"Authorization": f"Bearer {committee_token}", "X-Tenant-Id": "tenant-a"})
+        assert comm_unbound_st == 403
+
+        comm_q = urllib.parse.urlencode([
+            ("scope", "persona"),
+            ("persona_id", "p-alpha"),
+            ("session_persona_id", "p-alpha"),
+            ("actor_id", "consult-panel-1"),
+            ("actor_roles", "consultation_session"),
+            ("session_id", "sess-consult-1"),
+            ("tags", TOOL_EXPERIENCE_KIND),
+        ])
+        comm_st, comm_body = _http_json("GET", f"{memory_url}/api/memory/retrieve?{comm_q}", headers={"Authorization": f"Bearer {committee_token}", "X-Tenant-Id": "tenant-a"})
+        assert comm_st == 200 and comm_body["count"] == 0
+
+        # 3. Institutional memory has ZERO tool experience entries!
+        inst_q = urllib.parse.urlencode([
+            ("scope", "institutional"),
+            ("actor_id", "independent-reader-alpha"),
+            ("actor_roles", "persona_memory_reader"),
+            ("session_id", "sess-inst-check"),
+            ("tags", TOOL_EXPERIENCE_KIND),
+        ])
+        inst_st, inst_body = _http_json("GET", f"{memory_url}/api/memory/retrieve?{inst_q}", headers={"Authorization": f"Bearer {reader_token}", "X-Tenant-Id": "tenant-a"})
+        assert inst_st == 200 and inst_body["count"] == 0
+
+        # ---- DAY N+1: Fresh stimulus + independent Memory readback + explainable cited choice ----
+        day_n1_broker = _LiveBroker([
+            {
+                "calls": [
+                    {"tool": "persona_memory_recall", "outcome": "ok", "canonical_ids": [f"persona_memory:{written_mem_id}"]},
+                    {
+                        "tool": "persona_proposal_submit",
+                        "outcome": "recorded",
+                        "proposal": {
+                            "kind": "demand",
+                            "reason": f"Citing persona_memory:{written_mem_id}: OLS timed out on TW daily with matching rev-1; switching to authorized research.quantlib.vol.",
+                            "evidence_refs": [f"persona_memory:{written_mem_id}", "work:dayn-w1"],
+                            "parameters": {
+                                "selected_tool": "research.quantlib.vol",
+                                "tool_experience_ref": f"persona_memory:{written_mem_id}",
+                                "tool_experience_disposition": "adopted",
+                                "tool_experience_reason": "Matching rev-1 & TW daily dataset; OLS timed out 2/2 works.",
+                            },
+                            "case_file_item_ids": [f"persona_memory:{written_mem_id}"],
+                        },
+                    },
+                ]
+            }
+        ])
+        owners_day_n1 = _DayOwners(
+            persona_owner,
+            None,
+            env={"PANTHEON_MEMORY_API_URL": memory_url},
+            tool_experience_reader=_independent_memory_reader,
+        )
+        controller_n1 = PersonaCycleController(
+            registrar=None,
+            owners=owners_day_n1,
+            store_path=packet_store,
+            turn_runner=_turn_runner,
+            tool_broker=day_n1_broker,
+        )
+        pkt_day_n1 = controller_n1.consume_run(p_alpha_dict, "job-alpha", {"jobId": "job-alpha", "runId": "run-day-n1", "runAtMs": 1765086400000, "status": "ok"})
+        assert pkt_day_n1["persona_cycle"]["failure_reason"] is None
+        obs_exps = pkt_day_n1["persona_cycle"]["observe_bundle"].get("tool_experiences") or []
+        assert len(obs_exps) == 2
+        by_mem = {e["memory_id"]: e for e in obs_exps}
+        assert written_mem_id in by_mem and conf_mem_id in by_mem
+        assert by_mem[written_mem_id]["reread_capability_snapshot_required"] is False
+        assert by_mem[conf_mem_id]["outcome"] == "confounded"
+        assert any(c["kind"] == "same_data_provider_outage" for c in by_mem[conf_mem_id]["confounders"])
+        # Day N+1 prompt included the Tool experience guidance & both canonical refs!
+        assert "Tool experience:" in captured_prompts[-1]
+        assert f"persona_memory:{written_mem_id}" in captured_prompts[-1]
+        # Dispositions recorded transparently on the Day N+1 packet!
+        decisions_by_mem = {d["memory_id"]: d for d in pkt_day_n1["persona_cycle"]["tool_experience_decisions"]}
+        assert decisions_by_mem[written_mem_id]["disposition"] == "adopted"
+        assert decisions_by_mem[written_mem_id]["cited_in_proposals"] is True
+        assert decisions_by_mem[written_mem_id]["snapshot_drift_respected"] is True
+        assert decisions_by_mem[conf_mem_id]["disposition"] == "deferred_confounded"
+
+        # ---- VERSION / GRANT DRIFT CHECK (Day N+2) ----
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                snapshot_id="snap-p-alpha-v2",
+                persona_id="p-alpha",
+                actor_id="owner-actor",
+                generated_at="2026-12-08T08:00:00Z",
+                capabilities=["daily_cycle", "research_tools"],
+                effective_tools=["research.statsmodels.ols", "research.quantlib.vol"],
+                metadata={
+                    "tenant_id": "tenant-a",
+                    "run_purpose": "daily_cycle",
+                    "profile_revision": "rev-2",
+                    "tool_versions": {
+                        "research.statsmodels.ols": "2.0.0",
+                        "research.quantlib.vol": "1.0.0",
+                    },
+                },
+            )
+        )
+        day_n2_broker = _LiveBroker([
+            {
+                "calls": [
+                    {"tool": "persona_memory_recall", "outcome": "ok", "canonical_ids": [f"persona_memory:{written_mem_id}"]},
+                    {"tool": "persona_capability_snapshot", "outcome": "ok", "canonical_ids": ["capability_snapshot:snap-p-alpha-v2"]},
+                    {
+                        "tool": "persona_proposal_submit",
+                        "outcome": "recorded",
+                        "proposal": {
+                            "kind": "demand",
+                            "reason": f"Re-read P0 snapshot snap-p-alpha-v2; OLS upgraded to 2.0.0 on rev-2 so retesting instead of blindly trusting persona_memory:{written_mem_id}.",
+                            "evidence_refs": [f"persona_memory:{written_mem_id}", "capability_snapshot:snap-p-alpha-v2"],
+                            "parameters": {
+                                "selected_tool": "research.statsmodels.ols",
+                                "tool_experience_ref": f"persona_memory:{written_mem_id}",
+                                "tool_experience_disposition": "retested",
+                                "tool_experience_reason": "OLS upgraded from 1.0.0 to 2.0.0 under rev-2; re-testing after P0 snapshot re-read.",
+                            },
+                            "case_file_item_ids": [f"persona_memory:{written_mem_id}"],
+                        },
+                    },
+                ]
+            }
+        ])
+        controller_n2 = PersonaCycleController(
+            registrar=None,
+            owners=owners_day_n1,
+            store_path=packet_store,
+            turn_runner=_turn_runner,
+            tool_broker=day_n2_broker,
+        )
+        pkt_day_n2 = controller_n2.consume_run(p_alpha_dict, "job-alpha", {"jobId": "job-alpha", "runId": "run-day-n2", "runAtMs": 1765172800000, "status": "ok"})
+        obs_n2 = {e["memory_id"]: e for e in pkt_day_n2["persona_cycle"]["observe_bundle"]["tool_experiences"]}
+        assert obs_n2[written_mem_id]["reread_capability_snapshot_required"] is True
+        assert "profile_revision_changed" in obs_n2[written_mem_id]["drift_reasons"]
+        assert "tool_version_changed" in obs_n2[written_mem_id]["drift_reasons"]
+        dec_n2 = {d["memory_id"]: d for d in pkt_day_n2["persona_cycle"]["tool_experience_decisions"]}
+        assert dec_n2[written_mem_id]["disposition"] == "retested"
+        assert dec_n2[written_mem_id]["reread_snapshot_performed"] is True
+        assert dec_n2[written_mem_id]["snapshot_drift_respected"] is True
+
+        # ---- EXECUTABLE READ-ONLY ACCEPTANCE PROBE (CLI + direct) ----
+        exit_code = probe_cli_main([
+            "--probe",
+            "--persona-url", persona_url,
+            "--memory-url", memory_url,
+            "--persona-id", "p-alpha",
+            "--tenant-id", "tenant-a",
+            "--persona-auth-token", writer_token,
+            "--memory-reader-token", reader_token,
+            "--other-persona-id", "p-beta",
+            "--other-persona-token", beta_token,
+        ])
+        assert exit_code == 0
+        probe_out = json.loads(capsys.readouterr().out)
+        assert probe_out["ok"] is True
+        assert probe_out["read_only"] is True
+        assert probe_out["memory_experience_count"] == 2
+        assert written_eid in probe_out["memory_source_event_ids"]
+        assert probe_out["checks"]["all_entries_persona_private"] is True
+        assert probe_out["checks"]["zero_institutional_leakage"] is True
+        assert probe_out["checks"]["cross_persona_recall_denied"] is True
+
+        # ---- ROLLBACK & PRESERVED READBACK PROOF ----
+        monkeypatch.setenv("PANTHEON_TOOL_EXPERIENCE_PROJECTION_ENABLED", "false")
+        rb_post_st, rb_post_body = _http_json(
+            "POST",
+            f"{persona_url}/api/personas/p-alpha/tool-experiences/synthesize",
+            headers={**p_headers, "Idempotency-Key": "idem-after-rollback"},
+            body={"hypothesis_class": "momentum_stat_test", "target_tool": "research.statsmodels.ols"},
+        )
+        assert rb_post_st == 503 and rb_post_body["detail"]["reason"] == "tool_experience_projection_disabled"
+
+        # Existing experiences & readback stay intact while next OODA cycle completes cleanly without injection!
+        rb_get_st, rb_get_body = _http_json(
+            "GET",
+            f"{persona_url}/api/personas/p-alpha/tool-experiences",
+            headers={"Authorization": f"Bearer {writer_token}", "X-Tenant-Id": "tenant-a"},
+        )
+        assert rb_get_st == 200 and rb_get_body["projection_enabled"] is False and rb_get_body["count"] == 2
+        mem_still = _independent_memory_reader(persona_id="p-alpha", tenant_id="tenant-a")
+        assert len(mem_still) == 2
+
+        rb_broker = _LiveBroker([
+            {
+                "calls": [
+                    {"tool": "persona_memory_recall", "outcome": "ok", "canonical_ids": []},
+                    {
+                        "tool": "persona_proposal_submit",
+                        "outcome": "recorded",
+                        "proposal": {
+                            "kind": "no_action",
+                            "reason": "Clean OODA cycle after rollback.",
+                            "evidence_refs": [],
+                            "parameters": {},
+                            "case_file_item_ids": [],
+                            "none_applicable_reason": "Rollback verification cycle.",
+                        },
+                    },
+                ]
+            }
+        ])
+        controller_rb = PersonaCycleController(
+            registrar=None,
+            owners=owners_day_n1,
+            store_path=packet_store,
+            turn_runner=_turn_runner,
+            tool_broker=rb_broker,
+        )
+        pkt_rb = controller_rb.consume_run(p_alpha_dict, "job-alpha", {"jobId": "job-alpha", "runId": "run-day-rb", "runAtMs": 1765259200000, "status": "ok"})
+        assert pkt_rb["persona_cycle"]["failure_reason"] is None
+        assert "tool_experiences" not in pkt_rb["persona_cycle"]["observe_bundle"]
+
+
+def test_bounds_supersession_isolation_stale_drift_refusal_and_consultable_deny_all(tmp_path):
+    from services.persona.tool_experience import (
+        MAX_OBSERVED_TOOL_EXPERIENCES,
+        MAX_OBSERVED_TOOL_EXPERIENCES_BYTES,
+        MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES,
+        PersistentToolExperienceOwner,
+        _prune_tool_experience_outbox,
+        evaluate_tool_experience_decisions,
+    )
+
+    # 1. Supersession on persona_private only supersedes own-persona entries, never another persona's.
+    pm = PersonaMemoryStore()
+    im = InstitutionalMemoryStore()
+    base_alpha = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="h1",
+        target_tool="research.statsmodels.ols",
+        receipts=[
+            _make_receipt(source_event_id="s1", attempt_id="a1", work_ref="w1", persona_id="p-alpha"),
+            _make_receipt(source_event_id="s2", attempt_id="a2", work_ref="w2", persona_id="p-alpha"),
+        ],
+    )["writeback_payload"]
+    base_beta = consolidate_tool_measurements_for_experience(
+        persona_id="p-beta",
+        tenant_id="tenant-a",
+        hypothesis_class="h1",
+        target_tool="research.statsmodels.ols",
+        receipts=[
+            _make_receipt(source_event_id="sb1", attempt_id="ab1", work_ref="wb1", persona_id="p-beta"),
+            _make_receipt(source_event_id="sb2", attempt_id="ab2", work_ref="wb2", persona_id="p-beta"),
+        ],
+    )["writeback_payload"]
+    r_alpha1 = write_learn_feedback(base_alpha, persona_store=pm, institutional_store=im)
+    r_beta1 = write_learn_feedback(base_beta, persona_store=pm, institutional_store=im)
+
+    alpha_new = consolidate_tool_measurements_for_experience(
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        hypothesis_class="h1",
+        target_tool="research.statsmodels.ols",
+        receipts=[
+            _make_receipt(source_event_id="s3", attempt_id="a3", work_ref="w3", persona_id="p-alpha"),
+            _make_receipt(source_event_id="s4", attempt_id="a4", work_ref="w4", persona_id="p-alpha"),
+        ],
+        supersedes=[r_alpha1["persona_memory_ids"][0], r_beta1["persona_memory_ids"][0]],
+    )["writeback_payload"]
+    r_alpha2 = write_learn_feedback(alpha_new, persona_store=pm, institutional_store=im)
+    assert pm.get(r_alpha1["persona_memory_ids"][0]).superseded_by == r_alpha2["persona_memory_ids"][0]
+    assert pm.get(r_beta1["persona_memory_ids"][0]).superseded_by is None  # cross-persona untouched!
+
+    # 2. Projection filters cross-persona, cross-tenant, non-private, expired, superseded, and enforces caps.
+    now_dt = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+    valid_entry = pm.get(r_alpha2["persona_memory_ids"][0]).to_dict()
+    entries = [
+        {**valid_entry, "memory_id": f"pmem-valid-{i}", "written_at": f"2026-12-07T0{i}:00:00Z"}
+        for i in range(8)
+    ] + [
+        {**valid_entry, "memory_id": "pmem-wrong-persona", "persona_id": "p-beta"},
+        {**valid_entry, "memory_id": "pmem-wrong-tenant", "tenant_id": "tenant-b"},
+        {**valid_entry, "memory_id": "pmem-committee", "relevance_scope": "persona_and_committee"},
+        {**valid_entry, "memory_id": "pmem-expired", "expires_at": "2026-12-01T00:00:00Z"},
+        {**valid_entry, "memory_id": "pmem-superseded", "superseded_by": "pmem-newer"},
+    ]
+    projected = project_relevant_tool_experiences(
+        entries,
+        persona_id="p-alpha",
+        tenant_id="tenant-a",
+        capability_snapshot={"effective_tools": ["research.statsmodels.ols"], "profile_revision": "rev-1"},
+        now_fn=lambda: now_dt,
+    )
+    assert len(projected) <= MAX_OBSERVED_TOOL_EXPERIENCES
+    assert all(p["memory_id"].startswith("pmem-valid-") for p in projected)
+    assert len(json.dumps(projected, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= MAX_OBSERVED_TOOL_EXPERIENCES_BYTES
+
+    # 3. Adopting a drifted experience WITHOUT re-reading P0 snapshot is flagged stale_unverified_ignored.
+    drifted = [{
+        "memory_id": "pmem-drift-1",
+        "canonical_ref": "persona_memory:pmem-drift-1",
+        "source_event_id": "tool-exp-drift-1",
+        "tool_id": "research.statsmodels.ols",
+        "outcome": "hurt",
+        "confounders": [],
+        "reread_capability_snapshot_required": True,
+    }]
+    fake_output = SimpleNamespace(
+        proposals=[
+            SimpleNamespace(
+                evidence_refs=["persona_memory:pmem-drift-1"],
+                case_file_item_ids=[],
+                reason="Adopting stale experience without snapshot re-read",
+                parameters={"tool_experience_ref": "persona_memory:pmem-drift-1", "tool_experience_disposition": "adopted"},
+            )
+        ]
+    )
+    decs = evaluate_tool_experience_decisions(drifted, fake_output, {"capability_snapshot_ids": []})
+    assert decs[0]["disposition"] == "stale_unverified_ignored"
+    assert decs[0]["snapshot_drift_respected"] is False
+
+    # 4. Synchronous outbox pruning caps delivered tool experiences at MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    #    while preserving non-tool-experience harness outbox rows.
+    outbox: dict[str, Any] = {
+        "harness-patch-exp-keep": {"kind": "memory", "status": "delivered", "payload": {"source_event_type": "harness_experience"}},
+    }
+    for i in range(MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES + 12):
+        outbox[f"tool-exp-{i:03d}"] = {
+            "kind": "memory",
+            "status": "delivered",
+            "payload": {"experience_kind": TOOL_EXPERIENCE_KIND},
+        }
+    _prune_tool_experience_outbox(outbox)
+    tool_rows = [k for k in outbox if k.startswith("tool-exp-")]
+    assert len(tool_rows) == MAX_TOOL_EXPERIENCE_OUTBOX_ENTRIES
+    assert "harness-patch-exp-keep" in outbox
+
+    # 5. Consultable persona remains strictly deny-all on tool-experience synthesis.
+    po = PersistentPersonaOwner.from_json_path(tmp_path / "p_consult.json")
+    po.create(CreatePersonaRequest(actor_id="owner", persona_id="p-consult", name="Consult", mandate="Panel", tenant_id="tenant-a"))
+    raw_c = po._records.get("p-consult")
+    assert po._records.compare_and_set("p-consult", raw_c, {**raw_c, "lifecycle_state": "consultable"})[0]
+    exp_owner = PersistentToolExperienceOwner(po, PersistentHarnessOwner(po), PersistentToolMeasurementOwner(po))
+    with pytest.raises(ToolExperienceError) as exc_c:
+        exp_owner.synthesize_and_deliver(
+            persona_id="p-consult",
+            tenant_id="tenant-a",
+            hypothesis_class="h1",
+            target_tool="research.statsmodels.ols",
+            actor_id="owner",
+        )
+    assert exc_c.value.status_code == 403 and exc_c.value.reason == "consultable_persona_forbidden"
+

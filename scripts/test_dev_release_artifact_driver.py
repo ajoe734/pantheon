@@ -146,12 +146,17 @@ class Docker(FakeDocker):
                     fields["PANTHEON_BFF_MFA_REQUIRED"] = "true"
                 return json.dumps(split_services(fields))
             fields = self.compose_fields
+            self.declared_extra = getattr(self, "declared_extra", ())
             if fields is None:
                 fields = {key: "${" + key + ":-" + (value or "") + "}"
                           for key, value in (self.baseline_config or self.config).items() if value is not None}
             if compose_file != self.candidate_compose:
-                return json.dumps(split_services(fields))
+                plain = split_services(fields)
+                for name in (*self.owners, *self.containers, *self.declared_extra):
+                    plain["services"].setdefault(name, {"environment": {}})
+                return json.dumps(plain)
             split = split_services(fields)["services"]
+            split.update({name: {"environment": {}} for name in (*self.owners, *self.containers, *self.declared_extra) if name not in split})
             model = {"services": {
                 **split,
                 **{service: {**split.get(service, {}), "build": {"context": str(self.candidate_compose.parent), "dockerfile": d.DOCKERFILES[service]}}
@@ -1114,7 +1119,11 @@ def test_sealed_final_artifact_return_roundtrip(case):
 
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
+    case.args.scope = "images"  # opt-in roundtrip: seal steady expectation at final verify
+    case.args.roundtrip_steady = True
     verify_res = execute(case, "verify")
+    case.args.scope = "auto"
+    case.args.roundtrip_steady = False
     assert verify_res["image_readback_verified"] is True
     assert verify_res["frontend"]["frontend_sha"] == case.args.candidate_frontend_sha
     assert verify_res["images"] == {s: r["image_id"] for s, r in case.docker.built.items()}
@@ -1173,7 +1182,11 @@ def test_restore_target_final_matches_restore_final(case):
     case.http.source = case.args.candidate_backend_sha
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
     verify_res = execute(case, "verify")
+    case.args.scope = "auto"
+    case.args.roundtrip_steady = False
     case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
     case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
     case.args.fe_target = verify_res["frontend"]["target"]
@@ -1670,7 +1683,8 @@ def test_capture_seals_a_versioned_stack_baseline_beside_the_unchanged_three_ima
     assert {s: stack["services"][s]["image_id"] for s in d.OWNERS} == {s: IDS[0] for s in d.OWNERS}
 
 
-def test_baseline_restore_defaults_to_whole_stack_and_images_scope_keeps_three(case):
+def test_baseline_restore_defaults_to_whole_stack_and_images_scope_keeps_three(case, monkeypatch):
+    monkeypatch.setattr(d, "_roundtrip_leg_readback", lambda *a, **k: None)  # steady readback covered separately
     seal(case)
     _drifted_candidate(case)
     result = execute(case, "restore")
@@ -1678,6 +1692,7 @@ def test_baseline_restore_defaults_to_whole_stack_and_images_scope_keeps_three(c
     assert all(row["baseline_image_id"] == row["observed_image_id"] for row in result["stack"]["services"].values())
     _drifted_candidate(case)
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     assert "stack" not in execute(case, "restore")
 
 
@@ -1831,6 +1846,7 @@ def test_verify_and_image_only_restore_reject_any_owner_transition(case, mode):
     elif mode == "restore_images_scope":
         _drifted_candidate(case)
         case.args.scope = "images"
+        case.args.roundtrip_steady = True
     elif mode == "restore_v1":
         _drifted_candidate(case, owners=())
         outer = json.loads(case.args.manifest.read_bytes())
@@ -2178,3 +2194,661 @@ def test_guarded_docker_spawn_failure_names_call_without_exception_text(monkeypa
     assert record['failure_kind'] == 'filesystem'
     assert record['docker_call']['operation'] == 'image inspect'
     assert 'private env secret' not in json.dumps(record)
+
+
+# --- DEV-ROUNDTRIP-STEADY-READBACK-20261204 --------------------------------
+
+MEM_CID = f"{900:064x}"
+MEM_DUP_CID = f"{901:064x}"
+STRAY_CID = f"{902:064x}"
+MEM_BASE_IMG = "sha256:" + "a1" * 32
+MEM_CAND_IMG = "sha256:" + "b2" * 32
+STRAY_IMG = "sha256:" + "e5" * 32
+
+
+def _attach_steady_memory(case):
+    """Attach a non-sealed steady `memory` service to the isolated driver Docker model."""
+    docker = case.docker
+    docker.memory = {
+        "container_id": MEM_CID,
+        "image_id": MEM_BASE_IMG,
+        "status": "running",
+        "health": "healthy",
+        "present": True,
+        "duplicate": False,
+        "stray_present": False,
+        "on_compose_up": None,
+    }
+    docker.memory_health_reads = 0
+    docker.declared_extra = ("memory",)
+    docker.images[MEM_BASE_IMG] = {"id": MEM_BASE_IMG, "revision": case.args.previous_backend_sha, "repo_digests": None}
+    docker.images[MEM_CAND_IMG] = {"id": MEM_CAND_IMG, "revision": case.args.candidate_backend_sha, "repo_digests": None}
+    docker.images[STRAY_IMG] = {"id": STRAY_IMG, "revision": case.args.candidate_backend_sha, "repo_digests": None}
+    original_call = docker.call
+
+    def wrapped_call(*args, **kwargs):
+        if args[0] == "ps" and len(args) == 5:
+            out = original_call(*args, **kwargs)
+            if docker.memory["present"]:
+                out += MEM_CID + "\n"
+                if docker.memory["duplicate"]:
+                    out += MEM_DUP_CID + "\n"
+            if docker.memory["stray_present"]:
+                out += STRAY_CID + "\n"
+            return out
+        if args[0] == "inspect" and args[-1] in (MEM_CID, MEM_DUP_CID):
+            docker.calls.append(args)
+            if args[2] == d.a.STACK_FORMAT:
+                docker.memory_health_reads += 1
+                return json.dumps({
+                    "service": "memory",
+                    "oneoff": "False",
+                    "image_id": docker.memory["image_id"],
+                    "status": docker.memory["status"],
+                    "exit_code": 0 if docker.memory["status"] == "running" else 137,
+                    "health_test": ["CMD", "true"],
+                    "health": docker.memory["health"],
+                })
+            if args[2] == d.a.STACK_ENV_FORMAT:
+                rev = docker.images.get(docker.memory["image_id"], {}).get("revision", case.args.previous_backend_sha)
+                return json.dumps("GIT_SHA=" + rev) + "\n"
+        if args[0] == "inspect" and args[-1] == STRAY_CID:
+            docker.calls.append(args)
+            if args[2] == d.a.STACK_FORMAT:
+                return json.dumps({
+                    "service": "stray-svc",
+                    "oneoff": "False",
+                    "image_id": STRAY_IMG,
+                    "status": "running",
+                    "exit_code": 0,
+                    "health_test": ["CMD", "true"],
+                    "health": "healthy",
+                })
+            if args[2] == d.a.STACK_ENV_FORMAT:
+                return ""
+        res = original_call(*args, **kwargs)
+        if args[0] == "compose" and "up" in args and docker.memory["on_compose_up"] is not None:
+            hook = docker.memory["on_compose_up"]
+            docker.memory["on_compose_up"] = None
+            hook(docker.memory)
+        return res
+
+    docker.call = wrapped_call
+    return docker
+
+
+def _prepare_roundtrip_with_memory(case, *, verify_final=True):
+    from scripts import dev_artifact_compensation_evidence as comp
+
+    _attach_steady_memory(case)
+    captured = seal(case)
+    # Candidate root deploy upgrades the 3 sealed services, protected owners, and steady memory.
+    deploy_candidate_frontend(case)
+    _drifted_candidate(case)
+    case.docker.memory["image_id"] = MEM_CAND_IMG
+    verify_res = None
+    if verify_final:
+        case.docker.memory_health_reads = 0
+        case.args.compose_file = case.docker.candidate_compose
+        case.args.target = "final"
+        case.args.scope = "images"  # opt-in: seals the verified steady expectation
+        case.args.roundtrip_steady = True
+        verify_res = execute(case, "verify")
+        case.args.scope = "auto"
+        case.args.roundtrip_steady = False
+    return captured, verify_res, comp
+
+
+@pytest.mark.parametrize("health", ["healthy", "unhealthy"])
+def test_ordinary_final_verify_roundtrip_off_leaves_steady_stack_untouched(case, health):
+    """Ordinary roundtrip-off verify/final must match frozen base: 0 memory reads, no stack file."""
+    captured, _verify_res, _comp = _prepare_roundtrip_with_memory(case, verify_final=False)
+    folder = Path(captured["manifest_path"]).parent
+    case.docker.memory["health"] = health
+    case.docker.calls.clear()
+    case.docker.memory_health_reads = 0
+
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    verify_res = execute(case, "verify")
+
+    assert verify_res["image_readback_verified"] is True
+    assert "stack" not in verify_res
+    assert case.docker.memory_health_reads == 0
+    assert (folder / "candidate-frontend.json").is_file()
+    assert not (folder / d.ROUNDTRIP_CANDIDATE_STACK).exists()
+    assert not (folder / "candidate-stack.json").exists()
+
+
+def test_roundtrip_healthy_control_verifies_every_steady_service_on_both_legs(case):
+    captured, verify_res, comp = _prepare_roundtrip_with_memory(case, verify_final=True)
+    folder = Path(captured["manifest_path"]).parent
+    stack_seal = folder / d.ROUNDTRIP_CANDIDATE_STACK
+    # The opt-in (scope images) final verify reads steady services and seals the verified candidate expectation.
+    assert case.docker.memory_health_reads >= 1
+    assert stack_seal.is_file()
+
+    # Baseline component-only leg: recreates only the 3 sealed services, verifies all steady services.
+    case.docker.calls.clear()
+    case.docker.memory_health_reads = 0
+    case.args.fe_live_link.unlink(missing_ok=True)
+    case.args.fe_live_link.symlink_to(case.release)
+    case.http.manifest = case.release / "deployment.json"
+    case.args.compose_file = case.baseline_compose
+    case.args.target = "baseline"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
+    baseline_res = execute(case, "restore")
+    assert baseline_res["image_readback_verified"] is True
+    assert "stack" not in baseline_res
+    assert case.docker.memory_health_reads >= 1
+    up_calls = [c for c in case.docker.calls if c[0] == "compose" and "up" in c]
+    assert len(up_calls) == 1 and up_calls[0][-3:] == d.a.SERVICES
+    assert not any(c[0] in ("stop", "start") for c in case.docker.calls)
+    assert stack_seal.is_file()
+    sealed_stack = json.loads(stack_seal.read_bytes())
+    assert sealed_stack["services"]["memory"]["image_id"] == MEM_CAND_IMG
+    assert sealed_stack["services"]["memory"]["healthy_at_capture"] is True
+    baseline_evidence = {
+        "baseline": captured["manifest"],
+        "identity": captured["manifest"]["identity"],
+        "target": "baseline",
+        "exports": {
+            comp.ENV_PREFIX + "OPERATION": "restore",
+            comp.ENV_PREFIX + "SCOPE": "images",
+            comp.ENV_PREFIX + "TARGET": "baseline",
+            comp.ENV_PREFIX + "MANIFEST_SHA256": captured["manifest_sha256"],
+        },
+    }
+    assert comp.validate_readback(baseline_res, baseline_evidence, "restore") == baseline_res
+
+    # Same-final return leg: recreates only the 3 sealed services back to candidate, verifies all steady services.
+    case.docker.calls.clear()
+    case.docker.memory_health_reads = 0
+    deploy_candidate_frontend(case)
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "auto"
+    case.args.roundtrip_steady = False
+    case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
+    case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
+    case.args.fe_target = verify_res["frontend"]["target"]
+    final_res = execute(case, "restore-final")
+    assert final_res["image_readback_verified"] is True
+    assert "stack" not in final_res
+    assert case.docker.memory_health_reads >= 1
+    up_calls = [c for c in case.docker.calls if c[0] == "compose" and "up" in c]
+    assert len(up_calls) == 1 and up_calls[0][-3:] == d.a.SERVICES
+    assert not any(c[0] in ("stop", "start") for c in case.docker.calls)
+    candidate_receipt = {
+        "candidate_image_manifest": json.loads(case.args.candidate_image_manifest.read_bytes()),
+    }
+    final_evidence = {
+        "baseline": captured["manifest"],
+        "candidate": candidate_receipt,
+        "fe_seal": verify_res["frontend"],
+        "identity": captured["manifest"]["identity"],
+        "target": "final",
+        "exports": {
+            comp.ENV_PREFIX + "OPERATION": "restore-final",
+            comp.ENV_PREFIX + "SCOPE": "images",
+            comp.ENV_PREFIX + "TARGET": "final",
+            comp.ENV_PREFIX + "MANIFEST_SHA256": captured["manifest_sha256"],
+        },
+    }
+    assert comp.validate_readback(final_res, final_evidence, "restore-final") == final_res
+
+
+@pytest.mark.parametrize(
+    "fault,expected_service",
+    [
+        ("unhealthy", "memory"),
+        ("missing", "memory"),
+        ("stopped", "memory"),
+        ("wrong_image_during_leg", "memory"),
+        ("ambiguous", "memory"),
+        ("stray_service", "stray-svc"),
+    ],
+)
+def test_roundtrip_baseline_leg_rejects_faulty_nonsealed_steady_service_and_names_it(
+    case, monkeypatch, capsys, fault, expected_service
+):
+    captured, _verify_res, _comp = _prepare_roundtrip_with_memory(case, verify_final=True)
+    folder = Path(captured["manifest_path"]).parent
+    # Fault happens after the last pre-drill check (or during the component-only leg).
+    if fault == "unhealthy":
+        case.docker.memory["health"] = "unhealthy"
+    elif fault == "missing":
+        case.docker.memory["present"] = False
+    elif fault == "stopped":
+        case.docker.memory["status"] = "exited"
+    elif fault == "wrong_image_during_leg":
+        case.docker.memory["on_compose_up"] = lambda m: m.__setitem__("image_id", MEM_BASE_IMG)
+    elif fault == "ambiguous":
+        case.docker.memory["duplicate"] = True
+    elif fault == "stray_service":
+        case.docker.memory["on_compose_up"] = lambda m: m.__setitem__("stray_present", True)
+
+    case.args.fe_live_link.unlink(missing_ok=True)
+    case.args.fe_live_link.symlink_to(case.release)
+    case.http.manifest = case.release / "deployment.json"
+    case.args.compose_file = case.baseline_compose
+    case.args.command = "restore"
+    case.args.target = "baseline"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
+    case.args.guard_channel_fd = 9
+    case.args.guard_max_silence_seconds = 10
+    monkeypatch.setattr(d, "parse_args", lambda _argv: case.args)
+    monkeypatch.setattr(d, "CancellationBarrier", lambda *_args, **_kwargs: case.barrier)
+    monkeypatch.setattr(d, "GuardedDocker", lambda _barrier: case.docker)
+    monkeypatch.setattr(d, "HTTP", lambda: case.http)
+
+    case.docker.calls.clear()
+    case.docker.memory_health_reads = 0
+    assert d.main([]) == 75
+    output = capsys.readouterr()
+    assert output.out == d.MIXED_MARKER + json.dumps({"kind": "mixed", "services": [expected_service]}, sort_keys=True) + "\n"
+    record = json.loads(output.err.strip().splitlines()[-1])
+    assert record["services"] == [expected_service]
+    assert record["failure_stage"] == "restore"
+    assert d.a.remote_failure_record(json.dumps(record).encode()) == record
+    if fault != "missing":
+        assert case.docker.memory_health_reads >= 1
+    up_calls = [c for c in case.docker.calls if c[0] == "compose" and "up" in c]
+    assert len(up_calls) == 1 and up_calls[0][-3:] == d.a.SERVICES
+
+
+@pytest.mark.parametrize(
+    "fault,expected_service,run_baseline_leg",
+    [
+        ("unhealthy", "memory", True),
+        ("unhealthy_standalone", "memory", False),
+        ("missing", "memory", True),
+        ("stopped", "memory", True),
+        ("wrong_image", "memory", True),
+        ("ambiguous", "memory", True),
+        ("stray_service", "stray-svc", True),
+    ],
+)
+def test_roundtrip_final_leg_rejects_faulty_nonsealed_steady_service_and_names_it(
+    case, monkeypatch, capsys, fault, expected_service, run_baseline_leg
+):
+    _captured, verify_res, _comp = _prepare_roundtrip_with_memory(case, verify_final=True)
+    if run_baseline_leg:
+        # Healthy baseline component-only leg succeeds first and seals the candidate steady expectation.
+        case.args.fe_live_link.unlink(missing_ok=True)
+        case.args.fe_live_link.symlink_to(case.release)
+        case.http.manifest = case.release / "deployment.json"
+        case.args.compose_file = case.baseline_compose
+        case.args.target = "baseline"
+        case.args.scope = "images"
+        case.args.roundtrip_steady = True
+        assert execute(case, "restore")["image_readback_verified"] is True
+
+    # Fault develops before/during same-final return.
+    if fault in ("unhealthy", "unhealthy_standalone"):
+        case.docker.memory["health"] = "unhealthy"
+    elif fault == "missing":
+        case.docker.memory["present"] = False
+    elif fault == "stopped":
+        case.docker.memory["status"] = "exited"
+    elif fault == "wrong_image":
+        case.docker.memory["image_id"] = MEM_BASE_IMG
+    elif fault == "ambiguous":
+        case.docker.memory["duplicate"] = True
+    elif fault == "stray_service":
+        case.docker.memory["stray_present"] = True
+
+    deploy_candidate_frontend(case)
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.command = "restore-final"
+    case.args.target = "final"
+    case.args.scope = "auto"
+    case.args.roundtrip_steady = False
+    case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
+    case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
+    case.args.fe_target = verify_res["frontend"]["target"]
+    case.args.guard_channel_fd = 9
+    case.args.guard_max_silence_seconds = 10
+    monkeypatch.setattr(d, "parse_args", lambda _argv: case.args)
+    monkeypatch.setattr(d, "CancellationBarrier", lambda *_args, **_kwargs: case.barrier)
+    monkeypatch.setattr(d, "GuardedDocker", lambda _barrier: case.docker)
+    monkeypatch.setattr(d, "HTTP", lambda: case.http)
+
+    case.docker.calls.clear()
+    case.docker.memory_health_reads = 0
+    assert d.main([]) == 75
+    output = capsys.readouterr()
+    assert output.out == d.MIXED_MARKER + json.dumps({"kind": "mixed", "services": [expected_service]}, sort_keys=True) + "\n"
+    record = json.loads(output.err.strip().splitlines()[-1])
+    assert record["services"] == [expected_service]
+    assert record["failure_stage"] == "restore-final"
+    assert d.a.remote_failure_record(json.dumps(record).encode()) == record
+    if fault != "missing":
+        assert case.docker.memory_health_reads >= 1
+    up_calls = [c for c in case.docker.calls if c[0] == "compose" and "up" in c]
+    assert len(up_calls) == 1 and up_calls[0][-3:] == d.a.SERVICES
+
+
+def test_roundtrip_steady_seal_rejects_symlink_and_omitted_baseline_service(case):
+    captured, verify_res, _comp = _prepare_roundtrip_with_memory(case, verify_final=True)
+    folder = Path(captured["manifest_path"]).parent
+    stack_seal = folder / d.ROUNDTRIP_CANDIDATE_STACK
+
+    # Healthy baseline leg seals the verified candidate stack.
+    case.args.fe_live_link.unlink(missing_ok=True)
+    case.args.fe_live_link.symlink_to(case.release)
+    case.http.manifest = case.release / "deployment.json"
+    case.args.compose_file = case.baseline_compose
+    case.args.target = "baseline"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
+    assert execute(case, "restore")["image_readback_verified"] is True
+
+    # Tampering the seal to omit a baseline steady service fails closed on restore-final.
+    tampered = json.loads(stack_seal.read_bytes())
+    del tampered["services"]["memory"]
+    stack_seal.unlink()
+    d._publish(stack_seal, d.a.manifest_bytes(tampered))
+
+    deploy_candidate_frontend(case)
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "auto"
+    case.args.roundtrip_steady = False
+    case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
+    case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
+    case.args.fe_target = verify_res["frontend"]["target"]
+    with pytest.raises(d.a.ArtifactError, match="omits baseline steady services"):
+        execute(case, "restore-final")
+
+    # Replacing the seal with a symlink also fails closed.
+    decoy = folder / "decoy.json"
+    decoy.write_bytes(b"{}")
+    stack_seal.unlink()
+    stack_seal.symlink_to(decoy)
+    with pytest.raises(d.a.ArtifactError):
+        execute(case, "restore-final")
+
+
+@pytest.mark.parametrize("leg", ["baseline", "final"])
+def test_roundtrip_steady_readback_names_sealed_service_degrading_after_image_check(case, monkeypatch, leg):
+    _captured, verify_res, _comp = _prepare_roundtrip_with_memory(case, verify_final=True)
+    if leg == "final":
+        case.args.fe_live_link.unlink(missing_ok=True)
+        case.args.fe_live_link.symlink_to(case.release)
+        case.http.manifest = case.release / "deployment.json"
+        case.args.compose_file = case.baseline_compose
+        case.args.target = "baseline"
+        case.args.scope = "images"
+        case.args.roundtrip_steady = True
+        assert execute(case, "restore")["image_readback_verified"] is True
+
+    orig_validate_owners = d._validate_owners
+
+    def degrade_sealed_after_owners(*args, **kwargs):
+        orig_validate_owners(*args, **kwargs)
+        case.docker.containers["agora-interaction-worker"]["health"] = "unhealthy"
+
+    monkeypatch.setattr(d, "_validate_owners", degrade_sealed_after_owners)
+    if leg == "baseline":
+        case.args.fe_live_link.unlink(missing_ok=True)
+        case.args.fe_live_link.symlink_to(case.release)
+        case.http.manifest = case.release / "deployment.json"
+        case.args.compose_file = case.baseline_compose
+        case.args.target = "baseline"
+        case.args.scope = "images"
+        case.args.roundtrip_steady = True
+        cmd = "restore"
+    else:
+        deploy_candidate_frontend(case)
+        case.args.compose_file = case.docker.candidate_compose
+        case.args.target = "final"
+        case.args.scope = "auto"
+        case.args.roundtrip_steady = False
+        case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
+        case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
+        case.args.fe_target = verify_res["frontend"]["target"]
+        cmd = "restore-final"
+    with pytest.raises(d.a.StackMixedError) as caught:
+        execute(case, cmd)
+    assert caught.value.services == ("agora-interaction-worker",)
+
+
+def _baseline_leg(case):
+    case.args.fe_live_link.unlink(missing_ok=True)
+    case.args.fe_live_link.symlink_to(case.release)
+    case.http.manifest = case.release / "deployment.json"
+    case.args.compose_file = case.baseline_compose
+    case.args.target = "baseline"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
+    return execute(case, "restore")
+
+
+def test_roundtrip_pre_leg_wrong_image_drift_is_rejected_on_both_legs(case):
+    _captured, verify_res, _comp = _prepare_roundtrip_with_memory(case, verify_final=True)
+    case.docker.memory["image_id"] = MEM_BASE_IMG  # drift after the verified candidate
+    with pytest.raises(d.a.StackMixedError) as caught:
+        _baseline_leg(case)
+    assert caught.value.services == ("memory",)
+    case.docker.memory["image_id"] = MEM_CAND_IMG
+    assert _baseline_leg(case)["image_readback_verified"] is True
+    case.docker.memory["image_id"] = MEM_BASE_IMG
+    deploy_candidate_frontend(case)
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "auto"
+    case.args.roundtrip_steady = False
+    case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
+    case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
+    case.args.fe_target = verify_res["frontend"]["target"]
+    with pytest.raises(d.a.StackMixedError) as caught:
+        execute(case, "restore-final")
+    assert caught.value.services == ("memory",)
+
+
+def test_roundtrip_unhealthy_steady_service_at_capture_cannot_seal_or_pass(case):
+    _attach_steady_memory(case)
+    case.docker.memory["health"] = "unhealthy"
+    seal(case)
+    deploy_candidate_frontend(case)
+    _drifted_candidate(case)
+    case.docker.memory["image_id"] = MEM_CAND_IMG
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
+    with pytest.raises(d.a.StackMixedError) as caught:
+        execute(case, "verify")
+    assert caught.value.services == ("memory",)
+
+
+def test_roundtrip_leg_requires_verify_seal(case):
+    _prepare_roundtrip_with_memory(case, verify_final=False)
+    with pytest.raises(d.a.ArtifactError, match="steady seal is missing"):
+        _baseline_leg(case)
+
+
+MINIO_CID = f"{903:064x}"
+MINIO_IMG = "sha256:" + "f6" * 32
+
+
+def _attach_retired(case):
+    """A running legacy container the exact Compose no longer declares (retired MinIO residue)."""
+    docker = case.docker
+    state = {"present": True}
+    docker.images[MINIO_IMG] = {"id": MINIO_IMG, "revision": case.args.previous_backend_sha, "repo_digests": None}
+    original_call = docker.call
+
+    def wrapped(*args, **kwargs):
+        if args[0] == "ps" and len(args) == 5:
+            return original_call(*args, **kwargs) + (MINIO_CID + "\n" if state["present"] else "")
+        if args[0] == "inspect" and args[-1] == MINIO_CID:
+            docker.calls.append(args)
+            if args[2] == d.a.STACK_FORMAT:
+                return json.dumps({"service": "minio", "oneoff": "False", "image_id": MINIO_IMG, "status": "running",
+                                   "exit_code": 0, "health_test": ["NONE"], "health": ""})
+            if args[2] == d.a.STACK_ENV_FORMAT:
+                return ""
+        return original_call(*args, **kwargs)
+
+    docker.call = wrapped
+    return state
+
+
+def test_roundtrip_retired_undeclared_container_is_outside_steady_scope(case):
+    """A baseline-running service the exact Compose no longer declares is neither required nor drift."""
+    _attach_steady_memory(case)
+    legacy = _attach_retired(case)
+    captured = seal(case)
+    deploy_candidate_frontend(case)
+    _drifted_candidate(case)
+    case.docker.memory["image_id"] = MEM_CAND_IMG
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
+    assert execute(case, "verify")["image_readback_verified"] is True
+    assert "minio" not in json.loads((Path(captured["manifest_path"]).parent / d.ROUNDTRIP_CANDIDATE_STACK).read_bytes())["services"]
+    assert _baseline_leg(case)["image_readback_verified"] is True
+    legacy["present"] = False  # absence of retired residue is also fine
+    assert legacy["present"] is False
+
+
+def test_roundtrip_baseline_leg_accepts_service_retired_by_candidate_compose(case):
+    """Declared+running in baseline Compose, retired by candidate Compose: absent from seal, not a failure."""
+    _attach_steady_memory(case)
+    legacy = _attach_retired(case)
+    case.docker.declared_extra = ("minio",)
+    captured = seal(case)
+    deploy_candidate_frontend(case)
+    _drifted_candidate(case)
+    case.docker.memory["image_id"] = MEM_CAND_IMG
+    original = case.docker.call
+
+    def candidate_without_minio(*args, **kwargs):
+        out = original(*args, **kwargs)
+        if args[0] == "compose" and "config" in args and "--images" not in args and "--env-file" not in args \
+                and Path(args[args.index("-f") + 1]) == case.docker.candidate_compose:
+            model = json.loads(out)
+            model["services"].pop("minio", None)
+            return json.dumps(model)
+        return out
+
+    case.docker.call = candidate_without_minio
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
+    assert execute(case, "verify")["image_readback_verified"] is True
+    seal_bytes = json.loads((Path(captured["manifest_path"]).parent / d.ROUNDTRIP_CANDIDATE_STACK).read_bytes())
+    assert "minio" not in seal_bytes["services"]
+    legacy["present"] = False  # the candidate deploy removed the retired container
+    assert _baseline_leg(case)["image_readback_verified"] is True
+
+
+def test_ordinary_release_scope_images_without_roundtrip_flag_never_reads_or_seals(case):
+    """prepare() rewrites auto to images for every final verify; only --roundtrip-steady may seal."""
+    captured, _v, _c = _prepare_roundtrip_with_memory(case, verify_final=False)
+    folder = Path(captured["manifest_path"]).parent
+    case.docker.memory["health"] = "unhealthy"
+    case.docker.memory_health_reads = 0
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = False
+    assert execute(case, "verify")["image_readback_verified"] is True
+    assert case.docker.memory_health_reads == 0
+    assert not (folder / d.ROUNDTRIP_CANDIDATE_STACK).exists()
+
+
+def test_reproduces_root_48282927391_public_bff_mismatch_then_passes_with_served_baseline(case):
+    """Reproduce Root 48282927391: hosted BFF serves 9e2fdd15d (from deployed_not_accepted
+    Root 48203338889) while FE deployment.json keeps bffCommit e0ac8851c."""
+    manifest_backend_sha = "e0ac8851c561b0d3c5cc304ce6ae8296af19dfc8"
+    served_bff_sha = case.args.previous_backend_sha  # git commit backing baseline compose & running images
+    fe_sha = "0568a17c4b2a23deef8da1df801a819bca151c0f"
+
+    # Point the live FE deployment.json at the unchanged accepted FE pair (bffCommit = e0ac8851c).
+    manifest_path = case.release / "deployment.json"
+    manifest_path.write_text(json.dumps({
+        "schemaVersion": 1,
+        "repository": "ajoe734/execute-plans",
+        "app": "execute-plans",
+        "sourceBranch": "dev",
+        "bffCommitEvidence": True,
+        "deploymentState": "accepted",
+        "frontendSha": fe_sha,
+        "commit": fe_sha,
+        "frontend": {"repository": "ajoe734/execute-plans", "commitSha": fe_sha},
+        "bffCommit": manifest_backend_sha,
+        "bffSourceCommitSha": manifest_backend_sha,
+        "bff": {"baseUrl": "https://api.dev.mvl-cap.tw", "sourceCommitSha": manifest_backend_sha, "sourceCommitKnown": True},
+        "artifactDigestSha256": d.a.frontend_dist_digest(case.release),
+    }))
+    case.args.previous_frontend_sha = fe_sha
+
+    # 1. Exact reproduction of Root 48282927391: before the fix, rollback_baseline
+    # passed the FE manifest backend (e0ac8851c) as previous_backend_sha while
+    # /bff/version served 9e2fdd15d, failing at dev_release_artifact_driver.py _public.
+    case.http.source = "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c"
+    fe_only = d.a.capture_frontend(
+        release_store=case.args.fe_release_store,
+        live_link=case.args.fe_live_link,
+        frontend_sha=fe_sha,
+        backend_sha=manifest_backend_sha,
+    )
+    old_args = SimpleNamespace(**vars(case.args))
+    old_args.previous_backend_sha = manifest_backend_sha
+    with pytest.raises(d.a.ArtifactError, match="public BFF source readback mismatch"):
+        d._public(old_args, fe_only, case.http, case.barrier)
+    assert not list(d.ROOT.rglob("manifest.json"))
+
+    # 2. Without previous_fe_manifest_backend_sha, using served_bff_sha as
+    # previous_backend_sha fails FE capture against the unchanged deployment.json.
+    case.http.source = served_bff_sha
+    with pytest.raises(d.a.ArtifactError, match="FE manifest source pair mismatch"):
+        execute(case)
+    assert not list(d.ROOT.rglob("manifest.json"))
+
+    # 3. With the split baseline (previous_backend_sha = served BFF,
+    # previous_fe_manifest_backend_sha = FE manifest bffCommit), capture ->
+    # seal-candidate -> verify -> restore all pass cleanly without forging FE bytes.
+    case.args.previous_fe_manifest_backend_sha = manifest_backend_sha
+    captured = seal(case)
+    assert captured["manifest"]["identity"]["previous_backend_sha"] == served_bff_sha
+    assert captured["manifest"]["image_bundle"]["source_sha"] == served_bff_sha
+    assert captured["manifest"]["frontend"]["backend_sha"] == manifest_backend_sha
+    assert captured["manifest"]["frontend"]["frontend_sha"] == fe_sha
+
+    verified = execute(case, "verify")
+    assert verified["public"]["source_sha"] == served_bff_sha
+    assert verified["frontend"]["backend_sha"] == manifest_backend_sha
+
+    # Simulate candidate rollout then rollback to the served baseline.
+    for service, row in case.docker.built.items():
+        case.docker.containers[service]["image_id"] = row["image_id"]
+    case.http.source = case.args.candidate_backend_sha
+    restored = execute(case, "restore")
+    assert restored["image_readback_verified"] is True
+    assert restored["public"]["source_sha"] == served_bff_sha
+    assert restored["frontend"]["backend_sha"] == manifest_backend_sha
+
+
+def test_previous_fe_manifest_backend_sha_invalid_or_mismatched_fails_closed(case):
+    case.args.previous_fe_manifest_backend_sha = "not-a-sha"
+    with pytest.raises(d.a.ArtifactError, match="invalid previous_fe_manifest_backend_sha"):
+        execute(case)
+
+    case.args.previous_fe_manifest_backend_sha = "1" * 40
+    with pytest.raises(d.a.ArtifactError, match="FE manifest source pair mismatch"):
+        execute(case)
+
+    # Capture with valid matching baseline, then load with a mismatched FE manifest SHA.
+    case.args.previous_fe_manifest_backend_sha = case.args.previous_backend_sha
+    seal(case)
+    case.args.previous_fe_manifest_backend_sha = "2" * 40
+    with pytest.raises(d.a.ArtifactError, match="FE source pair is not the admitted baseline"):
+        execute(case, "verify")

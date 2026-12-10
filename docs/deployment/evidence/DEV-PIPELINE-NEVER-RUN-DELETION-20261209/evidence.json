@@ -1,0 +1,381 @@
+{
+  "task": "DEV-PIPELINE-NEVER-RUN-DELETION-20261209",
+  "generated_by": "Claude2",
+  "generated_at": "2026-12-09",
+  "base_workflow": ".github/workflows/nonprod-deploy.yml at origin/dev 79cd801c4 (task base)",
+  "population": {
+    "api_query": "gh api --paginate \"repos/ajoe734/pantheon/actions/workflows/nonprod-deploy.yml/runs?created=>=2026-12-01T00:00Z&per_page=100\"",
+    "runs": 60,
+    "oldest_created_at": "2026-12-01T02:14:43Z",
+    "newest_created_at": "2026-12-09T01:16:03Z",
+    "all_event_workflow_dispatch": true,
+    "display_title_pattern": "every one of the 60 runs is titled \"Dev release <sha> + <sha>\"; none is \"Dev restore accepted baseline run ...\" or \"Dev compensation drill ...\" (the run-name expression selected those only for restore_accepted_baseline_run_id != \"\" and compensation_drill)"
+  },
+  "jobs_api_query": "gh api --paginate \"repos/ajoe734/pantheon/actions/runs/<run_id>/attempts/1/jobs?per_page=100\" for each of the 60 run ids; per-job and per-step conclusions are in the jobs[].conclusion and jobs[].steps[].conclusion fields",
+  "job_conclusions_over_60_runs": {
+    "Deploy dev under shared environment lease": {
+      "success": 49,
+      "failure": 11
+    },
+    "Hosted all-12 chain segment": {
+      "skipped": 60
+    },
+    "Restore accepted baseline after failed compensation": {
+      "skipped": 60
+    },
+    "Isolated L1-L12 gate with approved provider": {
+      "skipped": 60
+    },
+    "Admit and switch exact FE/BFF release": {
+      "success": 45,
+      "skipped": 11,
+      "failure": 4
+    },
+    "Post-deploy acceptance verdict": {
+      "success": 45,
+      "skipped": 15
+    }
+  },
+  "removed_jobs": {
+    "isolated-l12-provider-qualification": {
+      "name": "Isolated L1-L12 gate with approved provider",
+      "if": "${{ github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && inputs.isolated_provider_qualification && !inputs.hosted_all12_chain && inputs.restore_accepted_baseline_run_id == '' }}",
+      "conclusions_over_60_runs": {
+        "skipped": 60
+      }
+    },
+    "hosted-all12-chain-phase": {
+      "name": "Hosted all-12 chain segment",
+      "if": "${{ github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && inputs.hosted_all12_chain && inputs.restore_accepted_baseline_run_id == '' }}",
+      "conclusions_over_60_runs": {
+        "skipped": 60
+      }
+    },
+    "restore-accepted-baseline": {
+      "name": "Restore accepted baseline after failed compensation",
+      "if": "${{ github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && inputs.restore_accepted_baseline_run_id != '' && !inputs.isolated_provider_qualification && !inputs.hosted_all12_chain }}",
+      "conclusions_over_60_runs": {
+        "skipped": 60
+      }
+    }
+  },
+  "removed_steps": {
+    "deploy-dev": [
+      {
+        "name": "Refuse compensation drill when the pair is already served",
+        "if": "${{ env.COMPENSATION_DRILL == 'true' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Deploy bootstrap predecessor pair in strict live read-only mode under lease",
+        "if": "${{ env.BOOTSTRAP_EMPTY_HOST == 'true' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Refresh Taiwan market session under lease after candidate stack deploy",
+        "if": "${{ env.PAPER_BOOTSTRAP_REQUESTED == 'true' && env.BOUNDED_SOURCE_REFRESH_ENABLED != 'true' && env.BOOTSTRAP_EMPTY_HOST != 'true' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Upload Taiwan market refresh evidence",
+        "if": "${{ always() && steps.market_refresh.conclusion != 'skipped' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Refresh TAIFEX contract dataset under lease after candidate stack deploy",
+        "if": "${{ env.PAPER_BOOTSTRAP_REQUESTED == 'true' && env.BOUNDED_SOURCE_REFRESH_ENABLED != 'true' && env.BOOTSTRAP_EMPTY_HOST != 'true' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Execute bounded TAIFEX contract refresh under lease",
+        "if": "${{ env.BOUNDED_SOURCE_REFRESH_ENABLED == 'true' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Upload TAIFEX contract refresh evidence",
+        "if": "${{ always() && (steps.taifex_market_refresh.conclusion != 'skipped' || steps.bounded_taifex_refresh.conclusion != 'skipped') }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Intentional compensation drill failure after candidate stack is up",
+        "if": "${{ env.COMPENSATION_DRILL == 'true' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Ensure governed dev paper baseline under lease",
+        "if": "${{ env.PAPER_BOOTSTRAP_REQUESTED == 'true' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Upload dev paper failure diagnostics",
+        "if": "${{ always() && steps.paper_bootstrap.conclusion != 'skipped' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Dev evolution dispatch hosted probe",
+        "if": "${{ github.event_name == 'workflow_dispatch' && inputs.run_evolution_dispatch_probe && env.TARGET_COMPONENT == 'root' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Upload evolution dispatch hosted evidence",
+        "if": "${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_evolution_dispatch_probe && env.TARGET_COMPONENT == 'root' && steps.evolution-dispatch-probe.outputs.artifact_path != '' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Dev canonical paper lifecycle hosted probe",
+        "if": "${{ github.event_name == 'workflow_dispatch' && inputs.run_loop_prod_tel_002_probe && env.TARGET_COMPONENT == 'root' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Upload canonical paper lifecycle hosted evidence",
+        "if": "${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_loop_prod_tel_002_probe && env.TARGET_COMPONENT == 'root' && steps.loop-prod-tel-002-probe.outputs.artifact_path != '' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Enforce strict functional checks when requested",
+        "if": "${{ always() && env.FUNCTIONAL_CHECKS_STRICT == 'true' && steps.advisory_summary.conclusion != 'skipped' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Retire this run's dev paper release case before deploy compensation",
+        "if": "${{ always() && env.PAPER_BOOTSTRAP_REQUESTED == 'true' && steps.lease.outcome == 'success' && steps.artifact_baseline.outcome == 'success' && (cancelled() || steps.heartbeat.outcome != 'success' || steps.deploy.outcome != 'success' || steps.compensation_drill.outcome == 'failure' || steps.artifact_baseline_upload.outcome != 'success' || steps.artifact_candidate_seal.outcome != 'success' || steps.artifact_candidate_upload.outcome != 'success' || steps.functional_gate.outcome == 'failure' || steps.steady_restart_loop.outcome != 'success' || steps.public_smoke.outcome != 'success' || steps.deploy-posture-evidence.outcome != 'success') }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Upload compensation drill marker",
+        "if": "${{ always() && steps.compensation_drill.conclusion != 'skipped' && steps.compensation_drill.conclusion != '' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      },
+      {
+        "name": "Upload dev paper release case retirement evidence",
+        "if": "${{ always() && steps.retire_release_cases.conclusion != 'skipped' }}",
+        "conclusions_over_60_runs": {"skipped": 60}
+      }
+    ],
+    "coordinate-dev-release": [
+      {
+        "name": "Retire this run's dev paper release case before roundtrip baseline restore",
+        "if": "${{ steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && inputs.run_exact_artifact_roundtrip && needs.deploy-dev.outputs.paper_bootstrap_requested == 'true' }}",
+        "conclusions_over_60_runs": {"skipped": 49}
+      },
+      {
+        "name": "Roundtrip baseline restore under shared dev lease",
+        "if": "${{ steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && inputs.run_exact_artifact_roundtrip }}",
+        "conclusions_over_60_runs": {"skipped": 49}
+      },
+      {
+        "name": "Roundtrip same-final return under shared dev lease",
+        "if": "${{ steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && steps.roundtrip_baseline_restore.outcome == 'success' && inputs.run_exact_artifact_roundtrip }}",
+        "conclusions_over_60_runs": {"skipped": 49}
+      },
+      {
+        "name": "Retire this run's dev paper release case before rollback compensation",
+        "if": "${{ always() && needs.deploy-dev.outputs.paper_bootstrap_requested == 'true' && (steps.frontend_release.outcome != 'success' || (steps.final_artifact_verify.conclusion != 'skipped' && steps.final_artifact_verify.outcome != 'success') || (steps.roundtrip_baseline_restore.conclusion != 'skipped' && steps.roundtrip_baseline_restore.outcome != 'success') || (steps.roundtrip_final_return.conclusion != 'skipped' && steps.roundtrip_final_return.outcome != 'success')) }}",
+        "conclusions_over_60_runs": {"skipped": 49}
+      },
+      {
+        "name": "Retire non-served dev paper release cases",
+        "if": "${{ always() && needs.deploy-dev.outputs.paper_bootstrap_requested == 'true' && steps.frontend_release.outputs.evidence_dir != '' && steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && !inputs.run_exact_artifact_roundtrip }}",
+        "conclusions_over_60_runs": {"skipped": 49}
+      }
+    ]
+  },
+  "removed_step_note": "Every removed step has conclusion skipped in every run in which its job ran (success or failure of the job), i.e. zero executions. Steps of dev-acceptance-stage that also never ran (Acquire qualification lease..., Stop heartbeat...) are NOT removed here: their condition is steps.plan.outputs.mutating, not a removed input (task 1c).",
+  "removed_inputs": {
+    "bootstrap_empty_host": "read only by steps Deploy bootstrap predecessor pair... (skipped 60/60) and the Resolve/Capture steps bootstrap branches (never taken: rollback baseline came from the served deployment.json in all 60 runs - Capture exact hosted FE and BFF rollback baseline ran in 49/60 with the else branch)",
+    "bootstrap_predecessor_backend_sha": "only read inside the bootstrap branches above",
+    "bootstrap_predecessor_frontend_sha": "only read inside the bootstrap branches above",
+    "isolated_provider_qualification": "job isolated-l12-provider-qualification skipped 60/60; deploy-dev ran in 60/60 (its if excluded the input)",
+    "run_exact_artifact_roundtrip": "steps Roundtrip baseline restore / same-final return skipped 49/49 in coordinate-dev-release",
+    "hosted_all12_chain": "job hosted-all12-chain-phase skipped 60/60; deploy-dev ran 60/60",
+    "compensation_drill": "steps Refuse compensation drill / Intentional compensation drill failure / Upload compensation drill marker skipped 60/60; run-name never Dev compensation drill; dev-acceptance-stage ran in 45 of 60 (its if excluded the drill)",
+    "chain_id": "only read by the hosted chain job",
+    "chain_phase": "only read by the hosted chain job",
+    "chain_input_json": "only read by the hosted chain job",
+    "chain_prior_receipt_run_id": "only read by the hosted chain job",
+    "restore_accepted_baseline_run_id": "job restore-accepted-baseline skipped 60/60; run-name never Dev restore accepted baseline",
+    "restore_accepted_baseline_run_attempt": "only read by the restore job and run-name",
+    "run_bounded_source_refresh": "steps Execute bounded TAIFEX contract refresh skipped 60/60; its compose profile / egress expressions evaluated to root / collector-host in every run",
+    "run_evolution_dispatch_probe": "steps Dev evolution dispatch hosted probe and Upload evolution dispatch hosted evidence skipped 60/60",
+    "run_loop_prod_tel_002_probe": "steps Dev canonical paper lifecycle hosted probe and Upload canonical paper lifecycle hosted evidence skipped 60/60",
+    "ppl_alloc_009_dev_proof_enabled": "always false: DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED was passed as \"false\" (the deploy script default) and the posture evidence step recorded false; it is now the constant \"false\""
+  },
+  "dispatch_callers_search": {
+    "command": "grep -rn for each removed input name over .github scripts services tests acceptance (excluding scripts/test_* and docs)",
+    "result": "no workflow or script dispatches nonprod-deploy.yml with a removed input. Only dispatcher scripts/auto_deploy_dev_pair.py sends environment, component, ref, frontend_sha, frontend_ref, frontend_profile, dev_auth_profile, allow_dirty. scripts/cross_repo_release_controller.py:1306 sets bootstrap_predecessor on the execute-plans deploy workflow, a different workflow and a different input name.",
+    "repository_variable": "DEV_DEPLOY_STRICT_FUNCTIONAL_CHECKS is not set as a repository variable (brief; checked on origin/dev 79cd801c4) so FUNCTIONAL_CHECKS_STRICT was always \"false\" and is now the constant \"false\""
+  },
+  "constants": {
+    "PAPER_BOOTSTRAP_REQUESTED": "\"false\" (true only through removed inputs)",
+    "FUNCTIONAL_CHECKS_STRICT": "\"false\"",
+    "PPL_ALLOC_009_DEV_PROOF_ENABLED / DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED": "\"false\"",
+    "PANTHEON_DEV_ARTIFACT_ROUNDTRIP_STEADY": "\"false\"",
+    "FUNCTIONAL_GATE_OUTCOME (deploy_compensation env / lease cleanup)": "skipped (the gate step is removed and was skipped 60/60)",
+    "continue-on-error": "removed with the probe steps whose expression read the strict variable; remaining continue-on-error values unchanged"
+  },
+  "behaviour_preservation": {
+    "kept_steps_order_same": {
+      "deploy-dev": true,
+      "coordinate-dev-release": true,
+      "dev-acceptance-stage": true
+    },
+    "steps_that_ran_at_least_once_in_60_runs_and_are_missing_from_new_workflow": [
+      {
+        "job": "coordinate-dev-release",
+        "step": "Original paired four-role read-only QA (supplementary, non-gating)",
+        "in_base_workflow": false
+      }
+    ],
+    "steps_changed_other_than_removed_input_expressions": "see git diff of nonprod-deploy.yml; changed kept steps are only: Resolve and validate dev payload (dead drill/probe/bootstrap checks), Capture exact hosted FE and BFF rollback baseline (dead bootstrap branch), Deploy dev VM stack under lease (constant compose profile, egress, PPL flag), Record advisory functional check results (dead probe rows), Compensate dev deployment failure (dead drill block, dead conditions), Stop heartbeat... (FUNCTIONAL_GATE_OUTCOME constant), Verify and seal admitted final candidate (ROUNDTRIP_STEADY constant), rollback and QA conditions (roundtrip terms), Enforce accepted or proven compensated outcome (roundtrip_ok)",
+    "note": "A step with in_base_workflow=false was already retired before this change (it ran only in older runs of the 60); none of the removed steps ran."
+  },
+  "acceptance_10_step_list_comparison": {
+    "baseline_root": 48203338889,
+    "baseline_executed_steps": {
+      "deploy-dev": {
+        "root_48203338889_executed": ["Checkout pinned lease controller", "Checkout requested payload", "Checkout accepted Agora gate controller", "Checkout accepted Agora frontend history", "Resolve and validate dev payload", "Resolve exact execute-plans dev payload", "Generate immutable exact-pair admission before any dev switch", "Capture exact hosted FE and BFF rollback baseline", "Seal exact-pair admission artifact before any dev switch", "Enforce dev auth deployment floor", "Prepare pinned direct SSH transport", "Prepare fixed trusted command path", "Acquire shared dev environment lease", "Start identity-bound lease heartbeat", "Capture actual prior artifacts under pinned dev lease", "Upload sealed prior artifact metadata before candidate mutation", "Deploy dev VM stack under lease", "Validate retained candidate image seal for evidence upload", "Upload candidate image admission receipt", "Public dev BFF smoke and exact version proof under lease", "Upload dev deployment posture evidence", "Dev Agora restart persistence smoke under lease", "Record advisory functional check results", "Upload advisory functional check evidence", "Steady stack restart-loop check (two samples, read-only)", "Upload steady restart-loop evidence", "Stop heartbeat and release only after complete success", "Summarize dev deployment"],
+        "present_in_new_workflow_in_same_order": true,
+        "executed_missing_from_new_workflow": [],
+        "runner_pseudo_steps_excluded": "Set up job, Post <action> and Complete job are added by the runner and are not workflow steps",
+        "expected_executed_after_change": ["Checkout pinned lease controller", "Checkout requested payload", "Checkout accepted Agora gate controller", "Checkout accepted Agora frontend history", "Resolve and validate dev payload", "Resolve exact execute-plans dev payload", "Generate immutable exact-pair admission before any dev switch", "Capture exact hosted FE and BFF rollback baseline", "Seal exact-pair admission artifact before any dev switch", "Enforce dev auth deployment floor", "Prepare pinned direct SSH transport", "Prepare fixed trusted command path", "Acquire shared dev environment lease", "Start identity-bound lease heartbeat", "Capture actual prior artifacts under pinned dev lease", "Upload sealed prior artifact metadata before candidate mutation", "Deploy dev VM stack under lease", "Validate retained candidate image seal for evidence upload", "Upload candidate image admission receipt", "Public dev BFF smoke and exact version proof under lease", "Upload dev deployment posture evidence", "Dev Agora restart persistence smoke under lease", "Record advisory functional check results", "Upload advisory functional check evidence", "Steady stack restart-loop check (two samples, read-only)", "Upload steady restart-loop evidence", "Stop heartbeat and release only after complete success", "Summarize dev deployment"]
+      },
+      "coordinate-dev-release": {
+        "root_48203338889_executed": ["Checkout pinned lease controller", "Checkout exact release controller", "Fetch exact same-run rollback artifacts before frontend switch", "Dispatch exact frontend gate and switch", "Upload accepted or compensated release evidence", "Enforce accepted or proven compensated outcome"],
+        "present_in_new_workflow_in_same_order": true,
+        "executed_missing_from_new_workflow": [],
+        "runner_pseudo_steps_excluded": "Set up job, Post <action> and Complete job are added by the runner and are not workflow steps",
+        "expected_executed_after_change": ["Checkout pinned lease controller", "Checkout exact release controller", "Fetch exact same-run rollback artifacts before frontend switch", "Dispatch exact frontend gate and switch", "Upload accepted or compensated release evidence", "Enforce accepted or proven compensated outcome"]
+      },
+      "dev-acceptance-stage": {
+        "root_48203338889_executed": ["Checkout exact deployed backend release", "Checkout pinned lease controller", "Plan acceptance checks", "Prepare pinned direct SSH transport", "Prepare fixed trusted command path", "Record acceptance pending", "Publish pending verdict beside the hosted deployment manifest", "Run acceptance checks and probes", "Record frontend gate failure for the unchanged served frontend", "Publish verdict beside the hosted deployment manifest", "Upload acceptance verdict"],
+        "present_in_new_workflow_in_same_order": true,
+        "executed_missing_from_new_workflow": [],
+        "runner_pseudo_steps_excluded": "Set up job, Post <action> and Complete job are added by the runner and are not workflow steps",
+        "expected_executed_after_change": ["Checkout exact deployed backend release", "Checkout pinned lease controller", "Plan acceptance checks", "Prepare pinned direct SSH transport", "Prepare fixed trusted command path", "Record acceptance pending", "Publish pending verdict beside the hosted deployment manifest", "Run acceptance checks and probes", "Record frontend gate failure for the unchanged served frontend", "Publish verdict beside the hosted deployment manifest", "Upload acceptance verdict"]
+      }
+    },
+    "status": "pending: compared against the first Root dispatched after this PR merges and reaching its switch (merged, deployed, accepted are separate states)"
+  },
+  "deleted_files": {
+    "docs/deployment/hosted-all12-causal-chain-design.md": {
+      "search": "git grep -n -F hosted-all12-causal-chain-design.md (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
+      "remaining_references": [
+
+      ]
+    },
+    "docs/deployment/hosted-all12-natural-chain-execution-plan.md": {
+      "search": "git grep -n -F hosted-all12-natural-chain-execution-plan.md (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
+      "remaining_references": [
+
+      ]
+    },
+    "scripts/run_loop_prod_tel_002_hosted_probe.sh": {
+      "search": "git grep -n -F run_loop_prod_tel_002_hosted_probe.sh (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
+      "remaining_references": [
+        "docs/operations/development-tooling-four-gap-2026-08-30/HISTORICAL_EVIDENCE_INVENTORY.json:37003:      \"scripts/run_loop_prod_tel_002_hosted_probe.sh\",",
+        "docs/operations/lifecycle-projector-incremental-runbook.md:269:> `scripts/run_loop_prod_tel_002_hosted_probe.sh` was deleted on 2026-12-09 with",
+        "docs/operations/lifecycle-projector-incremental-runbook.md:275:bash scripts/run_loop_prod_tel_002_hosted_probe.sh \\"
+      ]
+    },
+    "scripts/test_isolated_l12_provider_workflow.py": {
+      "search": "git grep -n -F test_isolated_l12_provider_workflow.py (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
+      "remaining_references": [
+
+      ]
+    },
+    "scripts/test_loop_prod_tel_002_hosted_workflow.py": {
+      "search": "git grep -n -F test_loop_prod_tel_002_hosted_workflow.py (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
+      "remaining_references": [
+        "docs/operations/development-tooling-four-gap-2026-08-30/HISTORICAL_EVIDENCE_INVENTORY.json:37004:      \"scripts/test_loop_prod_tel_002_hosted_workflow.py\","
+      ]
+    },
+    "scripts/test_nonprod_restore_accepted_baseline.py": {
+      "search": "git grep -n -F test_nonprod_restore_accepted_baseline.py (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
+      "remaining_references": [
+        "docs/deployment/SD_DEV_DEPLOY_ACCEPTANCE_SPLIT_2026-11-17.md:150:`scripts/test_nonprod_restore_accepted_baseline.py`,"
+      ]
+    },
+    "scripts/test_run_loop_prod_tel_002_hosted_probe.py": {
+      "search": "git grep -n -F test_run_loop_prod_tel_002_hosted_probe.py (excluding docs/deployment/evidence, problem-register and .orchestrator) on the working tree after this change",
+      "remaining_references": [
+
+      ]
+    },
+    "scripts/run_isolated_l12_runtime_e2e.py and scripts/test_run_isolated_l12_runtime_e2e.py": {
+      "decision": "coordinator: delete both; the only live caller scripts/test_project_market_data_to_bff_agora_surfaces.py now defines _mint_projector_service_jwt locally (identical body)",
+      "search": "git grep -n -F run_isolated_l12_runtime_e2e (excluding docs/deployment/evidence, problem-register, .orchestrator, development-tooling-four-gap-2026-08-30 disposition json) after this change",
+      "remaining_references": [
+        "docs/04/pantheon_data_strategy_source_design_2026-06-09/SD_MARKET_DATA_ONE_WRITE_PER_DAY_2026-11-16.md:244 (historical design-table row naming the script; prose only, not edited, outside task scope)"
+      ],
+      "jwt_helper_test": "the helper-only contract test is deleted with the module; the helper is exercised by 4 call sites in test_project_market_data_to_bff_agora_surfaces.py"
+    },
+    "scripts/openclaw_isolated_model_bootstrap.py and scripts/test_openclaw_isolated_model_bootstrap.py": {
+      "decision": "coordinator: delete; only the removed isolated-l12-provider-qualification job ran it",
+      "search": "git grep -n -F openclaw_isolated_model_bootstrap after this change, same exclusions",
+      "remaining_references": [
+
+      ],
+      "edited": [
+        "scripts/test_openclaw_shared_model_pool_contract.py: test renamed test_skip_bootstrap_readback; only the isolated-bootstrap parity assertions dropped, skipBootstrap readback assertions on the serving gateway kept",
+        "integrations/openclaw/model-pool-and-persona-routing.md: the five references (and the isolated-qualification paragraph/teardown sentence) removed"
+      ],
+      "test_run": "scripts/test_openclaw_shared_model_pool_contract.py: 21 passed, 6 failed; the same 6 fail on base (ModuleNotFoundError httpx in the runner venv)"
+    }
+  },
+  "kept_instead_of_deleted": {
+    "scripts/bootstrap_dev_paper_baseline.py, collect_dev_paper_diagnostics.py, run_dev_paper_baseline_with_diagnostics.sh": "kept: used by persona-owner-contract.yml and deploy_nonprod_vm.sh (brief).",
+    "scripts/retire_dev_paper_release_cases.py": "kept: product code names it (services/control-plane/bff/command_adapters/persona_adapter.py:171 suggestion text, BFF_API_CONTRACT.md) and scripts/test_dev_environment_lease_deploy_contract.py still loads it.",
+    "scripts/dev_steady_state_rows.py, scripts/fetch_dev_artifact_evidence.py, tests/integration/l12/*": "kept: dev_steady_state_rows.py is still used by the kept deploy-dev capture step; fetch_dev_artifact_evidence.py is used by the kept compensation paths; tests/integration/l12 is used by tests/unit/l12 and test_stimulus_cross_loop_deployed_e2e.py (brief)."
+  },
+  "storage_manifest_removed": [
+    {
+      "file": "docs/operations/storage-manifest.json",
+      "section": "runtime_budgets",
+      "entry": "Hosted all-12 causal-chain segment artifacts, runner temp, and VM scratch (hosted-all12-chain-phase)",
+      "writer": ".github/workflows/nonprod-deploy.yml job hosted-all12-chain-phase + tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py (HostedChainRunner._write_receipt)",
+      "why": "its only workflow writer job was removed"
+    }
+  ],
+  "other_files_edited_outside_task_scope_list": {
+    "reason": "contract tests that asserted only removed parts of nonprod-deploy.yml; each removed/adjusted test is named in the git diff",
+    "files": [
+      "scripts/test_compensation_restores_steady_services.py (2 tests of the removed restore job deleted)",
+      "scripts/test_auto_deploy_dev_pair.py (3 workflow-text assertions flipped)",
+      "scripts/test_collect_dev_paper_diagnostics.py (1 test)",
+      "scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py (secret counts, removed slices)",
+      "scripts/test_deploy_nonprod_env_parity.py (counts)",
+      "scripts/test_dev_direct_ssh_workflow_contract.py (1 test)",
+      "scripts/test_dev_paper_release_stimulus.py (1 test)",
+      "services/trade_journey/test_lifecycle_projector_compose.py (1 test)",
+      "docs/deployment/dev-release-trigger.md",
+      "docs/operations/lifecycle-projector-incremental-runbook.md (note that the deleted probe script must be restored from git history)"
+    ]
+  },
+  "verification": {
+    "method": "each affected test file was run before and after on the same runner; the base was a git archive of the task base commit (HEAD~1 of the anchor commit). A failure counts as pre-existing only when the same test id failed on the base.",
+    "pre_existing_failures_same_on_base": [
+      "scripts/test_ppl_alloc_009_deploy_proof_gate.py: test_deploy_script_defaults_false_and_passes_exact_compose_env, test_deploy_script_allows_only_clean_strict_dev_root_when_enabled",
+      "scripts/test_source_ingest_deploy_diagnostics_contract.py: two taifex preflight tests",
+      "scripts/test_deploy_nonprod_bootstrap_contract.py: test_bounded_source_rpc_budget_is_exported_and_capped[1800-120], [3600-120]",
+      "scripts/test_dev_environment_lease_deploy_contract.py: test_dev_root_phase_failure_prevents_release_admission_and_switch",
+      "scripts/test_deploy_nonprod_artifact_restore.py: 6 tests",
+      "scripts/test_deploy_nonprod_env_parity.py: 3 tests",
+      "scripts/test_auto_deploy_dev_pair.py: test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+      "services/trade_journey/test_lifecycle_projector_compose.py: test_rendered_compose_operator_bff_readiness_with_postgres_reader"
+    ],
+    "new_failures_introduced": 0,
+    "guards_run": [
+      "python3 scripts/ci_test_inventory.py check: ok",
+      "python3 scripts/check_storage_manifest.py: ok",
+      "scripts/test_ci_test_inventory.py: 18 passed",
+      "scripts/test_check_storage_manifest.py: 11 passed",
+      "nonprod-deploy.yml parses as YAML and every run: block passes bash -n"
+    ]
+  },
+  "residual_findings_for_later_wp16_steps": [
+    "step 1b: scripts/deploy_nonprod_vm.sh and scripts/cross_repo_release_controller.py dead paths reachable only via removed inputs; not edited here",
+    "step 1c: scripts/dev_acceptance_stage.py; not edited here (waits on #8658)",
+    "step 1d: scripts/auto_deploy_dev_pair.py #8637 hold; not edited here",
+    "operator decision: product code reading the PPL-ALLOC-009 flag now always sees default false"
+  ]
+}

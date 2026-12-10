@@ -21,6 +21,53 @@ CONSULT_FAILED_STATES = ("canceled", "cancelled", "rejected", "failed", "expired
 CONSULT_DEAD_LETTERED = "failed"
 MAX_CONSULT_REPLACEMENTS = 2
 
+OPERATOR_APPROVED = ("approved", "executed")
+OPERATOR_CLOSED = ("rejected", "canceled", "cancelled", "superseded")
+
+
+def trial_admission_operator_decision_id(consultation_decision_id: str) -> str:
+    """One operator decision per escalated consultation (it binds tenant, persona, candidate, pool version)."""
+    return "trial-admission-op-" + hashlib.sha256(str(consultation_decision_id).encode()).hexdigest()[:24]
+
+
+def operator_decision_from_record(record: Any, *, decision_id: str, tenant_id: str, persona_id: str,
+                                  consultation_decision_id: str,
+                                  candidate: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Shared binding check of an evolution-owner decision record (publication and trial admission).
+
+    Raises ``ValueError`` unless the record is exactly this decision for this tenant, persona and
+    consultation (and candidate artifact_ref + checksum when given): never taken as an approval.
+    """
+    record = (record or {}).get("data", record) or {}
+    metadata = record.get("metadata") or {}
+    bound = (metadata.get("candidate") or {}) if candidate is not None else {}
+    if (record.get("decision_id") != decision_id or record.get("tenant_id") != tenant_id
+            or record.get("persona_id") != persona_id
+            or metadata.get("consultation_decision_id") != consultation_decision_id
+            or (candidate is not None and (bound.get("artifact_ref") != candidate["artifact_ref"]
+                                            or bound.get("checksum") != candidate["checksum"]))):
+        raise ValueError("operator_decision_binding_mismatch:" + decision_id)
+    chain = [step for step in record.get("review_chain") or [] if isinstance(step, Mapping)]
+    last = chain[-1] if chain else {}
+    return {"decision_id": decision_id, "decision_state": str(record.get("decision_state") or ""),
+            "actor_id": last.get("actor_id"), "note": last.get("note"),
+            "approval_decision_id": record.get("approval_decision_id"),
+            "target_version": record.get("target_version")}
+
+
+def read_operator_decision(call, is_not_found, persona: Mapping[str, Any], decision_id: str,
+                           consultation_decision_id: str, candidate: Mapping[str, Any] | None = None):
+    """``GET /api/evolution/proposals/{id}`` on the evolution owner; None only on a confirmed 404."""
+    try:
+        record = call("GET", "evolution", "/api/evolution/proposals/" + quote(decision_id, safe=""), persona)
+    except Exception as exc:  # noqa: BLE001 - only a confirmed absence means "not queued yet"
+        if is_not_found(exc):
+            return None
+        raise
+    return operator_decision_from_record(record, decision_id=decision_id, tenant_id=persona["tenant_id"],
+                                         persona_id=persona["persona_id"],
+                                         consultation_decision_id=consultation_decision_id, candidate=candidate)
+
 
 def membership_digest(pool: Mapping[str, Any]) -> str:
     from services.persona.consult_triggers import pool_membership_signature
@@ -128,23 +175,18 @@ class PoolPublishPort:
         persona and consultation fails closed (raises) instead of being taken as an approval.
         """
         decision_id = self.publication_operator_decision_id(consult)
-        try:
-            record = self._call("GET", "evolution", "/api/evolution/proposals/" + quote(decision_id, safe=""), persona)
-        except Exception as exc:  # noqa: BLE001 - only a confirmed absence means "not queued yet"
-            if self._is_not_found(exc):
-                return None
-            raise
-        record = (record or {}).get("data", record) or {}
-        metadata = record.get("metadata") or {}
-        if (record.get("decision_id") != decision_id or record.get("tenant_id") != persona["tenant_id"]
-                or record.get("persona_id") != persona["persona_id"]
-                or metadata.get("consultation_decision_id") != consult["decision_id"]):
-            raise ValueError("operator_decision_binding_mismatch:" + decision_id)
-        chain = [step for step in record.get("review_chain") or [] if isinstance(step, Mapping)]
-        last = chain[-1] if chain else {}
-        return {"decision_id": decision_id, "decision_state": str(record.get("decision_state") or ""),
-                "actor_id": last.get("actor_id"), "note": last.get("note"),
-                "approval_decision_id": record.get("approval_decision_id")}
+        return read_operator_decision(self._call, self._is_not_found, persona, decision_id, consult["decision_id"])
+
+    # The trial-admission half of the same gate: same queue, same read, same binding check.
+    @staticmethod
+    def trial_admission_operator_decision_id(consult: Mapping[str, Any]) -> str:
+        return trial_admission_operator_decision_id(consult["decision_id"])
+
+    def trial_admission_operator_decision(self, persona, cand, consult):
+        """The operator's decision on this escalated trial admission, or None when it was never queued."""
+        decision_id = trial_admission_operator_decision_id(consult["decision_id"])
+        return read_operator_decision(self._call, self._is_not_found, persona, decision_id, consult["decision_id"],
+                                      candidate={"artifact_ref": cand["artifact_ref"], "checksum": cand["checksum"]})
 
     def queue_publication_operator_decision(self, persona, pool, consult):
         """Queue the escalated publication once as an operator decision (paper only, never auto-approved)."""

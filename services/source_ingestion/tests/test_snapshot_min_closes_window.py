@@ -1,8 +1,6 @@
 """snapshots/latest?min_closes=N: newest 60 from the current record, the rest from daily bars."""
 from __future__ import annotations
 
-import statistics
-import time
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -124,23 +122,37 @@ def test_read_writes_no_file(tmp_path):
     assert tree(tmp_path) == before
 
 
-def test_latency_hosted_shape_50_symbols_504(tmp_path):
+def test_latency_hosted_shape_50_symbols_504(tmp_path, monkeypatch):
+    """Hosted shape (520 stored days, 500 symbols). The cost bound is structural, not elapsed time: a min_closes=504
+    request opens exactly the (504 - 60) daily partitions of its window, never the whole stored history, and does one
+    snapshot lookup; the default (60 close) request opens no partition at all."""
+    from services.source_ingestion import daily_bars_reader as m
+
     ds, snaps = build(tmp_path, days=520, symbols=500)
-    c, _ = client(tmp_path, snaps)
+    c, runtime = client(tmp_path, snaps)
+    opened: list[str] = []
+    original = m.DailyBarsReader._read_one_date
+
+    def counting(self, *args):
+        opened.append(args[0] if args else "")
+        return original(self, *args)
+
+    monkeypatch.setattr(m.DailyBarsReader, "_read_one_date", counting)
+    store = runtime.latest_market_snapshot_store
     syms = [f"{1000 + i}.TWSE" for i in range(50)]
-    times = []
-    for _ in range(3):
-        t0 = time.perf_counter()
-        for s in syms:
-            assert len(c.get("/api/source-ingest/snapshots/latest", params={"symbol": s, "min_closes": 504}).json()["closes"]) == 504
-        times.append((time.perf_counter() - t0) / len(syms))
-    per_call = sorted(times)
-    print("min_closes=504 per call seconds", per_call)
-    assert max(per_call) <= 2.0
-    t60 = []
+    window_partitions = 504 - 60  # the newest 60 closes come from the current record
     for s in syms:
-        t0 = time.perf_counter(); c.get("/api/source-ingest/snapshots/latest", params={"symbol": s}); t60.append(time.perf_counter() - t0)
-    assert statistics.quantiles(t60, n=20)[-1] <= 0.1
+        opened.clear()
+        gets = store.gets
+        body = c.get("/api/source-ingest/snapshots/latest", params={"symbol": s, "min_closes": 504}).json()
+        assert len(body["closes"]) == 504
+        assert store.gets - gets == 1
+        assert len(opened) == window_partitions < len(ds)
+    for s in syms:
+        opened.clear()
+        gets = store.gets
+        assert len(c.get("/api/source-ingest/snapshots/latest", params={"symbol": s}).json()["closes"]) == 60
+        assert opened == [] and store.gets - gets == 1
 
 
 def _route_urlopen(c, monkeypatch, strip_min_closes=False):

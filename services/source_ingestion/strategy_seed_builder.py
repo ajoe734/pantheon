@@ -396,6 +396,240 @@ def build_strategy_spec_seed(
     return StrategySpecSeedBuilder().build_seed(evidence_bundle, **kwargs)
 
 
+_FORBIDDEN_SAMPLE_DATASET_MARKERS = (
+    "sample",
+    "fixture",
+    "stub",
+    "smoke",
+    "demo",
+    "strategy_dataset_sample",
+    "pricing_dataset_sample",
+)
+
+
+def _contains_sample_marker(value: str) -> bool:
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", str(value or "").lower()) if tok]
+    if not tokens:
+        return False
+    token_set = set(tokens)
+    joined = "_".join(tokens)
+    return any(
+        marker in token_set or marker in joined
+        for marker in _FORBIDDEN_SAMPLE_DATASET_MARKERS
+    )
+
+
+def build_exploratory_research_seed(
+    *,
+    hypothesis: str,
+    tenant_id: str,
+    persona_id: str,
+    backtest_evidence: Mapping[str, Any],
+    diagnostics_evidence: Mapping[str, Any] | None = None,
+    market_snapshot: Mapping[str, Any] | None = None,
+    asset_class: Sequence[str] = ("equity",),
+    market_scope: Sequence[str] = ("TWSE",),
+    holding_period: str = "daily",
+    feature_hints: Sequence[str] = (),
+    label_hints: Sequence[str] = ("forward_return",),
+    risk_notes: Sequence[str] = (),
+    confidence: float = 0.65,
+    created_at: datetime | str | None = None,
+    negative_memory_records: Sequence[Mapping[str, Any] | Any] = (),
+) -> tuple[EvidenceBundle, StrategySpecSeed]:
+    """Build an exploratory EvidenceBundle and draft StrategySpecSeed for Seed Review.
+
+    Exploratory research results from new hypotheses never create a formal
+    ExperimentTask/ExperimentRun and never mutate strategy approval, paper pool,
+    RuntimeBinding, or orders. Stub/sample/unverified evidence fails closed.
+    """
+    clean_hypothesis = _require_text(hypothesis, "hypothesis")
+    clean_tenant = _require_text(tenant_id, "tenant_id")
+    clean_persona = _require_text(persona_id, "persona_id")
+    if not isinstance(backtest_evidence, Mapping):
+        raise StrategySpecSeedError("backtest_evidence must be an object")
+
+    if backtest_evidence.get("real_backend") is not True or backtest_evidence.get("stub") is not False:
+        raise StrategySpecSeedError(
+            "stub_evidence_forbidden: exploratory StrategySpecSeed requires verified non-stub real backend evidence"
+        )
+    result_digest = str(backtest_evidence.get("result_digest") or "").strip()
+    if not result_digest.startswith("sha256:") or len(result_digest) < 16:
+        raise StrategySpecSeedError("backtest_evidence requires a verified sha256 result_digest")
+    backtest_run_id = _require_text(
+        backtest_evidence.get("backtest_run_id") or backtest_evidence.get("run_id"),
+        "backtest_evidence.backtest_run_id",
+    )
+    dataset_refs = _unique_strings(
+        backtest_evidence.get("source_dataset_refs")
+        or (backtest_evidence.get("source_dataset_ref"),)
+    )
+    if not dataset_refs:
+        raise StrategySpecSeedError("backtest_evidence requires governed source_dataset_refs")
+    for ref in dataset_refs:
+        if _contains_sample_marker(ref):
+            raise StrategySpecSeedError(
+                f"sample_dataset_forbidden: exploratory seed cannot be built from sample/fixture dataset ref {ref!r}"
+            )
+    dataset_id = str(backtest_evidence.get("dataset_id") or "").strip()
+    if dataset_id and _contains_sample_marker(dataset_id):
+        raise StrategySpecSeedError(
+            f"sample_dataset_forbidden: exploratory seed cannot be built from sample/fixture dataset_id {dataset_id!r}"
+        )
+
+    snapshot_id = str(
+        (market_snapshot or {}).get("snapshot_id")
+        or backtest_evidence.get("snapshot_id")
+        or ""
+    ).strip()
+    manifest_digest = str(
+        (market_snapshot or {}).get("manifest_digest")
+        or backtest_evidence.get("dataset_manifest_digest")
+        or ""
+    ).strip()
+    if not snapshot_id and not manifest_digest:
+        raise StrategySpecSeedError(
+            "governed snapshot provenance (snapshot_id or dataset_manifest_digest) is required"
+        )
+
+    if diagnostics_evidence is not None:
+        if not isinstance(diagnostics_evidence, Mapping):
+            raise StrategySpecSeedError("diagnostics_evidence must be an object when provided")
+        if diagnostics_evidence.get("real_backend") is not True or diagnostics_evidence.get("stub") is not False:
+            raise StrategySpecSeedError(
+                "stub_evidence_forbidden: diagnostics_evidence must be from a real non-stub backend"
+            )
+
+    source_ids = _unique_strings(
+        (
+            f"research-backtest:{backtest_run_id}",
+            *([f"market-snapshot:{snapshot_id}"] if snapshot_id else ()),
+            *(
+                [f"quant-diagnostics:{diagnostics_evidence.get('artifact_id')}"]
+                if isinstance(diagnostics_evidence, Mapping) and diagnostics_evidence.get("artifact_id")
+                else ()
+            ),
+        )
+    )
+    citation_refs = _unique_strings(
+        (
+            f"vectorbt://{backtest_run_id}#{result_digest}",
+            *([f"snapshot://{snapshot_id}#{manifest_digest}"] if snapshot_id else ()),
+            *(
+                [f"statsmodels://{diagnostics_evidence.get('artifact_id')}#{diagnostics_evidence.get('result_digest', '')}"]
+                if isinstance(diagnostics_evidence, Mapping) and diagnostics_evidence.get("artifact_id")
+                else ()
+            ),
+        )
+    )
+    trace_refs = _unique_strings(
+        (
+            backtest_evidence.get("trace_id"),
+            (diagnostics_evidence or {}).get("trace_id") if isinstance(diagnostics_evidence, Mapping) else None,
+            (market_snapshot or {}).get("trace_id") if isinstance(market_snapshot, Mapping) else None,
+        )
+    )
+    bundle_id = f"evb-exploratory-{_short_hash([clean_tenant, clean_persona, backtest_run_id, result_digest])}"
+    evidence_item_ids = _unique_strings(
+        (
+            f"evi-backtest-{_short_hash([backtest_run_id, result_digest])}",
+            *(
+                [f"evi-diag-{_short_hash([str(diagnostics_evidence.get('artifact_id')), str(diagnostics_evidence.get('result_digest') or '')])}"]
+                if isinstance(diagnostics_evidence, Mapping) and diagnostics_evidence.get("artifact_id")
+                else ()
+            ),
+        )
+    )
+
+    merged_risk_notes = _unique_strings(
+        (
+            *risk_notes,
+            "exploratory_evidence_only_requires_seed_review",
+            "formal_experiment_requires_approved_immutable_strategy_spec",
+            "no_direct_registry_paper_pool_runtime_binding_or_order_mutation",
+        )
+    )
+    strategy_seed_meta: dict[str, Any] = {
+        "hypothesis": clean_hypothesis,
+        "asset_class": list(_non_empty_strings(asset_class, "asset_class")),
+        "market_scope": list(_non_empty_strings(market_scope, "market_scope")),
+        "holding_period": _require_text(holding_period, "holding_period"),
+        "required_data": list(dataset_refs),
+        "backend_hint": "vectorbt",
+        "feature_hints": list(_unique_strings(feature_hints or ("momentum", "ohlcv"))),
+        "label_hints": list(_unique_strings(label_hints or ("forward_return",))),
+        "risk_notes": list(merged_risk_notes),
+    }
+
+    timestamp = created_at or _utc_now()
+    bundle = EvidenceBundle(
+        evidence_bundle_id=bundle_id,
+        source_ids=source_ids,
+        evidence_item_ids=evidence_item_ids,
+        summary=f"Exploratory research evidence for hypothesis: {clean_hypothesis}",
+        citation_refs=citation_refs,
+        license_scope="internal_governed_research",
+        access_scope=("research", "strategy_seed"),
+        created_by=clean_persona,
+        entitlement_tags=("governed_market_snapshot", "exploratory_research"),
+        confidence=_bounded_confidence(confidence),
+        trace_refs=trace_refs,
+        created_at=timestamp,
+        metadata={
+            "tenant_id": clean_tenant,
+            "persona_id": clean_persona,
+            "research_mode": "exploratory",
+            "formal_experiment_allowed": False,
+            "review_inbox_target": "strategy_seed_review_inbox",
+            "backtest_run_id": backtest_run_id,
+            "backtest_result_digest": result_digest,
+            "backtest_backend": str(backtest_evidence.get("backend") or "vectorbt_portfolio"),
+            "snapshot_id": snapshot_id or None,
+            "dataset_manifest_digest": manifest_digest or None,
+            "source_dataset_refs": list(dataset_refs),
+            "strategy_seed": strategy_seed_meta,
+        },
+    )
+
+    seed = StrategySpecSeedBuilder().build_seed(
+        bundle,
+        created_by=clean_persona,
+        created_at=timestamp,
+        metadata={
+            "tenant_id": clean_tenant,
+            "persona_id": clean_persona,
+            "research_mode": "exploratory",
+            "formal_experiment_allowed": False,
+            "review_inbox_target": "strategy_seed_review_inbox",
+            "backtest_run_id": backtest_run_id,
+            "backtest_result_digest": result_digest,
+            "snapshot_id": snapshot_id or None,
+            "dataset_manifest_digest": manifest_digest or None,
+            "diagnostics_artifact_id": (
+                str(diagnostics_evidence.get("artifact_id") or "") or None
+                if isinstance(diagnostics_evidence, Mapping)
+                else None
+            ),
+            "approval_mutated": False,
+            "paper_pool_mutated": False,
+            "runtime_binding_mutated": False,
+            "orders_mutated": False,
+        },
+        negative_memory_records=negative_memory_records,
+    )
+    lineage = dict(seed.lineage)
+    promo = list(lineage.get("promotion_requires") or [])
+    if "seed_review_inbox" not in promo:
+        promo.append("seed_review_inbox")
+    lineage["promotion_requires"] = promo
+    lineage["research_mode"] = "exploratory"
+    lineage["formal_experiment_allowed"] = False
+    seed_payload = seed.to_dict()
+    seed_payload["lineage"] = lineage
+    seed_payload["status"] = StrategySpecSeedStatus.DRAFT.value
+    return bundle, StrategySpecSeed.from_dict(seed_payload)
+
+
 def build_strategy_spec_seed_lineage_edge(
     seed: StrategySpecSeed | Mapping[str, Any],
     *,

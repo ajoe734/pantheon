@@ -78,14 +78,3 @@ def test_identityless_manual_invocation_retains_existing_cli_defaults(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "--name" not in command.read_text()
     assert "--idempotency-key" not in command.read_text()
-
-
-def test_official_workflow_always_supplies_run_and_attempt():
-    import yaml
-
-    workflow = yaml.safe_load((ROOT / ".github/workflows/nonprod-deploy.yml").read_text())
-    steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
-    step = next(step for step in steps if step.get("id") == "paper_bootstrap")
-    assert step["env"]["DEV_PAPER_RUN_ID"] == "${{ github.run_id }}"
-    assert step["env"]["DEV_PAPER_ATTEMPT"] == "${{ github.run_attempt }}"
-    assert "run_dev_paper_baseline_with_diagnostics.sh" in step["run"]
