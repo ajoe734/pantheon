@@ -48,7 +48,7 @@ def test_fixed_product_profiles_are_tenant_scoped_short_lived_and_separate():
     for variable, (subject, role, scope) in WRITERS.items():
         claims = verify(values[variable])
         assert claims["sub"] == subject
-        assert claims["roles"] == [role]
+        assert claims["roles"] == ([role] if isinstance(role, str) else list(role))
         assert claims["tenant_id"] == "tenant-dev"
         assert claims["allowed_tenants"] == ["tenant-dev"]
         assert claims["exp"] - claims["iat"] == TTL_SECONDS
@@ -118,7 +118,7 @@ def test_writers_do_not_have_admin_operator_or_approval_roles(variable):
     }
     subject, role, scope = WRITERS[variable]
     context = validate_request_auth(authorization="Bearer " + token,
-                                    required_roles=(role,), env=env)
+                                    required_roles=(role,) if isinstance(role, str) else role, env=env)
     assert context.actor_id == subject
     with pytest.raises(AuthError) as rejected:
         validate_request_auth(authorization="Bearer " + token, mfa_header=None,
@@ -149,6 +149,7 @@ def test_cli_outputs_no_secrets(tmp_path):
         [sys.executable, str(Path(__file__).with_name("issue_dev_paper_principals.py")),
          "--output-env", str(path)],
         env={**os.environ, **configured(),
+             "PANTHEON_SECRETS_DIR": str(tmp_path / "secrets"),
              "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(tmp_path / "broker.token")},
         capture_output=True, text=True, timeout=10,
     )
@@ -384,6 +385,7 @@ def test_evolution_owner_read_principals_are_reader_only_and_file_delivered():
     expected = {
         "EVOLUTION_REGISTRY_SERVICE_TOKEN": ["registry-reader"],
         "EVOLUTION_PERSONA_SERVICE_TOKEN": ["viewer"],
+        "AUTO_CONSUMER_CAPITAL_TOKEN": ["capital-reader"],
     }
     for variable, roles in expected.items():
         claims = verify(values[variable])
@@ -426,8 +428,10 @@ def test_research_retrain_executor_principals_are_exact_and_mounted_read_only():
         "RESEARCH_PERSONA_SERVICE_TOKEN", "RESEARCH_CAPITAL_SERVICE_TOKEN",
         "RESEARCH_CASE_FILE_MEMORY_READ_TOKEN", "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN", "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN",
+        # Operator decision 2026-12-08 (RD-CASE-FILE-SEARCH-GRANT-20261208) replaces the earlier "no search reader".
+        "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
+        "RESEARCH_MEMORY_WRITE_TOKEN",  # DEV-MEMORY-WRITEBACK-PRINCIPALS-20261209
     )
-    assert "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" not in CONSUMER_FILES["research-orchestrator-svc"]
     values = issue_environment(configured(), now=NOW)
 
     registry = verify(values[registry_var])
@@ -504,6 +508,9 @@ def test_persona_cycle_owner_port_principals_are_dedicated_least_privilege_and_m
     assert search_claims["sub"] == "persona_cycle_controller"
     assert search_claims["roles"] == ["researcher", "persona_session"]
     assert search_claims["access_scopes"] == ["operator", "research", "public"]
+    assert search_claims["license_scopes"] == ["internal", "open", "collector_public_web"]
+    assert search_claims["entitlements"] == [
+        "news-research", "social-research", "macro-research", "paper-research", "collector-research"]
 
     memory_claims = verify(values["PERSONA_MEMORY_SERVICE_TOKEN"])
     assert memory_claims["sub"] == "persona_cycle_controller"
@@ -621,7 +628,11 @@ def test_broker_environment_is_persistent_private_and_dev_only(tmp_path):
 def test_cli_output_env_enables_broker_without_printing_token(tmp_path, monkeypatch, capsys):
     from scripts import issue_dev_paper_principals as m
     monkeypatch.setattr(m, "issue_environment", lambda env: {"X": "1"})
-    for k, v in {"PANTHEON_ENV": "dev", "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(tmp_path / "t")}.items():
+    for k, v in {
+        "PANTHEON_ENV": "dev",
+        "PANTHEON_SECRETS_DIR": str(tmp_path / "secrets"),
+        "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(tmp_path / "t"),
+    }.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED", "true")
     monkeypatch.setattr("sys.argv", ["x", "--output-env", str(tmp_path / "o.env")])
@@ -668,7 +679,8 @@ def test_broker_token_survives_compensation_and_baseline_restore(tmp_path, monke
     from scripts import issue_dev_paper_principals as m
     secret = tmp_path / "secrets" / "broker.token"
     monkeypatch.setattr(m, "issue_environment", lambda env: {"X": "1"})
-    for k, v in {"PANTHEON_ENV": "dev", "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(secret),
+    for k, v in {"PANTHEON_ENV": "dev", "PANTHEON_SECRETS_DIR": str(tmp_path / "secrets"),
+                 "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(secret),
                  "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true"}.items():
         monkeypatch.setenv(k, v)
 
@@ -1048,6 +1060,7 @@ CASE_FILE_READERS = {
     "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN": ("pantheon-dev-research-case-file-telemetry-reader", ["viewer"]),
     "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN": ("pantheon-dev-research-case-file-registry-reader", ["registry-reader"]),
     "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN": ("pantheon-dev-research-case-file-persona-pool-reader", ["persona_pool_reader"]),
+    "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN": ("pantheon-dev-research-case-file-search-reader", ["case_file_search_reader"]),
 }
 CASE_FILE_FORBIDDEN_ROLES = {
     "service", "operator", "admin", "automated_gate", "approval_decider", "approval_proposer", "registry-writer",
@@ -1103,8 +1116,15 @@ def test_research_case_file_principals_are_read_only_file_delivered_and_mounted_
         assert issuer.revoked_environment({**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})[variable] == ""
         jtis.add(claims["jti"])
     assert len(jtis) == len(CASE_FILE_READERS)  # no credential shared between owners
-    # No search credential: every existing search read role can write, so none is issued, mounted or referenced.
-    assert "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" not in values and "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN" not in READERS
+    # Search reader (operator decision 2026-12-08): dedicated read-only role, same grant as the persona reader.
+    search = verify(values["RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"], now=now + 1)
+    persona_search = verify(values["PERSONA_SEARCH_SERVICE_TOKEN"], now=now + 1)
+    assert search["license_scopes"] == ["internal", "open", "collector_public_web"]
+    assert search["entitlements"] == ["news-research", "social-research", "macro-research", "paper-research",
+                                      "collector-research"]
+    assert search["access_scopes"] == persona_search["access_scopes"]
+    assert search["sub"] != persona_search["sub"] and search["jti"] != persona_search["jti"]
+    assert issuer.SEARCH_SCOPED_VARIABLES == {"PERSONA_SEARCH_SERVICE_TOKEN", "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"}
     # Actor id equals the memory credential subject; roles are exactly the memory read role.
     memory = verify(values["RESEARCH_CASE_FILE_MEMORY_READ_TOKEN"], now=now + 1)
     assert values["RESEARCH_CASE_FILE_ACTOR_ID"] == memory["sub"]
@@ -1129,7 +1149,10 @@ def test_research_case_file_principals_are_read_only_file_delivered_and_mounted_
         assert "WRITE" not in env[owner_var] and "RESEARCH_REGISTRY_SERVICE_TOKEN" not in env[owner_var]
     for owner in ("REGISTRY", "PERSONA", "TELEMETRY", "MEMORY"):
         assert env[f"PANTHEON_{owner}_API_URL"].startswith("http://")
-    assert "PANTHEON_SEARCH_SERVICE_TOKEN_FILE" not in env and "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN_FILE" not in env
+    # Named file only: the default Search credential stays unset so the evolution executor sends none.
+    assert "PANTHEON_SEARCH_SERVICE_TOKEN_FILE" not in env and "PANTHEON_SEARCH_SERVICE_TOKEN" not in env
+    assert env["RESEARCH_CASE_FILE_SEARCH_READ_TOKEN_FILE"].endswith(
+        "/run/pantheon-principals/RESEARCH_CASE_FILE_SEARCH_READ_TOKEN}")
     assert env["RESEARCH_CASE_FILE_ACTOR_ID"] == "${RESEARCH_CASE_FILE_ACTOR_ID:-}"
     assert env["RESEARCH_CASE_FILE_ACTOR_ROLES"] == "${RESEARCH_CASE_FILE_ACTOR_ROLES:-}"
     assert "dev-paper-research-tokens:/run/pantheon-principals:ro" in compose["research-orchestrator-svc"]["volumes"]
@@ -1225,3 +1248,250 @@ def test_consultation_case_file_research_reader_is_admitted_by_owner_binding_and
     assert Owners.from_env(env).research.token == values["PERSONA_RESEARCH_SERVICE_TOKEN"]  # other callers unchanged
     assert issuer.revoked_environment(
         {**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})[variable] == ""
+
+
+def test_evolution_capital_reader_uses_own_mount_without_scheduler_authority(tmp_path):
+    import yaml
+
+    compose = yaml.safe_load(Path("docker-compose.yml").read_text())
+    evolution = compose["services"]["evolution"]
+    assert "dev-paper-evolution-tokens:/run/pantheon-principals:ro" in evolution["volumes"]
+    assert not any("scheduler-tokens" in mount for mount in evolution["volumes"])
+    assert evolution["environment"]["AUTO_CONSUMER_CAPITAL_TOKEN_FILE"] == (
+        "${AUTO_CONSUMER_CAPITAL_TOKEN_FILE:-/run/pantheon-principals/AUTO_CONSUMER_CAPITAL_TOKEN}")
+    scheduler_only = set(CONSUMER_FILES["evolution-daily-sweep-scheduler"]) - {"AUTO_CONSUMER_CAPITAL_TOKEN"}
+    assert scheduler_only.isdisjoint(CONSUMER_FILES["evolution"])
+    assert not any(key in evolution["environment"] for key in scheduler_only)
+    values = issue_environment(configured(), now=NOW)
+    claims = verify(values["AUTO_CONSUMER_CAPITAL_TOKEN"])
+    assert claims["sub"] == "runtime-manager"  # unchanged existing Capital reader identity
+    assert claims["roles"] == ["capital-reader"]
+    assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
+    assert claims["iss"] == "isolated-issuer" and claims["aud"] == "isolated-audience"
+
+
+def test_dev_memory_writeback_principals_are_least_privilege_and_wired(tmp_path, monkeypatch):
+    import time
+    import yaml
+    from fastapi.testclient import TestClient
+    from services.memory import main as memory_main
+
+    root = Path(__file__).resolve().parents[1]
+    bridge, research = "LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN", "RESEARCH_MEMORY_WRITE_TOKEN"
+    assert bridge in CONSUMER_FILES["learning-feedback-bridge"]
+    assert research in CONSUMER_FILES["research-orchestrator-svc"]
+    for variable in (bridge, research):
+        assert sum(variable in names for names in CONSUMER_FILES.values()) == 1
+    now = int(time.time())
+    values = issue_environment(configured(), now=now)
+    bc, rc = verify(values[bridge], now=now + 1), verify(values[research], now=now + 1)
+    assert bc["sub"] == "pantheon-dev-learning-feedback-bridge-memory-writer"
+    assert bc["roles"] == ["evolution-svc", "incident-svc"] and bc["scope"] == "pantheon:dev-owner-write"
+    assert rc["sub"] == "pantheon-dev-research-memory-writer"
+    assert rc["roles"] == ["research-svc"] and rc["scope"] == "pantheon:dev-owner-write"
+
+    monkeypatch.setenv("PANTHEON_MEMORY_STORE", str(tmp_path / "m.json"))
+    monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(tmp_path / "p.json"))
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", KEY)
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_ISSUER", "isolated-issuer")
+    monkeypatch.setenv("PANTHEON_MEMORY_JWT_AUDIENCE", "isolated-audience")
+    memory_main._STORE = None
+    memory_main._PERSONA_STORE = None
+    client = TestClient(memory_main.app)
+    url = "/api/memory/writebacks/learn-feedback"
+
+    event_types = {
+        "evolution-svc": "evolution_decision_approved", "incident-svc": "postmortem_published",
+        "research-svc": "research_task_completed", "telemetry-svc": "runtime_telemetry_outcome",
+        "consultation-svc": "consultation_closed", "persona-svc": "pool_outcome",
+    }
+
+    def post(variable, authority, n):
+        payload = {
+            "tenant_id": "tenant-dev", "source_event_type": event_types.get(authority, "pool_outcome"),
+            "source_event_id": f"evt:{n}", "write_authority": authority,
+            "sponsor_persona_id": "persona-a", "contributing_persona_ids": ["persona-a"],
+            "evidence_refs": ["consultation://memos/mem-x"], "summary": "S.", "headline": "H", "body": "B.",
+        }
+        return client.post(url, json=payload, headers={"Authorization": "Bearer " + values[variable]})
+
+    n = 0
+    for variable, allowed in ((bridge, ("evolution-svc", "incident-svc")), (research, ("research-svc",))):
+        for authority in allowed:
+            n += 1
+            assert post(variable, authority, n).status_code in (200, 201)
+        for authority in ("telemetry-svc", "consultation-svc", "persona-svc", "cross-service"):
+            n += 1
+            assert post(variable, authority, n).status_code == 403
+    n += 1
+    assert post(bridge, "research-svc", n).status_code == 403
+    n += 1
+    assert post(research, "evolution-svc", n).status_code == 403
+
+    revoked = issuer.revoked_environment({**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})
+    assert revoked[bridge] == "" and revoked[research] == ""
+    assert values[bridge + "_FILE"] == "/run/pantheon-principals/" + bridge
+    assert values[research + "_FILE"] == "/run/pantheon-principals/" + research
+
+    compose = yaml.safe_load((root / "docker-compose.yml").read_text())
+    services = compose["services"]
+    assert "dev-paper-learning-feedback-bridge-tokens" in compose["volumes"]
+    assert "dev-paper-learning-feedback-bridge-tokens:/issued/learning-feedback-bridge" in (
+        services["dev-paper-principal-issuer"]["volumes"])
+    assert "dev-paper-learning-feedback-bridge-tokens:/run/pantheon-principals:ro" in (
+        services["learning-feedback-bridge"]["volumes"])
+    assert "dev-paper-research-tokens:/run/pantheon-principals:ro" in services["research-orchestrator-svc"]["volumes"]
+    for svc, variable in (("learning-feedback-bridge", bridge), ("research-orchestrator-svc", research)):
+        env = services[svc]["environment"]
+        assert env[variable + "_FILE"].endswith("/run/pantheon-principals/" + variable + "}")
+        assert env["PANTHEON_MEMORY_AUTH_TOKEN_FILE"].endswith("/run/pantheon-principals/" + variable + "}")
+
+
+def test_consultation_publish_history_reader_is_viewer_and_wired_to_consultation_only():
+    import time
+    import yaml
+
+    variable = "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN"
+    assert variable in CONSUMER_FILES["consultation-svc"]
+    assert all(variable not in names for consumer, names in CONSUMER_FILES.items() if consumer != "consultation-svc")
+    now = int(time.time())
+    values = issue_environment(configured(), now=now)
+    claims = verify(values[variable], now=now + 1)
+    assert claims["sub"] == "pantheon-dev-consultation-case-file-publish-history-reader"
+    assert claims["roles"] == ["viewer"]
+    assert not {"persona_pool_publisher", "operator", "admin", "approver", "service"} & set(claims["roles"])
+    assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
+    assert values[variable + "_FILE"] == "/run/pantheon-principals/" + variable
+    env = yaml.safe_load(Path("docker-compose.yml").read_text())["services"]["consultation-svc"]["environment"]
+    assert env[variable + "_FILE"] == "${" + variable + "_FILE:-/run/pantheon-principals/" + variable + "}"
+    assert env["PANTHEON_BFF_URL"].endswith("http://operator-bff:8001}")
+    assert issuer.revoked_environment(
+        {**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})[variable] == ""
+
+
+def test_persona_mcp_environment_issues_persistent_private_secrets_and_dev_only_flags(tmp_path, monkeypatch, capsys):
+    import re
+    import yaml
+    from scripts import issue_dev_paper_principals as m
+
+    # Exercise the real ~/.pantheon-secrets default path under an isolated HOME.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    env = {"PANTHEON_ENV": "dev"}
+    first = m.persona_mcp_environment(env)
+
+    expected_flags = {
+        "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED": "true",
+        "PERSONA_MARKET_DATA_MCP_ENABLED": "true",
+        "PERSONA_MARKET_DATA_OWNER_APPROVED": "true",
+        "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true",
+        "PERSONA_RESEARCH_BACKTEST_ENABLED": "true",
+        "PERSONA_QUANTLIB_PRICING_ENABLED": "true",
+        "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true",
+        "RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED": "true",
+        "PANTHEON_STATSMODELS_BACKEND": "real",
+    }
+    for key, expected in expected_flags.items():
+        assert first[key] == expected
+
+    secret_files = {
+        "PERSONA_MARKET_DATA_SERVICE_TOKEN": tmp_path / ".pantheon-secrets" / "persona-market-data-service.token",
+        "PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN": tmp_path / ".pantheon-secrets" / "persona-research-compute-service.token",
+        "RESEARCH_WORKER_GATEWAY_AUTH_TOKEN": tmp_path / ".pantheon-secrets" / "research-worker-gateway-auth.token",
+    }
+    seen_tokens = set()
+    assert (tmp_path / ".pantheon-secrets").stat().st_mode & 0o077 == 0
+    for var, secret_path in secret_files.items():
+        assert secret_path.exists()
+        assert secret_path.stat().st_mode & 0o777 == 0o600
+        tok = first[var]
+        assert len(tok) >= 32
+        assert secret_path.read_text(encoding="utf-8").strip() == tok
+        seen_tokens.add(tok)
+    assert len(seen_tokens) == 3
+
+    # Re-reading returns identical tokens (survives container recreate / compensation).
+    assert m.persona_mcp_environment(env) == first
+
+    # Strictly gated on PANTHEON_ENV == dev.
+    for bad_env in ("staging", "production", "prod", ""):
+        with pytest.raises(ValueError):
+            m.persona_mcp_environment({"PANTHEON_ENV": bad_env})
+
+    # Rejects non-private permissions and symlinks.
+    bad_file = tmp_path / "open.token"
+    bad_file.write_text("x" * 48, encoding="utf-8")
+    bad_file.chmod(0o644)
+    with pytest.raises(ValueError):
+        m.persona_mcp_environment({
+            "PANTHEON_ENV": "dev",
+            "PANTHEON_PERSONA_MARKET_DATA_SERVICE_TOKEN_FILE": str(bad_file),
+        })
+    sym = tmp_path / "sym.token"
+    sym.symlink_to(secret_files["PERSONA_MARKET_DATA_SERVICE_TOKEN"])
+    with pytest.raises(ValueError):
+        m.persona_mcp_environment({
+            "PANTHEON_ENV": "dev",
+            "PANTHEON_PERSONA_MARKET_DATA_SERVICE_TOKEN_FILE": str(sym),
+        })
+
+    # CLI --output-env writes all tokens and flags without printing secrets.
+    monkeypatch.setattr(m, "issue_environment", lambda e: {"X": "1"})
+    monkeypatch.setenv("PANTHEON_ENV", "dev")
+    monkeypatch.setenv("PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED", "true")
+    monkeypatch.delenv("PANTHEON_SECRETS_DIR", raising=False)
+    monkeypatch.delenv("PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE", raising=False)
+    out_env = tmp_path / "out.env"
+    monkeypatch.setattr("sys.argv", ["x", "--output-env", str(out_env)])
+    assert m.main() == 0
+    captured = capsys.readouterr()
+    exported = dict(re.findall(r"export (\w+)=(\S+)", out_env.read_text(encoding="utf-8")))
+    for key, expected in expected_flags.items():
+        assert exported[key] == expected
+    for var in secret_files:
+        assert exported[var] == first[var]
+        assert first[var] not in captured.out + captured.err
+
+    # Staging/production compose files remain untouched (no dev-only P2 MCP flags enabled).
+    class _ComposeLoader(yaml.SafeLoader):
+        pass
+
+    def _passthrough_tag(loader, suffix, node):
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node, deep=True)
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node, deep=True)
+        return loader.construct_scalar(node)
+
+    _ComposeLoader.add_multi_constructor("!", _passthrough_tag)
+
+    root = Path(__file__).resolve().parents[1]
+    for compose_file in root.glob("docker-compose.*.yml"):
+        if re.search(r"stag|prod", compose_file.name):
+            raw = compose_file.read_text(encoding="utf-8")
+            parsed = yaml.load(raw, Loader=_ComposeLoader) or {}
+            for svc_name, svc in (parsed.get("services") or {}).items():
+                svc_env = svc.get("environment") or {}
+                if isinstance(svc_env, dict):
+                    for key in expected_flags:
+                        assert str(svc_env.get(key, "")).lower() not in {"true", "real"}, (
+                            f"{compose_file.name}:{svc_name}:{key} must not enable dev P2 MCP"
+                        )
+
+
+def test_persistent_secret_file_does_not_chmod_preexisting_parent_dir(tmp_path):
+    """Existing shared parent directories (e.g. /tmp in contract tests) must not be chmodded."""
+    from scripts import issue_dev_paper_principals as m
+
+    existing_parent = tmp_path / "shared-parent"
+    existing_parent.mkdir(mode=0o755)
+    os.chmod(existing_parent, 0o755)
+    token_path = existing_parent / "broker.token"
+    env = m.broker_environment({
+        "PANTHEON_ENV": "dev",
+        "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE": str(token_path),
+    })
+    assert len(env["PERSONA_TOOL_BROKER_TOKEN"]) >= 32
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    assert existing_parent.stat().st_mode & 0o777 == 0o755

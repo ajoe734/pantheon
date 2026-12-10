@@ -45,6 +45,11 @@ GOVERNANCE_RUNTIME_READER_SUBJECT = "pantheon-dev-governance-runtime-binding-rea
 TTL_SECONDS = 24 * 60 * 60
 CASE_FILE_MEMORY_SUBJECT = "pantheon-dev-research-case-file-memory-reader"
 CASE_FILE_ACTOR_ROLES = "consultation_session"
+# Operator decision 2026-12-08 (chat e181450a, "同意"): the research demand case file (case-file-rd-*) gets the
+# same dev collector research grant as the persona case file. Dedicated Search-only read role: it is admitted by
+# the Search read routes alone and by no memory/Agora/other owner write route, and no Search admin route.
+CASE_FILE_SEARCH_SUBJECT = "pantheon-dev-research-case-file-search-reader"
+CASE_FILE_SEARCH_ROLE = "case_file_search_reader"
 READERS = {
     # Paper runtimes (via the fleet reconciler) -> registry owner entry GET ONLY, for the report-only
     # member baseline comparison. registry-reader is the existing read-only role; dev tenant only.
@@ -109,9 +114,10 @@ READERS = {
     "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN": ("pantheon-dev-research-case-file-telemetry-reader", "viewer"),
     "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN": ("pantheon-dev-research-case-file-registry-reader", "registry-reader"),
     "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN": ("pantheon-dev-research-case-file-persona-pool-reader", "persona_pool_reader"),
-    # No search reader is issued: every existing search read role can write (researcher is a memory write role;
-    # analyst writes Agora notes/signals), so the search owner stays unset and the case file records its own
-    # unavailable reason for search.
+    # Search reader for the research demand case file only (never the evolution executor case file), issued by
+    # operator decision 2026-12-08. It carries the dedicated Search-only read role, because every pre-existing
+    # search read role can write (researcher is a memory write role; analyst writes Agora notes/signals).
+    "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN": (CASE_FILE_SEARCH_SUBJECT, CASE_FILE_SEARCH_ROLE),
     # Meeting roster resolution -> persona owner directory (GET /api/personas) ONLY. viewer is the existing
     # read-only persona role (no write/admin/decide role); a file, never an env value.
     "CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN": ("pantheon-dev-consultation-persona-directory-reader", "viewer"),
@@ -132,6 +138,14 @@ READERS = {
     "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN": (
         "pantheon-dev-consultation-case-file-research-reader",
         "service",
+    ),
+    # Consultation panel case file (empty-pool envelope publication) -> BFF GET
+    # /bff/personas/{id}/strategy-pool/publish-history ONLY. That route admits persona_pool_publisher (the
+    # publish write role) or any BFF read role; viewer is the read-only one, so no publish/operator/admin
+    # authority is issued. Distinct read subject; file-delivered only.
+    "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN": (
+        "pantheon-dev-consultation-case-file-publish-history-reader",
+        "viewer",
     ),
     # Consultation executor -> memory learn-feedback writeback ONLY as write_authority consultation-svc.
     # Role consultation-svc is in the memory write set and satisfies the authority check; no
@@ -207,6 +221,19 @@ WRITERS = {
         "persona-svc",
         "pantheon:dev-owner-write",
     ),
+    # Learning feedback bridge (evolution/incident -> memory learn-feedback) writes only as write_authority
+    # evolution-svc or incident-svc; no operator/admin/system/memory-writer, so no other writer is representable.
+    "LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN": (
+        "pantheon-dev-learning-feedback-bridge-memory-writer",
+        ("evolution-svc", "incident-svc"),
+        "pantheon:dev-owner-write",
+    ),
+    # Research orchestrator memory worker -> memory learn-feedback ONLY as write_authority research-svc.
+    "RESEARCH_MEMORY_WRITE_TOKEN": (
+        "pantheon-dev-research-memory-writer",
+        "research-svc",
+        "pantheon:dev-owner-write",
+    ),
     # Persona lesson-rule proposal publisher -> governance owner (propose-only, no decide).
     "LESSON_RULE_PROPOSER_TOKEN": (
         "persona-svc",
@@ -255,7 +282,13 @@ TELEMETRY_PRODUCERS = {
         "control-plane-bff-health-monitor", "service", ["control-plane-bff"]),
 }
 SEARCH_ACCESS_SCOPES = ["operator", "research", "public"]
-SEARCH_SCOPED_VARIABLES = frozenset({"PERSONA_SEARCH_SERVICE_TOKEN"})
+SEARCH_SCOPED_VARIABLES = frozenset({"PERSONA_SEARCH_SERVICE_TOKEN", "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN"})
+# Operator-approved dev-only grant (2026-12-07): the persona-internal case-file Search reader may read
+# collector_public_web research rows for decision_case_file. Only SEARCH_SCOPED_VARIABLES carry these.
+SEARCH_LICENSE_SCOPES = ["internal", "open", "collector_public_web"]
+SEARCH_ENTITLEMENTS = [
+    "news-research", "social-research", "macro-research", "paper-research", "collector-research",
+]
 CONSUMER_FILES = {
     "deployment": (
         "DEPLOYMENT_REGISTRY_SERVICE_TOKEN",
@@ -286,6 +319,8 @@ CONSUMER_FILES = {
         "EVOLUTION_REGISTRY_SERVICE_TOKEN",
         "EVOLUTION_PERSONA_SERVICE_TOKEN",
         "EVOLUTION_EXECUTE_PROPOSER_TOKEN",
+        # Existing Capital GET reader only; no scheduler proposer/gate credentials.
+        "AUTO_CONSUMER_CAPITAL_TOKEN",
     ),
     "evolution-daily-sweep-scheduler": (
         "AUTO_CONSUMER_PERSONA_TOKEN",
@@ -311,6 +346,7 @@ CONSUMER_FILES = {
         "RESEARCH_GOVERNANCE_PROPOSER_TOKEN",
         "RESEARCH_GOVERNANCE_GATE_TOKEN",
     ),
+    "learning-feedback-bridge": ("LEARNING_FEEDBACK_BRIDGE_MEMORY_WRITE_TOKEN",),
     "research-orchestrator-svc": (
         "RESEARCH_REGISTRY_SERVICE_TOKEN",
         "RESEARCH_TRAINING_SERVICE_TOKEN",
@@ -321,6 +357,8 @@ CONSUMER_FILES = {
         "RESEARCH_CASE_FILE_TELEMETRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_REGISTRY_READ_TOKEN",
         "RESEARCH_CASE_FILE_PERSONA_POOL_READ_TOKEN",
+        "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
+        "RESEARCH_MEMORY_WRITE_TOKEN",
     ),
     "persona-evaluator-agent": (
         "PERSONA_EVALUATOR_BFF_TOKEN",
@@ -335,7 +373,11 @@ CONSUMER_FILES = {
                          "CONSULTATION_MEMORY_READ_TOKEN", "CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN",
                          "CONSULTATION_TELEMETRY_READ_TOKEN",
                          "CONSULTATION_RESEARCH_SERVICE_TOKEN",
-                         "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN"),
+                         "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN",
+                         "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN",
+                         # Same principal as the persona daily-cycle reader: meeting case files read Search
+                         # through PANTHEON_SEARCH_SERVICE_TOKEN_FILE so reissued claims rotate in place.
+                         "PERSONA_SEARCH_SERVICE_TOKEN"),
     "training-session-svc": ("TRAINING_SESSION_SOURCE_READ_TOKEN", "TRAINING_SESSION_PERSONA_AUTHORITY_TOKEN"),
     "source-ingest-agora-projector": ("AGORA_PROJECTOR_SERVICE_JWT",),
     "openclaw-gateway-adapter": ("OPENCLAW_ADAPTER_MEMORY_TOKEN",),
@@ -379,6 +421,8 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
         scope: str,
         producers: list[str] | None = None,
         access_scopes: list[str] | None = None,
+        license_scopes: list[str] | None = None,
+        entitlements: list[str] | None = None,
         azp: str | None = None,
     ) -> str:
         claims = {
@@ -391,6 +435,10 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
             claims["allowed_producers"] = list(producers)
         if access_scopes:
             claims["access_scopes"] = list(access_scopes)
+        if license_scopes:
+            claims["license_scopes"] = list(license_scopes)
+        if entitlements:
+            claims["entitlements"] = list(entitlements)
         if azp:
             claims["azp"] = azp
         encode = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=")
@@ -418,6 +466,8 @@ def issue_environment(env: Mapping[str, str], *, now: int | None = None) -> dict
             role,
             "pantheon:dev-owner-read",
             access_scopes=SEARCH_ACCESS_SCOPES if variable in SEARCH_SCOPED_VARIABLES else None,
+            license_scopes=SEARCH_LICENSE_SCOPES if variable in SEARCH_SCOPED_VARIABLES else None,
+            entitlements=SEARCH_ENTITLEMENTS if variable in SEARCH_SCOPED_VARIABLES else None,
         )
         for variable, (subject, role) in READERS.items()
     }
@@ -578,6 +628,8 @@ def healthy_files(root: Path, env: Mapping[str, str], *, now: int | None = None)
                 expected["allowed_producers"] = producers
             if variable in SEARCH_SCOPED_VARIABLES:
                 expected["access_scopes"] = SEARCH_ACCESS_SCOPES
+                expected["license_scopes"] = SEARCH_LICENSE_SCOPES
+                expected["entitlements"] = SEARCH_ENTITLEMENTS
             if variable == "PERSONA_ALLOCATION_TOKEN":
                 expected["azp"] = "control-plane-bff"
             if any(claims.get(key) != value for key, value in expected.items()):
@@ -588,8 +640,77 @@ def healthy_files(root: Path, env: Mapping[str, str], *, now: int | None = None)
     return True
 
 
+SECRETS_DIR_ENV = "PANTHEON_SECRETS_DIR"
 BROKER_TOKEN_FILE_ENV = "PANTHEON_PERSONA_TOOL_BROKER_TOKEN_FILE"
 BROKER_TOKEN_FILE_DEFAULT = "~/.pantheon-secrets/persona-tool-broker.token"
+MARKET_DATA_TOKEN_FILE_ENV = "PANTHEON_PERSONA_MARKET_DATA_SERVICE_TOKEN_FILE"
+MARKET_DATA_TOKEN_FILE_DEFAULT = "~/.pantheon-secrets/persona-market-data-service.token"
+RESEARCH_COMPUTE_TOKEN_FILE_ENV = "PANTHEON_PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN_FILE"
+RESEARCH_COMPUTE_TOKEN_FILE_DEFAULT = "~/.pantheon-secrets/persona-research-compute-service.token"
+RESEARCH_WORKER_GATEWAY_TOKEN_FILE_ENV = "PANTHEON_RESEARCH_WORKER_GATEWAY_AUTH_TOKEN_FILE"
+RESEARCH_WORKER_GATEWAY_TOKEN_FILE_DEFAULT = "~/.pantheon-secrets/research-worker-gateway-auth.token"
+
+DEV_P2_MCP_SECRET_SPECS: tuple[tuple[str, str, str], ...] = (
+    (
+        "PERSONA_MARKET_DATA_SERVICE_TOKEN",
+        MARKET_DATA_TOKEN_FILE_ENV,
+        MARKET_DATA_TOKEN_FILE_DEFAULT,
+    ),
+    (
+        "PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN",
+        RESEARCH_COMPUTE_TOKEN_FILE_ENV,
+        RESEARCH_COMPUTE_TOKEN_FILE_DEFAULT,
+    ),
+    (
+        "RESEARCH_WORKER_GATEWAY_AUTH_TOKEN",
+        RESEARCH_WORKER_GATEWAY_TOKEN_FILE_ENV,
+        RESEARCH_WORKER_GATEWAY_TOKEN_FILE_DEFAULT,
+    ),
+)
+
+DEV_P2_MCP_ACTIVATION_FLAGS: dict[str, str] = {
+    "PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED": "true",
+    "PERSONA_MARKET_DATA_MCP_ENABLED": "true",
+    "PERSONA_MARKET_DATA_OWNER_APPROVED": "true",
+    "PERSONA_RESEARCH_WORKER_MCP_ENABLED": "true",
+    "PERSONA_RESEARCH_BACKTEST_ENABLED": "true",
+    "PERSONA_QUANTLIB_PRICING_ENABLED": "true",
+    "PERSONA_RESEARCH_AUTHORITY_OWNER_APPROVED": "true",
+    "RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED": "true",
+    "PANTHEON_STATSMODELS_BACKEND": "real",
+}
+
+
+def _persistent_secret_file(path: Path, *, label: str) -> str:
+    """Load or create a mode-0600 host-persistent secret file without ever logging it."""
+    resolved = path.expanduser()
+    if resolved.is_symlink():
+        raise ValueError(f"Unsafe {label} token file")
+    if resolved.parent.exists() and resolved.parent.is_symlink():
+        raise ValueError(f"Unsafe {label} secret directory")
+    token = ""
+    if resolved.exists():
+        if resolved.stat().st_mode & 0o077:
+            raise ValueError(f"{label} token file must be private")
+        token = resolved.read_text(encoding="utf-8").strip()
+    if len(token) < 32:
+        created_parent = not resolved.parent.exists()
+        resolved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if created_parent:
+            os.chmod(resolved.parent, 0o700)
+        token = secrets.token_urlsafe(48)
+        descriptor, temporary = tempfile.mkstemp(prefix=".secret-", dir=resolved.parent)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                output.write(token)
+                output.flush()
+                os.fsync(output.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, resolved)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return token
 
 
 def broker_environment(env: Mapping[str, str]) -> dict[str, str]:
@@ -600,28 +721,31 @@ def broker_environment(env: Mapping[str, str]) -> dict[str, str]:
     """
     if env.get("PANTHEON_ENV") != "dev":
         raise ValueError("Broker secret is dev-only")
-    path = Path(env.get(BROKER_TOKEN_FILE_ENV) or BROKER_TOKEN_FILE_DEFAULT).expanduser()
-    if path.is_symlink():
-        raise ValueError("Unsafe broker token file")
-    token = ""
-    if path.exists():
-        if path.stat().st_mode & 0o077:
-            raise ValueError("Broker token file must be private")
-        token = path.read_text(encoding="utf-8").strip()
-    if len(token) < 32:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        token = secrets.token_urlsafe(48)
-        descriptor, temporary = tempfile.mkstemp(prefix=".broker-", dir=path.parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                output.write(token)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+    path = Path(env.get(BROKER_TOKEN_FILE_ENV) or BROKER_TOKEN_FILE_DEFAULT)
+    token = _persistent_secret_file(path, label="broker")
     return {"PERSONA_TOOL_BROKER_ENABLED": "true", "PERSONA_TOOL_BROKER_TOKEN": token}
+
+
+def persona_mcp_environment(env: Mapping[str, str]) -> dict[str, str]:
+    """Dev-only P2 MCP service secrets (persistent 0600 files) and activation flags.
+
+    Strictly gated on PANTHEON_ENV == 'dev' so staging and production compose defaults
+    remain fail-closed. Secret values are never logged.
+    """
+    if env.get("PANTHEON_ENV") != "dev":
+        raise ValueError("Persona MCP secrets and activation flags are dev-only")
+    secrets_dir = (env.get(SECRETS_DIR_ENV) or "").strip()
+    result = dict(DEV_P2_MCP_ACTIVATION_FLAGS)
+    for variable, file_env, default_path in DEV_P2_MCP_SECRET_SPECS:
+        override = (env.get(file_env) or "").strip()
+        if override:
+            path = Path(override)
+        elif secrets_dir:
+            path = Path(secrets_dir) / Path(default_path).name
+        else:
+            path = Path(default_path)
+        result[variable] = _persistent_secret_file(path, label=variable)
+    return result
 
 
 def write_environment(path: Path, values: Mapping[str, str]) -> None:
@@ -657,7 +781,10 @@ def main() -> int:
         values = (revoked_environment(os.environ)
                   if os.environ.get("PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED") == "false"
                   else issue_environment(os.environ))
-        write_environment(args.output_env, {**values, **broker_environment(os.environ)})
+        write_environment(
+            args.output_env,
+            {**values, **broker_environment(os.environ), **persona_mcp_environment(os.environ)},
+        )
     except (ValueError, OSError, KeyError, TypeError):
         # Do not echo paths, environment, key material or a token on failures.
         parser.exit(1, "Dev product principal issuance failed closed\n")

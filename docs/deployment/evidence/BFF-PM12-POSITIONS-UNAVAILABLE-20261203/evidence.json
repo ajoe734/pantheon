@@ -1,0 +1,308 @@
+{
+  "task_id": "BFF-PM12-POSITIONS-UNAVAILABLE-20261203",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC6 WP6.3",
+  "scope": "Existing PM12 holdings presentation and helpers only; no ledger, telemetry producer, frontend, workflow or problem-register changes.",
+  "source_base": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
+  "anchor_commit": "0a6a6ba2796d456575d7399bf47ac4fb5dddbb91",
+  "behavior": [
+    "Unavailable position summaries produce POSITIONS_UNAVAILABLE with reason before first colon and verbatim full detail, retained in incidents. MISSING_HOLDING_ROW is only for absent position rows without positions_status; MISSING_TELEMETRY is preserved.",
+    "Placeholders carry positions_status and positions_unavailable_reason, with empty symbol and null quantity/prices/values/PnL even if runtime totals or legacy symbol are present.",
+    "holding_count, page_info.total and meta.total count instrument-bearing filtered rows, preserving legacy top-level symbols and real instrument/error semantics. positions_unavailable_runtime_count counts distinct instrument-less placeholder runtimes; explicit-flat rows stay coverage only.",
+    "Paging tokens still traverse visible placeholders and instruments together. Summary and incident counts cover the full filtered set, so items.length can exceed total or a zero total can have another page.",
+    "Holdings surface is unavailable for missing/unreachable telemetry; otherwise degraded if any filtered coverage row is degraded/stale, including explicit-flat coverage; otherwise ok. Quote state remains separate."
+  ],
+  "fixture_provenance": {
+    "recovered_context": "Original task next was replaced by the artifact-contract blocker/reopen. Only this task history and prior worker log were read to recover the original fixture paths, hard scope and read-only coordinator probe; no global summary used.",
+    "capture_root": "~/claude-evidence/portfolio-positions-unavailable-20261203",
+    "read_at": "2026-12-03T08:33:46Z",
+    "source_files_sha256": {
+      "hosted_telemetry_positions_20261203T0833Z.json": "4443e2803e5e5cd705986739b5f0f15461c882de4c1e41c7c4387e61a9307be4",
+      "hosted_bff_holdings_20261203T0833Z.json": "6fce69ddcf503c68c7b2d6927e4ccea52cdb41f2a8fd7bf3d1bb41c980848f1c"
+    },
+    "input": "HOSTED_SUMMARIES embeds all three recorded runtime summary objects exactly. Collection transport adds each runtime_id from its map key. Runtime identities/artifacts come from the saved BFF rows; active status and persona binding lookup are test-local because those records were not captured.",
+    "assertions": "Real HTTP router composition, no projector stub: issue code/reason/detail, row status/reason, no values, instrument and placeholder counts, incidents, filters, pagination and surface state. Embedded summaries compared by AST literal evaluation to the saved JSON with exact equality.",
+    "fill_event_gap": "A negative-control copy of the recorded rt-3252fa75 shape varies reason to the actual producer format: fill_event_gap: runtime ledger fill_count=12 but 7 fill event(s) projected. Counts 12/7 and runtime value fallbacks are test controls, not a claimed hosted capture."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter provisioned and verified from a foreign cwd."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/pm12/test_holdings_serving_binding.py",
+      "exit_code": 1,
+      "result": "Initial run: 96 passed, three legacy placeholder-count assertions failed; no actual held-instrument regression."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py services/control-plane/bff/pm12/test_holdings_serving_binding.py",
+      "exit_code": 0,
+      "result": "99 passed, three existing deprecation warnings in 32.27s; terminal exit collected."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_bff_pm12_holding_mark_reason_no_quote.py services/control-plane/bff/tests/test_pm12_request_scoped_reads.py services/control-plane/bff/tests/test_pm12_eligibility_fixture_contract.py services/control-plane/bff/tests/test_main_composition_seam_extraction_002.py services/control-plane/bff/tests/test_remaining_main_seam_composition.py services/control-plane/bff/tests/test_bff_pm12_attribution_period_scope.py services/control-plane/bff/tests/test_bff_pm12_attribution_strategy_labels.py services/control-plane/bff/tests/test_bff_pm12_attribution_retired_runtime_scope.py services/control-plane/bff/tests/test_bff_pm12_persona_league.py",
+      "exit_code": 1,
+      "result": "159 passed, one strategy-label no-auth test failed in combined ordering in 161.30s. See R2; not counted as passing."
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_pm12_attribution_strategy_labels.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py",
+      "exit_code": 0,
+      "result": "22 passed, three existing deprecation warnings in 5.25s, including the final exact-hosted holding-id assertions and the no-auth case."
+    },
+    {
+      "command": "AST literal equality of HOSTED_SUMMARIES to the local saved JSON; SHA-256 of both captures",
+      "exit_code": 0,
+      "result": "All three summaries exactly equal; both capture digests recorded above."
+    },
+    {
+      "command": "git diff --check origin/dev...HEAD; python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "result": "Anchor whitespace and diff-budget checks pass; final evidence check recorded before handoff."
+    },
+    {
+      "command": "Untouched shared-object clone at ad5e76a3053783ca0cf081de3ef4dcb193d18420; checkout-scoped provisioning; same nine-file extended pytest batch with timeout 240",
+      "exit_code": 1,
+      "result": "Identical pre-existing no-auth failure at test_bff_pm12_attribution_strategy_labels.py:200; 159 passed, one failed in 77.10s. Terminal output/exit collected. No task changes exist in this baseline clone. A separate git worktree could not be created because shared git metadata is read-only, so an isolated local clone was used instead."
+    }
+  ],
+  "changed_assertions": [
+    {
+      "test": "test_portfolio_book_holdings_composes_global_holdings_table",
+      "before": "holding_count=3; page_info.total=3",
+      "after": "holding_count=2; page_info.total=2; positions_unavailable_runtime_count=1",
+      "why": "TXF and legacy top-level NQ still count; instrument-less runtime-beta remains coverage. Page token and returned page stay identical. All numeric, identity, risk and coverage assertions retained."
+    },
+    {
+      "test": "test_portfolio_book_missing_focus_persona_holding_is_incident_not_formal_attribution",
+      "before": "holding_count=1",
+      "after": "holding_count=0; total=0; unavailable runtime count=1; one visible item",
+      "why": "The fixture has no telemetry or instrument for runtime-focus. The existing source, scope, links and incident checks remain; new assertions require the diagnostic row to remain visible."
+    },
+    {
+      "test": "test_portfolio_book_holdings_reports_degraded_telemetry",
+      "before": "holding_count=3; holdings surface=degraded",
+      "after": "holding_count=0; total=0; unavailable runtime count=3; three items; surface=unavailable",
+      "why": "All three runtimes lack telemetry and instruments. Acceptance 3 excludes placeholders from totals; acceptance 4 requires unavailable on unreachable telemetry. Existing telemetry-unavailable and coverage assertions remain."
+    }
+  ],
+  "holding_count_consumer_audit": {
+    "backend_search": "rg -n holding_count services scripts acceptance docs/contracts support/sidecars --glob '!**/evidence/**'",
+    "backend": [
+      {
+        "path": "docs/contracts/agora/generate_backend_contract.py",
+        "lines": "384,427,454,466",
+        "assessment": "Generator for those separate Agora schemas; no holdings response consumer."
+      },
+      {
+        "path": "support/sidecars/MGMT-OPS-003-GAP-002/MGMT-OPS-003-GAP-002-SIDECAR-BFF-HANDOFF-FOLLOWUP-3.md",
+        "lines": "119",
+        "assessment": "Historical attribution evidence command, not an active reader of the holdings endpoint."
+      },
+      {
+        "path": "support/sidecars/MGMT-OPS-003-GAP-004/MGMT-OPS-003-GAP-004-SIDECAR-BFF-HANDOFF-FOLLOWUP-2.md",
+        "lines": "48",
+        "assessment": "Historical holdings contract note; field name and integer type retained; placeholder-count semantics superseded by this API contract."
+      },
+      {
+        "path": "services/control-plane/openapi/agora_v1_13.openapi.yaml",
+        "lines": "421,517,550,572",
+        "assessment": "Schemas of the separate Agora performance projection; integer counts remain valid and this endpoint does not use those models."
+      },
+      {
+        "path": "services/control-plane/bff/agora/performance/service.py",
+        "lines": "1214,1272,1345,1348,1457,1695",
+        "assessment": "Separate performance-attribution fact metric and confidence evaluator; never consumes the holdings response summary, and its counting behavior is unchanged."
+      },
+      {
+        "path": "services/control-plane/bff/pm12/test_holdings_serving_binding.py",
+        "lines": "208,549",
+        "assessment": "Actual held instruments still count once per serving runtime binding; all cases pass unchanged."
+      },
+      {
+        "path": "services/control-plane/bff/pm12/service.py",
+        "lines": "2899",
+        "assessment": "Producer of this holdings summary; counts rows identifying an instrument, never coverage-only placeholders."
+      },
+      {
+        "path": "services/control-plane/bff/agora/performance/attribution.py",
+        "lines": "122,153,170,380,452,471,496,580",
+        "assessment": "Separate Agora projection dataclasses, aggregation and own row counts; not a consumer of this holdings response."
+      },
+      {
+        "path": "services/control-plane/bff/test_bff_pm12_positions_unavailable.py",
+        "lines": "79,127,145,171,188",
+        "assessment": "New HTTP regressions assert 0 holdings / 3 unavailable runtimes from exact hosted summaries, mixed instruments, pagination, filtering and reachability."
+      },
+      {
+        "path": "services/control-plane/bff/BFF_API_CONTRACT.md",
+        "lines": "1247,1292",
+        "assessment": "Documents this endpoint plus separate attribution instrument-breakdown counts; the latter remain unchanged."
+      },
+      {
+        "path": "services/control-plane/bff/test_bff_pm12_portfolio_book_contract.py",
+        "lines": "716,766,813,891,1665,2287,2417,2486,3581,3929",
+        "assessment": "Existing HTTP contracts: actual TXF/NQ and multi-instrument totals preserved; three placeholder-count assertions updated with detailed justifications below."
+      },
+      {
+        "path": "services/control-plane/bff/tests/test_remaining_main_seam_composition.py",
+        "lines": "213,234",
+        "assessment": "Input telemetry metrics in a composition fixture; not a reader of the holdings summary and unchanged."
+      },
+      {
+        "path": "services/control-plane/bff/tests/test_bff_pm12_persona_league.py",
+        "lines": "1127",
+        "assessment": "Assertions on the separate attribution response, not the holdings endpoint; unchanged."
+      }
+    ],
+    "frontend_source_ref": {
+      "repo": "ajoe734/execute-plans",
+      "ref": "origin/dev",
+      "sha": "a6e977e36f1595c4e5839bcc027b51de5478b3e1",
+      "method": "Read git objects from the separate frontend repository; its checked-out dev was stale, so current origin/dev objects were used without changing that checkout."
+    },
+    "frontend_search": "git grep -n holding_count origin/dev -- src e2e",
+    "frontend": [
+      {
+        "path": "e2e/13-agora.spec.ts",
+        "lines": "282",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "e2e/19-management-persona-100-flows.spec.ts",
+        "lines": "909,1571",
+        "assessment": "Static holdings response fixture or adapter/UI test: supplied summary totals still adapt/render independently from supplied items. Historical fixtures remain valid as captured history; sibling frontend task adds unavailable-position presentation coverage. This BFF task does not regenerate frontend fixtures."
+      },
+      {
+        "path": "e2e/20-portfolio-book-monitor.spec.ts",
+        "lines": "212,321",
+        "assessment": "Static holdings response fixture or adapter/UI test: supplied summary totals still adapt/render independently from supplied items. Historical fixtures remain valid as captured history; sibling frontend task adds unavailable-position presentation coverage. This BFF task does not regenerate frontend fixtures."
+      },
+      {
+        "path": "e2e/21-portfolio-workflow-hosted.spec.ts",
+        "lines": "90,98",
+        "assessment": "Residual R1: line 90 equates items.length to holding_count (returned_holding_count is no longer produced). Invalid for placeholders or pagination; sibling frontend task/coordinator must revise the assertion. The badge assertion at line 98 remains correct."
+      },
+      {
+        "path": "e2e/agora-servant-core-hosted.spec.ts",
+        "lines": "792,807,815",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "e2e/agora-trading-room-performance-align.spec.ts",
+        "lines": "274",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "e2e/fixtures/agora-workshop-scroll-20261201.json",
+        "lines": "712,732,758,778,804,824,850,870,896,916,945",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/agora/pages/strategy-performance/StrategyPerformancePage.test.tsx",
+        "lines": "95,99,120,361,364",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/agora/pages/strategy-performance/StrategyPerformancePage.tsx",
+        "lines": "893",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/lib/bff-v1/__tests__/contract-drift.test.ts",
+        "lines": "321,559,618",
+        "assessment": "Adapter/contract fixture counts remain integers; tests consume fixture totals, not an equality between current endpoint placeholders and instrument counts."
+      },
+      {
+        "path": "src/lib/bff-v1/__tests__/management-pm12.test.ts",
+        "lines": "54,65,75,287,360,428,605,633,656,674,746,876",
+        "assessment": "Static holdings response fixture or adapter/UI test: supplied summary totals still adapt/render independently from supplied items. Historical fixtures remain valid as captured history; sibling frontend task adds unavailable-position presentation coverage. This BFF task does not regenerate frontend fixtures."
+      },
+      {
+        "path": "src/lib/bff-v1/agora/performance.test.ts",
+        "lines": "239,271",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/lib/bff-v1/agora/tradingRoom.test.ts",
+        "lines": "515",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/lib/bff-v1/agora/tradingRoom.ts",
+        "lines": "97,126,146",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/lib/bff-v1/management.ts",
+        "lines": "8172",
+        "assessment": "adaptPortfolioHoldingsMonitor copies the explicit integer summary into coverage.holdingCount, including zero; it adapts items and incidents separately. PortfolioBook.tsx:310 renders coverage.holdingCount, so it displays instrument count without dropping placeholders."
+      },
+      {
+        "path": "src/lib/v5/management/__tests__/performanceAttribution.test.ts",
+        "lines": "122,137,180,195",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/lib/v5/management/performanceAttribution.ts",
+        "lines": "164,416",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/management/pages/oversight/PerformanceAttribution.test.tsx",
+        "lines": "420,459,498,570,638,682,710,738,797,815,833,851,869,1309,1324,1503",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/management/pages/oversight/PerformanceAttribution.tsx",
+        "lines": "951",
+        "assessment": "Separate Agora/performance-attribution endpoint/type/fixture; never reads the portfolio-book holdings summary. Its field and semantics are unchanged."
+      },
+      {
+        "path": "src/management/pages/oversight/PortfolioBook.test.tsx",
+        "lines": "118,230,585,676,823,943,1159,1501",
+        "assessment": "Static holdings response fixture or adapter/UI test: supplied summary totals still adapt/render independently from supplied items. Historical fixtures remain valid as captured history; sibling frontend task adds unavailable-position presentation coverage. This BFF task does not regenerate frontend fixtures."
+      }
+    ],
+    "derived_readers": [
+      "src/lib/v5/management/portfolio.ts:190 is the holdingCount type; PortfolioBook.tsx:310 renders that count independently of the table. Neither assumes it equals the number of diagnostic items."
+    ],
+    "excluded_records": "Repository-wide rg -l also finds archived deployment payloads, evidence and sidecar history. These are immutable observations/records, not executable response consumers; no historical totals were rewritten."
+  },
+  "runtime_budget": {
+    "cadence": "Presentation only on existing holdings GETs; no new request, recurring job, emitter, writer, cache or queue.",
+    "size_and_count": "Two nullable item fields; reason/detail on the existing source issue; one integer summary field. O(existing filtered holdings/coverage rows); full producer detail is retained verbatim in the response.",
+    "growth_per_day": "0 persistent bytes and 0 new retained objects.",
+    "cap": "Existing request lifetime, source collection and pagination bounds; no new retained state.",
+    "cleanup": "Response objects released with the existing request. No storage writer registration applies."
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "coordinator",
+    "probe": "~/claude-evidence/portfolio-mark-label-20261201/probe_holdings.mjs",
+    "requirement": "Coordinator runs the existing read-only positions-unavailable checks after a release includes this BFF task and the sibling frontend task, while at least one runtime withholds positions. Require positions_unavailable_verdict=pass with a nonzero withheld sample and exact served identities; no-row/inconclusive is not acceptance.",
+    "delivery_rule": "Until that hosted state and successful probe occur, report only merged or deployed according to actual delivery evidence. This worker performs no VM/SSH or hosted access and reads no operator keys or login secret."
+  },
+  "residual_findings": [
+    {
+      "id": "R1",
+      "scope": "execute-plans hosted test",
+      "path": "e2e/21-portfolio-workflow-hosted.spec.ts:90",
+      "finding": "items.length equals holding_count is invalid when placeholders exist or pagination truncates rows.",
+      "disposition": "Handoff to RC6 WP6.3 coordinator for attachment to FE-PORTFOLIO-POSITIONS-UNAVAILABLE-20261203; no frontend edits in this BFF task."
+    },
+    {
+      "id": "R2",
+      "scope": "Existing BFF test-order isolation",
+      "path": "services/control-plane/bff/tests/test_bff_pm12_attribution_strategy_labels.py:200",
+      "finding": "Existing combined-test order leaves authorization/context allowing the strategy-label no-auth test to return labels. Identical nine-file ordering fails at the same assertion on untouched base ad5e76a30 (159 passed, one failed); the entire strategy-label file passes in isolation. No task regression.",
+      "disposition": "Handoff to the RC6 coordinator for attachment to the existing test isolation root-cause class; test/auth/ContextVar code left unchanged. Does not block the scoped holdings source review."
+    }
+  ],
+  "independent_review": {
+    "status": "pending",
+    "reviewer": "Claude2",
+    "note": "This is the pre-review evidence manifest. Canonical exact-head handoff and assigned reviewer approval supply the independent review record."
+  }
+}

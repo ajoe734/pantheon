@@ -150,6 +150,34 @@ class SourceUpdateRule:
         }
 
 
+INTRADAY_MINUTE_CONNECTOR_ID = "tw-finmind-kbar-1m"
+INTRADAY_MINUTE_DATASET = "tw_price_1m"
+INTRADAY_MINUTE_JOB_CLASS = "intraday_minute_store_backfill"
+INTRADAY_MINUTE_RUNNER = "services.source_ingestion.intraday_backfill.run_backfill"
+INTRADAY_MINUTE_RECONCILER = "services.source_ingestion.intraday_reconcile.reconcile_day"
+INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION = 200
+
+
+def is_intraday_minute_store_job(
+    connector_id: str,
+    job_parameters: Mapping[str, Any] | None = None,
+    *,
+    has_inline_payload: bool = False,
+) -> bool:
+    """True when a scheduled/configured job targets the dedicated K2/K3 minute pipeline."""
+    params = job_parameters if isinstance(job_parameters, Mapping) else {}
+    meta = params.get("metadata") if isinstance(params.get("metadata"), Mapping) else {}
+    if str(meta.get("job_class") or "").strip() == INTRADAY_MINUTE_JOB_CLASS:
+        return True
+    if str(meta.get("runner") or "").strip() == INTRADAY_MINUTE_RUNNER:
+        return True
+    if str(connector_id or "").strip() == INTRADAY_MINUTE_CONNECTOR_ID:
+        if has_inline_payload or params.get("payload") not in (None, "", [], {}):
+            return False
+        return True
+    return False
+
+
 DEFAULT_SOURCE_UPDATE_RULES: tuple[SourceUpdateRule, ...] = (
     SourceUpdateRule(
         connector_id="tw-twse-tpex-official-market",
@@ -181,25 +209,27 @@ DEFAULT_SOURCE_UPDATE_RULES: tuple[SourceUpdateRule, ...] = (
         },
     ),
     SourceUpdateRule(
-        connector_id="tw-finmind-kbar-1m",
-        dataset="tw_price_1m",
+        connector_id=INTRADAY_MINUTE_CONNECTOR_ID,
+        dataset=INTRADAY_MINUTE_DATASET,
         eligible_tiers=(UniverseTier.CORE, UniverseTier.CANDIDATE),
         cadence="daily_after_close",
         priority=12,
-        max_symbols_per_run=200,
+        max_symbols_per_run=INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION,
         reason="FinMind KBar 1-minute post-close feed for the active universe; stored by the intraday store job, never in tw_price_daily",
         metadata={
-            "job_class": "intraday_minute_store_backfill",
+            "job_class": INTRADAY_MINUTE_JOB_CLASS,
             "detail_level": "one_minute_bars_post_close",
             "source_dataset": "TaiwanStockKBar",
             "entitlement_tier": "sponsor",
-            "normalized_target": "tw_price_1m",
+            "normalized_target": INTRADAY_MINUTE_DATASET,
             "storage_targets": ["normalized/tw_price_1m"],
             "store_root_env": "INTRADAY_STORE_ROOT",
-            "runner": "services.source_ingestion.intraday_backfill.run_backfill",
+            "runner": INTRADAY_MINUTE_RUNNER,
+            "reconciler": INTRADAY_MINUTE_RECONCILER,
+            "session_scope": "single_session_post_close",
             "history_days": 730,
             "hourly_request_limit": 4500,
-            "default_universe_size": 200,
+            "default_universe_size": INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION,
             "daily_snapshot_projection": "excluded",
             "archive_behavior": "skip",
         },
@@ -778,8 +808,32 @@ def build_active_universe_job_fanout(
             else:
                 batches = []
         elif symbols:
-            batch_size = int(rule.max_symbols_per_run or default_max_symbols_per_job)
-            batches = [symbols[index : index + batch_size] for index in range(0, len(symbols), batch_size)]
+            if (
+                str(rule.metadata.get("job_class") or "").strip() == INTRADAY_MINUTE_JOB_CLASS
+                or rule.connector_id == INTRADAY_MINUTE_CONNECTOR_ID
+            ):
+                universe_cap = min(
+                    int(rule.max_symbols_per_run or INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION),
+                    INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION,
+                )
+                if universe_cap < 1:
+                    raise ValueError("max_symbols_per_run must be >= 1")
+                if len(symbols) > universe_cap:
+                    for excess_symbol in symbols[universe_cap:]:
+                        skipped.append(
+                            {
+                                "symbol": excess_symbol,
+                                "market": rule.market,
+                                "connector_id": rule.connector_id,
+                                "dataset": rule.dataset,
+                                "reason": "universe-cap-exceeded",
+                            }
+                        )
+                    symbols = symbols[:universe_cap]
+                batches = [symbols]
+            else:
+                batch_size = int(rule.max_symbols_per_run or default_max_symbols_per_job)
+                batches = [symbols[index : index + batch_size] for index in range(0, len(symbols), batch_size)]
         else:
             batches = []
 

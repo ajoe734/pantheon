@@ -82,6 +82,19 @@ def clean_postmortem_evolution_env(tmp_path, monkeypatch):
     monkeypatch.setenv("POSTMORTEMS_OUTBOX_BACKOFF_BASE_SECONDS", "0")
     monkeypatch.setenv("POSTMORTEMS_OUTBOX_MAX_ATTEMPTS", "3")
 
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_URL", "http://capital.test")
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_TOKEN", "synthetic-capital-reader")
+    monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", raising=False)
+
+    def _capital_get(method, url, headers, body):
+        assert method == "GET" and body is None
+        assert url == "http://capital.test/api/bindings/pcb-risk-001"
+        return 200, {"binding_id": "pcb-risk-001", "tenant_id": headers["X-Tenant-Id"],
+                     "capital_pool_id": "pool-risk-001", "persona_id": "persona-risk",
+                     "status": "active"}
+
+    monkeypatch.setattr(evolution_main, "_binding_owner_transport", _capital_get)
+
     _clean_stores(tmp_path)
     yield
     _clean_stores(tmp_path)

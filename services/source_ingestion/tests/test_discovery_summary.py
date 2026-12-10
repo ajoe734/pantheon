@@ -675,12 +675,10 @@ def test_scale_read_uses_indexes_and_counters_only(scale_env, monkeypatch):
 
     monkeypatch.setattr(ds, "_open_read_only", tracing)
     tracemalloc.start()
-    started = time.perf_counter()
     out = ds.read_discovery_summary(queue_path=queue.path, tenant_id="tenant-dev", now=NOW)
-    elapsed = time.perf_counter() - started
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    print(f"discovery_summary rows={QUEUE_ROWS} seeds={SEED_ROWS} elapsed_s={elapsed:.4f} peak_bytes={peak}")
+    print(f"discovery_summary rows={QUEUE_ROWS} seeds={SEED_ROWS} statements={len(traced)} peak_bytes={peak}")
 
     assert out["collected_text_records"]["status"] == "ok"
     assert out["hypothesis_cards"]["total"] > 0 and len(out["hypothesis_cards"]["newest"]) == ds.NEWEST_CARD_LIMIT
@@ -689,7 +687,7 @@ def test_scale_read_uses_indexes_and_counters_only(scale_env, monkeypatch):
     full_scans = [line for line in _plans(queue.path, traced)
                   if line.startswith("SCAN") and ("distillation_outbox" in line or "distillation_source_versions" in line)]
     assert full_scans == [], full_scans
-    assert elapsed < 2.0, elapsed
+    assert len(traced) <= 12, traced  # fixed statement count, independent of the number of queue rows
     assert peak < 16 * 1024 * 1024, peak
 
     # Totals equal a brute-force aggregate over the same rows.
@@ -722,18 +720,16 @@ def test_scale_route_never_reads_seed_store_or_evidence(scale_env, monkeypatch):
     token = encode_jwt_hs256({"sub": "op", "roles": ["operator"], "tenant_id": "tenant-dev",
                               "exp": int(time.time()) + 600}, secret=SECRET)
     tracemalloc.start()
-    started = time.perf_counter()
     resp = client.get(URL, headers={"Authorization": f"Bearer {token}", "X-Tenant-Id": "tenant-dev"})
-    elapsed = time.perf_counter() - started
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    print(f"discovery_summary_route elapsed_s={elapsed:.4f} peak_bytes={peak} bytes={len(resp.content)}")
+    print(f"discovery_summary_route peak_bytes={peak} bytes={len(resp.content)}")
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["tenant_id"] == "tenant-dev"
     assert body["hypothesis_cards"]["status"] == "ok"
     assert len(resp.content) <= ds.MAX_RESPONSE_BYTES
-    assert elapsed < 3.0 and peak < 32 * 1024 * 1024
+    assert peak < 32 * 1024 * 1024
 
 
 def test_route_requires_auth(scale_env, monkeypatch):

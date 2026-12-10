@@ -15,16 +15,26 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ...widget_registry import (
+    DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS,
     _FORBIDDEN_INTERACTIONS,
-    _REGISTRY_VERSION,
-    _WIDGET_REGISTRY,
+    _SENSITIVITY_RANK,
     _validate_widget_spec as _validate_registry_widget_spec,
+    load_registry,
+    validate_widget_spec_any,
 )
 from integrations.openclaw.skills.agora.trading_room_workspace import (
+    DEFAULT_STRATEGY_LENS,
+    STRATEGY_LENS_CONFIGS,
     WINNER_BRANCH_VIEW_IDS as _GENERATOR_WINNER_BRANCH_VIEW_IDS,
+    InstalledWorkspaceTemplateInput,
     WorkspaceGenerationInput,
     WorkspaceGenerationResult,
+    build_chart_spec_v1,
+    build_placement,
+    build_views_from_lens,
     generate_trading_room_workspace_proposal,
+    get_strategy_lens,
+    list_strategy_lenses,
 )
 from ..store import TradingRoomStore, make_trading_room_store
 
@@ -358,6 +368,28 @@ class GovernedIntentHandoffRequest(BaseModel):
 
 _WORKSPACE_CAPABILITY = "agora.trading.v1"
 
+DESK_WORKSPACE_ID_PREFIX = "trw_desk_"
+DESK_WORKSPACE_STRATEGY_ID = "__desk__"
+DESK_WORKSPACE_STRATEGY_VERSION = "desk-v1"
+DESK_WORKSPACE_DEFAULT_VIEW_ID = "desk_overview"
+DESK_WORKSPACE_DEFAULT_CREATED_AT = "2026-01-01T00:00:00Z"
+POSITION_ACTION_QUEUE_WIDGET_TYPE = "position_action_queue"
+DESK_POSITION_ACTION_QUEUE_WIDGET_ID = "desk_position_action_queue"
+OVERVIEW_POSITION_ACTION_QUEUE_WIDGET_ID = "overview_position_action_queue"
+
+_DEFAULT_PROPOSAL_REGISTRY_VERSION = DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS
+_PINNED_REGISTRY_CACHE: Dict[str, tuple[Dict[str, Any], str]] = {}
+
+
+def _load_pinned_widget_registry(
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
+) -> tuple[Dict[str, Any], str]:
+    """Load an exact pinned widget registry release (widget_registry.v2 by default)."""
+    if registry_version not in _PINNED_REGISTRY_CACHE:
+        _PINNED_REGISTRY_CACHE[registry_version] = load_registry(registry_version)
+    return _PINNED_REGISTRY_CACHE[registry_version]
+
+
 _WINNER_BRANCH_VIEW_IDS = _GENERATOR_WINNER_BRANCH_VIEW_IDS
 
 _VIEW_ALLOWED_FIELDS = frozenset({
@@ -454,6 +486,194 @@ def _normalize_views_legacy_data_availability(views: List[Dict[str, Any]]) -> Li
     return views
 
 
+def _desk_workspace_id(tenant_id: str, user_id: str) -> str:
+    """Deterministic desk workspace id scoped per (tenant_id, user_id)."""
+    seed = f"agora-desk-workspace:v1:{tenant_id}:{user_id}".encode("utf-8")
+    digest = hashlib.sha256(seed).hexdigest()[:16]
+    return f"{DESK_WORKSPACE_ID_PREFIX}{digest}"
+
+
+def _is_desk_workspace_id(workspace_id: str) -> bool:
+    return str(workspace_id or "").startswith(DESK_WORKSPACE_ID_PREFIX)
+
+
+def _next_widget_placement(
+    view: Dict[str, Any],
+    *,
+    width: int = 12,
+    height: int = 4,
+) -> Dict[str, int]:
+    """Place a newly added widget below existing widgets in the 12-column grid."""
+    bottom_y = 0
+    for widget in view.get("widgets") or []:
+        if not isinstance(widget, dict):
+            continue
+        placement = widget.get("placement")
+        if not isinstance(placement, dict):
+            continue
+        wy = placement.get("y")
+        wh = placement.get("height")
+        if isinstance(wy, int) and isinstance(wh, int) and wy >= 0 and wh >= 1:
+            bottom_y = max(bottom_y, wy + wh)
+    return _placement(0, bottom_y, width, height)
+
+
+def _unique_widget_id(views: List[Dict[str, Any]], preferred_id: str) -> str:
+    existing = {
+        str(widget.get("id") or "")
+        for view in views
+        if isinstance(view, dict)
+        for widget in (view.get("widgets") or [])
+        if isinstance(widget, dict)
+    }
+    if preferred_id not in existing:
+        return preferred_id
+    suffix = 2
+    while f"{preferred_id}_{suffix}" in existing:
+        suffix += 1
+    return f"{preferred_id}_{suffix}"
+
+
+def _build_position_action_queue_widget(
+    *,
+    wid: str,
+    placement: Dict[str, int],
+    data_source: str = "agora.positions.summary",
+    data_availability: str = "partial",
+    query_filters: Optional[Dict[str, Any]] = None,
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
+) -> Dict[str, Any]:
+    """Construct a registry-valid visible position_action_queue widget."""
+    widget = _widget(
+        wid=wid,
+        widget_type=POSITION_ACTION_QUEUE_WIDGET_TYPE,
+        title="部位動作隊列",
+        purpose="持倉待裁示與風險事件",
+        why_included="將持倉動作呈現為工作區內可移動與可隱藏的元件。",
+        data_source=data_source,
+        chart_kind="table",
+        placement=placement,
+        interactions=[
+            "open_position",
+            "send_to_shadow",
+            "create_journal_note",
+            "request_widget_revision",
+        ],
+        query_filters=query_filters or {},
+        registry_version=registry_version,
+    )
+    widget["dataAvailability"] = _normalize_data_availability_value(data_availability)
+    widget_key = f"agora.tradingRoom.widgets.{wid}"
+    widget["titleKey"] = f"{widget_key}.title"
+    widget["purposeKey"] = f"{widget_key}.purpose"
+    widget["whyIncludedKey"] = f"{widget_key}.whyIncluded"
+    widget["visible"] = True
+    return widget
+
+
+def _build_default_desk_workspace(
+    *,
+    tenant_id: str,
+    user_id: str,
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
+) -> Dict[str, Any]:
+    """Build the deterministic unpersisted desk workspace for a trader without a strategy."""
+    widget = _build_position_action_queue_widget(
+        wid=DESK_POSITION_ACTION_QUEUE_WIDGET_ID,
+        placement=_placement(0, 0, 12, 6),
+        data_source="agora.positions.summary",
+        data_availability="partial",
+        query_filters={},
+        registry_version=registry_version,
+    )
+    view = _normalize_view({
+        "id": DESK_WORKSPACE_DEFAULT_VIEW_ID,
+        "title": "交易桌面",
+        "purpose": "尚無策略時檢視持倉與部位動作隊列。",
+        "order": 1,
+        "layoutTemplate": "desk_default_grid",
+        "rationale": "Default trader desk view surfacing current holdings and position actions.",
+        "dataAvailability": "partial",
+        "warnings": ["Position data is scoped to the current trader and remains decision-support only."],
+        "widgets": [widget],
+    })
+    return {
+        "id": _desk_workspace_id(tenant_id, user_id),
+        "userId": user_id,
+        "strategyId": DESK_WORKSPACE_STRATEGY_ID,
+        "strategyVersion": DESK_WORKSPACE_STRATEGY_VERSION,
+        "dashboardVersion": 1,
+        "activeViewId": DESK_WORKSPACE_DEFAULT_VIEW_ID,
+        "views": [view],
+        "status": "active",
+        "generatedBy": "trading_servant",
+        "createdAt": DESK_WORKSPACE_DEFAULT_CREATED_AT,
+        "updatedAt": DESK_WORKSPACE_DEFAULT_CREATED_AT,
+    }
+
+
+def _workspace_has_position_action_queue(views: List[Dict[str, Any]]) -> bool:
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        for widget in view.get("widgets") or []:
+            if isinstance(widget, dict) and widget.get("widgetType") == POSITION_ACTION_QUEUE_WIDGET_TYPE:
+                return True
+    return False
+
+
+def _ensure_workspace_position_action_queue(workspace: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure a persisted workspace has a position_action_queue widget on read.
+
+    If any view already carries a position_action_queue widget (including one the
+    trader hid with visible=False), leave it untouched so hidden widgets stay hidden.
+    Otherwise append one visible position_action_queue widget to the first view in
+    the returned copy only (never persisted until the next explicit mutation).
+    """
+    views = workspace.get("views") or []
+    if not isinstance(views, list) or not views or not isinstance(views[0], dict):
+        return workspace
+    if _workspace_has_position_action_queue(views):
+        return workspace
+
+    first_view = views[0]
+    strategy_id = str(workspace.get("strategyId") or "").strip()
+    strategy_version = str(workspace.get("strategyVersion") or "").strip()
+    is_desk = strategy_id == DESK_WORKSPACE_STRATEGY_ID
+    preferred_wid = (
+        DESK_POSITION_ACTION_QUEUE_WIDGET_ID if is_desk else OVERVIEW_POSITION_ACTION_QUEUE_WIDGET_ID
+    )
+    wid = _unique_widget_id(views, preferred_wid)
+    query_filters: Dict[str, Any] = {}
+    if not is_desk:
+        if strategy_id:
+            query_filters["strategyId"] = strategy_id
+        if strategy_version:
+            query_filters["strategyVersion"] = strategy_version
+
+    widget = _build_position_action_queue_widget(
+        wid=wid,
+        placement=_next_widget_placement(first_view, width=12, height=4),
+        data_source="agora.positions.summary",
+        data_availability="partial",
+        query_filters=query_filters,
+    )
+    widgets = first_view.get("widgets")
+    if not isinstance(widgets, list):
+        widgets = []
+        first_view["widgets"] = widgets
+    widgets.append(widget)
+    first_view["widgetCount"] = len(widgets)
+    return workspace
+
+
+def _normalize_workspace_for_read(workspace: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply read-only workspace normalizations (legacy dataAvailability + holdings widget)."""
+    _normalize_views_legacy_data_availability(workspace.get("views") or [])
+    _ensure_workspace_position_action_queue(workspace)
+    return workspace
+
+
 def _normalize_revision_proposal_legacy_data_availability(proposal: Dict[str, Any]) -> Dict[str, Any]:
     if "dataAvailability" in proposal:
         proposal["dataAvailability"] = _normalize_data_availability_value(proposal["dataAvailability"])
@@ -491,69 +711,11 @@ def _version_etag(version: Dict[str, Any]) -> str:
 
 
 def _chart_spec(kind: str, *, click_kind: str = "request_widget_revision") -> Dict[str, Any]:
-    encodings_by_kind: Dict[str, Dict[str, Dict[str, str]]] = {
-        "bar": {
-            "x": {"field": "label", "type": "nominal"},
-            "y": {"field": "value", "type": "quantitative"},
-        },
-        "gauge": {
-            "label": {"field": "metric", "type": "nominal"},
-            "value": {"field": "value", "type": "quantitative"},
-        },
-        "heatmap": {
-            "row": {"field": "branch_cluster", "type": "nominal"},
-            "column": {"field": "trade_date", "type": "temporal"},
-            "value": {"field": "net_flow", "type": "quantitative"},
-        },
-        "line": {
-            "x": {"field": "trade_date", "type": "temporal"},
-            "y": {"field": "value", "type": "quantitative"},
-        },
-        "network": {
-            "source": {"field": "source", "type": "nominal"},
-            "target": {"field": "target", "type": "nominal"},
-            "value": {"field": "weight", "type": "quantitative"},
-        },
-        "sankey": {
-            "source": {"field": "source", "type": "nominal"},
-            "target": {"field": "target", "type": "nominal"},
-            "value": {"field": "flow", "type": "quantitative"},
-        },
-        "scatter": {
-            "x": {"field": "probability", "type": "quantitative"},
-            "y": {"field": "expected_value", "type": "quantitative"},
-            "size": {"field": "liquidity", "type": "quantitative"},
-            "color": {"field": "confidence", "type": "quantitative"},
-        },
-        "table": {},
-        "timeline": {
-            "time": {"field": "event_time", "type": "temporal"},
-            "label": {"field": "event_label", "type": "nominal"},
-        },
-    }
-    return {
-        "spec_version": "1.0",
-        "kind": kind,
-        "encodings": encodings_by_kind.get(kind, {}),
-        "transforms": [],
-        "tooltip_fields": [],
-        "thresholds": [],
-        "click_action": {"kind": click_kind},
-        "options": {},
-    }
+    return build_chart_spec_v1(kind, click_kind=click_kind)
 
 
 def _placement(x: int, y: int, width: int, height: int) -> Dict[str, int]:
-    return {
-        "x": x,
-        "y": y,
-        "width": width,
-        "height": height,
-        "minWidth": min(width, 3),
-        "minHeight": min(height, 2),
-        "maxWidth": 12,
-        "maxHeight": 8,
-    }
+    return build_placement(x, y, width, height)
 
 
 def _widget(
@@ -568,8 +730,10 @@ def _widget(
     placement: Dict[str, int],
     interactions: List[str],
     query_filters: Optional[Dict[str, Any]] = None,
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
 ) -> Dict[str, Any]:
-    entry = _WIDGET_REGISTRY.get(widget_type) or {}
+    registry_entries, _checksum = _load_pinned_widget_registry(registry_version)
+    entry = registry_entries.get(widget_type) or {}
     sensitivity = str(entry.get("sensitivity") or "user_private")
     return {
         "id": wid,
@@ -743,7 +907,9 @@ def _list_ready_strategy_projections(
     return projections
 
 
-def _to_registry_widget_spec(widget: Dict[str, Any], *, created_at: str) -> Dict[str, Any]:
+def _to_registry_widget_spec(
+    widget: Dict[str, Any], *, created_at: str, registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION
+) -> Dict[str, Any]:
     return {
         "spec_version": "2.0",
         "widget_id": widget.get("id"),
@@ -757,7 +923,7 @@ def _to_registry_widget_spec(widget: Dict[str, Any], *, created_at: str) -> Dict
         "interactions": widget.get("interactions") or [],
         "sensitivity": widget.get("sensitivity"),
         "can_export": False,
-        "registry_version": _REGISTRY_VERSION,
+        "registry_version": registry_version,
         "layout_constraints": {
             "min_w": (widget.get("minSize") or {}).get("width"),
             "min_h": (widget.get("minSize") or {}).get("height"),
@@ -809,6 +975,7 @@ def _validate_widget(
     now: str,
     path: str = "widget",
     require_data_availability: bool = False,
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
 ) -> List[str]:
     if not isinstance(widget, dict):
         return [f"{path} must be an object"]
@@ -851,7 +1018,34 @@ def _validate_widget(
         if kind in _FORBIDDEN_INTERACTIONS:
             errors.append(f"{path}.interactions contains forbidden interaction {kind!r}")
 
-    registry_result = _validate_registry_widget_spec(_to_registry_widget_spec(widget, created_at=now))
+    try:
+        pinned_entries, _checksum = _load_pinned_widget_registry(registry_version)
+    except KeyError:
+        errors.append(f"{path}: unsupported registry_version {registry_version!r}")
+        return errors
+
+    widget_type = str(widget.get("widgetType") or "")
+    entry = pinned_entries.get(widget_type)
+    if entry is None:
+        errors.append(f"{path}: Widget type '{widget_type}' not found in {registry_version}")
+    else:
+        release_state = str((entry.get("release") or {}).get("state") or "").strip().lower()
+        if release_state == "revoked":
+            errors.append(f"{path}: Widget type '{widget_type}' is revoked in {registry_version}")
+        elif entry.get("status") != "active" or (release_state and release_state != "active"):
+            errors.append(f"{path}: Widget type '{widget_type}' is not active in {registry_version}")
+        entry_sensitivity = str(entry.get("sensitivity") or "")
+        widget_sensitivity = str(widget.get("sensitivity") or "")
+        if entry_sensitivity and (
+            _SENSITIVITY_RANK.get(widget_sensitivity, -1) < _SENSITIVITY_RANK.get(entry_sensitivity, 0)
+        ):
+            errors.append(
+                f"{path}: Widget sensitivity '{widget_sensitivity}' is lower than registry minimum '{entry_sensitivity}'"
+            )
+
+    registry_result = validate_widget_spec_any(
+        _to_registry_widget_spec(widget, created_at=now, registry_version=registry_version)
+    )
     if not registry_result["valid"]:
         errors.extend(f"{path}: {item['message']}" for item in registry_result["errors"])
     return errors
@@ -1064,16 +1258,17 @@ def _workspace_data_freshness(
             "rowCount": verified_count,
             "reason": "workspace generation evidence refs verified against the scoped ready readiness assessment",
         }
+    registry_entries, _checksum = _load_pinned_widget_registry()
+    locally_verified_sources = {
+        "agora.trading.events",
+        "agora.strategy.summary",
+        "agora.research.evidence_refs",
+    }
     all_known_sources = {
-        "agora.candidate.members",
-        "winner_branch.score_breakdown",
-        "winner_branch.branch_flow_daily",
-        "winner_branch.branch_profitability",
-        "winner_branch.identity_probability",
-        "winner_branch.related_branch_flow",
-        "winner_branch.event_lead",
-        "agora.positions.summary",
-        "agora.shadow.outcomes",
+        source
+        for entry in registry_entries.values()
+        for source in (entry.get("allowed_data_sources") or ())
+        if source and source not in locally_verified_sources
     }
     for source in all_known_sources:
         # The BFF has no local query path for any of these sources today --
@@ -1112,395 +1307,27 @@ def _extract_strategy_version(body: Dict[str, Any]) -> str:
     ).strip()
 
 
-def _build_winner_branch_views(strategy_id: str, strategy_version: str) -> List[Dict[str, Any]]:
-    base_filters = {"strategyId": strategy_id, "strategyVersion": strategy_version}
-    views = [
-        {
-            "id": "strategy_overview",
-            "title": "Strategy overview",
-            "purpose": "Understand today's strategy state within ten seconds.",
-            "order": 1,
-            "layoutTemplate": "winner_branch_overview_grid",
-            "thumbnailRef": "winner_branch/overview",
-            "rationale": "Summarize candidates, strategy health, decision queues, events, and capital-migration alerts.",
-            "warnings": ["Some branch relationships and migration data use inferred confidence."],
-            "widgets": [
-                _widget(
-                    wid="overview_candidate_funnel",
-                    widget_type="candidate_funnel",
-                    title="Candidate Funnel",
-                    purpose="Track new, pending, monitored, Shadow, positioned, and removed candidates.",
-                    why_included="V11 View A requires a candidate funnel for day-level status.",
-                    data_source="agora.candidate.members",
-                    chart_kind="sankey",
-                    placement=_placement(0, 0, 4, 3),
-                    interactions=["filter_workspace", "open_candidate", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="overview_strategy_health",
-                    widget_type="confidence_decomposition",
-                    title="Strategy Health",
-                    purpose="Show OOS stability, regime, data status, and today's risk.",
-                    why_included="V11 requires a strategy health widget in the overview.",
-                    data_source="winner_branch.score_breakdown",
-                    chart_kind="gauge",
-                    placement=_placement(4, 0, 4, 3),
-                    interactions=["open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="overview_candidate_ranking",
-                    widget_type="candidate_ranking_table",
-                    title="Top Candidate Ranking",
-                    purpose="Rank candidates by Winner Branch Score, confidence, EV, and liquidity.",
-                    why_included="V11 View A requires top candidate and EV context.",
-                    data_source="agora.candidate.members",
-                    chart_kind="table",
-                    placement=_placement(0, 3, 6, 4),
-                    interactions=["open_candidate", "add_to_monitoring", "send_to_shadow", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="overview_decision_queue",
-                    widget_type="signal_decision_queue",
-                    title="Decision Queue",
-                    purpose="List entry, add, reduce, exit, and insufficient-data decisions.",
-                    why_included="V11 View A requires the pending decision queue.",
-                    data_source="agora.trading.events",
-                    chart_kind="table",
-                    placement=_placement(6, 3, 6, 4),
-                    interactions=["open_strategy", "open_position", "send_to_shadow", "request_more_research", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-            ],
-        },
-        {
-            "id": "candidates_entry",
-            "title": "Candidates and entry",
-            "purpose": "Handle unpositioned candidates, approaching signals, and pending decisions.",
-            "order": 2,
-            "layoutTemplate": "winner_branch_candidate_entry_grid",
-            "thumbnailRef": "winner_branch/candidates-entry",
-            "rationale": "Place candidate ranking, entry readiness, probability/EV, and signal timelines on one page.",
-            "warnings": [],
-            "widgets": [
-                _widget(
-                    wid="entry_candidate_table",
-                    widget_type="candidate_ranking_table",
-                    title="Candidate Ranking Table",
-                    purpose="Show candidate rank, score, confidence, after-cost EV, and entry readiness.",
-                    why_included="V11 View B requires the primary candidate table.",
-                    data_source="agora.candidate.members",
-                    chart_kind="table",
-                    placement=_placement(0, 0, 7, 4),
-                    interactions=["open_candidate", "add_to_monitoring", "park_candidate", "request_more_research", "send_to_shadow", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="entry_probability_ev",
-                    widget_type="expected_value_distribution",
-                    title="Probability / EV Scatter",
-                    purpose="Compare 20-day upside probability, after-cost EV, liquidity, and confidence.",
-                    why_included="V11 View B requires a probability x EV view.",
-                    data_source="winner_branch.score_breakdown",
-                    chart_kind="scatter",
-                    placement=_placement(7, 0, 5, 4),
-                    interactions=["open_candidate", "send_to_shadow", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="entry_signal_timeline",
-                    widget_type="branch_flow_price_overlay",
-                    title="Candidate Signal Timeline",
-                    purpose="Present candidate signals, branch changes, price, and event changes.",
-                    why_included="V11 View B requires a candidate signal timeline.",
-                    data_source="winner_branch.branch_flow_daily",
-                    chart_kind="line",
-                    placement=_placement(0, 4, 12, 3),
-                    interactions=["open_candidate", "cross_highlight", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-            ],
-        },
-        {
-            "id": "winner_branch_intelligence",
-            "title": "Winner branch intelligence",
-            "purpose": "Understand which branches are trustworthy, why, and when they fail.",
-            "order": 3,
-            "layoutTemplate": "winner_branch_intelligence_grid",
-            "thumbnailRef": "winner_branch/intelligence",
-            "rationale": "Expand branch rankings, score decomposition, historical horizons, and calibration reliability.",
-            "warnings": [],
-            "widgets": [
-                _widget(
-                    wid="branch_leaderboard",
-                    widget_type="winner_branch_scoreboard",
-                    title="Winner Branch Leaderboard",
-                    purpose="Rank winner branches and show recent availability.",
-                    why_included="V11 View C requires a winner branch leaderboard.",
-                    data_source="winner_branch.branch_profitability",
-                    chart_kind="table",
-                    placement=_placement(0, 0, 6, 4),
-                    interactions=["open_candidate", "open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="branch_score_breakdown",
-                    widget_type="winner_branch_score_breakdown",
-                    title="Score Component Breakdown",
-                    purpose="Break down profitability, consistency, timing, event lead, relationship alignment, and penalties.",
-                    why_included="V11 View C requires the Score Breakdown widget.",
-                    data_source="winner_branch.score_breakdown",
-                    chart_kind="bar",
-                    placement=_placement(6, 0, 6, 4),
-                    interactions=["open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="branch_profitability_horizon",
-                    widget_type="branch_profitability_table",
-                    title="Historical Outcome by Horizon",
-                    purpose="Compare historical outcomes over 5, 20, 60, and 120 days.",
-                    why_included="V11 View C requires horizon comparison.",
-                    data_source="winner_branch.branch_profitability",
-                    chart_kind="table",
-                    placement=_placement(0, 4, 6, 3),
-                    interactions=["open_evidence", "filter_workspace", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="branch_stability",
-                    widget_type="confidence_decomposition",
-                    title="Branch Stability / Regime View",
-                    purpose="Observe branch stability and regime transitions.",
-                    why_included="V11 View C requires reliability and regime context.",
-                    data_source="winner_branch.score_breakdown",
-                    chart_kind="bar",
-                    placement=_placement(6, 4, 6, 3),
-                    interactions=["open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-            ],
-        },
-        {
-            "id": "related_party_flow_migration",
-            "title": "Branch relationships and capital migration",
-            "purpose": "Handle sparse single-branch observations, migration, related-branch selling, and identity probability.",
-            "order": 4,
-            "layoutTemplate": "winner_branch_flow_migration_grid",
-            "thumbnailRef": "winner_branch/flow-migration",
-            "rationale": "Review related-party probability, branch clusters, capital migration, and counter-evidence together.",
-            "warnings": ["Restricted relationship graph data is shown as evidence-strength context only."],
-            "widgets": [
-                _widget(
-                    wid="migration_relationship_graph",
-                    widget_type="insider_branch_probability_graph",
-                    title="Relationship Probability Graph",
-                    purpose="Show related-party and branch match probability with supporting and counter-evidence.",
-                    why_included="V11 View D requires relationship probability graph.",
-                    data_source="winner_branch.identity_probability",
-                    chart_kind="network",
-                    placement=_placement(0, 0, 6, 4),
-                    interactions=["open_evidence", "filter_workspace", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="migration_branch_network",
-                    widget_type="related_branch_network",
-                    title="Branch Cluster Network",
-                    purpose="Show same-broker, co-occurrence, same-symbol migration, and reverse flow.",
-                    why_included="V11 View D requires branch cluster network.",
-                    data_source="winner_branch.related_branch_flow",
-                    chart_kind="network",
-                    placement=_placement(6, 0, 6, 4),
-                    interactions=["open_evidence", "filter_workspace", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="migration_sankey",
-                    widget_type="branch_migration_sankey",
-                    title="Migration Alert Table",
-                    purpose="Track branch-cluster capital migration and distribution alerts.",
-                    why_included="V11 View D requires migration alerts.",
-                    data_source="winner_branch.related_branch_flow",
-                    chart_kind="sankey",
-                    placement=_placement(0, 4, 5, 3),
-                    interactions=["open_evidence", "filter_workspace", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="migration_unified_flow",
-                    widget_type="branch_flow_price_overlay",
-                    title="Unified Flow Timeline",
-                    purpose="Compare single-branch net flow, cluster-adjusted net flow, price, and volume.",
-                    why_included="V11 View D requires unified flow timeline.",
-                    data_source="winner_branch.branch_flow_daily",
-                    chart_kind="line",
-                    placement=_placement(5, 4, 7, 3),
-                    interactions=["open_candidate", "cross_highlight", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-            ],
-        },
-        {
-            "id": "event_lead",
-            "title": "Event lead",
-            "purpose": "Assess whether branch anomalies show pre-event information lead and credible evidence.",
-            "order": 5,
-            "layoutTemplate": "winner_branch_event_lead_grid",
-            "thumbnailRef": "winner_branch/event-lead",
-            "rationale": "Use information-lead proxies, statistical association, and evidence strength without alleging misconduct.",
-            "warnings": ["Event lead views state statistical association only."],
-            "widgets": [
-                _widget(
-                    wid="event_lead_distribution",
-                    widget_type="event_lead_distribution",
-                    title="Lead-Time Distribution",
-                    purpose="Show the lead-time distribution from anomalous trading to events.",
-                    why_included="V11 View E requires lead-time distribution.",
-                    data_source="winner_branch.event_lead",
-                    chart_kind="bar",
-                    placement=_placement(0, 0, 6, 4),
-                    interactions=["open_evidence", "filter_workspace", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="event_lead_timeline",
-                    widget_type="event_lead_timeline",
-                    title="Upcoming / Historical Event Timeline",
-                    purpose="Connect anomalous branch trading to events over the next three to six months.",
-                    why_included="V11 View E requires event timeline.",
-                    data_source="winner_branch.event_lead",
-                    chart_kind="timeline",
-                    placement=_placement(6, 0, 6, 4),
-                    interactions=["open_evidence", "filter_workspace", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="event_lead_confidence",
-                    widget_type="confidence_decomposition",
-                    title="Information Lead Confidence Summary",
-                    purpose="Indicate information-lead proxies and evidence strength.",
-                    why_included="V11 View E requires confidence summary.",
-                    data_source="winner_branch.score_breakdown",
-                    chart_kind="gauge",
-                    placement=_placement(0, 4, 12, 3),
-                    interactions=["open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-            ],
-        },
-        {
-            "id": "positions_exit",
-            "title": "Positions, adds, reductions, and exits",
-            "purpose": "Present current positions alongside upcoming exit and adjustment trades.",
-            "order": 6,
-            "layoutTemplate": "winner_branch_positions_exit_grid",
-            "thumbnailRef": "winner_branch/positions-exit",
-            "rationale": "Present positions, action queues, thesis health, exposure, and invalidation conditions together.",
-            "warnings": ["Position data is scoped to the current trader and remains decision-support only."],
-            "widgets": [
-                _widget(
-                    wid="positions_current_table",
-                    widget_type="position_action_queue",
-                    title="Current Positions Table",
-                    purpose="Show positions, cost, PnL, entry/current score, thesis health, and next action.",
-                    why_included="V11 View F requires current positions and next action context.",
-                    data_source="agora.positions.summary",
-                    chart_kind="table",
-                    placement=_placement(0, 0, 6, 4),
-                    interactions=["open_position", "send_to_shadow", "create_journal_note", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="positions_action_queue",
-                    widget_type="signal_decision_queue",
-                    title="Add / Reduce / Exit Queue",
-                    purpose="List recommended actions, triggers, adjustment size, deadlines, and confidence.",
-                    why_included="V11 View F requires add/reduce/exit queue.",
-                    data_source="agora.trading.events",
-                    chart_kind="table",
-                    placement=_placement(6, 0, 6, 4),
-                    interactions=["open_strategy", "open_position", "send_to_shadow", "request_more_research", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="positions_pyramid_plan",
-                    widget_type="position_pyramid_plan",
-                    title="Portfolio Exposure & Correlation",
-                    purpose="Present position exposure, cluster concentration, and correlation risk.",
-                    why_included="V11 View F requires portfolio exposure and risk context.",
-                    data_source="agora.strategy.summary",
-                    chart_kind="table",
-                    placement=_placement(0, 4, 6, 3),
-                    interactions=["open_strategy", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="positions_shadow_comparison",
-                    widget_type="shadow_scoreboard",
-                    title="Shadow Alternative Comparison",
-                    purpose="Compare the primary version with its Shadow alternative.",
-                    why_included="V11 View F requires Shadow alternative comparison.",
-                    data_source="agora.shadow.outcomes",
-                    chart_kind="bar",
-                    placement=_placement(6, 4, 6, 3),
-                    interactions=["open_shadow_record", "open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-            ],
-        },
-        {
-            "id": "evidence_monitoring",
-            "title": "Evidence and monitoring rules",
-            "purpose": "Explain the strategy rules behind the workspace and its alerts.",
-            "order": 7,
-            "layoutTemplate": "winner_branch_evidence_monitoring_grid",
-            "thumbnailRef": "winner_branch/evidence-monitoring",
-            "rationale": "Retain the strategy-version summary, monitoring rules, data freshness, evidence, and recent rule changes.",
-            "warnings": [],
-            "widgets": [
-                _widget(
-                    wid="evidence_trace",
-                    widget_type="evidence_trace",
-                    title="Evidence References",
-                    purpose="Show strategy rules, research evidence, and data cutoff.",
-                    why_included="V11 View G requires evidence references.",
-                    data_source="agora.research.evidence_refs",
-                    chart_kind="table",
-                    placement=_placement(0, 0, 7, 4),
-                    interactions=["open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="evidence_monitoring_rules",
-                    widget_type="confidence_decomposition",
-                    title="Active Monitoring Rules",
-                    purpose="Present active monitoring thresholds and data freshness.",
-                    why_included="V11 View G requires active monitoring rules and data freshness.",
-                    data_source="winner_branch.score_breakdown",
-                    chart_kind="bar",
-                    placement=_placement(7, 0, 5, 4),
-                    interactions=["open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-                _widget(
-                    wid="evidence_recent_rule_changes",
-                    widget_type="evidence_trace",
-                    title="Recent Rule Changes",
-                    purpose="Show recent rule changes and their reasons.",
-                    why_included="V11 View G requires dashboard change evidence context.",
-                    data_source="agora.research.evidence_refs",
-                    chart_kind="table",
-                    placement=_placement(0, 4, 12, 3),
-                    interactions=["open_evidence", "request_widget_revision"],
-                    query_filters=base_filters,
-                ),
-            ],
-        },
-    ]
+def _build_strategy_lens_views(
+    lens_id: str,
+    strategy_id: str,
+    strategy_version: str,
+    *,
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
+) -> List[Dict[str, Any]]:
+    registry_entries, _checksum = _load_pinned_widget_registry(registry_version)
+    lens = get_strategy_lens(lens_id)
+    views = build_views_from_lens(
+        lens,
+        strategy_id=strategy_id,
+        strategy_version=strategy_version,
+        widget_registry=registry_entries,
+    )
     return [_normalize_view(view) for view in views]
+
+
+def _build_winner_branch_views(strategy_id: str, strategy_version: str) -> List[Dict[str, Any]]:
+    """Backward-compatible wrapper delegating to the common strategy-lens factory."""
+    return _build_strategy_lens_views(DEFAULT_STRATEGY_LENS, strategy_id, strategy_version)
 
 
 def _generate_workspace_proposal(
@@ -1513,8 +1340,57 @@ def _generate_workspace_proposal(
     evidence_refs: List[str],
     data_freshness: Dict[str, Any],
     trading_room_ready: bool,
+    strategy_lens: Optional[str] = None,
+    installed_template: Optional[Any] = None,
+    allowed_data_sources: Optional[List[str]] = None,
+    recipient_bindings: Optional[Dict[str, Any]] = None,
+    registry_version: str = _DEFAULT_PROPOSAL_REGISTRY_VERSION,
+    registry_checksum: Optional[str] = None,
+    supported_renderers: Optional[List[str]] = None,
+    renderer_fallbacks: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> WorkspaceGenerationResult:
-    return generate_trading_room_workspace_proposal(
+    try:
+        registry_entries, canonical_checksum = _load_pinned_widget_registry(registry_version)
+    except KeyError:
+        msg = f"unsupported registry_version {registry_version!r}"
+        return WorkspaceGenerationResult(
+            status="blocked",
+            proposal=None,
+            blocking_reasons=[msg],
+            validation_errors=[msg],
+            evidence_refs=list(evidence_refs or ()),
+            data_freshness=dict(data_freshness or {}),
+            registry_version=registry_version,
+            registry_checksum=registry_checksum,
+            resolution_states=[{
+                "path": "registry",
+                "state": "incompatible_registry",
+                "reason": msg,
+            }],
+        )
+
+    if registry_checksum is not None and str(registry_checksum).strip() != canonical_checksum:
+        msg = (
+            f"registry_checksum mismatch for {registry_version}: "
+            f"expected pinned checksum {canonical_checksum}"
+        )
+        return WorkspaceGenerationResult(
+            status="blocked",
+            proposal=None,
+            blocking_reasons=[msg],
+            validation_errors=[msg],
+            evidence_refs=list(evidence_refs or ()),
+            data_freshness=dict(data_freshness or {}),
+            registry_version=registry_version,
+            registry_checksum=canonical_checksum,
+            resolution_states=[{
+                "path": "registry",
+                "state": "incompatible_registry",
+                "reason": msg,
+            }],
+        )
+
+    result = generate_trading_room_workspace_proposal(
         WorkspaceGenerationInput(
             strategy_id=strategy_id,
             strategy_version=strategy_version,
@@ -1524,15 +1400,161 @@ def _generate_workspace_proposal(
             evidence_refs=evidence_refs,
             data_freshness=data_freshness,
             trading_room_ready=trading_room_ready,
+            strategy_lens=strategy_lens,
+            installed_template=installed_template,
+            allowed_data_sources=allowed_data_sources,
+            recipient_bindings=recipient_bindings or {},
+            registry_version=registry_version,
+            registry_checksum=canonical_checksum,
         ),
-        view_factory=lambda data: _build_winner_branch_views(
-            data.strategy_id,
-            data.strategy_version,
+        view_factory=None,
+        widget_registry=registry_entries,
+        validate_widget=lambda widget: _validate_widget(
+            widget,
+            now=now,
+            registry_version=registry_version,
         ),
-        widget_registry=_WIDGET_REGISTRY,
-        validate_widget=lambda widget: _validate_widget(widget, now=now),
-        required_view_ids=_WINNER_BRANCH_VIEW_IDS,
+        registry_version=registry_version,
+        registry_checksum=canonical_checksum,
+        supported_renderers=supported_renderers,
+        renderer_fallbacks=renderer_fallbacks,
     )
+    if result.status == "completed" and isinstance(result.proposal, dict):
+        _ensure_proposal_first_view_position_action_queue(
+            result.proposal,
+            strategy_id=strategy_id,
+            strategy_version=strategy_version,
+            now=now,
+            data_freshness=data_freshness,
+            allowed_data_sources=allowed_data_sources,
+            registry_version=registry_version,
+        )
+    return result
+
+
+def _aggregate_data_availability(statuses: List[str]) -> str:
+    if not statuses:
+        return "missing"
+    unique = set(statuses)
+    if unique == {"full"}:
+        return "full"
+    if unique == {"missing"}:
+        return "missing"
+    return "partial"
+
+
+def _freshness_status_for_source(data_source: str, data_freshness: Dict[str, Any]) -> tuple[str, str, str]:
+    info = data_freshness.get(data_source)
+    if isinstance(info, dict):
+        if info.get("wired") is False:
+            return (
+                "missing",
+                "source_not_wired",
+                str(info.get("reason") or f"source {data_source} is not wired in current BFF deployment"),
+            )
+        if info.get("wired") is True:
+            row_count = info.get("rowCount")
+            if isinstance(row_count, int) and row_count > 0:
+                return (
+                    "full",
+                    "source_ready",
+                    str(info.get("reason") or f"source {data_source} has live rows"),
+                )
+            return (
+                "partial",
+                "source_empty",
+                str(info.get("reason") or f"source {data_source} is wired with zero rows"),
+            )
+    return (
+        "missing",
+        "source_unverified",
+        f"source {data_source} availability was not verified",
+    )
+
+
+def _ensure_proposal_first_view_position_action_queue(
+    proposal: Dict[str, Any],
+    *,
+    strategy_id: str,
+    strategy_version: str,
+    now: str,
+    data_freshness: Dict[str, Any],
+    allowed_data_sources: Optional[List[str]],
+    registry_version: str,
+) -> None:
+    """Ensure every completed strategy workspace proposal includes one visible
+    position_action_queue widget in its first view."""
+    views = proposal.get("views") or []
+    if not isinstance(views, list) or not views or not isinstance(views[0], dict):
+        return
+    first_view = views[0]
+    first_widgets = first_view.get("widgets") or []
+    if any(
+        isinstance(w, dict) and w.get("widgetType") == POSITION_ACTION_QUEUE_WIDGET_TYPE
+        for w in first_widgets
+    ):
+        return
+
+    chosen_source = "agora.positions.summary"
+    if allowed_data_sources is not None:
+        allowed_set = {str(s).strip() for s in allowed_data_sources if str(s).strip()}
+        if "agora.positions.summary" in allowed_set:
+            chosen_source = "agora.positions.summary"
+        elif "agora.trading.events" in allowed_set:
+            chosen_source = "agora.trading.events"
+        else:
+            return
+
+    da = proposal.get("dataAvailability") if isinstance(proposal.get("dataAvailability"), dict) else None
+    sources_list = da.get("sources") if isinstance(da, dict) and isinstance(da.get("sources"), list) else []
+    source_statuses = {
+        str(row.get("dataSource") or ""): str(row.get("status") or "missing")
+        for row in sources_list
+        if isinstance(row, dict)
+    }
+    if chosen_source in source_statuses:
+        widget_availability = source_statuses[chosen_source]
+    else:
+        widget_availability, reason_code, reason = _freshness_status_for_source(chosen_source, data_freshness)
+        if da is not None:
+            sources_list.append({
+                "dataSource": chosen_source,
+                "status": widget_availability,
+                "reasonCode": reason_code,
+                "reason": reason,
+            })
+            da["status"] = _aggregate_data_availability([
+                str(row.get("status") or "missing")
+                for row in sources_list
+                if isinstance(row, dict)
+            ])
+
+    wid = _unique_widget_id(views, OVERVIEW_POSITION_ACTION_QUEUE_WIDGET_ID)
+    widget = _build_position_action_queue_widget(
+        wid=wid,
+        placement=_next_widget_placement(first_view, width=12, height=4),
+        data_source=chosen_source,
+        data_availability=widget_availability,
+        query_filters={"strategyId": strategy_id, "strategyVersion": strategy_version},
+        registry_version=registry_version,
+    )
+    errors = _validate_widget(
+        widget,
+        now=now,
+        require_data_availability=True,
+        registry_version=registry_version,
+    )
+    if errors:
+        return
+    if not isinstance(first_view.get("widgets"), list):
+        first_view["widgets"] = []
+    first_view["widgets"].append(widget)
+    first_view["widgetCount"] = len(first_view["widgets"])
+    first_view["dataAvailability"] = _aggregate_data_availability([
+        str(w.get("dataAvailability") or "missing")
+        for w in first_view["widgets"]
+        if isinstance(w, dict)
+    ])
 
 
 # Alias WorkspaceCompiler per AGORA-TRADING-AUTH-20260813 acceptance criteria
@@ -1684,6 +1706,40 @@ def _apply_workspace_layout_ops(
 # Trading Room Route Context
 # ---------------------------------------------------------------------------
 
+class StoreWorkspacePreviewPort:
+    """Narrow Workspace preview/read port for LibraryService (no direct TradingRoomStore coupling)."""
+
+    def __init__(self, *, service: Any, store: Any) -> None:
+        self._service = service
+        self._store = store
+
+    def load_workspace_for_identity(self, workspace_id: str, identity: Any) -> Dict[str, Any]:
+        workspace, _scope = self._service.load_workspace_for_identity(workspace_id=workspace_id, identity=identity)
+        return workspace
+
+    def get_preview(self, preview_id: str) -> Optional[Dict[str, Any]]:
+        return self._store.get_library_preview(preview_id)
+
+    def put_preview(
+        self,
+        row: Dict[str, Any],
+        *,
+        now: str,
+        workspace: Optional[Dict[str, Any]] = None,
+        proposal_views: Optional[List[Dict[str, Any]]] = None,
+        registry_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._store.put_library_preview(
+            row, now=now, workspace=workspace, proposal_views=proposal_views, registry_version=registry_version
+        )
+
+    def update_preview_status(self, preview_id: str, status: str) -> None:
+        self._store.update_library_preview_status(preview_id, status)
+
+    def prune_previews(self, now: str, *, tenant_id: Optional[str] = None) -> tuple[int, List[str]]:
+        return self._store.prune_library_previews(now, tenant_id=tenant_id)
+
+
 @dataclass
 class TradingRoomRouteContext:
     extract_identity: Callable[..., Any]
@@ -1705,6 +1761,10 @@ class TradingRoomRouteContext:
         require_write_role: Optional[Callable[..., None]] = None,
         workshop_store: Optional[Any] = None,
         trading_room_store: Optional[Any] = None,
+        library_repository: Optional[Any] = None,
+        workspace_revision_port: Optional[Any] = None,
+        uow_factory: Optional[Callable[[], Any]] = None,
+        workspace_preview_port: Optional[Any] = None,
         **kwargs: Any,
     ):
         self.extract_identity = extract_identity
@@ -1727,6 +1787,37 @@ class TradingRoomRouteContext:
                 attribution_client_factory=kwargs.get("attribution_client_factory"),
                 imitation_candidate_reader=kwargs.get("imitation_candidate_reader"),
             )
+        from ..library_repository import MemoryLibraryRepository, PostgresLibraryRepository
+        from ..transaction import postgres_transaction
+        from ..workspace_revision_port import StoreWorkspaceRevisionPort
+
+        backing_store = self.service.store
+        if library_repository is not None:
+            self.library_repository = library_repository
+        elif getattr(backing_store, "schema", None) and getattr(backing_store, "_connect", None):
+            self.library_repository = PostgresLibraryRepository(
+                backing_store.schema, connect=backing_store._connect
+            )
+        else:
+            self.library_repository = MemoryLibraryRepository(backing_store)
+
+        self.workspace_revision_port = (
+            workspace_revision_port
+            if workspace_revision_port is not None
+            else StoreWorkspaceRevisionPort(backing_store)
+        )
+        if uow_factory is not None:
+            self.uow_factory = uow_factory
+        elif getattr(backing_store, "schema", None) and getattr(backing_store, "_connect", None):
+            self.uow_factory = lambda _c=backing_store._connect: postgres_transaction(_c)
+        else:
+            self.uow_factory = backing_store.transaction
+
+        self.workspace_preview_port = (
+            workspace_preview_port
+            if workspace_preview_port is not None
+            else StoreWorkspacePreviewPort(service=self.service, store=backing_store)
+        )
 
     def _check_write_auth(self, identity: Any) -> None:
         if self.require_write_role is not None:
@@ -1783,8 +1874,6 @@ class TradingRoomRouteContext:
         scope = _workspace_scope(identity)
         return f"{scope['tenant_id']}:{scope['user_id'] or 'unknown'}:{endpoint}"
 
-    def _check_idempotency(self, identity: Any, endpoint: str, key: str) -> None:
-        self.service.check_idempotency(identity, endpoint, key)
 
     def _validation_failed(self, errors: List[str], *, status_code: int = 422) -> None:
         self.service.validation_failed(errors, status_code=status_code)
@@ -1829,35 +1918,6 @@ class TradingRoomRouteContext:
 
     def _require_workspace_etag(self, if_match: Optional[str], workspace: Dict[str, Any]) -> str:
         return self.service.require_workspace_etag(if_match, workspace)
-
-    def _record_workspace_version(
-        self,
-        workspace: Dict[str, Any],
-        *,
-        scope: Dict[str, str],
-        change_summary: str,
-        generated_by: Optional[str] = None,
-        changed_by: Optional[str] = None,
-        reason: Optional[str] = None,
-        affected_views: Optional[List[str]] = None,
-        affected_widgets: Optional[List[str]] = None,
-        effect_evaluation: Optional[str] = None,
-        source_revision_proposal_id: Optional[str] = None,
-        rollback_of_version_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        return self.service.record_workspace_version(
-            workspace,
-            scope=scope,
-            change_summary=change_summary,
-            generated_by=generated_by,
-            changed_by=changed_by,
-            reason=reason,
-            affected_views=affected_views,
-            affected_widgets=affected_widgets,
-            effect_evaluation=effect_evaluation,
-            source_revision_proposal_id=source_revision_proposal_id,
-            rollback_of_version_id=rollback_of_version_id,
-        )
 
     def _persist_workspace_with_version(
         self,
@@ -1914,14 +1974,12 @@ class TradingRoomRouteContext:
     require_x_request_id = _require_x_request_id
     require_if_match = _require_if_match
     idempotency_scope = _idempotency_scope
-    check_idempotency = _check_idempotency
     validation_failed = _validation_failed
     raise_workspace_forbidden = _raise_workspace_forbidden
     load_proposal_for_identity = _load_proposal_for_identity
     load_workspace_for_identity = _load_workspace_for_identity
     load_revision_proposal_for_identity = _load_revision_proposal_for_identity
     require_workspace_etag = _require_workspace_etag
-    record_workspace_version = _record_workspace_version
     persist_workspace_with_version = _persist_workspace_with_version
     affected_widgets_from_operations = _affected_widgets_from_operations
     handoff_stage_rule = _handoff_stage_rule

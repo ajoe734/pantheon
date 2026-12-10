@@ -1,0 +1,157 @@
+"""P1-B tool-profile revision readback verification (PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208 AC3).
+
+Pure read-only verification over injected GET callables. It FAILS (never passes trivially) when:
+  * an approved, unrevoked Governance grant is missing from the persona's effective tools
+    (the daily ``ensure`` reset grants to baseline), or from the active profile lineage;
+  * the live Gateway agent profile (adapter readback) lacks the active revision or the granted tools;
+  * a revoked grant is still effective in either the owner snapshot or the Gateway profile.
+A persona with no grant-bound revision at all is ``not_applicable`` (there is nothing to verify),
+which the probe runner reports as a skip, not a pass.
+"""
+from __future__ import annotations
+
+from typing import Any, Callable, Mapping
+from urllib.parse import quote
+
+Get = Callable[[str], dict[str, Any]]
+APPROVED_OUTCOMES = frozenset({"approved", "approved_with_conditions"})
+
+
+def _grant_bound(revisions: list[Any]) -> list[Mapping[str, Any]]:
+    return [r for r in revisions if isinstance(r, Mapping) and isinstance(r.get("grant_binding"), Mapping)
+            and str(r["grant_binding"].get("decision_id") or "").strip()]
+
+
+def verify_profile_revision_readback(
+    *,
+    persona_get: Get,
+    governance_get: Get,
+    tenant_id: str,
+    persona_id: str,
+    decision_id: str | None = None,
+    gateway_get: Get | None = None,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    report: dict[str, Any] = {
+        "probe": "persona-tool-profile-revision-readback", "passed": False, "tenant_id": tenant_id,
+        "persona_id": persona_id, "active_revision": None, "pending_revision": None,
+        "decision_id": decision_id, "request_id": None, "snapshot_id": None,
+        "gateway_checked": gateway_get is not None, "failures": failures,
+    }
+    if not tenant_id or not persona_id:
+        failures.append("tenant_and_persona_required")
+        return report
+    pid = quote(persona_id, safe="")
+    try:
+        profile_state = persona_get(f"/api/personas/{pid}/tool-profile")
+    except Exception as exc:
+        failures.append(f"persona_tool_profile_read_failed:{type(exc).__name__}")
+        return report
+    if profile_state.get("tenant_id") != tenant_id or profile_state.get("persona_id") != persona_id:
+        failures.append("tool_profile_scope_mismatch")
+    active_rev_id = str(profile_state.get("active_revision") or "").strip()
+    report["active_revision"] = active_rev_id or None
+    report["pending_revision"] = profile_state.get("pending_revision")
+    revisions = profile_state.get("revisions") if isinstance(profile_state.get("revisions"), list) else []
+    active_rev = next((r for r in revisions if isinstance(r, Mapping)
+                       and str(r.get("revision_id") or "") == active_rev_id), None)
+    if active_rev is None:
+        failures.append("active_revision_missing_from_lineage")
+        return report
+    if active_rev.get("state") != "effective":
+        failures.append("active_revision_not_effective")
+
+    # Nothing grant-bound anywhere in the lineage and none requested: nothing to verify.
+    if not decision_id and not _grant_bound(revisions):
+        report.update({"not_applicable": True, "reason": "no_grant_bound_revision"})
+        return report
+
+    try:
+        action_cap = persona_get(f"/api/personas/{pid}/action-capability?run_purpose=daily_cycle")
+    except Exception as exc:
+        failures.append(f"action_capability_read_failed:{type(exc).__name__}")
+        return report
+    report["snapshot_id"] = action_cap.get("snapshot_id")
+    if str(action_cap.get("active_profile_revision") or "") != active_rev_id:
+        failures.append("action_capability_revision_mismatch")
+    eff_tools = {str(t) for t in (action_cap.get("effective_tools") or [])}
+
+    target_rev: Mapping[str, Any] | None = active_rev
+    if decision_id:
+        target_rev = next((r for r in _grant_bound(revisions)
+                           if str(r["grant_binding"].get("decision_id") or "") == decision_id), None)
+        if target_rev is None:
+            failures.append("decision_revision_not_found")
+            return report
+    else:
+        target_rev = active_rev if _grant_bound([active_rev]) else _grant_bound(revisions)[-1]
+        decision_id = str(target_rev["grant_binding"].get("decision_id") or "").strip()
+        report["decision_id"] = decision_id
+    binding = target_rev["grant_binding"]
+    request_id = str(binding.get("request_id") or "").strip() or None
+    report["request_id"] = request_id
+    delta = target_rev.get("approved_delta") if isinstance(target_rev.get("approved_delta"), Mapping) else {}
+    added = {str(t) for t in (delta.get("added_tools") or [])}
+
+    try:
+        gov = governance_get(f"/api/governance/approvals/{quote(decision_id, safe='')}")
+    except Exception as exc:
+        failures.append(f"governance_readback_failed:{type(exc).__name__}")
+        return report
+    for key, want, label in (("decision_id", decision_id, "governance_decision_id_mismatch"),
+                             ("tenant_id", tenant_id, "governance_tenant_mismatch"),
+                             ("persona_id", persona_id, "governance_persona_mismatch"),
+                             ("target_type", "tool_capability_request", "governance_target_type_mismatch")):
+        if gov.get(key) != want:
+            failures.append(label)
+    if request_id and gov.get("target_id") != request_id:
+        failures.append("governance_target_id_mismatch")
+    if binding.get("content_digest") and gov.get("proposal_content_digest") != binding.get("content_digest"):
+        failures.append("governance_digest_mismatch")
+
+    revoked = gov.get("decision_state") == "revoked" or bool(gov.get("revoked_at"))
+    approved = (not revoked and gov.get("decision_state") == "decided"
+                and str(gov.get("decision") or "").lower() in APPROVED_OUTCOMES)
+    gateway_profile: Mapping[str, Any] | None = None
+    if gateway_get is not None:
+        try:
+            body = gateway_get(f"/api/openclaw-adapter/agents/persona/{pid}/tool-profile")
+            gateway_profile = body.get("profile") if isinstance(body.get("profile"), Mapping) else None
+        except Exception as exc:
+            failures.append(f"gateway_profile_read_failed:{type(exc).__name__}")
+        else:
+            if gateway_profile is None:
+                failures.append("gateway_profile_missing")
+    gw_allow: set[str] = set()
+    if gateway_profile is not None:
+        tools = gateway_profile.get("tools") if isinstance(gateway_profile.get("tools"), Mapping) else {}
+        gw_allow = {str(t) for t in (tools.get("allow") or [])}
+        if str(gateway_profile.get("profile_revision") or "") != active_rev_id:
+            failures.append("gateway_profile_revision_mismatch")
+
+    if revoked:
+        if added & eff_tools:
+            failures.append("revoked_grant_still_in_effective_tools")
+        if gateway_profile is not None and added & gw_allow:
+            failures.append("revoked_grant_still_in_gateway_allow")
+    elif approved and target_rev.get("state") == "effective":
+        # The daily ensure must not have reset an approved grant back to baseline.
+        if added - eff_tools:
+            failures.append("approved_grant_missing_from_effective_tools")
+        if gateway_profile is not None and added - gw_allow:
+            failures.append("approved_grant_missing_from_gateway_allow")
+    elif target_rev.get("state") == "effective":
+        failures.append("effective_revision_without_approved_governance_decision")
+
+    if request_id:
+        try:
+            req = persona_get(f"/api/personas/{pid}/tool-capability-requests/{quote(request_id, safe='')}")
+            if req.get("governance_decision_id") != decision_id:
+                failures.append("request_decision_binding_mismatch")
+            if req.get("content_digest") != gov.get("proposal_content_digest"):
+                failures.append("request_governance_digest_mismatch")
+        except Exception as exc:
+            failures.append(f"request_readback_failed:{type(exc).__name__}")
+
+    report["passed"] = not failures
+    return report

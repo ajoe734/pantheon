@@ -1,0 +1,13 @@
+{
+  "task": "PROBE-PAPER-POOL-DRAWDOWN-LADDER-NAMES-UNRESOLVED-POLICY-20261206",
+  "root_cause_class": "RC2",
+  "status": {"merged": false, "deployed": false, "accepted": false,
+    "note": "Implemented and unit-tested on the task branch only. Accepted together with PAPER-POOL-DRAWDOWN-LADDER-20261205 when the hosted probe exits 0 after the persona pools are redrafted and the next post-close snapshot is written."},
+  "defect": "run() set the policy to None when the capital risk-policy resolution was not resolved, so judge() reported policy_has_no_drawdown_actions for a pool whose approval lapsed (Root 73: pool-persona-paper-9a93b9d7..., reason_code risk_policy_profile_mapping_unapproved, absence_source policy_approval_expired). The probe named the wrong cause.",
+  "fix": "acceptance/probes/paper-pool-drawdown-ladder: unresolved pools are not judged; reported under unresolved as policy_unresolved:<reason_code> (reason code only, sanitised; never reason text or payload) and count as neither passed nor failed. Exit 0 when >=1 resolved pool is judged and all pass; 1 when any resolved pool fails; 77 when no pool is resolved or owner reads are unavailable. Report keys status, pools, failed plus unresolved.",
+  "rationale": "An unresolved pool cannot open or increase risk (allow_new_or_increased_risk=false), so the ladder has nothing to limit. Any later approval must pass the paper gate that since #8501 (a998bea91) requires drawdown_actions. Resolution health belongs to probe:paper-risk-policy-binding and the owning risk-policy chain, not this probe.",
+  "unchanged": "trading_pool_summaries filter, judge rules, policy_failure/snapshot_failure and bounds are byte-identical; no new writer, job or persisted state (runtime budget: none).",
+  "tests": {"acceptance/test_paper_pool_drawdown_ladder.py + scripts/test_dev_acceptance_stage.py": "110 passed",
+    "changed existing test": "test_unresolved_policy_is_a_failed_pool... asserted the old behaviour (unresolved = failed); replaced by the unresolved-named tests, the empty/unreadable 77 assertions retained"},
+  "residual_outside_scope": "The Agora trader paper book approval lapses because the renewal pass skips trader paper book rows; register owner to classify."
+}

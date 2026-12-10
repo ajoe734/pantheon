@@ -38,7 +38,7 @@ class FakeDocker:
         if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
             service = artifacts.SERVICES[int(args[-1], 16) - 1]
             row = self.containers[service]
-            return json.dumps({"service": service, "oneoff": "False", "image_id": row["image_id"],
+            return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
                                "status": row["status"], "exit_code": 0, "health_test": ["CMD", "true"],
                                "health": row["health"]})
         if args[0] == "inspect" and args[2] == artifacts.STACK_ENV_FORMAT:
@@ -650,7 +650,7 @@ class StackDocker:
             if args[2] == "{{json .State.OOMKilled}}":
                 return json.dumps(service in self.oom)
             if args[2] == artifacts.STACK_FORMAT:
-                return json.dumps({"service": service, "oneoff": "False", "image_id": row["image_id"],
+                return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
                                    "status": row["status"], "exit_code": row["exit_code"],
                                    "health_test": row["health_test"], "health": row["health"]})
             if args[2] == artifacts.STACK_ENV_FORMAT:
@@ -1490,14 +1490,82 @@ def test_legacy_issuer_baseline_without_posture_is_rejected_not_migrated(stack_c
 
 # --- Source journal streaming qualification (DEV-SOURCE-JOURNAL-QUALIFY-STREAMING-R2) ---
 
+_HWM_WRAPPER = r"""
+import atexit, os, sys
+def _report():
+    peak = None
+    try:
+        with open("/proc/self/status") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    peak = int(line.split()[1])
+                    break
+    except OSError:
+        pass
+    if peak is None:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    with open(os.environ["HWM_OUT"], "w") as out:
+        out.write(str(peak))
+atexit.register(_report)
+mode = sys.argv[1]
+if mode == "probe":
+    code = os.environ["HWM_CODE"]
+    sys.argv = ["-c", "journal", sys.argv[2]]
+    exec(compile(code, "<source_probe>", "exec"), {"__name__": "__main__"})
+else:
+    exec(compile(sys.argv[2], "<child>", "exec"), {"__name__": "__main__"})
+"""
+
+
+def _spawn_measured(mode, arg, **kwargs):
+    """Run a child; return (returncode, stdout, peak_kib) for exactly that child.
+
+    wait4 / RUSAGE_* ru_maxrss are NOT usable: fork copies the parent's (~205 MiB pytest)
+    RSS high-water mark into the child before exec. Only /proc/self/status VmHWM read inside
+    the post-exec child reflects the child's own mm. It is written to a dedicated temp file
+    so the child's stdout/stderr stay untouched.
+    """
+    env = dict(kwargs.pop("env", None) or os.environ)
+    with tempfile.TemporaryDirectory() as tmp:
+        hwm_file = Path(tmp) / "hwm"
+        env["HWM_OUT"] = str(hwm_file)
+        if mode == "probe":
+            env["HWM_CODE"] = artifacts.SOURCE_PROBE
+        done = subprocess.run([sys.executable, "-c", _HWM_WRAPPER, mode, arg],
+                              capture_output=True, text=True, env=env, timeout=900, **kwargs)
+        peak = int(hwm_file.read_text()) if hwm_file.exists() else 0
+    return done.returncode, done.stdout, peak
+
+
 def _run_probe(path):
-    import resource
     repo = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(repo)}
-    done = subprocess.run([sys.executable, "-c", artifacts.SOURCE_PROBE, "journal", str(path)],
-                          capture_output=True, text=True, env=env, cwd=repo, timeout=900)
-    peak_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return json.loads(done.stdout.strip().splitlines()[-1]), peak_kib
+    rc, stdout, peak_kib = _spawn_measured("probe", str(path), env=env, cwd=repo)
+    assert rc == 0, stdout
+    return json.loads(stdout.strip().splitlines()[-1]), peak_kib
+
+
+_TOUCH = "b = bytearray({n}*1024*1024); b[::4096] = b'x' * len(b[::4096])"
+
+
+def test_run_probe_peak_rss_measures_child_only_not_inherited_parent_rss():
+    # (a) a genuinely large child is measured as large, without any sleep.
+    rc, _, big = _spawn_measured("code", _TOUCH.format(n=300))
+    assert rc == 0 and big > 250 * 1024
+    # (b) a small child spawned from an intermediate >220 MiB parent is not polluted by it.
+    # Measure the small grandchild via the same wrapper, launched from the heavy parent.
+    inner = (_TOUCH.format(n=220) + "\nimport subprocess, sys, os\n"
+             "sys.exit(subprocess.run([sys.executable, '-c', " + repr(_HWM_WRAPPER) + ", 'code', 'pass'],"
+             " env=os.environ).returncode)")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "small"
+        env = {**os.environ, "HWM_OUT": str(out)}
+        done = subprocess.run([sys.executable, "-c", inner], env=env, capture_output=True,
+                              text=True, timeout=900)
+        assert done.returncode == 0, done.stderr
+        small = int(out.read_text())
+    assert 0 < small < 200 * 1024
 
 
 def _legacy_identity(raw: bytes):
@@ -1837,7 +1905,7 @@ class LeftoverDocker:
             return "".join(cid + "\n" for cid in self.containers)
         if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
             row = self.containers[args[-1]]
-            return json.dumps({"service": "worker", "oneoff": "False", "image_id": self.image,
+            return json.dumps({"service": "worker", "oneoff": "False", "container_number": "1", "image_id": self.image,
                                "status": row["status"], "exit_code": row.get("exit_code", 0),
                                "started_at": row["started_at"], "health_test": ["CMD", "true"],
                                "health": "healthy" if row["status"] == "running" else None})
@@ -2140,3 +2208,46 @@ def test_multiple_failed_ups_keep_all_diagnostics_and_wrong_image_is_hard(stack_
     assert len(failed_names) == 3
     assert artifacts.remote_failure_record(json.dumps(record).encode()) == record
     assert all(docker.tags['pantheon-' + s] == row['image_id'] for s, row in stack['services'].items())
+
+
+class LabelledDocker(LeftoverDocker):
+    """Containers of one service with explicit oneoff / container-number labels."""
+
+    def __init__(self, labels):
+        super().__init__({cid: {"status": "running", "started_at": STARTED} for cid in labels})
+        self.labels = labels
+
+    def call(self, *args, **kwargs):
+        if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
+            row = json.loads(super().call(*args, **kwargs))
+            oneoff, number = self.labels[args[-1]]
+            row.update(oneoff=oneoff, container_number=number, name="/" + args[-1] + "-activity",
+                       image="worker:img")
+            return json.dumps(row)
+        return super().call(*args, **kwargs)
+
+
+def test_docker_run_container_with_inherited_labels_is_ignored_and_listed(capsys):
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("", "")})
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+    assert stack["services"]["worker"]["state"] == "running" and docker.removed == []
+    out = capsys.readouterr().out
+    assert out.count(f"ignored container {NEW}-activity service worker image worker:img") == 1
+    assert "no container-number" not in out or "oneoff label is not False" in out
+
+
+def test_compose_run_one_off_is_ignored():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("True", "1")})
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+    assert stack["services"]["worker"]["state"] == "running"
+
+
+def test_oneoff_false_without_container_number_is_ignored():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("False", "")})
+    artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+
+
+def test_two_real_compose_containers_still_raise():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("False", "2")})
+    with pytest.raises(artifacts.StackError, match="worker: expected exactly one"):
+        artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)

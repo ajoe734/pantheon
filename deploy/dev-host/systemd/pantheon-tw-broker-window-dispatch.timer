@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekday dedicated whole-market Taiwan broker collection dispatches (11:30Z and 13:30Z)
+Documentation=https://github.com/ajoe734/pantheon/blob/dev/deploy/dev-host/README.md
+
+[Timer]
+OnCalendar=Mon..Fri 11:30 UTC
+OnCalendar=Mon..Fri 13:30 UTC
+Persistent=false
+Unit=pantheon-tw-broker-window-dispatch.service
+
+[Install]
+WantedBy=timers.target

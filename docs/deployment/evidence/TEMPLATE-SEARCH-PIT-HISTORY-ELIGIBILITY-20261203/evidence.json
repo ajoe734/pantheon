@@ -1,0 +1,194 @@
+{
+  "task_id": "TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "register_class": "RC2",
+  "problem_register_row": "Demand search never starts (docs/operations/problem-register.md)",
+  "coordination_owners": {
+    "dataset_coordinator": "2dc972b7",
+    "search_coordinator": "5724fc3b"
+  },
+  "delivery_state": "source_ready_for_exact_head_review",
+  "source_anchor_commit": "33607d04d460c51711c685ac2e138f9c20381bc9",
+  "synced_dev_commit": "7952c422d7818552ca37c504b8ba9aad687100e6",
+  "integration": {
+    "settled_end_day_and_same_run_restart": {
+      "task_id": "TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203",
+      "pr": 8334,
+      "merge_commit": "918c0ac2f23aea1580ec7c4cac795bbd1e030c70",
+      "preserved": true
+    },
+    "split_adjusted_governed_prices": {
+      "task_id": "GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202",
+      "pr": 8337,
+      "merge_commit": "5b4fbd2dfb2ef9b5cfbe0f830536e61d2a793328",
+      "preserved": true
+    },
+    "synced_dev_head": {
+      "pr": 8341,
+      "merge_commit": "7952c422d7818552ca37c504b8ba9aad687100e6"
+    }
+  },
+  "original_snapshot_and_ledger": {
+    "demand_id": "rd-975bb89106f1c696a680",
+    "tenant_id": "tenant-dev",
+    "persona_id": "persona-ee7112a829d38b9135ac",
+    "source_window": {
+      "first": "2024-11-11",
+      "last": "2026-12-02",
+      "sessions": 501
+    },
+    "source_digest": "06755c19283c1be82e45b1c0897f8ca3cc0ebaca39c5ebe130308697ba376a69",
+    "original_default_snapshot": {
+      "dataset_id": "gmd-2026-12-02-d016f2ef0f88eafdd40a7a70119ca5c902a1d2c3",
+      "records": 29264,
+      "input_sha256": "5124b3ae82543c3100ef5d6af6d3bbcf6cc74110e62d88eb92a322b4498d294d",
+      "receipt_path": "/tmp/pantheon-real-evaluation.rnWD7Cfp/real-evaluation-receipt.json",
+      "receipt_sha256": "b9f0c465db7923425879fd87924f70e9b48b297c1b72008c4a18ec23055311c9",
+      "template_id": "qlib_alpha158:KMID",
+      "observed_gate_outcome": "insufficient_history",
+      "short_high_liquidity_securities": [
+        {
+          "symbol": "00406A",
+          "bars": 117,
+          "calendar_days": 174,
+          "start_date": "2026-06-11",
+          "end_date": "2026-12-02"
+        },
+        {
+          "symbol": "7769",
+          "bars": 245,
+          "calendar_days": 370,
+          "start_date": "2025-11-27",
+          "end_date": "2026-12-02"
+        },
+        {
+          "symbol": "00981A",
+          "bars": 372,
+          "calendar_days": 554,
+          "start_date": "2025-05-27",
+          "end_date": "2026-12-02"
+        }
+      ]
+    },
+    "history_qualified_diagnostic_snapshot": {
+      "dataset_id": "gmd-2026-12-02-0e03cd24e015ac483bed810925846df4ffe08a49",
+      "records": 30027,
+      "selected_symbols": 60,
+      "input_sha256": "1098b6bef6dfae611a6ba619f2f3579b9a433eb5e2efc90709263fc5fd421499",
+      "receipt_path": "/tmp/pantheon-eval-history-qualified.eRgyG5Ij/real-evaluation-receipt.json",
+      "receipt_sha256": "6444613134c46bcebe806ecb60d907be5f7cbd017298e5c501204be63c2bea86",
+      "promoted_next_eligible_symbols": [
+        "00632R.TWSE",
+        "2881.TWSE",
+        "2301.TWSE"
+      ],
+      "window_slicing_diagnostic_path": "/tmp/pantheon-eval-history-qualified.eRgyG5Ij/window-slicing-receipt.json",
+      "window_slicing_diagnostic_sha256": "2d0eec2f1ef381b888cb3a114605a734aec3c79dd5b4e4df893823c044b200eb"
+    },
+    "problem_register_ledger": {
+      "path": "docs/operations/problem-register.md",
+      "row": "Demand search never starts (RC2)",
+      "recorded": true
+    }
+  },
+  "change": {
+    "governed_market_dataset": "Added optional MarketPolicy.min_history_calendar_days (default 0; omitted from MarketPolicy.as_dict() when <= 0 so historical default 7-key policy dicts and raw gmd- snapshot ids verify identically). build_market_boundary applies both min_history_days and min_history_calendar_days (span_days = (last - first).days if days >= 2 else 0, matching vectorbt_adapter._measure_pit_history) during the existing _list_stats scan before liquidity reads and the unchanged select_market_symbols liquidity sort, recording too_short_history exclusions. Added _verify_pit_history and opt-in dataset_for(..., verify_pit_history=False): when enabled, after the normal available_time filter and before price adjustment, it verifies every selected symbol's harvested PIT bars against boundary.policy (bar count and calendar span) without reading any further symbols and raises GovernedMarketDatasetError('insufficient_pit_history', ...) if any selected symbol falls short.",
+    "template_search_loader": "Added _template_search_market_policy() in services/research/main.py using GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS (480) and GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS (730). _load_template_search_governed_dataset passes policy=_template_search_market_policy() to build_market_boundary(end_date=end_day, now=resolved_as_of, policy=policy) and verify_pit_history=True to dataset_for(boundary, strategy_id=..., verify_pit_history=True), preserving #8334 settled end-day/same-run created_at restart replay, #8337 split-adjusted prices, and the 60-symbol full-bar read cap. Insufficient PIT history raises ValueError('insufficient_pit_history: ...') which TemplateDemandSearch records as template_search_unavailable before spending any trial.",
+    "problem_register": "Recorded the 2026-12-03 real history mismatch instance (00406A, 7769, 00981A in gmd-2026-12-02-d016f2ef0f88eafdd40a7a70119ca5c902a1d2c3 vs 60-symbol qualified gmd-2026-12-02-0e03cd24e015ac483bed810925846df4ffe08a49) and TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203 ownership in the existing RC2 'Demand search never starts' row of docs/operations/problem-register.md.",
+    "unchanged": "Default MarketPolicy() (min_history_days=60, min_history_calendar_days=0), default dataset_for(..., verify_pit_history=False), all other governed_market_dataset callers (distillation_controller, persona_strategy_pool, alpha_templates/schedule, pool_dataset_authority, card_production_wiring, member_virtual_book, probe_selection), historical raw gmd- snapshot verification, select_market_symbols ordering, 60-symbol full-bar read cap ([20, 20, 20]), _RETRAIN_DATASET_LOADER test override, services/research/template_demand_search.py, and services/research/vectorbt/adapter/vectorbt_adapter.py.",
+    "runtime_budget": "No new recurring writer, file, table, queue, cache, router, job, or dataset path; cadence unchanged. Full bar reads remain strictly at most 60 symbols ([20, 20, 20]) with zero replacement reads and zero added range scans."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m py_compile services/research/governed_market_dataset.py services/research/main.py services/research/tests/test_governed_market_dataset.py services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "result": "SYNTAX_OK (post-merge fcd3975be with origin/dev 7952c422d)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py",
+      "exit_code": 0,
+      "result": "26 passed in 20.41s (post-merge fcd3975be with origin/dev 7952c422d)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "result": "81 passed, 531 warnings in 229.33s (post-merge fcd3975be with origin/dev 7952c422d)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_alpha_template_evaluation.py",
+      "exit_code": 0,
+      "result": "28 passed, 13 warnings in 33.95s (post-merge fcd3975be)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_alpha_template_snapshot_loader.py",
+      "exit_code": 0,
+      "result": "16 passed in 13.09s (post-merge fcd3975be)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_pool_evolution_integration.py -k \"boundary or governed\"",
+      "exit_code": 0,
+      "result": "2 passed, 7 deselected, 79 warnings in 79.76s (post-merge fcd3975be)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py",
+      "exit_code": 0,
+      "result": "39 passed, 1 warning in 8.98s (post-merge fcd3975be)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_price_adjustment.py",
+      "exit_code": 0,
+      "result": "10 passed in 4.58s (post-merge fcd3975be)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_controller.py services/research/alpha_replication/test_card_production_wiring.py services/persona/test_pool_dataset_authority.py",
+      "exit_code": 0,
+      "result": "105 passed, 157 warnings in 83.83s (same implementation tree)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_persona_demand_routes_auth.py",
+      "exit_code": 0,
+      "result": "47 passed, 565 warnings in 11.60s (same implementation tree)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_retrain_executor_real_auth.py -k resume",
+      "exit_code": 0,
+      "result": "5 passed, 17 deselected, 15 warnings in 23.72s (same implementation tree)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_hypothesis_card_gate_candidate.py",
+      "exit_code": 0,
+      "result": "7 passed, 30 warnings in 60.82s (same implementation tree)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_persona_cycle_demand_integration.py",
+      "exit_code": 0,
+      "result": "6 passed, 315 warnings in 100.90s (same implementation tree)"
+    }
+  ],
+  "new_tests_cover": [
+    "test_min_history_calendar_days_filters_in_list_stats_and_preserves_default_snapshot_id: verifies default MarketPolicy() keeps the historical 7-key as_dict() and raw gmd- snapshot hash, while min_history_calendar_days excludes short-span and short-count symbols during _list_stats before any liquidity read_range.",
+    "test_dataset_for_verify_pit_history_refuses_late_available_time_without_extra_reads: verifies verify_pit_history=True fails closed with insufficient_pit_history for both bar-count and calendar-span shortfalls after available_time filtering with a single read pass and zero extra reads, while default verify_pit_history=False preserves other consumers.",
+    "test_template_search_keeps_default_symbol_read_cap_without_pit_rescan: verifies template search passes GateConfig 480-bar / 730-day policy and keeps full bar reads capped at [20, 20, 20] = 60 symbols.",
+    "test_template_search_excludes_three_short_high_liquidity_names_and_reads_at_most_60: mirrors hosted Dev 2024-11-11..2026-12-02 (00406A 117b/174d, 7769 245b/370d, 00981A 372b/554d), proves they are excluded on _list_stats before liquidity reads, the next three eligible names promote into the top 60 in unchanged liquidity order within 60 read symbols, and other consumers' default boundary + raw gmd- verification remain unchanged.",
+    "test_template_search_refuses_late_available_time_without_extra_reads_or_trial: proves late available_time reducing PIT bars below 480 or calendar span below 730 fails closed with insufficient_pit_history without reading any replacement symbol beyond 60 and without spending any family trial (templates_attempted=0, trials.json absent, run failed).",
+    "test_template_search_real_established_calendar_behavior_and_adjusted_prices: verifies established Taiwan calendar behavior (495b/751d halted symbol, exact 480b/730d boundary, 479b/751d refusal, dense >=480b/<730d refusal) plus recorded TWSE bars (0050.TW 678b/1032d, 2330.TW 683b/1032d) preserving #8334 settled end-day and #8337 split-adjusted prices."
+  ],
+  "residual_findings": [
+    {
+      "finding": "In the isolated history-qualified diagnostic at reviewed backend 537bf5c24a53688d11361fc4223356aaa4849c56 (/tmp/pantheon-eval-history-qualified.eRgyG5Ij/window-slicing-receipt.json, sha256 2d0eec2f1ef381b888cb3a114605a734aec3c79dd5b4e4df893823c044b200eb), 1303.TWSE has 501 real bars (2024-11-11..2026-12-02) while the minimum bar count across the 60 symbols is 494, so positional OOS slicing [345:494] ended 1303.TWSE on 2026-11-23 while the session union ran through 2026-12-02, causing 'screen decision for 1303.TWSE lacks an execution bar on 2026-11-24' inside backtest window slicing.",
+      "disposition": "Outside TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203 scope (vectorbt_adapter window slicing / screen replay). Route to RC2 demand-search / screen-backtest coordinator (5724fc3b) under the existing demand-search / non-traded-no-fill register class."
+    }
+  ],
+  "hosted_proof": {
+    "status": "pending_after_deployment_and_market_owner_backfill",
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "target_demand_id": "rd-975bb89106f1c696a680",
+    "target_tenant_id": "tenant-dev",
+    "target_persona_id": "persona-ee7112a829d38b9135ac",
+    "discovery_probe": "acceptance/probes/discovery-pipeline",
+    "to_verify_after_deployment_and_backfill": "After deployment of this change and market-owner backfill on hosted tenant-dev, run the existing Discovery probe (acceptance/probes/discovery-pipeline) and ordinary replay on the already open paper demand rd-975bb89106f1c696a680, recording the deployed release/SHAs, dataset_id (and 60-symbol boundary policy 480b/730d), and at least one fresh numeric backtest receipt with out-of-sample metrics or the actual typed failure."
+  }
+}

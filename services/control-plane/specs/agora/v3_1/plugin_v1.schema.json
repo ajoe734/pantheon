@@ -1,0 +1,355 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://pantheon/agora/plugin/v1",
+  "title": "AgoraPluginV1",
+  "description": "PluginArtifactManifestV1 and widget_runtime_status.v1 request/response.",
+  "definitions": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "rawsha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "PluginArtifactManifestV1": {
+      "type": "object",
+      "required": [
+        "manifest_version",
+        "plugin_id",
+        "plugin_version",
+        "host_api_version",
+        "source_digest",
+        "build_recipe_digest",
+        "entry",
+        "files"
+      ],
+      "properties": {
+        "manifest_version": {
+          "const": "1.0"
+        },
+        "plugin_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_.-]{0,63}$"
+        },
+        "plugin_version": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]+)?$"
+        },
+        "host_api_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "source_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "build_recipe_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "entry": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*$",
+          "maxLength": 256
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "kind",
+              "bytes",
+              "sha256"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "^(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*$",
+                "maxLength": 256
+              },
+              "kind": {
+                "enum": [
+                  "js",
+                  "css",
+                  "asset"
+                ]
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "sha256": {
+                "$ref": "#/definitions/rawsha"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PluginRuntimeStatusRequestV1": {
+      "type": "object",
+      "required": [
+        "request_version",
+        "context",
+        "widget_ids"
+      ],
+      "properties": {
+        "request_version": {
+          "const": "1.0"
+        },
+        "context": {
+          "type": "object",
+          "required": [
+            "kind",
+            "id",
+            "revision"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "workspace",
+                "workspace_proposal",
+                "widget_revision_proposal"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "revision": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "additionalProperties": false
+        },
+        "widget_ids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "known_status_revision": {
+          "$ref": "#/definitions/sha256"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PluginRuntimeStatusItemV1": {
+      "type": "object",
+      "required": [
+        "widget_id",
+        "plugin_id",
+        "plugin_version",
+        "artifact_digest",
+        "host_api_version",
+        "decision",
+        "reason_code"
+      ],
+      "properties": {
+        "widget_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "plugin_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "artifact_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/definitions/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "host_api_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "allow_deprecated",
+            "blocked_revoked",
+            "blocked_incompatible",
+            "unavailable"
+          ]
+        },
+        "reason_code": {
+          "enum": [
+            null,
+            "DEPRECATED_RELEASE",
+            "PLUGIN_RELEASE_REVOKED",
+            "LIBRARY_RELEASE_REVOKED",
+            "REGISTRY_MISMATCH",
+            "ARTIFACT_UNAVAILABLE",
+            "HOST_API_UNSUPPORTED",
+            "DEPENDENCY_UNAVAILABLE",
+            "STATUS_UNAVAILABLE"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "allow"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason_code": {
+                "const": null
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "reason_code": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "enum": [
+                  "allow",
+                  "allow_deprecated"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "plugin_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "plugin_version": {
+                "type": "string",
+                "minLength": 1
+              },
+              "artifact_digest": {
+                "type": "string"
+              },
+              "host_api_version": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "PluginRuntimeStatusResponseV1": {
+      "type": "object",
+      "required": [
+        "status_version",
+        "mode",
+        "context_revision",
+        "request_hash",
+        "status_revision",
+        "checked_at",
+        "valid_until"
+      ],
+      "properties": {
+        "status_version": {
+          "const": "1.0"
+        },
+        "mode": {
+          "enum": [
+            "full",
+            "unchanged"
+          ]
+        },
+        "context_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "request_hash": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status_revision": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "checked_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+        },
+        "valid_until": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/definitions/PluginRuntimeStatusItemV1"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "full"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "items"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "items"
+              ]
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    }
+  }
+}

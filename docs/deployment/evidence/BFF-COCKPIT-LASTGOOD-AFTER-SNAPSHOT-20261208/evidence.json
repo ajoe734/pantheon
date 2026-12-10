@@ -1,0 +1,14 @@
+{
+  "task_id": "BFF-COCKPIT-LASTGOOD-AFTER-SNAPSHOT-20261208",
+  "kind": "functional",
+  "hosted_verification": "not performed; recorded later by the chain owner after the release",
+  "change": "compose_management_cockpit_sections passes snapshot_at to _cockpit_last_good_section; a remembered value whose last_known_at (parsed UTC) is later than snapshot_at is returned unlabelled, not listed in last_good_sections or incomplete_sections. Older values keep the round 8 label.",
+  "tests": {
+    "new": "services/control-plane/bff/tests/test_cockpit_last_good_newer_than_snapshot.py (own late section, concurrent same-credential completion, background continuation, value before snapshot, at-snapshot boundary, default cockpit unchanged; each body passed to check() of acceptance/probes/cockpit-roster-under-concurrent-reads: no last_good_future_timestamp / last_good_unlisted)",
+    "results": "new file 6 passed; test_cockpit_section_last_good.py 15 passed; test_cockpit_late_section_completion.py 11 passed"
+  },
+  "changed_existing_assertions": "None weakened or deleted. test_cockpit_section_last_good.py and test_cockpit_late_section_completion.py gained a _next_second() wait before the cut read so the remembered value predates the next second-precision snapshot_at; without it a value remembered in the same second is now (correctly) newer than the snapshot and served as completed.",
+  "runtime_budget": "one timestamp comparison (two datetime parses) per served last-good section; no new store, writer, job or thread",
+  "unchanged": ["response deadline", "grace deadline", "frontend", "probe", "problem-register"],
+  "residual_findings": ["Same-credential overview reads are serialised on the hosted route, so a concurrent read's completion can land only at the end of the other's deadline; the concurrent case is tested by applying the completion from another thread to the real stored entries."]
+}

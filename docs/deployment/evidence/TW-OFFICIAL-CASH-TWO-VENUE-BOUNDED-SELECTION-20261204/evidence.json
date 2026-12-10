@@ -1,0 +1,282 @@
+{
+  "task_id": "TW-OFFICIAL-CASH-TWO-VENUE-BOUNDED-SELECTION-20261204",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "scope": "Ordinary provider-owned tw_price_daily bounded selection only; no live provider, deployment, trading or cloud/VM writes.",
+  "review_state": "owner implementation submitted for independent exact-head review; no approval claimed",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "publication": "task PR; exact PR/head/manifest frozen by governed handoff"
+  },
+  "root_cause_class": "RC2 same-day close / next-morning official reconciliation; existing register instance, not a new class",
+  "composes_with": [
+    "TW-REFRESH-LATEST-SESSION-ALL-ACTIVE-R2-20261102 / PR #6907",
+    "TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 / PR #7479"
+  ],
+  "anchor_commit": "2f3337a81",
+  "resumed_delivery": {
+    "reason": "DEC04_8448_RESUME_AFTER_AGORA_CI_FIX; retain existing source author, reviewer, PR and selection contract",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8448",
+    "previous_reviewed_head": "892af3ee116de7b1ce3cc90874edefe444583368",
+    "current_dev_base": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+    "merge_anchor": "974758d28c9ba8b4b614125fa97e97822c2a7715",
+    "upstream_fix": "PR #8444; existing Agora test fixture clock and owner attribution fix incorporated by conflict-free merge of current dev",
+    "previous_ci": "Branch CI Gate run 47359845677 shard 0 job 145149274850 failed two unchanged Agora fixture assertions, also reproduced on protected pre-fix dev; this is not a passing result",
+    "source_integrity": "Both source SHA-256 values below match the previously independently reviewed head. No selection implementation or source test changes during resume.",
+    "review_requirement": "New exact head and refreshed manifest must be frozen by governed handoff and independently reviewed by Antigravity2; prior approval is historical only.",
+    "formal_ci_requirement": "Native Branch CI Gate must pass on the new exact head before supervisor integration; local Agora success does not substitute for formal CI."
+  },
+  "reviewed_source_sha256": {
+    "services/source_ingestion/provider_adapters.py": "aa1478278caba8b40ab64c4d964a601b756ffb50254eca97f729767f18e93c53",
+    "services/source_ingestion/tests/test_taiwan_official_connectors.py": "3f4e036c47004eb56a476a8669566a8b38277f72ba5aa43bd912953bd782fa5c"
+  },
+  "selection_contract": [
+    "Normalize/filter through the existing adapter. Retain named daily preferences from existing request symbols/symbol (including existing job_parameters merge); prioritize them before the per-venue cap without converting preferences into additional history requests.",
+    "Reserve exact requested nonpriority daily records and one accepted finite positive-close daily record for each otherwise unrepresented requested venue. Missing desired eligible symbols fail explicitly; absent venues create no substitute rows or coverage claims.",
+    "Priority depth remains min(configured history depth, floor((shared effective cap - reserved daily rows) / priority count)), newest distinct finite closes in chronological order; preserve existing minimum-history errors. Reject insufficient combined capacity rather than silently losing a venue or requested row.",
+    "When over cap, retain priority history then reserved daily records then original residual filler; the existing wrapper still enforces fetch.max_records. Under-cap record ordering stays unchanged when no daily preferences were supplied. Single-venue #6907 fixture remains 33/33/33 plus one residual under cap 100.",
+    "Use existing SourceRecord instances and normalized venue/source identity. No new selector endpoint, scheduler, provider request or persistent writer. Explicit empty daily venue payloads do not trigger a fallback network fetch."
+  ],
+  "offline_control": {
+    "baseline_commit": "9a93a991e35404be1baeb18b7304736506ed10e5",
+    "method": "unmodified baseline vs candidate ordinary provider-owned adapter; supplied existing fixtures only; provider methods forbidden",
+    "cases": [
+      {
+        "venues": [
+          "TWSE",
+          "TPEx"
+        ],
+        "desired_symbols": [],
+        "baseline": {
+          "row_count": 100,
+          "venue_counts": {
+            "TWSE": 100
+          },
+          "priority_counts": {
+            "2330.TWSE": 33,
+            "2317.TWSE": 33,
+            "0050.TWSE": 33
+          },
+          "retained_desired": []
+        },
+        "candidate": {
+          "row_count": 100,
+          "venue_counts": {
+            "TWSE": 99,
+            "TPEx": 1
+          },
+          "priority_counts": {
+            "2330.TWSE": 33,
+            "2317.TWSE": 33,
+            "0050.TWSE": 33
+          },
+          "retained_desired": []
+        }
+      },
+      {
+        "venues": [
+          "TPEx",
+          "TWSE"
+        ],
+        "desired_symbols": [],
+        "baseline": {
+          "row_count": 100,
+          "venue_counts": {
+            "TWSE": 99,
+            "TPEx": 1
+          },
+          "priority_counts": {
+            "2330.TWSE": 33,
+            "2317.TWSE": 33,
+            "0050.TWSE": 33
+          },
+          "retained_desired": []
+        },
+        "candidate": {
+          "row_count": 100,
+          "venue_counts": {
+            "TWSE": 99,
+            "TPEx": 1
+          },
+          "priority_counts": {
+            "2330.TWSE": 33,
+            "2317.TWSE": 33,
+            "0050.TWSE": 33
+          },
+          "retained_desired": []
+        }
+      },
+      {
+        "venues": [
+          "TWSE",
+          "TPEx"
+        ],
+        "desired_symbols": [
+          "4563.TWO",
+          "6488.TPEX",
+          "8069.TWO"
+        ],
+        "baseline": {
+          "row_count": 100,
+          "venue_counts": {
+            "TWSE": 100
+          },
+          "priority_counts": {
+            "2330.TWSE": 33,
+            "2317.TWSE": 33,
+            "0050.TWSE": 33
+          },
+          "retained_desired": []
+        },
+        "candidate": {
+          "row_count": 100,
+          "venue_counts": {
+            "TWSE": 97,
+            "TPEx": 3
+          },
+          "priority_counts": {
+            "2330.TWSE": 32,
+            "2317.TWSE": 32,
+            "0050.TWSE": 32
+          },
+          "retained_desired": [
+            "4563.TPEX",
+            "6488.TPEX",
+            "8069.TPEX"
+          ]
+        }
+      },
+      {
+        "venues": [
+          "TPEx",
+          "TWSE"
+        ],
+        "desired_symbols": [
+          "4563.TWO",
+          "6488.TPEX",
+          "8069.TWO"
+        ],
+        "baseline": {
+          "row_count": 100,
+          "venue_counts": {
+            "TWSE": 99,
+            "TPEx": 1
+          },
+          "priority_counts": {
+            "2330.TWSE": 33,
+            "2317.TWSE": 33,
+            "0050.TWSE": 33
+          },
+          "retained_desired": []
+        },
+        "candidate": {
+          "row_count": 100,
+          "venue_counts": {
+            "TWSE": 96,
+            "TPEx": 4
+          },
+          "priority_counts": {
+            "2330.TWSE": 32,
+            "2317.TWSE": 32,
+            "0050.TWSE": 32
+          },
+          "retained_desired": [
+            "4563.TPEX",
+            "6488.TPEX",
+            "8069.TPEX"
+          ]
+        }
+      }
+    ]
+  },
+  "reconciliation_fixture": {
+    "owners": [
+      "CollectorBundleAdapter via existing test_tw_close_reconcile._collector_records / test_collector_bundle_connector._market_files",
+      "execute_provider_owned_adapter ordinary TaiwanOfficialMarketDatasetAdapter path",
+      "LatestMarketSnapshotStore.append_normalized_records and disk reload / close_reconciliation readback"
+    ],
+    "input": "Existing #6907 stress fixture: 3 TWSE priorities, 45 supplied historical dates, depth 40, cap 100; TPEx OpenAPI-shaped rows stamped to the same 2026-06-23 session. Exact TPEx targets are behind more than 100 unrelated rows.",
+    "exact_targets": [
+      "2330.TWSE",
+      "2317.TWSE",
+      "0050.TWSE",
+      "4563.TPEX",
+      "6488.TPEX",
+      "8069.TPEX"
+    ],
+    "observed": "Collector provisional 999 first, official next morning; all six exact targets retain one mismatch with kept=official and collector source/digest, official closes 11.23 TWSE / 118.5 TPEx. Missing TPEx leaves provisional lineage and zero comparisons; explicitly requested absent/filtered symbol raises SourceEvidenceError.",
+    "limitations": "Deterministic hosted-shaped offline fixtures, not fresh exchange data or a hosted acceptance result. Does not assert TPEx calendar evidence or change venue provenance."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter provisioned from supervisor-provided dependency Python; imports verified from foreign cwd without PYTHONPATH."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_tw_close_reconcile.py services/source_ingestion/tests/test_tw_official_chip_full_market.py scripts/test_tw_official_reconcile_after_collector.py",
+      "exit_code": 0,
+      "result": "Resume on merge anchor 974758d28: 118 passed, 1 skipped, 1 existing StarletteDeprecationWarning in 47.13s; opt-in live smoke disabled."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+      "exit_code": 0,
+      "result": "13 passed, 3 existing deprecation warnings in 33.30s; includes previously failing report attribution/daily-cap and quick-task assertions."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_taiwan_official_fetch_retry.py services/source_ingestion/tests/test_paper_ingest_adapter.py services/source_ingestion/tests/test_taiwan_market_connectors.py",
+      "exit_code": 0,
+      "result": "30 passed in 4.98s."
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 /tmp/tw_cash_offline_control.py; compare output to offline_control in this manifest",
+      "exit_code": 0,
+      "result": "All four historical baseline/candidate cases match the committed evidence exactly after incorporating current dev; provider methods forbidden. The temporary harness is supplementary; committed pytest cases retain the executable regression proof."
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_tw_close_reconcile.py services/source_ingestion/tests/test_tw_official_chip_full_market.py scripts/test_tw_official_reconcile_after_collector.py",
+      "exit_code": 0,
+      "result": "118 passed, 1 skipped, 1 existing StarletteDeprecationWarning in 23.57s",
+      "skip": "opt-in live official smoke remains disabled"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 /tmp/tw_cash_offline_control.py",
+      "exit_code": 0,
+      "result": "Unmodified protected baseline vs candidate: same cap 100 and supplied fixtures, both provider fetch methods forbidden; four comparisons embedded above."
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    }
+  ],
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_writers": 0,
+    "new_provider_calls": 0,
+    "cadence": "Unchanged existing scheduled official refresh / steady Source schedules; this selection adds no invocation.",
+    "hosted_scale": "Same effective fetch cap (100 rows in observed hosted receipt), same per-venue adapter cap, same priority history depth and up to two monthly history windows per priority. No new histories for daily symbol preferences.",
+    "growth_per_day": "0 additional runs/files/rows above existing per-run row budget. Selected row identities change within the same cap. Up to 100 existing per-symbol reconciliation entries can be updated in a 100-row batch, replacing collector points rather than duplicating the session.",
+    "cap_and_cleanup": "Existing snapshot retention and per-symbol MAX_RECONCILIATION_ENTRIES=60 (pruned to retained trade dates); no new store or cleanup mechanism. Task replay artifacts use pytest temporary paths only."
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 same original official-close reconciliation chain",
+      "owner": "market-data domain cb4f6795",
+      "continuing_task": "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112",
+      "finding": "check_taiwan_refresh_preflight scans SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS only; its pending symbols/pending_trade_dates are emitted but not bound into the ordinary official fetch request. Thus the named nonactive TPEx provisional snapshots from Dec 3 cannot be assumed selected merely because one TPEx row survives.",
+      "evidence": [
+        "scripts/deploy_nonprod_vm.sh: resolve_bounded_source_refresh_active_symbols, check_taiwan_refresh_preflight, execute_bounded_source_refresh",
+        "services/source_ingestion/connectors/taiwan_official.py: TaiwanOfficialMarketDatasetAdapter.fetch_config (default request has dataset and venues only)"
+      ],
+      "disposition": "Recorded on existing RC2 register row and in handoff. Market-data owner must disposition the pending-symbol binding outside this source scope and collect natural two-venue exact-symbol official-wins comparisons after deployment."
+    }
+  ],
+  "required_followup": {
+    "independent_review": "Antigravity2 must validate the governed exact PR head and committed manifest; owner does not approve itself.",
+    "formal_ci": "Native Branch CI Gate on the exact PR head is required; local tests are not a substitute and no manual substitute status is published.",
+    "hosted": "Original TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112 owns post-deploy natural two-venue proof: same-date provisional rows first, next-morning official Source receipt, exact per-symbol retained comparisons and official points. No hosted acceptance claim from this task."
+  }
+}

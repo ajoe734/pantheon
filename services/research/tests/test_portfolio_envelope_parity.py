@@ -52,6 +52,9 @@ def recorded_binding(artifact, prepared, index):
         symbol = instrument.replace(".TWSE", ".TW")
         snapshots[symbol] = {"symbol": symbol, "closes": features["close"], "features": features,
             "event_time": date + "T05:30:00Z", "observed_at": date + "T06:00:00Z",
+            # The Source snapshot publishes the session's official open in ``opens``; the decision mark
+            # reads its own session open only from there (PAPER-DECISION-MARK-SESSION-OPEN-R1-20261209).
+            "opens": [{"event_time": date + "T00:00:00Z", "open": features["open"][-1]}],
             "source_ref": "recorded:twse:STOCK_DAY:202410-202411:" + symbol}
     binding.pop("market_input", None)
     binding["market_inputs"] = snapshots
@@ -171,3 +174,47 @@ def test_multi_member_target_position_policy_is_byte_identical_after_notional_ex
     assert [(r["reason_code"], r.get("units"), r["rebalance_band"]) for r in
             (out("FLAT", 0), out("LONG", 5000), out("LONG", 10050))] == [
         ("close_leg", 100, 100.0), ("close_leg", 50, 1000.0), ("already_at_target", None, 2010.0)]
+
+
+def _reference_member_history(artifact, market, decision_time):
+    """The pre-replay screened_member_history: one unindexed evaluation per day."""
+    from services.registry.candidate_pool import _market
+    from services.registry.factor_rule import _parse_timestamp_utc
+    from services.registry.portfolio_envelope import _target_view
+    from services.registry.test_candidate_pool import reference_screened_views
+
+    _, symbols = _market(market)
+    cutoff = _parse_timestamp_utc(decision_time, is_decision_time=True)
+    final_day = cutoff.date().isoformat()
+    days = sorted({str(row["event_time"])[:10] for payload in symbols.values()
+                   for row in payload["bars"] if str(row["event_time"])[:10] <= final_day} | {final_day})
+    positions, views = {}, {}
+    for day in days:
+        for position in positions.values():
+            if position.get("current_direction") in {"LONG", "SHORT"}:
+                position["holding_bars"] += 1
+        raw = reference_screened_views(artifact, market, decision_time if day == final_day else day,
+                                       positions=positions)
+        for symbol, view in raw.items():
+            prior = positions.get(symbol, {})
+            target = _target_view(view)
+            if view["action"] == "HOLD" and target["direction"] != "FLAT":
+                target["strength"] = prior.get("strength", 0.0)
+            views[symbol] = target
+            positions[symbol] = {"current_direction": target["direction"],
+                                 "holding_bars": view.get("holding_bars", 0), "strength": target["strength"]}
+    return views
+
+
+class ScreenedMemberHistoryReplayParity(unittest.TestCase):
+    def test_history_equals_the_per_day_reference_at_every_decision_time_including_intraday(self):
+        from services.registry.portfolio_envelope import screened_member_history
+        from services.registry.test_candidate_pool import recorded_market, screen_artifact
+
+        artifact, market = screen_artifact(), recorded_market()
+        sessions = market["trading_sessions"]
+        for decision in (sessions[5], sessions[20], sessions[-1], sessions[-1] + "T10:30:00+08:00",
+                         sessions[12] + "T09:05:00+08:00"):
+            with self.subTest(decision=decision):
+                self.assertEqual(screened_member_history(artifact, market, decision),
+                                 _reference_member_history(artifact, market, decision))

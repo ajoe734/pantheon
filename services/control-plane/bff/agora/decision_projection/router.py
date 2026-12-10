@@ -21,6 +21,7 @@ def create_decision_projection_router(
     utc_now: Callable[[], str],
     producer: Optional[DecisionEventProducer] = None,
     store: Optional[DecisionEventStore] = None,
+    trading_room_store: Optional[Any] = None,
 ) -> APIRouter:
     router = APIRouter(tags=["agora-decision-projection"])
     event_store = store or (producer.store if producer else DecisionEventStore())
@@ -52,6 +53,21 @@ def create_decision_projection_router(
             user_id=scope.user_id,
             utc_now=now_str,
         )
+
+        # Only projected (fresh, risk-passed) events enter the Trading Room;
+        # invalidated/stale stay fail-closed. Never overwrite an existing event.
+        if (
+            trading_room_store is not None
+            and record.status == "projected"
+        ):
+            signal_data = cmd.signal_data or {}
+            event_producer.project_to_trading_room(
+                record,
+                trading_room_store=trading_room_store,
+                symbol=cmd.instrument_id or signal_data.get("symbol"),
+                strategy_spec_registry_id=signal_data.get("strategy_spec_registry_id"),
+                create_only=True,
+            )
 
         envelope = AgoraEnvelope(
             data=record.model_dump(),

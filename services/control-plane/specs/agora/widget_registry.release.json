@@ -1,0 +1,25 @@
+{
+  "releases": [
+    {
+      "registry_version": "widget_registry.v1",
+      "file": "widget_registry.v1.json",
+      "sha256": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+      "state": "active",
+      "created_at": "2026-06-20T00:00:00Z"
+    },
+    {
+      "registry_version": "widget_registry.v2",
+      "file": "widget_registry.v2.json",
+      "sha256": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+      "state": "active",
+      "created_at": "2026-12-07T00:00:00Z"
+    },
+    {
+      "registry_version": "widget_registry.v3",
+      "file": "widget_registry.v3.json",
+      "sha256": "sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f",
+      "state": "active",
+      "created_at": "2026-12-08T00:00:00Z"
+    }
+  ]
+}

@@ -11,7 +11,7 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 
 class ConsultationClientError(RuntimeError):
@@ -263,6 +263,32 @@ class ConsultationServiceClient:
             if exc.status_code == 404:
                 return None
             raise
+
+    def lookup_failed_chair_reviews(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        tenant_id: Optional[str] = None,
+        max_response_bytes: Optional[int] = 262144,
+    ) -> Dict[str, Any]:
+        """Bounded batch lookup of recorded failed chair reviews for submitted ticket revisions."""
+        clean_items = [dict(item) for item in items]
+        if not clean_items:
+            return {"status": "ok", "checked_count": 0, "items": []}
+        kwargs: Dict[str, Any] = {}
+        if tenant_id is not None:
+            kwargs["tenant_id"] = tenant_id
+        if max_response_bytes is not None:
+            kwargs["max_response_bytes"] = max_response_bytes
+        raw = self._request_json(
+            "POST",
+            "/api/consult/meetings/action-review-failures/lookup",
+            {"items": clean_items},
+            **kwargs,
+        )
+        if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+            raise ConsultationClientError("invalid failed chair review lookup response")
+        return raw
 
     def list_meeting_proposals(
         self,

@@ -23,9 +23,11 @@ checks is capped, so nothing here can grow without bound.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -44,8 +46,139 @@ MAX_CHECKS = 200
 DEFAULT_TIMEOUT = 300
 OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
 OWNER_HEADER_RE = re.compile(r"^\s*(?:#|//)\s*acceptance-owner:\s*(\S+)\s*$")
+COMPOSE_PROJECT = "pantheon"
+COMPOSE_SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+COMPOSE_SERVICE_HEADER_RE = re.compile(r"^\s*(?:#|//)\s*acceptance-compose-service:\s*(.*?)\s*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HEADER_LINES = 20
+SSH_TRANSPORT = Path(__file__).resolve().parent / "dev_vm_ssh.sh"
+CONTAINER_UNAVAILABLE_MARKER = "__PANTHEON_STAGE_CONTAINER_UNAVAILABLE__:"
+CONTAINER_TRANSPORT_MARKER = "__PANTHEON_STAGE_TRANSPORT_FAILED__:"
+CONTAINER_UNAVAILABLE_EXIT = 253
+CONTAINER_TRANSPORT_EXIT = 254
+CONTAINER_KILL_GRACE_SECONDS = 2
+CONTAINER_VM_TIMEOUT_BUFFER_SECONDS = 10
+CONTAINER_LOCAL_TIMEOUT_BUFFER_SECONDS = 15
+MAX_BUNDLE_MODULES = 32
+MAX_BUNDLE_BYTES = 2 * 1024 * 1024
+SSH_TRANSPORT_ENV_KEYS = (
+    "PATH", "HOME", "LANG",
+    "RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+    "DEV_DEPLOY_SSH_HOST", "DEV_DEPLOY_SSH_USER", "REMOTE_USER",
+    "DEV_DEPLOY_SSH_PORT", "DEV_DEPLOY_SSH_TIMEOUT",
+    "DEV_DEPLOY_SSH_KEY_FILE", "DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE",
+)
+
+# In-container POSIX sh watchdog: enforces per-probe timeout inside the container without
+# writing any file to the container filesystem. Runs the probe in its own session/process
+# group (setsid when available), streams stdin intact on fd 3, terminates the entire probe
+# process group (SIGTERM -> grace -> SIGKILL) and exits 124 on timeout, and kills its own
+# timer process group immediately when the probe finishes early.
+CONTAINER_TIMEOUT_WATCHDOG = (
+    "T=\"$1\"; shift; "
+    "timed_out=0; child=''; timer=''; pg=''; "
+    "cleanup() { "
+    "if [ -n \"$child\" ]; then "
+    "kill -TERM \"${pg}${child}\" 2>/dev/null || kill -TERM \"$child\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${child}\" 2>/dev/null || kill -KILL \"$child\" 2>/dev/null || true; "
+    "fi; "
+    "if [ -n \"$timer\" ]; then "
+    "kill -TERM \"${pg}${timer}\" 2>/dev/null || kill -TERM \"$timer\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${timer}\" 2>/dev/null || kill -KILL \"$timer\" 2>/dev/null || true; "
+    "fi; "
+    "}; "
+    "trap 'timed_out=1' ALRM; "
+    "trap 'cleanup; exit 143' TERM INT HUP; "
+    "exec 3<&0; "
+    "if command -v setsid >/dev/null 2>&1; then "
+    "pg='-'; "
+    "setsid \"$@\" <&3 3<&- & "
+    "child=$!; "
+    "exec 3<&-; "
+    "setsid sh -c 'sleep \"$1\" && kill -ALRM \"$2\" 2>/dev/null' _ \"$T\" \"$$\" </dev/null >/dev/null 2>&1 & "
+    "timer=$!; "
+    "else "
+    "\"$@\" <&3 3<&- & "
+    "child=$!; "
+    "exec 3<&-; "
+    "sh -c 'sleep \"$1\" & s=$!; trap \"kill -KILL $s 2>/dev/null; exit 0\" TERM; "
+    "wait \"$s\" && kill -ALRM \"$2\" 2>/dev/null' _ \"$T\" \"$$\" </dev/null >/dev/null 2>&1 & "
+    "timer=$!; "
+    "fi; "
+    "if [ \"$timed_out\" -eq 0 ]; then wait \"$child\"; rc=$?; fi; "
+    "if [ \"$timed_out\" -eq 1 ]; then "
+    "kill -TERM \"${pg}${child}\" 2>/dev/null || kill -TERM \"$child\" 2>/dev/null || true; "
+    "i=0; "
+    "while [ \"$i\" -lt 20 ]; do "
+    "kill -0 \"${pg}${child}\" 2>/dev/null || break; "
+    "if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1; i=$((i + 10)); fi; "
+    "done; "
+    "kill -KILL \"${pg}${child}\" 2>/dev/null || kill -KILL \"$child\" 2>/dev/null || true; "
+    "wait \"$child\" 2>/dev/null || true; "
+    "kill -TERM \"${pg}${timer}\" 2>/dev/null || kill -TERM \"$timer\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${timer}\" 2>/dev/null || kill -KILL \"$timer\" 2>/dev/null || true; "
+    "wait \"$timer\" 2>/dev/null || true; "
+    "exit 124; "
+    "fi; "
+    "trap '' ALRM; "
+    "kill -TERM \"${pg}${timer}\" 2>/dev/null || kill -TERM \"$timer\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${timer}\" 2>/dev/null || kill -KILL \"$timer\" 2>/dev/null || true; "
+    "wait \"$timer\" 2>/dev/null || true; "
+    "if [ -n \"$pg\" ]; then "
+    "kill -TERM \"${pg}${child}\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${child}\" 2>/dev/null || true; "
+    "fi; "
+    "exit \"$rc\""
+)
+
+# Runs a streamed Python probe in memory inside its owning container:
+# - acceptance.* helpers come from the streamed stdin payload (nothing written to container disk)
+# - services.* modules come from the deployed image at container WORKDIR
+# - container env values ending in _SECRET/_TOKEN/_PASSWORD are redacted before leaving the container
+CONTAINER_PYTHON_BOOTSTRAP = (
+    "import importlib.abc,importlib.util,io,json,os,sys,traceback\n"
+    "p=json.load(sys.stdin)\n"
+    "mods=p.get('modules') or {}\n"
+    "class L(importlib.abc.MetaPathFinder,importlib.abc.Loader):\n"
+    " def find_spec(self,n,path,target=None):\n"
+    "  if n=='acceptance' and mods:\n"
+    "   s=importlib.util.spec_from_loader(n,self,is_package=True);s.submodule_search_locations=[];return s\n"
+    "  if n in mods:return importlib.util.spec_from_loader(n,self,origin='<stdin>:'+n)\n"
+    "  return None\n"
+    " def create_module(self,s):return None\n"
+    " def exec_module(self,m):\n"
+    "  if m.__name__=='acceptance':m.__path__=[];return\n"
+    "  exec(compile(mods[m.__name__],'<stdin>:'+m.__name__,'exec',dont_inherit=True),m.__dict__)\n"
+    "if mods:sys.meta_path.insert(0,L())\n"
+    "cwd=os.getcwd()\n"
+    "if cwd and cwd not in sys.path:sys.path.insert(0,cwd)\n"
+    "pf=os.path.abspath(p['probe_rel_path'])\n"
+    "sys.argv=[pf]\n"
+    "out,err=io.StringIO(),io.StringIO()\n"
+    "o0,e0=sys.stdout,sys.stderr\n"
+    "rc=0\n"
+    "try:\n"
+    " sys.stdout,sys.stderr=out,err\n"
+    " exec(compile(p['probe_source'],pf,'exec',dont_inherit=True),"
+    "{'__name__':'__main__','__file__':pf,'__package__':None})\n"
+    "except SystemExit as ex:\n"
+    " c=ex.code\n"
+    " if c is None:rc=0\n"
+    " elif isinstance(c,int):rc=c\n"
+    " else:err.write(str(c)+'\\n');rc=1\n"
+    "except BaseException:\n"
+    " traceback.print_exc(file=err);rc=1\n"
+    "finally:\n"
+    " sys.stdout,sys.stderr=o0,e0\n"
+    " vals=sorted({v for k,v in os.environ.items() "
+    "if v and k.endswith(('_SECRET','_TOKEN','_PASSWORD'))},key=len,reverse=True)\n"
+    " def rd(t):\n"
+    "  for v in vals:t=t.replace(v,'[redacted]')\n"
+    "  return t\n"
+    " o0.write(rd(out.getvalue()));o0.flush()\n"
+    " e0.write(rd(err.getvalue()));e0.flush()\n"
+    "sys.exit(rc)\n"
+)
 
 # Post-switch management page crawl (ACCEPTANCE-STAGE-POST-SWITCH-CRAWL-20261126).
 CRAWL_ID = "check:management-crawl"
@@ -109,6 +242,35 @@ def read_owner(path: Path) -> str | None:
     return None
 
 
+def _parse_compose_service(path: Path) -> tuple[str | None, str | None]:
+    """Return (service, error) for an optional '# acceptance-compose-service: <svc>' header."""
+    found: str | None = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for _ in range(HEADER_LINES):
+                line = handle.readline()
+                if not line:
+                    break
+                match = COMPOSE_SERVICE_HEADER_RE.match(line)
+                if not match:
+                    continue
+                candidate = match.group(1).strip()
+                if not candidate or not COMPOSE_SERVICE_RE.match(candidate):
+                    return None, f"invalid '# acceptance-compose-service' header: {candidate!r}"
+                if found is not None and found != candidate:
+                    return None, "conflicting '# acceptance-compose-service' headers"
+                found = candidate
+    except OSError:
+        pass
+    return found, None
+
+
+def read_compose_service(path: Path) -> str | None:
+    """Optional compose service declared in the first lines of a probe file."""
+    service, _ = _parse_compose_service(path)
+    return service
+
+
 def discover_probes(directory: Path) -> list[dict]:
     """Executable regular files directly inside ``directory`` (no recursion, no dotfiles)."""
     if not directory.is_dir():
@@ -119,9 +281,61 @@ def discover_probes(directory: Path) -> list[dict]:
             continue
         if path.is_symlink() or not path.is_file():
             continue
-        found.append({"id": f"probe:{path.name}", "kind": "probe", "path": path,
-                      "owner": read_owner(path), "executable": os.access(path, os.X_OK)})
+        compose_service, compose_error = _parse_compose_service(path)
+        entry = {"id": f"probe:{path.name}", "kind": "probe", "path": path,
+                 "owner": read_owner(path), "executable": os.access(path, os.X_OK),
+                 "compose_service": compose_service}
+        if compose_error:
+            entry["compose_service_error"] = compose_error
+        found.append(entry)
     return found
+
+
+DEFAULT_PROBE_DIRS = (Path("acceptance/probes"), Path("scripts/acceptance"))
+
+
+def discover_probes_in(directories) -> list[dict]:
+    """Union of probes across directories; the first directory wins on duplicate ids."""
+    found: dict[str, dict] = {}
+    for directory in directories:
+        for entry in discover_probes(directory):
+            found.setdefault(entry["id"], entry)
+    return sorted(found.values(), key=lambda e: e["id"])
+
+
+STATE_PROBES_PATH = Path("acceptance/state_probes.json")
+STATE_SCHEMA = "pantheon.dev-acceptance-state-verdict.v1"
+STATE_PROBES_SCHEMA = "pantheon.acceptance-state-probes.v1"
+
+
+def load_state_probes(path: Path = STATE_PROBES_PATH) -> dict[str, dict]:
+    """Classification of state probes by probe id (without the ``probe:`` prefix)."""
+    if not path.is_file():
+        return {}
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schemaVersion") != STATE_PROBES_SCHEMA:
+        raise ValueError(f"{path}: unexpected schemaVersion")
+    found: dict[str, dict] = {}
+    for item in document.get("probes", []):
+        if not (isinstance(item, dict) and isinstance(item.get("id"), str) and COMPOSE_SERVICE_RE.match(item["id"])
+                and isinstance(item.get("owner"), str) and OWNER_RE.match(item["owner"])
+                and isinstance(item.get("reason"), str) and item["reason"].strip()):
+            raise ValueError(f"invalid state probe declaration: {item!r}")
+        if item["id"] in found:
+            raise ValueError(f"duplicate state probe: {item['id']}")
+        found[item["id"]] = {"id": item["id"], "owner": item["owner"], "reason": item["reason"]}
+    return found
+
+
+def split_probes(probes: list[dict], state: dict[str, dict]) -> tuple[list[dict], list[dict]]:
+    """(release probes, state probes) by the classification file."""
+    release = [p for p in probes if p["id"].removeprefix("probe:") not in state]
+    listed = [p for p in probes if p["id"].removeprefix("probe:") in state]
+    return release, listed
+
+
+def state_probes_field(state: dict[str, dict]) -> list[dict]:
+    return [dict(state[key]) for key in sorted(state)]
 
 
 def load_checks(path: Path) -> list[dict]:
@@ -141,7 +355,9 @@ def load_checks(path: Path) -> list[dict]:
 
 
 def plan(checks: list[dict], probes: list[dict]) -> dict:
-    return {"checks": len(checks), "probes": len(probes), "redacts_output": True,
+    return {"checks": len(checks), "probes": len(probes),
+            "container_probes": sum(1 for probe in probes if probe.get("compose_service")),
+            "redacts_output": True,
             "mutating": any(check["mutates"] for check in checks)}
 
 
@@ -177,13 +393,210 @@ def _run(argv: list[str], env: dict, timeout: int) -> tuple[int, str]:
     return done.returncode, _clip(redact((done.stdout or "") + (done.stderr or ""), env))
 
 
+def _acceptance_imports(source: str) -> list[str]:
+    """Top-level ``acceptance.<module>`` names referenced by import statements in ``source``."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if len(parts) >= 2 and parts[0] == "acceptance" and parts[1].isidentifier():
+                    names.append(parts[1])
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            parts = node.module.split(".")
+            if parts[0] == "acceptance":
+                if len(parts) >= 2 and parts[1].isidentifier():
+                    names.append(parts[1])
+                elif len(parts) == 1:
+                    for alias in node.names:
+                        if alias.name != "*" and alias.name.isidentifier():
+                            names.append(alias.name)
+    return sorted(set(names))
+
+
+def collect_acceptance_modules(probe_path: Path, probe_source: str) -> dict[str, str]:
+    """Bundle any ``acceptance/*.py`` helpers transitively imported by ``probe_source``."""
+    acceptance_dir = probe_path.parent.parent if probe_path.parent.name == "probes" else probe_path.parent
+    pending = _acceptance_imports(probe_source)
+    modules: dict[str, str] = {}
+    total_bytes = 0
+    while pending:
+        name = pending.pop(0)
+        dotted = f"acceptance.{name}"
+        if dotted in modules or name.startswith(("test_", "_")) or name == "conftest":
+            continue
+        candidate = acceptance_dir / f"{name}.py"
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        if len(modules) >= MAX_BUNDLE_MODULES:
+            raise ValueError("probe_bundle_module_limit_exceeded")
+        text = candidate.read_text(encoding="utf-8")
+        total_bytes += len(text.encode("utf-8"))
+        if total_bytes > MAX_BUNDLE_BYTES:
+            raise ValueError("probe_bundle_size_limit_exceeded")
+        modules[dotted] = text
+        for child in _acceptance_imports(text):
+            if f"acceptance.{child}" not in modules:
+                pending.append(child)
+    return dict(sorted(modules.items()))
+
+
+def _probe_exec_plan(probe_path: Path, probe_source: str) -> tuple[list[str], str]:
+    """Build (in-container argv, stdin payload) for streaming a probe without container disk writes."""
+    first_line = probe_source.splitlines()[0] if probe_source else ""
+    shebang = first_line[2:].strip() if first_line.startswith("#!") else ""
+    tokens = shebang.split()
+    interp = Path(tokens[0]).name if tokens else ""
+    if interp == "env" and len(tokens) >= 2:
+        interp = Path(tokens[1]).name
+    if interp in {"python", "python3"} or interp.startswith("python3."):
+        payload = {
+            "probe_rel_path": f"acceptance/probes/{probe_path.name}",
+            "probe_source": probe_source,
+            "modules": collect_acceptance_modules(probe_path, probe_source),
+        }
+        return ["python3", "-c", CONTAINER_PYTHON_BOOTSTRAP], json.dumps(payload)
+    if interp in {"bash", "sh"}:
+        return [interp, "-s"], probe_source
+    raise ValueError(f"unsupported container probe interpreter: {interp or 'none'}")
+
+
+def _ssh_transport_env(base_env: dict) -> dict:
+    """Strictly allowlist SSH transport variables; never forward runner secrets or tokens."""
+    return {key: base_env[key] for key in SSH_TRANSPORT_ENV_KEYS if key in base_env}
+
+
+def _ssh_transport_missing(env: dict) -> str | None:
+    if not (env.get("DEV_DEPLOY_SSH_HOST") or "").strip():
+        return "DEV_DEPLOY_SSH_HOST is not set"
+    if not ((env.get("DEV_DEPLOY_SSH_USER") or "").strip() or (env.get("REMOTE_USER") or "").strip()):
+        return "DEV_DEPLOY_SSH_USER is not set"
+    has_default_dir = all((env.get(k) or "").strip() for k in ("RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+    if not (env.get("DEV_DEPLOY_SSH_KEY_FILE") or "").strip() and not has_default_dir:
+        return "DEV_DEPLOY_SSH_KEY_FILE is not set"
+    if not (env.get("DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE") or "").strip() and not has_default_dir:
+        return "DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE is not set"
+    return None
+
+
+def build_container_remote_command(service: str, *, exec_argv: list[str], timeout: int) -> str:
+    """Remote POSIX sh command to locate the running compose container in project pantheon and exec."""
+    if not COMPOSE_SERVICE_RE.match(service):
+        raise ValueError(f"invalid compose service: {service!r}")
+    if not exec_argv:
+        raise ValueError("exec_argv must not be empty")
+    if timeout < 1:
+        raise ValueError("timeout must be positive")
+    svc_q = shlex.quote(service)
+    proj_q = shlex.quote(COMPOSE_PROJECT)
+    inner_timeout = int(timeout)
+    outer_timeout = inner_timeout + CONTAINER_KILL_GRACE_SECONDS + CONTAINER_VM_TIMEOUT_BUFFER_SECONDS
+    watchdog_q = shlex.quote(CONTAINER_TIMEOUT_WATCHDOG)
+    exec_cmd = " ".join(shlex.quote(part) for part in exec_argv)
+    return (
+        f"lines=\"$(docker ps --filter label=com.docker.compose.project={proj_q} "
+        f"--filter label=com.docker.compose.service={svc_q} "
+        f"--filter status=running "
+        f"--format '{{{{.ID}}}}|{{{{.Label \"com.docker.compose.oneoff\"}}}}' 2>&1)\" "
+        f"|| {{ printf '%s%s\\n' {shlex.quote(CONTAINER_TRANSPORT_MARKER)} \"docker_ps_failed\" >&2; "
+        f"exit {CONTAINER_TRANSPORT_EXIT}; }}; "
+        "cid=\"\"; "
+        "while IFS= read -r row; do "
+        "case \"$row\" in \"\"|*\"|True\") continue ;; *) cid=\"${row%%|*}\"; break ;; esac; "
+        "done <<__PANTHEON_PS_EOF__\n"
+        "$lines\n"
+        "__PANTHEON_PS_EOF__\n"
+        f"if [ -z \"$cid\" ]; then printf '%s%s\\n' {shlex.quote(CONTAINER_UNAVAILABLE_MARKER)} {svc_q} >&2; "
+        f"exit {CONTAINER_UNAVAILABLE_EXIT}; fi; "
+        f"exec timeout {outer_timeout}s docker exec -i \"$cid\" sh -c {watchdog_q} _ {inner_timeout} {exec_cmd}"
+    )
+
+
+def _ssh_exec(remote_command: str, *, stdin_text: str, env: dict, timeout: int,
+              ssh_script: Path = SSH_TRANSPORT) -> tuple[int, str, str]:
+    """Run one remote command over the existing scripts/dev_vm_ssh.sh transport."""
+    missing = _ssh_transport_missing(env)
+    if missing:
+        return CONTAINER_TRANSPORT_EXIT, "", f"{CONTAINER_TRANSPORT_MARKER}{missing}\n"
+    if not (ssh_script.is_file() and os.access(ssh_script, os.X_OK)):
+        return CONTAINER_TRANSPORT_EXIT, "", f"{CONTAINER_TRANSPORT_MARKER}ssh helper unavailable\n"
+    try:
+        done = subprocess.run(
+            [str(ssh_script), "exec", remote_command],
+            input=stdin_text, env=env, capture_output=True, text=True,
+            timeout=timeout + CONTAINER_KILL_GRACE_SECONDS + CONTAINER_LOCAL_TIMEOUT_BUFFER_SECONDS, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout}s"
+    except OSError as exc:
+        return CONTAINER_TRANSPORT_EXIT, "", f"{CONTAINER_TRANSPORT_MARKER}{type(exc).__name__}: {exc}\n"
+    return done.returncode, done.stdout or "", done.stderr or ""
+
+
+def _marker_detail(text: str, marker: str) -> str | None:
+    for line in (text or "").splitlines():
+        if marker in line:
+            return line.split(marker, 1)[1].strip()
+    return None
+
+
+def _run_container_probe(probe: dict, *, base_env: dict, probe_env: dict, timeout: int,
+                         transport=_ssh_exec) -> tuple[str, int | None, str, str]:
+    """Stream and execute a probe inside its declared hosted compose container.
+
+    Returns (status, exit_code, detail, reason).
+    """
+    service = probe["compose_service"]
+    try:
+        probe_source = Path(probe["path"]).read_text(encoding="utf-8")
+        exec_argv, stdin_text = _probe_exec_plan(Path(probe["path"]), probe_source)
+        remote_command = build_container_remote_command(service, exec_argv=exec_argv, timeout=timeout)
+    except (OSError, ValueError) as exc:
+        return "failed", None, f"probe_transport_failed: {exc}", "probe_transport_failed"
+    transport_env = _ssh_transport_env(base_env)
+    try:
+        code, stdout, stderr = transport(remote_command, stdin_text=stdin_text, env=transport_env, timeout=timeout)
+    except Exception as exc:  # advisory stage: transport exception is a failed probe, never a crash
+        return ("failed", None, f"probe_transport_failed: {type(exc).__name__}: {exc}", "probe_transport_failed")
+    combined_raw = (stdout or "") + (stderr or "")
+    unavail = _marker_detail(stderr, CONTAINER_UNAVAILABLE_MARKER)
+    if code == CONTAINER_UNAVAILABLE_EXIT and unavail is not None:
+        return ("failed", code,
+                f"probe_container_unavailable: no running container for compose service {service!r} "
+                f"in project {COMPOSE_PROJECT}", "probe_container_unavailable")
+    trans = _marker_detail(stderr, CONTAINER_TRANSPORT_MARKER)
+    if code == CONTAINER_TRANSPORT_EXIT and trans is not None:
+        return "failed", code, f"probe_transport_failed: {trans}", "probe_transport_failed"
+    if code == 2 and "[dev-vm-ssh] ERROR:" in (stderr or ""):
+        return "failed", code, f"probe_transport_failed: {(stderr or '').strip()}", "probe_transport_failed"
+    if code == 255:
+        suffix = f" ({(stderr or '').strip()})" if (stderr or "").strip() else ""
+        return "failed", code, f"probe_transport_failed: ssh exited 255{suffix}", "probe_transport_failed"
+    if code == 125:
+        err_text = (stderr or "").strip()
+        if any(token in err_text for token in ("not running", "No such container", "is restarting")):
+            return ("failed", code, f"probe_container_unavailable: {err_text}", "probe_container_unavailable")
+        return "failed", code, f"probe_transport_failed: docker exec failed ({err_text})", "probe_transport_failed"
+    if code == 124:
+        redacted = redact(combined_raw, probe_env).strip()
+        detail = f"timed out after {timeout}s" if not redacted else _clip(f"timed out after {timeout}s; {redacted}")
+        return "failed", 124, detail, ""
+    status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
+    return status, code, _clip(redact(combined_raw, probe_env)), ""
+
+
 def _result(item: dict, status: str, *, exit_code: int | None = None, detail: str = "", seconds: float = 0.0) -> dict:
     return {"id": item["id"], "kind": item["kind"], "owner": item.get("owner") or "UNDECLARED",
             "status": status, "exit_code": exit_code, "detail": _clip(detail), "seconds": round(seconds, 2)}
 
 
 def run_stage(*, checks: list[dict], probes: list[dict], identity: dict, base_env: dict,
-              lease_held: bool, runner=_run, identity_fn=identity_check, clock=time.monotonic) -> dict:
+              lease_held: bool, runner=_run, container_transport=_ssh_exec,
+              identity_fn=identity_check, clock=time.monotonic) -> dict:
     """Returns the ``checks`` list. Never raises."""
     results = []
     probe_env = {**base_env,
@@ -218,6 +631,21 @@ def run_stage(*, checks: list[dict], probes: list[dict], identity: dict, base_en
             continue
         if not probe["executable"]:
             results.append(_result(probe, "failed", detail="probe is not executable"))
+            continue
+        if probe.get("compose_service_error"):
+            results.append(_result(probe, "failed", detail=probe["compose_service_error"]))
+            continue
+        if probe.get("compose_service"):
+            started = clock()
+            status, code, output, reason = _run_container_probe(
+                probe, base_env=base_env, probe_env=probe_env, timeout=DEFAULT_TIMEOUT,
+                transport=container_transport,
+            )
+            output = _clip(redact(output, probe_env))
+            entry = _result(probe, status, exit_code=code, detail=output, seconds=clock() - started)
+            if reason:
+                entry["reason"] = reason
+            results.append(entry)
             continue
         started = clock()
         code, output = runner([str(probe["path"])], probe_env, DEFAULT_TIMEOUT)
@@ -514,7 +942,8 @@ def verdict_status(results: list[dict]) -> str:
     return "passed"
 
 
-def build_verdict(*, status: str, results: list[dict], identity: dict, run: dict) -> dict:
+def build_verdict(*, status: str, results: list[dict], identity: dict, run: dict,
+                  state_probes: list[dict] | None = None) -> dict:
     failed = [{"id": item["id"], "kind": item["kind"], "owner": item["owner"], "detail": item["detail"]}
               for item in results if item["status"] == "failed"]
     return {
@@ -525,6 +954,69 @@ def build_verdict(*, status: str, results: list[dict], identity: dict, run: dict
         "evidenceRun": run,
         "failed": failed,
         "checks": results,
+        "stateProbes": state_probes or [],  # classified state probes: not executed by the release stage
+    }
+
+
+def read_served_identity(*, fe_url: str, bff_url: str, fetch=_fetch_json) -> dict:
+    """The pair hosted currently serves: /bff/version and the frontend deployment.json."""
+    manifest = fetch(f"{fe_url.rstrip('/')}/deployment.json")
+    version = fetch(f"{bff_url.rstrip('/')}/bff/version")
+    return {"backend_sha": str(version.get("source_commit_sha") or ""),
+            "frontend_sha": str(manifest.get("frontendSha") or ""),
+            "manifest_backend_sha": str(manifest.get("bffCommit") or "")}
+
+
+def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: dict, runner=_run,
+              container_transport=_ssh_exec, fetch=_fetch_json, clock=time.monotonic) -> dict:
+    """State mode: only the listed probes against the served pair. Returns the state verdict document."""
+    started = clock()
+    detail = ""
+    try:
+        before = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
+    except Exception as exc:
+        before, detail = None, f"served identity read failed: {redact(str(exc), base_env)}"
+    if before is None or not (SHA_RE.match(before["backend_sha"]) and SHA_RE.match(before["frontend_sha"])):
+        detail = detail or "served identity is not an exact backend/frontend pair"
+        return {"status": "pending", "served": before, "reason": "identity_unreadable", "detail": detail, "results": []}
+    if before.get("manifest_backend_sha") != before["backend_sha"]:
+        # mid-switch split pair: /bff/version and deployment.json disagree, so no result can be attributed
+        return {"status": "pending", "served": before, "reason": "identity_split",
+                "detail": "bff/version backend and deployment.json bffCommit differ", "results": []}
+    identity = {"backend_sha": before["backend_sha"], "frontend_sha": before["frontend_sha"],
+                "fe_url": fe_url, "bff_url": bff_url}
+    results = run_stage(checks=[], probes=state_probes, identity=identity, base_env=base_env, lease_held=False,
+                        runner=runner, container_transport=container_transport,
+                        identity_fn=lambda **_: {"status": "passed", "detail": "served pair read before probes"},
+                        clock=clock)
+    try:
+        after = read_served_identity(fe_url=fe_url, bff_url=bff_url, fetch=fetch)
+    except Exception as exc:
+        after, detail = None, f"served identity re-read failed: {redact(str(exc), base_env)}"
+    if after is None or after != before:
+        return {"status": "pending", "served": before, "after": after, "reason": "identity_changed",
+                "detail": detail or "served pair changed while the state probes ran", "results": results}
+    return {"status": verdict_status(results), "served": before, "reason": "", "detail": "", "results": results}
+
+
+def build_state_verdict(outcome: dict, *, state: dict[str, dict], run: dict) -> dict:
+    served = outcome.get("served") or {}
+    rows = [{"id": item["id"], "owner": item["owner"], "status": item["status"],
+             "exit_code": item["exit_code"], "detail": item["detail"], "seconds": item["seconds"],
+             **({"reason": item["reason"]} if item.get("reason") else {})}
+            for item in outcome["results"] if item["id"] != "check:deployed-pair-identity"]
+    return {
+        "schemaVersion": STATE_SCHEMA,
+        "mode": "state",
+        "acceptance": outcome["status"],
+        "generatedAt": _now(),
+        "servedPair": {"backendSha": served.get("backend_sha", ""), "frontendSha": served.get("frontend_sha", "")},
+        "pendingReason": outcome.get("reason", ""),
+        "pendingDetail": outcome.get("detail", ""),
+        "evidenceRun": run,
+        "failed": [row for row in rows if row["status"] == "failed"],
+        "probes": rows,
+        "stateProbes": state_probes_field(state),
     }
 
 
@@ -597,13 +1089,15 @@ def _run_crawl(args, identity: dict, results: list[dict]) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("plan", "pending", "run"))
+    parser.add_argument("command", choices=("plan", "pending", "run", "state"))
     parser.add_argument("--checks", type=Path, default=Path("acceptance/checks.json"))
-    parser.add_argument("--probes-dir", type=Path, default=Path("acceptance/probes"))
+    parser.add_argument("--probes-dir", type=Path, action="append", default=None,
+                        help="probe directory (repeatable); default: acceptance/probes and scripts/acceptance")
     parser.add_argument("--backend-sha", default="")
     parser.add_argument("--frontend-sha", default="")
     parser.add_argument("--fe-url", default="")
     parser.add_argument("--bff-url", default="")
+    parser.add_argument("--state-probes", type=Path, default=STATE_PROBES_PATH)
     parser.add_argument("--verdict-out", type=Path, default=Path("acceptance-verdict.json"))
     parser.add_argument("--lease-held", action="store_true")
     parser.add_argument("--deployed", default="success")
@@ -614,9 +1108,15 @@ def main(argv=None) -> int:
     parser.add_argument("--crawl-out", type=Path, default=Path("acceptance-crawl.json"))
     args = parser.parse_args(argv)
     try:
-        checks, probes = load_checks(args.checks), discover_probes(args.probes_dir)
+        checks, probes = load_checks(args.checks), discover_probes_in(args.probes_dir or DEFAULT_PROBE_DIRS)
+        state = load_state_probes(args.state_probes)
+        if args.command == "state":
+            probes = split_probes(probes, state)[1]
+            checks = []
+        else:
+            probes = split_probes(probes, state)[0]
     except Exception as exc:
-        checks, probes, load_error = [], [], str(exc)
+        checks, probes, state, load_error = [], [], {}, str(exc)
     else:
         load_error = ""
     if args.command == "plan":
@@ -625,6 +1125,24 @@ def main(argv=None) -> int:
         _output("mutating", "true" if info["mutating"] else "false")
         _output("redacts_output", "true" if info["redacts_output"] else "false")
         return 0
+    if args.command == "state":
+        if not (args.fe_url and args.bff_url):
+            raise SystemExit("state mode needs --fe-url and --bff-url")
+        try:
+            if load_error:
+                raise ValueError(load_error)
+            outcome = run_state(state_probes=probes, fe_url=args.fe_url, bff_url=args.bff_url,
+                                base_env=dict(os.environ))
+        except Exception as exc:
+            outcome = {"status": "failed", "served": None, "reason": "", "detail": "",
+                       "results": [_result({"id": "check:stage-internal", "kind": "check", "owner": SELF_OWNER},
+                                           "failed", detail=f"acceptance stage error: {redact(str(exc), dict(os.environ))}")]}
+        document = build_state_verdict(outcome, state=state, run=_run_info())
+        _write(args.verdict_out, document)
+        _output("acceptance", document["acceptance"])
+        print(json.dumps({"acceptance": document["acceptance"], "servedPair": document["servedPair"],
+                          "probes": {row["id"]: row["status"] for row in document["probes"]}}, indent=2))
+        return 0  # advisory: the verdict artifact carries the result
     identity = _identity_from(args)
     if args.command == "pending":
         _write(args.verdict_out, build_verdict(status="pending", results=[], identity=identity, run=_run_info()))
@@ -639,7 +1157,8 @@ def main(argv=None) -> int:
                            detail=f"acceptance stage error: {exc}")]
     if args.crawl_frontend_dir is not None:
         results.append(_run_crawl(args, identity, results))
-    verdict = build_verdict(status=verdict_status(results), results=results, identity=identity, run=_run_info())
+    verdict = build_verdict(status=verdict_status(results), results=results, identity=identity, run=_run_info(),
+                            state_probes=state_probes_field(state))
     _write(args.verdict_out, verdict)
     _output("acceptance", verdict["acceptance"])
     markdown = summary_markdown(verdict, args.deployed)

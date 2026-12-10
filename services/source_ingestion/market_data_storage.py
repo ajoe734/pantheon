@@ -50,6 +50,23 @@ KEYED_DATASETS_WRITE_ENV = "PANTHEON_KEYED_DATASETS_WRITE"  # dual (default) | k
 KEYED_DATASET_READER_ENV = "PANTHEON_KEYED_DATASET_READER"  # run_files (default, old read) | keyed
 FEATURE_FILES_ENV = "PANTHEON_FEATURE_FILES"  # off (default: derived on read, not stored) | on (old write)
 
+# SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 (B2): bounded raw/normalized
+# run-file cache and write-time cleanup for the official Taiwan corporate-action
+# datasets only; other datasets and the revision SQLite index are untouched.
+CORPORATE_ACTION_RUN_FILE_DATASETS = frozenset({"tw_corporate_action", "tw_corporate_action_capture"})
+CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 * 1024 * 1024
+CORPORATE_ACTION_RUN_FILES_MAX_FILES = 4096
+CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS = 90
+
+# SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204: these three auxiliary survivorship datasets
+# write keyed-only into KEYED_DATASETS (6A) with write-time per-date summaries and stop creating
+# new whole-history raw/normalized run-file copies; all other datasets keep global defaults.
+SURVIVORSHIP_AUX_KEYED_DATASETS = frozenset({
+    "tw_trading_suspension",
+    "tw_trading_holidays",
+    "tw_market_status_capture",
+})
+
 
 def _env_choice(name: str, allowed: Sequence[str], default: str, env: Mapping[str, str] | None) -> str:
     import os
@@ -186,6 +203,16 @@ def _feature_targets(records: Sequence[SourceRecord], connector: SourceConnector
     return targets
 
 
+def _encode_jsonl_bytes(rows: Sequence[Mapping[str, Any]], *, compression: str = "none") -> bytes:
+    payload = "".join(
+        json.dumps(dict(row), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        for row in rows
+    ).encode("utf-8")
+    if compression == "gzip":
+        return gzip.compress(payload)
+    return payload
+
+
 def _append_jsonl(path: Path, rows: Sequence[Mapping[str, Any]], *, compression: str = "none") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     opener = gzip.open if compression == "gzip" or path.suffix == ".gz" else Path.open
@@ -306,26 +333,209 @@ class MarketDataStorageWriter:
         self.last_daily_bars_completion: dict[str, Any] | None = None
         self.keyed_errors: dict[str, str] = {}
         self.keyed_counters: dict[str, int] = {"partitions_written": 0, "partitions_unchanged": 0, "rejected_no_key": 0}
+        self.corporate_action_run_file_cleanup: dict[str, int] | None = None
 
-    def _write_keyed(self, dataset: str, run_date: str, dataset_records: Sequence[SourceRecord], *, ingest_run_id: str) -> None:
+    def _corporate_action_run_file_entries(self, *, source: str) -> tuple[list[tuple[int, int, Path]], bool]:
+        """List existing corporate-action raw/normalized JSONL run files only (never SQLite or bundles)."""
+        entries: list[tuple[int, int, Path]] = []
+        any_unreadable = False
+        bases = [
+            *(self.root / "raw" / source / ds for ds in sorted(CORPORATE_ACTION_RUN_FILE_DATASETS)),
+            *(self.root / "normalized" / ds for ds in sorted(CORPORATE_ACTION_RUN_FILE_DATASETS)),
+        ]
+        for base in bases:
+            try:
+                with os.scandir(base) as it:
+                    date_entries = sorted(it, key=lambda entry: entry.name)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                any_unreadable = True
+                continue
+            for date_entry in date_entries:
+                if not date_entry.name.startswith("date="):
+                    continue
+                try:
+                    is_date_dir = date_entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    any_unreadable = True
+                    continue
+                if not is_date_dir:
+                    continue
+                date_dir = Path(date_entry.path)
+                try:
+                    with os.scandir(date_dir) as file_it:
+                        file_entries = sorted(file_it, key=lambda entry: entry.name)
+                except OSError:
+                    any_unreadable = True
+                    continue
+                for file_entry in file_entries:
+                    if not (file_entry.name.endswith(".jsonl") or file_entry.name.endswith(".jsonl.gz")):
+                        continue
+                    try:
+                        if not file_entry.is_file(follow_symlinks=True):
+                            continue
+                        st = file_entry.stat(follow_symlinks=True)
+                    except OSError:
+                        any_unreadable = True
+                        continue
+                    entries.append((st.st_mtime_ns, st.st_size, Path(file_entry.path)))
+        return entries, any_unreadable
+
+    def _check_corporate_action_batch_budget(
+        self,
+        grouped: Mapping[tuple[str, str], Sequence[SourceRecord]],
+        *,
+        source: str,
+        ingest_run_id: str,
+        connector: SourceConnector,
+    ) -> None:
+        """Fail closed before writing if a single corporate-action batch exceeds the retained cap."""
+        batch_bytes = 0
+        batch_files = 0
+        for (dataset, run_date), dataset_records in sorted(grouped.items()):
+            dataset_slug = _slug(dataset)
+            if dataset_slug not in CORPORATE_ACTION_RUN_FILE_DATASETS:
+                continue
+            raw_policy = _raw_storage_policy(dataset_records, connector, dataset)
+            compression = str(raw_policy.get("compression") or "none")
+            raw_suffix = ".jsonl.gz" if compression == "gzip" else ".jsonl"
+            raw_path = self.root / "raw" / source / dataset_slug / f"date={run_date}" / f"{ingest_run_id}{raw_suffix}"
+            normalized_path = self.root / "normalized" / dataset_slug / f"date={run_date}" / (f"{ingest_run_id}" + ".jsonl")
+            raw_existing = raw_path.stat().st_size if raw_path.is_file() else 0
+            norm_existing = normalized_path.stat().st_size if normalized_path.is_file() else 0
+            raw_payload = _encode_jsonl_bytes([r.to_dict() for r in dataset_records], compression=compression)
+            norm_payload = _encode_jsonl_bytes([
+                {
+                    "source_id": record.source_id,
+                    "connector_id": record.connector_id,
+                    "dataset": dataset,
+                    "content_ref": record.content_ref,
+                    "metadata": dict(record.metadata),
+                }
+                for record in dataset_records
+            ])
+            batch_bytes += raw_existing + len(raw_payload) + norm_existing + len(norm_payload)
+            batch_files += 2
+        if batch_bytes > CORPORATE_ACTION_RUN_FILES_MAX_BYTES:
+            raise ValueError(
+                f"corporate-action run-file byte cap exceeded: {batch_bytes} > {CORPORATE_ACTION_RUN_FILES_MAX_BYTES}"
+            )
+        if batch_files > CORPORATE_ACTION_RUN_FILES_MAX_FILES:
+            raise ValueError(
+                f"corporate-action run-file count cap exceeded: {batch_files} > {CORPORATE_ACTION_RUN_FILES_MAX_FILES}"
+            )
+
+    def _cleanup_corporate_action_run_files(self, *, source: str, protected: set[Path]) -> dict[str, int]:
+        """Enforce age, file-count, and total-byte caps on corporate-action JSONL run files.
+
+        Never removes protected current-run files, SQLite revision history, or other datasets.
+        """
+        entries, initial_unreadable = self._corporate_action_run_file_entries(source=source)
+        if initial_unreadable:
+            raise ValueError(
+                "corporate-action run-file cap unverifiable: unreadable corporate-action run-file directory"
+            )
+        protected_resolved = {p.resolve() for p in protected}
+        total_bytes = sum(size for _, size, _ in entries)
+        total_files = len(entries)
+        removed_files = 0
+        removed_bytes = 0
+        touched_dirs: set[Path] = set()
+        cutoff_ns = (
+            int((time.time() - CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS * 86400) * 1_000_000_000)
+            if CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS > 0
+            else None
+        )
+        remaining_unprotected: list[tuple[int, int, Path]] = []
+        for mtime_ns, size, path in entries:
+            if path.resolve() in protected_resolved:
+                continue
+            if cutoff_ns is not None and mtime_ns < cutoff_ns:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    remaining_unprotected.append((mtime_ns, size, path))
+                    continue
+                total_bytes -= size
+                total_files -= 1
+                removed_files += 1
+                removed_bytes += size
+                touched_dirs.add(path.parent)
+            else:
+                remaining_unprotected.append((mtime_ns, size, path))
+        remaining_unprotected.sort(key=lambda item: (item[0], item[2].as_posix()))
+        for _mtime_ns, size, path in remaining_unprotected:
+            if total_bytes <= CORPORATE_ACTION_RUN_FILES_MAX_BYTES and total_files <= CORPORATE_ACTION_RUN_FILES_MAX_FILES:
+                break
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            total_bytes -= size
+            total_files -= 1
+            removed_files += 1
+            removed_bytes += size
+            touched_dirs.add(path.parent)
+        for parent in touched_dirs:
+            try:
+                if parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+            except OSError:
+                pass
+        retained, final_unreadable = self._corporate_action_run_file_entries(source=source)
+        retained_bytes = sum(size for _, size, _ in retained)
+        retained_files = len(retained)
+        if retained_bytes > CORPORATE_ACTION_RUN_FILES_MAX_BYTES or retained_files > CORPORATE_ACTION_RUN_FILES_MAX_FILES:
+            raise ValueError(
+                f"corporate-action run-file cap exceeded after cleanup: "
+                f"bytes={retained_bytes}/{CORPORATE_ACTION_RUN_FILES_MAX_BYTES} "
+                f"files={retained_files}/{CORPORATE_ACTION_RUN_FILES_MAX_FILES}"
+            )
+        if final_unreadable:
+            raise ValueError(
+                "corporate-action run-file cap unverifiable: unreadable corporate-action run-file directory"
+            )
+        summary = {
+            "removed_files": removed_files,
+            "removed_bytes": removed_bytes,
+            "retained_files": retained_files,
+            "retained_bytes": retained_bytes,
+            "max_bytes": CORPORATE_ACTION_RUN_FILES_MAX_BYTES,
+            "max_files": CORPORATE_ACTION_RUN_FILES_MAX_FILES,
+            "retention_days": CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS,
+        }
+        self.corporate_action_run_file_cleanup = summary
+        return summary
+
+    def _write_keyed(
+        self,
+        dataset: str,
+        run_date: str,
+        dataset_records: Sequence[SourceRecord],
+        *,
+        ingest_run_id: str,
+        fail_closed: bool = False,
+    ) -> dict[str, Any] | None:
         """Write one declared 6A dataset through the keyed partition writer. In dual mode a failure is
-        recorded in ``keyed_errors`` and does not fail the run; in keyed_only mode it raises (fail closed)."""
+        recorded in ``keyed_errors`` and does not fail the run; in keyed_only or fail_closed mode it raises."""
         from .daily_bars_store import keyed_dataset_store
 
         store = keyed_dataset_store(self.root, dataset)
         if store is None:
-            return
+            return None
         rows = [_compact_keyed_record(r, dataset) for r in dataset_records]
         try:
             out = store.write_records(rows, ingest_run_id=ingest_run_id)
         except Exception as exc:  # noqa: BLE001
-            if keyed_datasets_write_mode() == "keyed_only":
+            if fail_closed or keyed_datasets_write_mode() == "keyed_only":
                 raise
             self.keyed_errors[dataset] = f"{type(exc).__name__}: {exc}"[:300]
-            return
+            return None
         self.keyed_counters["partitions_written"] += len(out["partitions_written"])
         self.keyed_counters["partitions_unchanged"] += len(out["partitions_unchanged"])
         self.keyed_counters["rejected_no_key"] += out["rejected_no_key"]
+        return out
 
     def _dual_write_daily_bars(self, grouped, *, result: Any, connector: SourceConnector) -> None:
         """Also write tw_price_daily records to daily_bars. Never changes the existing stores:
@@ -403,6 +613,7 @@ class MarketDataStorageWriter:
         *,
         result: Any,
         connector: SourceConnector,
+        extra_protected_corporate_action_paths: Sequence[Path] = (),
     ) -> MarketDataStorageManifest:
         records = [record for record in result.records if not record.is_rejected]
         skipped_not_listed = 0
@@ -438,13 +649,56 @@ class MarketDataStorageWriter:
         normalized_refs: list[dict[str, Any]] = []
         feature_refs: list[dict[str, Any]] = []
         source = _slug(connector.connector_id)
+        has_corporate_action = any(
+            _slug(dataset) in CORPORATE_ACTION_RUN_FILE_DATASETS for dataset, _ in grouped
+        )
+        if has_corporate_action:
+            self._check_corporate_action_batch_budget(
+                grouped, source=source, ingest_run_id=result.run.ingest_run_id, connector=connector
+            )
+        protected_corporate_action_paths: set[Path] = set()
         skip_daily_run_files = not tw_price_daily_run_files_enabled()
+        keyed_mode = keyed_datasets_write_mode()
+        from .daily_bars_store import KEYED_DATASETS
+
+        # Keyed-only batch write for the three survivorship auxiliary datasets (when not explicitly
+        # rolled back to run_files): stops whole-history run-file copies while keeping global defaults intact.
+        aux_handled_slugs: set[str] = set()
+        if keyed_mode != "run_files":
+            aux_by_dataset: dict[str, list[tuple[str, str, list[SourceRecord]]]] = {}
+            for (dataset, run_date), dataset_records in sorted(grouped.items()):
+                dataset_slug = _slug(dataset)
+                if dataset_slug in SURVIVORSHIP_AUX_KEYED_DATASETS and dataset_slug in KEYED_DATASETS:
+                    aux_by_dataset.setdefault(dataset_slug, []).append((dataset, run_date, dataset_records))
+            for dataset_slug, date_groups in sorted(aux_by_dataset.items()):
+                all_records = [rec for _, _, recs in date_groups for rec in recs]
+                out = self._write_keyed(
+                    dataset_slug, "", all_records, ingest_run_id=result.run.ingest_run_id, fail_closed=True,
+                )
+                part_refs = (out or {}).get("partition_refs") or {}
+                for dataset, run_date, dataset_records in date_groups:
+                    ref_info = part_refs.get(run_date)
+                    if ref_info is not None:
+                        normalized_refs.append(
+                            {
+                                "ref_type": "normalized_rows",
+                                "dataset": dataset,
+                                "date": run_date,
+                                "uri": ref_info["uri"],
+                                "row_count": len(dataset_records),
+                                "schema_hash": _schema_hash(dataset_records, connector),
+                                "storage_mode": "keyed",
+                                "content_digest": ref_info["content_digest"],
+                            }
+                        )
+                aux_handled_slugs.add(dataset_slug)
+
         for (dataset, run_date), dataset_records in sorted(grouped.items()):
             dataset_slug = _slug(dataset)
+            if dataset_slug in aux_handled_slugs:
+                continue
             if skip_daily_run_files and dataset_slug == _slug(_DAILY_BAR_DATASET):
                 continue  # daily_bars (dual write below) is the only store of this dataset
-            keyed_mode = keyed_datasets_write_mode()
-            from .daily_bars_store import KEYED_DATASETS
 
             if keyed_mode != "run_files" and dataset_slug in KEYED_DATASETS:
                 self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id)
@@ -478,6 +732,9 @@ class MarketDataStorageWriter:
                     for record in dataset_records
                 ],
             )
+            if dataset_slug in CORPORATE_ACTION_RUN_FILE_DATASETS:
+                protected_corporate_action_paths.add(raw_path)
+                protected_corporate_action_paths.add(normalized_path)
             raw_refs.append(
                 {
                     "ref_type": "raw_object",
@@ -539,6 +796,9 @@ class MarketDataStorageWriter:
                     }
                 )
 
+        if protected_corporate_action_paths:
+            protected_corporate_action_paths.update(extra_protected_corporate_action_paths)
+            self._cleanup_corporate_action_run_files(source=source, protected=protected_corporate_action_paths)
         self._dual_write_daily_bars(grouped, result=result, connector=connector)
         return MarketDataStorageManifest(
             ingest_run_id=result.run.ingest_run_id,
