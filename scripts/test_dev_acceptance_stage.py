@@ -723,7 +723,8 @@ def _oo_book(latest, fills, mismatch=(), unresolved=None):
 
 def _oo_fill(day, price, filled=True, reason=None, symbol="2317.TW"):
     fill = {"symbol": symbol, "decision_time": "2026-11-26T05:30:00Z", "fill_time": f"{day}T05:30:00Z",
-            "price": price, "filled": filled, "reason": None if filled else "no_open_price"}
+            "price": price, "filled": filled, "reason": None if filled else "no_open_price",
+            "decided_exposure": 1.0, "exposure_after": 1.0 if filled else 0.0}
     if reason:
         fill["no_official_open_reason"] = reason
     return fill
@@ -2470,7 +2471,7 @@ def _oo_legacy_journeys(entries):
         jid = path.split("?")[0].rsplit("/", 1)[1]
         symbol, target, occurred, price = entries[jid]
         fill = {"event_type": "paper_fill_simulated", "stage_status": "succeeded", "symbol": symbol,
-                "price": price, "fill_quantity": 10}
+                "price": price, "fill_quantity": 10, "side": "buy"}
         if occurred:
             fill["occurred_at"] = occurred
         decision = {"execution_target_bar_start": target} if target else {}
@@ -2674,3 +2675,63 @@ def test_state_mode_compose_service_probe_uses_container_transport_with_redactio
                               base_env=env, fetch=_served(), container_transport=transport)
     assert seen and "com.docker.compose.service=svc-x" in seen[0]
     assert "TOPSECRETVALUE" not in json.dumps(outcome["results"])
+
+
+# --- the settled decision is the one the book fills (MEMBER-BOOK-DECISION-SESSION-MARKS-20261210) -----
+
+
+def _oo_recorded(tmp_path, symbol, corrected):
+    """The served book of a recorded hosted member (2026-12-10) and its paper settlements as journeys."""
+    from services.execution.lean_runtime import test_member_book_decision_session as recorded
+    from services.execution.lean_runtime.member_virtual_book import MemberVirtualBooks
+
+    fixture = recorded.FIXTURE
+    path = tmp_path / f"{symbol}-{corrected}.json"
+    book = recorded._recorded_book(symbol)
+    if not corrected:
+        book["official_open"] = {"latest_official_bar": "2026-12-09"}
+    recorded._write(path, book)
+    if corrected:
+        MemberVirtualBooks(path, official_open_source=recorded._fixture_bars()).complete_official_opens()
+    [served] = MemberVirtualBooks(path).snapshot()
+    runtime = {"0050.TWSE": "rt-3b65a843", "2317.TWSE": "rt-3252fa75", "2330.TWSE": "rt-ad81501b"}[symbol]
+    entries, sides = {}, {}
+    for number, paper in enumerate(f for f in fixture["paper_fills"] if f["runtime"] == runtime):
+        # The settled session is the newest one, up to the recording day, that opened at the fill price.
+        session = max(d for d, bar in fixture["prices"][symbol].items()
+                      if d <= paper["recorded_at"][:10] and bar["open"] == paper["price"])
+        jid = f"tj_{number}"
+        entries[jid] = (symbol, f"{session}T09:00:00+08:00", paper["recorded_at"], paper["price"])
+        sides[jid] = "buy" if paper["quantity"] > 0 else "sell"
+    journeys = _oo_legacy_journeys(entries)
+
+    def fetch_journeys(request):
+        body = journeys(request)
+        if not request.startswith("/bff/management/trade-journeys?"):
+            body["data"]["stage_events"]["fill_management"]["side"] = sides[request.split("?")[0].rsplit("/", 1)[1]]
+        return body
+
+    return served, fetch_journeys
+
+
+@pytest.mark.parametrize("symbol", ["0050.TWSE", "2317.TWSE", "2330.TWSE"])
+def test_official_open_probe_fails_the_stored_books_and_passes_the_corrected_ones(tmp_path, symbol):
+    probe_module = _official_open_probe(shipped=True)
+    reports = {}
+    for corrected in (False, True):
+        book, journeys = _oo_recorded(tmp_path, symbol, corrected)
+        fetch = _oo_fetch({_OO_PID: _oo_detail({_OO_REF: book}, observed_at="2026-12-10T00:00:00Z")}, journeys)[0]
+        reports[corrected] = probe_module.run(fetch, now=_oo_dt("2026-12-10T01:00:00Z"))
+    assert reports[True]["passed"] is True and reports[True]["failed"] == {}, reports[True]["failed"]
+    assert reports[False]["passed"] is False
+    assert any(f.startswith(("fill_not_the_settled_decision:", "settled_decision_not_in_book:"))
+               for f in reports[False]["failed"][_OO_PID]), reports[False]["failed"]
+
+
+def test_official_open_probe_does_not_judge_direction_for_several_trading_members(tmp_path):
+    probe_module = _official_open_probe(shipped=True)
+    book, journeys = _oo_recorded(tmp_path, "2330.TWSE", False)
+    detail = _oo_detail({_OO_REF: book, "other": book}, observed_at="2026-12-10T00:00:00Z")
+    report = probe_module.run(_oo_fetch({_OO_PID: detail}, journeys)[0], now=_oo_dt("2026-12-10T01:00:00Z"))
+    assert report["decision_not_judged_multi_member"] == [_OO_PID]
+    assert not any("settled_decision" in f for f in report["failed"].get(_OO_PID, []))

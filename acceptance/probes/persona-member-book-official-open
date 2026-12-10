@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # acceptance-owner: MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201
-"""Read-only probe: member virtual books fill at the official session open.
+"""Read-only probe: member virtual books fill at the official session open, on the settled decision.
 
 Every persona that is not retired or archived is read with GET /bff/personas/{id} (after the paginated
 GET /bff/personas?page_size=200); a persona is trading when its owner lifecycle (ownerLifecycleState,
@@ -58,6 +58,15 @@ a missing/unknown/not-lower observed version, and a not-observed row whose membe
 version still fail. A trading persona with no non-removed member and ok surfaces is no_active_members
 (neither failed, pending nor counted). With nothing failed or pending and no book checked, the probe
 exits 77 with reason no_member_books_to_check.
+
+* the decision the paper settlement of session T executed is the one the book fills on T: for a persona
+  with one trading (not virtual_only) member, whose view is the persona's order, every settled session
+  after the member book's first session and up to its newest fill must have a book fill
+  (settled_decision_not_in_book) and that fill's decided_exposure must agree with stage_events.fill_management.side (fill_not_the_settled_decision):
+  a buy needs a long exposure or an exposure above the one held before; a sell needs an exposure that is
+  flat, short or below the one held before. A settlement without a side, or two sides for one session,
+  never proves it (settlement_unverified). With several trading members the paper order is their net view,
+  so the direction is not judged and the persona is listed in decision_not_judged_multi_member.
 
 open_mismatch entries (a recorded open that differs from the official one) are reported, not failed.
 The probe never rolls back a release.
@@ -151,6 +160,49 @@ def judged_fills(book, include_latest=False):
     return out
 
 
+def decision_failures(ref, book, settlements):
+    """Failures where the book does not fill, on a settled session, the decision the settlement executed."""
+    failures = []
+    sides = settlements.get("sides") or {}
+    unverified = settlements.get("unverified") or {}
+    latest = _latest(book)
+    by_code = {}
+    for fill in book.get("fills") or []:
+        if isinstance(fill, dict) and _session(fill.get("fill_time")):
+            by_code.setdefault(_code(fill.get("symbol")), []).append(fill)
+    first = {_code(row.get("symbol")): row.get("first_session")
+             for row in (book.get("official_open") or {}).get("observations") or [] if isinstance(row, dict)}
+    for code, fills in sorted(by_code.items()):
+        if unverified.get("*") or unverified.get(code):
+            continue  # already reported against the fills it could cover
+        fills.sort(key=lambda f: _instant(f["fill_time"]))
+        held, by_day = 0.0, {}
+        for fill in fills:
+            by_day[_session(fill["fill_time"])] = (fill, held)
+            after = _number(fill.get("exposure_after"))
+            held = after if after is not None else _number(fill.get("decided_exposure")) or 0.0
+        newest = max(by_day)
+        for (settled_code, day), side in sorted(sides.items()):
+            if settled_code != code or day < SETTLEMENT_ATTRIBUTION_START or latest is None \
+                    or day > min(latest, newest) or (first.get(code) and day <= first[code]):
+                continue
+            symbol = fills[0].get("symbol")
+            if side not in ("buy", "sell"):
+                failures.append(f"settlement_unverified:{ref}:{symbol}:{day}:settlement_side_{side or 'missing'}")
+                continue
+            if day not in by_day:
+                failures.append(f"settled_decision_not_in_book:{ref}:{symbol}:{day}:settlement={side}")
+                continue
+            fill, before = by_day[day]
+            decided = _number(fill.get("decided_exposure"))
+            if decided is None:
+                failures.append(f"settlement_unverified:{ref}:{symbol}:{day}:decided_exposure_missing")
+            elif not (decided > 0 or decided > before if side == "buy" else decided <= 0 or decided < before):
+                failures.append(f"fill_not_the_settled_decision:{ref}:{symbol}:{day}:settlement={side}:"
+                                f"member_exposure={decided}:held_before={before}")
+    return failures
+
+
 def check_book(ref, book, settlements, stats=None):
     """(failures, mismatches) of one member book that has read an official bar after the build.
 
@@ -205,6 +257,15 @@ def check_book(ref, book, settlements, stats=None):
 LEGACY = "legacy_fill_before_attribution_start"
 
 
+def settlement_side(detail):
+    """The side of the journey's paper fill ("buy"/"sell"), or None."""
+    data = detail.get("data") if isinstance(detail, dict) else None
+    events = data.get("stage_events") if isinstance(data, dict) else None
+    fill = events.get("fill_management") if isinstance(events, dict) else None
+    side = str(fill.get("side") or "").strip().lower() if isinstance(fill, dict) else ""
+    return side or None
+
+
 def settlement_fill(detail):
     """(code, session, price) of one journey detail body, or (code, None, reason) when it proves nothing."""
     data = detail.get("data") if isinstance(detail, dict) else None
@@ -233,8 +294,9 @@ def settlement_fill(detail):
 
 
 def persona_settlements(fetch, pid, since):
-    """{"prices", "unverified", "journeys_read"} of a persona's paper settlements updated since ``since``."""
-    prices, unverified, token, read, legacy = {}, {}, None, 0, 0
+    """{"prices", "sides", "unverified", "journeys_read"} of a persona's paper settlements updated since
+    ``since``."""
+    prices, sides, unverified, token, read, legacy = {}, {}, {}, None, 0, 0
     base = (JOURNEYS + "&persona_id=" + urllib.parse.quote(pid, safe="")
             + "&from=" + urllib.parse.quote(since, safe=""))
     for _ in range(MAX_JOURNEY_PAGES):
@@ -253,7 +315,8 @@ def persona_settlements(fetch, pid, since):
             if read >= MAX_DETAIL_READS:
                 return {"prices": prices, "unverified": {"*": "journey_detail_reads_exceeded"}, "journeys_read": read, "legacy_journeys_skipped": legacy}
             read += 1
-            code, day, value = settlement_fill(fetch(DETAIL.format(urllib.parse.quote(str(journey), safe=""))))
+            detail = fetch(DETAIL.format(urllib.parse.quote(str(journey), safe="")))
+            code, day, value = settlement_fill(detail)
             code = code or _code(row.get("symbol")) or "*"
             if day is None and value == LEGACY:
                 legacy += 1
@@ -263,9 +326,12 @@ def persona_settlements(fetch, pid, since):
                 unverified.setdefault(code, f"settlement_price_conflict:{day}")
             else:
                 prices[(code, day)] = value
+                side = settlement_side(detail)
+                sides[(code, day)] = side if sides.get((code, day), side) == side else "conflict"
         token = _next_token(listing)
         if not token:
-            return {"prices": prices, "unverified": unverified, "journeys_read": read, "legacy_journeys_skipped": legacy}
+            return {"prices": prices, "sides": sides, "unverified": unverified, "journeys_read": read,
+                    "legacy_journeys_skipped": legacy}
     return {"prices": prices, "unverified": {"*": "journey_list_truncated"}, "journeys_read": read, "legacy_journeys_skipped": legacy}
 
 
@@ -487,7 +553,7 @@ def run(fetch, *, now=None) -> dict:
             failed[pid] = failures
     bars = [_latest(book) for books in trading.values() for _, book in books if _latest(book)]
     results, pending, mismatches, checked, expected = {}, {k: list(v) for k, v in pool_pending.items()}, [], 0, 0
-    legacy = {}
+    legacy, multi_member = {}, []
     for pid, books in trading.items():
         expected += len(books)
         obs_at = observed_at_by_persona.get(pid)
@@ -506,11 +572,16 @@ def run(fetch, *, now=None) -> dict:
         if sessions:
             since = (date.fromisoformat(min(sessions)) - timedelta(days=SETTLEMENT_LOOKBACK_DAYS)).isoformat()
             settlements = persona_settlements(fetch, pid, since + "T00:00:00+08:00")
+        traders = [ref for ref, book in books if book.get("virtual_only") is not True]
+        if len(traders) > 1:
+            multi_member.append(pid)
         for ref, book in ready:
             book_failures, book_mismatches = check_book(ref, book, settlements, legacy_fills)
             checked += 1
             failures += book_failures
             mismatches += book_mismatches
+            if traders == [ref]:
+                failures += decision_failures(ref, book, settlements)
         if ready:
             legacy[pid] = {"legacy_journeys_skipped": settlements.get("legacy_journeys_skipped", 0),
                            "legacy_fills_not_settlement_judged":
@@ -525,6 +596,7 @@ def run(fetch, *, now=None) -> dict:
               "personas_listed": len(personas), "personas_read": read, "trading_personas": len(trading),
               "books_expected": expected, "books_checked": checked, "results": dict(sorted(results.items())),
               "failed": failed, "pending": pending, "no_active_members": sorted(empty_pools),
+              "decision_not_judged_multi_member": sorted(multi_member),
               "open_mismatch": mismatches,
               "settlement_attribution_start": SETTLEMENT_ATTRIBUTION_START, "legacy_not_settlement_judged": legacy}
     if failed:
