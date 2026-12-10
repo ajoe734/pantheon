@@ -1,0 +1,20 @@
+{
+ "task": "DEV-PAIR-LEGACY-PIN-HOLD-DELETION-20261210",
+ "generated_by": "Claude",
+ "generated_at": "2026-12-10",
+ "base": "origin/dev 0f76e4621",
+ "criterion_1_removed": "lease_controller_pin_hold, parse_workflow_lease_controller_pins, parse_compensate_lease_controller_pin, _read_repo_file, _unquote_scalar, constants DEPLOY_WORKFLOW_PATH COMPENSATE_SCRIPT_PATH LEASE_CONTROLLER_CHECKOUT_STEP WORKFLOW_LEASE_CONTROLLER_ENV _YAML_BLOCK_SCALAR _WORKFLOW_ENV_EXPR _COMPENSATE_PIN, the held_lease_controller_pin_mismatch state and its summary lines; also the then-unused base64 import and _SHA40. reconcile goes from busy() straight to dispatch.",
+ "criterion_2": "parse_workflow_top_level_env removed; scripts/test_dev_paper_diagnostics_failure_path.py reads DEV_LEASE_CONTROLLER_SHA, DEV_LEASE_CLI_SHA256, DEV_LEASE_WRAPPER_SHA256 from the workflow with a local regex helper _workflow_env.",
+ "criterion_3_no_behaviour_change": "After d61152cea scripts/compensate_cross_repo_release.sh carries no PINNED_LEASE_CONTROLLER_SHA (git grep returns nothing). newest_green_candidate(client, tip, served, ...) and select_pair(...) only return the served backend or a newer dev commit, so the hold's candidate_workflow_pin_mismatch could not fire; the workflow payload pin check in 'Resolve and validate dev payload' stays untouched (.github/workflows/nonprod-deploy.yml not edited).",
+ "criterion_4_tests": "Deleted the pin-hold test section (all tests of the removed hold, including test_pin_hold_preserves_frontend_gate_skips and the parser tests) and the fake client contents support and pin helpers. Local run: scripts/test_auto_deploy_dev_pair.py + scripts/test_dev_paper_diagnostics_failure_path.py = 288 passed, 2 failed (test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201); both failures concern reader-audit sites in unrelated files (collector backfill, agora, ci_test_inventory, lifecycle_projector, ai_status) and none names auto_deploy_dev_pair; this is the known advisory reader-audit drift in the problem register. Not verified on base here (could not create a base worktree: read-only .git).",
+ "ci_test_inventory": "docs/operations/ci-test-inventory.json names no test removed here; no edit needed.",
+ "docs": "docs/deployment/dev-release-trigger.md now describes only the workflow check.",
+ "contract_revision_request": [
+  "docs/operations/problem-register.md still mentions held_lease_controller_pin_mismatch in the WP1.6/RC1 row (outside scoped artifacts, not edited)"
+ ],
+ "criterion_5_delivery": {
+  "merged": "pending",
+  "deployed": "pending first Hourly Publish Cut dev-pair job after merge",
+  "accepted": "pending; cite job and run ids"
+ }
+}
