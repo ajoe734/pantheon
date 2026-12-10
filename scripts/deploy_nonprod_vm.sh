@@ -8478,6 +8478,29 @@ print(str(path.resolve()))
 RESOLVE_COMPOSE_PY
 }
 
+prepare_dev_restore_runtime_env() {
+  # Reload only the host-persistent non-JWT broker/P2 MCP runtime env so a
+  # compensating restore does not recreate the adapter with them reset.
+  # Never invokes the JWT issuer mode; the temp file is removed at once.
+  [[ "${PANTHEON_DEPLOY_ENV:-}" == dev ]] || return 0
+  local script="${PANTHEON_REMOTE_DIR:-$(pwd)}/scripts/issue_dev_paper_principals.py"
+  if [[ -L "${script}" || ! -f "${script}" ]]; then
+    info "persona runtime env helper unavailable; not preserving broker env" >&2
+    return 0
+  fi
+  local tmp_dir env_file rc=0
+  tmp_dir="$(mktemp -d)" || return 0
+  env_file="${tmp_dir}/runtime.env"
+  PANTHEON_ENV=dev python3 "${script}" --output-runtime-env "${env_file}" >/dev/null 2>&1 || rc=$?
+  if [[ "${rc}" == 0 && -f "${env_file}" ]]; then
+    # shellcheck disable=SC1090
+    source "${env_file}"
+  fi
+  rm -f -- "${env_file}"
+  rmdir -- "${tmp_dir}" 2>/dev/null || true
+  return 0
+}
+
 run_dev_artifact_driver() {
   local operation="$1"
   case "${PANTHEON_DEPLOY_ENV}:${PANTHEON_DEPLOY_COMPONENT}" in
@@ -8609,6 +8632,9 @@ ARTIFACT_PY
   local -a fe_manifest_backend_args=()
   if [[ -n "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" && "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}" != "${PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA}" ]]; then
     fe_manifest_backend_args=(--previous-fe-manifest-backend-sha "${PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA:-}")
+  fi
+  if [[ "${operation}" == restore || "${operation}" == restore-final ]]; then
+    prepare_dev_restore_runtime_env
   fi
   with_dev_bff_runtime_env "${runtime_sha}" false \
     python3 "${PANTHEON_DEV_ARTIFACT_DRIVER_PATH}" "${operation}" \
