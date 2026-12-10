@@ -155,6 +155,12 @@ def _two_days(tmp_path, monkeypatch, *, registry, dataset, spec_id="spec-reviewe
                 raise type("HTTPError", (Exception,), {"code": 409})()
             proposals.append(body)
             return {"decision_id": body["decision_id"], "decision_state": "proposed"}
+        if service == "evolution" and method == "GET" and path.startswith("/api/evolution/proposals/"):
+            decision_id = path.rsplit("/", 1)[1]
+            for b in proposals:
+                if b["decision_id"] == decision_id:
+                    return {**b, "decision_state": "proposed", "review_chain": [], "approval_decision_id": None}
+            raise type("HTTPError", (Exception,), {"code": 404})()
         if service == "memory" and method == "POST":
             memory.append(body)
             return {"created": True}
@@ -386,7 +392,8 @@ def test_risk_oppose_becomes_operator_decision_and_never_admits(tmp_path, monkey
     # the next daily cycle neither admits nor opens a second consultation nor queues a second decision
     again = out.day(5)["pool_autonomy"]
     assert again["act"]["receipts"][0]["status"] == "operator_decision_required"
-    assert again["act"]["receipts"][0]["operator_decision"]["status"] == "already_queued"
+    assert again["act"]["receipts"][0]["operator_decision"] == {
+        "decision_id": proposal["decision_id"], "status": "awaiting_operator", "decision_state": "proposed"}
     assert len(out.consult.requests) == 1 and len(out.proposals) == 1
     assert not any(m["artifact_ref"] == "candidate" for m in out.pool.current(PID, TENANT)["members"])
 
