@@ -6027,6 +6027,8 @@ def retirement_r2_case(*, with_replacement_decision=True, replacement_id="rb-r2-
                    timestamp=day + "T10:01:00Z", binding_id=binding["binding_id"])
         out["metadata"].update(decision_id=did, artifact_checksum=checksum, artifact_version=binding["artifact_version"],
                                artifact_id=binding["artifact_id"])
+        # The decision bar is retimed with the plan: the member books date a decision on it.
+        out["metadata"]["market_data"] = {**out["metadata"]["market_data"], "event_time": day + "T05:30:00Z"}
         for member in out["metadata"]["portfolio_member_views"].values():
             member.pop("joined_at", None)
             if binding is new:
