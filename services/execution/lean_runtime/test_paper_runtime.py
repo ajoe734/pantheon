@@ -25,6 +25,7 @@ from services.execution.lean_runtime.paper_runtime import (
     RuntimeTelemetryEmitter,
     _extract_verified_bridge,
 )
+from services.execution.lean_runtime.test_instrument_candidates import write_daily_bars_store
 from services.execution.lean_runtime.runtime_context import (
     PantheonRuntimeContext,
     RuntimeContextSource,
@@ -9538,7 +9539,7 @@ class TestPaperSizingBoundRiskPolicySubmissionRecheck(unittest.TestCase):
         self.addCleanup(tmp_dir.cleanup)
         root = Path(tmp_dir.name)
 
-        # Write real hosted-shaped tw_industry_classification and 20-day tw_price_daily bars
+        # Write real hosted-shaped tw_industry_classification and 20-day bars through the daily bars store writer
         ind_dir = root / "normalized" / "tw_industry_classification" / "date=2026-11-24"
         ind_dir.mkdir(parents=True)
         with (ind_dir / "ingest-ind.jsonl").open("w", encoding="utf-8") as handle:
@@ -9560,30 +9561,11 @@ class TestPaperSizingBoundRiskPolicySubmissionRecheck(unittest.TestCase):
                     )
                     + "\n"
                 )
-        price_dir = root / "normalized" / "tw_price_daily" / "date=2026-11-24"
-        price_dir.mkdir(parents=True)
-        with (price_dir / "ingest-price.jsonl").open("w", encoding="utf-8") as handle:
-            for day_idx in range(1, 21):
-                d_str = f"2026-11-{day_idx:02d}"
-                for sym, vol in (("2330", 1_000.0), ("2303", 50_000.0), ("2317", 10_000.0)):
-                    handle.write(
-                        json.dumps(
-                            {
-                                "source_id": "tw_price_daily",
-                                "symbol": sym,
-                                "event_time": f"{d_str}T06:00:00Z",
-                                "metadata": {
-                                    "normalized_row": {
-                                        "symbol": sym,
-                                        "trade_date": d_str,
-                                        "close": 200.0,
-                                        "volume": vol,
-                                    }
-                                },
-                            }
-                        )
-                        + "\n"
-                    )
+        write_daily_bars_store(
+            root,
+            [f"2026-11-{day_idx:02d}" for day_idx in range(1, 21)],
+            {"2330": 1_000.0, "2303": 50_000.0, "2317": 10_000.0},
+        )
 
         pool_id = "pool-persona-paper-06d4775a9b6a8f63b311"
         blueprint_policy = {
