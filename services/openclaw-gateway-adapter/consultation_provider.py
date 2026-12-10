@@ -36,7 +36,13 @@ from assistant_openclaw_provider import (
     derive_session_user,
 )
 from integrations.openclaw.persona_agent_sync import PERSONA_MEMORY_RECALL_TOOL
-from persona_tool_broker import PURPOSE_PANEL_INTERPRETATION
+from persona_tool_broker import (
+    PURPOSE_PANEL_INTERPRETATION,
+    _auth_refusal_class,
+    adapter_memory_actor_id,
+    adapter_memory_actor_roles,
+    adapter_memory_credential,
+)
 from integrations.openclaw.persona_memory_bridge import (
     fetch_canonical_memory,
     normalize_retrieval_hits,
@@ -533,46 +539,71 @@ def _default_committee_memory_fetcher(
     if not memory_url:
         return None
     adapter_identity = _uses_adapter_memory_identity()
-    actor_prefix = "PANTHEON_OPENCLAW_MEMORY" if adapter_identity else "PANTHEON_MEMORY"
+    if adapter_identity:
+        # One identity: token, actor and roles all come from the adapter's own issued
+        # principal (read per call; unreadable file raises, never falls back).
+        token = adapter_memory_credential() or None
+        actor_id = adapter_memory_actor_id("openclaw-persona-sync")
+        actor_roles = [
+            part.strip()
+            for part in adapter_memory_actor_roles("persona_memory_reader").split(",")
+            if part.strip()
+        ]
+    else:
+        token = _memory_auth_token()
+        actor_id = os.getenv("PANTHEON_MEMORY_ACTOR_ID", "").strip() or "consultation-provider"
+        actor_roles = [
+            part.strip()
+            for part in os.getenv("PANTHEON_MEMORY_ACTOR_ROLES", "").split(",")
+            if part.strip()
+        ] or ["operator"]
     return fetch_canonical_memory(
         memory_url,
         persona_id=persona_id,
-        actor_id=os.getenv(f"{actor_prefix}_ACTOR_ID", "").strip()
-        or ("openclaw-persona-sync" if adapter_identity else "consultation-provider"),
-        actor_roles=[
-            part.strip()
-            for part in os.getenv(f"{actor_prefix}_ACTOR_ROLES", "").split(",")
-            if part.strip()
-        ]
-        or (["persona_memory_reader"] if adapter_identity else ["operator"]),
+        actor_id=actor_id,
+        actor_roles=actor_roles,
         session_id=session_id,
         scope="both",
         query=decision_query,
         limit=COMMITTEE_MEMORY_LIMIT,
-        auth_token=_memory_auth_token(),
+        auth_token=token,
         timeout_seconds=15.0,
     )
 
 
 def _uses_adapter_memory_identity() -> bool:
-    shared_configured = any(
-        os.getenv(key, "").strip()
-        for key in ("PANTHEON_MEMORY_AUTH_TOKEN", "PANTHEON_MEMORY_AUTH_TOKEN_FILE")
-    )
-    return bool(os.getenv("OPENCLAW_ADAPTER_MEMORY_TOKEN_FILE", "").strip()) and not shared_configured
+    """The adapter's own issued principal file wins over the shared deploy variables."""
+    return bool(os.getenv("OPENCLAW_ADAPTER_MEMORY_TOKEN_FILE", "").strip())
 
 
 def _memory_auth_token() -> str | None:
+    if _uses_adapter_memory_identity():
+        return adapter_memory_credential() or None
     from services.runtime_auth import resolve_runtime_manager_auth
 
     token = resolve_runtime_manager_auth(
         token_env_key="PANTHEON_MEMORY_AUTH_TOKEN",
-        token_file_env_key=("OPENCLAW_ADAPTER_MEMORY_TOKEN_FILE"
-                            if _uses_adapter_memory_identity()
-                            else "PANTHEON_MEMORY_AUTH_TOKEN_FILE"),
+        token_file_env_key="PANTHEON_MEMORY_AUTH_TOKEN_FILE",
         default_token="",
     ).token
     return token or None
+
+
+def _committee_memory_refusal_suffix(exc: BaseException) -> str:
+    """Bounded class for an auth refusal; never the token, URL or response body."""
+    import urllib.error
+
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403):
+        detail = ""
+        try:
+            parsed = json.loads(exc.read().decode("utf-8") or "{}").get("detail")
+            detail = parsed if isinstance(parsed, str) else ""
+        except (ValueError, AttributeError, OSError):
+            detail = ""
+        return f": {_auth_refusal_class(exc.code, detail)}"
+    if isinstance(exc, RuntimeError):
+        return ": memory_credential_unavailable"
+    return ""
 
 
 def _tenant_bound_retrieval(
@@ -1622,6 +1653,7 @@ def create_app(
                         retryable=exc.status_code >= 500,
                     )
                 meeting_turn: dict[str, Any] = {}
+                retrieval_error: BaseException | None = None
                 try:
                     if is_meeting:
                         meeting_turn = _validate_meeting_turn(payload.request, persona_id)
@@ -1676,11 +1708,17 @@ def create_app(
                         )
                 except ContributionProviderError:
                     raise
-                except Exception:  # noqa: BLE001 - context failures are recorded
+                except Exception as exc:  # noqa: BLE001 - context failures are recorded
                     retrieval = None
+                    retrieval_error = exc
                 memory_status = "available" if isinstance(retrieval, Mapping) else "unavailable"
                 if is_panel and memory_status == "unavailable":
-                    raise ContributionProviderError("panel committee memory retrieval unavailable")
+                    suffix = ""
+                    if retrieval_error is not None:
+                        suffix = _committee_memory_refusal_suffix(retrieval_error)
+                        if suffix and interpretation is not None and interpretation.get("mode") == FALLBACK_MODE:
+                            suffix += f" (interpretation fallback: {str(interpretation.get('reason') or 'unknown')[:80]})"
+                    raise ContributionProviderError("panel committee memory retrieval unavailable" + suffix)
                 visible_mem = committee_visible_memory(
                     retrieval,
                     persona_id,
