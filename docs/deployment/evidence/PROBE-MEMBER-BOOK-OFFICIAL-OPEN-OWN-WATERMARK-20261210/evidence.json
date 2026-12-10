@@ -1,0 +1,30 @@
+{
+  "task": "PROBE-MEMBER-BOOK-OFFICIAL-OPEN-OWN-WATERMARK-20261210",
+  "owner": "Claude",
+  "status": "implemented_not_merged_not_deployed_not_accepted",
+  "rule": "A book is judged by its own official_open.latest_official_bar. Pending by name when the watermark is missing or older than 2026-12-03; older than the second newest session of its own fills; or member_virtual_books.observed_at is missing or older than 4 days at probe time. Nothing is compared with a source receipt.",
+  "net_lines": {"probe": "+77 -519", "tests": "+121 -879", "total": "+198 -1398 (net -1200)"},
+  "bff_fields_needed": "none missing: official_open.latest_official_bar, fills[].fill_time, meta.surfaces.member_virtual_books.observed_at are already read",
+  "reads": "removed GET /bff/management/data-sources/{id}, data-sources list, /runs and /bff/jobs/job-ingest-*; no new reads; GET only apart from login; no writer; no token printed",
+  "not_changed": ["production code", "acceptance/state_probes.json", "check_book", "judged_fills", "settlement comparison", "legacy boundary", "pool-change and empty-pool states"],
+  "deleted_tests": {
+    "test_official_open_probe_is_pending_while_a_book_has_not_read_the_latest_official_bar": "pending against the newest watermark of other books; replaced by own-watermark pending tests",
+    "test_official_open_probe_keeps_a_book_behind_the_newest_official_bar_pending_even_after_the_build": "pending against target_official_bar of other books; replaced by test_official_open_probe_pends_a_watermark_two_sessions_behind_its_fills",
+    "test_official_open_probe_skips_before_the_first_official_bar_after_deploy": "NO_BOOK exit 77 before a receipt; replaced by test_official_open_probe_pends_a_missing_or_old_watermark_by_name",
+    "test_official_open_probe_waiting_and_qualifying_bar_controls": "NO_BOOK wait and qualifying-bar controls; covered by the pending-only/ready controls in test_official_open_probe_fails_structural_errors_and_pends_unread_watermarks",
+    "test_official_open_probe_root_47182018543_post_switch_prior_session_receipt_via_real_bff": "receipt qualification via real data-sources router",
+    "test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_observed_at_waits": "observation before latest receipt pending",
+    "test_official_open_probe_rejects_empty_non_official_pending_or_failed_receipts_and_handles_later_failure": "empty/non-official/pending/failed receipt rejection",
+    "test_official_open_probe_retained_winner_counterexample_and_independent_job_proof": "run-bound delivery proof via /runs and job-ingest",
+    "test_official_open_probe_fails_on_unavailable_or_missing_official_source_and_supports_list_fallback": "official source unavailable/missing failures and list fallback",
+    "test_official_open_probe_fixed_instant_constant_and_source": "FIXED_INSTANT constant and its sourced docstring",
+    "test_official_open_probe_later_build_time_and_deployed_at_do_not_make_it_pending": "build_time/deployedAt independence of the receipt cutoff",
+    "test_official_open_probe_observation_older_than_latest_receipt_is_pending": "observation_before_latest_official_receipt",
+    "test_official_open_probe_receipt_finished_before_fixed_instant_does_not_qualify": "before_deploy_cutoff receipt"
+  },
+  "rewritten_tests": ["test_official_open_probe_fails_structural_errors_and_pends_unread_watermarks (was ..._even_without_a_post_build_bar)", "helpers _oo_detail/_oo_fetch/_oo_main/_oo_run without source/build/FIXED_INSTANT"],
+  "removed_helpers": ["_oo_official_observed", "_oo_source_detail", "_oo_default_source", "_oo_real_datasources_bff", "_oo_real_jobs_bff", "_oo_ingest_job_payload", "_oo_fixed_scenario"],
+  "new_tests": ["judges_the_1210_book_by_its_own_watermark_without_a_receipt", "fails_a_null_open_older_than_the_watermark_of_the_1210_book", "pends_a_watermark_two_sessions_behind_its_fills", "pends_a_missing_or_old_watermark_by_name", "pends_an_observation_five_days_old_or_missing", "fails_a_fill_price_that_differs_from_the_settlement_with_own_watermark", "passes_two_empty_pools_beside_one_checked_book", "has_no_source_receipt_code_and_the_docstring_states_the_new_rule"],
+  "verification": "scripts/test_dev_acceptance_stage.py: 116 passed",
+  "open": ["AC7 hosted state run is the coordinator's; PR to dev and exact-head review by a different model family are pending"]
+}

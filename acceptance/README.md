@@ -19,6 +19,24 @@ their own daily workflow and report their verdict there. The persona-day probe
 (`acceptance/persona_day.py`, workflow `persona-day-acceptance.yml`) is a daily state probe;
 it is not discovered by the stage.
 
+### Release probe or state probe: one criterion
+
+A **release probe** is answered by the release itself right after the switch, from data that
+existed before it. A probe whose answer waits for or depends on the daily cycle, a daily
+ledger, a natural market or meeting event, data accumulated after the deploy, or an operator
+decision is a **state probe**.
+
+State probes are listed, by probe id with owner and a one-line reason, only in
+`acceptance/state_probes.json` (probe files are not moved or edited). The release stage
+(`dev_acceptance_stage.py run`, the default) does not execute them and names them in the
+`stateProbes` field of its verdict. The same stage in `state` mode runs only the listed probes
+once per weekday from `persona-day-acceptance.yml` against the pair hosted is serving: it
+reads `/bff/version` and the frontend `deployment.json` before and after the probes and a
+changed pair makes that run `pending`. Its verdict artifact (`acceptance-state-verdict-<run>`,
+30 days) names the served pair and each probe with its owner. A state probe that passes on a
+served pair whose backend contains a chain's merge is that chain's hosted acceptance evidence.
+Every listed id must match a probe file in `acceptance/probes` or `scripts/acceptance`.
+
 ### Accepted baseline of record
 
 A release becomes the accepted baseline of record only when its acceptance verdict is `passed`
@@ -35,7 +53,8 @@ One executable, **read-only** probe per feature chain, placed directly in
 | Item | Contract |
 |---|---|
 | Owner | One of the first 20 lines must be `# acceptance-owner: <TASK-ID or chain-id>` (`//` also accepted). A probe without it is recorded as failed. |
-| Input (env) | `ACCEPTANCE_BACKEND_SHA`, `ACCEPTANCE_FRONTEND_SHA`, `ACCEPTANCE_FE_URL`, `ACCEPTANCE_BFF_URL` |
+| Compose service (optional) | One of the first 20 lines may declare `# acceptance-compose-service: <compose-service>` (`//` also accepted) when the probe needs hosted-internal inputs that already live in a running dev container. The stage runs it read-only on the dev VM through `scripts/dev_vm_ssh.sh` inside the running container of that service in compose project `pantheon` with that container's own environment: no runner secret or credential is passed into the container, nothing is written to the container filesystem or image, and the probe plus any helper it imports from `acceptance/` are streamed on stdin while `services/*` modules come from the deployed image. A missing running container (`probe_container_unavailable`) or transport error (`probe_transport_failed`) is recorded `failed`, never `skipped`. Probes without this header run on the runner as before. |
+| Input (env) | `ACCEPTANCE_BACKEND_SHA`, `ACCEPTANCE_FRONTEND_SHA`, `ACCEPTANCE_FE_URL`, `ACCEPTANCE_BFF_URL` (runner probes only; compose-service probes receive only their own container environment) |
 | Exit `0` | passed |
 | Exit `77` | skipped (not applicable to this pair; not a failure) |
 | Any other exit, timeout (300 s), non-executable | failed |
@@ -354,11 +373,11 @@ stdout only, no files, no new writer.
 
 ## daily-bars-volume probe (`acceptance/probes/daily-bars-volume`)
 
-Owner DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125. Read-only: `GET $ACCEPTANCE_SOURCE_INGEST_URL/api/source-ingest/health`, field
+Owner DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125. Declares `# acceptance-compose-service: source-ingest-scheduler`, whose compose environment holds `SOURCE_INGEST_API_URL=http://source-ingest:8097`. Read-only: `GET <base>/api/source-ingest/health` where `<base>` is `ACCEPTANCE_SOURCE_INGEST_URL` if set, else `SOURCE_INGEST_API_URL`, field
 `daily_bars.volume` (optional `ACCEPTANCE_SOURCE_INGEST_TOKEN`, `ACCEPTANCE_DAILY_BARS_FIX_DATE`, default 2026-11-26). It reports the
 number of stored days whose traded value is null on more than 5 % of their traded rows (days the completion has examined; the
 payload also counts `unexamined_days` and `unretained_days`) and fails when any such day is newer than the fix date. Older days
-are reported while the completion fills them. Exit 77 when the URL is unset.
+are reported while the completion fills them. Exit 77 when neither URL variable is set.
 
 ## discovery-pipeline probe (`acceptance/probes/discovery-pipeline`)
 
@@ -388,6 +407,20 @@ system state, so while discovery produces nothing every release verdict stays `f
 instance (the operator wants the acceptance baseline held until discovery works). Bounds: one POST, two GETs, 30 s and 8 MiB each,
 stdout only. Tests: `acceptance/test_discovery_pipeline_day.py` with `fixtures/hosted_discovery_pipeline_20261125.json`, which is
 **reconstructed** from the coordinator's recorded hosted facts of 2026-11-25 (no hosted read by the task worker) and must fail every stage.
+
+## cockpit-roster-under-concurrent-reads probe (`acceptance/probes/cockpit-roster-under-concurrent-reads`)
+
+Task: `ACCEPTANCE-COCKPIT-READ-MODEL-20261209` (RC3 WP3.4, covering the tenant overview read model from `BFF-COCKPIT-TENANT-READ-MODEL-20261209`). Read-only release probe: exit `0` pass, `1` defect, `77` unverifiable (missing env or transport/HTTP error without a defect).
+
+- **Requests and limits.** Uses `ACCEPTANCE_BFF_URL`, `ACCEPTANCE_VIEWER_CLIENT_ID`, and `ACCEPTANCE_VIEWER_CLIENT_SECRET` (never printed): one initial `/bff/auth/dev-login` POST and `/bff/me` GET, `1..5` rounds (`ACCEPTANCE_COCKPIT_ROUNDS`, default `5`) of four concurrent GETs (`/bff/management/cockpit?view=overview`, `/bff/management/quarterly-ranking?view=countdown`, `/bff/management/shell-summary`, `/bff/management/data-sources/summary?page_size=200`) spaced 20 s between round starts, one second `/bff/auth/dev-login` POST of the same account followed by one overview GET with the second token, and one standalone default cockpit GET (`/bff/management/cockpit`, checked for wrong data only). Bounds: 30 s per request, 5 MiB per response, stdout only, zero files written, zero new recurring jobs or persistent writers.
+- **Read model rules** (replacing the retired last-good, cold-round-incomplete, and incomplete-section rules):
+  - Round 1 may answer `meta.read_model.status: building` and is reported as `cold: true` (still rejecting `read_timeout` and wrong data). A `building` answer has read nothing, so one that carries `data.system_health.status: ok` fails (`system_health_ok_while_building`).
+  - From round 2 every overview must answer `meta.read_model.status` `current` or `refreshing`, with every overview section present (`trading_pulse`, `today`, `attention`, `portfolio_book_summary`, `system_health`, `runtime_health`) and no section `unavailable` with reason `read_model_building` or `read_timeout`.
+  - From round 2 `meta.read_model.built_at` must not be later than the probe clock plus 5 s and its age must be at most `refresh_after_seconds + 60` s; no section surface `built_at` may be later than `meta.read_model.built_at`; a section with `last_refresh_error` is printed with its reason in `section_refresh_errors` and fails the round only when its `built_at` is older than 10 minutes (600 s).
+  - After the rounds, the second login of the same account reads the overview once and must not answer `status: building` (proving a new login shares the warm tenant+role read model).
+  - Every round prints `wall_times` (all four concurrent paths) and `overview_wall_seconds`; from round 2 each overview read must finish within 1.5 s of wall time, and more than one slow round among rounds 2 to 5 fails (`overview_slow_rounds_exceeded`).
+- **Roster and wrong-data rules (unchanged).** Overview and countdown view markers, `capital_snapshot` numeric `totalNav` / explicit degradation, `trading_pulse` verified `operator_scope` and `rankings`, and matching `today`, `system_health`, and `runtime_health` totals are enforced on every non-building overview (including kept sections with `last_refresh_error`) and on the standalone default cockpit read.
+- **Tests.** `acceptance/test_cockpit_roster_under_concurrent_reads.py` feeds recorded hosted shapes (building round 1, warm `current`, `refreshing`, section refresh failures younger and older than 10 minutes, slow reads in rounds 2 to 5, second login answering `building`, and roster/wrong-data defects).
 
 ## Tests that import the BFF app (`acceptance/conftest.py`)
 

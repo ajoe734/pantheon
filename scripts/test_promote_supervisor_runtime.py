@@ -2510,7 +2510,8 @@ def test_pid_alive_reaps_an_actual_exited_direct_child():
             raw = Path(f"/proc/{child.pid}/stat").read_text()
             if raw[raw.rfind(")") + 2 :].split()[0] == "Z":
                 break
-            assert time.monotonic() < deadline, "fixture child did not exit"
+            if time.monotonic() >= deadline:
+                pytest.fail("fixture child did not exit")
             time.sleep(.01)
         os.kill(child.pid, 0)  # This succeeds for a zombie, the original defect.
         assert not promotion._pid_alive(child.pid)

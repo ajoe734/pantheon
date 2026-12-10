@@ -1,0 +1,92 @@
+{
+  "task_id": "PAPER-PARKED-PROBE-SAMPLE-SCOPE-20261208",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "register_class": "RC2 Persona detail page actions (paper pause lifecycle); persona-loop owner 77b586b6; problem register not modified in this task",
+  "review": {
+    "status": "pending independent exact-head review",
+    "manifest_frozen_by": "canonical handoff"
+  },
+  "delivery": {
+    "branch": "task/PAPER-PARKED-PROBE-SAMPLE-SCOPE-20261208",
+    "base_ref": "origin/dev",
+    "integrated_base": "bf0f1a02220ce5d122896ca82c47dcec6271d4e4",
+    "implementation_commit": "92f82625d77f837dd2225d05938b48a4ffe1507c",
+    "hosted_acceptance": "pending separate operator acceptance task after a release serves this change; no hosted access, VM/SSH, or key reads performed"
+  },
+  "behavior": [
+    "In acceptance/probes/paper-parked-operator-pause check(), immediately after reading #intraday-pending, an operator-window chain that is not a paused successor skips any decision whose decision_out.timestamp is at or after operator_pause_window.resumed_at. Ordinary trading parked after resume is excluded from pause-sample decisions, waits, failures, and legacy reporting. Decisions parked before resumed_at retain every existing check including settlement_pending waits and resume_release_clock.",
+    "In the covered/eligible branch of check(), a retired-binding expired_no_price settlement with reason superseded_by_publication, fill null, no #intraday-enqueued marker, matching retired_binding_id and retired_at, and no target_open_before_retirement key (the exact schema written by intraday_settlement.supersede_pending_decision prior to PR #8124) is removed from judged decisions and reported in the separate legacy list as pre_r2_superseded:<decision_id>. It never counts as a failure, a wait, or a passing in-scope sample by itself.",
+    "Any superseded_by_publication settlement carrying the target_open_before_retirement key (True or False), or any active/tampered/enqueued superseded_by_publication settlement, continues to fail with eligible_open_expired:<decision_id>.",
+    "All existing R2 and retention checks (operator_paused expiry, target_day and lifecycle event checks, standalone operator_paused_hold deadline closes, held_past_discovery_window checks, paused-successor checks with or without an operator window, and official-open / resume_release_clock checks) remain unchanged.",
+    "The probe remains strictly read-only, retains its 45-day index and 2000-decision per-binding bounds, retains its # acceptance-owner: PAPER-PAUSED-PARKED-RETENTION-20261203 and # acceptance-compose-service: paper-signal-producer headers, and documents both scope rules in its module docstring. Producer, settlement, problem register, and dev deployment gates are not modified."
+  ],
+  "acceptance_mapping": {
+    "1": "acceptance/probes/paper-parked-operator-pause check() skips decisions on non-paused-successor operator-window chains when parse_ts(decision_out.timestamp) >= parse_ts(window['resumed_at']); covered by test_probe_hosted_pause_sample_skips_post_resume_and_isolates_legacy_superseded (cases a and d, including exact resumed_at boundary) plus existing resume_release_clock tests.",
+    "2": "acceptance/probes/paper-parked-operator-pause _is_legacy_pre_r2_superseded() + check() reports pre-#8124 retired superseded_by_publication records without target_open_before_retirement in report['legacy'] instead of failures/waiting/decisions; records with target_open_before_retirement (True or False) or non-retired/corrupted records still fail with eligible_open_expired; covered by test_probe_hosted_pause_sample_skips_post_resume_and_isolates_legacy_superseded (cases b and c) and test_probe_predecessor_non_legacy_rows_and_contract_headers.",
+    "3": "All existing R2, retention, hold-deadline, release-clock, and paused-successor branches are unchanged; covered by all 29 unchanged tests in test_paper_parked_operator_pause.py plus test_probe_paused_successor_chain_unaffected_by_resumed_operator_window and test_probe_predecessor_non_legacy_rows_and_contract_headers.",
+    "4": "test_probe_hosted_pause_sample_skips_post_resume_and_isolates_legacy_superseded replays the hosted 2026-12-08 Hengyue binding chain and real recorded envelopes for (a) HOLD pause sample + unsettled post-resume decision -> exit 0; (b) + predecessor superseded record without key -> exit 0 with 1 legacy entry (and legacy-only -> exit 77); (c) + target_open_before_retirement=True -> exit 1 eligible_open_expired; (d) + unsettled decision parked before resumed_at -> exit 77 settlement_pending. All 32 tests in test_paper_parked_operator_pause.py pass.",
+    "5": "Probe stays read-only (verified by deepcopy store snapshot equality before/after check), retains 45-day PENDING_DISCOVERY_DAYS and 2000-decision bounds, preserves # acceptance-owner: PAPER-PAUSED-PARKED-RETENTION-20261203 and # acceptance-compose-service: paper-signal-producer, and documents both scope rules in its docstring (asserted by test_probe_predecessor_non_legacy_rows_and_contract_headers and scripts/test_dev_acceptance_stage.py).",
+    "6": "Runtime budget recorded below: no new recurring job, emitter, persistent writer, or store read; probe reads the same indexed/pending keys (and fewer settlement/enqueued keys for skipped post-resume decisions).",
+    "7": "Pending separate hosted operator acceptance after a release serves this change (before 2027-01-06T06:59Z when the 2026-12-08 operator_paused sample expires); no hosted read, VM/SSH access, or trading-persona pause performed in this task.",
+    "8": "Zero existing tests weakened, deleted, or had assertions changed."
+  },
+  "fixture_provenance": {
+    "source": "recorded_parked_decision() in services/execution/lean_runtime/test_paper_signal_producer.py",
+    "shape": "Full recorded hosted pending envelope (2317.TW portfolio members, expression, correlation, sizing, metadata) retained; retimed and keyed to the 2026-12-08 hosted Hengyue lineage (rb-3516fc86e6f84649a499fc89f3c562b3 -> rb-2b0df30559154a93902c209b0318d95c -> rb-d2ad01c55c6b4d249260c1f93f74def5), operator_pause_window (2026-12-08T00:50:30.626794Z..2026-12-08T01:10:31.173542Z), HOLD pause sample dec-rb-d2ad01c55c6b4d249260c1f93f74def5-3cbc0494bd12db1471b9744c, post-resume ordinary decision dec-rb-d2ad01c55c6b4d249260c1f93f74def5-0000000000007a2264397444, and pre-#8124 retired predecessor SELL record dec-rb-3516fc86e6f84649a499fc89f3c562b3-4fa7e6314d0fb12dbbe9f8e2. No toy rows."
+  },
+  "changed_assertions": [],
+  "runtime_budget": {
+    "cadence": "On-demand read-only acceptance probe invocation only; no new recurring job or schedule.",
+    "writers": "None. No new file, table, queue, cache, Redis key, emitter, or temporary directory writer is added or modified.",
+    "reads_at_hosted_scale": "No new store read or HTTP endpoint call. Reads the exact same runtime-manager bindings and Redis index/pending/settlement/marker/journey/lifecycle-sent keys bounded at 45 day indexes (PENDING_DISCOVERY_DAYS) and 2000 indexed decisions per binding (fail-closed on excess); decisions skipped at decision_out.timestamp >= resumed_at avoid reading #intraday-settlement and #intraday-enqueued.",
+    "growth_per_day": "0 bytes/day (read-only probe).",
+    "cap": "45 day indexes and 2000 decisions per binding (unchanged); zero persistent storage footprint.",
+    "cleanup": "Not applicable (no persistent writes).",
+    "storage_manifest_registration": "No new writer; no storage-manifest edit required. scripts/check_storage_manifest.py passed with 393 entries and 0 failures."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_parked_operator_pause.py",
+      "exit_code": 0,
+      "passed": 32,
+      "duration_seconds": 2.07
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "passed": 97,
+      "duration_seconds": 33.72,
+      "warnings": "1 existing StarletteDeprecationWarning (httpx/TestClient)"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output $TMPDIR/storage-manifest-check.json",
+      "exit_code": 0,
+      "passed": true,
+      "entries": 393,
+      "failures": []
+    },
+    {
+      "command": "env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL .venv-pantheon/bin/python3 acceptance/probes/paper-parked-operator-pause",
+      "exit_code": 77,
+      "output": "{\"exit_code\": 77, \"waiting\": [\"missing read-only probe configuration\"]}",
+      "meaning": "Expected configuration-missing skip; not hosted acceptance"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m py_compile acceptance/probes/paper-parked-operator-pause services/execution/lean_runtime/test_paper_parked_operator_pause.py",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check origin/dev..HEAD",
+      "exit_code": 0
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending separate operator acceptance task after release serves this change",
+    "command": "Run acceptance/probes/paper-parked-operator-pause read-only inside pantheon-paper-signal-producer-1 with its existing runtime-manager and Redis read environment.",
+    "deadline": "Before 2027-01-06T06:59Z while the 2026-12-08 operator_paused sample records remain retained.",
+    "scope": "Also serves as hosted acceptance of PAPER-PARKED-OPERATOR-PAUSE-R2-20261202 and PAPER-PAUSED-PARKED-RETENTION-20261203; no further trading-persona pause is needed or authorized.",
+    "restrictions": "No VM/SSH access, no operator key reads, and no hosted pause/resume performed in this task."
+  },
+  "residual_findings": []
+}

@@ -1,0 +1,120 @@
+{
+  "task": "ACCEPTANCE-COCKPIT-READ-MODEL-20261209",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "register_class": "RC3 WP3.4",
+  "prerequisite": "BFF-COCKPIT-TENANT-READ-MODEL-20261209 (PR #8693, merge commit 107abd4ae9fa8291353c8567abff4c8737b78434)",
+  "kind": "functional evidence (no VM/SSH/hosted access; hosted verification after release belongs to cockpit coordinator fce0cde2)",
+  "delivery_state": "in_progress_for_review",
+  "artifacts": [
+    "acceptance/probes/cockpit-roster-under-concurrent-reads",
+    "acceptance/test_cockpit_roster_under_concurrent_reads.py",
+    "acceptance/README.md",
+    "docs/deployment/evidence/ACCEPTANCE-COCKPIT-READ-MODEL-20261209/evidence.json"
+  ],
+  "runtime_budget": {
+    "cadence": "per dev release via dev-acceptance-stage (existing stage runner; no new recurring job)",
+    "requests": "2 POST /bff/auth/dev-login (initial + second login after rounds), 1 GET /bff/me, 1..5 rounds (default 5) x 4 concurrent GETs spaced 20 s between round starts, 1 second-login overview GET, 1 standalone default cockpit GET (max 25 requests for 5 rounds)",
+    "limits": "30 s per request, 5 MiB per response, 1..5 rounds bounded",
+    "writers": "zero files written, zero new recurring jobs, zero persistent writers; stdout JSON lines only (existing stage stdout retention cap); daily storage growth 0 bytes"
+  },
+  "acceptance": {
+    "1": "acceptance/probes/cockpit-roster-under-concurrent-reads keeps 30 s/request, 5 MiB/response, 1..5 rounds, 20 s spacing, 4 concurrent GETs, standalone default cockpit check, exit codes 0/1/77, and all roster/wrong-data checks; replaces last-good, cold-round-incomplete, and incomplete-section rules with read model rules; sets # acceptance-owner: ACCEPTANCE-COCKPIT-READ-MODEL-20261209.",
+    "2": "Round 1 allows meta.read_model.status=building and reports cold=true (while still rejecting read_timeout and wrong data); from round 2 every overview requires status current or refreshing, all 6 overview data sections present (trading_pulse, today, attention, portfolio_book_summary, system_health, runtime_health), and no section unavailable with reason read_model_building or read_timeout.",
+    "3": "From round 2 meta.read_model.built_at <= probe clock + 5 s and age <= refresh_after_seconds + 60 s; no section built_at > meta.read_model.built_at; any section with last_refresh_error is emitted in section_refresh_errors with its reason and fails the round only when its built_at is older than 10 minutes (600 s).",
+    "4": "After the rounds main() performs a second POST /bff/auth/dev-login with the same viewer credentials and reads /bff/management/cockpit?view=overview once with the second token; check(..., allow_building=False) fails if status is building.",
+    "5": "Every round measures and prints wall_times for all 4 concurrent paths and overview_wall_seconds; from round 2 overview wall time > 1.5 s marks overview_slow=true and >1 slow round among rounds 2..5 fails with overview_slow_rounds_exceeded.",
+    "6": "acceptance/test_cockpit_roster_under_concurrent_reads.py feeds real recorded read-model shapes (building round 1, warm current, refreshing, section refresh failures <=10m and >10m, slow reads in rounds 2..5, second login answering building, cash-only paper books with last_fill_at 2026-12-03T23:36:20Z and 2026-12-07T23:35:59Z); zero files written and zero new writers; acceptance/README.md documents the new rules; every changed or replaced test assertion is justified below."
+  },
+  "changed_assertions": [
+    {
+      "test": "test_paths_and_owner_header_match_overview_contract",
+      "change": "Updated expected # acceptance-owner header from ACCEPTANCE-COCKPIT-ROSTER-PROBE-LAST-GOOD-20261207 to ACCEPTANCE-COCKPIT-READ-MODEL-20261209.",
+      "why": "Required by AC 1."
+    },
+    {
+      "test": "test_hosted_shaped_overview_body_passes_check and overview_body() fixture",
+      "change": "Updated overview_body() to include meta.read_model, attention section, per-surface built_at, and real hosted last_fill_at timestamps (2026-12-03T23:36:20Z, 2026-12-07T23:35:59Z) separate from as_of; added assertions for cold=False and read_model_status=='current'.",
+      "why": "Matches the merged BFF-COCKPIT-TENANT-READ-MODEL-20261209 contract; all pre-existing roster/view/capital assertions remain intact."
+    },
+    {
+      "test": "test_capital_snapshot_requires_explicit_status",
+      "change": "Changed non-timeout degraded/unavailable fixture reason from read_timeout to capital_read_error and added an explicit failure assertion for status=unavailable with reason=read_timeout.",
+      "why": "AC 2 and BFF_API_CONTRACT.md forbid reason=read_timeout on overview; explicit non-timeout degraded/unavailable states are still verified to pass while read_timeout is now verified to fail (stronger check)."
+    },
+    {
+      "test": "test_four_concurrent_gets_five_rounds_twenty_seconds_apart",
+      "change": "Wired fetch_second_login into probe['run'] and added assertions verifying wall_times and overview_wall_seconds on all 5 rounds plus the emitted second_login report.",
+      "why": "Covers AC 4 and AC 5 without weakening the 4-way barrier concurrency, 20 s spacing, or 5-round assertions."
+    },
+    {
+      "test": "test_main_uses_stage_viewer_and_only_login_writes",
+      "change": "Updated POST count assertion from 1 to 2 and total requests for rounds=1 from 7 to 9, and added assertion that the second overview GET carries Bearer test-token-2 from the second login POST.",
+      "why": "Required by AC 4 and brief ('keep the login and request and byte limits as they are and add only the second login')."
+    },
+    {
+      "test": "test_root_47880246529_round4_incomplete_trading_pulse_naming -> test_root_47880246529_round4_read_timeout_fails and test_incomplete_pulse_still_requires_positive_health_totals",
+      "change": "Updated expected failure code from trading_pulse_incomplete_read to trading_pulse_unavailable_read_timeout (plus management_cockpit_read_timeout) while preserving all non-spurious and health-total assertions.",
+      "why": "AC 1 and AC 2 replace incomplete_read rules with explicit unavailable read_model_building / read_timeout rejection."
+    }
+  ],
+  "replaced_tests": [
+    {
+      "previous": "test_each_overview_section_incomplete_read_uses_own_failure_name",
+      "replacement": "test_each_overview_section_forbidden_unavailable_reason_fails (all 5 surface sections x read_model_building and read_timeout) + test_missing_overview_data_section_fails (all 6 data sections)",
+      "why": "AC 1 and AC 2 replace incomplete_read checks with explicit section-presence and read_model_building/read_timeout checks across all overview sections."
+    },
+    {
+      "previous": "test_cached_sections_within_age_limit_pass_with_age_reported, test_cached_section_older_than_limit_or_future_timestamp_fails, test_cached_section_without_staleness_marker_or_degraded_status_fails, test_health_served_from_cache_is_a_defect, test_main_honors_max_age_env_and_rejects_invalid",
+      "replacement": "test_warm_and_refreshing_reads_and_built_at_skew_and_age_bounds, test_section_built_at_after_read_model_or_invalid_fails, test_section_refresh_error_younger_passes_and_older_than_10_minutes_fails",
+      "why": "BFF-COCKPIT-TENANT-READ-MODEL-20261209 removed meta.last_good_sections, staleness.served_from=cache, and last-good max-age env vars; AC 1 and AC 3 replace them with meta.read_model.built_at, refresh_after_seconds + 60 s, section built_at <= meta.read_model.built_at, and 10-minute last_refresh_error staleness."
+    },
+    {
+      "previous": "test_wrong_data_rules_apply_to_cached_content",
+      "replacement": "wrong-data assertion inside test_section_refresh_error_younger_passes_and_older_than_10_minutes_fails",
+      "why": "Remembered previous section values are now identified by last_refresh_error (not staleness.served_from=cache) and still enforce roster/wrong-data checks."
+    },
+    {
+      "previous": "test_cold_round_1_incomplete_reports_and_does_not_fail_while_rounds_2_to_5_fail",
+      "replacement": "test_building_round_1_reported_as_cold_while_round_2_fails + test_second_login_answering_building_fails_and_warm_passes + test_slow_overview_reads_and_wall_times_in_rounds_2_to_5",
+      "why": "AC 1, AC 2, AC 4, and AC 5 replace cold_round_incomplete with round 1 meta.read_model.status=building (cold), round 2+ warm/refreshing + 1.5 s wall-time rule, and second-login non-building proof."
+    }
+  ],
+  "verification": {
+    "python": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v acceptance/test_cockpit_roster_under_concurrent_reads.py",
+        "exit_code": 0,
+        "summary": "72 passed in 1.74s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+        "exit_code": 0,
+        "summary": "121 passed in 30.67s (verifies probe discovery, executable bit, owner header, and exit 77 without credentials)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_acceptance_workflows_truthful.py",
+        "exit_code": 0,
+        "summary": "6 passed in 0.73s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "summary": "passed=true, failures=[]"
+      },
+      {
+        "command": "Calibrated BFF cross-check (probe['check'] and probe['run'] against calibrated_control_room_client real responses: building round 1/2, warm current, second login sharing warm copy, refreshing, PermissionError last_refresh_error young vs +11m stale, full 2-round run + second login + default cockpit)",
+        "exit_code": 0,
+        "summary": "CALIBRATED_BFF_CROSS_CHECK=PASS (exit 0; round 1 wall 0.19 s, round 2 wall 0.046 s, second_login passed=True status=current, default_cockpit passed=True)"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RF-1",
+      "location": "services/control-plane/bff/management_read_models/service.py:6615-6630",
+      "description": "In compose_management_cockpit_sections, when runtime_health is unavailable (e.g. during CockpitReadModel._building() or when runtime_health was never built) and therefore lacks a groups list, rt_group is {}, rt_group.get('status') is None, and sys_health_status falls into the else branch producing system_health.status='ok' with summary='System status unavailable.' and trading_runtimes_total=None. Outside this probe task's artifact scope; probe handles null trading_runtimes_total specifically while runtime_health is read_model_building/read_timeout so round 1 building does not false-fail, and flags this BFF defect for the coordinator to attach to RC3 / cockpit chain."
+    }
+  ]
+}

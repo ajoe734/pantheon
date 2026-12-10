@@ -108,7 +108,6 @@ def _body():
 
 def test_matching_live_spec_is_one_read_and_does_not_wait_for_the_registry_lock(env):
     import threading
-    import time
     from integrations.openclaw.persona_agent_sync import agent_registry_lock
 
     gateway, client = env
@@ -126,13 +125,26 @@ def test_matching_live_spec_is_one_read_and_does_not_wait_for_the_registry_lock(
     thread = threading.Thread(target=writer, daemon=True)
     thread.start()
     assert held.wait(5)
-    started = time.monotonic()
-    result = client.post(provisioning.ENSURE_PATH, json=_body(), headers=headers())
-    elapsed = time.monotonic() - started
+    box, answered = {}, threading.Event()
+
+    def ensure():
+        box["result"] = client.post(provisioning.ENSURE_PATH, json=_body(), headers=headers())
+        answered.set()
+
+    caller = threading.Thread(target=ensure, daemon=True)
+    caller.start()
+    # Event proof: the answer arrives while the writer still holds the lock. A request that
+    # waited for the lock could only answer after release.set() below (the wait is a hang
+    # guard, not an elapsed-time bound).
+    answered.wait(5)
+    answered_while_locked = answered.is_set() and not release.is_set()
     release.set()
     thread.join(5)
+    caller.join(15)
+    result = box["result"]
+    assert answered_while_locked
     assert result.status_code == 200 and result.json()["changed"] is False
-    assert calls == ["config.get"] and elapsed < 2
+    assert calls == ["config.get"]
     assert len(gateway.patches) == 1  # never re-patched an agent that already matches
 
 
@@ -158,4 +170,37 @@ def test_slow_first_provisioning_answers_in_progress_then_ready(env, monkeypatch
     monkeypatch.setenv(provisioning.ENSURE_WAIT_ENV, "10")
     ready = client.post(provisioning.ENSURE_PATH, json=_body(), headers=headers())
     assert ready.status_code == 200 and ready.json()["status"] == "ready"
+    assert len(gateway.patches) == 1
+
+
+def test_a_flight_that_finished_before_its_callback_does_not_hang_the_caller(env, monkeypatch):
+    """CONSULT-ENSURE-CALLBACK-DEADLOCK-20261202: add_done_callback runs
+    the callback at once when the future is already done, and the callback takes
+    _flight_lock. Registered under that lock, the request thread waited on itself
+    forever; the Branch CI runtime suite hung on it intermittently."""
+    import threading
+    from concurrent.futures import Future
+
+    gateway, client = env
+
+    class FinishesBeforeCallback:  # the worker won the race against the caller
+        def submit(self, fn, *args):
+            done = Future()
+            done.set_result(fn(*args))
+            return done
+
+    monkeypatch.setattr(provisioning, "_pool", FinishesBeforeCallback())
+    # A private lock and table: if this regresses, only they stay held, not the
+    # module's, so later tests in this process still run.
+    monkeypatch.setattr(provisioning, "_flight_lock", threading.Lock())
+    monkeypatch.setattr(provisioning, "_flights", {})
+    answer = {}
+    caller = threading.Thread(
+        target=lambda: answer.update(r=client.post(provisioning.ENSURE_PATH, json=_body(), headers=headers())),
+        daemon=True)
+    caller.start()
+    caller.join(10)
+    assert not caller.is_alive(), "ensure waited on its own _flight_lock"
+    assert answer["r"].status_code == 200 and answer["r"].json()["status"] == "ready"
+    assert provisioning._flights == {} and not provisioning._flight_lock.locked()
     assert len(gateway.patches) == 1

@@ -94,7 +94,26 @@ def _reset_sweep_state():
 
 
 @pytest.fixture(autouse=True)
-def reset_store():
+def reset_store(monkeypatch):
+    # Lifecycle regressions use an external-HTTP-only Capital fake. Tests of
+    # missing readers explicitly remove these settings.
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_URL", "http://capital.test")
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_TOKEN", "synthetic-capital-reader")
+    monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", raising=False)
+
+    def capital_get(method, url, headers, body):
+        from urllib.parse import unquote
+        assert method == "GET" and body is None
+        key = unquote(url.rsplit("/", 1)[1])
+        incident = next((i for i in evo_main.incident_store.list_incidents()
+                         if i.persona_capital_binding_id == key), None)
+        if incident is None:
+            return 404, {}
+        return 200, {"binding_id": key, "tenant_id": headers["X-Tenant-Id"],
+                     "capital_pool_id": incident.capital_pool_id,
+                     "persona_id": "persona-test-owner", "status": "active"}
+
+    monkeypatch.setattr(evo_main, "_binding_owner_transport", capital_get)
     evo_main.store._decisions.clear()
     if evo_main.store._storage_path and evo_main.store._storage_path.exists():
         evo_main.store._storage_path.unlink()
@@ -3680,3 +3699,164 @@ def test_daily_sweep_strategy_incident_keeps_cooldown_rule():
     assert body["created_decisions"] == 1
     assert body["cooldown_blocked"] == 1
     assert body["infrastructure_skipped"] == 0
+
+
+@pytest.mark.parametrize("failure", ["absent", "unavailable", "revoked", "wrong_pool", "wrong_tenant"])
+def test_bound_sweep_defers_failed_attribution_then_retries_original_incident(monkeypatch, failure):
+    incident = _drift_incident()
+    evo_main.incident_store.create_incident(incident)
+    restored_transport = evo_main._binding_owner_transport
+    with monkeypatch.context() as failed:
+        if failure == "absent":
+            for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+                failed.delenv(key, raising=False)
+        else:
+            def rejected(method, url, headers, body):
+                status, row = restored_transport(method, url, headers, body)
+                if failure == "unavailable":
+                    return 503, {}
+                field, value = {"revoked": ("status", "revoked"),
+                                "wrong_pool": ("capital_pool_id", "another-pool"),
+                                "wrong_tenant": ("tenant_id", "foreign-tenant")}[failure]
+                return status, {**row, field: value}
+            failed.setattr(evo_main, "_binding_owner_transport", rejected)
+        deferred = client.post("/api/evolution/daily-sweep", json={
+            "sweep_id": "original-sweep", "incident_ids": [incident.incident_id], "max_incidents": 1})
+        assert deferred.status_code == 200, deferred.text
+        assert deferred.json()["created_decisions"] == 0
+        assert deferred.json()["skipped_incidents"] == 1
+        assert deferred.json()["items"][0]["reason"]
+        assert evo_main.store.list_all() == []
+
+    admitted = client.post("/api/evolution/daily-sweep", json={
+        "sweep_id": "original-sweep", "incident_ids": [incident.incident_id], "max_incidents": 1})
+    assert admitted.status_code == 200, admitted.text
+    assert admitted.json()["created_decisions"] == 1
+    decision = evo_main.store.list_all()[0]
+    assert decision.persona_id == "persona-test-owner"
+    assert decision.linked_incident_id == incident.incident_id
+    before = decision.to_dict()
+    # Existing decisions retain their original identity and need no reader.
+    for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    replay = client.post("/api/evolution/daily-sweep", json={"incident_ids": [incident.incident_id]})
+    assert replay.json()["existing_decisions"] == 1
+    assert evo_main.store.get(decision.decision_id).to_dict() == before
+
+
+def test_unbound_incident_source_proposal_needs_no_capital_reader(monkeypatch):
+    for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    body = {**LOW_RISK_BODY, "decision_id": uid(),
+            "metadata": {"source": "incident_postmortem"}}
+    response = client.post("/api/evolution/proposals", json=body)
+    assert response.status_code == 201, response.text
+    assert response.json()["persona_id"] is None
+
+
+def test_persona_claim_without_binding_is_rejected_422_not_silently_dropped(monkeypatch):
+    for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    decision_id = uid()
+    body = {**LOW_RISK_BODY, "decision_id": decision_id,
+            "metadata": {"source": "incident_postmortem", "persona_id": "unverified"}}
+    response = client.post("/api/evolution/proposals", json=body)
+    assert response.status_code == 422, response.text
+    assert evo_main.store.get(decision_id) is None
+
+
+def test_direct_linked_incident_cannot_omit_required_binding_reference(monkeypatch):
+    incident_id = _seed_incident_and_postmortem("pm-direct-bound")
+    for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    decision_id = uid()
+    response = client.post("/api/evolution/proposals", json={
+        **LOW_RISK_BODY, "decision_id": decision_id, "linked_incident_id": incident_id})
+    assert response.status_code == 503, response.text
+    assert evo_main.store.get(decision_id) is None
+
+
+def test_legacy_unattributed_decision_is_never_upgraded_by_delivery_replay():
+    from services.evolution.models import ProposeRequest
+    incident = _drift_incident()
+    evo_main.incident_store.create_incident(incident)
+    proposal = postmortem_delivery_request()["delivery_event"]["payload"]["proposal"]
+    proposal.update(capital_pool_id=incident.capital_pool_id,
+                    metadata={"source": "postmortem.published",
+                              "persona_capital_binding_id": incident.persona_capital_binding_id})
+    body = postmortem_delivery_request(proposal=proposal)
+    # Seed a pre-correction, unattributed owner record, without running historical ingress.
+    legacy = evo_main._build_proposed_decision(
+        ProposeRequest(**body), require_local_postmortem=False, persona_id_override=None)
+    evo_main.store.put(legacy)
+    before = legacy.to_dict()
+    response = client.post("/api/evolution/proposals", json=body)
+    assert response.status_code == 409, response.text
+    assert evo_main.store.get(legacy.decision_id).to_dict() == before
+    assert evo_main.proposal_inbox.for_decision_unlocked(legacy.decision_id) == []
+
+
+def test_sweep_lookup_count_respects_requested_cap_and_existing_decisions(monkeypatch):
+    for index in range(3):
+        evo_main.incident_store.create_incident(_recorded_shape_incident(
+            f"inc-bounded-{index}", artifact_id=f"artifact-bounded-{index}",
+            persona_capital_binding_id=f"pcb-bounded-{index}"))
+    calls = []
+    transport = evo_main._binding_owner_transport
+
+    def counted(*args):
+        calls.append(args)
+        return transport(*args)
+
+    monkeypatch.setattr(evo_main, "_binding_owner_transport", counted)
+    first = client.post("/api/evolution/daily-sweep", json={"max_incidents": 2})
+    assert first.json()["scanned_incidents"] == first.json()["created_decisions"] == 2
+    assert len(calls) == 2
+    assert all(call[0] == "GET" and call[3] is None for call in calls)
+    replay = client.post("/api/evolution/daily-sweep", json={"max_incidents": 2})
+    assert replay.json()["existing_decisions"] == 2
+    # Linked prefix is skipped without budget; the remaining candidate continues.
+    assert replay.json()["created_decisions"] == 1
+    assert len(calls) == 3
+
+
+def test_sweep_linked_prefix_does_not_starve_newer_candidate_across_ticks():
+    for index in range(2):
+        evo_main.incident_store.create_incident(_recorded_shape_incident(
+            f"inc-prefix-{index}", artifact_id=f"artifact-prefix-{index}",
+            persona_capital_binding_id=f"pcb-prefix-{index}"))
+    first = client.post("/api/evolution/daily-sweep", json={"max_incidents": 1}).json()
+    second = client.post("/api/evolution/daily-sweep", json={"max_incidents": 1}).json()
+    assert first["created_decisions"] == 1
+    assert second["created_decisions"] == 1
+    assert second["existing_decisions"] == 1
+    assert len(evo_main.store.list_all()) == 2
+
+
+def test_sweep_default_schedule_bounds_slow_reader_and_defers_rest():
+    from services.evolution.sweep import READER_BUDGET_DEFERRED_REASON, run_daily_sweep
+    for index in range(3):
+        evo_main.incident_store.create_incident(_recorded_shape_incident(
+            f"inc-slow-{index}", artifact_id=f"artifact-slow-{index}",
+            persona_capital_binding_id=f"pcb-slow-{index}"))
+    now = [0.0]
+    calls = []
+
+    class SlowOwner:
+        def resolve_binding_persona(self, binding_id, **kwargs):
+            calls.append(binding_id)
+            now[0] += 15.0  # worst-case PoolOwner call
+            return {"persona_id": "persona-test-owner"}
+
+    result = run_daily_sweep(
+        incident_store=evo_main.incident_store, decision_store=evo_main.store,
+        binding_owner=SlowOwner(), clock=lambda: now[0])  # no max_incidents: real schedule
+    assert len(calls) == 1
+    assert result.created_decisions == 1
+    assert [i.reason for i in result.items if i.status == "skipped"] == [READER_BUDGET_DEFERRED_REASON] * 2
+    # Resend continues with the deferred candidates.
+    now[0] = 0.0
+    again = run_daily_sweep(
+        incident_store=evo_main.incident_store, decision_store=evo_main.store,
+        binding_owner=SlowOwner(), clock=lambda: now[0])
+    assert again.existing_decisions == 1 and again.created_decisions == 1

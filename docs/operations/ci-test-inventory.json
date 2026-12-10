@@ -211,18 +211,6 @@
    "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
   },
   {
-   "path": "scripts/test_isolated_l12_provider_workflow.py",
-   "owner": "domain:delivery-scripts",
-   "reason": "failed when run once on the development host: 3 failed, 22 passed in 2.40s",
-   "failing_tests": [
-    "scripts/test_isolated_l12_provider_workflow.py::test_tempgit_multipayload_fetch_and_mismatch_guard",
-    "scripts/test_isolated_l12_provider_workflow.py::test_hosted_mode_is_explicit_and_mutually_exclusive",
-    "scripts/test_isolated_l12_provider_workflow.py::test_hosted_validation_guard_script"
-   ],
-   "measured": "2026-11-19",
-   "action": "owning domain fixes the test or the code under test, then removes this entry; not edited in CI-EVERY-TEST-FILE-RUNS-20261119"
-  },
-  {
    "path": "scripts/test_nightly_publish_cut.py",
    "owner": "domain:delivery-scripts",
    "reason": "failed when run once on the development host: 1 failed in 0.29s",

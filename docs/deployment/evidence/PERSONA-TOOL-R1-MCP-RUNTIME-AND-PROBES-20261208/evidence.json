@@ -1,0 +1,71 @@
+{
+  "task_id": "PERSONA-TOOL-R1-MCP-RUNTIME-AND-PROBES-20261208",
+  "title": "Wire OpenClaw MCP runtime registration, DEV-A production caller, and non-trivial hosted probes (R1)",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_dev_sha": "174b686f7",
+  "depends_on": [
+    "PERSONA-TOOL-R2-OWNER-VERIFIED-AUTHORITY-20261208",
+    "PERSONA-TOOL-R1-P0C-P1B-LIVE-ACTIVATION-20261208"
+  ],
+  "problem_register_classes": [
+    "R1"
+  ],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "summary": "Source + focused tests. Nothing is activated: every new flag defaults off and hosted acceptance is not claimed.",
+  "acceptance_mapping": {
+    "ac1_mcp_runtime_registration": {
+      "registration": "integrations/openclaw/persona_agent_sync.py ensure_governed_mcp_servers / governed_mcp_activation / build_governed_mcp_server_entry / deny_all_agent_violations; adapter routes POST+GET /api/openclaw-adapter/agents/mcp/governed-servers (service-token authenticated by the existing /agents prefix middleware); node --stdio entrypoints in market_data_mcp.ts and research_authority_mcp.ts",
+      "production_caller": "services/openclaw-gateway-adapter/main.py start_governed_mcp_reconcile: daemon thread started on adapter startup calls ensure_governed_mcp_servers, retries on failure and re-converges every PERSONA_MCP_RECONCILE_INTERVAL_SECONDS (900); the manual POST route remains",
+      "policy": "registered only when PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED AND owner approval AND a per-server activation flag are on; credential-free entry (command node, args [dist/<server>.js, --stdio], env = activation flags only); readback verified; foreign servers untouched; deactivation removes; Consultation deny-all agents re-read after the write and the write is rolled back on a violation",
+      "worker_routing": "adapter image has no statsmodels/vectorbt/QuantLib/pyarrow. Market snapshot parquet read -> research-orchestrator-svc POST /internal/persona-market-data/v1/snapshot (broker http_market_data_get, dedicated bearer PERSONA_MARKET_DATA_SERVICE_TOKEN, key allowlist, read-only source-ingest mount); backtest/pricing -> research-orchestrator-svc POST /internal/persona-research/v1/{backtest,pricing} (broker _http_research_compute_call, dedicated bearer PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN; vectorbt/QuantLib are no longer imported in the adapter; round-trip tested in services/research/tests/test_persona_market_data_service.py); statsmodels diagnostics -> new research-worker-gateway-compute-svc built from services/research/Dockerfile (dependency-bearing lock)",
+      "memory_bound": "compute worker mem_limit 1536m default (env override), sandbox RESEARCH_WORKER_GATEWAY_SANDBOX_MEMORY_MB 1024 < limit, max active jobs 1 (RESEARCH_WORKER_GATEWAY_COMPUTE_MAX_ACTIVE_JOBS) so jobs x sandbox (1024 MiB) < mem_limit 1536m, enforced by test_persona_tool_mcp_runtime_compose_contract.py; profile 'research' only (not 'root') because services in 'root' need a measured peak in the memory-budget evidence, which does not exist yet"
+    },
+    "ac2_deva_production_caller": {
+      "caller": ".orchestrator/development_bridge/persona_tool_gap_pump.py pump_persona_tool_gaps + sync_drained_receipts, hooked into supervisor.drain_assistant_dev_packet_inbox (before drain and on drained receipts); HTTP only (no services.* import), gated by PANTHEON_PERSONA_TOOL_GAP_PUMP_ENABLED, per-persona list bounded (20 personas x 50 requests)",
+      "owner_readback": "services/persona/tool_capability_requests.py record_engineering_sync + POST /api/personas/{id}/tool-capability-requests/{rid}/engineering-sync: digest-bound (409 on mismatch), mutation roles + persona-plane owner only, profile_changed forced false, terminal state is final: never reactivated and never relabelled as another terminal state (declined/rejected are not turned into revoked); the pump skips declined/rejected records"
+    },
+    "ac3_probes": {
+      "P1-A": "acceptance/probes/persona-tool-capability-request-readback: previously approved then revoked/expired revisions are no longer false-failed (only a still-effective revoked revision fails); profile_changed checked against the independent tool-profile revision lineage; header # acceptance-compose-service: persona",
+      "P1-B": "acceptance/probes/persona-tool-profile-revision-readback + acceptance/persona_tool_profile_revision_check.py (services/persona/probe_tool_profile_revision_readback.py delegates): fails when an approved grant is missing from owner effective tools or the live Gateway profile, when the Gateway lacks the active revision, or a revoked grant is still effective; no grant-bound revision -> not applicable (77)",
+      "DEV-A": "acceptance/probes/persona-tool-gap-intake-readback + acceptance/persona_tool_gap_intake_check.py: fails for revoked/expired/rejected/never-approved engineering requests, wrong decision_kind, missing owner receipt; supervisor-host probe_persona_tool_gap_intake.py reuses admission_failures and exits 77 (never 0) when the supervisor receipt cannot be read",
+      "DEV-B": "acceptance/probes/persona-tool-mcp-registration-readback + acceptance/persona_mcp_registration_check.py: live Gateway mcp.servers vs owner activation parity, no credential in registration, deny-all preserved; empty environment -> 77",
+      "P2-C": "acceptance/probes/persona-research-authority-readback + acceptance/persona_research_authority_check.py (compose service research-orchestrator-svc): drives the real fetch_registry_strategy_spec_entry/_registry_approved_spec against the live registry; forged id must be refused by the registry (unreachable = fail); research-orchestrator-svc now has PANTHEON_TENANT_ID (probe no longer always skips) and fetch_registry_strategy_spec_entry falls back to the orchestrator registry-reader token PANTHEON_REGISTRY_SERVICE_TOKEN(_FILE) when the alpha-replication token is unset; with PANTHEON_PROBE_STRATEGY_SPEC_ID also cross-tenant and tampered checksum/decision/spec refusal"
+    },
+    "ac4_tests": "see verification"
+  },
+  "verification": {
+    "passed": [
+      ".orchestrator/development_bridge/tests/test_persona_tool_gap_pump.py (4) + test_persona_tool_gap_intake.py (12)",
+      "acceptance/test_persona_tool_probes.py (26): each probe passes on valid state and fails on the regression it targets",
+      "integrations/openclaw/test_governed_mcp_registration.py (7), test_persona_agent_sync.py, test_persona_ooda_runtime.py",
+      "services/research/tests/test_persona_market_data_service.py (5, incl. compute HTTP round trip and registry read token)",
+      "scripts/test_dev_acceptance_stage.py (100), test_compose_memory_limits.py, test_persona_tool_mcp_runtime_compose_contract.py (3), compose contract suites (persona cycle owner ports, provisioning, l12, storage manifest)",
+      "services/persona/test_tool_capability_requests.py + test_tool_profile_revisions.py (25), test_persona_cycle_controller.py (139 passed, 1 deselected)",
+      "tsc --noEmit on the plugin passed (no @types/node available on this host)"
+    ],
+    "not_run_or_environment_limited": [
+      "4 services/openclaw-gateway-adapter/test_persona_tool_broker.py tests and test_persona_cycle_controller.py::test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker need `npm ci`/`npm run build` (no registry access/tsc on this host); they fail for that reason and were not run to green here",
+      "5 .orchestrator/development_bridge/tests/test_dev_bridge_reliability.py authoritative-dispatch tests fail in this sandbox (drain errorCount 1); the drain path is untouched except an env-gated call before it, not diagnosed further, not confirmed pre-existing on a clean base",
+      "no hosted run, no live Gateway `openclaw config set mcp.servers` run: the CLI contract for mcp.servers follows the existing agents.list config get/set pattern and is covered only against a fake Gateway"
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "new_jobs": 0,
+    "new_tables": 0,
+    "writers": "none new: pump writes through the existing bridge inbox/receipts (already registered and pruned by DEV-A) and the existing ToolCapabilityRequest record; gateway mcp.servers is a bounded config object (2 governed entries)",
+    "new_container": "research-worker-gateway-compute-svc (profile research, 1536m, off by default; not in root)"
+  },
+  "residual_findings": [
+    "Activation is not done: PANTHEON_PERSONA_MCP_REGISTRATION_ENABLED, per-server flags + owner approval, PERSONA_MARKET_DATA_SERVICE_TOKEN, RESEARCH_WORKER_GATEWAY_AUTH_TOKEN, PANTHEON_PERSONA_TOOL_GAP_PUMP_ENABLED with the supervisor-host PANTHEON_PERSONA_TOOL_GAP_* env (tenant, persona ids, two read/write tokens) and the adapter ensure call are hosted operator steps",
+    "The MCP tool calls rely on the host injecting params._meta['pantheon.dev/host'] (agentId/sessionKey/runId/toolCallId); whether OpenClaw 2026.7.1 injects it for mcp.servers tools is unverified here, and fails closed (the servers refuse a call without it)",
+    "Promoting research-worker-gateway-compute-svc into the root profile needs a measured memory peak in the compose memory-budget evidence",
+    "Persona probes default to the three hosted dev persona ids and need the persona container's service principal to hold read access to Governance approvals; if it does not, the probe fails with a readback error rather than skipping"
+  ]
+}

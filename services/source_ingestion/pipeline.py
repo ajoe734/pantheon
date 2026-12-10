@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager, nullcontext
@@ -18,7 +19,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from fastapi import HTTPException
 
@@ -59,9 +60,20 @@ from .external_sources import (
     validate_external_source_record,
 )
 from .ingest_manager import IngestManager
-from .market_data_storage import MarketDataStorageWriter
+from .corporate_action_reader import (
+    CorporateActionUnavailable,
+    DATASET as CORPORATE_ACTION_DATASET,
+    SOURCE_ID as CORPORATE_ACTION_SOURCE_ID,
+    persist_verified_actions,
+)
+from .market_data_storage import (
+    CORPORATE_ACTION_RUN_FILE_DATASETS,
+    SURVIVORSHIP_AUX_KEYED_DATASETS,
+    MarketDataStorageWriter,
+    _compact_keyed_record,
+)
 from .requirement_state import LatestMarketSnapshotStore
-from .scheduler import IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore
+from .scheduler import IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore, SourceWatermark
 from .source_health import (
     SourceHealth,
     SourceHealthStatus,
@@ -193,17 +205,40 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
         if len(directories) != 1:
             raise SourceEvidenceError("Collector market provenance requires one normalized date partition")
         rows_by_id: dict[str, SourceRecord] = {}
-        for path in Path(directories[0]).glob("*.jsonl"):
-            with path.open() as handle:
-                for line in handle:
-                    row = json.loads(line)
-                    stored = SourceRecord.from_dict({**row, "source_type": "market", "title": "partition row"})
-                    if _collector_market_group(stored) == group:
-                        prior = rows_by_id.get(stored.source_id)
-                        if prior is None or str(stored.metadata["available_time"]) >= str(prior.metadata["available_time"]):
-                            rows_by_id[stored.source_id] = stored
-        if not {r.source_id for r in records}.issubset(rows_by_id):
-            raise SourceEvidenceError("Collector market provenance is missing normalized rows")
+        if any(ref.get("storage_mode") == "keyed" for ref in refs):
+            from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+            decl = KEYED_DATASETS.get(dataset)
+            if decl is None:
+                raise SourceEvidenceError(f"Collector market keyed provenance unknown dataset: {dataset}")
+            # directories[0] is <root>/keyed/<dataset>/date=<day>
+            keyed_root = Path(directories[0]).parents[2]
+            store = KeyedDatasetStore(keyed_root, decl)
+            manifest = store.read_manifest(day)
+            if manifest is None:
+                raise SourceEvidenceError("Collector market provenance is missing keyed partition manifest")
+            stored_by_key = store.read_partition(manifest)
+            for rec in records:
+                compact = _compact_keyed_record(rec, dataset)
+                keyed = store.key_of(compact)
+                if keyed is None:
+                    raise SourceEvidenceError("Collector market provenance record has no keyed identity")
+                held = stored_by_key.get(keyed[0])
+                if held is None or held.get("_hash") != store.content_hash(compact):
+                    raise SourceEvidenceError("Collector market provenance is missing keyed normalized rows")
+                rows_by_id[rec.source_id] = rec
+        else:
+            for path in Path(directories[0]).glob("*.jsonl"):
+                with path.open() as handle:
+                    for line in handle:
+                        row = json.loads(line)
+                        stored = SourceRecord.from_dict({**row, "source_type": "market", "title": "partition row"})
+                        if _collector_market_group(stored) == group:
+                            prior = rows_by_id.get(stored.source_id)
+                            if prior is None or str(stored.metadata["available_time"]) >= str(prior.metadata["available_time"]):
+                                rows_by_id[stored.source_id] = stored
+            if not {r.source_id for r in records}.issubset(rows_by_id):
+                raise SourceEvidenceError("Collector market provenance is missing normalized rows")
         meta = first.metadata
         identity = json.dumps(group, separators=(",", ":"))
         source_id = f"collector:{group[2]}:bundle:{sha256(identity.encode()).hexdigest()}"
@@ -256,19 +291,98 @@ def with_source_ingest_run(record: SourceRecord, ingest_run_id: str) -> SourceRe
     )
 
 
+# SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201: "full" restores the whole-file quick_check at open
+# (the behaviour before this task); "deferred" (default) checks the header and schema at open and runs the
+# whole-file check on a background thread after construction.
+DISTILLATION_QUEUE_OPEN_CHECK_ENV = "SOURCE_INGEST_DISTILLATION_QUEUE_OPEN_CHECK"
+_QUEUE_INTEGRITY_FAILED = "distillation queue integrity check failed; offline recovery required"
+
+
+def _log_queue_integrity(payload: dict[str, Any]) -> None:
+    import sys
+
+    try:
+        print(json.dumps({"event": "source_ingest_distillation_queue_integrity", **payload}, sort_keys=True),
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 class IngestDistillationJobQueue(DistillationJobQueue):
     """Reuse one thread-local connection per ingest batch, keeping every durable transaction.
 
     The queue's schema, FULL synchronous setting, identity checks, per-record
     commit/rollback and cross-process consumer API are inherited unchanged.
+
+    Open cost does not grow with the queue file: ``PRAGMA quick_check`` reads every page (about 532 MB on hosted
+    on 2026-11-30), so the open reads only the header and the schema (an unreadable or non-SQLite file still fails
+    construction) and the whole-file check runs on one daemon thread that the runtime starts after its warm-up.  A failed background check is
+    logged and fences the queue: every later connection raises the same ``offline recovery required`` error, so
+    admission reports ``admission_failed`` and controller catch-up remains the recovery path.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, open_check: str | None = None, **kwargs: Any) -> None:
+        import os
+        import threading
+
         self._ingest_connection: ContextVar[Any] = ContextVar("ingest_distillation_connection", default=None)
+        mode = (open_check or os.getenv(DISTILLATION_QUEUE_OPEN_CHECK_ENV, "deferred")).strip().lower()
+        self.open_check = mode if mode in ("full", "deferred") else "deferred"
+        self.integrity_state = "pending" if self.open_check == "deferred" else "ok"
+        self.integrity_error: str | None = None
+        self.integrity_check_s: float | None = None
+        self._integrity_thread: threading.Thread | None = None
+        self._integrity_start_lock = threading.Lock()
         super().__init__(*args, **kwargs)
+
+    def _open_integrity_check(self, connection: Any) -> None:
+        if self.open_check == "full":
+            super()._open_integrity_check(connection)
+            return
+        # Bounded: page 1 header plus the schema table.  "file is not a database" still raises here.
+        connection.execute("PRAGMA schema_version").fetchone()
+        connection.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+
+    def _background_integrity_check(self) -> None:
+        import time as _time
+
+        started = _time.monotonic()
+        try:
+            with DistillationJobQueue._connect(self) as connection:
+                DistillationJobQueue._open_integrity_check(self, connection)
+        except Exception as exc:  # noqa: BLE001 - recorded and fenced, never raised on the thread
+            self.integrity_error = f"{type(exc).__name__}: {exc}"[:300]
+            self.integrity_state = "failed"
+        else:
+            self.integrity_state = "ok"
+        self.integrity_check_s = round(_time.monotonic() - started, 3)
+        _log_queue_integrity({"state": self.integrity_state, "elapsed_s": self.integrity_check_s,
+                              "error": self.integrity_error, "path": str(self.path)})
+
+    def start_integrity_check(self) -> None:
+        """Start the whole-file check on one daemon thread (once).  The runtime calls this after its warm-up so the
+        page reads (minutes on a cold page cache: 111 s for 578 MB on the bench VM) never compete with start-up."""
+        import threading
+
+        with self._integrity_start_lock:
+            if self.open_check != "deferred" or self._integrity_thread is not None:
+                return
+            self._integrity_thread = threading.Thread(
+                target=self._background_integrity_check, name="distillation-queue-quick-check", daemon=True,
+            )
+            self._integrity_thread.start()
+
+    def wait_integrity_check(self, timeout: float | None = None) -> str:
+        self.start_integrity_check()
+        thread = self._integrity_thread
+        if thread is not None:
+            thread.join(timeout)
+        return self.integrity_state
 
     @contextmanager
     def _connect(self):
+        if self.integrity_state == "failed":
+            raise sqlite3.DatabaseError(_QUEUE_INTEGRITY_FAILED)
         active = self._ingest_connection.get()
         if active is not None:
             yield active
@@ -521,6 +635,8 @@ def persist_market_data_storage_refs(
     manager: IngestManager,
     market_data_storage_writer: MarketDataStorageWriter,
     result: Any,
+    *,
+    extra_protected_corporate_action_paths: Sequence[Path] = (),
 ) -> dict[str, Any]:
     connector = manager.get_connector(result.run.connector_id)
     if connector is None:
@@ -532,6 +648,12 @@ def persist_market_data_storage_refs(
             "feature_refs": [],
             "summary": {"raw_ref_count": 0, "normalized_ref_count": 0, "feature_ref_count": 0, "normalized_row_count": 0},
         }
+    if extra_protected_corporate_action_paths:
+        return market_data_storage_writer.write_run(
+            result=result,
+            connector=connector,
+            extra_protected_corporate_action_paths=extra_protected_corporate_action_paths,
+        ).to_dict()
     return market_data_storage_writer.write_run(result=result, connector=connector).to_dict()
 
 
@@ -553,9 +675,10 @@ def persist_latest_market_snapshots(
     # SD_INTRADAY_MINUTE_BARS §4/§6: tw_price_1m never enters the daily latest-close
     # projection (a minute close would masquerade as the day's close). Permanent
     # exclusion; K4's reconciled-only projection is a separate frequency-keyed writer.
-    records = [record for record in result.records
+    non_corporate = [record for record in result.records if not is_corporate_action_record(record)]
+    records = [record for record in non_corporate
                if not is_minute_bar_record(record) and not is_index_breadth_record(record)]
-    excluded = len(result.records) - len(records)
+    excluded = len(non_corporate) - len(records)
     if connector is not None and _connector_declares_minute_dataset(connector):
         records, excluded = [], len(result.records)
     projected = latest_market_snapshot_store.append_normalized_records(
@@ -629,6 +752,21 @@ def is_index_breadth_record(record: Any) -> bool:
     if isinstance(normalized, Mapping):
         candidates.append(normalized.get("dataset"))
     return bool(INDEX_BREADTH_DATASETS & {str(c) for c in candidates if c})
+
+
+def is_corporate_action_record(record: Any) -> bool:
+    """True for official corporate-action records, which never enter daily-close snapshots."""
+    if getattr(record, "connector_id", None) == CORPORATE_ACTION_SOURCE_ID:
+        return True
+    metadata = getattr(record, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return False
+    normalized = metadata.get("normalized_row")
+    candidates = [metadata.get("dataset"), metadata.get("normalized_target"), metadata.get("normalized_dataset"),
+                  metadata.get("storage_dataset")]
+    if isinstance(normalized, Mapping):
+        candidates.append(normalized.get("dataset"))
+    return bool(CORPORATE_ACTION_RUN_FILE_DATASETS & {str(c) for c in candidates if c})
 
 
 MINUTE_BAR_DATASET = "tw_price_1m"
@@ -772,7 +910,8 @@ def source_timestamp_state_for_result(
     for record in result.records:
         metadata = dict(record.metadata)
         normalized_row = metadata.get("normalized_row")
-        candidates: list[Any] = []
+        # collector daily prices are available from their publication; freshness is about the last fetch
+        candidates: list[Any] = [metadata.get("collector_capture_time")]
         if isinstance(normalized_row, Mapping):
             candidates.extend(
                 normalized_row.get(key)
@@ -971,11 +1110,39 @@ def result_error(result: Any) -> str:
     return f"source ingest run ended with status={result.run.status.value}"
 
 
+_UNSET_WATERMARK = object()
+
+
+def _corporate_action_cursor_order(cursor: str) -> tuple[str, int, int]:
+    """Monotonic collector cursor ordering: partial ``<base>|items=<n>`` < complete ``<base>``."""
+    if "|items=" in cursor:
+        base, _, raw_n = cursor.rpartition("|items=")
+        try:
+            return (base, 0, int(raw_n))
+        except ValueError:
+            return (cursor, 1, 0)
+    return (cursor, 1, 0)
+
+
+def _corporate_action_cursor_committed(receipt_watermark: str | None, committed_watermark: str | None) -> bool:
+    """True when ``receipt_watermark`` is at or before ``committed_watermark``."""
+    if not receipt_watermark or not committed_watermark:
+        return False
+    return _corporate_action_cursor_order(receipt_watermark) <= _corporate_action_cursor_order(committed_watermark)
+
+
 class IngestPipelineService:
     """Consolidated ingest execution and post-processing pipeline service."""
 
     def __init__(self, runtime: Any) -> None:
         self.runtime = runtime
+        self.corporate_action_recovery_error: str | None = None
+        self._corporate_action_index_committed_runs: set[str] = set()
+        if getattr(runtime, "store", None) is not None and getattr(runtime, "market_data_storage_writer", None) is not None:
+            try:
+                self.recover_pending_corporate_action_index()
+            except (OSError, CorporateActionUnavailable, SourceEvidenceError) as exc:
+                self.corporate_action_recovery_error = f"{type(exc).__name__}: {exc}"[:300]
 
     @property
     def manager(self) -> IngestManager:
@@ -1066,7 +1233,7 @@ class IngestPipelineService:
         previous_failures = int((existing.metadata.get("failure_count") if existing else 0) or 0)
         status = health_status_for_run(result.run)
         source_error = source_error_for_result(result)
-        failure_count = previous_failures + (0 if result.run.status.value == "completed" else 1)
+        failure_count = 0 if result.run.status.value == "completed" else previous_failures + 1
         fetch_state = self.connector_store.get_fetch_state(connector.connector_id)
         config = self.connector_store.get_config(connector.connector_id)
         total_attempts = max(1, int(fetch_state.get("attempts") or 0))
@@ -1174,6 +1341,7 @@ class IngestPipelineService:
             future_tolerance_seconds=self.runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS,
         )
         post_processing_stage = "audit"
+        watermark_updated = False
         try:
             self.runtime._append_audit_actions(result.audit_actions)
             post_processing_stage = "market_storage"
@@ -1199,6 +1367,12 @@ class IngestPipelineService:
             evidence_refs["market_snapshots"] = market_snapshots
             post_processing_stage = "source_health_usage"
             self.update_source_health_and_usage(connector=connector, result=result, storage_refs=storage_refs)
+            corporate_action_index_state = self._pending_corporate_action_index_state(
+                connector=connector,
+                result=result,
+            )
+            if corporate_action_index_state is not None:
+                evidence_refs["corporate_action_index"] = corporate_action_index_state
             post_processing_stage = "receipt_finalize"
             persist_ingest_receipt(
                 self.store,
@@ -1210,9 +1384,55 @@ class IngestPipelineService:
                 post_processing_stage = "delivery_acknowledgement"
                 if result.collector_delivery is not None:
                     result.collector_delivery.acknowledge()
+                post_processing_stage = "watermark"
                 if result.watermark is not None:
                     self.store.update_watermark(result.watermark)
+                    watermark_updated = True
+            # One observed write per final outcome: only after delivery ack and watermark succeeded.
+            post_processing_stage = "observed_state"
+            self.runtime.record_run_observed_state(
+                connector.connector_id,
+                run_status=result.run.status.value,
+                records=result.records,
+                run_id=result.run.ingest_run_id,
+            )
+            if result.run.status.value == "completed" and connector.connector_id == CORPORATE_ACTION_SOURCE_ID:
+                post_processing_stage = "corporate_action_index"
+                self._publish_corporate_action_index(
+                    connector=connector,
+                    result=result,
+                    receipt=self.store.get_receipt(result.run.ingest_run_id),
+                    starting_watermark=starting_watermark,
+                )
+                self.corporate_action_recovery_error = None
+                if corporate_action_index_state is not None:
+                    evidence_refs["corporate_action_index"] = {
+                        **corporate_action_index_state,
+                        "status": "published",
+                    }
         except Exception as exc:
+            if result.run.ingest_run_id in self._corporate_action_index_committed_runs:
+                # SQLite already committed this run's verified corporate actions.
+                # Preserve the committed Source receipt (corporate_action_index.status="pending"),
+                # watermark, and observed state so restart or the next verified run
+                # idempotently marks the receipt "published" without Source/index drift.
+                self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
+                self.corporate_action_recovery_error = f"{type(exc).__name__}: {exc}"[:300]
+                raise
+            if post_processing_stage == "corporate_action_index":
+                self.corporate_action_recovery_error = f"{type(exc).__name__}: {exc}"[:300]
+            if watermark_updated:
+                rollback_watermark = starting_watermark or SourceWatermark(
+                    connector_id=connector.connector_id,
+                    source_type=connector.source_type.value,
+                    value=None,
+                    updated_at="1970-01-01T00:00:00Z",
+                    last_ingest_run_id=None,
+                )
+                try:
+                    self.store.update_watermark(rollback_watermark)
+                except Exception:  # noqa: BLE001 - preserve the original post-processing failure
+                    pass
             persist_ingest_receipt(
                 self.store,
                 replace(result, watermark=starting_watermark),
@@ -1221,9 +1441,13 @@ class IngestPipelineService:
                 typed_failure=post_processing_typed_failure(exc, stage=post_processing_stage),
                 future_tolerance_seconds=self.runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS,
             )
+            self.runtime.record_run_observed_state(connector.connector_id, run_status="failed")
             raise
+        finally:
+            self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
         source_search_refresh: dict[str, Any] | None = None
         if result.run.status.value == "completed":
+            self.store.clear_failure_repeat(connector.connector_id)
             source_search_refresh = notify_search_index_refresh(
                 self.runtime.SEARCH_INGEST_NOTIFY_URL,
                 result.run.ingest_run_id,
@@ -1235,6 +1459,226 @@ class IngestPipelineService:
             )
             record_search_refresh_event(self.store, result.run, source_search_refresh)
         return result, evidence_refs, source_search_refresh
+
+    @staticmethod
+    def _pending_corporate_action_index_state(
+        *,
+        connector: SourceConnector,
+        result: Any,
+    ) -> dict[str, Any] | None:
+        """Compact durable marker recorded on verified corporate-action receipts pending index publication."""
+        if (
+            connector.connector_id != CORPORATE_ACTION_SOURCE_ID
+            or result.run.status.value != "completed"
+            or not isinstance(getattr(result, "collector_delivery", None), CollectorDelivery)
+        ):
+            return None
+        accepted = [
+            record for record in result.records
+            if not record.is_rejected and record.metadata.get("dataset") in CORPORATE_ACTION_RUN_FILE_DATASETS
+        ]
+        if not accepted:
+            return None
+        action_row_count = sum(
+            1 for record in accepted if record.metadata.get("dataset") == CORPORATE_ACTION_DATASET
+        )
+        return {
+            "status": "pending",
+            "verified_collector_delivery": True,
+            "accepted_count": len(accepted),
+            "action_row_count": action_row_count,
+        }
+
+    @staticmethod
+    def _corporate_action_pending_state(receipt: IngestReceipt) -> Mapping[str, Any] | None:
+        if receipt.connector_id != CORPORATE_ACTION_SOURCE_ID or receipt.status != "completed":
+            return None
+        state = receipt.evidence_refs.get("corporate_action_index")
+        if (
+            not isinstance(state, Mapping)
+            or state.get("status") != "pending"
+            or state.get("verified_collector_delivery") is not True
+        ):
+            return None
+        return state
+
+    def _load_corporate_action_rows_from_receipt(
+        self,
+        receipt: IngestReceipt,
+        state: Mapping[str, Any],
+    ) -> list[Mapping[str, Any]]:
+        """Read verified corporate-action rows from a committed receipt's normalized run files."""
+        storage_refs = receipt.storage_refs if isinstance(receipt.storage_refs, Mapping) else {}
+        if int(storage_refs.get("unlisted_ref_count") or 0) > 0:
+            raise CorporateActionUnavailable("pending corporate-action receipt has unlisted normalized refs")
+        normalized_refs = [
+            ref for ref in (storage_refs.get("normalized_refs") or ())
+            if isinstance(ref, Mapping) and str(ref.get("dataset") or "") in CORPORATE_ACTION_RUN_FILE_DATASETS
+        ]
+        ref_counts = storage_refs.get("ref_counts") if isinstance(storage_refs.get("ref_counts"), Mapping) else {}
+        expected_refs = int(ref_counts.get("normalized") or 0)
+        if expected_refs and len(normalized_refs) < expected_refs:
+            raise CorporateActionUnavailable("pending corporate-action normalized run file is missing")
+        expected_accepted = int(state.get("accepted_count") or 0)
+        expected_actions = int(state.get("action_row_count") or 0)
+        accepted_loaded = 0
+        rows: list[Mapping[str, Any]] = []
+        seen_uris: set[str] = set()
+        for ref in normalized_refs:
+            uri = str(ref.get("uri") or "")
+            if not uri or uri in seen_uris:
+                continue
+            seen_uris.add(uri)
+            path = Path(uri)
+            if not path.is_file():
+                raise CorporateActionUnavailable(f"pending corporate-action normalized file missing: {path.name}")
+            try:
+                with path.open("rt", encoding="utf-8") as handle:
+                    for line in handle:
+                        text = line.strip()
+                        if not text:
+                            continue
+                        entry = json.loads(text)
+                        if (
+                            not isinstance(entry, Mapping)
+                            or entry.get("connector_id") != CORPORATE_ACTION_SOURCE_ID
+                            or entry.get("dataset") not in CORPORATE_ACTION_RUN_FILE_DATASETS
+                        ):
+                            continue
+                        accepted_loaded += 1
+                        if entry.get("dataset") == CORPORATE_ACTION_DATASET:
+                            meta = entry.get("metadata")
+                            nrow = meta.get("normalized_row") if isinstance(meta, Mapping) else None
+                            if not isinstance(nrow, Mapping):
+                                raise CorporateActionUnavailable("pending corporate-action row missing normalized_row")
+                            rows.append(nrow)
+            except CorporateActionUnavailable:
+                raise
+            except (OSError, ValueError) as exc:
+                raise CorporateActionUnavailable("pending corporate-action normalized file is unreadable") from exc
+        if accepted_loaded < expected_accepted or len(rows) < expected_actions:
+            raise CorporateActionUnavailable("pending corporate-action normalized files are incomplete")
+        return rows
+
+    def _mark_corporate_action_receipt_status(self, receipt: IngestReceipt, status: str) -> IngestReceipt:
+        state = receipt.evidence_refs.get("corporate_action_index")
+        if not isinstance(state, Mapping) or state.get("status") == status:
+            return receipt
+        updated = replace(
+            receipt,
+            evidence_refs={
+                **receipt.evidence_refs,
+                "corporate_action_index": {**dict(state), "status": status},
+            },
+        )
+        return self.store.upsert_receipt(updated)
+
+    def _pending_corporate_action_protected_paths(self, connector_id: str) -> tuple[Path, ...]:
+        """Protect normalized run files of pending committed corporate-action receipts from B2 pruning."""
+        if connector_id != CORPORATE_ACTION_SOURCE_ID:
+            return ()
+        watermark = self.store.get_watermark(CORPORATE_ACTION_SOURCE_ID)
+        committed_value = watermark.value if watermark is not None else None
+        if not committed_value:
+            return ()
+        snapshot = self.store.read_connector_freshness_snapshot(CORPORATE_ACTION_SOURCE_ID)
+        protected: list[Path] = []
+        for receipt in snapshot.get("receipts", ()):
+            if self._corporate_action_pending_state(receipt) is None:
+                continue
+            if not _corporate_action_cursor_committed(receipt.watermark, committed_value):
+                continue
+            storage_refs = receipt.storage_refs if isinstance(receipt.storage_refs, Mapping) else {}
+            for ref in storage_refs.get("normalized_refs") or ():
+                if isinstance(ref, Mapping) and str(ref.get("dataset") or "") in CORPORATE_ACTION_RUN_FILE_DATASETS:
+                    uri = str(ref.get("uri") or "")
+                    if uri:
+                        protected.append(Path(uri))
+        return tuple(protected)
+
+    def recover_pending_corporate_action_index(
+        self,
+        *,
+        committed_watermark: Any = _UNSET_WATERMARK,
+        exclude_run_id: str | None = None,
+        mark_uncommitted_superseded: bool = False,
+    ) -> int:
+        """Idempotently publish pending committed corporate-action receipts in arrival order.
+
+        Only receipts with ``status == "completed"``, a verified Collector delivery
+        marker, and a watermark at or before ``committed_watermark`` are published.
+        Uncommitted receipts (interrupted before watermark commit) remain invisible
+        and, once a later committed run completes, are marked ``superseded_uncommitted``.
+        """
+        watermark = (
+            self.store.get_watermark(CORPORATE_ACTION_SOURCE_ID)
+            if committed_watermark is _UNSET_WATERMARK
+            else committed_watermark
+        )
+        committed_value = watermark.value if watermark is not None else None
+        if not committed_value and not mark_uncommitted_superseded:
+            return 0
+        snapshot = self.store.read_connector_freshness_snapshot(CORPORATE_ACTION_SOURCE_ID)
+        published_runs = 0
+        for receipt in snapshot.get("receipts", ()):
+            if exclude_run_id is not None and receipt.ingest_run_id == exclude_run_id:
+                continue
+            state = self._corporate_action_pending_state(receipt)
+            if state is None:
+                continue
+            if _corporate_action_cursor_committed(receipt.watermark, committed_value):
+                rows = self._load_corporate_action_rows_from_receipt(receipt, state)
+                persist_verified_actions(self.market_data_storage_writer.root, rows)
+                self._mark_corporate_action_receipt_status(receipt, "published")
+                published_runs += 1
+            elif mark_uncommitted_superseded:
+                self._mark_corporate_action_receipt_status(receipt, "superseded_uncommitted")
+        return published_runs
+
+    def _publish_corporate_action_index(
+        self,
+        *,
+        connector: SourceConnector,
+        result: Any,
+        receipt: IngestReceipt | None,
+        starting_watermark: Any = _UNSET_WATERMARK,
+    ) -> int:
+        """Publish verified corporate actions to the in-process index only after committed receipt."""
+        if (
+            connector.connector_id != CORPORATE_ACTION_SOURCE_ID
+            or result.run.status.value != "completed"
+            or not isinstance(getattr(result, "collector_delivery", None), CollectorDelivery)
+            or receipt is None
+            or receipt.status != "completed"
+            or receipt.ingest_run_id != result.run.ingest_run_id
+        ):
+            return 0
+        prior_watermark = (
+            self.store.get_watermark(CORPORATE_ACTION_SOURCE_ID)
+            if starting_watermark is _UNSET_WATERMARK
+            else starting_watermark
+        )
+        recovered = self.recover_pending_corporate_action_index(
+            committed_watermark=prior_watermark,
+            exclude_run_id=result.run.ingest_run_id,
+            mark_uncommitted_superseded=True,
+        )
+        accepted = [
+            record for record in result.records
+            if not record.is_rejected and record.metadata.get("dataset") in CORPORATE_ACTION_RUN_FILE_DATASETS
+        ]
+        if not accepted:
+            return recovered
+        rows = [
+            record.metadata["normalized_row"]
+            for record in accepted
+            if record.metadata.get("dataset") == CORPORATE_ACTION_DATASET
+        ]
+        persist_verified_actions(self.market_data_storage_writer.root, rows)
+        self._corporate_action_index_committed_runs.add(result.run.ingest_run_id)
+        self._mark_corporate_action_receipt_status(receipt, "published")
+        self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
+        return recovered + len(rows)
 
     def _persist_collector_market_storage(self, result: Any) -> dict[str, Any]:
         """Replay verified market rows through their completed persisted receipt.
@@ -1259,10 +1703,19 @@ class IngestPipelineService:
                 key = (str(ref.get("dataset") or ""), str(ref.get("date") or ""))
                 refs_by_partition.setdefault(key, {})[str(ref["uri"])] = receipt.storage_refs
         for record in result.records:
-            key = (str(record.metadata.get("dataset") or ""), str(record.metadata.get("event_time") or "")[:10])
+            key = (
+                str(record.metadata.get("dataset") or ""),
+                str(record.metadata.get("trade_date") or record.metadata.get("event_time") or "")[:10],
+            )
+            if key[0] in SURVIVORSHIP_AUX_KEYED_DATASETS:
+                # Keyed auxiliary partitions deduplicate unchanged records and preserve coverage idempotently.
+                fresh.append(record)
+                continue
             if key not in partitions:
                 partitions[key] = {}
                 for uri, stored in refs_by_partition.get(key, {}).items():
+                    if key[0] in CORPORATE_ACTION_RUN_FILE_DATASETS and not Path(uri).exists():
+                        continue
                     try:
                         with Path(uri).open() as handle:
                             for line in handle:
@@ -1276,8 +1729,17 @@ class IngestPipelineService:
                 reused.append(stored)
             else:
                 fresh.append(record)
-        refs = persist_market_data_storage_refs(
-            self.manager, self.market_data_storage_writer, replace(result, records=tuple(fresh)))
+        protected = self._pending_corporate_action_protected_paths(connector.connector_id)
+        if protected:
+            refs = persist_market_data_storage_refs(
+                self.manager,
+                self.market_data_storage_writer,
+                replace(result, records=tuple(fresh)),
+                extra_protected_corporate_action_paths=protected,
+            )
+        else:
+            refs = persist_market_data_storage_refs(
+                self.manager, self.market_data_storage_writer, replace(result, records=tuple(fresh)))
         new_count = refs["summary"]["normalized_row_count"]
         for key in ("raw_refs", "normalized_refs", "feature_refs"):
             by_uri = {r["uri"]: r for r in refs[key]}
@@ -1373,10 +1835,11 @@ class IngestPipelineService:
                     recovery_ingest_run_id=result.run.ingest_run_id,
                 )
         else:
+            repeat = (result.typed_failure or {}).get("failure_repeat", {})
             updated = self.store.fail_frontier(
                 item.frontier_id,
                 error=result_error(result),
-                backoff_seconds=self.runtime.FRONTIER_BACKOFF_SECONDS,
+                backoff_seconds=int(repeat.get("backoff_seconds", self.runtime.FRONTIER_BACKOFF_SECONDS)),
                 ingest_run_id=result.run.ingest_run_id,
             )
         return result, evidence_refs, updated, source_search_refresh
@@ -1416,7 +1879,13 @@ class IngestPipelineService:
                 continue
             event_frontier_id = str(entry.event.payload.get("frontier_id") or "").strip()
             event_connector_id = str(entry.event.payload.get("connector_id") or "").strip()
-            if event_frontier_id != frontier_id or event_connector_id != connector_id:
+            if event_connector_id != connector_id:
+                continue
+            if event_frontier_id != frontier_id and (
+                not frontier.starting_watermark_hash
+                or entry.event.payload.get("starting_watermark_hash") != frontier.starting_watermark_hash
+                or frontier.starting_watermark_hash != self.store._failure_key(entry.event.payload.get("watermark"))
+            ):
                 continue
             failed_ingest_run_id = str(entry.event.payload.get("ingest_run_id") or "").strip()
             failed_run = self.store.get_run(failed_ingest_run_id)
@@ -1429,6 +1898,16 @@ class IngestPipelineService:
                 or failed_run.status.value != "failed"
             ):
                 continue
+            # A prior successful poll at this watermark cannot settle a later
+            # failure. Legacy entries without explicit failure correlation keep
+            # exact-id recovery; a later claim alone cannot authorize their closeout.
+            if event_frontier_id != frontier_id:
+                failed_at = _parse_utc_datetime(failed_run.finished_at)
+                recovery_started_at = _parse_utc_datetime(recovery_run.started_at)
+                if failed_at is None or recovery_started_at is None or recovery_started_at < failed_at:
+                    continue
+                if not self.store.run_follows(connector_id, failed_ingest_run_id, recovery_ingest_run_id):
+                    continue
             audit = AuditAction.record(
                 actor_ref=self.scheduler.actor_ref,
                 action_type="source_ingestion.scheduled_run.recovered",
@@ -1439,6 +1918,7 @@ class IngestPipelineService:
                 payload={
                     "entry_id": entry.entry_id,
                     "frontier_id": frontier_id,
+                    "failed_frontier_id": event_frontier_id,
                     "connector_id": connector_id,
                     "failed_ingest_run_id": failed_ingest_run_id,
                     "recovery_ingest_run_id": recovery_ingest_run_id,
@@ -1448,6 +1928,7 @@ class IngestPipelineService:
                 metadata={
                     "dead_letter_entry_id": entry.entry_id,
                     "frontier_id": frontier_id,
+                    "failed_frontier_id": event_frontier_id,
                     "failed_ingest_run_id": failed_ingest_run_id,
                     "recovery_ingest_run_id": recovery_ingest_run_id,
                 },
@@ -1476,11 +1957,26 @@ class IngestPipelineService:
 
     def resolve_pending_dlq_for_completed_frontiers(self) -> list[dict[str, Any]]:
         resolved: list[dict[str, Any]] = []
+        pending_entries = [
+            entry for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
+            if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+        ]
+        if not pending_entries:
+            return resolved
         pending_frontier_ids = {
             str(entry.event.payload.get("frontier_id") or "").strip()
-            for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
-            if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+            for entry in pending_entries
         }
+        pending_points = {
+            (entry.event.payload.get("connector_id"), self.store._failure_key(entry.event.payload.get("watermark")))
+            for entry in pending_entries
+        }
+        # Include completed successors: a reused DLQ still names the exhausted
+        # original frontier. The persisted claim hash survives success and restart.
+        pending_frontier_ids.update(
+            item.frontier_id for item in self.store.list_frontier(status="done")
+            if (item.connector_id, item.starting_watermark_hash) in pending_points
+        )
         for event_frontier_id in sorted(pending_frontier_ids):
             if not event_frontier_id:
                 continue
@@ -1560,6 +2056,17 @@ class IngestPipelineService:
         schedules = self.schedule_config_store.list_schedules()
         offerings = self.runtime._collector_offerings(self.connector_store.list_configs())
         not_offered = {cid for cid, offering in offerings.items() if offering.get("offered") is False}
+        failure_snapshot = self.store.failure_repeat_snapshot()
+        sweep_watermarks = {
+            sched.connector_id: self.store.get_watermark(sched.connector_id)
+            for sched in schedules
+            if self.store._failure_key(sched.connector_id) in failure_snapshot
+        }
+        cooling = {sched.connector_id for sched in schedules
+                   if (retry_at := self.store.failure_retry_at_from_snapshot(
+                       failure_snapshot, sched.connector_id,
+                       getattr(sweep_watermarks.get(sched.connector_id), "value", None)))
+                   and datetime.fromisoformat(retry_at.replace("Z", "+00:00")) > now}
         enqueued: list[dict[str, Any]] = []
         ran: list[dict[str, Any]] = []
         skipped: list[str] = []
@@ -1585,7 +2092,15 @@ class IngestPipelineService:
             if exclusive_connector_ids and sched.connector_id not in exclusive_connector_ids:
                 excluded.append(sched.connector_id)
                 continue
+            if sched.connector_id in cooling:
+                skipped.append(sched.connector_id)
+                continue
             if sched.connector_id in not_offered:
+                if hasattr(self.runtime, "record_unoffered_collector_observed_state"):
+                    self.runtime.record_unoffered_collector_observed_state(
+                        sched.connector_id,
+                        offering=offerings[sched.connector_id],
+                    )
                 skipped.append(sched.connector_id)
                 continue
             if not sched.enabled or sched.interval_seconds <= 0:
@@ -1662,7 +2177,7 @@ class IngestPipelineService:
             limit=max_concurrency,
             now=now_iso,
             connector_ids=((exclusive_connector_ids or {c.connector.connector_id for c in self.connector_store.list_configs()})
-                           - not_offered) if not_offered else exclusive_connector_ids or None,
+                           - not_offered - cooling) if not_offered or cooling else exclusive_connector_ids or None,
         )
         for frontier in claimed:
             try:
@@ -1700,7 +2215,7 @@ class IngestPipelineService:
                 if isinstance(item, Mapping)
             }
             claimed_connector_ids = {item.connector_id for item in claimed}
-            for connector_id in sorted(exclusive_connector_ids - accounted_connector_ids - claimed_connector_ids - not_offered):
+            for connector_id in sorted(exclusive_connector_ids - accounted_connector_ids - claimed_connector_ids - not_offered - cooling):
                 failed.append({
                     "connector_id": connector_id,
                     "error": "exclusively selected connector was not runnable",

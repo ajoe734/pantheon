@@ -1,0 +1,107 @@
+{
+ "_comment": "Reviewed static evidence for the v2.3 hosted proof. Source-level only: merged and retirement facts, never hosted acceptance. Merge commits come from `gh pr view`; retirement rows were checked against pantheon dev and execute-plans dev (95a26459a635cc591d1bfb9b0dab843a249f9d2a) source at authoring time.",
+ "merged": {
+  "pull_requests": [
+   {"repo": "ajoe734/pantheon", "number": 8642, "task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208", "merged": true, "merge_commit": "9e2fdd15d6f3f4814dba8f7881a28f2d0c812c3c", "merged_at": "2026-12-09T00:40:22Z"},
+   {"repo": "ajoe734/pantheon", "number": 8643, "task": "AGORA-VIZ-R2-WP6-SERVANT-COPY-AND-CSP-20261208", "merged": true, "merge_commit": "a706cea824786afd651d045d8e12c90a3a2610d4", "merged_at": "2026-12-09T00:55:28Z"},
+   {"repo": "ajoe734/pantheon", "number": 8645, "task": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208", "merged": true, "merge_commit": "e3b71efb4a6c036802bd3214de738270462730ba", "merged_at": "2026-12-08T17:10:24Z"},
+   {"repo": "ajoe734/pantheon", "number": 8646, "task": "AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208", "merged": true, "merge_commit": "889414b52e6b267f4b02bb0bf7a85e6656f0a37d", "merged_at": "2026-12-09T00:26:10Z"},
+   {"repo": "ajoe734/pantheon", "number": 8661, "task": "AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208", "merged": true, "merge_commit": "7497b7c02c8a6f11667ab1cb0d31f7c900b7424c", "merged_at": "2026-12-09T01:50:21Z"},
+   {"repo": "ajoe734/pantheon", "number": 8664, "task": "AGORA-VIZ-R2-P0-FACTOR-EXEC-CACHE-BE-20261208", "merged": true, "merge_commit": "4ec71cb301d7b1a48cf309e76ad43c5cd8ed1fde", "merged_at": "2026-12-09T01:40:35Z"},
+   {"repo": "ajoe734/pantheon", "number": 8667, "task": "AGORA-VIZ-R2-P0-LIB-ENTITLEMENT-AND-LOCKS-BE-20261208", "merged": true, "merge_commit": "15f840239befecad388f3da2ebcd091518911f90", "merged_at": "2026-12-09T06:05:20Z"},
+   {"repo": "ajoe734/pantheon", "number": 8673, "task": "AGORA-VIZ-R2-DEV-CI-UNBLOCK-20261209", "merged": true, "merge_commit": "2eca60a9a43012318fdb6b38beaf88cc23083835", "merged_at": "2026-12-09T05:30:21Z"},
+   {"repo": "ajoe734/pantheon", "number": 8679, "task": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208", "merged": true, "merge_commit": "bf5c0686d69690addac240361cef8cdfd9cf34e6", "merged_at": "2026-12-09T07:00:19Z"},
+   {"repo": "ajoe734/pantheon", "number": 8680, "task": "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208", "merged": true, "merge_commit": "e3774bfdf2564d3d7176a627a31f3c93f83b6c17", "merged_at": "2026-12-09T07:25:20Z"},
+   {"repo": "ajoe734/pantheon", "number": 8681, "task": "AGORA-VIZ-R2-P0-FACTOR-PROVIDER-WIRE-BE-20261208", "merged": true, "merge_commit": "3abac86dbf34e0b23eef8f2db2e70f74a3daaf30", "merged_at": "2026-12-09T09:30:22Z"},
+   {"repo": "ajoe734/pantheon", "number": 8682, "task": "AGORA-VIZ-R2-WP7-STATUS-LIB-REPO-MIGRATION-BE-20261209", "merged": true, "merge_commit": "bb9315be9626a803541e75bb2e2042aae90e1b2f", "merged_at": "2026-12-09T08:45:20Z"},
+   {"repo": "ajoe734/pantheon", "number": 8689, "task": "AGORA-VIZ-R2-LIVE-PROBE-UPGRADE-20261209", "merged": true, "merge_commit": "47977551ce629f2878e9e1230ce4bab046f2a639", "merged_at": "2026-12-09T12:10:23Z"},
+   {"repo": "ajoe734/pantheon", "number": 8696, "task": "AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209", "merged": true, "merge_commit": "ded3aab5bea3588225e7eeedc11cbbd8b914bb08", "merged_at": "2026-12-09T13:45:45Z"},
+   {"repo": "ajoe734/execute-plans", "number": 1211, "task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208", "merged": true, "merge_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035", "merged_at": "2026-12-09T01:25:15Z"},
+   {"repo": "ajoe734/execute-plans", "number": 1212, "task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208", "merged": true, "merge_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2", "merged_at": "2026-12-09T02:50:17Z"},
+   {"repo": "ajoe734/execute-plans", "number": 1213, "task": "AGORA-VIZ-R2-WP7-PLUGIN-D1-HOST-BUILD-FE-20261208", "merged": true, "merge_commit": "2f004ecb41c9e0ee854def1c7468b245e7aa5901", "merged_at": "2026-12-09T07:55:14Z"},
+   {"repo": "ajoe734/execute-plans", "number": 1214, "task": "AGORA-VIZ-R2-WP8-LIBRARY-REAL-JOURNEYS-FE-20261208", "merged": true, "merge_commit": "38ec85d27e26dd28e8787d244fbac8c04ff3374d", "merged_at": "2026-12-09T10:50:17Z"},
+   {"repo": "ajoe734/pantheon", "number": 8715, "task": "AGORA-VIZ-R2-LIB-V3-PLUGIN-AND-VERSION-BE-20261209", "merged": true, "merge_commit": "dcb6686a85143a496a3c1ffd46ad1d32d9112a62", "merged_at": "2026-12-10T04:10:48Z"},
+   {"repo": "ajoe734/execute-plans", "number": 1222, "task": "AGORA-VIZ-R2-REGISTRY-V4-SYNC-FE-20261209", "merged": true, "merge_commit": "08933480e0df4b027f4e2cf99792fb6da029c2c0", "merged_at": "2026-12-10T05:05:14Z"}
+  ]
+ },
+ "retirement_ledger": {
+  "editor_getwidgetdata_switch": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2",
+   "owner_task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208",
+   "caller_trace": ["execute-plans@dev: no `getWidgetData` reference remains under src/", "src/agora/trading-room/WorkspaceGridEditor.tsx -> useWidgetData -> WidgetDataResolver"],
+   "remaining_active_writers": 0
+  },
+  "handwritten_chartspecv1": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035",
+   "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208",
+   "caller_trace": ["src/lib/bff-v1/agora/types.ts is the generated source of ChartSpecV1", "src/agora/trading-room/workspaceChartSpec.ts imports the generated type"],
+   "remaining_active_writers": 0
+  },
+  "resolver_type_only_identity": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "7497b7c02c8a6f11667ab1cb0d31f7c900b7424c",
+   "owner_task": "AGORA-VIZ-R2-P0-DATA-V2-AND-CUTOFF-BE-20261208",
+   "caller_trace": ["BE: trading_data/router.py WidgetDataQueryRequestV2 (request_version 2.0, data_source_id, registry_checksum)", "FE: src/agora/widgets/WidgetDataResolver.ts cacheKey/request carry data_source_id (PR #1212)"],
+   "remaining_active_writers": 0
+  },
+  "factor_tail_alignment_invalid_zero": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "e3b71efb4a6c036802bd3214de738270462730ba",
+   "owner_task": "AGORA-VIZ-R2-P0-FACTOR-NUMERIC-PIT-20261208",
+   "caller_trace": ["services/registry/factor_rule.py factor_rule_eval.v2 (v1 retained only as explicitly pinned legacy)", "services/control-plane/bff/agora/trading_data/factor_series.py"],
+   "remaining_active_writers": 0
+  },
+  "library_jsonb_writer_and_full_state_search": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "e3774bfdf2564d3d7176a627a31f3c93f83b6c17",
+   "owner_task": "AGORA-VIZ-R2-P0-LIB-CODEC-RETIRE-AND-PG16-AUDIT-BE-20261208",
+   "caller_trace": ["trading_room/store.py: library-v1 is a retired read-only backfill source (library-v1.retired)", "trading_room/library_repository.py + library_pg.py + migrations/001_agora_library_and_idempotency.sql"],
+   "remaining_active_writers": 0
+  },
+  "workspace_alias_a": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "a4a7056ff533d9b5af655055971ddd13cdb5eabd",
+   "owner_task": "AGORA-VIZ-P0-BE-DATA-SECURITY-WIRING-20261208",
+   "caller_trace": ["routes/workspaces.py exposes only Alias B /bff/agora/strategies/{strategy_id}/trading-room/workspace", "test_agora_projections_workspace_pool_identity.py asserts Alias A is retired"],
+   "remaining_active_writers": 0
+  },
+  "recharts_renderer_dispatch": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "416f8bbb49f3be9436d302c1a9883c1260a509b2",
+   "owner_task": "AGORA-VIZ-R2-WP1-WP5-FE-ADMISSION-AND-RESOLVER-20261208",
+   "caller_trace": ["src/agora/widgets/ChartSpecRenderer.tsx rejects the retired recharts adapter", "no recharts import under src/agora; remaining consumers are outside Agora (components/ui/chart.tsx, management tabs, FormulaStudio) and are not part of this row"],
+   "remaining_active_writers": 0
+  },
+  "hardcoded_supplemental_schema_list": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "0915302fd976008dc1e32b09a2c58a78e3e77035",
+   "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-FE-20261208",
+   "caller_trace": ["scripts/contract-drift-check.mjs enumerates schemas from the canonical bundle (default bundle_index.v1_16), no hardcoded supplemental list"],
+   "remaining_active_writers": 0
+  },
+  "d1_proposal_to_revocation_chain": {
+   "disposition": "RETIRED_IN_SOURCE",
+   "evidence_commit": "bf5c0686d69690addac240361cef8cdfd9cf34e6",
+   "owner_task": "AGORA-VIZ-R2-WP7-PLUGIN-RECORDS-STATUS-BE-20261208",
+   "caller_trace": ["BE: widget_runtime_records.py + migrations/002_agora_plugin_runtime_records.sql + widget_runtime_status.py (PR #8679, #8682)", "FE: src/agora/plugins/PluginWidgetHost.tsx + revocationPolling.ts (execute-plans PR #1213)"],
+   "remaining_active_writers": 0
+  },
+  "workspace_lifecycle_cas_receipt": {
+   "disposition": "KEEP_EXTEND",
+   "owner_task": "AGORA-VIZ-R2-P0-LIB-PORT-AND-REPO-20261208",
+   "note": "WorkspaceRevisionPort preserves expected-ETag/CAS and receipt semantics (doc 07 section 6)"
+  },
+  "supported_saved_version_readers": {
+   "disposition": "KEEP",
+   "owner_task": "AGORA-VIZ-R2-WP2-CONTRACT-REGISTRY-BE-20261208",
+   "note": "widget_registry.v2 stays the default for new Library records; older readers retained (doc 07 section 6)"
+  }
+ },
+ "strategy_lenses": [
+  "winner_branch",
+  "breakout_momentum",
+  "statistical_arbitrage"
+ ]
+}

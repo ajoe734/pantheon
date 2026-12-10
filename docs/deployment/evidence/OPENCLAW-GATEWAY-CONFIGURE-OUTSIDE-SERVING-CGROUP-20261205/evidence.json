@@ -1,0 +1,24 @@
+{
+  "task": "OPENCLAW-GATEWAY-CONFIGURE-OUTSIDE-SERVING-CGROUP-20261205",
+  "status": "implemented_not_deployed",
+  "change": {
+    "one_off_containers_per_configure_step": 1,
+    "mechanism": "compose run -d --rm --no-deps -T --name pantheon-openclaw-configure-$$ --entrypoint sleep openclaw-gateway 3600; every openclaw CLI and node -e call is docker exec into that one-off (same image, env, openclaw-data volume); removed by --rm and an EXIT-trap docker rm -f",
+    "remaining_compose_exec_into_serving_gateway": [
+      {"name": "readyz curl after restart", "starts_openclaw_cli": false, "measured_peak_rss": "not measured yet (curl, hosted Root needed)"},
+      {"name": "cgroup counter cat memory.peak / memory.events (before and after lines)", "starts_openclaw_cli": false, "measured_peak_rss": "not measured yet (cat, hosted Root needed)"}
+    ],
+    "deploy_log_lines": "openclaw-gateway cgroup before configure|after configure: memory.peak=<bytes> oom_kill=<n>; best-effort, never fails the step",
+    "dev_mem_limit_openclaw_gateway": "unchanged 1280m: no measured startup peak yet, so the WP3.4 peak-sized rule gives no basis to change it"
+  },
+  "tests": {
+    "scripts/test_openclaw_shared_model_pool_contract.py": "27 passed (includes new test_configure_cli_never_runs_in_the_serving_gateway_cgroup: no compose exec starts node/dist/index.js; one-off uses --rm and --no-deps)"
+  },
+  "pending_measurements": [
+    "gateway memory.peak across a full configure step before vs after the change",
+    "gateway first-10-minutes startup peak after a candidate start (decides the limit: peak + 25% > 1280m)",
+    "step duration delta (one extra container start, expected a few seconds)",
+    "three consecutive Dev Roots passing shared_model_pool with oom_kill unchanged (Root run ids and logged numbers)"
+  ],
+  "root_runs": []
+}

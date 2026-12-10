@@ -1,0 +1,289 @@
+name: Agora Viz v2.3 Hosted Proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_bff_sha:
+        description: "Exact current dev BFF commit SHA"
+        required: true
+        type: string
+      expected_fe_sha:
+        description: "Exact deployed execute-plans commit SHA"
+        required: true
+        type: string
+      tenant_id:
+        description: "Dev tenant for the proof-owned resources"
+        required: true
+        default: "tenant-dev"
+        type: string
+      foreign_tenant_id:
+        description: "Different tenant used only for the negative control"
+        required: true
+        default: "tenant-dev-forbidden-proof"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agora-viz-v23-hosted-proof-dev
+  cancel-in-progress: false
+
+jobs:
+  hosted-proof:
+    name: Agora Viz v2.3 live hosted proof
+    runs-on: ubuntu-latest
+    environment: dev
+    timeout-minutes: 45
+    env:
+      BFF_BASE_URL: ${{ vars.DEV_BFF_URL }}
+      FE_BASE_URL: ${{ vars.DEV_FE_URL }}
+      CANONICAL_DEV_BFF_URL: ${{ vars.DEV_BFF_URL }}
+      CANONICAL_DEV_FE_URL: ${{ vars.DEV_FE_URL }}
+      EXPECTED_BFF_SHA: ${{ inputs.expected_bff_sha }}
+      EXPECTED_FE_SHA: ${{ inputs.expected_fe_sha }}
+      TENANT_ID: ${{ inputs.tenant_id }}
+      FOREIGN_TENANT_ID: ${{ inputs.foreign_tenant_id }}
+      AGORA_HOSTED_OPERATOR_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_ID || 'pantheon-dev-operator-a-v1' }}
+      AGORA_HOSTED_OPERATOR_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET }}
+      AGORA_HOSTED_PEER_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_ID || 'pantheon-dev-operator-b-v1' }}
+      AGORA_HOSTED_PEER_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_SECRET }}
+      AGORA_HOSTED_VIEWER_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID || 'pantheon-dev-viewer-v1' }}
+      AGORA_HOSTED_VIEWER_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}
+      AGORA_HOSTED_ADMIN_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_ID || 'pantheon-dev-admin-test' }}
+      AGORA_HOSTED_ADMIN_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_TEST_ADMIN_CLIENT_SECRET }}
+      REMOTE_USER: ${{ vars.NONPROD_REMOTE_USER }}
+      DEV_REMOTE_DIR: ${{ vars.DEV_REMOTE_DIR }}
+      DEV_DEPLOY_SSH_HOST: ${{ vars.DEV_DEPLOY_SSH_HOST }}
+      DEV_DEPLOY_SSH_USER: ${{ vars.NONPROD_REMOTE_USER }}
+
+    steps:
+      - name: Checkout dispatched Pantheon revision
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.expected_bff_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout deployed execute-plans revision
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: ajoe734/execute-plans
+          ref: ${{ inputs.expected_fe_sha }}
+          token: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          path: .fe-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install execute-plans test dependencies
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          (cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund)
+
+      - name: Require the dispatched revision and safe dev origins
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          [[ "${GITHUB_REF}" == "refs/heads/dev" ]]
+          [[ "${EXPECTED_BFF_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${EXPECTED_FE_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          [[ -n "${CANONICAL_DEV_BFF_URL}" && -n "${CANONICAL_DEV_FE_URL}" ]]
+          [[ "${BFF_BASE_URL%/}" == "${CANONICAL_DEV_BFF_URL%/}" ]]
+          [[ "${FE_BASE_URL%/}" == "${CANONICAL_DEV_FE_URL%/}" ]]
+          [[ "$(git rev-parse HEAD)" == "${EXPECTED_BFF_SHA}" ]]
+          [[ "$(git -C .fe-repo rev-parse HEAD)" == "${EXPECTED_FE_SHA}" ]]
+          [[ -n "${AGORA_HOSTED_OPERATOR_CLIENT_SECRET}" ]]
+          [[ -n "${AGORA_HOSTED_PEER_CLIENT_SECRET}" ]]
+          [[ -n "${AGORA_HOSTED_VIEWER_CLIENT_SECRET}" ]]
+
+      # Default --mode venv resolves dependencies from a fleet/worktree .venv
+      # that does not exist on this disposable single-checkout runner, so the
+      # bare system python3 here has neither pytest nor the repository's
+      # dependencies until this step installs them. Same install + --mode
+      # current --allow-system-interpreter pattern as the "Python packaging
+      # provision" job in branch-ci.yml, for the same reason it is admissible
+      # there: a GitHub runner cannot collide with another checkout.
+      - name: Run runner contract tests
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          python3 -m pip install --upgrade pip "setuptools>=68"
+          python3 -m pip install -r requirements.txt pytest playwright
+          python3 -m playwright install --with-deps chromium
+          python3 scripts/dev/provision_python_distribution.py \
+            --mode current --allow-system-interpreter
+          python3 -m pytest -q scripts/test_run_agora_viz_v23_hosted_proof.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py
+
+      - name: Checkout pinned dev lease controller
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: ajoe734/pantheon
+          ref: 09955f592202d0896ccc982fd76862184ee16859
+          path: .lease-controller
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare pinned direct SSH transport
+        env:
+          DEV_DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEV_DEPLOY_SSH_PRIVATE_KEY }}
+          DEV_DEPLOY_SSH_KNOWN_HOSTS: ${{ vars.DEV_DEPLOY_SSH_KNOWN_HOSTS }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          scripts/dev_vm_ssh.sh prepare "${credentials_dir}" >/dev/null
+
+      - name: Acquire shared dev environment lease
+        id: lease
+        env:
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          controller="${GITHUB_WORKSPACE}/.lease-controller"
+          [[ "$(git -C "${controller}" rev-parse HEAD)" == "09955f592202d0896ccc982fd76862184ee16859" ]]
+          [[ -f "${controller}/scripts/dev_environment_lease.py" && ! -L "${controller}/scripts/dev_environment_lease.py" ]]
+          [[ -f "${controller}/scripts/run_with_dev_environment_lease.sh" && ! -L "${controller}/scripts/run_with_dev_environment_lease.sh" ]]
+          printf '%s  %s\n' \
+            997116e5819a66ba6428e212fcfa59ad2048789cd2d26684e84cdfa6c9e1a0b1 "${controller}/scripts/dev_environment_lease.py" \
+            cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9 "${controller}/scripts/run_with_dev_environment_lease.sh" \
+            | sha256sum --check --strict
+          lease_dir="$(mktemp -d "${RUNNER_TEMP}/agora-viz-v23-proof-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          chmod 0700 "${lease_dir}"
+          state_file="${lease_dir}/state.json"
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN="${PANTHEON_ENVIRONMENT_LEASE_TOKEN}" \
+            python3 "${controller}/scripts/dev_environment_lease.py" acquire \
+              --repository ajoe734/execute-plans \
+              --branch environment-coordination \
+              --path .pantheon/environment-leases/pantheon-dev-environment.json \
+              --resource pantheon-dev-environment \
+              --mode qualification \
+              --owner "pantheon:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
+              --ttl-seconds 300 \
+              --wait-seconds 7200 \
+              --poll-seconds 5 \
+              --state-file "${state_file}" \
+              --expected-backend-sha "${EXPECTED_BFF_SHA}" \
+              --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "state_file=${state_file}"
+            echo "pid_file=${lease_dir}/heartbeat.pid"
+            echo "identity_file=${lease_dir}/heartbeat-identity.json"
+            echo "failure_file=${lease_dir}/heartbeat-failure.json"
+            echo "shutdown_file=${lease_dir}/heartbeat-stop.json"
+            echo "heartbeat_log=${lease_dir}/heartbeat.log"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Start identity-bound lease heartbeat
+        id: heartbeat
+        env:
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
+          LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
+          LEASE_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
+          LEASE_FAILURE_FILE: ${{ steps.lease.outputs.failure_file }}
+          LEASE_SHUTDOWN_FILE: ${{ steps.lease.outputs.shutdown_file }}
+          LEASE_HEARTBEAT_LOG: ${{ steps.lease.outputs.heartbeat_log }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          controller="${GITHUB_WORKSPACE}/.lease-controller"
+          exec {token_fd}<<<"${PANTHEON_ENVIRONMENT_LEASE_TOKEN}"
+          env -i PATH="${PATH}" HOME="${HOME}" LANG=C.UTF-8 PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 \
+            python3 "${controller}/scripts/dev_environment_lease.py" heartbeat-loop \
+              --repository ajoe734/execute-plans \
+              --branch environment-coordination \
+              --path .pantheon/environment-leases/pantheon-dev-environment.json \
+              --resource pantheon-dev-environment \
+              --state-file "${LEASE_STATE_FILE}" \
+              --ttl-seconds 300 \
+              --interval-seconds 60 \
+              --failure-json-out "${LEASE_FAILURE_FILE}" \
+              --shutdown-json-out "${LEASE_SHUTDOWN_FILE}" \
+              --identity-json-out "${LEASE_IDENTITY_FILE}" \
+              --token-stdin <&"${token_fd}" >"${LEASE_HEARTBEAT_LOG}" 2>&1 &
+          heartbeat_pid=$!
+          exec {token_fd}<&-
+          printf '%s\n' "${heartbeat_pid}" > "${LEASE_PID_FILE}"
+          for _ in $(seq 1 100); do
+            [[ -s "${LEASE_IDENTITY_FILE}" ]] && break
+            kill -0 "${heartbeat_pid}" 2>/dev/null || exit 75
+            sleep 0.1
+          done
+          [[ -s "${LEASE_IDENTITY_FILE}" ]]
+
+      - name: Run live hosted proof under the dev environment lease
+        id: proof
+        env:
+          TARGET_ENV: dev
+          VITE_GCP_IDENTITY_API_KEY: ${{ vars.VITE_GCP_IDENTITY_API_KEY }}
+          VITE_GCP_IDENTITY_PROJECT_ID: ${{ vars.VITE_GCP_IDENTITY_PROJECT_ID }}
+          VITE_GCP_IDENTITY_AUTH_DOMAIN: ${{ vars.VITE_GCP_IDENTITY_AUTH_DOMAIN }}
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE: ${{ steps.lease.outputs.pid_file }}
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_IDENTITY_FILE: ${{ steps.lease.outputs.identity_file }}
+          PANTHEON_DEV_ENVIRONMENT_LEASE_FAILURE_FILE: ${{ steps.lease.outputs.failure_file }}
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_LOG: ${{ steps.lease.outputs.heartbeat_log }}
+          PANTHEON_DEV_ENVIRONMENT_LEASE_MAX_HEARTBEAT_AGE_SECONDS: "120"
+          PANTHEON_DEV_ENVIRONMENT_LEASE_VERIFY_INTERVAL_SECONDS: "30"
+          PROOF_FIXTURES: docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json
+          PROOF_STATIC_EVIDENCE: docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/static-evidence.json
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          controller="${GITHUB_WORKSPACE}/.lease-controller"
+          artifacts="${RUNNER_TEMP}/agora-viz-v23-proof-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "${artifacts}"
+          echo "artifacts=${artifacts}" >> "${GITHUB_OUTPUT}"
+          args=(
+            --bff-base-url "${BFF_BASE_URL}"
+            --fe-base-url "${FE_BASE_URL}"
+            --expected-bff-sha "${EXPECTED_BFF_SHA}"
+            --expected-fe-sha "${EXPECTED_FE_SHA}"
+            --fe-repo "${GITHUB_WORKSPACE}/.fe-repo"
+            --tenant-id "${TENANT_ID}"
+            --foreign-tenant-id "${FOREIGN_TENANT_ID}"
+            --output "${artifacts}/evidence.json"
+          )
+          [[ -f "${PROOF_FIXTURES}" ]] && args+=(--fixtures "${PROOF_FIXTURES}")
+          [[ -f "${PROOF_STATIC_EVIDENCE}" ]] && args+=(--static-evidence "${PROOF_STATIC_EVIDENCE}")
+          export PROOF_ARGS="$(printf '%q ' "${args[@]}")"
+          # The runner reaches Postgres over SSH/compose, so it executes inside the lease wrapper.
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN="${PANTHEON_ENVIRONMENT_LEASE_TOKEN}" \
+            "${controller}/scripts/run_with_dev_environment_lease.sh" bash -c '
+              set -euo pipefail
+              eval "python3 scripts/run_agora_viz_v23_hosted_proof.py ${PROOF_ARGS}"
+            '
+
+      - name: Upload redacted hosted proof evidence
+        if: ${{ always() && steps.proof.outputs.artifacts != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: agora-viz-v23-hosted-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.proof.outputs.artifacts }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Stop heartbeat and release only after complete proof success
+        if: ${{ always() && steps.lease.outcome == 'success' }}
+        env:
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          LEASE_STATE_FILE: ${{ steps.lease.outputs.state_file }}
+          LEASE_PID_FILE: ${{ steps.lease.outputs.pid_file }}
+          LEASE_FAILURE_FILE: ${{ steps.lease.outputs.failure_file }}
+          PROOF_OUTCOME: ${{ steps.proof.outcome }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          controller="${GITHUB_WORKSPACE}/.lease-controller"
+          heartbeat_pid="$(tr -d '[:space:]' < "${LEASE_PID_FILE}")"
+          kill -TERM "${heartbeat_pid}" 2>/dev/null || true
+          for _ in $(seq 1 40); do
+            kill -0 "${heartbeat_pid}" 2>/dev/null || break
+            sleep 0.25
+          done
+          if [[ "${PROOF_OUTCOME}" != "success" || -e "${LEASE_FAILURE_FILE}" ]]; then
+            echo "Hosted proof did not complete; leave the lease quarantined until its TTL." >&2
+            exit 0
+          fi
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN="${PANTHEON_ENVIRONMENT_LEASE_TOKEN}" \
+            python3 "${controller}/scripts/dev_environment_lease.py" release \
+              --repository ajoe734/execute-plans \
+              --branch environment-coordination \
+              --path .pantheon/environment-leases/pantheon-dev-environment.json \
+              --resource pantheon-dev-environment \
+              --state-file "${LEASE_STATE_FILE}"
