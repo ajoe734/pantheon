@@ -56,6 +56,29 @@ candidates of that provider are skipped without a call. A model not yet proven
 on a provider must therefore not precede another model of the same provider in
 the chain.
 
+**Exhausted API accounts are skipped (billing cooldown).** On the pinned
+Gateway 2026.7.1 a billing failure (anthropic `credit balance too low`, openai
+spend limit) is recorded as a cooldown per *auth profile*; a route with only
+`models.providers.<id>.apiKey` has no profile (log `profile=-`), so every call
+retried the exhausted route first. The configure step therefore registers one
+keyRef-only profile per present API route (`<provider>:pantheon-env`, for
+`anthropic-api`, `anthropic-api-2`, `openai-api`, `openai-api-2`) through the
+public plugin SDK `openclaw/plugin-sdk/provider-auth`
+(`upsertAuthProfileWithLock`, `applyAuthProfileConfig`,
+`removeProviderAuthProfilesWithLock`; see
+`scripts/openclaw-api-route-auth-profile.mjs`), plus `auth.order.<provider>`.
+The credential is `type: api_key` with `keyRef {source: env, provider: default,
+id: <route env>}` and no key value, so it resolves the same deployed env secret
+as `models.providers.<id>.apiKey` and cannot shadow or replace it. A route whose
+key is absent has its profile and order entry removed. After one billing
+failure the profile backs off for `auth.cooldowns.billingBackoffHours` (default
+5 h, capped by `billingMaxHours`, 24 h) and the chain goes straight to the next
+route. The pinned gateway still probes a cooled-down primary occasionally
+(primary probe throttling), so an exhausted primary can see one probe call per
+throttle window; topping up the account ends the cooldown at expiry. Cost: one
+profile row per route in the existing agent auth store, no new job, daemon or
+table.
+
 ## Mental model
 
 Think OS processes:

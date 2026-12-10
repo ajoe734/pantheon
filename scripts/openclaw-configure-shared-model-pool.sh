@@ -75,6 +75,14 @@ cfg_node() {
 openclaw() {
   cfg_node dist/index.js "$@"
 }
+# One keyRef-only auth profile per present API route (public plugin SDK, see
+# scripts/openclaw-api-route-auth-profile.mjs) so a billing failure puts that
+# route's profile into cooldown and the gateway skips it. Only the env NAME is
+# passed; the key value never enters argv, logs or the store.
+route_auth_script="$(cat "$REPO_ROOT/scripts/openclaw-api-route-auth-profile.mjs")"
+route_auth_profile() {
+  cfg_node --input-type=module -e "$route_auth_script" "$@"
+}
 
 parse_chain() {
   tr -s ', \t\r\n' '\n' \
@@ -118,9 +126,16 @@ from services.persona.runtime_profile import api_route_provider_value
 print(json.dumps(api_route_provider_value(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], {sys.argv[4]: sys.argv[5]} if sys.argv[4] else {}), separators=(",", ":")))
 ' "$route_env" "$route_models" "$route_provider" "$route_ws_env" "$route_ws")"
     openclaw config set --batch-json "$(jq -n -c --arg p "models.providers.$route_provider" --argjson v "$route_value" '[{"path":$p,"value":$v}]')" >/dev/null
+    profile_result="$(route_auth_profile upsert "$route_provider" "$route_env")"
+    openclaw config set --batch-json "$(jq -c --arg id "$route_provider:pantheon-env" --arg p "$route_provider" \
+      '[{"path":("auth.profiles[\"" + $id + "\"]"),"value":(.auth.profiles[$id] // {provider:$p,mode:"api_key"})},
+        {"path":("auth.order[\"" + $p + "\"]"),"value":(.auth.order[$p] // [$id])}]' <<<"$profile_result")" >/dev/null
   else
     printf 'API route %s: %s is empty; provider not registered.\n' "$route_provider" "$route_env" >&2
     openclaw config unset "models.providers.$route_provider" >/dev/null 2>&1 || true
+    route_auth_profile remove "$route_provider" >/dev/null 2>&1 || true
+    openclaw config unset "auth.profiles[\"$route_provider:pantheon-env\"]" >/dev/null 2>&1 || true
+    openclaw config unset "auth.order[\"$route_provider\"]" >/dev/null 2>&1 || true
   fi
 done < <(jq -c '.[]' <<<"$api_routes")
 default_chain="$(jq -c --argjson p "$present_routes" --argjson r "$api_routes" \
