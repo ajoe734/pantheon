@@ -6587,15 +6587,17 @@ class ManagementService:
                         if isinstance(g, dict) and g.get("group_id") != "incident"
                     ]
                     non_inc_degraded = sum(1 for g in health_groups if g.get("status") in {"degraded", "unavailable"})
-                    health_status = "degraded" if non_inc_degraded > 0 else "ok"
+                    if not runtime_health.get("groups"):
+                        health_status, health_summary = "unavailable", "System health read unavailable."
+                    elif non_inc_degraded > 0:
+                        health_status = "degraded"
+                        health_summary = f"{non_inc_degraded} system health group(s) degraded."
+                    else:
+                        health_status, health_summary = "ok", "System healthy."
                     deduped_cards.append({
                         **card,
                         "status": health_status,
-                        "summary": (
-                            "System healthy."
-                            if health_status == "ok"
-                            else f"{non_inc_degraded} system health group(s) degraded."
-                        ),
+                        "summary": health_summary,
                         "details": {
                             **(card.get("details") or {}),
                             "incident_deduplicated_in_attention": True,
@@ -6612,10 +6614,12 @@ class ManagementService:
         rt_details = rt_group.get("details") if isinstance(rt_group.get("details"), dict) else {}
         att_sum = attention_section.get("summary") if isinstance(attention_section.get("summary"), dict) else {}
         ks_state = runtime_health.get("safe_mode_state") if isinstance(runtime_health.get("safe_mode_state"), dict) else {}
+        # Only a runtime group that was read can be healthy; a missing read is not "ok".
+        rt_status = rt_group.get("status")
         sys_health_status = (
             "unavailable"
-            if rt_group.get("status") == "unavailable"
-            else ("degraded" if rt_group.get("status") == "degraded" or bool(ks_state.get("active")) else "ok")
+            if rt_status not in ("ok", "degraded")
+            else ("degraded" if rt_status == "degraded" or bool(ks_state.get("active")) else "ok")
         )
         system_health = {
             "status": sys_health_status,

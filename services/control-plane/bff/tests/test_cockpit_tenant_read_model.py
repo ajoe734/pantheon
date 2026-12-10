@@ -159,6 +159,114 @@ def test_cold_read_waits_then_answers_building_while_the_build_continues(calibra
     assert COCKPIT_READ_MODEL.stats()["rebuilds_started"] == 1
 
 
+NO_RUNTIME_COUNTS = ("trading_runtimes_running", "trading_runtimes_total", "trading_runtimes_paused",
+                     "session_state")
+
+
+def assert_system_health_unavailable(payload):
+    health = payload["data"]["system_health"]
+    assert health["status"] == "unavailable", health
+    assert health["summary"] == "System status unavailable."
+    assert {key: health[key] for key in NO_RUNTIME_COUNTS} == dict.fromkeys(NO_RUNTIME_COUNTS)
+
+
+def test_building_answer_never_reports_system_health_ok(calibrated_control_room_client, monkeypatch):
+    client, _ = calibrated_control_room_client
+    monkeypatch.setenv(crm.COLD_WAIT_ENV, "0.3")
+    gate = threading.Event()
+    original = msvc.ManagementService._build_cockpit_overview_sections
+
+    def slow_build(self, snap):
+        assert gate.wait(30)
+        return original(self, snap)
+
+    monkeypatch.setattr(msvc.ManagementService, "_build_cockpit_overview_sections", slow_build)
+    try:
+        building = get(client)
+        assert building["meta"]["read_model"]["status"] == "building"
+        assert_system_health_unavailable(building)
+    finally:
+        gate.set()
+        wait_idle()
+
+
+def test_health_read_failing_on_first_build_never_reports_system_health_ok(
+    calibrated_control_room_client, monkeypatch
+):
+    client, _ = calibrated_control_room_client
+
+    def boom(self, *a, **k):
+        raise RuntimeError("health owner failed")
+
+    monkeypatch.setattr(msvc.ManagementService, "get_operator_health_status", boom)
+    payload = get(client)
+    assert payload["meta"]["read_model"]["status"] == "current"
+    assert surfaces(payload)["runtime_health"]["status"] == "unavailable"
+    assert "groups" not in payload["data"]["runtime_health"]
+    assert_system_health_unavailable(payload)
+
+
+def health_card(payload):
+    return next(c for c in payload["data"]["operator_home"]["cards"] if c["card_id"] == "health")
+
+
+def test_default_view_health_card_is_unavailable_when_health_was_not_read(
+    calibrated_control_room_client, monkeypatch
+):
+    """The health section fails; operator_home re-reads health itself and still renders its cards."""
+    client, server = calibrated_control_room_client
+    hs._clear_all_caches(server)
+    original = msvc.ManagementService.get_operator_health_status
+    calls = []
+    lock = threading.Lock()
+
+    def fail_first(self, *a, **k):
+        with lock:
+            calls.append(1)
+            first = len(calls) == 1
+        if first:
+            raise RuntimeError("health owner failed")
+        return original(self, *a, **k)
+
+    monkeypatch.setattr(msvc.ManagementService, "get_operator_health_status", fail_first)
+    payload = get(client, path="/bff/management/cockpit")
+    assert "groups" not in payload["data"]["runtime_health"]
+    card = health_card(payload)
+    assert card["status"] == "unavailable", card
+    assert card["summary"] == "System health read unavailable."
+    assert_system_health_unavailable(payload)
+
+
+@pytest.mark.parametrize("group_status,kill_switch_active,expected", [
+    ("ok", False, "ok"),
+    ("ok", True, "degraded"),
+    ("degraded", False, "degraded"),
+    ("unavailable", False, "unavailable"),
+    ("unavailable", True, "unavailable"),
+    (None, False, "unavailable"),
+    (None, True, "unavailable"),
+    ("missing_group", False, "unavailable"),
+    ("missing_group", True, "unavailable"),
+])
+def test_system_health_status_needs_a_runtime_group_that_was_read(
+    calibrated_control_room_client, group_status, kill_switch_active, expected
+):
+    """Starts from the health payload the owner builds for the calibrated rows."""
+    _, server = calibrated_control_room_client
+    health = server.cockpit_service.get_operator_health_status(snapshot_at="2026-12-09T03:30:00Z")
+    runtime = next(g for g in health["groups"] if g["group_id"] == "runtime")
+    if group_status == "missing_group":
+        health["groups"] = [g for g in health["groups"] if g is not runtime]
+    elif group_status is None:
+        del runtime["status"]
+    else:
+        runtime["status"] = group_status
+    health["safe_mode_state"]["active"] = kill_switch_active
+    composed = server.cockpit_service.compose_management_cockpit_sections(
+        {"runtime_health": health}, snapshot_at="2026-12-09T03:30:00Z")
+    assert composed["data"]["system_health"]["status"] == expected
+
+
 def test_failed_sections_keep_previous_value_and_record_the_error(calibrated_control_room_client, clock, monkeypatch):
     client, server = calibrated_control_room_client
     first = get(client)
