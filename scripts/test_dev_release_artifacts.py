@@ -78,6 +78,9 @@ class FakeDocker:
             self.images[row["id"]] = row
             return "loaded"
         if args[0] == "compose" and "config" in args:
+            # Like the real file, every service is profiled: none renders without a profile.
+            if "--profile" not in args:
+                return json.dumps({"name": "pantheon"})
             return json.dumps({"services": {name: {"build": {"context": "."}, "image": "pantheon-" + name}
                                             for name in artifacts.SERVICES}})
         if args[0] == "compose":
@@ -690,6 +693,8 @@ class StackDocker:
             row["status"], row["health"] = "running", "healthy"
             return ""
         if args[0] == "compose" and "config" in args:
+            if "--profile" not in args:
+                return json.dumps({"name": "pantheon"})   # profiled services render only on request
             return json.dumps({"services": {name: ({"image": self.pinned[name]} if name in self.pinned else
                                                    {"build": {"context": "."}, "image": "pantheon-" + name})
                                             for name in self.names}})
@@ -2251,3 +2256,98 @@ def test_two_real_compose_containers_still_raise():
     docker = LabelledDocker({OLD: ("False", "1"), NEW: ("False", "2")})
     with pytest.raises(artifacts.StackError, match="worker: expected exactly one"):
         artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+
+
+# --- Restore compose-up deadline reads the services it starts (DEV-RESTORE-UP-DEADLINE-PROFILES-20261210) ---
+
+# The running group of Root 48490847004 (job 148989080037), which timed out at the 300 s floor.
+ROOT_48490847004_RUNNING = (
+    "alpha-replication-worker", "broker", "capital", "consultation-svc", "deployment",
+    "deployment-outbox-consumer", "dev-paper-principal-issuer", "evaluation", "evolution",
+    "evolution-daily-sweep-scheduler", "evolution-dispatch-worker", "evolution-threshold-sweep-producer",
+    "feedback", "governance", "hindsight", "incidents", "learning-feedback-bridge", "lineage-read", "memory",
+    "memory-index-postgres", "monitor-agent", "openclaw-gateway", "openclaw-gateway-adapter", "optimizer-svc",
+    "paper-fleet-reconciler", "paper-signal-producer", "persona", "persona-evaluator-agent",
+    "policy-learning-shadow-eval-scheduler", "policy-learning-svc", "postmortems", "promotion",
+    "reconciliation-drift-consumer", "reconciliation-drift-incident-listener", "reconciliation-drift-scheduler",
+    "reconciliation-drift-svc", "registry", "research-orchestrator-svc", "research-worker-gateway-compute-svc",
+    "research-worker-gateway-svc", "router", "runtime-manager", "search-index-scheduler", "search-svc",
+    "source-ingest", "source-ingest-scheduler", "strategy-distillation-worker", "telemetry",
+    "training-session-preview-worker", "training-session-svc", "web-channel"
+)
+REPOSITORY_COMPOSE = Path(__file__).resolve().parents[1] / "docker-compose.yml"
+
+
+class RealComposeConfigDocker(StackDocker):
+    """StackDocker whose "compose ... config" is the real Docker Compose, run as the driver does."""
+
+    def __init__(self):
+        super().__init__()
+        self.deadlines = {}
+
+    def call(self, *args, **kwargs):
+        if args[0] == "compose" and "config" in args:
+            self.calls.append(args)
+            env = {**os.environ, "COMPOSE_PROFILES": ""}   # the driver sets this before restore
+            return subprocess.run(["docker", *args], capture_output=True, text=True, check=True, env=env).stdout
+        if args[0] == "compose" and "up" in args:
+            names = tuple(sorted(n for n in args[args.index("up") + 1:] if n in self.containers))
+            self.deadlines[names] = kwargs.get("timeout_seconds")
+        return super().call(*args, **kwargs)
+
+
+def _docker_compose_present():
+    return shutil.which("docker") is not None and subprocess.run(
+        ["docker", "compose", "version"], capture_output=True).returncode == 0
+
+
+def test_restore_up_deadline_reads_the_repository_compose_with_empty_profiles(tmp_path, monkeypatch):
+    # Probed lazily: importing this module must not run docker.
+    if not _docker_compose_present():
+        pytest.skip("docker compose command is absent")
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "STACK_SIZE", len(SEALED) + len(ROOT_48490847004_RUNNING) + 1)
+    monkeypatch.setattr(module, "OTHERS", ROOT_48490847004_RUNNING)
+    monkeypatch.setattr(module, "ONE_SHOT", "source-ingest-controller-migrate")
+    root = tmp_path / "archives"
+    root.mkdir(mode=0o700)
+    docker = RealComposeConfigDocker()
+    lease = lambda: None
+    bundle = artifacts.capture_images(docker=docker, archive_root=root, source_sha=SOURCE, check_lease=lease)
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease)
+    docker.mutate_to_candidate()
+    raw = artifacts.manifest_bytes(bundle)
+    clock = Clock()
+    artifacts.restore_images(
+        raw, expected_sha256=hashlib.sha256(raw).hexdigest(), expected_source_sha=SOURCE, archive_root=root,
+        compose_files=((REPOSITORY_COMPOSE, hashlib.sha256(REPOSITORY_COMPOSE.read_bytes()).hexdigest()),),
+        docker=docker, check_lease=lease, environment="dev", stack=stack,
+        sleep=clock.sleep, monotonic=clock.monotonic)
+    running = docker.deadlines[tuple(sorted(ROOT_48490847004_RUNNING))]
+    assert 300 < running <= 900
+    assert all(300 <= seconds <= 900 for seconds in docker.deadlines.values())
+    # The compose up command itself still names the same services and adds no profile.
+    ups = [c for c in docker.calls if c[0] == "compose" and "up" in c]
+    assert ups and all("--profile" not in c for c in ups)
+
+
+def test_restore_up_deadline_names_services_missing_from_the_rendered_config():
+    model = {"services": {"present": {"healthcheck": {"start_period": "500s"}}}}
+    with pytest.raises(artifacts.StackError, match="omits services to start: absent-a, absent-b") as caught:
+        artifacts.restore_up_deadline(model, ["present", "absent-b", "absent-a"])
+    assert caught.value.services == ("absent-a", "absent-b")
+    assert artifacts.restore_up_deadline({"services": {}}, []) == 300
+
+
+def test_restore_without_profiles_in_the_config_call_fails_instead_of_counting_zero(stack_case):
+    _, docker, _, _, _, _, _ = stack_case
+    docker.mutate_to_candidate()
+    original = docker.call
+
+    def old_shape(*args, **kwargs):
+        if args[0] == "compose" and "config" in args:
+            args = tuple(a for a in args if a not in ("--profile", "*"))
+        return original(*args, **kwargs)
+    docker.call = old_shape
+    with pytest.raises(artifacts.StackError, match="omits services to start"):
+        restore_stack(stack_case)
