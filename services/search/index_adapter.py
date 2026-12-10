@@ -49,6 +49,41 @@ class SearchIndexAdapterSnapshot:
         }
 
 
+def recorded_index_adapter_view(
+    state: Mapping[str, Any] | None,
+    *,
+    adapter_id: str = "governed-keyword-index",
+    adapter_state: str = "durable",
+) -> dict[str, Any]:
+    """The query response's ``index_adapter`` field, from the last recorded materialize state.
+
+    A diagnostic copy of what POST /api/search/index/materialize already computed and stored; the query
+    path never aggregates the evidence table for it. ``snapshot_status`` says whether a snapshot was
+    recorded and ``snapshot_recorded_at`` says when it was taken (the materialize time, which can be
+    older than ``snapshot_at``, the newest indexed object).
+    """
+    index = state.get("index") if isinstance(state, Mapping) else None
+    if not isinstance(index, Mapping):
+        return {
+            "adapter_id": adapter_id,
+            "adapter_state": adapter_state,
+            "indexed_source_types": [],
+            "source_watermarks": {},
+            "snapshot_at": None,
+            "snapshot_status": "not_recorded",
+            "snapshot_recorded_at": None,
+        }
+    return {
+        "adapter_id": adapter_id,
+        "adapter_state": adapter_state,
+        "indexed_source_types": list(index.get("indexed_source_types") or ()),
+        "source_watermarks": dict(index.get("source_watermarks") or {}),
+        "snapshot_at": index.get("snapshot_at"),
+        "snapshot_status": "recorded",
+        "snapshot_recorded_at": state.get("materialized_at"),
+    }
+
+
 class KeywordIndexAdapter:
     """Builds deterministic keyword-index documents from governed repository state."""
 
