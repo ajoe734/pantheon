@@ -234,15 +234,6 @@ def create_lifespan(
                 name="bff-persona-provisioning-reconciler",
             )
         app.state.persona_provisioning_reconciler_task = reconciler_task
-        renewal_task: Optional[asyncio.Task] = None
-        if _reconciler_enabled():
-            from ..personas.service import _paper_risk_renewal_loop
-
-            renewal_task = task_factory(
-                _paper_risk_renewal_loop(),
-                name="bff-paper-risk-renewal",
-            )
-        app.state.paper_risk_renewal_task = renewal_task
 
         from ..events import router as _events_router
 
@@ -258,10 +249,6 @@ def create_lifespan(
                 reconciler_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await reconciler_task
-            if renewal_task is not None:
-                renewal_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await renewal_task
             if monitor is not None:
                 await monitor.stop()
             refresh_task.cancel()

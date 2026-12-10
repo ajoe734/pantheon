@@ -7,7 +7,7 @@
     "paper_risk_renewal_once": "ledger list (store, no explicit DB timeout), coordinator owner GET/POST/PATCH via transport (30 s each), lease acquire/release (store). Whole pass bounded by PANTHEON_PAPER_RISK_RENEWAL_PASS_TIMEOUT_SECONDS (default 120 s)"
   },
   "isolation": {
-    "mechanism": "renewal removed from _reconcile_persona_provisioning_pass; own asyncio loop _paper_risk_renewal_loop (started in lifespan) runs each pass on a dedicated daemon thread, awaited with asyncio.wait_for; timed-out pass is abandoned and next pass starts on a fresh thread (max 4 stuck threads, then passes are skipped and reported)",
+    "mechanism": "renewal removed from _reconcile_persona_provisioning_pass; own asyncio loop _paper_risk_renewal_loop (started from _persona_provisioning_reconciler_loop in service.py, no lifespan edit) runs each pass on a dedicated daemon thread, awaited with asyncio.wait_for; timed-out pass is abandoned and next pass starts on a fresh thread (max 4 stuck threads, then passes are skipped and reported)",
     "worst_case_delay_seconds": "check interval 15 + pass bound 120 = 135 s per hung pass, plus owner calls <=30 s each; unaffected by provisioning/enrollment raising or hanging",
     "lease_and_idempotency": "unchanged (coordinator.reconcile_paper_risk_policy_renewal untouched)",
     "unchanged": "approval validity and the 8 h threshold"

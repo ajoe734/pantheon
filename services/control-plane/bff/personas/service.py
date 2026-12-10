@@ -6941,6 +6941,15 @@ async def _persona_provisioning_reconciler_loop() -> None:
         1,
         int(os.getenv("PANTHEON_PERSONA_PROVISIONING_RECONCILE_SECONDS", "5")),
     )
+    # Renewal gets its own task (no lifespan edit needed); it dies with this loop's cancellation.
+    renewal_task = asyncio.create_task(_paper_risk_renewal_loop(), name="bff-paper-risk-renewal")
+    try:
+        await _persona_provisioning_reconciler_body(interval)
+    finally:
+        renewal_task.cancel()
+
+
+async def _persona_provisioning_reconciler_body(interval: int) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
