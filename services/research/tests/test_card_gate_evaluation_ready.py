@@ -8,6 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -25,6 +26,7 @@ from services.research.alpha_replication.admission import (
     persist_card_evaluation,
 )
 from services.research.alpha_replication.controller_state import ControllerState, ControllerStateStore
+from services.research.alpha_replication import replication_controller
 from services.research.alpha_replication.queue import AlphaReplicationQueue
 from services.research.alpha_replication.replication_controller import (
     ReplicationControllerConfig,
@@ -132,6 +134,14 @@ class Probe:
 
 
 # --- 1. the dataset at gate time ----------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _attested_survivorship(request, monkeypatch):
+    """The fixture stores carry no owner survivorship evidence; tests that are not about it treat the pool as
+    attested (as the template search tests do). ``unattested`` tests keep the real check."""
+    if "unattested" not in request.node.name:
+        monkeypatch.setattr("services.registry.candidate_pool.market_survivorship_attested", lambda market: True)
+
 
 def _market_store(root: Path, *, short: bool = False, last: str = "2026-12-09", **kw: Any) -> list[str]:
     from services.research.tests.test_template_demand_search import _settled_market
@@ -600,3 +610,27 @@ def test_a_registered_run_is_not_registered_again_and_its_evaluation_is_dropped(
         second = rc._register_card_passes(config, worker, "t", [entry])
     assert register.call_count == 1 and first[0]["status"] == "approved" and second == []
     assert load_card_evaluation(tmp_path, "bt-1") is None
+
+
+def test_unattested_survivorship_defers_before_approval_and_spends_nothing(tmp_path):
+    root = tmp_path / "store"
+    _market_store(root)  # fixture store: no owner survivorship evidence, so the real check refuses it
+    authority = FakeAuthority()
+    resolver = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as raised:
+        resolver({"dataset_id": "gmd-2026-01-02-deadbeefcafe", "binding": "governed_reference",
+                  "scope": "all_governed_tw", "symbols": ["2330.TW"]})
+    assert raised.value.code == "survivorship_unattested"
+    # the admission readiness check names it, so Governance is never asked
+    readiness = replication_controller.card_evaluation_readiness(
+        SimpleNamespace(memory_probe=lambda: (100 * MIB, 768 * MIB), dataset_resolver=resolver))
+    reason = readiness({}, {})
+    assert reason.startswith("evaluation_data_unavailable:GovernedMarketDatasetError") and "survivorship_unattested" in reason
+    # at evaluation time the entry stays pending with 0 attempts and no family trial
+    queue, worker = _worker(tmp_path, authority, resolver=resolver)
+    payload, entry = _card(tmp_path)
+    queue.enqueue(payload)
+    probe = Probe(tmp_path, {payload["strategy_spec_id"]: entry})
+    result = probe.run(worker)
+    _assert_deferred_costs_nothing(queue, authority, probe, payload, "survivorship_unattested")
+    assert result["errors"] == []

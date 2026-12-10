@@ -413,7 +413,14 @@ def build_gate_dataset_resolver(env: Mapping[str, str],
         symbols = binding.get("symbols")
         if symbols and set(symbols) != {r["instrument"] for r in resolved["records"]}:
             resolved["replaced_binding_symbols"] = list(symbols)
-        resolved["candidate_pool_market"] = market_from_dataset(resolved, root=governed.store_root(env))
+        market = market_from_dataset(resolved, root=governed.store_root(env))
+        from services.registry.candidate_pool import market_survivorship_attested
+        from services.research.template_demand_search import _survivorship_refusal
+
+        if not market_survivorship_attested(market):
+            # Same rule template search applies: unattested data is unavailable, not evidence. Named, nothing spent.
+            raise governed.GovernedMarketDatasetError("survivorship_unattested", _survivorship_refusal(market))
+        resolved["candidate_pool_market"] = market
         return resolved
 
     return resolve

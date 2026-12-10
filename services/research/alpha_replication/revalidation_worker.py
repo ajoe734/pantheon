@@ -381,6 +381,8 @@ class AlphaRevalidationWorker:
                         run_id = run_receipt.run.run_id
                         authority_task_id = task_receipt.authority_task_id
                         authority_run_id = run_receipt.authority_run_id
+                        if is_card_entry:
+                            card_evaluations += 1
                         if (
                             run_receipt.run.metadata.get("candidate_status")
                             == "insufficient_history"
@@ -411,8 +413,6 @@ class AlphaRevalidationWorker:
                                 str(entry["strategy_spec_id"])
                             )
                             continue
-                        if is_card_entry:
-                            card_evaluations += 1
                         run_meta = run_receipt.run.metadata or {}
                         if (
                             run_receipt.run.status != "completed"

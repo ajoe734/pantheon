@@ -335,8 +335,7 @@ def test_paper_record_to_gated_admission_on_the_governed_market_end_to_end(tmp_p
 
     stored paper record -> hypothesis card -> compiled screened rule bound to the governed market snapshot ->
     admission (trading persona with a referenced route policy, resolved from its owner) -> the real gate on the
-    governed bars with the unattested pool market -> ``survivorship_limited`` (a correct refusal) -> the state the
-    alpha factory page (research owner entries) and the controller health probes read.
+    governed bars with the unattested pool market -> deferred before approval, nothing spent -> the controller state.
     """
     dataset = _dataset()
     world = World(tmp_path, monkeypatch, dataset=dataset, persona_fields=TRADING_PERSONA_FIELDS)
@@ -360,45 +359,20 @@ def test_paper_record_to_gated_admission_on_the_governed_market_end_to_end(tmp_p
     distill_summary = ControllerStateStore(tmp_path / "d" / "state.json").load().to_dict()["reconcile"]["summary"]
     assert distill_summary["card_binding_status"] == "bound" and distill_summary["card_binding_dataset_id"] == snapshot
 
-    # 2. the deployed worker: admission through the referenced route policy, then the real gate
+    # 2. the deployed worker: the governed data this card would be evaluated on carries no survivorship
+    # attestation, so admission defers BEFORE any Governance proposal (nothing approved, nothing spent)
     state = world.run_worker_entry_point()
-    entry = _admitted_spec(world, registry_id, demand, state)
-    assert entry["artifact_state"] == "approved"
-    (response,) = gate
-    failed = {r.criterion_id: r for r in response.results if not r.passed}
-    # The real backtest protocol on the governed bars refuses the screened rule: the unattested pool market does
-    # not cover delisted/suspended symbols. The two dependent criteria fail for the same missing backtest.
-    assert set(failed) == {"real_backtest_validation", "confidence_score", "implementation_ready"}, failed
-    refusal = failed["real_backtest_validation"].details
-    assert refusal["status"] == "survivorship_limited" and refusal["survivorship_limited"] is True, refusal
-    assert refusal["source_dataset_refs"] == [f"daily_bars:{snapshot}"]
-    assert failed["implementation_ready"].details == {"readiness_status": "missing_backtest_run"}
-    assert state["reconcile"]["card_registrations"] == []
-
-    # 3. what the alpha factory page reads (research owner entries) and what the worker health probe reads
-    rows = world.owners.research_client.get("/api/research-orchestrator/alpha-replication/entries",
-                                            headers=world.owners.registry_headers(TENANT))
-    assert rows.status_code == 200, rows.text
-    (row,) = [r for r in rows.json() if r["strategy_spec_id"] == registry_id]
-    assert row["demand_ref"] == demand["demand_id"] and row["persona_id"] == PERSONA
-    assert state["reconcile"]["card_path"] == {"enabled": True, "reason": None, "missing": [], "error": None}
-    # the worker health file records the refusal as a final verdict of this spec (not a retryable failure)
-    assert state["reconcile"]["errors"] == []
-    assert state["reconcile"]["processed"] == 1 and state["reconcile"]["rejected_strategy_spec_ids"] == [registry_id]
+    reconcile = state["reconcile"]
+    assert reconcile["card_path"] == {"enabled": True, "reason": None, "missing": [], "error": None}
+    (result,) = [a for a in reconcile["card_admissions"] if a["registry_id"] == registry_id]
+    assert result["status"] == "deferred", result
+    assert "survivorship_unattested" in result["reason"] and result["reason"].startswith("evaluation_data_unavailable:")
+    assert ReplicationAdmissionStore(world.owners.data_dir).list_admissions() == [] and world.store.rows == {}
+    assert gate == [] and reconcile["card_registrations"] == []
     from services.research.alpha_replication.queue import AlphaReplicationQueue
 
-    queue_entry = AlphaReplicationQueue(world.owners.data_dir).get_entry(TENANT, registry_id)
-    assert queue_entry["status"] == "rejected" and queue_entry["attempt_count"] == 1
-    assert any(c["criterion_id"] == "real_backtest_validation" and not c["passed"]
-               for c in queue_entry["gate_result"]["criteria"])
-    # the gate run the worker recorded for the spec carries the refusal (what the run list / board shows)
-    from services.research.alpha_replication.revalidation_worker import AlphaRevalidationWorker
-
-    worker = AlphaRevalidationWorker(AlphaReplicationQueue(world.owners.data_dir), world.owners.data_dir)
-    (run,) = worker.list_runs(tenant_id=TENANT, strategy_spec_id=registry_id)
-    assert run["metadata"]["replication_gate"]["admission_status"] != "admitted"
-    assert any(r["criterion_id"] == "real_backtest_validation" and "survivorship_limited" in r["evidence"]
-               for r in run["metadata"]["replication_gate"]["results"])
+    assert AlphaReplicationQueue(world.owners.data_dir).get_entry(TENANT, registry_id) is None
+    assert reconcile["errors"] == [] and reconcile["rejected_strategy_spec_ids"] == []
 
 
 def test_a_referenced_route_policy_its_owner_does_not_hold_fails_the_match_closed(tmp_path, monkeypatch):
@@ -433,6 +407,8 @@ def test_a_pass_registers_the_pool_candidate_when_the_governed_market_attests_su
         real = real_builder(env, now)
         return lambda binding: {**real(binding), "candidate_pool_market": _attested_market()}
 
+    # the fixture store has no owner evidence; the test supplies the attestation the readiness check looks for
+    monkeypatch.setattr("services.registry.candidate_pool.market_survivorship_attested", lambda market: True)
     monkeypatch.setattr(wiring, "build_gate_dataset_resolver", attested_resolver)
 
     state = world.run_worker_entry_point()
@@ -478,6 +454,7 @@ def test_a_grant_without_the_card_widening_leaves_the_spec_unadmitted_with_a_rea
     world = World(tmp_path, monkeypatch, dataset=dataset)
     world.grant_file.write_text("enabled;persona_lifecycle=paper_ladder;proposer=" + issuer.ENROLLMENT_PROPOSER_SUBJECT)
     world.grant_file.chmod(0o600)
+    monkeypatch.setattr("services.registry.candidate_pool.market_survivorship_attested", lambda market: True)
     registry_id = _store_card_spec(world, tmp_path, monkeypatch)
     world.open_demand()
 
