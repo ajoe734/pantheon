@@ -15873,6 +15873,23 @@ class ManualReviewerRecoveryExceptionTests(unittest.TestCase):
         )
 
 
+class _ReadCountingRecord(dict):
+    """A queue record that counts how often the code under test reads it."""
+
+    def __init__(self, *args: Any, counter: dict[str, int], key: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._counter = counter
+        self._key = key
+
+    def get(self, name: Any, default: Any = None) -> Any:
+        self._counter[self._key] = self._counter.get(self._key, 0) + 1
+        return super().get(name, default)
+
+    def __getitem__(self, name: Any) -> Any:
+        self._counter[self._key] = self._counter.get(self._key, 0) + 1
+        return super().__getitem__(name)
+
+
 class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -16610,9 +16627,10 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
     def test_large_queue_records_reconciliation_is_bounded(self) -> None:
         """Reconciliation and queue scanning remain bounded with 1600+ historic records."""
         events: dict[str, dict[str, Any]] = {}
+        reads: dict[str, int] = {}
         for i in range(1600):
             event_id = f"evt-hist-{i}"
-            events[event_id] = {
+            events[event_id] = _ReadCountingRecord(counter=reads, key=event_id, **{
                 "status": "completed",
                 "processed_at": "2026-08-01T00:00:00Z",
                 "intent": {
@@ -16623,7 +16641,7 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
                     "delivery_endpoint_id": "codex",
                     "reason": "owned_ready_dispatch",
                 },
-            }
+            })
         # Add 1 active event with a finished worker and 1 active event with running worker
         events["evt-finished"] = {
             "status": "started",
@@ -16667,27 +16685,26 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             },
         }
 
-        # Time queue_events
-        t0 = datetime.now()
-        loaded_events = supervisor.queue_events(self.state)
-        t_load = (datetime.now() - t0).total_seconds()
-        self.assertEqual(len(loaded_events), 1602)
-        self.assertLess(t_load, 0.1)
+        # Bounded by structure, not by time: each historic record is read at
+        # most a constant number of times per pass, never once per other record.
+        def max_historic_reads() -> int:
+            return max(reads.values(), default=0)
 
-        # Time reconcile_queue_records
-        t0 = datetime.now()
+        loaded_events = supervisor.queue_events(self.state)
+        self.assertEqual(len(loaded_events), 1602)
+        self.assertLessEqual(max_historic_reads(), 1)
+        reads.clear()
+
         changed = supervisor.reconcile_queue_records(self.config, self.state)
-        t_reconcile = (datetime.now() - t0).total_seconds()
         self.assertTrue(changed)
-        self.assertLess(t_reconcile, 0.1)
+        # Only records that have workers are looked at; the 1600 history is not.
+        self.assertEqual(max_historic_reads(), 0)
+        reads.clear()
         self.assertEqual(self.state["queue"]["events"]["evt-finished"]["status"], "completed")
         self.assertEqual(self.state["queue"]["events"]["evt-running"]["status"], "started")
 
-        # Time reconcile_queue_intents
-        t0 = datetime.now()
         supervisor.reconcile_queue_intents(self.config, self.state)
-        t_intents = (datetime.now() - t0).total_seconds()
-        self.assertLess(t_intents, 0.1)
+        self.assertLessEqual(max_historic_reads(), 3)
 
     def test_queued_counts_and_admission_skip_completed_records_bounded(self) -> None:
         """queued count helpers skip completed records without evaluating skip messages."""
@@ -16775,9 +16792,11 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             source="test-load",
         )
 
-        t0 = datetime.now()
         with (
             mock.patch.object(supervisor, "probe_demanded_delivery_health", return_value=False),
+            mock.patch.object(
+                supervisor, "stale_dispatch_skip_message", wraps=supervisor.stale_dispatch_skip_message
+            ) as stale_check,
             mock.patch.object(
                 supervisor,
                 "start_worker_for_request",
@@ -16797,17 +16816,23 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             ),
         ):
             supervisor.run_once(self.config, quiet=True)
-        elapsed = (datetime.now() - t0).total_seconds()
 
-        # Entire supervisor cycle under 1600-record fixture load must finish in < 5.0 seconds
-        # (far below the 30-second poll interval threshold)
-        self.assertLess(elapsed, 5.0)
+        # Cost is bounded by structure, not by time: the 1600 completed historic
+        # records are never evaluated for staleness, so cycle work does not scale
+        # with history.
+        historic_ids = {f"evt-hist-{i}" for i in range(1600)}
+        evaluated = {
+            str(call.args[1].get("event_id"))
+            for call in stale_check.call_args_list
+            if len(call.args) > 1 and isinstance(call.args[1], dict)
+        }
+        self.assertEqual(evaluated & historic_ids, set())
 
         # Inspect recorded cycle metrics
         reloaded_state = runtime_state.load_runtime_state(self.config)
         metrics = reloaded_state.get("supervisor", {}).get("last_cycle_metrics")
         self.assertIsNotNone(metrics)
-        self.assertLess(float(metrics.get("cycle_elapsed_seconds", 99.0)), 5.0)
+        self.assertIn("cycle_elapsed_seconds", metrics)
         phase_elapsed = metrics.get("phase_elapsed", {})
         self.assertIn("dispatch_plan_transaction", phase_elapsed)
         self.assertIn("process_queue_reserved", phase_elapsed)

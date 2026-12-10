@@ -1075,6 +1075,48 @@ class GithubCliEnvTests(unittest.TestCase):
             self.assertNotIn("synthetic-gh", proc_after.stdout)
 
 
+class _JsonTokenResponse:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def read(self):
+        return json.dumps(
+            {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}
+        ).encode("utf-8")
+
+
+class _SerializationProbe:
+    """Counts concurrent entries into a faked network call; no clock is read.
+
+    A caller waits on ``overlap`` (an Event, never asserted). If another caller
+    enters while it is inside, ``overlap`` is set and ``max_active`` becomes 2.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self.max_active = 0
+        self.calls = 0
+        self.overlap = threading.Event()
+
+    def __call__(self, *_args, **_kwargs):
+        with self._lock:
+            self._active += 1
+            self.calls += 1
+            self.max_active = max(self.max_active, self._active)
+            if self._active > 1:
+                self.overlap.set()
+        try:
+            self.overlap.wait(timeout=0.05)
+        finally:
+            with self._lock:
+                self._active -= 1
+        return _JsonTokenResponse()
+
+
 class ClaudeAuthTests(unittest.TestCase):
     def test_claude_auth_ready_accepts_long_lived_oauth_token_env(self) -> None:
         env = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test-token"}
@@ -1497,33 +1539,13 @@ class ClaudeAuthTests(unittest.TestCase):
         )
 
     def test_claude_auth_serializes_shared_identity_with_separate_account_fallbacks(self) -> None:
-        intervals: list[tuple[float, float]] = []
-        intervals_lock = threading.Lock()
+        probe = _SerializationProbe()
         shared_org = f"unit-shared-{uuid.uuid4()}"
         status_payloads = (
             {"loggedIn": True, "organization": {"orgId": shared_org}},
             {"loggedIn": True, "organization": {"orgId": shared_org}},
         )
         start = threading.Barrier(2)
-
-        class _Response:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-            def read(self):
-                return json.dumps(
-                    {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}
-                ).encode("utf-8")
-
-        def slow_urlopen(*_args, **_kwargs):
-            start = time.monotonic()
-            time.sleep(0.15)
-            with intervals_lock:
-                intervals.append((start, time.monotonic()))
-            return _Response()
 
         def make_credentials(config_dir: str) -> None:
             path = Path(config_dir) / ".credentials.json"
@@ -1557,7 +1579,7 @@ class ClaudeAuthTests(unittest.TestCase):
                     auth_status_payload=status_payload,
                 )
 
-            with mock.patch.object(common.urllib.request, "urlopen", side_effect=slow_urlopen):
+            with mock.patch.object(common.urllib.request, "urlopen", side_effect=probe):
                 threads = [
                     threading.Thread(target=worker, args=(0, tmpdir_a, "claude1", status_payloads[0])),
                     threading.Thread(target=worker, args=(1, tmpdir_b, "claude2", status_payloads[1])),
@@ -1569,9 +1591,8 @@ class ClaudeAuthTests(unittest.TestCase):
 
         self.assertTrue(all(not thread.is_alive() for thread in threads))
         self.assertTrue(all(results))
-        self.assertEqual(len(intervals), 2)
-        (start_a, end_a), (start_b, end_b) = intervals
-        self.assertFalse(start_a < end_b and start_b < end_a, intervals)
+        self.assertEqual(probe.calls, 2)
+        self.assertEqual(probe.max_active, 1, "refresh calls overlapped")
 
     def test_claude_auth_derives_identity_lock_from_live_status(self) -> None:
         status = mock.Mock(
@@ -1617,27 +1638,7 @@ class ClaudeAuthTests(unittest.TestCase):
         # one Anthropic account must never have their refresh network calls
         # overlap in time, since concurrent refreshes against a shared
         # account have been observed to trip rate limiting.
-        intervals: list[tuple[float, float]] = []
-        intervals_lock = threading.Lock()
-
-        class _Response:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-            def read(self):
-                return json.dumps(
-                    {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}
-                ).encode("utf-8")
-
-        def slow_urlopen(*_args, **_kwargs):
-            start = time.monotonic()
-            time.sleep(0.15)
-            with intervals_lock:
-                intervals.append((start, time.monotonic()))
-            return _Response()
+        probe = _SerializationProbe()
 
         def make_credentials(tmpdir: str) -> None:
             path = Path(tmpdir) / ".claude" / ".credentials.json"
@@ -1667,7 +1668,7 @@ class ClaudeAuthTests(unittest.TestCase):
                     {"HOME": home}, account_lock_key=lock_key
                 )
 
-            with mock.patch.object(common.urllib.request, "urlopen", side_effect=slow_urlopen):
+            with mock.patch.object(common.urllib.request, "urlopen", side_effect=probe):
                 threads = [
                     threading.Thread(target=worker, args=(0, tmpdir_a)),
                     threading.Thread(target=worker, args=(1, tmpdir_b)),
@@ -1678,10 +1679,8 @@ class ClaudeAuthTests(unittest.TestCase):
                     thread.join(timeout=5)
 
             self.assertTrue(all(results))
-            self.assertEqual(len(intervals), 2)
-            (start_a, end_a), (start_b, end_b) = intervals
-            overlapped = start_a < end_b and start_b < end_a
-            self.assertFalse(overlapped, f"refresh calls overlapped: {intervals}")
+            self.assertEqual(probe.calls, 2)
+            self.assertEqual(probe.max_active, 1, "refresh calls overlapped")
 
     def test_refresh_claude_oauth_tokens_without_lock_key_is_unserialized(self) -> None:
         # account_lock_key is optional and defaults to no locking, matching
@@ -3735,12 +3734,22 @@ class LogicalActivityReaderTests(unittest.TestCase):
             older_tail + [{"message": "content-tail"}],
         )
 
-        started = time.monotonic()
-        with self.assertRaises(common.ActivityAuditInvariantError) as ctx:
-            list(common.stream_logical_activity(self.log_path))
-        elapsed = time.monotonic() - started
+        real_loads = common.strict_activity_json_loads
+        decoded_rows = 0
 
-        self.assertLess(elapsed, 2.0)
+        def counting_loads(payload):
+            nonlocal decoded_rows
+            decoded_rows += 1
+            return real_loads(payload)
+
+        with mock.patch.object(common, "strict_activity_json_loads", counting_loads):
+            with self.assertRaises(common.ActivityAuditInvariantError) as ctx:
+                list(common.stream_logical_activity(self.log_path))
+
+        # Bounded by structure, not by time: the diagnostic decodes each
+        # fixture row at most once, never quadratically.
+        fixture_rows = 1050 + 1200 + 1001
+        self.assertLessEqual(decoded_rows, fixture_rows)
         diagnostic = ctx.exception.diagnostic
         self.assertEqual(
             diagnostic["record_type"],

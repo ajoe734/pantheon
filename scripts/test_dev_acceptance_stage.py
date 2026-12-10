@@ -2268,11 +2268,11 @@ def test_container_timeout_terminates_in_container_probe_and_children_without_di
         cmd_fast = stage.build_container_remote_command(
             "paper-signal-producer", exec_argv=["sh", "-c", "cat; exit 77"], timeout=47,
         )
-        started = _time.monotonic()
+        # A timer that was not killed would keep the pipe open for the 47s timeout, so the
+        # subprocess ``timeout=10`` below fails the test; elapsed time is not asserted.
         res_fast = subprocess.run(["/bin/sh", "-c", cmd_fast], input="stream-ok\n", env=env,
                                   capture_output=True, text=True, timeout=10, check=False)
-        elapsed = _time.monotonic() - started
-        assert res_fast.returncode == 77 and res_fast.stdout == "stream-ok\n" and elapsed < 5.0
+        assert res_fast.returncode == 77 and res_fast.stdout == "stream-ok\n"
         # Verify no lingering 'sleep 47' timer process owned by our uid survived.
         proc_root = Path("/proc")
         if proc_root.is_dir():

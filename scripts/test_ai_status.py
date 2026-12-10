@@ -15624,7 +15624,8 @@ class ArchiveWorkflowTests(unittest.TestCase):
                 }
             )
 
-            started = time.monotonic()
+            # A hang fails the test through subprocess ``timeout`` (TimeoutExpired);
+            # elapsed time is not asserted.
             result = subprocess.run(
                 [
                     "bash",
@@ -15639,10 +15640,8 @@ class ArchiveWorkflowTests(unittest.TestCase):
                 timeout=5,
                 check=False,
             )
-            elapsed = time.monotonic() - started
 
             self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
-            self.assertLess(elapsed, 6.0)
             rendered = json.loads(result.stderr)
             self.assertEqual(
                 rendered["diagnostic"]["invariant"],
@@ -15700,7 +15699,8 @@ class ArchiveWorkflowTests(unittest.TestCase):
                 }
             )
             try:
-                started = time.monotonic()
+                # The writer still holds the lock (``release`` unset) while ``show``
+                # runs; a hang fails through the subprocess ``timeout``.
                 result = subprocess.run(
                     [
                         "bash",
@@ -15715,7 +15715,7 @@ class ArchiveWorkflowTests(unittest.TestCase):
                     timeout=5,
                     check=False,
                 )
-                elapsed = time.monotonic() - started
+                released_before_return = release.is_set()
             finally:
                 release.set()
                 holder.join(timeout=5)
@@ -15723,8 +15723,8 @@ class ArchiveWorkflowTests(unittest.TestCase):
                     holder.kill()
                     holder.join(timeout=5)
             self.assertEqual(holder.exitcode, 0)
+            self.assertFalse(released_before_return)
             self.assertEqual(result.returncode, 75, result.stderr + result.stdout)
-            self.assertLess(elapsed, 6.0)
             self.assertEqual(
                 json.loads(result.stderr)["diagnostic"]["invariant"],
                 "status_task_lock_busy",
