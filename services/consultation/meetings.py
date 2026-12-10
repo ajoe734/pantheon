@@ -1260,8 +1260,9 @@ def compose_meeting_case_file(
             tenant_id=tenant_id or "default",
             strategy_family=meeting_code or "consult",
             member_artifact_refs=tuple(bounded_registry_refs),
-            # The meeting's actual question drives the Search evidence query.
-            question=str(topic or ""),
+            # Only a question typed by a person joins the Search evidence sentence. A topic written by the meeting
+            # triggers (convened by a persona) is a title, not a question, and is never sent.
+            question=str(topic or "") if str((convened_by or {}).get("kind") or "").strip() in {"operator", "agora_user"} else "",
         ),
         caller,
         eff_owners,
