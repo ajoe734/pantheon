@@ -832,6 +832,11 @@ class TradingRoomStore(LibraryStoreMixin):
     # Workspace versions and change log
     # ------------------------------------------------------------------
 
+    # Cap retained version snapshots per workspace (desk and strategy) so
+    # repeated layout/revision mutations cannot grow trading_room_store_state
+    # without bound. Oldest snapshots are pruned synchronously on write.
+    MAX_WORKSPACE_VERSIONS = 50
+
     def record_workspace_version(
         self,
         workspace: Dict[str, Any],
@@ -887,6 +892,8 @@ class TradingRoomStore(LibraryStoreMixin):
                 prior["status"] = "superseded"
                 prior.setdefault("changeLog", {})["rollbackAvailable"] = True
         versions.append(record)
+        if len(versions) > self.MAX_WORKSPACE_VERSIONS:
+            del versions[: len(versions) - self.MAX_WORKSPACE_VERSIONS]
         return copy.deepcopy(record)
 
     def list_workspace_version_records(

@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -677,6 +677,27 @@ def render(rows: list[dict[str, str]], failures: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+CALENDAR_COVERAGE_NOTICE_DAYS = 45
+
+
+def calendar_coverage_notice(run_date: date | None = None) -> str | None:
+    """Non-failing notice when the governed TWSE calendar ends fewer than 45 days after the run date."""
+    try:
+        from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_last_date
+
+        last = date.fromisoformat(governed_taiwan_calendar_last_date())
+    except Exception:  # the notice must never change the run result
+        return None
+    today = run_date or datetime.now(timezone.utc).date()
+    if (last - today).days >= CALENDAR_COVERAGE_NOTICE_DAYS:
+        return None
+    return (
+        f"::notice::Governed TWSE calendar coverage ends {last.isoformat()}, "
+        f"{(last - today).days} days after {today.isoformat()} (< {CALENDAR_COVERAGE_NOTICE_DAYS}): "
+        "add the next official year before it ends"
+    )
+
+
 def broker_prelease_python() -> str:
     """Read-only probe runs in the hosted image, without a token or network access.
 
@@ -703,7 +724,7 @@ raise SystemExit(0 if proof["passed"] else 1)
 """
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, run_date: date | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--broker-prelease-python", action="store_true")
     parser.add_argument("--broker-lease-window", metavar="SCHEDULE", default=None)
@@ -816,6 +837,9 @@ def main(argv: list[str] | None = None) -> int:
     for row in rows:
         if row["kind"] == "connector" and row["status"] == "not_yet_published":
             print(f"::notice::Taiwan refresh {row['name']}: not_yet_published (within provider publication tolerance)")
+    coverage_notice = calendar_coverage_notice(run_date)
+    if coverage_notice:
+        print(coverage_notice)
     if failures:
         print("::error::Taiwan refresh failed: " + "; ".join(failures))
         return 1

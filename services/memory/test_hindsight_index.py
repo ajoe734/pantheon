@@ -106,6 +106,32 @@ def _reset():
     hs.set_hindsight_client(None)
 
 
+
+def _complete_without_gate(fn, what, timeout=10.0):
+    """Run fn on a thread and require it to finish while the test's gate is still closed.
+
+    The join timeout is a hang guard only; nothing asserts on elapsed time. If fn waits on the
+    gated external call, the thread stays alive and the test fails on is_alive.
+    """
+    import threading
+
+    out, err = [], []
+
+    def run():
+        try:
+            out.append(fn())
+        except BaseException as exc:  # noqa: BLE001
+            err.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    assert not thread.is_alive(), f"{what} blocked on the gated external call"
+    if err:
+        raise err[0]
+    return out[0] if out else None
+
+
 def test_anchors_are_deterministic_from_fields_and_tags():
     assert hs.anchors_for(inst()) == [
         "dataset:d1", "family:momentum", "regime:high_vol", "underlying:tw", "underlying:tx"]
@@ -276,7 +302,6 @@ def test_slow_index_does_not_block_canonical_writes_and_keeps_document_order(tmp
         hs.set_hindsight_client(Slow())
         path = tmp_path / f"{kind}.json"
         store = cls(path=path)
-        t0 = time.monotonic()
         first = store.create(make_first())
         assert entered.wait(2), "first mirror did not enter index transport"
         assert len(json.loads(path.read_text(encoding="utf-8"))) == 1
@@ -296,9 +321,8 @@ def test_slow_index_does_not_block_canonical_writes_and_keeps_document_order(tmp
 
         first_id = hs.canonical_id(first)
         second_id = hs.canonical_id(second_result[0])
-        store.supersede(first_id, second_id)
-        store.archive(second_id, reason="stale")
-        assert time.monotonic() - t0 < 2.0
+        _complete_without_gate(lambda: store.supersede(first_id, second_id), f"{kind} supersede")
+        _complete_without_gate(lambda: store.archive(second_id, reason="stale"), f"{kind} archive")
         assert store.require(first_id).superseded_by == second_id
         assert store.require(second_id).archived_reason == "stale"
         assert events == []
@@ -343,15 +367,17 @@ def test_outage_retry_backoff_does_not_block_concurrent_canonical_writes(tmp_pat
     inst = InstitutionalMemoryStore(path=inst_path)
     pstore = PersonaMemoryStore(path=persona_path)
 
-    t0 = time.monotonic()
     first_inst = inst.create(institution(entry_id=mid("outage-1")))
     assert sleep_entered.wait(2), "first mirror did not enter retry backoff"
 
-    second_inst = inst.create(institution(entry_id=mid("outage-2")))
-    first_persona = pstore.create(persona(memory_id=mid("p-outage-1")))
-    pstore.archive(first_persona.memory_id, reason="outage_test")
-    elapsed = time.monotonic() - t0
-    assert elapsed < 1.0, f"canonical writes blocked on retry backoff ({elapsed:.3f}s)"
+    # The retry backoff sleep is gated (still closed) while these canonical writes run.
+    def more_writes():
+        second = inst.create(institution(entry_id=mid("outage-2")))
+        first_p = pstore.create(persona(memory_id=mid("p-outage-1")))
+        pstore.archive(first_p.memory_id, reason="outage_test")
+        return second, first_p
+
+    second_inst, first_persona = _complete_without_gate(more_writes, "canonical writes during retry backoff")
     assert len(json.loads(inst_path.read_text(encoding="utf-8"))) == 2
     assert len(json.loads(persona_path.read_text(encoding="utf-8"))) == 1
 
@@ -450,12 +476,14 @@ def test_rebuild_orders_concurrent_writes_after_bank_repopulation_without_blocki
     rebuild_thread.start()
     assert delete_entered.wait(2), "rebuild did not enter delete_bank"
 
-    t0 = time.monotonic()
-    istore.archive(mid("r-existing"), reason="concurrent_archive")
-    istore.create(inst(mid("r-new-active")))
-    istore.create(inst(mid("r-new-transient")))
-    istore.supersede(mid("r-new-transient"), mid("r-new-active"))
-    assert time.monotonic() - t0 < 1.0, "canonical writes blocked while rebuild was in progress"
+    def concurrent_writes():
+        istore.archive(mid("r-existing"), reason="concurrent_archive")
+        istore.create(inst(mid("r-new-active")))
+        istore.create(inst(mid("r-new-transient")))
+        istore.supersede(mid("r-new-transient"), mid("r-new-active"))
+
+    # delete_bank is still gated (release_rebuild unset) while the writes run.
+    _complete_without_gate(concurrent_writes, "canonical writes during rebuild")
     assert events == [("delete_bank", hs.facts_bank("t1"))]
 
     release_rebuild.set()

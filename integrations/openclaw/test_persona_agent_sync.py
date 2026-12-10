@@ -967,6 +967,15 @@ def test_p0c_native_tool_search_and_research_child_profiles_and_soul():
     assert "tool_search" in ordinary_soul and "sessions_spawn" in ordinary_soul and "announce" in ordinary_soul
 
 
+def _merged_agents(state: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    out = {}
+    for agent in state["agents"]:
+        merged, drift = sync.merge_agent_governance_metadata(agent)
+        assert drift is None, drift
+        out[agent["id"]] = merged
+    return out
+
+
 def test_p1b_governed_tool_profile_sync_and_verified_readback(tmp_path, monkeypatch):
     import pytest
 
@@ -1006,7 +1015,7 @@ def test_p1b_governed_tool_profile_sync_and_verified_readback(tmp_path, monkeypa
             if state["tamper_readback"]:
                 for entry in agents:
                     if entry.get("id") == "persona-crypto":
-                        entry["profile_revision"] = "stale-rev"
+                        entry["tools"]["deny"] = list(entry["tools"]["deny"]) + ["oob_drift"]
             return _cp(json.dumps(agents))
         if args[:4] == ["openclaw", "config", "set", "agents.list"]:
             if state["fail_set"]:
@@ -1035,7 +1044,7 @@ def test_p1b_governed_tool_profile_sync_and_verified_readback(tmp_path, monkeypa
 
     # Readback mismatch fails closed.
     state["tamper_readback"] = True
-    with pytest.raises(RuntimeError, match="gateway_readback_revision_mismatch"):
+    with pytest.raises(RuntimeError, match="governance_metadata_digest_mismatch"):
         sync.sync_and_verify_persona_tool_profile(
             PERSONA_CRYPTO,
             tool_profile=profile,
@@ -1108,9 +1117,11 @@ def test_r1_p0c_default_v3_activation_for_dev_cohort_rollback_and_p1b_grant_pres
         runtime_policy=sync.persona_agent_runtime_policy(),
     )
     assert not report.failed, report.failed
-    by_id = {a["id"]: a for a in state["agents"]}
+    by_id = _merged_agents(state)
     for pid in sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS:
         entry = by_id[pid]
+        assert "profile_revision" not in next(a for a in state["agents"] if a["id"] == pid)
+        assert "toolSearch" not in next(a for a in state["agents"] if a["id"] == pid)["tools"]
         assert entry["profile_revision"].startswith(f"{sync.PERSONA_NATIVE_TOOL_PROFILE_REVISION}:")
         assert set(sync.NATIVE_TOOL_SEARCH_TOOLS) <= set(entry["tools"]["allow"])
         assert set(sync.NATIVE_SUBAGENT_TOOLS) <= set(entry["tools"]["allow"])
@@ -1128,7 +1139,7 @@ def test_r1_p0c_default_v3_activation_for_dev_cohort_rollback_and_p1b_grant_pres
         runtime_policy=sync.persona_agent_runtime_policy(),
     )
     assert not rb_report.failed, rb_report.failed
-    by_id_rb = {a["id"]: a for a in state["agents"]}
+    by_id_rb = _merged_agents(state)
     for pid in sync.DEFAULT_P0C_V3_ACTIVE_PERSONA_IDS:
         entry = by_id_rb[pid]
         assert entry["profile_revision"].startswith(f"{sync.PERSONA_TOOL_PROFILE_REVISION}:")
@@ -1159,7 +1170,7 @@ def test_r1_p0c_default_v3_activation_for_dev_cohort_rollback_and_p1b_grant_pres
         runtime_policy=sync.persona_agent_runtime_policy(),
     )
     assert not ensure_report.failed, ensure_report.failed
-    after_ensure = next(a for a in state["agents"] if a["id"] == "persona-other-v2")
+    after_ensure = _merged_agents(state)["persona-other-v2"]
     assert "market_data_get_snapshot" in after_ensure["tools"]["allow"]
     assert "sessions_spawn" not in after_ensure["tools"]["allow"]
     assert "tool_search" not in after_ensure["tools"]["allow"]
@@ -1198,7 +1209,7 @@ def test_r1_p0c_default_v3_activation_for_dev_cohort_rollback_and_p1b_grant_pres
         soul_writer=lambda *_: None,
         runtime_policy=sync.persona_agent_runtime_policy(),
     )
-    after_single = next(a for a in state["agents"] if a["id"] == "persona-other-v2")
+    after_single = _merged_agents(state)["persona-other-v2"]
     assert "tool_search" in after_single["tools"]["allow"]
     assert "sessions_spawn" not in after_single["tools"]["allow"]
     assert "tool_call" not in after_single["tools"]["allow"]
@@ -1218,8 +1229,68 @@ def test_r1_p0c_default_v3_activation_for_dev_cohort_rollback_and_p1b_grant_pres
         soul_writer=lambda *_: None,
     )
     assert rev_receipt["verified"] is True
-    after_revoke = next(a for a in state["agents"] if a["id"] == "persona-other-v2")
+    after_revoke = _merged_agents(state)["persona-other-v2"]
     assert "market_data_get_snapshot" not in after_revoke["tools"]["allow"]
     assert after_revoke["profile_revision"] == rev_revoked
     assert after_revoke["pantheon_tool_grants"] == {}
 
+
+
+def test_r1_p1b_strict_schema_sidecar_top_level_tool_search_and_drift_fail_closed(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "reg.lock"))
+    state: Dict[str, Any] = {"agents": [{"id": "main"}, {"id": "persona-crypto", "model": "gw-a/one"}], "top": None, "top_sets": 0}
+    models = {"gw-a/one": {"agentRuntime": {"id": "openclaw"}}}
+
+    def runner(args: List[str]):
+        if args[:3] == ["openclaw", "agents", "list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.model"]:
+            return _cp(json.dumps({"primary": "gw-a/one", "fallbacks": []}))
+        if args[:4] == ["openclaw", "config", "get", "agents.defaults.models"]:
+            return _cp(json.dumps(models))
+        if args[:4] == ["openclaw", "config", "get", "agents.list"]:
+            return _cp(json.dumps(state["agents"]))
+        if args[:4] == ["openclaw", "config", "get", "tools.toolSearch"]:
+            return _cp(json.dumps(state["top"])) if state["top"] is not None else _cp("", 1)
+        if args[:4] == ["openclaw", "config", "set", "tools.toolSearch"]:
+            state["top"] = json.loads(args[4])
+            state["top_sets"] += 1
+            return _cp("{}")
+        if args[:4] == ["openclaw", "config", "set", "agents.list"]:
+            state["agents"] = json.loads(args[4])
+            return _cp("{}")
+        return _cp("{}")
+
+    profile = sync.build_governed_persona_tool_profile(extra_granted_tools=["tool_search", "tool_describe"])
+    grants = {"tool_search": {"governance_decision_id": "toolcap-1", "tool_version": "2026.7.1"}}
+
+    def do_sync():
+        return sync.sync_and_verify_persona_tool_profile(
+            PERSONA_CRYPTO, tool_profile=profile, expected_revision="ptp-persona-crypto-r2:abcdef123456",
+            tenant_id="tenant-alpha", tool_grants=grants, runner=runner, soul_writer=lambda *_: None,
+        )
+
+    assert do_sync()["verified"] is True
+    entry = next(a for a in state["agents"] if a["id"] == "persona-crypto")
+    assert not ({"profile_revision", "tenant_id", "pantheon_tool_grants"} & set(entry))
+    assert "toolSearch" not in entry["tools"]
+    assert state["top"] == {"enabled": True, "mode": "tools"}
+    sidecar = json.loads((tmp_path / sync.GOVERNANCE_METADATA_FILENAME).read_text())
+    rec = sidecar["agents"]["persona-crypto"]
+    assert rec["openclaw_tools_digest"] == sync.openclaw_tools_digest(entry["tools"])
+    assert rec["pantheon_tool_grants"] == grants
+
+    # Idempotent: no further top-level writes, no sidecar churn.
+    sets = state["top_sets"]
+    assert do_sync()["verified"] is True
+    assert state["top_sets"] == sets
+
+    # Out-of-band edit of live tools: grants/toolSearch are NOT restored, readback fails closed.
+    entry["tools"]["allow"] = list(entry["tools"]["allow"]) + ["web_fetch"]
+    merged, drift = sync.merge_agent_governance_metadata(entry)
+    assert drift == "governance_metadata_digest_mismatch"
+    assert "pantheon_tool_grants" not in merged and "toolSearch" not in merged["tools"]
+    with pytest.raises(RuntimeError, match="governance_metadata_digest_mismatch"):
+        sync.readback_agent_tool_profile(runner, "persona-crypto")

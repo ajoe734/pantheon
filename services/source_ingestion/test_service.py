@@ -2453,27 +2453,43 @@ def _seed_hosted_scale_journal(store, runs: int) -> int:
     return runs
 
 
-def test_bounded_jobs_listing_at_hosted_scale_stays_small_and_fast(client) -> None:
+def test_bounded_jobs_listing_at_hosted_scale_stays_small_and_fast(client, monkeypatch) -> None:
     test_client, _, module = client
     _seed_hosted_scale_journal(module.runtime.store, int(os.environ.get("SOURCE_INGEST_TEST_HOSTED_RUNS", "9000")))
 
-    started = time.perf_counter()
+    # "Fast" is proven structurally: the bounded form must never materialise the
+    # whole run/receipt population (list_runs/list_receipts); it reads one page.
+    store = module.runtime.store
+    calls: dict[str, int] = {"list_runs": 0, "list_receipts": 0, "list_runs_page": 0}
+
+    def _counting(name):
+        original = getattr(store, name)
+
+        def wrapper(*args, **kwargs):
+            calls[name] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(store, name, wrapper)
+
+    for _name in calls:
+        _counting(_name)
+
     unbounded = test_client.get("/api/source-ingest/jobs")
-    unbounded_s = time.perf_counter() - started
+    assert calls == {"list_runs": 1, "list_receipts": 1, "list_runs_page": 0}
+    calls.update(list_runs=0, list_receipts=0, list_runs_page=0)
     assert unbounded.status_code == 200
     assert {"runs", "receipts"} <= set(unbounded.json())  # unbounded callers keep working
     assert len(unbounded.json()["runs"]) == 9000
     assert len(unbounded.content) > 15_000_000  # hosted-size body (hosted measured 19.6 MB)
 
-    started = time.perf_counter()
     active = test_client.get("/api/source-ingest/jobs", params={"status": "queued,running,in_progress", "page_size": 200})
-    active_s = time.perf_counter() - started
+    assert calls == {"list_runs": 0, "list_receipts": 0, "list_runs_page": 1}
     assert active.status_code == 200
     body = active.json()
     assert all(run["status"] == "queued" for run in body["runs"])
     assert body["page_info"]["total"] == len(body["runs"]) == 18
     assert len(body["receipts"]) == len(body["runs"])
-    assert len(active.content) < 1_000_000 and active_s < 2.0
+    assert len(active.content) < 1_000_000
 
     # Paging: every run is reachable exactly once and the total is stable across owner pages.
     seen: list[str] = []
@@ -2490,8 +2506,8 @@ def test_bounded_jobs_listing_at_hosted_scale_stays_small_and_fast(client) -> No
             break
     assert len(seen) == len(set(seen)) == 9000
     assert test_client.get("/api/source-ingest/jobs", params={"page_token": "bad"}).status_code == 422
-    print(f"SOURCE_INGEST_EVIDENCE unbounded_bytes={len(unbounded.content)} unbounded_s={unbounded_s:.3f} "
-          f"bounded_bytes={len(active.content)} bounded_s={active_s:.3f}")
+    assert calls["list_runs"] == 0 and calls["list_receipts"] == 0  # paging never fell back to the full list
+    print(f"SOURCE_INGEST_EVIDENCE unbounded_bytes={len(unbounded.content)} bounded_bytes={len(active.content)}")
 
 
 def test_evidence_items_route_returns_tenant_population_summary_and_excludes_tenantless_rows(client) -> None:

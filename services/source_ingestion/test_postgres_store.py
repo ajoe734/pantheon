@@ -564,7 +564,8 @@ def test_bounded_distillation_real_pg_backlog_and_revisions(bounded_distillation
     deadline = time.monotonic() + 10
     with psycopg.connect(dsn, autocommit=True) as observer:
         while int(observer.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text").fetchone()[0]) <= int(revision_xid):
-            assert time.monotonic() < deadline, "unrelated transaction still pins xmin"
+            if time.monotonic() >= deadline:
+                pytest.fail("unrelated transaction still pins xmin")
             time.sleep(0.02)
     revised = read()
     assert [s.source_id for s in revised] == ["paper-1"]
@@ -1142,7 +1143,8 @@ def test_change_reader_lower_xid_commits_after_higher_read(bounded_distillation_
         deadline = time.monotonic() + 10
         with psycopg.connect(dsn, autocommit=True) as observer:
             while int(observer.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text").fetchone()[0]) <= low:
-                assert time.monotonic() < deadline, "unrelated transaction still pins xmin"
+                if time.monotonic() >= deadline:
+                    pytest.fail("unrelated transaction still pins xmin")
                 time.sleep(0.02)
         assert read() == (["lower"] if not update else ["lower", f"higher-{update}"])
         assert read() == []

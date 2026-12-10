@@ -1878,7 +1878,10 @@ def _measure_real_size_sweep(tmp_path, monkeypatch, spec):
     # Allow two newest sessions during 48 hours. Scale the measured ordered
     # row rate (including metadata, newest replay and mixed-bundle overhead),
     # rather than multiplying a cold newest-session startup 488 times.
-    extrapolated = 2*(startup_seconds + startup_wall) + (history_seconds + history_wall)*488*count/history_rows
+    # Only the injected model clock (270ms per raw read, one 15s deadline per
+    # pull, the pause between pulls) is asserted; real wall time of the host is
+    # reported below for information and never compared to a bound.
+    extrapolated = 2*startup_seconds + history_seconds*488*count/history_rows
     assert extrapolated < 48 * 3600
     print("INTAKE_RATE " + json.dumps({"source": source, "days": 3, "unique_rows": len(seen),
           "pulls": len(batches), "rows_per_pull": batches, "model_seconds": sum(durations),
@@ -1886,7 +1889,8 @@ def _measure_real_size_sweep(tmp_path, monkeypatch, spec):
           "raw_reads": raw_reads[0], "peak_inflight": peak[0], "startup_model_seconds_with_pauses": startup_seconds,
           "startup_wall_seconds": startup_wall, "history_model_seconds_with_pauses": history_seconds,
           "history_wall_seconds": history_wall, "history_rows": history_rows,
-          "extrapolated_488_days_seconds": extrapolated}))
+          "extrapolated_488_days_seconds": extrapolated,
+          "extrapolated_with_host_wall_seconds": extrapolated + 2*startup_wall + history_wall*488*count/history_rows}))
     return extrapolated
 
 

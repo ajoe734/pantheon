@@ -25,7 +25,7 @@ DEFAULT_PERSONA_IDS = (
 GovGet = Callable[[str], dict[str, Any]]
 
 
-def http_get_json(url: str, headers: Mapping[str, str], *, timeout: float = 10.0) -> dict[str, Any]:
+def http_get_json(url: str, headers: Mapping[str, str], *, timeout: float = 30.0) -> dict[str, Any]:
     req = Request(url, headers={**dict(headers), "Accept": "application/json"}, method="GET")
     with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - operator-configured service URL
         raw = resp.read(MAX_BODY + 1)

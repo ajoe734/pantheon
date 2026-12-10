@@ -81,11 +81,16 @@ jobs:
     # lease acquisition, paper baseline, smoke, and a bounded rollback.
     timeout-minutes: 360
     environment: dev
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
     outputs:
       backend_sha: ${{ steps.target.outputs.sha }}
       frontend_sha: ${{ steps.frontend.outputs.sha }}
       frontend_ref: ${{ steps.frontend.outputs.ref }}
       previous_backend_sha: ${{ steps.rollback_baseline.outputs.sha }}
+      previous_fe_manifest_backend_sha: ${{ steps.rollback_baseline.outputs.manifest_backend_sha }}
       previous_frontend_sha: ${{ steps.rollback_baseline.outputs.frontend_sha }}
       release_candidate_id: ${{ steps.release_admission.outputs.release_candidate_id }}
       compatibility_manifest_sha256: ${{ steps.release_admission.outputs.compatibility_manifest_sha256 }}
@@ -361,6 +366,7 @@ jobs:
           DEV_BFF_URL: ${{ vars.DEV_BFF_URL || 'https://api.dev.mvl-cap.tw' }}
           DEV_FE_URL: ${{ vars.DEV_FE_URL || 'https://app.dev.mvl-cap.tw' }}
           EVIDENCE_DIR: ${{ steps.release_admission.outputs.evidence_dir }}
+          GH_TOKEN: ${{ github.token }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
           version_json="${EVIDENCE_DIR}/bff-version-before.json"
@@ -368,7 +374,7 @@ jobs:
           curl --fail-with-body --silent --show-error \
             --retry 3 --retry-all-errors --connect-timeout 10 --max-time 30 \
             "${DEV_FE_URL%/}/deployment.json" > "${deployment_json}"
-          read -r previous previous_frontend deployment_state < <(
+          read -r manifest_backend previous_frontend deployment_state < <(
             python3 - "${deployment_json}" "${DEV_BFF_URL}" <<'PY'
           import json
           import re
@@ -483,8 +489,10 @@ jobs:
           print(backend_sha, frontend_sha, deployment_state)
           PY
           )
+          previous="${manifest_backend}"
           baseline_source="${deployment_state}_frontend_pair_manifest"
           observed_previous=""
+          deployed_not_accepted_run_id=""
           if curl --fail-with-body --silent --show-error \
             --retry 3 --retry-all-errors --connect-timeout 10 --max-time 30 \
             "${DEV_BFF_URL%/}/bff/version" > "${version_json}"; then
@@ -492,7 +500,7 @@ jobs:
               python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("source_commit_sha") or "")' \
                 "${version_json}"
             )"
-            if [[ "${observed_previous}" == "${previous}" ]]; then
+            if [[ "${observed_previous}" == "${manifest_backend}" ]]; then
               baseline_source="${deployment_state}_frontend_pair_manifest+live_bff_match"
             else
               [[ "${observed_previous}" =~ ^[0-9a-f]{40}$ ]] || {
@@ -504,8 +512,210 @@ jobs:
                   echo "Hosted BFF drift identity is not contained in Pantheon dev." >&2
                   exit 1
                 }
-              echo "Hosted BFF differs from the ${deployment_state} frontend pair; retaining the ${deployment_state} pair as rollback authority." >&2
-              baseline_source="${deployment_state}_frontend_pair_manifest+live_bff_drift_recovery"
+              deployed_not_accepted_run_id="$(
+                python3 - "${observed_previous}" "${manifest_backend}" "${previous_frontend}" \
+                  "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID:-}" <<'DRIFT_PY'
+          import io
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import zipfile
+
+          observed_backend, manifest_backend, manifest_frontend, repo, current_run_id = sys.argv[1:6]
+          api_base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+          token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+          if not token:
+              raise SystemExit("Hosted BFF drift cannot be verified: GitHub API token is unavailable.")
+
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *_args, **_kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(_NoRedirect())
+
+          def fetch_bytes(url: str, *, send_auth: bool = True, max_bytes: int = 16 * 1024 * 1024) -> bytes:
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "pantheon-rollback-baseline-check",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              if send_auth:
+                  headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(url, headers=headers, method="GET")
+              try:
+                  with opener.open(req, timeout=30) as resp:
+                      raw = resp.read(max_bytes + 1)
+                      if len(raw) > max_bytes:
+                          raise SystemExit("GitHub API response exceeds size bound.")
+                      return raw
+              except urllib.error.HTTPError as err:
+                  if err.code in (301, 302, 303, 307, 308):
+                      location = err.headers.get("Location") or ""
+                      if not location:
+                          raise SystemExit(f"GitHub API redirect missing Location for {url}")
+                      parsed = urllib.parse.urlsplit(location)
+                      origin = urllib.parse.urlsplit(url)
+                      same_host = parsed.scheme == origin.scheme and parsed.netloc == origin.netloc
+                      return fetch_bytes(location, send_auth=send_auth and same_host, max_bytes=max_bytes)
+                  raise SystemExit(f"GitHub API request failed ({err.code}) for {url}") from None
+              except Exception as err:
+                  raise SystemExit(f"GitHub API request failed for {url}: {err}") from None
+
+          def api_json(path: str) -> dict:
+              raw = fetch_bytes(f"{api_base}/{path.lstrip('/')}", max_bytes=4 * 1024 * 1024)
+              data = json.loads(raw.decode("utf-8"))
+              if not isinstance(data, dict):
+                  raise SystemExit(f"GitHub API returned non-object JSON for {path}")
+              return data
+
+          runs_payload = api_json(
+              f"repos/{repo}/actions/workflows/nonprod-deploy.yml/runs"
+              "?branch=dev&event=workflow_dispatch&status=completed&per_page=30"
+          )
+          runs = sorted(
+              (r for r in (runs_payload.get("workflow_runs") or []) if isinstance(r, dict)),
+              key=lambda r: int(r.get("id") or 0),
+              reverse=True,
+          )
+          latest_switch_run = None
+          latest_switch_jobs = None
+          switch_step_name = " ".join(("Deploy", "dev", "VM", "stack", "under", "lease"))
+          for run in runs:
+              run_id = str(run.get("id") or "")
+              if not run_id or run_id == current_run_id:
+                  continue
+              jobs_payload = api_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
+              jobs = [j for j in (jobs_payload.get("jobs") or []) if isinstance(j, dict)]
+              deploy_job = next(
+                  (j for j in jobs if j.get("name") == "Deploy dev under shared environment lease"),
+                  None,
+              )
+              if not deploy_job:
+                  continue
+              deploy_step = next(
+                  (s for s in (deploy_job.get("steps") or []) if isinstance(s, dict) and s.get("name") == switch_step_name),
+                  None,
+              )
+              if not deploy_step or deploy_step.get("status") != "completed" or deploy_step.get("conclusion") == "skipped":
+                  continue
+              latest_switch_run = run
+              latest_switch_jobs = jobs
+              break
+
+          if latest_switch_run is None or latest_switch_jobs is None:
+              raise SystemExit(
+                  f"Hosted BFF drift ({observed_backend}) fails closed: no completed backend-switching Root run found."
+              )
+
+          run_id = str(latest_switch_run["id"])
+          run_attempt = str(latest_switch_run.get("run_attempt") or 1)
+          deploy_job = next(
+              j for j in latest_switch_jobs if j.get("name") == "Deploy dev under shared environment lease"
+          )
+          deploy_step = next(
+              s for s in (deploy_job.get("steps") or []) if s.get("name") == switch_step_name
+          )
+          admit_job = next(
+              (j for j in latest_switch_jobs if j.get("name") == "Admit and switch exact FE/BFF release"),
+              None,
+          )
+          if (
+              deploy_step.get("conclusion") != "success"
+              or deploy_job.get("conclusion") != "success"
+              or not admit_job
+              or admit_job.get("conclusion") != "success"
+          ):
+              raise SystemExit(
+                  f"Hosted BFF drift ({observed_backend}) fails closed: latest backend-switching Root {run_id} did not complete deploy+admit cleanly."
+              )
+
+          artifacts_payload = api_json(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100")
+          expected_artifact_name = f"pantheon-cross-repo-release-{run_id}-{run_attempt}"
+          artifact = next(
+              (
+                  a for a in (artifacts_payload.get("artifacts") or [])
+                  if isinstance(a, dict) and a.get("name") == expected_artifact_name and a.get("expired") is False
+              ),
+              None,
+          )
+          if not artifact or not artifact.get("id"):
+              raise SystemExit(
+                  f"Hosted BFF drift ({observed_backend}) fails closed: Root {run_id} lacks artifact {expected_artifact_name}."
+              )
+
+          archive_bytes = fetch_bytes(
+              f"{api_base}/repos/{repo}/actions/artifacts/{artifact['id']}/zip",
+              max_bytes=16 * 1024 * 1024,
+          )
+          with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
+              try:
+                  info = zf.getinfo("release-controller-accepted.json")
+              except KeyError:
+                  raise SystemExit(
+                      f"Hosted BFF drift ({observed_backend}) fails closed: Root {run_id} artifact lacks release-controller-accepted.json."
+                  ) from None
+              if info.file_size > 2 * 1024 * 1024:
+                  raise SystemExit("release-controller-accepted.json exceeds size bound.")
+              evidence = json.loads(zf.read(info).decode("utf-8"))
+
+          if not isinstance(evidence, dict):
+              raise SystemExit("release-controller-accepted.json is not a JSON object.")
+
+          controller = evidence.get("controller") or {}
+          backend = evidence.get("backend") or {}
+          frontend = evidence.get("frontend") or {}
+          acceptance = evidence.get("acceptance") or {}
+          fe_deploy = evidence.get("frontend_deploy") or {}
+          pre_dispatch = evidence.get("pre_dispatch_verification") or {}
+          served_manifest = pre_dispatch.get("served_manifest") or {}
+
+          manifest_be_claims = [
+              v for v in (
+                  served_manifest.get("bffCommit"),
+                  served_manifest.get("bffSourceCommitSha"),
+                  (served_manifest.get("bff") or {}).get("sourceCommitSha"),
+              ) if v is not None
+          ]
+          manifest_fe_claims = [
+              v for v in (
+                  served_manifest.get("frontendSha"),
+                  served_manifest.get("commit"),
+                  (served_manifest.get("frontend") or {}).get("commitSha"),
+              ) if v is not None
+          ]
+
+          if (
+              evidence.get("outcome") != "deployed_not_accepted"
+              or controller.get("repository") != repo
+              or controller.get("workflow") != "nonprod-deploy.yml"
+              or str(controller.get("run_id") or "") != run_id
+              or backend.get("commit") != observed_backend
+              or frontend.get("commit") != manifest_frontend
+              or acceptance.get("deployed") is not True
+              or acceptance.get("accepted") is not False
+              or fe_deploy.get("run_id") is not None
+              or fe_deploy.get("conclusion") is not None
+              or pre_dispatch.get("status") != "verified"
+              or pre_dispatch.get("observed_bff_sha") != observed_backend
+              or pre_dispatch.get("observed_fe_sha") != manifest_frontend
+              or not manifest_be_claims
+              or set(manifest_be_claims) != {manifest_backend}
+              or not manifest_fe_claims
+              or set(manifest_fe_claims) != {manifest_frontend}
+          ):
+              raise SystemExit(
+                  f"Hosted BFF drift ({observed_backend}) fails closed: Root {run_id} evidence does not match a deployed_not_accepted backend switch with unchanged FE manifest {manifest_backend}/{manifest_frontend}."
+              )
+
+          print(run_id)
+          DRIFT_PY
+              )"
+              previous="${observed_previous}"
+              echo "Hosted BFF ${observed_previous} matches Root ${deployed_not_accepted_run_id} (deployed_not_accepted, frontend unchanged); taking served BFF as previous_backend_sha while keeping FE manifest backend ${manifest_backend} for frontend predecessor checks." >&2
+              baseline_source="${deployment_state}_frontend_pair_manifest+served_bff_after_deployed_not_accepted"
             fi
           else
             echo "Hosted BFF version endpoint is unavailable; recovering from the ${deployment_state} frontend pair manifest." >&2
@@ -515,6 +725,11 @@ jobs:
               echo "Hosted rollback commit ${previous} is not contained in Pantheon dev." >&2
               exit 1
             }
+          git -C .agora-gate-controller merge-base --is-ancestor \
+            "${manifest_backend}" refs/remotes/origin/dev || {
+              echo "Hosted FE manifest backend commit ${manifest_backend} is not contained in Pantheon dev." >&2
+              exit 1
+            }
           git -C .agora-frontend merge-base --is-ancestor \
             "${previous_frontend}" refs/remotes/origin/dev || {
               echo "Hosted frontend rollback commit ${previous_frontend} is not contained in execute-plans dev." >&2
@@ -522,7 +737,8 @@ jobs:
             }
           python3 - "${EVIDENCE_DIR}/rollback-baseline.json" "${previous}" "${previous_frontend}" \
             "${{ steps.target.outputs.sha }}" "${{ steps.frontend.outputs.sha }}" \
-            "${{ steps.release_admission.outputs.release_candidate_id }}" "${baseline_source}" "${observed_previous}" <<'PY'
+            "${{ steps.release_admission.outputs.release_candidate_id }}" "${baseline_source}" "${observed_previous}" \
+            "${manifest_backend}" "${deployed_not_accepted_run_id}" <<'PY'
           import json
           import pathlib
           import sys
@@ -532,12 +748,14 @@ jobs:
                   {
                       "schema_version": "pantheon.dev-release-rollback-baseline.v1",
                       "previous_backend_sha": sys.argv[2],
+                      "previous_fe_manifest_backend_sha": sys.argv[9],
                       "previous_frontend_sha": sys.argv[3],
                       "candidate_backend_sha": sys.argv[4],
                       "candidate_frontend_sha": sys.argv[5],
                       "release_candidate_id": sys.argv[6],
                       "baseline_source": sys.argv[7],
                       "observed_live_bff_sha": sys.argv[8] or None,
+                      "deployed_not_accepted_run_id": sys.argv[10] or None,
                   },
                   indent=2,
                   sort_keys=True,
@@ -547,6 +765,7 @@ jobs:
           )
           PY
           echo "sha=${previous}" >> "${GITHUB_OUTPUT}"
+          echo "manifest_backend_sha=${manifest_backend}" >> "${GITHUB_OUTPUT}"
           echo "frontend_sha=${previous_frontend}" >> "${GITHUB_OUTPUT}"
 
       - name: Seal exact-pair admission artifact before any dev switch
@@ -879,6 +1098,7 @@ jobs:
           PANTHEON_DEV_ARTIFACT_CANDIDATE_BACKEND_SHA: ${{ steps.target.outputs.sha }}
           PANTHEON_DEV_ARTIFACT_CANDIDATE_FRONTEND_SHA: ${{ steps.frontend.outputs.sha }}
           PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA: ${{ steps.rollback_baseline.outputs.sha }}
+          PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA: ${{ steps.rollback_baseline.outputs.manifest_backend_sha }}
           PANTHEON_DEV_ARTIFACT_PREVIOUS_FRONTEND_SHA: ${{ steps.rollback_baseline.outputs.frontend_sha }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
@@ -1050,6 +1270,7 @@ jobs:
           PANTHEON_DEV_ARTIFACT_CANDIDATE_BACKEND_SHA: ${{ steps.target.outputs.sha }}
           PANTHEON_DEV_ARTIFACT_CANDIDATE_FRONTEND_SHA: ${{ steps.frontend.outputs.sha }}
           PANTHEON_DEV_ARTIFACT_PREVIOUS_BACKEND_SHA: ${{ steps.rollback_baseline.outputs.sha }}
+          PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA: ${{ steps.rollback_baseline.outputs.manifest_backend_sha }}
           PANTHEON_DEV_ARTIFACT_PREVIOUS_FRONTEND_SHA: ${{ steps.rollback_baseline.outputs.frontend_sha }}
           PANTHEON_DEV_ARTIFACT_MANIFEST_PATH: ${{ steps.artifact_baseline.outputs.manifest_path }}
           PANTHEON_DEV_ARTIFACT_MANIFEST_SHA256: ${{ steps.artifact_baseline.outputs.manifest_sha256 }}
@@ -1554,6 +1775,7 @@ jobs:
           PANTHEON_ROLLBACK_BACKEND_SHA: ${{ steps.rollback_baseline.outputs.sha }}
           PANTHEON_ROLLBACK_FRONTEND_SHA: ${{ steps.rollback_baseline.outputs.frontend_sha }}
           PANTHEON_DEV_ROLLBACK_BACKEND_SHA: ${{ steps.rollback_baseline.outputs.sha }}
+          PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA: ${{ steps.rollback_baseline.outputs.manifest_backend_sha }}
           PANTHEON_FAILED_BACKEND_SHA: ${{ steps.target.outputs.sha }}
           PANTHEON_FAILED_FRONTEND_SHA: ${{ steps.frontend.outputs.sha }}
           PANTHEON_RELEASE_CANDIDATE_ID: ${{ steps.release_admission.outputs.release_candidate_id }}
@@ -2051,6 +2273,7 @@ jobs:
             echo "- Compatibility manifest: \`${{ steps.release_admission.outputs.compatibility_manifest_sha256 }}\`"
             echo "- Admission artifact digest: \`${{ steps.release_admission_upload.outputs.artifact-digest }}\`"
             echo "- Rollback BFF baseline: \`${{ steps.rollback_baseline.outputs.sha }}\`"
+            echo "- Rollback FE manifest BFF baseline: \`${{ steps.rollback_baseline.outputs.manifest_backend_sha }}\`"
             echo "- Rollback FE baseline: \`${{ steps.rollback_baseline.outputs.frontend_sha }}\`"
             echo "- Lease: \`${{ steps.lease.outputs.lease_id }}\`"
             echo "- Controller: \`${DEV_LEASE_CONTROLLER_SHA}\`"
@@ -2143,7 +2366,7 @@ jobs:
           FRONTEND_PROFILE: ${{ inputs.frontend_profile || 'read-only' }}
           BACKEND_SHA: ${{ needs.deploy-dev.outputs.backend_sha }}
           FRONTEND_SHA: ${{ needs.deploy-dev.outputs.frontend_sha }}
-          PREVIOUS_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_backend_sha }}
+          PREVIOUS_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}
           PREVIOUS_FRONTEND_SHA: ${{ needs.deploy-dev.outputs.previous_frontend_sha }}
           RELEASE_CANDIDATE_ID: ${{ needs.deploy-dev.outputs.release_candidate_id }}
           COMPATIBILITY_MANIFEST_SHA256: ${{ needs.deploy-dev.outputs.compatibility_manifest_sha256 }}
@@ -2237,6 +2460,7 @@ jobs:
         env:
           PANTHEON_RELEASE_REPO_ROOT: ${{ github.workspace }}/.target
           PANTHEON_ROLLBACK_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_backend_sha }}
+          PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}
           PANTHEON_ROLLBACK_FRONTEND_SHA: ${{ needs.deploy-dev.outputs.previous_frontend_sha }}
           PANTHEON_FAILED_BACKEND_SHA: ${{ needs.deploy-dev.outputs.backend_sha }}
           PANTHEON_FAILED_FRONTEND_SHA: ${{ needs.deploy-dev.outputs.frontend_sha }}
@@ -2356,6 +2580,7 @@ jobs:
           PANTHEON_LEASE_WRAPPER_SHA256: ${{ env.DEV_LEASE_WRAPPER_SHA256 }}
           PANTHEON_RELEASE_REPO_ROOT: ${{ github.workspace }}/.target
           PANTHEON_ROLLBACK_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_backend_sha }}
+          PANTHEON_DEV_ARTIFACT_PREVIOUS_FE_MANIFEST_BACKEND_SHA: ${{ needs.deploy-dev.outputs.previous_fe_manifest_backend_sha }}
           PANTHEON_ROLLBACK_FRONTEND_SHA: ${{ needs.deploy-dev.outputs.previous_frontend_sha }}
           PANTHEON_FAILED_BACKEND_SHA: ${{ needs.deploy-dev.outputs.backend_sha }}
           PANTHEON_FAILED_FRONTEND_SHA: ${{ needs.deploy-dev.outputs.frontend_sha }}

@@ -1,0 +1,11 @@
+{
+  "task_id": "OPENCLAW-ANTHROPIC-OPUS55-CATALOG-FIELDS-20261209",
+  "change": "anthropic-messages catalog entries: reasoning=false, contextWindow=1000000, maxTokens=64000; openai-responses unchanged",
+  "validation": [
+    "pytest services/persona/test_runtime_profile.py: passed (incl. new test_anthropic_messages_catalog_fields_pinned_gateway)",
+    "pytest scripts/test_openclaw_shared_model_pool_contract.py: 28 passed"
+  ],
+  "prior_live_verification": "Hosted Dev temporary repair returned HTTP 200 via anthropic-api-2/claude-opus-5-5 with and without max_output_tokens (PR #8709)",
+  "post_deploy_readback": "pending: read models.providers.anthropic-api*.models[0] after Dev deploy",
+  "runtime_budget": "0 new jobs/daemons/tables/writers; 0 credentials on disk"
+}

@@ -317,3 +317,11 @@ def test_recollection_refuses_ambiguous_empty_pages(tmp_path, test_hasher, paylo
                           status_only=True, sleep_fn=lambda _: None)
     assert not result.complete and result.stopped_reason == 'partial:parse_failed'
     assert not (tmp_path / 'state/status-recollect' / f'{TWSE}.json').exists()
+
+
+def test_2027_weekday_closures_are_listed_and_skipped() -> None:
+    for day in ("2027-01-01", "2027-02-02", "2027-02-10", "2027-06-09", "2027-12-24", "2027-12-31"):
+        assert day in TW_EXCHANGE_HOLIDAYS
+    assert len([d for d in TW_EXCHANGE_HOLIDAYS if d.startswith("2027-")]) == 19
+    assert trading_dates("2026-12-31", "2027-01-04") == ["2026-12-31", "2027-01-04"]
+    assert trading_dates("2027-02-01", "2027-02-11") == ["2027-02-01", "2027-02-11"]
