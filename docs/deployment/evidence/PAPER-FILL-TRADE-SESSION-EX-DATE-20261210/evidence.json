@@ -1,0 +1,25 @@
+{
+  "task_id": "PAPER-FILL-TRADE-SESSION-EX-DATE-20261210",
+  "rule": "PaperExecutionAlgorithm._fill_trade_session: market fill -> Taiwan date of price_as_of (replay: metadata.market_price_as_of, else created_at); limit fill -> Taiwan date of fill time; fill time only a fallback",
+  "late_fill_units": "_commit_fill converts the whole quantity delta (also a reverse-split sell to zero) x applied-action ratio and price x price_factor for applied actions whose ex-date is after the fill trade session; cash unchanged except whole-share rounding, booked as cash-in-lieu at the action reference price plus a balancing realized pnl; a capital_return action is refused (paper_fill_before_applied_capital_return_unsupported). Callers clamp a sell against the holding in the fill's session units. Published event stays in session-S units (price, quantity) so replay applies the action itself; position_quantity_after is the booked quantity. A late fill that closes the symbol removes that action id/unit, as when the fill was booked first. A late fill is re-derived in the pre-action frame (recorded pre_quantities, fill in session units, then the action on what is left) so whole-share remainder, cash in lieu, realized pnl and average price equal a book where the S fill came first; one applicable action only, else the scaled conversion. Sell clamp at submission and the order risk gate use the same session units.",
+  "new_ledger_field": {
+    "name": "applied_corporate_action_units",
+    "entry": "action_id, symbol, venue, effective_date, quantity_factor_numerator, quantity_factor_denominator, price_factor, reference_price, capital_return, pre_quantities ({eq:<symbol>: holding quantity before the action, one entry per adjusted position})",
+    "cap_entries": 64,
+    "approx_bytes_per_entry": 380,
+    "max_bytes": 24320,
+    "written_only_when_non_empty": true,
+    "old_ledger_loads": "field optional; absent -> empty list; a unit without pre_quantities derives the pre-action quantity from the book only when that is a whole number, else the pre-change scaled conversion"
+  },
+  "replay": "timeline: an action goes before the first fill (committed order) whose trade session is on or after its ex-date; later fills priced before it are converted through the recorded units like live; events without market_price_as_of fall back to created_at; an action moves ahead only of fills of its own symbol, others wait for their fills or the post-loop flush",
+  "saved_positions": "BindPerformanceAccount adoption replaces a saved opened_session/last_fill_session that is later than the verified replay date; positions without verified history keep their dates",
+  "probe": "acceptance/probes/paper-corporate-action-quantity and _read_corporate_actions_for_events use _fill_trade_session for first_day; exit codes unchanged; hosted acceptance (0 or 77, not 1) left to the coordinator after release",
+  "tests": "services/execution/lean_runtime/test_paper_fill_trade_session.py (30 tests, adds fractional remainder live==replay, multi-symbol replay, SubmitTaiwanBrokerOrder in-process sell across reverse split, AC5 bind with incomplete history + reload); lean_runtime: 1163 passed, 13 skipped",
+  "not_done": [
+    "SetHoldings/MarketOrder/Liquidate pass no execution price (priced at the current mark), so the rule yields the commit session and no conversion applies",
+    "hosted probe acceptance left to the coordinator after release",
+    "queued-signal coverage drives SubmitTaiwanBrokerOrder directly with in_process_broker=True (not through PaperRuntimeService.drain_once)"
+  ],
+  "ac7": "producer converts ex-dates <= target session; book converts ex-dates > fill session; disjoint, test_decision_needing_both_counts_each_action_once; producer unchanged",
+  "drain_once": "post-drain corporate-action pass also runs when the drained fill changed the held-symbol set the pre-drain query covered"
+}
