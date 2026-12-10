@@ -260,6 +260,9 @@ class Context:
     shell: ShellRunner | None = None
     browser: BrowserCheck | None = None
     discovery_errors: list[str] = field(default_factory=list)
+    be_repo: Path = REPO_ROOT
+    static: Mapping[str, Any] = field(default_factory=dict)
+    fe_repo: Path | None = None
 
 
 def login(ctx: Context, name: str, client_id: str, secret: str) -> Actor:
@@ -738,6 +741,219 @@ def run_fixture_probes(ctx: Context, ledger: Ledger) -> None:
             ledger.record(keys, False, f"probe {label} FAILED: {exc}")
 
 
+
+# --------------------------------------------------------------------------- source / PG / browser verifiers
+# Fixture-declared, fail-closed checks.  Source checks read the *checked-out* trees, and only after proving the
+# tree's HEAD is exactly the expected deployed SHA of that repo (BFF = this repo, FE = --fe-repo); a missing or
+# mismatched tree fails every check bound to it.  Nothing here reads area_attestations.
+
+def _git(repo: Path, *argv: str) -> "tuple[int, str]":
+    proc = subprocess.run(["git", "-C", str(repo), *argv], capture_output=True, text=True, timeout=60, check=False)
+    return proc.returncode, proc.stdout
+
+
+def _repo_for(ctx: Context, name: str) -> "tuple[Path, str]":
+    if name == "be":
+        repo, expected = ctx.be_repo, ctx.expected_bff_sha
+    elif name == "fe":
+        repo, expected = ctx.fe_repo, ctx.expected_fe_sha
+    else:
+        raise ProofError(f"unknown repo {name!r}")
+    if repo is None or not Path(repo).is_dir():
+        raise ProofError(f"{name} checkout unavailable (pass --fe-repo for execute-plans)")
+    rc, head = _git(Path(repo), "rev-parse", "HEAD")
+    if rc != 0 or head.strip() != expected:
+        raise ProofError(f"{name} checkout HEAD {head.strip()[:12] or '?'} != expected {expected[:12]}")
+    return Path(repo), expected
+
+
+def _safe_rel(path: str) -> str:
+    if not path or path.startswith("/") or ".." in Path(path).parts:
+        raise ProofError(f"unsafe repo path {path!r}")
+    return path
+
+
+def _read_blob(repo: Path, sha: str, path: str) -> bytes:
+    proc = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{_safe_rel(path)}"], capture_output=True,
+                          timeout=60, check=False)
+    if proc.returncode != 0:
+        raise ProofError(f"{path} not present at {sha[:12]}")
+    return proc.stdout
+
+
+def _canonical_json_sha(raw_bytes: bytes) -> str:
+    return hashlib.sha256(json.dumps(json.loads(raw_bytes), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _pointer(doc: Any, pointer: str) -> Any:
+    cur = doc
+    for part in [p for p in pointer.split("/") if p]:
+        cur = cur[int(part)] if isinstance(cur, list) else cur[part]
+    return cur
+
+
+def run_source_check(ctx: Context, check: Mapping[str, Any]) -> str:
+    """Return a human-readable observation, or raise ProofError."""
+    kind = check.get("type")
+    if kind == "files_sha_equal":
+        digests = {}
+        for ref in check["files"]:
+            repo, sha = _repo_for(ctx, ref["repo"])
+            data = _read_blob(repo, sha, ref["path"])
+            digests[f"{ref['repo']}:{ref['path']}"] = _canonical_json_sha(data) if ref.get("json") else hashlib.sha256(data).hexdigest()
+        if len(set(digests.values())) != 1:
+            raise ProofError("digest disagreement: " + ", ".join(f"{k}={v[:12]}" for k, v in digests.items()))
+        return f"{len(digests)} files share sha256 {next(iter(digests.values()))[:12]}"
+    repo, sha = _repo_for(ctx, check.get("repo", "be"))
+    if kind == "grep_present":
+        text = _read_blob(repo, sha, check["path"]).decode("utf-8", "replace")
+        for pattern in check["patterns"]:
+            if not re.search(pattern, text, re.M):
+                raise ProofError(f"{check['path']} lacks /{pattern}/")
+        return f"{check['path']} contains {len(check['patterns'])} required pattern(s)"
+    if kind == "grep_absent":
+        rc, out = _git(repo, "grep", "-I", "-l", "-E", check["pattern"], sha, "--", *[_safe_rel(p) for p in check["paths"]])
+        if rc == 0:
+            raise ProofError(f"/{check['pattern']}/ still present in {out.strip().splitlines()[:3]}")
+        if rc != 1:
+            raise ProofError(f"git grep failed rc={rc}")
+        return f"/{check['pattern']}/ absent from {', '.join(check['paths'])}"
+    if kind == "path_exists":
+        for rel in check["paths"]:
+            _read_blob(repo, sha, rel)
+        return f"{len(check['paths'])} path(s) present at {sha[:12]}"
+    if kind == "json_equals":
+        got = _pointer(json.loads(_read_blob(repo, sha, check["path"])), check["pointer"])
+        if got != check["equals"]:
+            raise ProofError(f"{check['path']}#{check['pointer']}={got!r} != {check['equals']!r}")
+        return f"{check['path']}#{check['pointer']} == {check['equals']!r}"
+    if kind == "ancestor":
+        commit = str(check["commit"])
+        if not SHA40.fullmatch(commit):
+            raise ProofError("ancestor commit must be 40-hex")
+        rc, _ = _git(repo, "merge-base", "--is-ancestor", commit, sha)
+        if rc != 0:
+            raise ProofError(f"{commit[:12]} is not an ancestor of {sha[:12]} (rc={rc})")
+        return f"{commit[:12]} is an ancestor of deployed {sha[:12]}"
+    if kind == "merged_prs_ancestors":
+        prs = (ctx.static.get("merged") or {}).get("pull_requests") or []
+        if not prs:
+            raise ProofError("static-evidence merged.pull_requests missing")
+        for pr in prs:
+            name = {"ajoe734/pantheon": "be", "ajoe734/execute-plans": "fe"}.get(pr.get("repo"))
+            if name is None or not SHA40.fullmatch(str(pr.get("merge_commit"))):
+                raise ProofError(f"malformed merged PR record {pr.get('number')!r}")
+            prepo, psha = _repo_for(ctx, name)
+            rc, _ = _git(prepo, "merge-base", "--is-ancestor", pr["merge_commit"], psha)
+            if rc != 0:
+                raise ProofError(f"{pr['repo']}#{pr.get('number')} {pr['merge_commit'][:12]} not an ancestor of deployed {psha[:12]}")
+        return f"{len(prs)} merged PR commits are ancestors of their deployed revisions"
+    if kind == "pytest":
+        nodes = [_safe_rel(n.split("::")[0]) and n for n in check["nodes"]]
+        proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *nodes],
+                              cwd=str(repo), capture_output=True, text=True, timeout=int(check.get("timeout", 600)),
+                              check=False)
+        tail = (proc.stdout.strip().splitlines() or ["no output"])[-1]
+        if proc.returncode != 0:
+            raise ProofError(f"pytest rc={proc.returncode}: {tail}")
+        if re.search(r"\bskipped\b|no tests ran", tail):
+            raise ProofError(f"pytest did not execute every selected test: {tail}")  # a skip is not a pass
+        return f"pytest {len(nodes)} node(s): {tail}"
+    if kind == "fe_vitest":
+        files = [_safe_rel(f) for f in check["files"]]
+        if not (Path(repo) / "node_modules" / ".bin" / "vitest").is_file():
+            raise ProofError("FE dependencies are not installed (npm ci) in the execute-plans checkout")
+        proc = subprocess.run(["npx", "--no-install", "vitest", "run", "--maxWorkers=2", *files], cwd=str(repo),
+                              capture_output=True, text=True, timeout=int(check.get("timeout", 900)), check=False,
+                              env={**os.environ, "CI": "1", "NO_COLOR": "1", "FORCE_COLOR": "0"})
+        out = proc.stdout + proc.stderr
+        summary = " | ".join(line.strip() for line in out.splitlines() if re.match(r"\s*(Test Files|Tests)\s", line))
+        if proc.returncode != 0:
+            raise ProofError(f"vitest rc={proc.returncode}: {summary or out.strip()[-160:]}")
+        if not re.search(r"Tests\s+\d+ passed", out) or re.search(r"\b(skipped|todo|failed)\b", summary):
+            raise ProofError(f"vitest did not pass every test: {summary}")
+        return f"vitest {len(files)} file(s): {summary}"
+    raise ProofError(f"unknown source check type {kind!r}")
+
+
+def run_source_checks(ctx: Context, ledger: Ledger) -> None:
+    for check in ctx.fixtures.get("source_checks") or []:
+        keys = [k for k in check.get("keys", []) if k in all_keys()]
+        label = str(check.get("id") or check.get("type"))
+        if not keys:
+            ledger.notes.append(f"source check {label} declares no valid evidence keys; ignored")
+            continue
+        try:
+            ledger.record(keys, True, f"source:{label}: {run_source_check(ctx, check)}")
+        except (ProofError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            ledger.record(keys, False, f"source:{label} FAILED: {exc}")
+
+
+def run_pg_checks(ctx: Context, ledger: Ledger) -> None:
+    """Scalar PG16 assertions through remote_psql (read-only SELECT/EXPLAIN only)."""
+    for check in ctx.fixtures.get("pg_checks") or []:
+        keys = [k for k in check.get("keys", []) if k in all_keys()]
+        label = str(check.get("id"))
+        if not keys:
+            continue
+        try:
+            sql = str(check["sql"])
+            if not re.match(r"^\s*(select|with|show)\b", sql, re.I) or re.search(r"\b(insert|update|delete|drop|alter|truncate|create|grant)\b", sql, re.I):
+                raise ProofError("pg check must be a read-only SELECT")
+            got = remote_psql(ctx, sql).splitlines()[-1].strip()
+            if "equals" in check and got != str(check["equals"]):
+                raise ProofError(f"{got!r} != {check['equals']!r}")
+            if "gte" in check and not float(got) >= float(check["gte"]):
+                raise ProofError(f"{got} < {check['gte']}")
+            if "lte" in check and not float(got) <= float(check["lte"]):
+                raise ProofError(f"{got} > {check['lte']}")
+            ledger.record(keys, True, f"pg:{label}={got}")
+        except (ProofError, KeyError, ValueError, IndexError) as exc:
+            ledger.record(keys, False, f"pg:{label} FAILED: {exc}")
+
+
+def playwright_page_probe(url: str, steps: Mapping[str, Any]) -> list[str]:
+    """Open ``url`` in Chromium; return a list of failures (empty = every assertion held)."""
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ProofError("playwright is not installed") from exc
+    failures: list[str] = []
+    errors: list[str] = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)[:200]))
+        page.goto(url, wait_until="networkidle", timeout=45_000)
+        for selector in steps.get("selectors_present", []):
+            if page.locator(selector).count() < 1:
+                failures.append(f"selector {selector} absent")
+        for text in steps.get("text_absent", []):
+            if text in page.content():
+                failures.append(f"text {text!r} present")
+        expr = steps.get("evaluate_true")
+        if expr and page.evaluate(expr) is not True:
+            failures.append(f"evaluate {expr!r} not true")
+        browser.close()
+    return failures + ([f"pageerror: {e}" for e in errors] if steps.get("fail_on_pageerror") else [])
+
+
+def run_browser_checks(ctx: Context, ledger: Ledger,
+                       probe: Callable[[str, Mapping[str, Any]], "list[str]"] | None = None) -> None:
+    for check in ctx.fixtures.get("browser_checks") or []:
+        keys = [k for k in check.get("keys", []) if k in all_keys()]
+        if not keys:
+            continue
+        label = str(check.get("id"))
+        try:
+            if ctx.browser is None:
+                raise ProofError("no headless browser available; fail closed")
+            failures = (probe or playwright_page_probe)(ctx.fe + str(check.get("path", "/")), check)
+            ledger.record(keys, not failures, f"browser:{label}: " + ("ok" if not failures else "; ".join(failures[:3])))
+        except (ProofError, OSError, RuntimeError) as exc:
+            ledger.record(keys, False, f"browser:{label} FAILED: {exc}")
+
+
 def run_writer_budget(ctx: Context, ledger: Ledger) -> dict[str, Any]:
     measured: dict[str, float] = {}
     for key, sql in (ctx.fixtures.get("writer_budget_sql") or {}).items():
@@ -863,6 +1079,7 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
             static: Mapping[str, Any], creds: Mapping[str, tuple[str, str]], manifest_path: Path,
             head_sha: str, ancestry: verifier.Ancestry) -> tuple[dict[str, Any], dict[str, Any]]:
     ledger = Ledger()
+    ctx.static = static or ctx.static
     try:
         observed, problems = check_identity(ctx, fetch)
     except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
@@ -883,6 +1100,9 @@ def execute(ctx: Context, *, fetch: Callable[[str], Mapping[str, Any]], raw: ver
             check_plugin_status_lease(ctx, ledger)
             check_postgres(ctx, ledger)
             run_fixture_probes(ctx, ledger)
+            run_source_checks(ctx, ledger)
+            run_pg_checks(ctx, ledger)
+            run_browser_checks(ctx, ledger)
         except (ProofError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
             ledger.notes.append(f"run aborted: {exc}")
         finally:
@@ -946,7 +1166,8 @@ def main(argv: Sequence[str] | None = None, *, transport: Transport | None = Non
                   expected_bff_sha=args.expected_bff_sha, expected_fe_sha=args.expected_fe_sha,
                   tenant_id=args.tenant_id, foreign_tenant_id=args.foreign_tenant_id, client=client,
                   fixtures=_load_json(args.fixtures), shell=shell if shell is not None else make_ssh_shell(),
-                  browser=browser if browser is not None else playwright_browser_check)
+                  browser=browser if browser is not None else playwright_browser_check,
+                  fe_repo=args.fe_repo, static=_load_json(args.static_evidence))
     head = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
                           check=False).stdout.strip()
     evidence, report = execute(

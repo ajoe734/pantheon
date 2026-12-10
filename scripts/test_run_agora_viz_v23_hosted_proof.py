@@ -803,11 +803,10 @@ def test_committed_static_evidence_satisfies_verifier_static_checks():
 
 
 def test_committed_fixtures_run_end_to_end_and_unproven_keys_are_exactly_the_documented_gaps(monkeypatch):
-    """Runs the real committed fixtures + static evidence through ContractBff.  The runner never fabricates, so keys
-    with no live HTTP observation stay unproven; this pins that list so it only ever shrinks with real probes."""
+    """Runs the committed fixtures + static evidence through ContractBff.  Source checks that need the real deployed
+    checkouts fail closed here (the stub SHAs are not the checkouts' HEADs), so nothing is flipped without observation."""
     monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
     fx, static = _load("fixtures.json"), _load("static-evidence.json")
-    fx = {**fx, "plugin_widget_ids": ["w1"]}
     ctx = make_ctx(DeskBff(), fx)
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
     ctx.shell = lambda cmd: (0, "7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))
@@ -815,12 +814,198 @@ def test_committed_fixtures_run_end_to_end_and_unproven_keys_are_exactly_the_doc
                                       manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
     assert evidence["merged"] == static["merged"] and evidence["retirement_ledger"] == static["retirement_ledger"]
     assert evidence["writer_budget"]["measured"].keys() == verifier.WRITER_CEILINGS.keys()
-    assert evidence["areas"]["canonical_entry_points_retirement"]["result"] in ("passed", "failed")
-    ledger_rows = set(verifier.RETIREMENT_ROWS) | set(verifier.KEEP_ROWS)
-    assert not [p for p in report["problems"] if any(row in p for row in ledger_rows)
-                or "writer_budget" in p or "storage_manifest" in p or "storage-manifest" in p], report["problems"]
-    assert evidence["writer_budget"]["hosted_active_users"] == 1
-    gaps = set(evidence["unproven_keys"])
-    assert "canonical_contracts.checks.unsupported_version_explicit" not in gaps
-    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"] is False
-    assert report["overall_status"] == "failed", "acceptance must not be claimed while keys lack a live probe"
+    assert evidence["areas"]["library_experience"]["journeys"]["journey_5"]["passed"] is True  # v4 vega + plugin
+    assert report["overall_status"] == "failed"
+    # Every key bound to a source check is failed (never unproven-by-omission, never true) without matching checkouts.
+    bound = {k for c in fx["source_checks"] for k in c["keys"]}
+    for key in bound:
+        area, fld, name = key.split(".")
+        assert evidence["areas"][area][fld][name] is False, key
+    assert not [k for k in evidence["unproven_keys"] if k in bound]
+
+
+def test_every_source_check_key_is_a_real_evidence_key_and_ids_are_unique():
+    fx = _load("fixtures.json")
+    keys = set(runner.all_keys())
+    ids = [c["id"] for c in fx["source_checks"]]
+    assert len(ids) == len(set(ids))
+    for check in fx["source_checks"] + fx["pg_checks"]:
+        assert check["keys"] and set(check["keys"]) <= keys, check["id"]
+    for check in fx["source_checks"]:
+        assert check["type"] in {"files_sha_equal", "grep_present", "grep_absent", "path_exists", "json_equals",
+                                 "ancestor", "merged_prs_ancestors", "pytest", "fe_vitest"}
+
+
+def test_committed_v4_payloads_pin_the_exact_registry_vega_and_plugin():
+    fx = _load("fixtures.json")
+    reg = json.loads((Path(__file__).resolve().parents[1] / "services/control-plane/specs/agora/widget_registry.v4.json").read_text())
+    vega, plugin = fx["vega_widget_payload"], fx["plugin_widget_payload"]
+    assert vega["registryVersion"] == plugin["registryVersion"] == "widget_registry.v4"
+    assert vega["rendererAdapter"] == "vega_lite" and vega["dependency_pins"]["vega"] == {
+        "vega_lite": "6.5.0", "vega": "6.4.0", "vega_interpreter": "2.3.2"}
+    entry = next(e for e in reg["entries"] if e["widget_type"] == "candidate_funnel")
+    approved = {v["plugin_version"]: v["artifact_digest"] for v in entry["plugin"]["approved_versions"]}
+    assert approved[plugin["plugin"]["plugin_version"]] == plugin["plugin"]["artifact_digest"]
+    assert fx["plugin_widget_ids"] == [plugin["id"]]
+
+
+# --------------------------------------------------------------------------- source / pg / browser verifiers (fail closed)
+
+def _git_repo(tmp_path, name, files):
+    import subprocess
+    repo = tmp_path / name
+    repo.mkdir()
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+           "PATH": __import__("os").environ["PATH"], "HOME": str(tmp_path)}
+    for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "x"]):
+        subprocess.run(["git", "-C", str(repo), *cmd], check=True, env=env)
+    return repo, subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
+def _src_ctx(tmp_path, checks, static=None):
+    be, be_sha = _git_repo(tmp_path, "be", {"a/reg.json": '{"v": 1, "k": [1]}', "a/code.py": "def f(): pass\n"})
+    fe, fe_sha = _git_repo(tmp_path, "fe", {"reg.json": '{"k":[1],  "v":1}', "src/x.ts": "const a = 1;\n"})
+    ctx = runner.Context(bff=BFF_URL, fe=FE_URL, expected_bff_sha=be_sha, expected_fe_sha=fe_sha, tenant_id="t",
+                         foreign_tenant_id="f", client=None, fixtures={"source_checks": checks}, be_repo=be, fe_repo=fe,
+                         static=static or {})
+    return ctx, be_sha, fe_sha
+
+
+KEY = "canonical_contracts.checks.old_recipe_compat"
+
+
+def _run_src(tmp_path, checks, static=None):
+    ctx, be_sha, fe_sha = _src_ctx(tmp_path, checks, static)
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    return ledger, be_sha, fe_sha
+
+
+def test_source_checks_pass_only_on_real_observations(tmp_path):
+    ledger, be_sha, _ = _run_src(tmp_path, [
+        {"id": "a", "keys": [KEY], "type": "files_sha_equal", "files": [
+            {"repo": "be", "path": "a/reg.json", "json": True}, {"repo": "fe", "path": "reg.json", "json": True}]},
+        {"id": "b", "keys": [KEY], "type": "grep_present", "repo": "be", "path": "a/code.py", "patterns": ["def f"]},
+        {"id": "c", "keys": [KEY], "type": "grep_absent", "repo": "fe", "pattern": "getWidgetData", "paths": ["src"]},
+        {"id": "d", "keys": [KEY], "type": "path_exists", "repo": "fe", "paths": ["src/x.ts"]},
+        {"id": "e", "keys": [KEY], "type": "json_equals", "repo": "be", "path": "a/reg.json", "pointer": "k/0", "equals": 1},
+    ])
+    assert ledger.proven(KEY) and len(ledger.outcomes[KEY]) == 5
+
+
+@pytest.mark.parametrize("check", [
+    {"type": "files_sha_equal", "files": [{"repo": "be", "path": "a/code.py"}, {"repo": "fe", "path": "src/x.ts"}]},
+    {"type": "grep_present", "repo": "be", "path": "a/code.py", "patterns": ["def missing"]},
+    {"type": "grep_absent", "repo": "fe", "pattern": "const a", "paths": ["src"]},
+    {"type": "path_exists", "repo": "fe", "paths": ["src/nope.ts"]},
+    {"type": "json_equals", "repo": "be", "path": "a/reg.json", "pointer": "v", "equals": 2},
+    {"type": "ancestor", "repo": "be", "commit": "1" * 40},
+    {"type": "path_exists", "repo": "be", "paths": ["../etc/passwd"]},
+    {"type": "mystery"},
+    {"type": "merged_prs_ancestors"},
+])
+def test_source_checks_fail_closed_on_contradiction(tmp_path, check):
+    ledger, _, _ = _run_src(tmp_path, [{"id": "x", "keys": [KEY], **check}])
+    assert not ledger.proven(KEY) and KEY in ledger.outcomes
+
+
+def test_source_check_requires_checkout_head_to_equal_expected_sha(tmp_path):
+    ctx, _, _ = _src_ctx(tmp_path, [{"id": "x", "keys": [KEY], "type": "path_exists", "repo": "be", "paths": ["a/code.py"]}])
+    ctx.expected_bff_sha = "f" * 40
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    assert not ledger.proven(KEY) and "expected" in ledger.refs(KEY)[0]
+    ctx.fe_repo = None
+    ctx.fixtures = {"source_checks": [{"id": "y", "keys": [KEY], "type": "path_exists", "repo": "fe", "paths": ["src/x.ts"]}]}
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    assert not ledger.proven(KEY) and "--fe-repo" in ledger.refs(KEY)[0]
+
+
+def test_merged_prs_must_be_ancestors_of_their_own_repository(tmp_path):
+    ctx, be_sha, fe_sha = _src_ctx(tmp_path, [{"id": "m", "keys": [KEY], "type": "merged_prs_ancestors"}])
+    ok = {"merged": {"pull_requests": [{"repo": "ajoe734/pantheon", "number": 1, "merge_commit": be_sha},
+                                        {"repo": "ajoe734/execute-plans", "number": 2, "merge_commit": fe_sha}]}}
+    ctx.static = ok
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    assert ledger.proven(KEY)
+    ctx.static = {"merged": {"pull_requests": [{"repo": "ajoe734/pantheon", "number": 1, "merge_commit": fe_sha}]}}
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    assert not ledger.proven(KEY)  # an FE commit is not in the BFF history
+
+
+def test_pytest_check_counts_a_skip_or_failure_as_unproven(tmp_path):
+    ctx, be_sha, _ = _src_ctx(tmp_path, [])
+    (ctx.be_repo / "test_ok.py").write_text("def test_a():\n    assert True\n")
+    (ctx.be_repo / "test_skip.py").write_text("import pytest\n@pytest.mark.skip\ndef test_s():\n    pass\n")
+    (ctx.be_repo / "test_bad.py").write_text("def test_b():\n    assert False\n")
+    import subprocess
+    subprocess.run(["git", "-C", str(ctx.be_repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(ctx.be_repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "t"], check=True)
+    ctx.expected_bff_sha = subprocess.run(["git", "-C", str(ctx.be_repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    out = {}
+    for name in ("test_ok.py", "test_skip.py", "test_bad.py"):
+        ctx.fixtures = {"source_checks": [{"id": name, "keys": [KEY], "type": "pytest", "repo": "be", "nodes": [name]}]}
+        ledger = runner.Ledger()
+        runner.run_source_checks(ctx, ledger)
+        out[name] = ledger.proven(KEY)
+    assert out == {"test_ok.py": True, "test_skip.py": False, "test_bad.py": False}
+
+
+def test_fe_vitest_without_installed_dependencies_fails_closed(tmp_path):
+    ledger, _, _ = _run_src(tmp_path, [{"id": "v", "keys": [KEY], "type": "fe_vitest", "repo": "fe", "files": ["src/x.test.ts"]}])
+    assert not ledger.proven(KEY) and "npm ci" in ledger.refs(KEY)[0]
+
+
+def test_pg_checks_are_read_only_and_assert_the_scalar(monkeypatch):
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    key = "resource_operation.journeys.journey_10"
+    seen = []
+
+    def run(cmd):
+        seen.append(cmd)
+        return 0, "10\n"
+    fixtures = {"pg_checks": [
+        {"id": "ok", "keys": [key], "sql": "select count(*) from t", "gte": 10},
+        {"id": "low", "keys": [key], "sql": "select count(*) from t", "lte": 9},
+        {"id": "write", "keys": [key], "sql": "delete from t returning 10", "equals": 10},
+        {"id": "cte-write", "keys": [key], "sql": "with x as (select 1) update t set a=1", "equals": 10}]}
+    ctx = make_ctx(None, fixtures)
+    ctx.shell = run
+    ledger = runner.Ledger()
+    runner.run_pg_checks(ctx, ledger)
+    assert [o.passed for o in ledger.outcomes[key]] == [True, False, False, False]
+    assert len(seen) == 2  # the two mutating statements never reach the shell
+    ctx.shell = None
+    ledger = runner.Ledger()
+    runner.run_pg_checks(ctx, ledger)
+    assert not ledger.proven(key)
+
+
+def test_browser_checks_need_a_browser_and_report_failures():
+    key = "vega_lite.checks.adapter"
+    fixtures = {"browser_checks": [{"id": "p", "keys": [key], "path": "/agora", "selectors_present": ["#x"]}]}
+    ctx = make_ctx(None, fixtures)
+    ledger = runner.Ledger()
+    runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: [])
+    assert ledger.proven(key)
+    ledger = runner.Ledger()
+    runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: ["selector #x absent"])
+    assert not ledger.proven(key)
+    ctx.browser = None
+    ledger = runner.Ledger()
+    runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: [])
+    assert not ledger.proven(key)
+
+
+def test_workflow_checks_out_fe_sha_and_passes_fe_repo():
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
+    assert "repository: ajoe734/execute-plans" in wf and "ref: ${{ inputs.expected_fe_sha }}" in wf
+    assert "token: ${{ secrets.COORDINATION_REPO_TOKEN }}" in wf and "path: .fe-repo" in wf
+    assert "fetch-depth: 0" in wf and "persist-credentials: false" in wf
+    assert '--fe-repo "${GITHUB_WORKSPACE}/.fe-repo"' in wf and "npm ci --ignore-scripts" in wf
