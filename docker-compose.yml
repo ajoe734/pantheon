@@ -1063,6 +1063,13 @@ services:
       RESEARCH_BFF_SERVICE_TOKEN_FILE: ${RESEARCH_BFF_SERVICE_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_BFF_SERVICE_TOKEN}
       RESEARCH_PERSONA_SERVICE_TOKEN_FILE: ${RESEARCH_PERSONA_SERVICE_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_PERSONA_SERVICE_TOKEN}
       RESEARCH_CAPITAL_SERVICE_TOKEN_FILE: ${RESEARCH_CAPITAL_SERVICE_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_CAPITAL_SERVICE_TOKEN}
+      # Template pass registration (TemplateCandidateRegistrar): same dev-paper proposer/gate principals the
+      # alpha worker uses; ids are empty unless issued, tokens are files only (no token value in the environment).
+      PANTHEON_GOVERNANCE_URL: ${PANTHEON_GOVERNANCE_URL:-http://governance:8082}
+      RESEARCH_GOVERNANCE_PROPOSER_ID: ${RESEARCH_GOVERNANCE_PROPOSER_ID:-}
+      RESEARCH_GOVERNANCE_GATE_ID: ${RESEARCH_GOVERNANCE_GATE_ID:-}
+      RESEARCH_GOVERNANCE_PROPOSER_TOKEN_FILE: ${RESEARCH_GOVERNANCE_PROPOSER_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_GOVERNANCE_PROPOSER_TOKEN}
+      RESEARCH_GOVERNANCE_GATE_TOKEN_FILE: ${RESEARCH_GOVERNANCE_GATE_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_GOVERNANCE_GATE_TOKEN}
       # Case-file composition (research demands + evolution executor): narrow read-only owner principals
       # issued by scripts/issue_dev_paper_principals.py and delivered as files only. Identity is empty unless
       # issued; actor id equals the memory credential subject. No write-capable RESEARCH_* token is used here.
