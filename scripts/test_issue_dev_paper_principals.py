@@ -431,6 +431,8 @@ def test_research_retrain_executor_principals_are_exact_and_mounted_read_only():
         # Operator decision 2026-12-08 (RD-CASE-FILE-SEARCH-GRANT-20261208) replaces the earlier "no search reader".
         "RESEARCH_CASE_FILE_SEARCH_READ_TOKEN",
         "RESEARCH_MEMORY_WRITE_TOKEN",  # DEV-MEMORY-WRITEBACK-PRINCIPALS-20261209
+        # TEMPLATE-PASS-GOVERNANCE-WIRING-20261210: same dev-paper subjects as alpha-replication-worker
+        "RESEARCH_GOVERNANCE_PROPOSER_TOKEN", "RESEARCH_GOVERNANCE_GATE_TOKEN",
     )
     values = issue_environment(configured(), now=NOW)
 
@@ -466,9 +468,26 @@ def test_research_retrain_executor_principals_are_exact_and_mounted_read_only():
     compose = yaml.safe_load((root / "docker-compose.yml").read_text())
     research = compose["services"]["research-orchestrator-svc"]
     assert "dev-paper-research-tokens:/run/pantheon-principals:ro" in research["volumes"]
-    for variable in (registry_var, training_var, bff_var):
+    for variable in (
+        registry_var, training_var, bff_var,
+        "RESEARCH_GOVERNANCE_PROPOSER_TOKEN", "RESEARCH_GOVERNANCE_GATE_TOKEN",
+    ):
         assert research["environment"][variable + "_FILE"].endswith("/run/pantheon-principals/" + variable + "}")
         assert variable not in research["environment"]  # no published fixture token
+    assert research["environment"]["PANTHEON_GOVERNANCE_URL"] == "${PANTHEON_GOVERNANCE_URL:-http://governance:8082}"
+    assert research["environment"]["RESEARCH_GOVERNANCE_PROPOSER_ID"] == "${RESEARCH_GOVERNANCE_PROPOSER_ID:-}"
+    assert research["environment"]["RESEARCH_GOVERNANCE_GATE_ID"] == "${RESEARCH_GOVERNANCE_GATE_ID:-}"
+    assert "RESEARCH_GOVERNANCE_PROPOSER_TOKEN" in CONSUMER_FILES["alpha-replication-worker"]
+    assert "RESEARCH_GOVERNANCE_GATE_TOKEN" in CONSUMER_FILES["alpha-replication-worker"]
+    proposer_claims = verify(values["RESEARCH_GOVERNANCE_PROPOSER_TOKEN"])
+    gate_claims = verify(values["RESEARCH_GOVERNANCE_GATE_TOKEN"])
+    assert proposer_claims["sub"] == "pantheon-dev-research-card-proposer"
+    assert proposer_claims["roles"] == ["approval_proposer"]
+    assert proposer_claims["scope"] == "pantheon:dev-owner-write"
+    assert gate_claims["sub"] == "pantheon-dev-paper-provisioner"
+    assert gate_claims["roles"] == ["automated_gate"]
+    assert gate_claims["scope"] == "pantheon:dev-paper-approval"
+    assert proposer_claims["sub"] != gate_claims["sub"]
     assert "dev-paper-research-tokens:/issued/research-orchestrator-svc" in (
         compose["services"]["dev-paper-principal-issuer"]["volumes"])
     assert "dev-paper-research-tokens" in compose["volumes"]

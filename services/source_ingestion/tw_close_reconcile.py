@@ -175,7 +175,9 @@ def _covered_close_receipt(item: Mapping[str, Any], lineage: Mapping[str, str]) 
     if str(meta.get("trade_date") or "") != lineage["trade_date"]:
         return None
     event = _utc(prov.get("event_time") or meta.get("event_time"))
-    fetched = _utc(prov.get("available_time") or meta.get("available_time"))
+    # a daily price is available from its publication; the fetch this proves is the collector capture time
+    fetched = _utc(prov.get("collector_capture_time") or meta.get("collector_capture_time")
+                   or prov.get("available_time") or meta.get("available_time"))
     finished = _utc(receipt.get("finished_at"))
     if event is None or fetched is None or finished is None:
         return None

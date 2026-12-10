@@ -494,6 +494,11 @@ def inputs_available(template: Mapping, universe: list[str], dataset: Mapping) -
     return bool(usable_symbols(template, universe, dataset)[0])
 
 
+
+def _registration_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}:{str(exc)[:200]}"
+
+
 class TemplateDemandSearch:
     """One bounded search, using the same durable gate counters as replication."""
 
@@ -597,10 +602,15 @@ class TemplateDemandSearch:
                                if tpl_entry is not None
                                else {"template_id": tid, "inputs": prev_receipt["artifact"]["strategy_logic"]["inputs"]})
                         updated = copy.deepcopy(dict(prev_receipt))
-                        reg = self.registrar.register_passed_attempt(
-                            demand=demand, template=tpl, artifact=updated["artifact"], receipt=updated)
-                        updated.update(registration=reg, registry_id=reg["registry_id"],
-                                       baseline_ref=reg["approval_decision_id"])
+                        try:
+                            reg = self.registrar.register_passed_attempt(
+                                demand=demand, template=tpl, artifact=updated["artifact"], receipt=updated)
+                        except Exception as exc:  # a failed retry never stops the search
+                            updated["registration_error"] = _registration_error(exc)
+                        else:
+                            updated.pop("registration_error", None)
+                            updated.update(registration=reg, registry_id=reg["registry_id"],
+                                           baseline_ref=reg["approval_decision_id"])
                         record["attempts"][prev_aid] = updated
                         persist()
             for view in sorted(entries, key=lambda v: v["entry"]["registry_id"]):
@@ -680,11 +690,15 @@ class TemplateDemandSearch:
                     tried.add(family)
                 persist()
                 if response.passed and self.registrar is not None:
-                    reg = self.registrar.register_passed_attempt(
-                        demand=demand, template=template, artifact=artifact, receipt=receipt,
-                        backtest_evaluation=capturing_gate.last_evaluation)
-                    receipt.update(registration=reg, registry_id=reg["registry_id"],
-                                   baseline_ref=reg["approval_decision_id"])
+                    try:
+                        reg = self.registrar.register_passed_attempt(
+                            demand=demand, template=template, artifact=artifact, receipt=receipt,
+                            backtest_evaluation=capturing_gate.last_evaluation)
+                    except Exception as exc:  # attempt stays admitted; retried first on the next run
+                        receipt["registration_error"] = _registration_error(exc)
+                    else:
+                        receipt.update(registration=reg, registry_id=reg["registry_id"],
+                                       baseline_ref=reg["approval_decision_id"])
                     persist()
             integrity_excluded = sum(item["reason"] in (
                 "template_checksum_mismatch", "template_tenant_mismatch"

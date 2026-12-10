@@ -910,7 +910,8 @@ def source_timestamp_state_for_result(
     for record in result.records:
         metadata = dict(record.metadata)
         normalized_row = metadata.get("normalized_row")
-        candidates: list[Any] = []
+        # collector daily prices are available from their publication; freshness is about the last fetch
+        candidates: list[Any] = [metadata.get("collector_capture_time")]
         if isinstance(normalized_row, Mapping):
             candidates.extend(
                 normalized_row.get(key)
