@@ -106,6 +106,9 @@ READERS = {
     # PANTHEON_PERSONA_SERVICE_TOKEN is the persona owner's own service-token name, so it is never
     # exported into the shared deploy environment.
     "CONSULTATION_PERSONA_POOL_READ_TOKEN": ("pantheon-dev-consultation-persona-pool-reader", "persona_pool_reader"),
+    # Consultation case-file composition -> registry entry/history GETs ONLY. Existing read-only role
+    # registry-reader (no write/operator/admin role); a file that the issuer renews, never a deploy-shell value.
+    "CONSULTATION_REGISTRY_READ_TOKEN": ("pantheon-dev-consultation-registry-reader", "registry-reader"),
     # Research demand / evolution executor case-file composition (RC2) -> one narrow read-only principal per
     # owner. Roles are existing read-only roles (no write/operator/admin/service). The memory subject is the
     # actor id research-orchestrator-svc sends (RESEARCH_CASE_FILE_ACTOR_ID); files only, mounted to
@@ -371,7 +374,8 @@ CONSUMER_FILES = {
         "AUTO_CONSUMER_REGISTRY_TOKEN",
     ),
     "training-session-preview-worker": ("TRAINING_SESSION_WORKER_TOKEN",),
-    "consultation-svc": ("CONSULTATION_PERSONA_POOL_READ_TOKEN", "CONSULTATION_MEMORY_WRITE_TOKEN",
+    "consultation-svc": ("CONSULTATION_PERSONA_POOL_READ_TOKEN", "CONSULTATION_REGISTRY_READ_TOKEN",
+                         "CONSULTATION_MEMORY_WRITE_TOKEN",
                          "CONSULTATION_MEMORY_READ_TOKEN", "CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN",
                          "CONSULTATION_TELEMETRY_READ_TOKEN",
                          "CONSULTATION_RESEARCH_SERVICE_TOKEN",
@@ -379,7 +383,10 @@ CONSUMER_FILES = {
                          "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN",
                          # Same principal as the persona daily-cycle reader: meeting case files read Search
                          # through PANTHEON_SEARCH_SERVICE_TOKEN_FILE so reissued claims rotate in place.
-                         "PERSONA_SEARCH_SERVICE_TOKEN"),
+                         "PERSONA_SEARCH_SERVICE_TOKEN",
+                         # Same principal (persona-pool-cycle / viewer) the bare PANTHEON_RESEARCH_SERVICE_TOKEN
+                         # carried; mounted as a file so persona meeting case files and meeting outputs rotate.
+                         "PERSONA_RESEARCH_SERVICE_TOKEN"),
     "training-session-svc": ("TRAINING_SESSION_SOURCE_READ_TOKEN", "TRAINING_SESSION_PERSONA_AUTHORITY_TOKEN"),
     "source-ingest-agora-projector": ("AGORA_PROJECTOR_SERVICE_JWT",),
     "openclaw-gateway-adapter": ("OPENCLAW_ADAPTER_MEMORY_TOKEN",),

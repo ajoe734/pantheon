@@ -774,6 +774,60 @@ def test_consultation_persona_pool_read_principal_is_pool_get_only_file_delivere
     assert "dev-paper-consultation-tokens" in compose["volumes"]
 
 
+def test_consultation_registry_read_principal_is_registry_reader_only_file_delivered_and_mounted():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    variable = "CONSULTATION_REGISTRY_READ_TOKEN"
+    assert variable in CONSUMER_FILES["consultation-svc"]
+    assert all(variable not in names for consumer, names in CONSUMER_FILES.items() if consumer != "consultation-svc")
+    values = issue_environment(configured(), now=NOW)
+    claims = verify(values[variable])
+    assert claims["sub"] == "pantheon-dev-consultation-registry-reader"
+    assert claims["roles"] == ["registry-reader"] and claims["scope"] == "pantheon:dev-owner-read"
+    assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
+    assert values[variable + "_FILE"] == "/run/pantheon-principals/" + variable
+    # Own subject: not the persona/other registry principals.
+    assert claims["sub"] != verify(values["PERSONA_REGISTRY_SERVICE_TOKEN"])["sub"]
+    revoked = issuer.revoked_environment({**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})
+    assert revoked[variable] == ""
+    compose = yaml.safe_load((root / "docker-compose.yml").read_text())
+    env = compose["services"]["consultation-svc"]["environment"]
+    assert "dev-paper-consultation-tokens:/run/pantheon-principals:ro" in compose["services"]["consultation-svc"]["volumes"]
+    expected = "${" + variable + "_FILE:-/run/pantheon-principals/" + variable + "}"
+    assert env[variable + "_FILE"] == expected and env["PANTHEON_REGISTRY_SERVICE_TOKEN_FILE"] == expected
+    assert "PANTHEON_REGISTRY_SERVICE_TOKEN" not in env
+
+
+def test_consultation_research_value_is_the_same_principal_delivered_as_a_file():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    assert "PERSONA_RESEARCH_SERVICE_TOKEN" in CONSUMER_FILES["consultation-svc"]
+    values = issue_environment(configured(), now=NOW)
+    # Identity unchanged: what the bare PANTHEON_RESEARCH_SERVICE_TOKEN carried is what the file carries.
+    assert values["PANTHEON_RESEARCH_SERVICE_TOKEN"] == values["PERSONA_RESEARCH_SERVICE_TOKEN"]
+    claims = verify(values["PERSONA_RESEARCH_SERVICE_TOKEN"])
+    assert claims["sub"] == "persona-pool-cycle" and claims["roles"] == ["viewer"]
+    env = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]["consultation-svc"]["environment"]
+    expected = "${PERSONA_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/PERSONA_RESEARCH_SERVICE_TOKEN}"
+    assert env["PANTHEON_RESEARCH_SERVICE_TOKEN_FILE"] == expected
+    assert "PANTHEON_RESEARCH_SERVICE_TOKEN" not in env
+    # The panel case file keeps its own distinct reader.
+    assert "CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN_FILE" in env
+
+
+def test_consultation_svc_receives_no_issuer_minted_token_as_a_bare_value_without_a_file():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    env = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]["consultation-svc"]["environment"]
+    exported = set(issue_environment(configured(), now=NOW))
+    # The service's own inbound API credentials are what it accepts, not owner-read tokens it presents.
+    inbound = {"CONSULTATION_SERVICE_TOKEN", "CONSULTATION_API_TOKEN"}
+    bare = [name for name in env if name in exported and not name.endswith("_FILE") and name not in inbound]
+    assert [name for name in bare if name + "_FILE" not in env] == []
+    # The two deploy-time values that went stale (or empty after a restore) are gone.
+    assert "PANTHEON_REGISTRY_SERVICE_TOKEN" not in env and "PANTHEON_RESEARCH_SERVICE_TOKEN" not in env
+
+
 def test_consultation_persona_directory_principal_is_viewer_only_file_delivered_and_mounted():
     import yaml
     root = Path(__file__).resolve().parents[1]

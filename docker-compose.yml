@@ -268,7 +268,9 @@ services:
       # Decision case files read their facts from the existing owner APIs.
       # Credentials must be supplied by the environment; no new authority.
       PANTHEON_REGISTRY_API_URL: http://registry:8087
-      PANTHEON_REGISTRY_SERVICE_TOKEN: ${PANTHEON_REGISTRY_SERVICE_TOKEN:-}
+      # Issued registry-read principal (registry-reader: entry GETs only), read per request from the rotating file.
+      CONSULTATION_REGISTRY_READ_TOKEN_FILE: ${CONSULTATION_REGISTRY_READ_TOKEN_FILE:-/run/pantheon-principals/CONSULTATION_REGISTRY_READ_TOKEN}
+      PANTHEON_REGISTRY_SERVICE_TOKEN_FILE: ${CONSULTATION_REGISTRY_READ_TOKEN_FILE:-/run/pantheon-principals/CONSULTATION_REGISTRY_READ_TOKEN}
       PANTHEON_PERSONA_API_URL: http://persona:8002
       PANTHEON_PERSONA_SERVICE_TOKEN: ${PANTHEON_PERSONA_SERVICE_TOKEN:-}
       # Issued pool-read principal (persona_pool_reader: strategy-pool GETs only), read per request.
@@ -277,7 +279,9 @@ services:
       # Issued directory-read principal (viewer: GET /api/personas) for meeting roster resolution, read per request.
       CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN_FILE: ${CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN_FILE:-/run/pantheon-principals/CONSULTATION_PERSONA_DIRECTORY_READ_TOKEN}
       PANTHEON_RESEARCH_API_URL: http://research-orchestrator-svc:8101
-      PANTHEON_RESEARCH_SERVICE_TOKEN: ${PANTHEON_RESEARCH_SERVICE_TOKEN:-}
+      # Same persona-pool-cycle (viewer) principal as before, now the rotating file instead of a deploy value.
+      PERSONA_RESEARCH_SERVICE_TOKEN_FILE: ${PERSONA_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/PERSONA_RESEARCH_SERVICE_TOKEN}
+      PANTHEON_RESEARCH_SERVICE_TOKEN_FILE: ${PERSONA_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/PERSONA_RESEARCH_SERVICE_TOKEN}
       # Issued meeting-owner principal (consultation-svc, role service) for meeting-action tickets at the
       # research owner, read per request from the rotating file; no signing secret is distributed.
       CONSULTATION_RESEARCH_SERVICE_TOKEN_FILE: ${CONSULTATION_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/CONSULTATION_RESEARCH_SERVICE_TOKEN}

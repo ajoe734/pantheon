@@ -504,3 +504,121 @@ def test_publish_history_read_sends_the_issued_reader_token(stack, monkeypatch, 
     case = _compose_publication(stack)
     assert case["subject"]["member_artifact_refs"] == ["reg-gone"]
     assert seen["token"] == "issued-history-reader"
+
+
+# --- registry read through the issued rotating file (CONSULT-REGISTRY-READ-TOKEN-FILE-20261210) -------------
+
+_REGISTRY_SECRET = "registry-strict-secret-0123456789abcdef"
+
+
+def _issued_registry_reader_token(secret=_REGISTRY_SECRET, issuer_name="reg-iss", audience="reg-aud"):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+    try:
+        import issue_dev_paper_principals as issuer
+    finally:
+        sys.path.pop(0)
+    values = issuer.issue_environment({
+        "PANTHEON_ENV": "dev", "PANTHEON_DEV_BFF_TENANT_ID": "tenant-dev",
+        "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true", "PANTHEON_DEV_BFF_JWT_SECRET": secret,
+        "PANTHEON_DEV_BFF_JWT_ISSUER": issuer_name, "PANTHEON_DEV_BFF_JWT_AUDIENCE": audience})
+    return values["CONSULTATION_REGISTRY_READ_TOKEN"]
+
+
+def _strict_registry(monkeypatch, seen):
+    """Registry double running the real strict tenant verifier with the registry's read roles."""
+    from fastapi import FastAPI, Header, HTTPException
+    from services.deployment.auth import authenticate_tenant
+    from services.runtime_auth_inbound import AuthError
+    from services.registry.service import _REGISTRY_READ_ROLES
+    for name, value in (("AUTH_MODE", "strict"), ("JWT_SECRET", _REGISTRY_SECRET),
+                        ("JWT_ISSUER", "reg-iss"), ("JWT_AUDIENCE", "reg-aud")):
+        monkeypatch.setenv("PANTHEON_REGISTRY_" + name, value)
+    monkeypatch.setenv("PANTHEON_ENV", "dev")
+    app = FastAPI()
+
+    @app.get("/api/registry/entries/{ref}")
+    def entry(ref: str, authorization: str = Header(default=""), tenant_id: str = Header(alias="X-Tenant-Id")):
+        try:
+            binding = authenticate_tenant(authorization=authorization, tenant_id=tenant_id,
+                                          service_prefix="REGISTRY", required_roles=_REGISTRY_READ_ROLES)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        seen.append(binding.actor_id)
+        return {"registry_id": ref, "tenant_id": tenant_id, "strategy_id": "momentum",
+                "artifact_type": "strategy_spec", "version": "1", "artifact_state": "candidate",
+                "checksum": CANDIDATE_CHECKSUM,
+                "metadata": {"underlyings": ["2330"], "instrument_class": "equity"},
+                "evaluation_summary": {"sharpe": 1.1}}
+
+    @app.get("/api/registry/strategies/{family}/entries")
+    def history(family: str):
+        return []
+
+    return app
+
+
+def _trial_case(stack):
+    # The issued principal admits only the dev tenant, exactly as deployed.
+    return wf._compose_panel_case_file(replace(_config(stack, "http://unused"), tenant_id="tenant-dev"), {
+        "from_persona_id": INITIATOR, "request_id": "r-reg",
+        "evidence_refs": ["ooda://p", CANDIDATE_REF], "metadata": {"panel": {"touches": []}}},
+        {"type": "trial_admission", "id": "trial-admission-x", "candidate_digest": _digest()})
+
+
+def _registry_token_file(tmp_path, monkeypatch, token):
+    path = tmp_path / "CONSULTATION_REGISTRY_READ_TOKEN"
+    path.write_text(token, encoding="utf-8")
+    path.chmod(0o600)
+    for key in ("PANTHEON_REGISTRY_SERVICE_TOKEN", "CONSULTATION_REGISTRY_READ_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PANTHEON_REGISTRY_SERVICE_TOKEN_FILE", str(path))
+    return path
+
+
+def test_registry_read_uses_issued_token_file_against_strict_registry_and_follows_rotation(
+        stack, monkeypatch, tmp_path):
+    from services.consultation.tests.test_persona_panel_integration import _serve
+    seen = []
+    with _serve(_strict_registry(monkeypatch, seen)) as registry_url:
+        monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", registry_url)
+        # A stale credential (signed by an old key) is refused by the strict registry ...
+        stale = _issued_registry_reader_token(secret="previous-registry-secret-0123456789abcdef")
+        path = _registry_token_file(tmp_path, monkeypatch, stale)
+        with pytest.raises(wf.WorkflowBlocked, match="http_401"):
+            _trial_case(stack)
+        assert seen == []
+        # ... and once the issuer replaces the file content the same process uses the new token, no restart.
+        issued = _issued_registry_reader_token()
+        assert issued != stale
+        path.write_text(issued + "\n", encoding="utf-8")
+        case = _trial_case(stack)
+        assert case["case_file_id"].startswith("casefile-")
+        assert seen and set(seen) == {"pantheon-dev-consultation-registry-reader"}
+
+        # Without any token the strict registry refuses and the panel names the missing credential.
+        path.unlink()
+        with pytest.raises(wf.WorkflowBlocked, match="registry owner credential missing"):
+            _trial_case(stack)
+
+
+def test_unreadable_registry_token_file_ends_in_named_credential_missing_reason(stack, monkeypatch, tmp_path):
+    from services.consultation.tests.test_persona_panel_integration import _serve
+    with _serve(_strict_registry(monkeypatch, [])) as registry_url:
+        monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", registry_url)
+        for key in ("PANTHEON_REGISTRY_SERVICE_TOKEN", "CONSULTATION_REGISTRY_READ_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("PANTHEON_REGISTRY_SERVICE_TOKEN_FILE", str(tmp_path / "absent"))
+        with pytest.raises(wf.WorkflowBlocked) as blocked:
+            _trial_case(stack)
+    assert "registry owner credential missing: PANTHEON_REGISTRY_SERVICE_TOKEN" in str(blocked.value)
+    assert "http_401" in str(blocked.value)
+
+
+def test_registry_credential_missing_dead_letter_is_auth_class_and_redrive_is_existing_code():
+    from services.consultation.workflow_state import REDRIVE_AUTH, recoverable_kind
+    reason = ("panel_case_file: registry owner credential missing: PANTHEON_REGISTRY_SERVICE_TOKEN "
+              "(or PANTHEON_REGISTRY_SERVICE_TOKEN_FILE) is not configured for consultation-svc (http_401:missing Bearer token)")
+    # Redrive itself (probe answers -> redriven once) is covered by
+    # services/consultation/test_workflow_executor.py::test_hosted_shape_recovers_only_after_probes_pass_and_converges.
+    assert recoverable_kind(reason) == REDRIVE_AUTH
