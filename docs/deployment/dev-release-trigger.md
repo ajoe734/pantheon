@@ -225,20 +225,16 @@ Single-source contract:
   precondition like the existing green Branch CI check and not a functional gate; it covers manual
   dispatches as well as automated ones. Payloads without their own `PINNED_LEASE_CONTROLLER_SHA`
   pass unconditionally.
-- **Early skip in `scripts/auto_deploy_dev_pair.py`.** Right before
-  `backend.dispatch("nonprod-deploy.yml", ..., ref="dev")`, the dispatcher reads the single
-  workflow pin at `now_backend` (resolving `${{ env.DEV_LEASE_CONTROLLER_SHA }}` and still
-  detecting disagreeing or unreadable workflow refs) and reads
-  `scripts/compensate_cross_repo_release.sh` at the selected backend commit. It holds with
-  `held_lease_controller_pin_mismatch` (exit 0, one summary line, self-releasing) only when a
-  legacy payload carries a differing/malformed `PINNED_LEASE_CONTROLLER_SHA` or when a pin is
-  unreadable/disagreeing. A payload without its own pin is never held for pin mismatch.
+- **No pin check in `scripts/auto_deploy_dev_pair.py`.** The dispatcher reads no workflow or
+  payload pin and has no `held_lease_controller_pin_mismatch` state
+  (`DEV-PAIR-LEGACY-PIN-HOLD-DELETION-20261210`): the selector only returns the served backend or a
+  newer dev commit, all of which are after `DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209`, so
+  the hold could never trigger. The `Resolve and validate dev payload` check above is the single
+  pin check.
 - **Unchanged workflows and runtime budget.** Other workflows that check out the lease controller
   (`dev-tw-market-refresh.yml`, `agora-hosted-acceptance.yml`, `dev-finmind-broker-backfill.yml`,
   `persona-owner-contract.yml`) are unchanged. No new recurring job, persistent writer,
-  credential, or functional gate is added; the dispatcher makes at most two GitHub Contents API
-  reads per pre-dispatch tick (`nonprod-deploy.yml` at `dev` tip and
-  `compensate_cross_repo_release.sh` at the candidate commit; zero reads on non-dispatch ticks).
+  credential, or functional gate is added; the dispatcher makes no GitHub Contents API read for pins.
 
 Evidence: `docs/deployment/evidence/DEV-LEASE-CONTROLLER-PIN-SINGLE-SOURCE-20261209/evidence.json`
 (previous dispatcher-only hold: `docs/deployment/evidence/DEV-PAIR-HOLD-LEASE-PIN-MISMATCH-20261208/evidence.json`).
