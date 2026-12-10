@@ -66,7 +66,7 @@ DATASET = "tw_price_daily"
 STATE_FILENAME = "daily_bars_completion_state.json"
 STATE_SCHEMA = "daily_bars_completion_state.v1"  # ``indexing`` (partial partitions) is optional: v1 states load
 STAGE_DIRNAME = "daily_bars_completion_stage"
-STAGE_SCHEMA = "daily_bars_completion_stage.v2"  # v2: carries available_time; a v1 stage restarts cleanly
+STAGE_SCHEMA = "daily_bars_completion_stage.v3"  # v3: collector price copies carry their publication time; older stages restart
 _PRICE_FIELDS = ("open", "high", "low", "close", "volume", "traded_value")
 _STAGE_FIELDS = (*_PRICE_FIELDS, "available_time")
 MAX_DAYS = int(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_DAYS", "3"))
@@ -87,7 +87,7 @@ CAPTURE_REPAIR_ENV = "SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR"
 # file next to the state file (hosted: /data/source-ingest/market_data_store/) and removes it to switch the pass off.
 CAPTURE_REPAIR_FLAG = "daily_bars_capture_repair.on"
 CAPTURE_STAGE_DIRNAME = "daily_bars_capture_stage"
-CAPTURE_STAGE_SCHEMA = "daily_bars_capture_stage.v2"  # v2: all venues staged (review R2 B1); a v1 stage restarts
+CAPTURE_STAGE_SCHEMA = "daily_bars_capture_stage.v3"  # v2: all venues staged; v3: publication times. Older stages restart
 CAPTURE_SCHEME = 2  # state["captures"] entries of an older scheme (a recorded venue was never compared) are redone
 CAPTURE_PARTIAL_LIST_LIMIT = 200
 CAPTURE_VENUES = ("TWSE", "TPEx")

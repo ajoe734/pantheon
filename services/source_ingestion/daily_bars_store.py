@@ -71,6 +71,13 @@ _ALL_MARKET_BUNDLES = {
     "TWSE": "bundle://collector-tw-twse-price-history",
     "TPEx": "bundle://collector-tw-tpex-price-history",
 }
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210: the collector price-history sources whose daily prices are
+# available from their publication time, not from the time the collector fetched them. The fetch time of such a row
+# is kept in metadata under COLLECTOR_CAPTURE_TIME_FIELD (design section 7.4).
+PRICE_HISTORY_SOURCE_IDS = frozenset(ref.removeprefix("bundle://") for ref in _ALL_MARKET_BUNDLES.values())
+COLLECTOR_CAPTURE_TIME_FIELD = "collector_capture_time"
+SESSION_CLOSE_TAIPEI = (13, 30)
+_TAIPEI_TZ = timezone(timedelta(hours=8))
 
 
 def _file_sig_list(path: Path | None) -> list[int] | None:
@@ -537,6 +544,40 @@ def _coerce_available_time(value: Any) -> datetime | None:
     return _available_time(({"available_time": value},))
 
 
+def valid_price_publication_time(publication: datetime | None, trade_date: str, capture: datetime) -> bool:
+    """A usable publication time of one day's price: on its own trade date in Taipei, not before the 13:30 close,
+    and not after the time the collector fetched it."""
+    if publication is None:
+        return False
+    local = publication.astimezone(_TAIPEI_TZ)
+    return (local.date().isoformat() == trade_date and (local.hour, local.minute) >= SESSION_CLOSE_TAIPEI
+            and publication <= capture)
+
+
+def price_available_time(
+    sources: Sequence[Mapping[str, Any]], metadata: Mapping[str, Any], trade_date: str,
+) -> tuple[datetime | None, bool]:
+    """``available_time`` of one retained daily price copy: ``(time, capture_kept)``.
+
+    The one rule every merge of copies uses (store, completion, backfill, restamp). A collector price-history copy
+    whose available time is its capture time (``metadata.available_time`` of a run file written before
+    SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210) is available from its publication time
+    (``metadata.event_time``). Without a valid publication time on its own trade date it keeps what it has and
+    ``capture_kept`` is True: no time is invented. Every other copy is returned as it is."""
+    available = _available_time(sources)
+    collector = metadata.get("collector")
+    if not isinstance(collector, Mapping) or collector.get("source_id") not in PRICE_HISTORY_SOURCE_IDS:
+        return available, False
+    capture = _available_time((metadata,))
+    if available is None or available != capture:
+        return available, False
+    publication = _available_time(({"available_time": metadata.get("event_time")},)) \
+        if len(str(metadata.get("event_time") or "")) > 10 else None  # a bare date is not a publication time
+    if not valid_price_publication_time(publication, trade_date, capture):
+        return available, True
+    return publication, False
+
+
 def _utc_text(value: datetime | None) -> str | None:
     return None if value is None else value.astimezone(timezone.utc).isoformat()
 
@@ -701,6 +742,7 @@ class DailyBarsStore:
         self.counters: dict[str, int] = {
             "rows_written": 0, "days_written": 0, "days_unchanged": 0,
             "rejected_no_trade_date": 0, "rejected_other": 0, "skipped_not_listed": 0, "dual_write_errors": 0,
+            "capture_time_without_publication": 0,
         }
         self.last_error: str | None = None
         self.last_rejections: dict[str, int] = {}
@@ -799,9 +841,12 @@ class DailyBarsStore:
                 if unit:  # not stored silently: the row is refused with the reason (the price is not lost to a unit slip)
                     reject(unit)
                     continue
+            available, capture_kept = price_available_time(sources, metadata, trade_date)
+            if capture_kept:
+                self.counters["capture_time_without_publication"] += 1
             ohlcv = {**{k: values[k] for k in ("open", "high", "low", "close", "volume")},
                      "adjusted": bool(row.get("adjusted") or row.get("is_adjusted") or False),
-                     "traded_value": values["traded_value"], "available_time": _available_time(sources),
+                     "traded_value": values["traded_value"], "available_time": available,
                      "trading_status": status}
             cal = row.get("calendar_evidence") if row.get("calendar_evidence") is not None else metadata.get("calendar_evidence")
             if isinstance(cal, Mapping) and cal:
@@ -1076,6 +1121,38 @@ class DailyBarsStore:
                         pa, pq, trade_date, manifest, merged, ingest_run_id=None, calendar_evidence=None,
                         connector_id=None, observed_at=None, captures=())
                 return out
+            finally:
+                fcntl.flock(lock_handle, fcntl.LOCK_UN)
+
+    def restamp_available_time(
+        self, trade_date: str, changes: Mapping[tuple[str, str, str], tuple[datetime, datetime]],
+    ) -> int:
+        """Replace ``available_time`` of priced rows of a stored date: ``changes`` maps a row key to
+        ``(expected stored time, new time)``. A row that no longer holds the expected time is left as it is. Only
+        that column (and the row hash over it) changes. One new generation, digest and survivorship summary when
+        any row changed, none otherwise. Returns the rows changed."""
+        pa, pq = _require_pyarrow()
+        with self._lock, open(self.manifest_dir / ".lock", "a+") as lock_handle:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX)
+            try:
+                manifest = self.read_manifest(trade_date)
+                if manifest is None:
+                    return 0
+                current = self._read_day_rows(manifest)
+                merged = {key: {k: old.get(k) for k in _RAW_ROW_FIELDS} for key, old in current.items()}
+                changed = 0
+                for key, (expected, new) in changes.items():
+                    held = merged.get(key)
+                    if held is None or held.get("close") is None or held.get("available_time") != expected:
+                        continue
+                    held["available_time"] = new
+                    held["content_hash"] = _row_hash(held)
+                    changed += 1
+                if changed:
+                    self._publish_day(
+                        pa, pq, trade_date, manifest, merged, ingest_run_id=None, calendar_evidence=None,
+                        connector_id=None, observed_at=None, captures=())
+                return changed
             finally:
                 fcntl.flock(lock_handle, fcntl.LOCK_UN)
 
@@ -1872,7 +1949,6 @@ _SUSPENSION_ENDPOINT = {
     "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?",
 }
 _SUSPENSION_EVENT_FETCH_METADATA_FIELDS = frozenset({"api_endpoint", "serial_no"})
-_TAIPEI_TZ = timezone(timedelta(hours=8))
 KEYED_VOLATILE_FIELDS = frozenset({
     "ingest_time", "available_time", "ingest_run_id", "fetched_at", "observed_at", "created_at", "raw_ref", "content_ref"})
 KEYED_SCHEMA_VERSION = "keyed_dataset_manifest.v1"

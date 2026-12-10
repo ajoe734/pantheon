@@ -862,9 +862,16 @@ def test_backfilled_market_rows_use_their_own_trade_date_as_event_time(tmp_path,
     adapter = adapter_for(files, [entry], tmp_path, source_id=source_id, source_type="market", platform=None,
                           attribution_required=True, dataset=dataset)
     records = adapter.pull().records
-    # Fetched in 2026, but each row is event-dated by its own trade date, and available when fetched.
+    # Fetched in 2026, but each row is event-dated by its own trade date.
     assert [r.metadata["event_time"] for r in records] == ["2024-11-12" + expected_time, "2025-03-04" + expected_time]
-    assert all(r.metadata["available_time"] == FETCHED and r.metadata["pit"]["validated"] for r in records)
+    assert all(r.metadata["pit"]["validated"] for r in records)
+    if dataset == "tw_price_daily":
+        # An official price is available from its publication; the fetch time is kept under its own name.
+        assert all(r.metadata["available_time"] == r.metadata["event_time"] for r in records)
+        assert all(r.metadata["collector_capture_time"] == FETCHED for r in records)
+    else:
+        assert all(r.metadata["available_time"] == FETCHED for r in records)
+        assert all("collector_capture_time" not in r.metadata for r in records)
     assert [r.metadata["trade_date"] for r in records] == ["2024-11-12", "2025-03-04"]
 
 
@@ -4274,3 +4281,79 @@ def test_nonmarket_complete_prefix_stops_continuation_at_unresolved_bundle(tmp_p
     assert len(result.records) == 60 and not result.complete
     assert not result.observed.get('continuation_pending')
     assert result.next_cursor <= barrier['finished_at'] + '#' + barrier['run_id'] + '|items=0'
+
+
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210: only official daily prices change their availability.
+@pytest.mark.parametrize("source_id", ["collector-tw-twse-price-history", "collector-tw-tpex-price-history"])
+@pytest.mark.parametrize("fetched,published,available", [
+    ("2026-11-11T08:49:58Z", "2025-01-02T06:30:00Z", "2025-01-02T06:30:00Z"),  # backfilled history
+    ("2026-11-11T08:49:58Z", None, "2025-01-02T06:30:00Z"),  # no stated publish time: 14:30 Taipei of its date
+    ("2025-01-02T05:45:00Z", "2025-01-02T06:30:00Z", "2025-01-02T05:45:00Z"),  # fetched before the label: the fetch
+])
+def test_daily_price_is_available_from_publication_never_before_close_or_after_fetch(
+        tmp_path, source_id, fetched, published, available):
+    row = {**_TWSE_ROW, "trade_date": "2025-01-02", "fetched_at": fetched}
+    if published:
+        row["published_at"] = published
+    files, entry = _market_files(source_id, [row, {**row, "symbol": "2317"}])
+    records = adapter_for(files, [entry], tmp_path, source_id=source_id, source_type="market", platform=None,
+                          attribution_required=True, dataset="tw_price_daily").pull().records
+    assert records
+    for record in records:
+        md = record.metadata
+        assert md["available_time"] == md["event_time"] == available
+        assert md["collector_capture_time"] == fetched
+        assert "2025-01-02T05:30:00Z" <= md["available_time"] <= fetched
+
+
+def test_status_capture_keeps_capture_time_as_availability_and_observed_after_day(tmp_path, monkeypatch):
+    from services.source_ingestion.candidate_pool_market_feed import _status_captures
+    from services.source_ingestion.daily_bars_store import KeyedDatasetStore, _status_capture_observation
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from types import SimpleNamespace
+
+    fetched = "2026-11-29T01:00:00Z"
+    files, entry = _real_status_bundle(tmp_path, monkeypatch, fetched=fetched)
+    a = adapter_for(files, [entry], tmp_path, source_id="collector-tw-twse-price-history", source_type="market",
+                    dataset="tw_price_daily")
+    [record] = a.pull(max_records=1).records
+    assert record.metadata["available_time"] == fetched
+    assert "collector_capture_time" not in record.metadata
+    store = tmp_path / "market"
+    MarketDataStorageWriter(store).write_run(
+        result=SimpleNamespace(records=[record], run=SimpleNamespace(ingest_run_id="status")), connector=a.connector())
+    [(_, capture)] = list(_status_captures(list((store / "keyed" / "tw_market_status_capture").rglob("part-*.jsonl.gz"))))
+    assert capture["fetched_at"] == fetched
+    stored = {"metadata": dict(record.metadata)}
+    assert _status_capture_observation(stored)["fetched_at"] == fetched
+    # An empty page counts differently when it was fetched after its day than on the day itself.
+    empty = {**record.metadata, "normalized_row": {**record.metadata["normalized_row"], "no_data": True}}
+    same_day = {**empty, "available_time": "2026-11-10T08:00:00Z"}
+    assert KeyedDatasetStore.content_hash({"metadata": empty}) != KeyedDatasetStore.content_hash({"metadata": same_day})
+
+
+def test_corporate_action_availability_stays_the_capture_time_for_revision_order(tmp_path):
+    from dataclasses import replace
+
+    from services.source_ingestion.corporate_action_reader import read_corporate_actions
+    from services.source_ingestion.tests import test_tw_corporate_action_intake as ca
+
+    fetched = "2026-12-02T12:00:00Z"
+    items = [replace(i, published_at="2026-12-01T12:00:00Z") for i in ca.official_items(fetched)]
+    root, result = ca.write_and_pull(tmp_path, items)
+    assert result.records
+    for record in result.records:
+        assert record.metadata["available_time"] == fetched == record.metadata["normalized_row"]["available_time"]
+        assert "collector_capture_time" not in record.metadata
+    window = (["0050"], "2025-06-11", "2025-06-18")
+    assert read_corporate_actions(root, *window, as_of="2026-12-02T11:00:00Z")["actions"] == []
+    assert read_corporate_actions(root, *window, as_of="2026-12-02T13:00:00Z")["actions"]
+
+
+def test_news_item_availability_stays_the_capture_time(tmp_path):
+    files, entry, _ = make_bundle(source_id="collector-x")
+    records = adapter_for(files, [entry], tmp_path, source_id="collector-x", source_type="news",
+                          platform=None, publisher="cna").pull().records
+    assert records
+    assert all(r.metadata["available_time"] == FETCHED != r.metadata["event_time"] for r in records)
+    assert all("collector_capture_time" not in r.metadata for r in records)
