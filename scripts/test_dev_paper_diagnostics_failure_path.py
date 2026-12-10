@@ -51,20 +51,24 @@ COMPENSATION_SCRIPT = REPO_ROOT / "scripts" / "compensate_cross_repo_release.sh"
 _SCRIPTS_DIR = str(REPO_ROOT / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-from auto_deploy_dev_pair import parse_workflow_top_level_env
 
-_WORKFLOW_LEASE_ENV = parse_workflow_top_level_env(
-    WORKFLOW_PATH.read_text(encoding="utf-8")
-)
+_WORKFLOW_TEXT = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+
+def _workflow_env(name):
+    match = re.search(rf'^  {name}: "([^"]+)"\s*$', _WORKFLOW_TEXT, re.M)
+    assert match, f"{name} not found in workflow top-level env"
+    return match.group(1)
+
 
 TOKEN_ENV = "PANTHEON_ENVIRONMENT_LEASE_TOKEN"
 TEST_TOKEN = "guard-adjacent-cli-test-token"
 TEST_LEASE_ID = "11111111-1111-4111-8111-111111111111"
 TEST_BFF_SHA = "a" * 40
 TEST_FE_SHA = "b" * 40
-PINNED_LEASE_CONTROLLER_SHA = _WORKFLOW_LEASE_ENV["DEV_LEASE_CONTROLLER_SHA"]
-PINNED_LEASE_CLI_SHA256 = _WORKFLOW_LEASE_ENV["DEV_LEASE_CLI_SHA256"]
-PINNED_LEASE_WRAPPER_SHA256 = _WORKFLOW_LEASE_ENV["DEV_LEASE_WRAPPER_SHA256"]
+PINNED_LEASE_CONTROLLER_SHA = _workflow_env("DEV_LEASE_CONTROLLER_SHA")
+PINNED_LEASE_CLI_SHA256 = _workflow_env("DEV_LEASE_CLI_SHA256")
+PINNED_LEASE_WRAPPER_SHA256 = _workflow_env("DEV_LEASE_WRAPPER_SHA256")
 
 
 FAKE_ADJACENT_CLI = r"""#!/usr/bin/env python3

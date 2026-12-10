@@ -1122,9 +1122,11 @@ class CurrentArtifactStrategy:
         if _reconcile_instrument_id:
             decision_key["reconcile_instrument_id"] = _reconcile_instrument_id
         if _portfolio_result is not None:
-            decision_key["member_candidate_pool_digests"] = _portfolio_result["member_candidate_pool_digests"]
-        if screened:
-            decision_key["candidate_pool_digest"] = view["candidate_pool_digest"]
+            # Pool digests hash the daily_bars manifest, which is rewritten for an
+            # unchanged bar (refresh, official write, corrections). They stay in the
+            # decision metadata but must not change identity, so the key keeps the
+            # empty form unscreened portfolio bindings already hosted with.
+            decision_key["member_candidate_pool_digests"] = {}
         decision_digest = hashlib.sha256(
             json.dumps(decision_key, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
