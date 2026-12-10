@@ -6605,6 +6605,14 @@ class ManagementService:
                 deduped_cards.append(card)
             cockpit_operator_home["cards"] = deduped_cards
 
+        # Applies with or without attention: no health groups means health was not read.
+        if not runtime_health.get("groups") and isinstance(cockpit_operator_home.get("cards"), list):
+            cockpit_operator_home["cards"] = [
+                {**card, "status": "unavailable", "summary": "System health read unavailable."}
+                if isinstance(card, dict) and card.get("card_id") == "health" else card
+                for card in cockpit_operator_home["cards"]
+            ]
+
         rt_group = next(
             (g for g in (runtime_health.get("groups") or []) if isinstance(g, dict) and g.get("group_id") == "runtime"),
             {},
@@ -6612,10 +6620,12 @@ class ManagementService:
         rt_details = rt_group.get("details") if isinstance(rt_group.get("details"), dict) else {}
         att_sum = attention_section.get("summary") if isinstance(attention_section.get("summary"), dict) else {}
         ks_state = runtime_health.get("safe_mode_state") if isinstance(runtime_health.get("safe_mode_state"), dict) else {}
+        # Only a runtime group that was read can be healthy; a missing read is not "ok".
+        rt_status = rt_group.get("status")
         sys_health_status = (
             "unavailable"
-            if rt_group.get("status") == "unavailable"
-            else ("degraded" if rt_group.get("status") == "degraded" or bool(ks_state.get("active")) else "ok")
+            if rt_status not in ("ok", "degraded")
+            else ("degraded" if rt_status == "degraded" or bool(ks_state.get("active")) else "ok")
         )
         system_health = {
             "status": sys_health_status,

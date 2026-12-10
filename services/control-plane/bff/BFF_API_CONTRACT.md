@@ -1556,6 +1556,15 @@ remembered.
   `meta.read_model.status: building` and every section `unavailable` with
   `reason: read_model_building`; the build continues. No overview answer
   carries `reason: read_timeout`: the overview has no response deadline.
+- *`system_health.status`* (both cockpit views) is `ok` only when the `runtime`
+  group of `runtime_health.groups` was read with status `ok` and no kill switch
+  is active. It is `degraded` when that group is `degraded`, or is `ok` while a
+  kill switch is active. It is `unavailable` when the group is `unavailable`,
+  carries no status, or was not read (including the `building` answer and a
+  failed health read); the runtime counts are then null unless the unavailable
+  group reported them. In the default view, the `operator_home` `health` card is
+  `unavailable` with summary `System health read unavailable.` when
+  `runtime_health` has no groups.
 - *Section failure.* A rebuild runs the existing section builders under its own
   build deadline of **30** s (not a response deadline). A section that fails or
   misses the deadline keeps its previous value and `built_at` and gains

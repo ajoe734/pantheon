@@ -161,7 +161,7 @@ def building_overview_body(snapshot_at="2026-12-09T03:30:05Z"):
             ],
             "runtime_health": {"meta": {"surfaces": {"health_status": dict(unavail)}}},
             "system_health": {
-                "status": "ok",
+                "status": "unavailable",
                 "summary": "System status unavailable.",
                 "trading_runtimes_running": None,
                 "trading_runtimes_total": None,
@@ -973,7 +973,7 @@ def test_building_round_1_reported_as_cold_while_round_2_fails():
 
     # Round 1 building with read_timeout or wrong data still fails (exit 1).
     bad_r1 = building_overview_body(snapshot_at=snap1)
-    bad_r1["data"]["system_health"]["trading_runtimes_total"] = 0
+    bad_r1["data"]["system_health"].update(status="ok", trading_runtimes_total=0)
     rep_bad = probe["check"](bad_r1, allow_building=True, now=FIXED_NOW)
     assert not rep_bad["passed"]
     assert "system_health_healthy_roster_unverified_or_mismatched" in rep_bad["failed"]
@@ -983,6 +983,28 @@ def test_building_round_1_reported_as_cold_while_round_2_fails():
     rep_timeout = probe["check"](bad_r1_timeout, allow_building=True, now=FIXED_NOW)
     assert not rep_timeout["passed"]
     assert "trading_pulse_unavailable_read_timeout" in rep_timeout["failed"]
+
+
+@pytest.mark.parametrize("status,passes", [("unavailable", True), ("ok", False)])
+def test_building_answer_must_not_report_system_health_ok(status, passes):
+    building = building_overview_body(snapshot_at=_iso(FIXED_NOW))
+    building["data"]["system_health"]["status"] = status
+    report = probe["check"](building, allow_building=True, now=FIXED_NOW)
+    assert report["cold"] is True
+    assert report["system_health_status"] == status
+    assert report["passed"] is passes, report
+    assert report["failed"] == ([] if passes else ["system_health_ok_while_building"])
+
+    def fetch(path):
+        if path == probe["OVERVIEW_PATH"]:
+            return building
+        if path == probe["COUNTDOWN_PATH"]:
+            return countdown_body()
+        if path == probe["DEFAULT_COCKPIT_PATH"]:
+            return default_cockpit_body()
+        return {}
+
+    assert probe["run"](fetch, rounds=1, utc_now=lambda: FIXED_NOW, emit=lambda _: None) == (0 if passes else 1)
 
 
 def test_warm_and_refreshing_reads_and_built_at_skew_and_age_bounds():
