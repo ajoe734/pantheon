@@ -28,10 +28,12 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -798,6 +800,57 @@ def _pointer(doc: Any, pointer: str) -> Any:
     return cur
 
 
+_FE_BUILD_CACHE: dict[str, Path] = {}
+_GZIP_RE = re.compile(r"^\|\s*(Initial management entry|Evidence route chunk)\s*\|\s*(\S+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(true|false)\s*\|", re.M)
+
+
+def _fe_production_build(repo: Path, timeout: int) -> Path:
+    """One real ``vite build`` of the pinned FE checkout (cached per run). Fails closed without the public build config."""
+    key = str(repo)
+    if key in _FE_BUILD_CACHE:
+        return _FE_BUILD_CACHE[key]
+    missing = [n for n in ("VITE_GCP_IDENTITY_API_KEY", "VITE_GCP_IDENTITY_PROJECT_ID", "VITE_GCP_IDENTITY_AUTH_DOMAIN")
+               if not os.environ.get(n)]
+    if missing:
+        raise ProofError("public FE build config missing (" + ", ".join(missing) + "); cannot run the production build")
+    out = Path(tempfile.mkdtemp(prefix="agora-viz-fe-dist-"))
+    proc = subprocess.run(["npx", "--no-install", "vite", "build", "--outDir", str(out), "--emptyOutDir"], cwd=str(repo),
+                          capture_output=True, text=True, timeout=timeout, check=False,
+                          env={**os.environ, "CI": "1", "NO_COLOR": "1"})
+    if proc.returncode != 0 or not (out / "assets").is_dir():
+        raise ProofError(f"vite build rc={proc.returncode}: {(proc.stdout + proc.stderr).strip()[-200:]}")
+    _FE_BUILD_CACHE[key] = out
+    return out
+
+
+def _fe_build_budget(repo: Path, check: Mapping[str, Any]) -> str:
+    """SD_FREEZE_VEGA_LITE 2.3: production build + existing bundle-budget gate + measured lazy chunk costs."""
+    dist = _fe_production_build(repo, int(check.get("timeout", 900)))
+    gate = subprocess.run(["node", "scripts/bundle-budget-check.mjs"], cwd=str(repo), capture_output=True, text=True,
+                          timeout=300, check=False,
+                          env={**os.environ, "PANTHEON_BUNDLE_SKIP_BUILD": "1", "PANTHEON_BUNDLE_DIST_DIR": str(dist),
+                               "PANTHEON_LOAD_BASELINE_OUT_DIR": str(dist / "audit")})
+    rows = {m.group(1): m for m in _GZIP_RE.finditer(gate.stdout)}
+    if gate.returncode != 0 or len(rows) != 2 or any(m.group(5) != "true" for m in rows.values()):
+        raise ProofError(f"bundle-budget-check gate failed rc={gate.returncode}: {gate.stdout.strip()[-200:]}")
+    parts = [f"{name}={m.group(3)}B gzip (budget {m.group(4)}B)" for name, m in rows.items()]
+    assets = dist / "assets"
+    entry_name = rows["Initial management entry"].group(2)
+    entry_text = (assets / entry_name).read_text("utf-8", "replace")
+    index_html = (dist / "index.html").read_text("utf-8", "replace")
+    for label, pattern in (check.get("chunks") or {}).items():
+        names = [p for p in assets.iterdir() if p.suffix == ".js" and re.search(pattern, p.name)]
+        if not names:
+            raise ProofError(f"lazy chunk {label} /{pattern}/ not emitted by the production build")
+        chunk = max(names, key=lambda p: p.stat().st_size)
+        if chunk.name == entry_name:
+            raise ProofError(f"{label} is the entry chunk, not a lazy chunk")
+        if re.search(r"(?:from|import)\s*[\"']\./" + re.escape(chunk.name) + r"[\"']", entry_text) or chunk.name in index_html:
+            raise ProofError(f"{label} chunk {chunk.name} is eagerly loaded by the entry")
+        parts.append(f"{label}={chunk.name} {len(zlib.compress(chunk.read_bytes(), 9))}B gzip (lazy)")
+    return "; ".join(parts)
+
+
 def run_source_check(ctx: Context, check: Mapping[str, Any]) -> str:
     """Return a human-readable observation, or raise ProofError."""
     kind = check.get("type")
@@ -881,6 +934,16 @@ def run_source_check(ctx: Context, check: Mapping[str, Any]) -> str:
         if not re.search(r"Tests\s+\d+ passed", out) or re.search(r"\b(skipped|todo|failed)\b", summary):
             raise ProofError(f"vitest did not pass every test: {summary}")
         return f"vitest {len(files)} file(s): {summary}"
+    if kind == "fe_plugin_manifest_parity":
+        dist = _fe_production_build(Path(repo), int(check.get("timeout", 900)))
+        proc = subprocess.run(["node", "scripts/generate-plugin-manifest.mjs", "--check", str(dist)], cwd=str(repo),
+                              capture_output=True, text=True, timeout=120, check=False)
+        out = (proc.stdout + proc.stderr).strip()
+        if proc.returncode != 0:
+            raise ProofError(f"plugin manifest parity rc={proc.returncode}: {out[-200:]}")
+        return f"production build matches the plugin catalog, loader map and manifest: {out.splitlines()[-1] if out else 'ok'}"
+    if kind == "fe_build_budget":
+        return _fe_build_budget(Path(repo), check)
     raise ProofError(f"unknown source check type {kind!r}")
 
 
@@ -939,6 +1002,10 @@ def playwright_page_probe(url: str, steps: Mapping[str, Any]) -> list[str]:
         for text in steps.get("text_absent", []):
             if text in page.content():
                 failures.append(f"text {text!r} present")
+        for rx in steps.get("text_absent_regex", []):
+            hit = re.search(rx, page.inner_text("body") + page.content(), re.I)
+            if hit:
+                failures.append(f"internal token {hit.group(0)!r} present")
         expr = steps.get("evaluate_true")
         if expr and page.evaluate(expr) is not True:
             failures.append(f"evaluate {expr!r} not true")

@@ -802,7 +802,7 @@ def test_committed_static_evidence_satisfies_verifier_static_checks():
     assert len(set(static["strategy_lenses"])) >= 2
 
 
-def test_committed_fixtures_run_end_to_end_and_unproven_keys_are_exactly_the_documented_gaps(monkeypatch):
+def test_committed_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed_shas(monkeypatch):
     """Runs the committed fixtures + static evidence through ContractBff.  Source checks that need the real deployed
     checkouts fail closed here (the stub SHAs are not the checkouts' HEADs), so nothing is flipped without observation."""
     monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
@@ -822,6 +822,7 @@ def test_committed_fixtures_run_end_to_end_and_unproven_keys_are_exactly_the_doc
         area, fld, name = key.split(".")
         assert evidence["areas"][area][fld][name] is False, key
     assert not [k for k in evidence["unproven_keys"] if k in bound]
+    assert not (set(evidence["unproven_keys"]) & bound), "every committed binding is observed (failed here), none unproven"
 
 
 def test_every_source_check_key_is_a_real_evidence_key_and_ids_are_unique():
@@ -833,7 +834,8 @@ def test_every_source_check_key_is_a_real_evidence_key_and_ids_are_unique():
         assert check["keys"] and set(check["keys"]) <= keys, check["id"]
     for check in fx["source_checks"]:
         assert check["type"] in {"files_sha_equal", "grep_present", "grep_absent", "path_exists", "json_equals",
-                                 "ancestor", "merged_prs_ancestors", "pytest", "fe_vitest"}
+                                 "ancestor", "merged_prs_ancestors", "pytest", "fe_vitest", "fe_plugin_manifest_parity",
+                                 "fe_build_budget"}
 
 
 def test_committed_v4_payloads_pin_the_exact_registry_vega_and_plugin():
@@ -1030,3 +1032,149 @@ def test_static_evidence_records_lib_v3_and_registry_v4_sync_prs():
     prs = {(p["repo"], p["number"]): p["merge_commit"] for p in _load("static-evidence.json")["merged"]["pull_requests"]}
     assert prs[("ajoe734/pantheon", 8715)] == "dcb6686a85143a496a3c1ffd46ad1d32d9112a62"
     assert prs[("ajoe734/execute-plans", 1222)] == "08933480e0df4b027f4e2cf99792fb6da029c2c0"
+
+
+# --------------------------------------------------------------------------- real-checkout contract + new verifiers
+
+def _fe_checkout():
+    import os
+    import subprocess
+    for cand in (os.environ.get("AGORA_VIZ_FE_REPO"), str(runner.REPO_ROOT / ".fe-repo")):
+        if cand and (Path(cand) / "node_modules" / ".bin" / "vitest").is_file():
+            sha = subprocess.run(["git", "-C", cand, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            return Path(cand), sha
+    return None, None
+
+
+def test_committed_fixtures_pass_against_real_checkouts_with_zero_unproven_keys(monkeypatch):
+    """Needs the real execute-plans checkout (npm ci done) from AGORA_VIZ_FE_REPO or ./.fe-repo; runs the committed
+    fixtures + static evidence through the contract BFF double with every source/pg/browser check executed for real
+    (pytest, vitest, vite build + bundle budget, plugin allowlist).  Skipped only when no FE checkout exists."""
+    import os
+    import subprocess
+    fe_repo, fe_sha = _fe_checkout()
+    if fe_repo is None:
+        pytest.skip("no execute-plans checkout with node_modules (set AGORA_VIZ_FE_REPO)")
+    be_sha = subprocess.run(["git", "-C", str(runner.REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    for name, val in (("VITE_GCP_IDENTITY_API_KEY", "AIza" + "a" * 35), ("VITE_GCP_IDENTITY_PROJECT_ID", "proof-build"),
+                      ("VITE_GCP_IDENTITY_AUTH_DOMAIN", "proof-build.firebaseapp.com")):
+        monkeypatch.setenv(name, os.environ.get(name) or val)  # build input only: chunk sizes do not depend on the key
+    docs = {f"{FE_URL}/deployment.json": {**DOCS[f"{FE_URL}/deployment.json"], "frontendSha": fe_sha, "bffCommit": be_sha},
+            f"{BFF_URL}/bff/version": {"source_commit_sha": be_sha}}
+    fx, static = _load("fixtures.json"), _load("static-evidence.json")
+    probed = []
+    monkeypatch.setattr(runner, "playwright_page_probe", lambda url, steps: probed.append(steps["path"]) or [])  # no served FE here
+    ctx = make_ctx(DeskBff(), fx)
+    ctx.expected_bff_sha, ctx.expected_fe_sha, ctx.fe_repo = be_sha, fe_sha, fe_repo
+    plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
+    ctx.shell = lambda cmd: (0, "9\n" if "information_schema.tables" in cmd else ("0\n" if "library-v1" in cmd else
+                                                                                   ("7\n" if "pg_indexes" in cmd else (plan if "explain" in cmd else "1\n"))))
+    evidence, report = runner.execute(ctx, fetch=docs.__getitem__, raw=raw, static=static, creds=ADMIN_CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=be_sha, ancestry=anc)
+    assert [n for n in json.dumps(evidence).split("\"") if "FAILED" in n] == []
+    assert probed == ["/", "/agora"]
+    assert evidence["unproven_keys"] == []
+    assert report["overall_status"] == "passed", report.get("problems")
+
+
+def test_committed_fixtures_bind_the_four_formerly_unproven_keys_to_executable_verifiers():
+    fx = _load("fixtures.json")
+    by_key = {}
+    for check in fx["source_checks"] + fx["pg_checks"] + fx.get("browser_checks", []):
+        for key in check["keys"]:
+            by_key.setdefault(key, []).append(check)
+    assert {c["type"] for c in by_key["plugin_runtime.d1_trace.ci"]} >= {"fe_plugin_manifest_parity", "grep_present"}
+    assert any(c["type"] == "fe_build_budget" for c in by_key["vega_lite.checks.measured_budget"])
+    per_route = [c for c in by_key["resource_operation.checks.per_route_renderer_build_costs"] if c["type"] == "fe_build_budget"]
+    assert per_route and {"vega_lite_adapter", "echarts_adapter", "plugin_host", "agora_route"} <= set(per_route[0]["chunks"])
+    ui = by_key["product_boundaries.negative_controls.no_internal_identity_leak_ui"]
+    assert ui and all(c["text_absent_regex"] for c in ui)
+    assert re.search(ui[0]["text_absent_regex"][0], "powered by OpenClaw", re.I)
+    # weak path_exists-only bindings for proposal/review are gone
+    for key in ("plugin_runtime.d1_trace.proposal", "plugin_runtime.d1_trace.review"):
+        assert not [c for c in by_key[key] if c["type"] == "path_exists"]
+        assert any(c["type"] == "pytest" for c in by_key[key])
+
+
+def test_every_retired_ledger_row_has_an_executable_check():
+    fx, static = _load("fixtures.json"), _load("static-evidence.json")
+    key = "canonical_entry_points_retirement.checks.complete"
+    ids = {c["id"] for c in fx["source_checks"] if key in c["keys"]}
+    retired = [r for r, v in static["retirement_ledger"].items() if v["disposition"] == "RETIRED_IN_SOURCE"]
+    assert len(retired) == 9
+    expected = {"editor_getwidgetdata_switch": "retire-getwidgetdata-fe", "handwritten_chartspecv1": "retire-handwritten-chartspecv1",
+                "resolver_type_only_identity": "data-v2-fe-resolver-identity", "factor_tail_alignment_invalid_zero": "retire-factor-v1-default",
+                "library_jsonb_writer_and_full_state_search": "retire-library-jsonb-writer", "workspace_alias_a": "retire-workspace-alias-a",
+                "recharts_renderer_dispatch": "retire-recharts-agora-imports", "hardcoded_supplemental_schema_list": "retire-hardcoded-schema-list",
+                "d1_proposal_to_revocation_chain": "plugin-records-lifecycle-revocation"}
+    assert set(expected) == set(retired)
+    assert set(expected.values()) <= ids
+    assert {"keep-workspace-cas-receipt", "old-recipe-v3-pin-compat"} <= ids  # KEEP rows
+
+
+def _fake_fe(tmp_path, *, eager=False, drop=None):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    names = {"index-AAA.js": b"console.log(1)" + (b';import"./VegaLiteChartAdapter-X.js"' if eager else b""),
+             "evidence-AAA.js": b"x", "VegaLiteChartAdapter-X.js": b"vega" * 100, "EChartsAdapter-X.js": b"ec" * 100,
+             "PluginWidgetHost-X.js": b"ph" * 100, "agora-X.js": b"ag" * 100}
+    names.pop(drop, None)
+    for n, b in names.items():
+        (dist / "assets" / n).write_bytes(b)
+    (dist / "index.html").write_text('<script src="/assets/index-AAA.js"></script>')
+    return dist
+
+
+GATE_OK = ("| Chunk | File | Gzip | Budget | Pass |\n|---|---|---:|---:|---|\n"
+           "| Initial management entry | index-AAA.js | 419360 | 819200 | true |\n"
+           "| Evidence route chunk | evidence-AAA.js | 47904 | 153600 | true |\n")
+
+
+def _run_budget(monkeypatch, tmp_path, *, gate=GATE_OK, rc=0, **kw):
+    import subprocess
+    monkeypatch.setattr(runner, "_fe_production_build", lambda repo, timeout: _fake_fe(tmp_path, **kw))
+    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, rc, gate, ""))
+    check = {"type": "fe_build_budget", "chunks": {"vega_lite_adapter": "^VegaLiteChartAdapter-.*\\.js$",
+                                                   "agora_route": "^agora-.*\\.js$"}}
+    return runner._fe_build_budget(tmp_path, check)
+
+
+def test_build_budget_reports_measured_lazy_chunks(monkeypatch, tmp_path):
+    out = _run_budget(monkeypatch, tmp_path)
+    assert "419360B gzip" in out and "vega_lite_adapter=VegaLiteChartAdapter-X.js" in out and "(lazy)" in out
+
+
+@pytest.mark.parametrize("kw,msg", [({"eager": True}, "eagerly loaded"), ({"drop": "VegaLiteChartAdapter-X.js"}, "not emitted"),
+                                    ({"rc": 1}, "gate failed"), ({"gate": GATE_OK.replace("| true |\n|", "| false |\n|", 1).replace("153600 | true", "153600 | false")}, "gate failed"),
+                                    ({"gate": ""}, "gate failed")])
+def test_build_budget_fails_closed(monkeypatch, tmp_path, kw, msg):
+    with pytest.raises(runner.ProofError, match=msg):
+        _run_budget(monkeypatch, tmp_path, **kw)
+
+
+def test_build_budget_without_public_build_config_fails_closed(monkeypatch, tmp_path):
+    runner._FE_BUILD_CACHE.clear()
+    for name in ("VITE_GCP_IDENTITY_API_KEY", "VITE_GCP_IDENTITY_PROJECT_ID", "VITE_GCP_IDENTITY_AUTH_DOMAIN"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(runner.ProofError, match="public FE build config missing"):
+        runner._fe_production_build(tmp_path, 5)
+
+
+def test_plugin_manifest_parity_fails_when_the_build_lacks_a_manifest(monkeypatch, tmp_path):
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "x"], check=True)
+    ctx = make_ctx(FakeBff())
+    ctx.fe_repo = tmp_path
+    ctx.expected_fe_sha = subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    monkeypatch.setattr(runner, "_fe_production_build", lambda repo, timeout: _fake_fe(tmp_path))
+    with pytest.raises(runner.ProofError, match="plugin manifest parity"):  # no scripts/ in this checkout -> never passes
+        runner.run_source_check(ctx, {"type": "fe_plugin_manifest_parity", "repo": "fe"})
+
+
+def test_browser_check_records_a_leak_as_failure():
+    ledger = runner.Ledger()
+    ctx = make_ctx(FakeBff(), {"browser_checks": [{"id": "ui", "keys": ["product_boundaries.negative_controls.no_internal_identity_leak_ui"], "path": "/"}]})
+    runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: ["internal token 'openclaw' present"])
+    assert ledger.proven("product_boundaries.negative_controls.no_internal_identity_leak_ui") is False
