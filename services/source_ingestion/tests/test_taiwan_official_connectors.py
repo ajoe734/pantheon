@@ -322,13 +322,13 @@ def test_taiwan_official_adapter_binds_exact_governed_twse_calendar_evidence() -
         "TPEx",
         [{"Date": "1150211", "SecuritiesCompanyCode": "3105", "Close": "118.50"}],
     )
-    future_2027 = adapter.records_from_payload(
+    future_2028 = adapter.records_from_payload(
         "tw_price_daily",
         "TWSE",
-        [{"Date": "1160105", "Code": "2330", "ClosingPrice": "970.00"}],
+        [{"Date": "1170105", "Code": "2330", "ClosingPrice": "970.00"}],
     )
     assert "calendar_evidence" not in tpex[0].metadata
-    assert "calendar_evidence" not in future_2027[0].metadata
+    assert "calendar_evidence" not in future_2028[0].metadata
 
 
 def test_taiwan_official_history_fetch_is_bounded_and_uses_prior_month(
@@ -2870,3 +2870,19 @@ def test_bounded_cash_job_parameters_suspended_pending_symbol_raises_typed_error
             },
             trace_id="trace-suspended-pending",
         )
+
+
+def test_governed_calendar_2027_is_twse_only_and_tpex_is_not_relabelled() -> None:
+    from services.source_ingestion.connectors.taiwan_official import (
+        governed_taiwan_calendar_evidence,
+        governed_taiwan_calendar_last_date,
+    )
+
+    assert governed_taiwan_calendar_last_date() == "2027-12-31"
+    for venue in ("TPEx", "TPEX"):
+        assert governed_taiwan_calendar_evidence(venue=venue, trade_date="2026-12-31") is None
+        assert governed_taiwan_calendar_evidence(venue=venue, trade_date="2027-06-09") is None
+    boundary = governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-12-31")
+    assert boundary["coverage_end"] >= "2027-01-04" and "2027-01-01" in boundary["holidays"]
+    assert "2027-01-04" in boundary["trading_days"]
+    assert "2027-06-09" in governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2027-06-09")["holidays"]
