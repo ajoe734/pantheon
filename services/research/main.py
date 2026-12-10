@@ -1331,6 +1331,9 @@ def _build_alpha_replication_entry(
         "authority_run_ids": auth_run_ids,
         "last_revalidation_at": q.get("last_revalidation_at") if has_q else None,
         "last_error": q.get("failure_reason") if has_q else None,
+        # CARD-GATE-EVALUATION-READY-20261210: a final gate verdict and a deferral (data/memory) are named, never an error
+        "rejection_reason": q.get("rejection_reason") if has_q else None,
+        "deferred_reason": q.get("deferred_reason") if has_q else None,
         "replay_count": q.get("replay_count") if has_q else None,
         "last_replayed_at": q.get("last_replayed_at") if has_q else None,
         "revalidation_count": q.get("revalidation_count") if has_q else None,

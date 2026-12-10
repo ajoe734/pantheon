@@ -336,7 +336,7 @@ _CARD_REGISTERED = "card_registered_runs.json"
 # Only a passed run that is not yet registered keeps its full evaluation here; one tick evaluates at most one
 # card, so this bound is a backstop (oldest entries beyond it are dropped, a bounded loss: that pass can be
 # re-evaluated by an operator replay), never the normal cleanup.
-MAX_PENDING_CARD_EVALUATIONS = 50
+MAX_PENDING_CARD_EVALUATIONS = 10  # one passed evaluation is about 3.6 MiB: at most about 36 MiB
 
 
 def _locked_json_update(path: Path, mutate: Callable[[dict[str, Any]], Any]) -> Any:

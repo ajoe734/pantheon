@@ -164,8 +164,8 @@ class TerminalSpecRejection(RuntimeError):
 
 # A dataset refusal that comes from the binding itself and cannot heal when the store catches up.
 _BINDING_DATASET_CODES = frozenset({"dataset_id_not_governed_market"})
-CARD_EVALUATION_LEASE_SECONDS = 3600  # longer than the slowest card evaluation, screen control run included
-CARD_EVALUATION_MAX_SECONDS = 2400  # the controller heartbeat stops after this: a hung evaluation turns unhealthy
+CARD_EVALUATION_LEASE_SECONDS = 1800  # longer than the slowest card evaluation (measured 81 s incl. the screen control run)
+CARD_EVALUATION_MAX_SECONDS = 1200  # the controller heartbeat stops after this: a hung evaluation turns unhealthy
 MAX_CARD_EVALUATIONS_PER_TICK = 1
 
 

@@ -156,7 +156,7 @@ def _env(root: Path) -> dict[str, str]:
 
 def test_a_card_whose_pin_no_longer_rederives_is_evaluated_on_the_current_snapshot(tmp_path):
     _market_store(tmp_path / "store")
-    resolve = wiring.build_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)
+    resolve = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)
     binding = {"dataset_id": "gmd-2026-01-02-deadbeefcafe", "binding": "governed_reference",
                "scope": "all_governed_tw", "symbols": ["2330.TW", "2317.TW"]}
     resolved = resolve(binding)  # the pinned id does not exist in the store: it is provenance, never re-derived
@@ -169,7 +169,7 @@ def test_a_card_whose_pin_no_longer_rederives_is_evaluated_on_the_current_snapsh
 
 def test_a_short_history_symbol_is_not_selected(tmp_path):
     _market_store(tmp_path / "store", short=True)
-    resolved = wiring.build_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)(
+    resolved = wiring.build_gate_dataset_resolver(_env(tmp_path / "store"), now=lambda: AS_OF)(
         {"dataset_id": PIN, "binding": "governed_reference", "scope": "all_governed_tw"})
     assert {r["instrument"] for r in resolved["records"]} == {"2330.TW", "2317.TW"}
     assert resolved["boundary_exclusions"]["9999.TW"].startswith("too_short_history")
@@ -186,7 +186,7 @@ def test_card_gate_and_template_search_read_through_the_one_shared_loader(tmp_pa
 
     with mock.patch.object(gmd, "load_settled_market_dataset", loader), \
          mock.patch("services.research.template_demand_search.market_from_dataset", lambda ds, root=None: {"symbols": []}):
-        wiring.build_dataset_resolver({gmd.STORE_ROOT_ENV: str(tmp_path)}, now=lambda: AS_OF)(
+        wiring.build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(tmp_path)}, now=lambda: AS_OF)(
             {"dataset_id": PIN, "scope": "all_governed_tw"})
     assert [k["as_of"] for k in seen] == [AS_OF]
     policy = gmd.settled_market_policy()
@@ -262,7 +262,7 @@ def test_unavailable_governed_data_is_named_on_the_entry_and_nothing_is_spent(tm
     else:
         _market_store(root, count=100)
     authority = FakeAuthority()
-    resolver = wiring.build_dataset_resolver(_env(root), now=lambda: AS_OF)
+    resolver = wiring.build_gate_dataset_resolver(_env(root), now=lambda: AS_OF)
     queue, worker = _worker(tmp_path, authority, resolver=resolver)
     payload, entry = _card(tmp_path)
     queue.enqueue(payload)

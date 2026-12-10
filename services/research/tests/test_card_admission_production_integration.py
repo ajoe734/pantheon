@@ -427,13 +427,13 @@ def test_a_pass_registers_the_pool_candidate_when_the_governed_market_attests_su
     demand = world.open_demand()
     _record_passing_protocol(monkeypatch, dataset)
 
-    real_builder = wiring.build_dataset_resolver
+    real_builder = wiring.build_gate_dataset_resolver
 
     def attested_resolver(env, now=None):
         real = real_builder(env, now)
         return lambda binding: {**real(binding), "candidate_pool_market": _attested_market()}
 
-    monkeypatch.setattr(wiring, "build_dataset_resolver", attested_resolver)
+    monkeypatch.setattr(wiring, "build_gate_dataset_resolver", attested_resolver)
 
     state = world.run_worker_entry_point()
 
