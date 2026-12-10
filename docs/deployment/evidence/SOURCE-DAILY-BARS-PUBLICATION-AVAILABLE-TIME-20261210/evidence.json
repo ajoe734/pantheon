@@ -151,10 +151,10 @@
     "point_in_time": "hosted-shaped fixture (history captured 2026-11-11, 2025 and 2026-10/11 sessions): invisible at a 2025 decision day before the restamp, visible after; a bar is visible from the start of the next Taipei day, not at 00:00 or 14:29:59 of its own day, visible at 14:30:00; open/high/low/close/volume/traded_value/trading_status of every row unchanged; _visible_bars and _BarIndex agree",
     "existing_tests_updated": [
       "test_collector_bundle_connector.py price rows now expect available_time = event_time and collector_capture_time = fetched",
-      "test_collector_market_early_fetch_pit.py same (file outside the listed artifacts)",
-      "deploy/collector/tests/test_price_published_not_after_fetch.py: current reader expects available_time = published_at and collector_capture_time = fetched_at; older reader revisions still expect fetched_at (CI shard 0 found it; file outside the listed artifacts)"
+      "test_collector_market_early_fetch_pit.py same (in the artifact contract)",
+      "deploy/collector/tests/test_price_published_not_after_fetch.py: current reader expects available_time = published_at and collector_capture_time = fetched_at; older reader revisions still expect fetched_at (CI shard 0 found it; added to the artifact contract by Human/Ops, PR #8725)"
     ],
-    "failing_not_caused_here": "scripts/test_cleanup_market_run_files.py fails two source-text assertions about candidate_pool_market_feed.py and a KNOWN_RUN_FILE_READERS list; none of those files is changed by this task (not verified against origin/dev)"
+    "failing_not_caused_here": "scripts/test_cleanup_market_run_files.py: 5 tests fail (test_known_readers_list_matches_the_code, test_every_run_file_reader_in_the_code_is_listed, and the dual-write cases for tw_market_status_capture, tw_trading_holidays, tw_trading_suspension). The same 5 fail on an unmodified origin/dev ef9b9393c export, so this task does not cause them."
   },
   "residual_finding_other_collector_datasets_backfilled_2026_11_11": "Institutional flow (tw_institutional_flow), margin and index (tw_index_daily) rows from the same backfill keep available_time = fetch time by decision. They carry the same defect (capture day as availability). Not changed and not counted here (no hosted access); the coordinator should count the stored rows of those datasets with available_time on 2026-11-11."
 }
