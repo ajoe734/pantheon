@@ -807,7 +807,7 @@ jobs:
           # incidents and postmortems share the default incident store path in
           # production, so they also run sequentially in slot 3.
           mkdir -p "$RUNNER_TEMP/heavy-logs"
-          for s in training-session search incidents postmortems control_plane promotion; do
+          for s in training-session search incidents postmortems control_plane persona_strategy_discovery promotion; do
             mkdir -p "$RUNNER_TEMP/heavy-data/$s/tmp" "$RUNNER_TEMP/heavy-data/$s/data"
           done
           (
@@ -836,16 +836,25 @@ jobs:
             exit "$s_rc"
           ) & p_ipp=$!
           (
+            set +e
+            s_rc=0
             TMPDIR="$RUNNER_TEMP/heavy-data/control_plane/tmp" \
               python3 -m pytest -q -p no:cacheprovider services/control_plane \
                 services/control-plane/bff/pm12/test_holdings_serving_binding.py \
-                services/control-plane/bff/test_persona_provisioning_route_security.py >"$RUNNER_TEMP/heavy-logs/control_plane.log" 2>&1
+                services/control-plane/bff/test_persona_provisioning_route_security.py >"$RUNNER_TEMP/heavy-logs/control_plane.log" 2>&1 || s_rc=1
+            # test_persona_strategy_discovery.py exercises ReplicationGate / VectorbtBackend
+            # without injection, so it runs here where services/training-session/requirements.txt
+            # installs vectorbt==1.1.1 on every dev PR and dev push.
+            TMPDIR="$RUNNER_TEMP/heavy-data/persona_strategy_discovery/tmp" \
+              python3 -m pytest -q -p no:cacheprovider \
+                services/control-plane/persona/test_persona_strategy_discovery.py >"$RUNNER_TEMP/heavy-logs/persona_strategy_discovery.log" 2>&1 || s_rc=1
+            exit "$s_rc"
           ) & p_cp=$!
           rc=0
           for pid in "$p_ts" "$p_search" "$p_ipp" "$p_cp"; do
             wait "$pid" || rc=1
           done
-          for suite in training-session search incidents postmortems control_plane promotion; do
+          for suite in training-session search incidents postmortems control_plane persona_strategy_discovery promotion; do
             echo "::group::services/$suite"
             cat "$RUNNER_TEMP/heavy-logs/$suite.log"
             echo "::endgroup::"
@@ -1067,7 +1076,9 @@ jobs:
       - name: Run sweep shard
         timeout-minutes: 25
         run: |
-          python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 2 --jobs 4 --batch-size 10 --timeout 300
+          # scripts/test_dev_tw_market_refresh.py (223 tests, scheduled solo via HEAVY_SOLO_FILES)
+          # takes ~313s on GitHub Actions, so per-file/batch timeout must exceed 300s.
+          python3 scripts/ci_test_inventory.py run-shard --shard ${{ matrix.shard }} --of 2 --jobs 4 --batch-size 10 --timeout 600
 
   # Aggregator: keeps the required check name "Service suites" stable for
   # branch protection and .orchestrator/config.json required_status_checks.

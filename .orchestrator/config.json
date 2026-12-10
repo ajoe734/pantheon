@@ -515,7 +515,7 @@
     },
     "antigravity2": {
       "delivery_mode": "antigravity",
-      "account": "antigravity",
+      "account": "antigravity2",
       "runtime": {
         "env": {
           "AGY_CLI_DISABLE_AUTO_UPDATE": "true"

@@ -2262,13 +2262,14 @@ class RuntimeConfigurationContractTests(unittest.TestCase):
                 for slot_id in supervisor.logical_worker_slot_ids(config, agent_id):
                     self.assertNotIn("max_parallel", config["agents"][slot_id])
 
-    def test_repo_antigravity_dispatch_uses_the_shared_account_cap(self) -> None:
+    def test_repo_antigravity_dispatch_uses_separate_account_caps(self) -> None:
         config = json.loads(Path(__file__).with_name("config.json").read_text())
-        account = supervisor.agent_account_id(config, "antigravity")
-        self.assertTrue(bool(account) and account == supervisor.agent_account_id(config, "antigravity2"))
-        # Operator 2026-11-16: raise the shared Antigravity account cap from 4 back to 6
-        # while both Codex accounts are quota-terminal; both lanes share this cap.
-        self.assertEqual(config["ready_dispatcher"]["max_concurrent_per_account"][account], 6)
+        # Operator 2026-12-10: Antigravity2 is logged in to its own Google account.
+        accounts = [supervisor.agent_account_id(config, name) for name in ("antigravity", "antigravity2")]
+        self.assertTrue(all(accounts))
+        self.assertNotEqual(*accounts)
+        caps = config["ready_dispatcher"]["max_concurrent_per_account"]
+        self.assertEqual([caps[account] for account in accounts], [6, 4])
 
     def test_repo_claude_dispatch_uses_separate_account_caps(self) -> None:
         config = json.loads(Path(__file__).with_name("config.json").read_text())
@@ -23482,8 +23483,8 @@ class ShippedReviewerFallbackPolicyTests(unittest.TestCase):
 
     def test_no_lane_falls_back_to_a_reviewer_on_its_own_account(self) -> None:
         # Independence here is about upstream account, not display name:
-        # Claude/Claude2 and Antigravity/Antigravity2 are one account each, so
-        # pairing siblings would buy availability with a self-review.
+        # pairing lanes that share one account would buy availability with a
+        # self-review.
         for lane, chain in self.fallbacks.items():
             lane_account = self.account_of.get(lane)
             self.assertIsNotNone(lane_account, f"lane {lane} has no account")
