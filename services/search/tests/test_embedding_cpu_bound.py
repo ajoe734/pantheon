@@ -439,6 +439,10 @@ def _benchmark_neighbour() -> None:
 
 
 def _benchmark_driver(output: Path) -> None:
+    # Host side only: this file also runs inside the search image.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from scripts.disposable_container import label_args
+
     """Run foreground Docker children with terminal collection and a 40-minute bound each.
 
     python -m services.search.tests.test_embedding_cpu_bound --benchmark-driver /tmp/search-cpu-run
@@ -487,7 +491,7 @@ def _benchmark_driver(output: Path) -> None:
 
     try:
         server_log = (output / "neighbour.log").open("w")
-        server = subprocess.Popen(["docker", "run", "--rm", "--name", server_name,
+        server = subprocess.Popen(["docker", "run", "--rm", *label_args("embedding-bench-neighbour"), "--name", server_name,
             "--cpus", "8", "--cpu-shares", "1024", "-p", "127.0.0.1::8000",
             *common, "--benchmark-neighbour"], stdout=server_log, stderr=subprocess.STDOUT)
         children.append((server_name, server))
@@ -507,7 +511,7 @@ def _benchmark_driver(output: Path) -> None:
         for mode, cpus, shares in [("before", "8", "1024"), ("after", "2", "256")]:
             name = prefix + "-" + mode
             log = (output / f"{mode}.log").open("w")
-            worker = subprocess.Popen(["docker", "run", "--rm", "--name", name, "--network", "none",
+            worker = subprocess.Popen(["docker", "run", "--rm", *label_args("embedding-bench-worker"), "--name", name, "--network", "none",
                 "--cpus", cpus, "--cpu-shares", shares, *common,
                 "--benchmark-worker", mode, "/results"], stdout=log, stderr=subprocess.STDOUT)
             children.append((name, worker))
