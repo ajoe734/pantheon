@@ -50,7 +50,7 @@ OFFICIAL_CHIP_REFRESH_PROFILES: dict[str, dict[str, Any]] = {
     **{
         connector_id: dict(profile)
         for connector_id, profile in TW_CHIP_REFRESH_PROFILES.items()
-        if profile.get("base") != "tw-finmind-fundamentals"
+        if profile.get("base") != "tw-finmind-fundamentals" and not profile.get("company_profile")
     },
     "tw-taifex-futures-options-chip": {
         "base": "tw-taifex-futures-options-chip",
@@ -823,6 +823,9 @@ __all__ = [
     "DEFAULT_MAX_PUBLICATION_DELAY",
     "MEASURED_CHIP_PROVIDER_PROBES",
     "OFFICIAL_CHIP_REFRESH_PROFILES",
+    "COMPANY_PROFILE_CONNECTORS",
+    "is_company_profile_connector",
+    "company_profile_collected_today",
     "TAIPEI_TZ",
     "evaluate_chip_provider_session",
     "expected_chip_publication_datetime",
@@ -861,6 +864,39 @@ FULL_MARKET_CHIP_DAILY_MB_BOUND: dict[str, float] = {
 
 class ChipSessionUndecidable(ValueError):
     """A stored chip row has no provider date and the published-session rule cannot decide one."""
+
+
+# TW-INDUSTRY-CLASSIFICATION-HOSTED-REFRESH-20261210: company profiles (the official industry code) are not trading
+# sessions. They have no publication schedule; freshness is the observation time of the last successful fetch.
+COMPANY_PROFILE_CONNECTORS: frozenset[str] = frozenset(
+    connector_id
+    for connector_id, profile in TW_CHIP_REFRESH_PROFILES.items()
+    if profile.get("company_profile")
+)
+
+
+def is_company_profile_connector(connector_id: str) -> bool:
+    return str(connector_id or "").strip() in COMPANY_PROFILE_CONNECTORS
+
+
+def company_profile_collected_today(last_success_at: Any, now: datetime) -> bool:
+    """True when the last successful fetch of a company profile is on the Taipei day of ``now``.
+
+    At most one fetch per venue and Taipei day: an already collected day is a noop before any container change.
+    Missing or unparseable observation time is "not collected".
+    """
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    if isinstance(last_success_at, datetime):
+        observed = last_success_at
+    else:
+        try:
+            observed = datetime.fromisoformat(str(last_success_at or "").strip().replace("Z", "+00:00"))
+        except ValueError:
+            return False
+    if observed.tzinfo is None:
+        observed = observed.replace(tzinfo=timezone.utc)
+    return observed.astimezone(TAIPEI_TZ).date() == now.astimezone(TAIPEI_TZ).date()
 
 
 def is_full_market_chip_connector(connector_id: str) -> bool:

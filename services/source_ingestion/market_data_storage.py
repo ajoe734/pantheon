@@ -273,8 +273,11 @@ class MarketDataStorageManifest:
     created_at: str = field(default_factory=utc_now_iso)
     schema_version: str = "market_data_storage_manifest.v1"
     skipped_not_listed_count: int = 0
+    unchanged_company_profile_venues: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        unchanged = {"unchanged_company_profile_venues": list(self.unchanged_company_profile_venues)} \
+            if self.unchanged_company_profile_venues else {}
         return {
             "schema_version": self.schema_version,
             "ingest_run_id": self.ingest_run_id,
@@ -288,6 +291,7 @@ class MarketDataStorageManifest:
                 "feature_ref_count": len(self.feature_refs),
                 "normalized_row_count": sum(int(ref.get("row_count") or 0) for ref in self.normalized_refs),
                 "skipped_not_listed_count": self.skipped_not_listed_count,
+                **unchanged,
             },
         }
 
@@ -302,6 +306,56 @@ def _compact_keyed_record(record: SourceRecord, dataset: str) -> dict[str, Any]:
     if isinstance(nrow, Mapping):
         meta = {k: v for k, v in meta.items() if k == "normalized_row" or k not in nrow or nrow[k] != v}
     return {"source_id": record.source_id, "connector_id": record.connector_id, "dataset": dataset, "metadata": meta}
+
+
+INDUSTRY_CLASSIFICATION_DATASET = "tw_industry_classification"
+
+
+def _industry_row(record: SourceRecord) -> Mapping[str, Any]:
+    row = record.metadata.get("normalized_row") if isinstance(record.metadata, Mapping) else None
+    return row if isinstance(row, Mapping) else dict(record.metadata)
+
+
+def _industry_codes(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """{symbol: industry_code_raw}. The report date and the observation times are not content."""
+    codes: dict[str, str] = {}
+    for row in rows:
+        symbol = str(row.get("symbol") or "").strip()
+        code = str(row.get("industry_code_raw") if row.get("industry_code_raw") not in (None, "") else row.get("industry_code") or "").strip()
+        if symbol and code:
+            codes[symbol] = code
+    return codes
+
+
+def latest_stored_industry_codes(root: str | Path, venue: str) -> dict[str, str] | None:
+    """Complete list of ``venue`` from its newest stored run file, or None when nothing is stored.
+
+    Reads only ``normalized/tw_industry_classification/date=*/``: newest partition first and, inside one
+    partition, the newest file that holds the venue.
+    """
+    base = Path(root) / "normalized" / INDUSTRY_CLASSIFICATION_DATASET
+    if not base.is_dir():
+        return None
+    for partition in sorted((p for p in base.iterdir() if p.is_dir() and p.name.startswith("date=")),
+                            key=lambda p: p.name, reverse=True):
+        candidates: list[tuple[int, str, dict[str, str]]] = []
+        for path in partition.glob("*.jsonl"):
+            rows: list[Mapping[str, Any]] = []
+            try:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    meta = (json.loads(line) or {}).get("metadata") or {}
+                    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else meta
+                    if str(row.get("venue") or meta.get("venue") or "").upper() == venue.upper():
+                        rows.append(row)
+            except (OSError, ValueError):
+                continue
+            if rows:
+                candidates.append((path.stat().st_mtime_ns, path.name, _industry_codes(rows)))
+        if candidates:
+            return max(candidates, key=lambda c: (c[0], c[1]))[2]
+    return None
 
 
 class MarketDataStorageWriter:
@@ -334,6 +388,30 @@ class MarketDataStorageWriter:
         self.keyed_errors: dict[str, str] = {}
         self.keyed_counters: dict[str, int] = {"partitions_written": 0, "partitions_unchanged": 0, "rejected_no_key": 0}
         self.corporate_action_run_file_cleanup: dict[str, int] | None = None
+
+    def _drop_unchanged_company_profiles(
+        self, records: list[SourceRecord], connector: SourceConnector,
+    ) -> tuple[list[SourceRecord], tuple[str, ...]]:
+        """An identical official classification of a venue writes no new data file.
+
+        Changed venue: the complete list of that venue is stored (every record of the run), under the new
+        observation time, never only the changed companies. The point-in-time reader keeps answering the old
+        code for any time before that observation.
+        """
+        by_venue: dict[str, list[SourceRecord]] = {}
+        for record in records:
+            if _slug(_dataset_for_record(record, connector)) == INDUSTRY_CLASSIFICATION_DATASET:
+                by_venue.setdefault(str(_industry_row(record).get("venue") or "").upper(), []).append(record)
+        if not by_venue:
+            return records, ()
+        dropped: set[int] = set()
+        unchanged: list[str] = []
+        for venue, venue_records in sorted(by_venue.items()):
+            stored = latest_stored_industry_codes(self.root, venue) if venue else None
+            if stored is not None and stored == _industry_codes([_industry_row(r) for r in venue_records]):
+                dropped.update(id(r) for r in venue_records)
+                unchanged.append(venue)
+        return [r for r in records if id(r) not in dropped], tuple(unchanged)
 
     def _corporate_action_run_file_entries(self, *, source: str) -> tuple[list[tuple[int, int, Path]], bool]:
         """List existing corporate-action raw/normalized JSONL run files only (never SQLite or bundles)."""
@@ -636,9 +714,11 @@ class MarketDataStorageWriter:
             records = kept
         if provider_run:
             self.listing_provider.record_run(result.run.ingest_run_id, run_filter)
+        records, unchanged_venues = self._drop_unchanged_company_profiles(records, connector)
         if not records:
             return MarketDataStorageManifest(
-                ingest_run_id=result.run.ingest_run_id, skipped_not_listed_count=skipped_not_listed
+                ingest_run_id=result.run.ingest_run_id, skipped_not_listed_count=skipped_not_listed,
+                unchanged_company_profile_venues=unchanged_venues,
             )
 
         grouped: dict[tuple[str, str], list[SourceRecord]] = {}
@@ -806,6 +886,7 @@ class MarketDataStorageWriter:
             normalized_refs=tuple(normalized_refs),
             feature_refs=tuple(feature_refs),
             skipped_not_listed_count=skipped_not_listed,
+            unchanged_company_profile_venues=unchanged_venues,
         )
 
 
