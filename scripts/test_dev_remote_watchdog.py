@@ -213,9 +213,14 @@ class TestDevRemoteWatchdog(unittest.TestCase):
     def test_runtime_pause_still_triggers_at_pause_after_launch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "child.pid"
-            # Keep the child alive beyond pause, with 15 heartbeat intervals of
-            # scheduling margin once it resumes on a loaded CI runner.
-            script = f"echo $$ > {pid_file}\nsleep 0.9\n"
+            release_file = Path(tmp) / "release"
+            # The child stays alive until the test releases it, so the pause and the
+            # resume are both observed on a live child whatever the host load is; it
+            # never races a fixed sleep against a starved heartbeat sender.
+            script = (
+                f"echo $$ > {pid_file}\n"
+                f"while [ ! -e {release_file} ]; do sleep 0.02; done\n"
+            )
             heartbeat_interval = 0.02
             process = self._spawn(startup_timeout=1.5, pause=0.30, silence_kill=2.0, poll=0.01)
             assert process.stdin is not None
@@ -231,8 +236,8 @@ class TestDevRemoteWatchdog(unittest.TestCase):
             process.stdin.write(sender._frame(NONCE, 2))
             process.stdin.flush()
             _wait_until(lambda: _process_state(child_pid) != "T", timeout=1.0)
-            # A fixed frame budget can expire before the child does. Maintain
-            # the channel through watchdog exit; the deadline is only a hang guard.
+            release_file.touch()
+            # Maintain the channel through watchdog exit; the deadline is only a hang guard.
             deadline = time.monotonic() + 10.0
             seq = 2
             while process.poll() is None and time.monotonic() < deadline:
