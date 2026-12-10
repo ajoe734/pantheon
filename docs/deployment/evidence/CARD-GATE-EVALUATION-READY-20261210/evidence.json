@@ -1,7 +1,7 @@
 {
   "task_id": "CARD-GATE-EVALUATION-READY-20261210",
   "owner": "Claude",
-  "code_head_sha": "92f17dc861ad5afe79a35779e1fc8b56b3f0cfb1",
+  "code_head_sha": "da00a3b944a9caa00cfb83d7c6f1c122400a8fa3",
   "switch": "ALPHA_REPLICATION_CARD_ADMISSION_ENABLED default stays 0; docker-compose.yml, deploy script and problem-register untouched",
   "dataset_at_gate_time": {
     "shared_loader": "governed_market_dataset.load_settled_market_dataset (+ settled_market_policy); main._load_template_search_governed_dataset now calls it (no copy); card_production_wiring.build_gate_dataset_resolver calls it",
@@ -20,8 +20,10 @@
       "null available_time",
       "not enough history (market_boundary_empty)",
       "resolver returns nothing then recovers",
-      "controller state + no Governance call"
-    ]
+      "controller state + no Governance call",
+      "missing survivorship attestation (test_unattested_survivorship_defers_before_approval_and_spends_nothing): resolver raises GovernedMarketDatasetError survivorship_unattested, admission readiness defers before Governance, evaluation-time entry stays pending with 0 attempts and 0 trials"
+    ],
+    "survivorship": "build_gate_dataset_resolver applies template search market_survivorship_attested to candidate_pool_market and raises survivorship_unattested (reason from template search _survivorship_refusal); readiness and _lift_card_inputs both go through it, so it defers named, before approval, nothing spent. test_card_admission_production_integration end-to-end test now expects this deferral instead of a terminal survivorship_limited rejection."
   },
   "final_verdict": {
     "queue": "new terminal status rejected (mark_rejected): gate_result summary kept, attempt_count 1, not claimed, not replayable, not DLQ, enqueue of the same approval is a no-op",
@@ -62,7 +64,8 @@
       "dataset_records": 31800,
       "script": "scratchpad measure.py (not committed)",
       "verdict_768mb": "Enough for one card evaluation alone: peak 621 MiB is 81% of 768 MiB, and the memory check passes while the worker's baseline RSS is under about 243 MiB (measured 183). Margin to the hard limit is 147 MiB, so it relies on the lock keeping the weekly batch and a card evaluation apart; if baseline RSS grows past ~243 MiB cards defer with the named reason instead of being OOM-killed. The limit was not changed."
-    }
+    },
+    "insufficient_history_counts": "card_evaluations is incremented before the insufficient_history continue, so such a card counts toward the 1-per-tick bound"
   },
   "storage": {
     "file": "card_backtest_evaluations.json",
@@ -73,12 +76,12 @@
     "other_per_evaluation": "queue entry about 3.4 KB with gate_result; BacktestRunStore keeps a digest"
   },
   "validation": {
-    "command": "python -m pytest -q -p no:cacheprovider -W ignore::DeprecationWarning -n 12 --dist=loadfile services/research (branch-ci.yml uses -n 4 --dist=loadfile services/research)",
-    "head_sha": "92f17dc861ad5afe79a35779e1fc8b56b3f0cfb1",
-    "result": "1 failed, 1532 passed, 117 skipped, 13 warnings, 10 subtests passed, 430 s",
-    "failure": "services/research/tests/test_persona_cycle_demand_integration.py::test_risk_oppose_becomes_operator_decision_and_never_admits (operator_decision.status read_failed, expected queued). It fails identically on a clean extract of origin/dev 81af54f28b8b28e9ac27869d7594becf942a9858 and is unrelated to this task: it arrived with the dev commits merged in (POOL-TRIAL-ADMISSION-OPERATOR-DECISION-READBACK-20261210, services/persona/pool_autonomy_cycle.py). The same suite passed with 0 failures at 48f2c3f99, before that merge.",
+    "command": "PYTHONPATH=<pytest-xdist target> python -m pytest -q -p no:cacheprovider -W ignore::DeprecationWarning -n 12 --dist=loadfile services/research (branch-ci.yml uses -n 4 --dist=loadfile services/research)",
+    "head_sha": "da00a3b944a9caa00cfb83d7c6f1c122400a8fa3",
+    "result": "3 failed, 1531 passed, 117 skipped, 12 warnings, 10 subtests passed, 555 s",
+    "failure": "(1) test_persona_cycle_demand_integration.py::test_risk_oppose_becomes_operator_decision_and_never_admits: fails identically on clean origin/dev 81af54f28 (POOL-TRIAL-ADMISSION-OPERATOR-DECISION-READBACK-20261210), unrelated. (2,3) services/research/mlflow/test_security_boundary.py two tests: ModuleNotFoundError: No module named mlflow in this worker venv (environment, not code); they exercise no card path.",
     "earlier_runs": "48f2c3f99 (before the dev merge): 1533 passed, 117 skipped, exit 0, 537 s. A -n 10 run hit the 590 s tool timeout and is not counted.",
-    "new_tests": "services/research/tests/test_card_gate_evaluation_ready.py (25)"
+    "new_tests": "services/research/tests/test_card_gate_evaluation_ready.py (26)"
   },
   "residuals": [
     "screened card evaluation counts 2 gate trials (see final_verdict.trials)",
