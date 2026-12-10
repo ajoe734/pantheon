@@ -6512,6 +6512,70 @@ def _reconcile_paper_enrollment_once() -> int:
     return enrolled
 
 
+# --- paper risk renewal liveness state (in-memory only; no stored field, table or job) ---
+PAPER_RISK_RENEWAL_STALE_SECONDS = 30 * 60
+_PAPER_RISK_RENEWAL_STATE_LOCK = threading.Lock()
+_PAPER_RISK_RENEWAL_PROCESS_STARTED_AT = datetime.now(timezone.utc)
+_PAPER_RISK_RENEWAL_STATE: Dict[str, Any] = {
+    "last_completed_at": None,
+    "last_error": None,
+    "abandoned_passes": 0,
+    "pools": {},
+}
+
+
+def _record_paper_risk_renewal_check(persona_id: str, *, error: Optional[str] = None) -> None:
+    stamp = datetime.now(timezone.utc)
+    with _PAPER_RISK_RENEWAL_STATE_LOCK:
+        _PAPER_RISK_RENEWAL_STATE["pools"][persona_id] = {"checked_at": stamp, "error": error}
+
+
+def _record_paper_risk_renewal_pass_completed() -> None:
+    with _PAPER_RISK_RENEWAL_STATE_LOCK:
+        _PAPER_RISK_RENEWAL_STATE["last_completed_at"] = datetime.now(timezone.utc)
+        _PAPER_RISK_RENEWAL_STATE["last_error"] = None
+
+
+def paper_risk_renewal_status(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Read-only liveness of the renewal check (surfaced on /bff/healthz; never a gate)."""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+    def fmt(value: Optional[datetime]) -> Optional[str]:
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if value else None
+
+    with _PAPER_RISK_RENEWAL_STATE_LOCK:
+        last = _PAPER_RISK_RENEWAL_STATE["last_completed_at"]
+        pools = dict(_PAPER_RISK_RENEWAL_STATE["pools"])
+        error = _PAPER_RISK_RENEWAL_STATE["last_error"]
+        abandoned = int(_PAPER_RISK_RENEWAL_STATE["abandoned_passes"])
+    reference = last or _PAPER_RISK_RENEWAL_PROCESS_STARTED_AT
+    limit = timedelta(seconds=PAPER_RISK_RENEWAL_STALE_SECONDS)
+    return {
+        "last_completed_check_at": fmt(last),
+        "stale": (now - reference) > limit,
+        "stale_after_seconds": PAPER_RISK_RENEWAL_STALE_SECONDS,
+        "last_error": error,
+        "abandoned_passes": abandoned,
+        "pools": {
+            key: {
+                "last_checked_at": fmt(value["checked_at"]),
+                "stale": (now - value["checked_at"]) > limit,
+                **({"error": value["error"]} if value.get("error") else {}),
+            }
+            for key, value in sorted(pools.items())
+        },
+    }
+
+
+def _reset_paper_risk_renewal_state_for_tests() -> None:
+    global _PAPER_RISK_RENEWAL_PROCESS_STARTED_AT
+    with _PAPER_RISK_RENEWAL_STATE_LOCK:
+        _PAPER_RISK_RENEWAL_PROCESS_STARTED_AT = datetime.now(timezone.utc)
+        _PAPER_RISK_RENEWAL_STATE.update(
+            {"last_completed_at": None, "last_error": None, "abandoned_passes": 0, "pools": {}}
+        )
+
+
 def _reconcile_paper_risk_policy_renewal_once() -> int:
     """Renew gate-approved paper risk-policy approvals before they lapse (no operator call).
 
@@ -6525,6 +6589,8 @@ def _reconcile_paper_risk_policy_renewal_once() -> int:
         records = _provisioning_records_in_states(("succeeded",))
     except Exception as exc:
         log.warning("Paper risk policy renewal could not list provisioning ledger: %s", exc)
+        with _PAPER_RISK_RENEWAL_STATE_LOCK:
+            _PAPER_RISK_RENEWAL_STATE["last_error"] = f"ledger_list_failed: {exc}"[:300]
         return 0
     now = datetime.now(timezone.utc)
     for record in records:
@@ -6534,13 +6600,20 @@ def _reconcile_paper_risk_policy_renewal_once() -> int:
         if record.state != "succeeded" or not PersonaProvisioningCoordinator.paper_risk_renewal_due(
             (record.references or {}).get("paper_risk_policy_renewal"), now
         ):
+            if record.state == "succeeded":
+                _record_paper_risk_renewal_check(record.persona_id)
             continue
         try:
             coordinator = _chain_paper_capital_coordinator(record.tenant_id)
             coordinator.reconcile_paper_risk_policy_renewal(record, now=now)
             renewed += 1
+            _record_paper_risk_renewal_check(record.persona_id)
         except Exception as exc:
             log.warning("Paper risk policy renewal failed for %s: %s", record.persona_id, exc)
+            _record_paper_risk_renewal_check(
+                record.persona_id, error=f"{exc.__class__.__name__}: {exc}"[:200]
+            )
+    _record_paper_risk_renewal_pass_completed()
     return renewed
 
 
@@ -6779,10 +6852,88 @@ def _reconcile_persona_provisioning_once() -> int:
 def _reconcile_persona_provisioning_pass() -> Any:
     """One background pass in its own fresh read scope (never shared across passes)."""
     with request_read_scope():
+        # Renewal is NOT a step of this pass: it has its own loop and thread
+        # (``_paper_risk_renewal_loop``) so a raising or hanging step here
+        # cannot delay an expiring approval.
         result = _reconcile_persona_provisioning_once()
         _reconcile_paper_enrollment_once()
-        _reconcile_paper_risk_policy_renewal_once()
         return result
+
+
+def _paper_risk_renewal_pass() -> int:
+    with request_read_scope():
+        return _reconcile_paper_risk_policy_renewal_once()
+
+
+_PAPER_RISK_RENEWAL_MAX_STUCK_THREADS = 4
+_PAPER_RISK_RENEWAL_THREADS: List[threading.Thread] = []
+
+
+async def _run_paper_risk_renewal_pass_bounded(timeout_seconds: float) -> bool:
+    """Run one renewal pass on a dedicated daemon thread, waiting at most ``timeout_seconds``.
+
+    A pass that does not return is abandoned (threads cannot be killed) and the next pass starts on a fresh
+    thread, so a hung call delays renewal by at most one bound plus the loop interval.  At most
+    ``_PAPER_RISK_RENEWAL_MAX_STUCK_THREADS`` abandoned threads are tolerated before new passes wait.
+    """
+    _PAPER_RISK_RENEWAL_THREADS[:] = [t for t in _PAPER_RISK_RENEWAL_THREADS if t.is_alive()]
+    if len(_PAPER_RISK_RENEWAL_THREADS) >= _PAPER_RISK_RENEWAL_MAX_STUCK_THREADS:
+        with _PAPER_RISK_RENEWAL_STATE_LOCK:
+            _PAPER_RISK_RENEWAL_STATE["last_error"] = "too_many_stuck_renewal_passes"
+        return False
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future = loop.create_future()
+
+    def settle(exc: Optional[BaseException]) -> None:
+        if done.done():
+            return
+        if exc is None:
+            done.set_result(True)
+        else:
+            done.set_exception(exc)
+
+    def target() -> None:
+        try:
+            _paper_risk_renewal_pass()
+            outcome: Optional[BaseException] = None
+        except BaseException as exc:  # noqa: BLE001 - reported to the loop
+            outcome = exc
+        try:
+            loop.call_soon_threadsafe(settle, outcome)
+        except RuntimeError:
+            pass
+
+    thread = threading.Thread(target=target, name="bff-paper-risk-renewal", daemon=True)
+    _PAPER_RISK_RENEWAL_THREADS.append(thread)
+    thread.start()
+    try:
+        await asyncio.wait_for(asyncio.shield(done), timeout=timeout_seconds)
+        return True
+    except asyncio.TimeoutError:
+        log.warning("Paper risk renewal pass exceeded %ss; abandoned, next pass starts fresh", timeout_seconds)
+        with _PAPER_RISK_RENEWAL_STATE_LOCK:
+            _PAPER_RISK_RENEWAL_STATE["abandoned_passes"] += 1
+            _PAPER_RISK_RENEWAL_STATE["last_error"] = f"pass_timeout_{timeout_seconds}s"
+        done.add_done_callback(lambda f: f.cancelled() or f.exception())
+        return False
+    except Exception as exc:
+        log.warning("Paper risk renewal pass failed: %s", exc)
+        with _PAPER_RISK_RENEWAL_STATE_LOCK:
+            _PAPER_RISK_RENEWAL_STATE["last_error"] = f"{exc.__class__.__name__}: {exc}"[:300]
+        return False
+
+
+async def _paper_risk_renewal_loop() -> None:
+    interval = max(1, int(os.getenv("PANTHEON_PAPER_RISK_RENEWAL_CHECK_SECONDS", "15")))
+    bound = max(5, int(os.getenv("PANTHEON_PAPER_RISK_RENEWAL_PASS_TIMEOUT_SECONDS", "120")))
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await _run_paper_risk_renewal_pass_bounded(bound)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Paper risk renewal loop iteration failed: %s", exc)
 
 
 async def _persona_provisioning_reconciler_loop() -> None:
