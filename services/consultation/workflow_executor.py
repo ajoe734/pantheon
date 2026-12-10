@@ -396,12 +396,78 @@ def _request_type_to_gate(request_type: str) -> str:
     raise WorkflowBlocked(f"unknown request_type={request_type!r}")
 
 
+# Liveness refresh of the executor health file. run_tick installs the callback for
+# the duration of one tick; it is only ever called from the executor thread (the
+# waiting thread), never from a background thread, so a stuck executor stops
+# refreshing and the compose health check turns unhealthy.
+_PROGRESS: Callable[[], None] | None = None
+_PROGRESS_MIN_INTERVAL_SECONDS = 5.0
+_progress_last = [float("-inf")]
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _touch_progress(force: bool = False) -> None:
+    callback = _PROGRESS
+    if callback is None:
+        return
+    now = _monotonic()
+    if not force and now - _progress_last[0] < _PROGRESS_MIN_INTERVAL_SECONDS:
+        return
+    _progress_last[0] = now
+    try:
+        callback()
+    except Exception as exc:  # a failed refresh must never fail the work
+        print(f"Warning: liveness refresh failed: {exc}", file=sys.stderr)
+
+
 def _renew(
     state: WorkflowStateStore,
     claim: WorkflowClaim,
     config: ExecutorConfig,
 ) -> WorkflowClaim:
-    return state.renew(claim, lease_seconds=config.lease_seconds)
+    renewed = state.renew(claim, lease_seconds=config.lease_seconds)
+    _touch_progress()
+    return renewed
+
+
+def _await_with_lease(
+    config: ExecutorConfig,
+    renew: Callable[[], Any] | None,
+    call: Callable[..., Any],
+    *args: Any,
+    _budget_seconds: float | None = -1.0,
+    **kwargs: Any,
+) -> Any:
+    """The one wait for every provider call in this file.
+
+    Renews the lease at most every lease_seconds / 3 while the call runs (a stale
+    renewal raises and stops the claim) and always joins the call before returning
+    or raising. Without a lease (dead-letter probes) only the liveness file is refreshed.
+
+    A call is bounded by its own HTTP timeouts (a provider call makes at most two
+    requests, replay read and POST). If it is still running past that budget it is
+    stuck: renewing and refreshing stop (the lease lapses, the health file ages out)
+    while the call is still joined. ``_budget_seconds=None`` means no budget.
+    """
+    budget = 2 * config.timeout_seconds if _budget_seconds == -1.0 else _budget_seconds
+    started = _monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(call, *args, **kwargs)
+        while True:
+            try:
+                return future.result(timeout=max(0.05, config.lease_seconds / 3))
+            except FutureTimeout:
+                if future.done():
+                    return future.result()
+                if budget is not None and _monotonic() - started > budget:
+                    return future.result()  # stuck: join without keeping anything alive
+                if renew is not None:
+                    renew()
+                else:
+                    _touch_progress()
 
 
 def _phase_hook(
@@ -418,6 +484,7 @@ def _qualified_contribution(
     request: Mapping[str, Any],
     config: ExecutorConfig,
     provider: HttpContributionProvider,
+    renew: Callable[[], Any] | None = None,
 ) -> QualifiedContribution:
     if claim.contribution is not None:
         return QualifiedContribution.from_payload(
@@ -425,7 +492,9 @@ def _qualified_contribution(
             expected_tenant_id=config.tenant_id,
             expected_request_id=claim.request_id,
         )
-    return provider.obtain(tenant_id=config.tenant_id, request=request)
+    return _await_with_lease(
+        config, renew, provider.obtain, tenant_id=config.tenant_id, request=request
+    )
 
 
 def _existing_acknowledged_handoff(
@@ -567,6 +636,7 @@ def execute_claim(
         request=request,
         config=config,
         provider=provider,
+        renew=lambda: _renew(state, claim, config),
     )
     contribution_data = contribution.to_dict()
     state.save_progress(
@@ -1199,7 +1269,10 @@ def _panel_contribution(
     }
     if isinstance(request.get("case_file"), Mapping):
         ask["subject_field_contract"] = subject_field_contract(request["case_file"])
-    contribution = provider.obtain(
+    contribution = _await_with_lease(
+        config,
+        lambda: _renew(state, claim, config),
+        provider.obtain,
         tenant_id=config.tenant_id,
         request=ask,
         participant_scope=persona_id,
@@ -1422,17 +1495,13 @@ def _execute_panel_claim(
 ) -> dict[str, str]:
     participants, decision = _validated_panel(request, panel)
     try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(provider.ensure_agents, tenant_id=config.tenant_id,
-                                 persona_ids=[p["persona_id"] for p in participants])
-            while True:
-                try:
-                    future.result(timeout=max(0.05, config.lease_seconds / 3))
-                    break
-                except FutureTimeout:
-                    if future.done():
-                        raise
-                    claim = _renew(state, claim, config)
+        def _renew_panel() -> None:
+            nonlocal claim
+            claim = _renew(state, claim, config)
+
+        _await_with_lease(
+            config, _renew_panel, provider.ensure_agents, tenant_id=config.tenant_id,
+            persona_ids=[p["persona_id"] for p in participants])
     except AgentProvisioningInProgress:
         raise
     except ContributionProviderError as exc:
@@ -1458,16 +1527,9 @@ def _execute_panel_claim(
         try:
             # Owner reads are sequential inside the knowledge library. Keep the
             # durable lease alive during a slow composition and always join it.
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(_compose_panel_case_file, config, request, decision)
-                while True:
-                    try:
-                        case = future.result(timeout=max(0.05, config.lease_seconds / 3))
-                        break
-                    except FutureTimeout:
-                        if future.done():
-                            raise
-                        claim = _renew(state, claim, config)
+            case = _await_with_lease(
+                config, _renew_panel, _compose_panel_case_file, config, request, decision,
+                _budget_seconds=None)
         except WorkflowBlocked as exc:
             _api_post(config, f"/api/consult/requests/{claim.request_id}/events", {
                 "request_id": claim.request_id, "event_type": "panel_case_file_unavailable",
@@ -1965,15 +2027,7 @@ def _execute_meeting_claim(
         # Keep the fenced claim alive while OpenClaw is working. Always join
         # the bounded provider call, including on a renewal failure; no work
         # may keep running after this claim has returned to the executor.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(call, **kwargs)
-            while True:
-                try:
-                    return future.result(timeout=max(0.05, config.lease_seconds / 3))
-                except FutureTimeout:
-                    if future.done():
-                        return future.result()
-                    _renew_cb()
+        return _await_with_lease(config, _renew_cb, call, **kwargs)
 
     class LeaseRenewingProvider:
         def ensure_agents(self, **kwargs: Any) -> Any:
@@ -2185,7 +2239,9 @@ def _probe_ensure_route(
     persona_ids = _request_persona_ids(config, request_id)
     if not persona_ids:
         raise WorkflowBlocked("ensure probe has no persona to reconcile")
-    provider.ensure_agents(tenant_id=config.tenant_id, persona_ids=persona_ids)
+    _await_with_lease(
+        config, None, provider.ensure_agents,
+        tenant_id=config.tenant_id, persona_ids=persona_ids)
 
 
 def _record_recovery_exhausted(
@@ -2234,6 +2290,7 @@ def recover_dead_letters(
         REDRIVE_AUTH: [], REDRIVE_ENSURE: [], REDRIVE_WRITEBACK: [], REDRIVE_IDEMPOTENT: []}
     for row in rows:
         kind = recoverable_kind(row.get("last_error"))
+        _touch_progress()
         if recovery_exhausted(row):
             try:
                 _record_recovery_exhausted(config, row)
@@ -2260,6 +2317,7 @@ def recover_dead_letters(
         except Exception as exc:
             healthy[kind] = False
             summary["probe_failed"].append(f"{kind}: {_error_detail(exc)}"[:300])
+        _touch_progress()
     budget = AUTO_REDRIVE_PER_TICK
     for kind, items in candidates.items():
         if not healthy.get(kind):
@@ -2282,8 +2340,29 @@ def run_tick(
     config: ExecutorConfig | None = None,
     state: WorkflowStateStore | None = None,
     provider: HttpContributionProvider | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Discover, claim, and process a bounded batch of consultation work."""
+    """Discover, claim, and process a bounded batch of consultation work.
+
+    ``progress`` refreshes liveness only (file age / progress timestamp); it is
+    called on lease renewals, between claims and between dead-letter probes.
+    """
+    global _PROGRESS
+    previous = _PROGRESS
+    _PROGRESS = progress
+    _progress_last[0] = float("-inf")
+    try:
+        return _run_tick(config=config, state=state, provider=provider)
+    finally:
+        _PROGRESS = previous
+
+
+def _run_tick(
+    *,
+    config: ExecutorConfig | None,
+    state: WorkflowStateStore | None,
+    provider: HttpContributionProvider | None,
+) -> dict[str, Any]:
 
     config = config or ExecutorConfig.from_env()
     state = state or WorkflowStateStore(config.state_path)
@@ -2322,6 +2401,7 @@ def run_tick(
         errors.append(f"dead_letter_recovery_error={_error_detail(exc)}")
 
     for _ in range(config.batch_size):
+        _touch_progress()
         claim = state.claim_next(
             tenant_id=config.tenant_id,
             lease_owner=config.worker_id,
@@ -2536,10 +2616,23 @@ def main() -> int:
     loop_id = os.getenv("PANTHEON_LOOP_ID") or "consultation"
 
     health = initial_health_state(config)
+
+    def _progress() -> None:
+        # Refresh only: the record of the last ended tick is re-written unchanged
+        # (status / last_success_at are never advanced) plus a progress timestamp.
+        _write_health(
+            health_file,
+            {**health, "progress_at": _utc_now(), "tick_in_progress": True},
+        )
+        if writer is not None:
+            asyncio.run(writer.record_heartbeat(loop_id))
+
     tick = 0
     while True:
         tick += 1
-        result = run_tick(config=config, state=state, provider=provider)
+        result = run_tick(
+            config=config, state=state, provider=provider, progress=_progress
+        )
         update_functional_health(health, result)
         _write_health(health_file, health)
         if writer is not None:
