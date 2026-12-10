@@ -76,10 +76,35 @@ openclaw() {
   cfg_node dist/index.js "$@"
 }
 # One keyRef-only auth profile per present API route (public plugin SDK, see
-# scripts/openclaw-api-route-auth-profile.mjs) so a billing failure puts that
+# the inline ROUTE_AUTH_JS below) so a billing failure puts that
 # route's profile into cooldown and the gateway skips it. Only the env NAME is
 # passed; the key value never enters argv, logs or the store.
-route_auth_script="$(cat "$REPO_ROOT/scripts/openclaw-api-route-auth-profile.mjs")"
+IFS= read -r -d '' route_auth_script <<'ROUTE_AUTH_JS' || true
+// Registers / removes ONE keyRef-only auth profile for an API route through the
+// public plugin SDK. Run inside the one-off configure container:
+//   node --input-type=module -e "<this file>" upsert <provider> <ENV_NAME>
+//   node --input-type=module -e "<this file>" remove <provider>
+// upsert prints the {profiles, order} config fragment for the caller to write.
+// The credential is {type: api_key, provider, keyRef: {source: env, provider:
+// default, id: ENV_NAME}}: the key value is never read, logged or persisted.
+const [action, provider, envName] = process.argv.slice(1);
+const sdkModule = (process.env.OPENCLAW_PROVIDER_AUTH_MODULE || "").trim() || "openclaw/plugin-sdk/provider-auth";
+const sdk = await import(sdkModule);
+const profileId = `${provider}:pantheon-env`;
+if (!provider || !["upsert", "remove"].includes(action)) throw new Error("usage: upsert|remove <provider> [env]");
+if (action === "remove") {
+  await sdk.removeProviderAuthProfilesWithLock({ provider });
+  process.stdout.write(JSON.stringify({ profileId, provider }));
+} else {
+  if (!/^[A-Z][A-Z0-9_]*$/.test(envName || "")) throw new Error("env name required");
+  await sdk.upsertAuthProfileWithLock({
+    profileId,
+    credential: { type: "api_key", provider, keyRef: { source: "env", provider: "default", id: envName } },
+  });
+  const cfg = sdk.applyAuthProfileConfig({}, { profileId, provider, mode: "api_key", preferProfileFirst: true });
+  process.stdout.write(JSON.stringify({ profileId, provider, auth: cfg.auth || {} }));
+}
+ROUTE_AUTH_JS
 route_auth_profile() {
   cfg_node --input-type=module -e "$route_auth_script" "$@"
 }

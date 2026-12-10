@@ -66,7 +66,7 @@ keyRef-only profile per present API route (`<provider>:pantheon-env`, for
 public plugin SDK `openclaw/plugin-sdk/provider-auth`
 (`upsertAuthProfileWithLock`, `applyAuthProfileConfig`,
 `removeProviderAuthProfilesWithLock`; see
-`scripts/openclaw-api-route-auth-profile.mjs`), plus `auth.order.<provider>`.
+`scripts/openclaw-configure-shared-model-pool.sh`), plus `auth.order.<provider>`.
 The credential is `type: api_key` with `keyRef {source: env, provider: default,
 id: <route env>}` and no key value, so it resolves the same deployed env secret
 as `models.providers.<id>.apiKey` and cannot shadow or replace it. A route whose
