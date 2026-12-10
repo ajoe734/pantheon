@@ -56,7 +56,11 @@ from .routes.common import (
     _FORBIDDEN_INTERACTIONS,
     _SENSITIVITY_RANK,
     _find_view,
+    _is_plugin_widget,
     _load_pinned_widget_registry,
+    _resolve_widget_registry_version,
+    _widget_declared_registry_values,
+    _widget_dependency_pins,
     _touch_workspace,
     _validate_view,
     _validate_widget,
@@ -486,6 +490,14 @@ class LibraryService:
     # validation of canonical payloads & dependency locks
     # ------------------------------------------------------------------
 
+    def _resolve_version(self, widgets: List[Dict[str, Any]]) -> str:
+        """One registry release for the whole asset: explicit pins (which must agree), else inferred."""
+        declared = {v for w in widgets for v in _widget_declared_registry_values(w, "version")}
+        if len(declared) > 1:
+            raise validation("library_schema_or_registry_incompatible",
+                             "Widgets declare conflicting registry versions", versions=sorted(map(str, declared)))
+        return _resolve_widget_registry_version(widgets)
+
     def _registry(self, version: Optional[str] = None) -> Tuple[Dict[str, Any], str, str]:
         version = version or _DEFAULT_PROPOSAL_REGISTRY_VERSION
         entries, checksum = _load_pinned_widget_registry(version)
@@ -498,13 +510,11 @@ class LibraryService:
         if not isinstance(payload, dict):
             raise validation("library_import_schema_invalid", "payload must be an object")
         now = self._now()
-        entries, _checksum, version = self._registry()
         widgets: List[Dict[str, Any]] = []
         slots: List[Dict[str, Any]] = []
         errors: List[str] = []
         if kind == "widget":
             widgets = [payload]
-            errors.extend(_validate_widget(payload, now=now, path="payload", registry_version=version))
         else:
             views = payload.get("views")
             if not isinstance(views, list) or not views:
@@ -515,9 +525,19 @@ class LibraryService:
             slots = payload.get("parameter_slots") or []
             if not isinstance(slots, list):
                 raise validation("library_import_schema_invalid", "parameter_slots must be an array")
+            widgets = [w for view in views if isinstance(view, dict)
+                       for w in (view.get("widgets") or []) if isinstance(w, dict)]
+        version = self._resolve_version(widgets)
+        try:
+            entries, _checksum, version = self._registry(version)
+        except (KeyError, TypeError):
+            raise validation("library_schema_or_registry_incompatible", f"Unsupported registry_version {version!r}")
+        if kind == "widget":
+            errors.extend(_validate_widget(payload, now=now, path="payload", registry_version=version))
+        else:
             for index, view in enumerate(views):
-                errors.extend(_validate_view(view, now=now, path=f"payload.views[{index}]"))
-                widgets.extend(w for w in (view.get("widgets") or []) if isinstance(w, dict))
+                errors.extend(_validate_view(view, now=now, path=f"payload.views[{index}]", registry_version=version))
+        self._vega_runtime(widgets)  # exact vega pins, with the dedicated unpinned-dependency code
         for widget in widgets:
             if json_bytes(widget) > B.LIBRARY_MAX_WIDGET_CONFIG_BYTES:
                 raise LibraryError(413, "REQUEST_TOO_LARGE", "library_package_too_large",
@@ -537,7 +557,7 @@ class LibraryService:
 
     def _build_lock(self, kind: str, payload: Dict[str, Any], widgets: List[Dict[str, Any]], *,
                     revision_id: str, content_sha: str) -> Dict[str, Any]:
-        entries, checksum, version = self._registry()
+        entries, checksum, version = self._registry(self._resolve_version(widgets))
         lock = {
             "lock_schema_version": "1.0",
             "registry": {"registry_version": version, "registry_checksum": checksum},
@@ -583,6 +603,8 @@ class LibraryService:
         pins: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for w in widgets:
             wtype = str(w.get("widgetType") or "")
+            if not _is_plugin_widget(w):
+                continue
             declared = w.get("plugin") if isinstance(w.get("plugin"), dict) else None
             desc = (entries.get(wtype) or {}).get("plugin")
             src = declared or (desc if isinstance(desc, dict) else None)
@@ -600,15 +622,14 @@ class LibraryService:
         needs = False
         for w in widgets:
             adapter = self._pick(w, "renderer_adapter", "rendererAdapter") or self._pick(w.get("chartSpec"), "adapter")
-            pins = self._pick(w, "dependency_pins", "dependencyPins") or {}
-            vega = pins.get("vega") if isinstance(pins, dict) else None
+            vega = _widget_dependency_pins(w).get("vega")
             if adapter != "vega_lite" and not vega:
                 continue
             needs = True
             if not isinstance(vega, dict) or not all(vega.get(k) for k in ("vega_lite", "vega", "vega_interpreter")):
                 raise validation("library_unpinned_dependency_rejected", "vega_lite widget requires exact vega pins")
             for k in ("vega_lite", "vega", "vega_interpreter"):
-                if _has_unpinned(str(vega[k])):
+                if _has_unpinned(str(vega[k])) or not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", str(vega[k])):
                     raise validation("library_unpinned_dependency_rejected", "Vega runtime pins must be exact versions")
                 if merged.setdefault(k, str(vega[k])) != str(vega[k]):
                     raise validation("library_unpinned_dependency_rejected", "Widgets pin conflicting Vega runtimes")
@@ -1767,8 +1788,14 @@ class LibraryService:
             for v in views_in:
                 v["widgets"] = [w for w in v.get("widgets") or [] if str(w.get("id")) not in exclude]
             widgets_in = [w for v in views_in for w in v.get("widgets") or []]
+        lock_registry = rel["dependency_lock"].get("registry") or {}
+        stamp_pin = lock_registry.get("registry_version") not in (None, _DEFAULT_PROPOSAL_REGISTRY_VERSION)
         id_map: Dict[str, str] = {}
         for widget in widgets_in:
+            if stamp_pin and not _widget_declared_registry_values(widget, "version"):
+                # Keep the release's registry pin on the installed widget so workspace revalidation resolves it.
+                widget["registryVersion"] = lock_registry["registry_version"]
+                widget["registryChecksum"] = lock_registry.get("registry_checksum")
             old = str(widget.get("id"))
             new = f"{old}_lib_{suffix}"
             while new in existing_widget_ids:

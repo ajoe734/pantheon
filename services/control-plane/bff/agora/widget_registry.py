@@ -269,15 +269,19 @@ REGISTRY_RELEASE_FILES: Dict[str, str] = {
     "widget_registry.v1": os.path.join(_SPECS_DIR, "widget_registry.v1.json"),
     "widget_registry.v2": os.path.join(_SPECS_DIR, "widget_registry.v2.json"),
     "widget_registry.v3": os.path.join(_SPECS_DIR, "widget_registry.v3.json"),
+    "widget_registry.v4": os.path.join(_SPECS_DIR, "widget_registry.v4.json"),
 }
 # Registry releases are immutable: each has its own schema; released bytes are never edited.
 REGISTRY_SCHEMA_KEY_BY_VERSION: Dict[str, str] = {
     "widget_registry.v2": "registry_v2",
     "widget_registry.v3": "registry_v3",
+    "widget_registry.v4": "registry_v4",
 }
 _REGISTRY_VERSION_RE = re.compile(r"^widget_registry\.v[1-9][0-9]*$")
 _REGISTRY_CHECKSUM_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 DEFAULT_REGISTRY_VERSION_FOR_NEW_RECORDS = "widget_registry.v2"
+# Library records that need vega_lite / plugin admission and declare no pin of their own.
+RUNTIME_ADAPTER_REGISTRY_VERSION = "widget_registry.v4"
 _RELEASE_MANIFEST_PATH = os.path.join(_SPECS_DIR, "widget_registry.release.json")
 
 SUPPORTED_WIDGET_SPEC_VERSIONS = frozenset({"2.0", "2.1"})
@@ -295,7 +299,7 @@ _SCHEMA_FILES = {
     "widget_v2_1": os.path.join(_SPECS_DIR, "v3_1", "widget_spec_v2_1.schema.json"),
     "registry_v2": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v2.schema.json"),
 }
-# Successor schemas published by the v2.3 bundle (bundle_index.v1_16.json); the pinned-checksum
+# Successor schemas published by the v2.3 bundles (v1_16, v1_17); the pinned-checksum
 # fixture for the original three members above is intentionally untouched.
 _SUCCESSOR_SCHEMA_FILES = {
     "registry_v3": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v3.schema.json"),
@@ -304,6 +308,7 @@ _SUCCESSOR_SCHEMA_FILES = {
     "data_v2": os.path.join(_SPECS_DIR, "v3_1", "data_v2.schema.json"),
     "plugin_v1": os.path.join(_SPECS_DIR, "v3_1", "plugin_v1.schema.json"),
     "library_v1_1": os.path.join(_SPECS_DIR, "v3_1", "agora_library_v1_1.schema.json"),
+    "registry_v4": os.path.join(_SPECS_DIR, "v3_1", "widget_registry_v4.schema.json"),
 }
 
 
@@ -501,16 +506,19 @@ def _leaf_fields(leaf: dict) -> set:
     return {enc.get("field") for enc in (leaf.get("encodings") or {}).values() if isinstance(enc, dict)}
 
 
-def validate_chart_spec_v2(chart_spec: Any, entry: Optional[dict] = None) -> List[dict]:
-    """Validate a ChartSpec 2.0 document; optionally against a registry entry."""
+def validate_chart_spec_v2(chart_spec: Any, entry: Optional[dict] = None, *, version: str = "2.0") -> List[dict]:
+    """Validate a ChartSpec 2.0 (or, with ``version``, 2.1) document; optionally against a registry entry.
+
+    2.1 shares 2.0 composition/selection semantics and differs only in its schema.
+    """
     if not isinstance(chart_spec, dict):
         return [_err("SCHEMA_INVALID", "chart_spec", "chart_spec must be an object")]
     ver = chart_spec.get("spec_version")
-    if ver not in SUPPORTED_CHART_SPEC_VERSIONS:
+    if ver not in SUPPORTED_CHART_SPEC_VERSIONS and ver != version:
         return [_err("SPEC_VERSION_UNSUPPORTED", "chart_spec.spec_version", f"unsupported chart spec_version {ver!r}")]
-    if ver != "2.0":
-        return [_err("CHART_VERSION_MISMATCH", "chart_spec.spec_version", f"expected ChartSpec 2.0, got {ver!r}; migrate first")]
-    errors = _schema_errors("chart_v2", chart_spec)
+    if ver != version:
+        return [_err("CHART_VERSION_MISMATCH", "chart_spec.spec_version", f"expected ChartSpec {version}, got {ver!r}; migrate first")]
+    errors = _schema_errors("chart_v2_1" if version == "2.1" else "chart_v2", chart_spec)
     _scan_forbidden(chart_spec, "", errors)
     if errors:
         return errors
@@ -571,6 +579,44 @@ def validate_chart_spec_v2(chart_spec: Any, entry: Optional[dict] = None) -> Lis
         for i, sel in enumerate(chart_spec.get("selections") or []):
             if not any(a["type"] == sel["type"] and sel["resolve"] in a["resolve"] and set(sel["fields"]) <= set(a["fields"]) for a in allowed_sel):
                 errors.append(_err("SELECTION_NOT_ALLOWED", f"selections[{i}]", "selection not allowed by registry entry"))
+    return errors
+
+
+_PLUGIN_PIN_KEYS = ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")
+
+
+def plugin_pin_errors(plugin: Any, desc: Any) -> List[dict]:
+    """Errors unless ``plugin`` is exactly one approved release of the registry descriptor.
+
+    A descriptor without ``approved_versions`` approves only its own top-level pin.
+    """
+    if not isinstance(desc, dict):
+        return [_err("PLUGIN_NOT_REGISTERED", "plugin", "registry entry has no plugin descriptor")]
+    if not isinstance(plugin, dict):
+        return [_err("SCHEMA_REQUIRED", "plugin", "plugin pin is required")]
+    extra = set(plugin) - set(_PLUGIN_PIN_KEYS) - {"config"}
+    if extra:
+        return [_err("SCHEMA_ADDITIONAL_PROPERTY", "plugin", f"unsupported plugin fields {sorted(extra)}")]
+    releases = [desc, *(desc.get("approved_versions") or [])]
+    release = next((r for r in releases if r.get("plugin_version") == plugin.get("plugin_version")), None)
+    errors: List[dict] = []
+    if plugin.get("plugin_id") != desc.get("plugin_id"):
+        errors.append(_err("PLUGIN_PIN_MISMATCH", "plugin.plugin_id", "plugin_id differs from registry release"))
+    if release is None:
+        errors.append(_err("PLUGIN_PIN_MISMATCH", "plugin.plugin_version", "plugin_version is not approved by registry release"))
+        return errors
+    if plugin.get("host_api_version") != release.get("host_api_version"):
+        errors.append(_err("PLUGIN_PIN_MISMATCH", "plugin.host_api_version", "host_api_version differs from registry release"))
+    if plugin.get("artifact_digest") != release.get("artifact_digest"):
+        errors.append(_err("PLUGIN_DIGEST_MISMATCH", "plugin.artifact_digest", "artifact_digest differs from registry release"))
+    config = plugin.get("config", {})
+    try:
+        import jsonschema
+
+        for e in jsonschema.Draft7Validator(desc["config_schema"]).iter_errors(config):
+            errors.append(_err("PLUGIN_CONFIG_INVALID", "plugin.config", e.message[:200]))
+    except Exception as exc:  # malformed descriptor must not pass silently
+        errors.append(_err("PLUGIN_CONFIG_INVALID", "plugin.config", f"config_schema unusable: {exc}"))
     return errors
 
 
@@ -663,24 +709,12 @@ def validate_widget_spec_v21(widget: Any) -> dict:
         plugin = widget.get("plugin")
         if plugin is None:
             errors.append(_err("SCHEMA_REQUIRED", "plugin", "plugin is required for render_mode 'plugin'"))
-        elif desc is None:
-            errors.append(_err("PLUGIN_NOT_REGISTERED", "plugin", "registry entry has no plugin descriptor"))
         else:
-            for k in ("plugin_id", "plugin_version", "host_api_version"):
-                if plugin[k] != desc[k]:
-                    errors.append(_err("PLUGIN_PIN_MISMATCH", f"plugin.{k}", f"{k} differs from registry release"))
-            if plugin["artifact_digest"] != desc["artifact_digest"]:
-                errors.append(_err("PLUGIN_DIGEST_MISMATCH", "plugin.artifact_digest", "artifact_digest differs from registry release"))
+            pin_errors = plugin_pin_errors(plugin, desc)
+            errors.extend(pin_errors)
             pin = pins.get("plugin")
-            if pin is None or any(pin.get(k) != plugin[k] for k in ("plugin_id", "plugin_version", "artifact_digest", "host_api_version")):
+            if desc is not None and (pin is None or any(pin.get(k) != plugin.get(k) for k in _PLUGIN_PIN_KEYS)):
                 errors.append(_err("PIN_MISMATCH", "dependency_pins.plugin", "dependency_pins.plugin must match plugin"))
-            try:
-                import jsonschema
-
-                for e in jsonschema.Draft7Validator(desc["config_schema"]).iter_errors(plugin["config"]):
-                    errors.append(_err("PLUGIN_CONFIG_INVALID", "plugin.config", e.message[:200]))
-            except Exception as exc:  # malformed descriptor must not pass silently
-                errors.append(_err("PLUGIN_CONFIG_INVALID", "plugin.config", f"config_schema unusable: {exc}"))
         if "chart_spec" in widget:
             if not (desc or {}).get("accepts_chart_spec"):
                 errors.append(_err("PLUGIN_CHART_SPEC_NOT_DECLARED", "chart_spec", "plugin does not declare accepts_chart_spec"))

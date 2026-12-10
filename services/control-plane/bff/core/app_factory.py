@@ -110,6 +110,23 @@ sem_bff_capabilities_default = create_capabilities_handler()
 sem_bff_capabilities = sem_bff_capabilities_default
 
 
+def _active_registry_release() -> dict[str, Optional[str]]:
+    """Latest active Registry release from the exact-byte release manifest (never a guess; null when unreadable)."""
+    try:
+        from ..agora.widget_registry import _RELEASE_MANIFEST_PATH, registry_file_checksum
+
+        with open(_RELEASE_MANIFEST_PATH, encoding="utf-8") as fh:
+            releases = [r for r in json.load(fh).get("releases") or [] if r.get("state") == "active"]
+        latest = max(releases, key=lambda r: int(str(r["registry_version"]).rsplit(".v", 1)[1]))
+        version = str(latest["registry_version"])
+        # The manifest digest is only reported when it still equals the released bytes.
+        if registry_file_checksum(version) != latest.get("sha256"):
+            return {"registry_release": None, "registry_release_sha256": None}
+        return {"registry_release": version, "registry_release_sha256": str(latest["sha256"])}
+    except Exception:  # fail closed: identity parity treats a missing release as a failure
+        return {"registry_release": None, "registry_release_sha256": None}
+
+
 def create_version_handler(
     *,
     source_commit_fn: Optional[Callable[[], str]] = None,
@@ -161,6 +178,7 @@ def create_version_handler(
             "build_time": b_time,
             "environment": env,
             "config_posture": config_posture,
+            **_active_registry_release(),
         }
 
     return sem_bff_version

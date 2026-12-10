@@ -1,0 +1,24 @@
+{
+  "bundle_version": "1.17",
+  "extends": {
+    "bundle_path": "services/control-plane/specs/agora/bundle_index.v1_16.json",
+    "bundle_version": "1.16",
+    "bundle_index_sha256": "22b0539d042c84ee005196d1ff2dcf328189a728e793841661df26fb83b87944"
+  },
+  "openapi": {
+    "path": "services/control-plane/openapi/agora_v1_14.openapi.yaml",
+    "sha256": "defe60396bb53d912ff6c4be004a94ac43e2a23c4040d8f1ba960ee413763e48"
+  },
+  "files": {
+    "specs/agora/v3_1/widget_registry_v4.schema.json": "1469a1a625a6155171925c9dfd903ec5bf11e54537c056b0510fcaf50e87bfd9",
+    "specs/agora/widget_registry.release.json": "623f8d519efd4e83bb0f65ce1f2397e7889703d730d2bd84633e079ba49d8a2b",
+    "specs/agora/widget_registry.v4.json": "6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc"
+  },
+  "registry_releases": {
+    "widget_registry.v1": "sha256:add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4",
+    "widget_registry.v2": "sha256:b0fc1962165f85580ad9115f9177dc1c524e1e3436674ac48f3d12f9d2b06225",
+    "widget_registry.v3": "sha256:54c230d014705382632182bbec96571fa4165588c9cf82089a18941d46502e2f",
+    "widget_registry.v4": "sha256:6ade78cd9a073ab390d416fe9fe412c62ff03fbe35773417cf8314cf362861bc"
+  },
+  "note": "AGORA-VIZ-R2-LIB-V3-PLUGIN-AND-VERSION-BE-20261209: immutable widget_registry.v4 (v3 plus the reviewed candidate-funnel-bars plugin descriptor, versions 1.0.0/1.1.0, host API 1.0.0, and the plugin renderer adapter) with its schema. Registry v1/v2/v3 bytes and the v1_16 bundle stay frozen; widget_registry.release.json is re-pinned here because the release manifest is the one member republished per Registry release."
+}
