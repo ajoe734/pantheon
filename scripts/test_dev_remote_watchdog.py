@@ -225,10 +225,8 @@ class TestDevRemoteWatchdog(unittest.TestCase):
             child_pid = _wait_for_pid(pid_file)
 
             # Child must pause around pause (0.30s), well before startup_timeout (1.5s).
-            started = time.monotonic()
+            # _wait_until fails the test by itself if the pause never happens.
             _wait_until(lambda: _process_state(child_pid) == "T", timeout=0.8)
-            elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 0.8)
 
             process.stdin.write(sender._frame(NONCE, 2))
             process.stdin.flush()

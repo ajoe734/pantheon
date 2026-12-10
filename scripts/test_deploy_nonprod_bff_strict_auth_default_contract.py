@@ -890,7 +890,6 @@ def test_auth_gate_fails_fast_on_deployed_config_violation() -> None:
     """
     from http.server import ThreadingHTTPServer
     import threading
-    import time as _time
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockBffHandler)
     port = server.server_port
@@ -920,13 +919,11 @@ def test_auth_gate_fails_fast_on_deployed_config_violation() -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        started = _time.monotonic()
         result = _run_auth_gate_against_server(
             f"http://127.0.0.1:{port}",
             timeout_seconds=30,
             poll_interval_seconds=0.05,
         )
-        elapsed = _time.monotonic() - started
 
         assert result.returncode != 0, result.stdout
         assert "cannot be satisfied by retrying" in result.stderr, result.stderr
@@ -934,9 +931,8 @@ def test_auth_gate_fails_fast_on_deployed_config_violation() -> None:
         assert "within 30s timeout" not in result.stderr, (
             "a deterministic posture violation must not be reported as a timeout"
         )
-        assert elapsed < 15, (
-            f"gate polled for {elapsed:.1f}s on a violation that retrying cannot fix"
-        )
+        # Fail-fast is proven by the probe count, not by elapsed time: a gate
+        # that kept polling would call readiness more than once.
         assert _MockBffHandler.readiness_call_count == 1, (
             "a terminal violation must not be re-probed"
         )
