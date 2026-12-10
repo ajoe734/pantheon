@@ -28,7 +28,8 @@
       "pytest services/control-plane/bff/agora/trading_room/test_library_entitlement.py tests/contracts/test_agora_registry_v3_bundle.py services/control-plane/bff/tests/test_agora_widget_contracts_v2_1.py services/control-plane/bff/tests/test_main_composition_seam_extraction_004.py services/control-plane/bff/agora/test_widget_runtime_status.py -> 117 passed, 1 skipped",
       "pytest services/control-plane/bff/agora/trading_room -> 179 passed, 33 skipped (before the install test was added)",
       "pytest bff/tests (widget contracts, seam extraction, servant boundary wp6), trading_data/test_p0_wiring.py, tests/contracts, scripts/test_run_agora_viz_v23_hosted_proof.py, scripts/test_verify_agora_viz_v22_hosted_acceptance.py -> only test_bff_rebalance_proposals.py failed (10); the same 10 fail identically on the base commit bc2f3e02a (command executor has no CreateConfirmToken owner), so they are unrelated",
-      "python3 scripts/agora_schema_bundle.py --verify -> rc=0"
+      "python3 scripts/agora_schema_bundle.py --verify -> rc=0",
+      "after merging dev 81af54f28 (merge commit 5673f693a): the first command above rerun -> 117 passed, 1 skipped; agora_schema_bundle.py --verify -> rc=0; v1/v2/v3/v4 sha256 match the registry block"
     ]
   },
   "residuals": [
@@ -37,6 +38,6 @@
     "widget_runtime_status.py (not in scope) compares only the top-level descriptor, so a 1.0.0 plugin pin is admitted by Library but reports REGISTRY_MISMATCH there; 1.1.0 is consistent end to end.",
     "The frontend registry.release.json has no widget_registry.v4 yet; the frontend must add it before it renders v4 pins.",
     "The brief's REGISTRY_FILES / REGISTRY_ALIAS_MAP names do not exist; the real structure is REGISTRY_RELEASE_FILES (plus REGISTRY_SCHEMA_KEY_BY_VERSION), which is what was extended.",
-    "scripts/agora_schema_bundle.py now lets a later bundle supersede the pin on widget_registry.release.json (the one republished member); v1_16 bytes are untouched. This file, bundle_index.v1_17.json and the v4 schema are outside the task's listed artifacts but required by the immutable-successor and bundle-verification rules."
+    "scripts/agora_schema_bundle.py now lets a later bundle supersede the pin on widget_registry.release.json (the one republished member); v1_16 bytes are untouched. This file, bundle_index.v1_17.json, the v4 schema and the bundle contract test are required by the immutable-successor and bundle-verification rules; Human/Ops added them to the task artifact contract on 2026-12-10."
   ]
 }
