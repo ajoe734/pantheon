@@ -292,10 +292,13 @@ space recovered is measured in step 2, not assumed here.
 1. Step 1: approved on 2026-12-10 (1a and 1b).
 2. Retire the older snapshots of the same page from the search index (1c). Source
    records stay. Approved on 2026-12-10 and opened as
-   `SEARCH-INDEX-ONE-ROW-PER-PAGE-20261210`. A board page such as the cmoney forum
-   page holds many posts in one capture, so its older posts leave the index.
-   Splitting a board page into posts is a collector change for the market data
-   owner, recorded as a residual in the register.
+   `SEARCH-INDEX-ONE-ROW-PER-PAGE-20261210`. Correction to 2.2: the cmoney forum
+   and Instagram popular rows are distinct posts, not re-captures. The collector
+   gives each post its own URL fragment (`#article-<id>`, `#reel-<code>`), but
+   `normalize_url` drops the fragment, so every post gets the board key and the
+   first post's source owner. Those posts are out of search until the
+   source-ingest key fix and a re-key of the old rows land (market data owner);
+   1c has no per-connector case and re-activates a row whose key changes.
 3. Take market rows out of the research search index (step 2).
 4. Delete the code in 2.6 after the second check (step 3).
 
