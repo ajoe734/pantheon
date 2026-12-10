@@ -83,10 +83,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Set up Node for execute-plans
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # execute-plans' vitest globalSetup requires the Node Playwright browsers
+      # under CI=1; the Python playwright install below does not provide them.
       - name: Install execute-plans test dependencies
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
-          (cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund)
+          (cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund && npx --no-install playwright install chromium chromium-headless-shell)
 
       - name: Require the dispatched revision and safe dev origins
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
