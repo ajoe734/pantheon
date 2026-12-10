@@ -458,7 +458,8 @@ def test_the_claim_lease_outlasts_the_slowest_evaluation_and_a_hung_one_turns_un
         row = queue.get_entry("tenant-a", payload["strategy_spec_id"])
         from services.research.alpha_replication.queue import parse_utc
 
-        leases.append((parse_utc(row["lease_expires_at"]) - datetime.now(timezone.utc)).total_seconds())
+        # the lease length is the queue's own claimed_at -> lease_expires_at span: no real clock read
+        leases.append((parse_utc(row["lease_expires_at"]) - parse_utc(row["claimed_at"])).total_seconds())
         return real_evaluate(*a, **k)
 
     worker._evaluate = spying
