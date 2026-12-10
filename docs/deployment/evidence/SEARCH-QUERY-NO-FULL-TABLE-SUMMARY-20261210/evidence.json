@@ -1,0 +1,79 @@
+{
+  "schema_version": "task_functional_evidence.v1",
+  "task_id": "SEARCH-QUERY-NO-FULL-TABLE-SUMMARY-20261210",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "design": "docs/04/pantheon_case_file_research_evidence_2026-12-10/SD_CASE_FILE_RESEARCH_EVIDENCE_2026-12-10.md step 1a",
+  "evidence_level": "functional (source and test); hosted acceptance is the operator acceptance task and is NOT claimed here",
+  "hosted_access": "none: no VM, SSH or operator key was used; the measured hosted facts in the task brief were taken as given",
+  "acceptance": {
+    "1_no_aggregate_on_query_path": {
+      "status": "met",
+      "how": "test_query_path_statements.py records every statement the real PostgresStreamingEvidenceRepository receives for one /api/search/query and one /api/search/v2/query call over hosted-shape rows (collector_public_web licence, research access scope, news/social/paper entitlement tags, title '[情報] 2317 鴻海 115年11月營收'). Allowed: 'SET LOCAL statement_timeout = 6000' and 'SELECT payload FROM source_evidence WHERE record_type = %s AND record_id = %s' with a record id that exists. No GROUP BY, count(*), MAX() or list read. The test asserts statements, never elapsed time.",
+      "removed_from_query_path": ["_source_watermarks(repository)", "index_adapter.snapshot() -> knowledge_object_index_summary"]
+    },
+    "2_index_adapter_from_recorded_snapshot": {
+      "status": "met",
+      "how": "durable queries return recorded_index_adapter_view(materialize_store.get_last()): adapter_state 'durable' (unchanged), indexed_source_types / source_watermarks / snapshot_at copied from the last recorded materialize state, plus snapshot_status ('recorded' | 'not_recorded') and snapshot_recorded_at (the materialize time). With nothing recorded the query succeeds and says not_recorded. get_last() is the in-memory entry: a test records every Path.read_text call across three queries and asserts the materialize file is never read by a query. JsonlMaterializedIndexStore.reload now swaps in one assignment so a concurrent query never sees a transient empty snapshot (test added).",
+      "unchanged": "GET /api/search/index/status, POST /api/search/index/reload and POST/GET /api/search/index/materialize keep their content (asserted: no snapshot_status key, materialize still runs the aggregates). request-documents compat queries keep their local in-memory summary (no database)."
+    },
+    "3_latency_covers_request": {
+      "status": "met",
+      "how": "routes take the clock before authentication; the payload (gateway, capabilities probe, index_adapter, snapshot) is finished before latency is computed; only retrieval_query_log write follows. test_logged_latency_covers_the_request_from_authentication_to_the_finished_body injects a clock: 2.0 s in authentication + 0.5 s backend search + 1.5 s capabilities probe, a 9 s log write is excluded, logged latency_ms == 4000 on both v1 and v2."
+    },
+    "4_statement_limits": {
+      "status": "met",
+      "how": "filters.QUERY_READ_STATEMENT_TIMEOUT_MS = 6000 applied with SET LOCAL inside the read transaction of PostgresRetrievalBackend.search and of the tenant-scoped evidence point read; the shared connection option keeps INDEX_WRITE_STATEMENT_TIMEOUT_MS = 10000 for writes. The relation (refill budget 5 s < query limit 6 s < case-file client 8 s default, client clamps 1..15 s) is stated next to the constants and pinned by test_statement_limit_ordering_is_stated_and_below_the_case_file_client_limit. Pipeline paging/counting reads do not get the query limit (test)."
+    },
+    "5_refill_budget_bounds_additional_rounds_only": {
+      "status": "met",
+      "how": "gateway: the per-hit deadline cut now applies only when round_idx > 0; SearchGateway takes an injectable clock. Tests with an injected clock: a first search taking 9.3 s with eight permitted hits serves eight and is not incomplete; a 6.3 s first search with two policy-refused hits among eight serves the six permitted ones (all eight validated) and reports refill_time_budget_exceeded; a refill round starts while budget remains; budget cuts only the additional round; round-limit and excluded-id-cap reporting unchanged."
+    },
+    "6_keyword_terms": {
+      "status": "met",
+      "how": "SearchQueryBody.keyword_terms -> SearchRequest.keyword_terms (<=16 terms, <=64 chars each, strings only; refused with HTTP 400 before any retrieval work; 16 and 64 accepted). PostgresRetrievalBackend.search builds '(plainto_tsquery(\\'simple\\', %(keyword_term_0)s) || ...)' from lexical_text(term) per term; terms are bound parameters only. Without keyword_terms the SQL is unchanged (test compares the SQL with the terms expression substituted back). The vector leg still embeds query. Without a PostgreSQL backend a request with keyword_terms is refused 501 keyword_terms_require_postgres_retrieval instead of silently ignoring it.",
+      "filters_applied": "carries keyword_terms only when present, so query_fingerprint changes only for such requests"
+    },
+    "7_real_postgres_pgvector": {
+      "status": "met",
+      "environment": "PostgreSQL 16.15 + pgvector 0.8.0 (built from the upstream v0.8.0 source with OPTFLAGS='' because the prebuilt wheel crashed with illegal instruction on this CPU), real jieba dict.txt.big from the search image, user-space server on loopback in the task scratchpad, stopped after the run; embedding engine is a fixed-vector stub as in the existing pgvector tests (no model on this host)",
+      "how": "TestKeywordTermsOnRealPostgres (skips without PANTHEON_RETRIEVAL_INTEGRATION_DSN): query '鴻海（2317）近期營收、股價動能與下跌風險' alone matches nothing on the keyword leg; with keyword_terms ['鴻海','2317'] mode keyword returns exactly row '[情報] 2317 鴻海 115年11月營收'; hybrid ranks it with lexical_rank 1 (None without terms) and semantic_rank set. Decoy rows that also contain 鴻海 2317 and fail one filter each are absent on both legs: licence not granted, entitlement not granted, test-origin connector, access scope not granted, inactive. Tsquery syntax inside a term ('& !( | :*', SQL text) is data and neither raises nor widens the match.",
+      "result": "9 passed"
+    },
+    "8_no_authorization_index_schema_embedding_scheduler_change": {
+      "status": "met",
+      "how": "SearchAccessContext.permits, the eligibility WHERE clause, retrieval_index.sql, embeddings, scheduler and index pipeline files are untouched (git diff touches only main, gateway, filters, pg_retrieval, pg_store, index_adapter and tests)."
+    },
+    "9_runtime_budget": {
+      "status": "stated",
+      "how": "no new writer, job, table, route or dependency. Per query the two aggregates over about 88,500 source_record and 98,800 knowledge_object rows are removed (measured 6962/5501 ms and 2487/2999 ms by the task brief). Added per query: one SET LOCAL statement per read transaction. Not removed and named: capabilities() still runs retrieval check_health (SELECT 1, extension lookup, LIMIT 0 on the retrieval database, not the evidence table) once per query."
+    },
+    "10_hosted_acceptance": {
+      "status": "not claimed",
+      "note": "requires a dev release that serves this change and the next natural case-file Search call; nothing was sent manually and no hosted system was touched"
+    },
+    "11_no_test_weakened": {
+      "status": "met",
+      "how": "git diff on services/search/tests shows additions only (0 deleted or changed lines in existing tests). No assertion was changed."
+    }
+  },
+  "verification": {
+    "suite_without_database": "services/search: 358 passed, 40 skipped",
+    "suite_with_real_postgres_pgvector": "services/search: 372 passed, 25 skipped, 1 failed",
+    "known_environment_failure": "test_e2e_eligibility_before_rank.py::test_pg_incremental_pipeline_refreshes_bundle_correction_and_probe_verdicts fails identically BEFORE this change (baseline on the same database): it needs the real multilingual-e5 model (embedding_model_unavailable), which this host does not have",
+    "downstream": "services/knowledge/test_case_file.py, services/research/test_research_demand_case_file_search.py, three source_ingestion search tests and the BFF rw02 search contract: 156 passed, 1 skipped",
+    "single_file_note": "test_http_service.py alone needs PANTHEON_SEARCH_BACKEND=jsonl (the full suite sets it at collection through test_retrieval_activation.py); this predates the change"
+  },
+  "corrections_to_the_brief": [
+    "The brief says the only readers of the query response index_adapter field are Search tests. Also read it: services/source_ingestion/tests/test_external_source_connectors.py, test_taiwan_official_connectors.py and test_provider_management_coverage.py assert index_adapter.adapter_state == 'durable'. adapter_state is kept as 'durable', so they pass unchanged. No production reader was found: the operator BFF builds meta.index_adapter from its own research read port (services/control-plane/bff/research/service.py search_research), not from the query response."
+  ],
+  "residuals_not_changed_here": [
+    "market rows (83% of the index) and repeated page snapshots (one forum page has 971 active rows): design steps 1c and 2",
+    "token grants, permissive auth mode, unused routes (/api/search/v2/alpha-query, request-documents-compat, qdrant_backend.py, the dead memory SearchServiceClient): design steps 3-5",
+    "case-file composer still sends internal ids and no keyword_terms: follow-up task (step 1b)",
+    "retrieval_query_log stores the query only, not keyword_terms (schema unchanged by this task)",
+    "a refill round that starts just before the 5 s budget can itself run up to the 6 s statement limit; the first search plus one refill can therefore still exceed the 8 s client limit, which is reported as results_incomplete when the budget is spent but is not preempted",
+    "a database statement cancelled at the 6 s limit surfaces as the existing unhandled-error path (HTTP 500), not as a named capability error"
+  ],
+  "not_changed": ["docs/problem register", "any timeout was raised", "any index was added"]
+}

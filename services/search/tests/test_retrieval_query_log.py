@@ -65,6 +65,82 @@ def test_query_fails_closed_when_log_unavailable(client_factory):
     assert "retrieval_query_log_unavailable" in response.text
 
 
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 500.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_logged_latency_covers_the_request_from_authentication_to_the_finished_body(tmp_path, monkeypatch):
+    """The 2026-12-07 case file timed out at 8 s while the log said 859 ms: time outside the gateway was not counted.
+
+    An injected clock advances 2.0 s in authentication, 0.5 s in the backend search and 1.5 s in the
+    capabilities probe that fills the response body; the log write itself (9 s here) is not counted.
+    """
+    from services.search import main as search_main
+
+    monkeypatch.setenv("SEARCH_INDEX_STORE_BACKEND", "jsonl")
+    monkeypatch.setenv("SEARCH_EVIDENCE_BACKEND", "jsonl")
+    clock = _Clock()
+    backend = Mock()
+    backend.search.side_effect = lambda **kwargs: (setattr(clock, "now", clock.now + 0.5), [])[1]
+    backend.check_health.side_effect = lambda: (
+        setattr(clock, "now", clock.now + 1.5), {"status": "ok", "backend": "postgres_pgvector"})[1]
+    backend.record_query.side_effect = lambda **kwargs: setattr(clock, "now", clock.now + 9.0)
+
+    original_auth = search_main._authenticate_search_request
+
+    def slow_auth(authorization, **kwargs):
+        clock.now += 2.0
+        return original_auth(authorization, **kwargs)
+
+    monkeypatch.setattr(search_main, "_authenticate_search_request", slow_auth)
+    app = search_main.create_app(
+        index_store_path=tmp_path / "i.jsonl", evidence_store_path=tmp_path / "e.jsonl",
+        materialize_store_path=tmp_path / "m.jsonl", pipeline_store_path=tmp_path / "p.jsonl",
+        durable_index_only=True, retrieval_backend=backend, clock=clock)
+    with TestClient(app) as client:
+        backend.check_health.reset_mock()  # app start-up probes are not the query
+        clock.now = 500.0
+        for path in ("/api/search/query", "/api/search/v2/query"):
+            backend.record_query.reset_mock()
+            clock.now = 500.0
+            assert client.post(path, json=BODY).status_code == 200
+            logged = backend.record_query.call_args.kwargs["latency_ms"]
+            assert logged == pytest.approx((2.0 + 0.5 + 1.5) * 1000.0), (path, logged)
+
+
+def test_keyword_terms_are_bounded_with_400_and_forwarded_when_valid(client_factory):
+    backend = _backend()
+    with client_factory(backend) as client:
+        ok = client.post("/api/search/v2/query", json={**BODY, "keyword_terms": ["鴻海", "2317"]})
+        assert ok.status_code == 200, ok.text
+        assert backend.search.call_args.kwargs["keyword_terms"] == ["鴻海", "2317"]
+        assert backend.search.call_args.kwargs["query"] == BODY["query"]
+        assert ok.json()["filters_applied"]["keyword_terms"] == ["鴻海", "2317"]
+
+        backend.search.reset_mock()
+        absent = client.post("/api/search/v2/query", json=BODY)
+        assert absent.status_code == 200 and "keyword_terms" not in backend.search.call_args.kwargs
+        assert "keyword_terms" not in absent.json()["filters_applied"]
+
+        sixteen = client.post("/api/search/v2/query", json={**BODY, "keyword_terms": [f"t{i}" for i in range(16)]})
+        assert sixteen.status_code == 200
+        sixty_four = client.post("/api/search/v2/query", json={**BODY, "keyword_terms": ["字" * 64]})
+        assert sixty_four.status_code == 200
+
+        backend.search.reset_mock()
+        too_many = client.post("/api/search/v2/query", json={**BODY, "keyword_terms": [f"t{i}" for i in range(17)]})
+        too_long = client.post("/api/search/v2/query", json={**BODY, "keyword_terms": ["字" * 65]})
+        not_text = client.post("/api/search/v2/query", json={**BODY, "keyword_terms": ["ok", 2317]})
+        for refused in (too_many, too_long, not_text):
+            assert refused.status_code == 400, refused.text
+        assert "at most 16" in too_many.json()["detail"] and "64 characters" in too_long.json()["detail"]
+        backend.search.assert_not_called()  # refused before any retrieval work
+
+
 def test_pg_query_log_private_scope_and_eval_unavailable():
     """Real PostgreSQL: persona-private rows never reach another persona; eval is unavailable <150."""
     import os

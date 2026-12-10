@@ -8,7 +8,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from services.knowledge.evidence.repository import InMemoryEvidenceRepository
 
@@ -145,6 +145,11 @@ class SearchGateway:
 
     _MAX_BACKEND_REFILL_ROUNDS = 8
     _MAX_BACKEND_EXCLUDED_IDS = 512
+    # Bounds ADDITIONAL backend rounds (and the validation inside them) only. Every hit of the first
+    # round is always validated, however long the first backend search took: dropping hits there
+    # served 1-2 rows of top_k 8 for rows that the access check had accepted (2026-12-10).
+    # Ordering against the database limit and the case-file client limit: see
+    # filters.QUERY_READ_STATEMENT_TIMEOUT_MS.
     _BACKEND_REFILL_TIME_BUDGET_SECONDS = 5.0
 
     def __init__(
@@ -158,7 +163,9 @@ class SearchGateway:
         index_store: JsonlSearchIndexStore | None = None,
         index_adapter: KeywordIndexAdapter | None = None,
         retrieval_backend: Any | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
+        self._clock = clock or time.monotonic
         self.repository = repository
         self.retriever = retriever or KeywordRetriever()
         self.full_text_retriever = full_text_retriever or FullTextRetriever()
@@ -320,6 +327,8 @@ class SearchGateway:
                 filters_applied["asset_class"] = list(filters.asset_class)
             if filters.strategy_id:
                 filters_applied["strategy_id"] = filters.strategy_id
+            if request.keyword_terms:
+                filters_applied["keyword_terms"] = list(request.keyword_terms)
 
             query_fp = hashlib.sha256(f"{request.query}:{mode}:{sorted(filters_applied.items())}".encode("utf-8")).hexdigest()[:16]
 
@@ -327,7 +336,7 @@ class SearchGateway:
             rejected_ids: set[str] = set()
             backend_rejected_by_reason: dict[str, int] = {}
             validated_cache: dict[str, tuple[bool, str | None, tuple[Any, Any, Any] | None]] = {}
-            refill_deadline = time.monotonic() + self._BACKEND_REFILL_TIME_BUDGET_SECONDS
+            refill_deadline = self._clock() + self._BACKEND_REFILL_TIME_BUDGET_SECONDS
 
             def _validate_hit(hit_id: str) -> tuple[bool, str | None, tuple[Any, Any, Any] | None]:
                 cached = validated_cache.get(hit_id)
@@ -377,6 +386,8 @@ class SearchGateway:
                 }
                 if supports_exclude_ids and rejected_ids:
                     search_kwargs["exclude_ids"] = sorted(rejected_ids)
+                if request.keyword_terms:
+                    search_kwargs["keyword_terms"] = list(request.keyword_terms)
 
                 hits = self.retrieval_backend.search(**search_kwargs)
                 if hits:
@@ -386,7 +397,8 @@ class SearchGateway:
                 round_new_rejections = 0
                 round_hit_deadline = False
                 for hit_idx, hit in enumerate(hits):
-                    if hit_idx > 0 and time.monotonic() >= refill_deadline:
+                    # The refill budget never cuts the first round: all of its hits are validated.
+                    if round_idx > 0 and hit_idx > 0 and self._clock() >= refill_deadline:
                         round_hit_deadline = True
                         break
                     allowed, reason, records = _validate_hit(hit.id)
@@ -422,14 +434,14 @@ class SearchGateway:
                         and accepted_pairs
                         and round_idx < self._MAX_BACKEND_REFILL_ROUNDS
                         and len(rejected_ids) < self._MAX_BACKEND_EXCLUDED_IDS
-                        and time.monotonic() < refill_deadline
+                        and self._clock() < refill_deadline
                     ):
                         fetch_k = request.top_k
                         continue
                     break
                 if not accepted_pairs and exhausted:
                     break
-                if time.monotonic() >= refill_deadline:
+                if self._clock() >= refill_deadline:
                     if not exhausted and len(accepted_pairs) < request.top_k:
                         results_incomplete = True
                         incomplete_reason = "refill_time_budget_exceeded"
@@ -500,6 +512,10 @@ class SearchGateway:
             if self.index_store is not None:
                 self.index_store.append_snapshot(SearchIndexSnapshot.from_response(response))
             return response
+
+        if request.keyword_terms:
+            # No silent downgrade: only the PostgreSQL keyword leg implements any-term matching.
+            raise SearchCapabilityUnavailableError("keyword_terms_require_postgres_retrieval")
 
         filtered = []
         rejected = 0

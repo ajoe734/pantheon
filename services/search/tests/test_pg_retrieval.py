@@ -587,5 +587,210 @@ class TestSemanticCandidateHnswQueryShape(unittest.TestCase):
                 self.assertIn(predicate, cte, f"{mode}/{cte_name} missing {predicate}")
 
 
+SENTENCE = "鴻海（2317）近期營收、股價動能與下跌風險"
+
+
+class TestKeywordTermsAndQueryStatementLimit(unittest.TestCase):
+    """Database-free contract: any-term keyword SQL, bound parameters, query-only statement limit."""
+
+    def _run(self, mode: str, **kwargs):
+        engine = MagicMock(dimension=1024)
+        engine.is_ready.return_value = True
+        engine.embed_query.return_value = [0.0] * 1024
+        backend = PostgresRetrievalBackend(dsn="postgresql://unused", embedding_engine=engine)
+        executed: list[tuple[str, object]] = []
+        cur = MagicMock()
+        cur.execute.side_effect = lambda sql, params=None: executed.append((str(sql), params))
+        cur.fetchall.return_value = []
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.cursor.return_value.__enter__.return_value = cur
+        context = SearchAccessContext(
+            tenant_id="tenant-dev", environment="paper", access_scopes=["research"],
+            license_scopes=["internal", "open", "collector_public_web"],
+        )
+        with patch.object(backend, "_get_connection", return_value=conn), patch(
+            "services.search.pg_retrieval._format_lexical_query",
+            side_effect=lambda text: " ".join(str(text).replace("（", " ").replace("）", " ").replace("、", " ").split()),
+        ), patch("services.search.pg_retrieval.lexical_text", side_effect=lambda text: str(text)):
+            backend.search(query=SENTENCE, mode=mode, access_context=context, limit=8, **kwargs)
+        return executed
+
+    def test_statement_limit_is_local_to_the_query_transaction_and_precedes_the_search_sql(self):
+        from services.search.filters import INDEX_WRITE_STATEMENT_TIMEOUT_MS, QUERY_READ_STATEMENT_TIMEOUT_MS
+
+        for mode in ("keyword", "full_text", "semantic", "hybrid"):
+            executed = self._run(mode)
+            statements = [" ".join(sql.split()) for sql, _ in executed]
+            self.assertIn(f"SET LOCAL statement_timeout = {QUERY_READ_STATEMENT_TIMEOUT_MS}", statements)
+            self.assertLess(
+                statements.index(f"SET LOCAL statement_timeout = {QUERY_READ_STATEMENT_TIMEOUT_MS}"),
+                len(statements) - 1,
+            )
+        self.assertLess(QUERY_READ_STATEMENT_TIMEOUT_MS, 8000)
+        # index writes and every other statement keep the connection-level limit they had
+        import inspect
+        import services.search.pg_retrieval as module
+        source = inspect.getsource(module.PostgresRetrievalBackend._get_connection)
+        self.assertIn("statement_timeout={INDEX_WRITE_STATEMENT_TIMEOUT_MS}", source)
+        self.assertEqual(INDEX_WRITE_STATEMENT_TIMEOUT_MS, 10000)
+
+    def test_without_keyword_terms_the_keyword_leg_sql_is_unchanged(self):
+        for mode in ("keyword", "hybrid"):
+            sql, params = self._run(mode)[-1]
+            self.assertEqual(sql.count("plainto_tsquery('simple', %(lexical_query)s)"), 2)
+            self.assertNotIn("keyword_term_", sql)
+            self.assertNotIn("||", sql.replace("OR EXISTS", ""))
+            self.assertFalse([k for k in params if k.startswith("keyword_term_")])
+        sql, _ = self._run("keyword", keyword_terms=None)[-1]
+        self.assertNotIn("keyword_term_", sql)
+        sql, _ = self._run("keyword", keyword_terms=[])[-1]
+        self.assertNotIn("keyword_term_", sql)
+
+    def test_keyword_terms_become_one_bound_plainto_tsquery_each_joined_by_or(self):
+        hostile = "鴻海 & !(x) | y:*"
+        for mode in ("keyword", "full_text", "hybrid"):
+            sql, params = self._run(mode, keyword_terms=["鴻海", "2317", hostile])[-1]
+            expected = (
+                "(plainto_tsquery('simple', %(keyword_term_0)s) || plainto_tsquery('simple', %(keyword_term_1)s)"
+                " || plainto_tsquery('simple', %(keyword_term_2)s))"
+            )
+            self.assertIn(f"tsv @@ {expected}", sql)
+            self.assertIn(f"ts_rank_cd(tsv, {expected})", sql)
+            self.assertNotIn("%(lexical_query)s", sql)
+            self.assertEqual(params["keyword_term_0"], "鴻海")
+            self.assertEqual(params["keyword_term_1"], "2317")
+            # caller text only ever travels as a bound parameter, never inside the SQL text
+            self.assertEqual(params["keyword_term_2"], hostile)
+            self.assertNotIn("鴻海", sql)
+            self.assertNotIn("!(x)", sql)
+            # the vector leg keeps using the query
+            if mode == "hybrid":
+                self.assertEqual(params["query"], SENTENCE)
+
+    def test_filters_are_identical_with_and_without_keyword_terms(self):
+        base_sql, _ = self._run("hybrid")[-1]
+        term_sql, _ = self._run("hybrid", keyword_terms=["鴻海", "2317"])[-1]
+        normalise = lambda sql: " ".join(sql.replace("plainto_tsquery('simple', %(lexical_query)s)", "TSQ").split())
+        # both legs keep the byte-identical eligibility WHERE clause; only the tsquery expression differs
+        self.assertEqual(
+            base_sql.count("is_active = TRUE"), term_sql.count("is_active = TRUE"),
+        )
+        stripped = " ".join(
+            term_sql.replace(
+                "(plainto_tsquery('simple', %(keyword_term_0)s) || plainto_tsquery('simple', %(keyword_term_1)s))", "TSQ"
+            ).split()
+        )
+        self.assertEqual(normalise(base_sql), stripped)
+
+
+_RESEARCH_ROWS = (
+    # (suffix, title, license, access, entitlement tags, metadata extra, active)
+    ("target", "[情報] 2317 鴻海 115年11月營收", "collector_public_web", ["research"], ["social-research"], {}, True),
+    ("no-license", "[情報] 2317 鴻海 授權未開放的營收", "vendor", ["research"], ["social-research"], {}, True),
+    ("no-entitlement", "[情報] 2317 鴻海 需另外授權的營收", "collector_public_web", ["research"], ["private-research"], {}, True),
+    ("test-origin", "[情報] 2317 鴻海 測試來源營收", "collector_public_web", ["research"], ["social-research"],
+     {"connector_id": "conn-l12-e2e-probe"}, True),
+    ("no-access", "[情報] 2317 鴻海 風控限定營收", "collector_public_web", ["risk-committee"], ["social-research"], {}, True),
+    ("inactive", "[情報] 2317 鴻海 已下架營收", "collector_public_web", ["research"], ["social-research"], {}, False),
+    ("other-stock", "[情報] 2330 台積電 法說會", "collector_public_web", ["research"], ["social-research"], {}, True),
+)
+
+
+class TestKeywordTermsOnRealPostgres(unittest.TestCase):
+    """Real PostgreSQL + pgvector: the 2026-12-10 case-file sentence finds the 2317 revenue row through the keyword leg."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dsn = os.getenv("PANTHEON_RETRIEVAL_INTEGRATION_DSN")
+        cls.reason = None if cls.dsn else "Set PANTHEON_RETRIEVAL_INTEGRATION_DSN for isolated pgvector integration"
+        if cls.dsn:
+            from services.search.zh_segmentation import _tokenizer
+            try:
+                _tokenizer.cache_clear()
+                engine = MagicMock(dimension=1024)
+                engine.is_ready.return_value = True
+                cls.vector = [1.0] + [0.0] * 1023
+                engine.embed_query.return_value = cls.vector
+                cls.backend = PostgresRetrievalBackend(cls.dsn, embedding_engine=engine)
+                cls.backend.setup_schema()
+                from services.search.zh_segmentation import lexical_text
+                lexical_text("鴻海")
+            except Exception as exc:  # no database or no segmentation dictionary in this environment
+                cls.reason = f"integration environment unavailable: {exc}"
+
+    def setUp(self):
+        if self.reason:
+            self.skipTest(self.reason)
+        self.tenant = f"kw-terms-{uuid.uuid4().hex[:10]}"
+        records = [
+            RetrievalIndexRecord(
+                id=f"row-{suffix}", record_kind="knowledge_object", tenant_id=self.tenant, title=title,
+                search_text=f"{title}。公開網路蒐集的摘要。", environment_scope=["paper"], access_scope=access,
+                license_scope=license_scope, source_type="social", sensitivity="internal",
+                content_ref=f"https://example.test/{suffix}", embedding=self.vector,
+                metadata={"entitlement_tags": tags, **extra},
+            )
+            for suffix, title, license_scope, access, tags, extra, _ in _RESEARCH_ROWS
+        ]
+        self.assertEqual(self.backend.upsert_documents(records), len(records))
+        for suffix, *_rest, active in _RESEARCH_ROWS:
+            if not active:
+                self.backend.delete_document(f"row-{suffix}", tenant_id=self.tenant)
+        self.context = SearchAccessContext(
+            tenant_id=self.tenant, persona_id="p1", workspace_id=self.tenant, environment="paper",
+            access_scopes=["research"], license_scopes=["internal", "open", "collector_public_web"],
+            entitlements=["social-research"],
+        )
+        self.filters = SearchFilters(source_types=("social",))
+
+    def tearDown(self):
+        if not self.reason:
+            for suffix, *_ in _RESEARCH_ROWS:
+                self.backend.delete_document(f"row-{suffix}", tenant_id=self.tenant, hard=True)
+
+    def _search(self, mode, **kwargs):
+        return self.backend.search(
+            query=SENTENCE, mode=mode, context=self.context, filters=self.filters, top_k=20, **kwargs)
+
+    def test_sentence_alone_matches_nothing_on_the_keyword_leg(self):
+        self.assertEqual(self._search("keyword"), [])
+
+    def test_keyword_terms_find_the_revenue_row_and_every_filter_still_applies(self):
+        hits = self._search("keyword", keyword_terms=["鴻海", "2317"])
+        self.assertEqual([h.id for h in hits], ["row-target"])
+        self.assertEqual(hits[0].title, "[情報] 2317 鴻海 115年11月營收")
+        self.assertEqual(hits[0].ranker_version, "postgres-fts-v1")
+        self.assertIsNotNone(hits[0].component_scores["rank"])
+        self.assertIn("鴻海", hits[0].matched_terms)
+
+    def test_any_one_term_is_enough_but_unrelated_terms_do_not_match(self):
+        self.assertEqual([h.id for h in self._search("keyword", keyword_terms=["2317"])], ["row-target"])
+        self.assertEqual([h.id for h in self._search("keyword", keyword_terms=["鴻海"])], ["row-target"])
+        self.assertEqual([h.id for h in self._search("keyword", keyword_terms=["不存在的詞"])], [])
+        self.assertEqual(
+            sorted(h.id for h in self._search("keyword", keyword_terms=["2317", "2330"])),
+            ["row-other-stock", "row-target"],
+        )
+
+    def test_hybrid_ranks_the_row_through_the_keyword_leg_while_the_vector_leg_still_uses_query(self):
+        without = {h.id: h for h in self._search("hybrid")}
+        self.assertIn("row-target", without)  # reached by the vector leg alone
+        self.assertIsNone(without["row-target"].component_scores["lexical_rank"])
+        with_terms = {h.id: h for h in self._search("hybrid", keyword_terms=["鴻海", "2317"])}
+        self.assertEqual(with_terms["row-target"].component_scores["lexical_rank"], 1)
+        self.assertIsNotNone(with_terms["row-target"].component_scores["semantic_rank"])
+        for refused in ("row-no-license", "row-no-entitlement", "row-test-origin", "row-no-access", "row-inactive"):
+            self.assertNotIn(refused, with_terms, refused)
+            self.assertNotIn(refused, without, refused)
+        self.assertGreater(
+            with_terms["row-target"].component_scores["rrf_score"], without["row-target"].component_scores["rrf_score"])
+
+    def test_tsquery_syntax_in_a_term_is_data_not_syntax(self):
+        for hostile in ("鴻海 & !(x) | y:*", "' ; DROP TABLE search_retrieval_index; --", "!!", "(((", "a:*b"):
+            self._search("keyword", keyword_terms=[hostile])  # must neither raise nor widen the match
+            self.assertEqual([h.id for h in self._search("keyword", keyword_terms=[hostile]) if h.id != "row-target"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from fastapi import Body, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field, model_validator
@@ -36,7 +36,7 @@ from .filters import (
 )
 from .gateway import SearchGateway
 from .hybrid_retriever import HybridRetriever
-from .index_adapter import KeywordIndexAdapter
+from .index_adapter import KeywordIndexAdapter, recorded_index_adapter_view
 from .index_pipeline import IncrementalIndexPipeline, JsonlIndexPipelineStore
 from .index_store import JsonlSearchIndexStore
 from .pg_store import build_search_evidence_repository, build_search_index_store
@@ -80,10 +80,12 @@ class JsonlMaterializedIndexStore:
         self.reload()
 
     def reload(self) -> None:
-        self._last = None
-        if not self.path.exists():
-            return
+        # Built aside and swapped in with one assignment: a query reading get_last() concurrently
+        # never sees a transient "nothing recorded".
         last_entry: dict[str, Any] | None = None
+        if not self.path.exists():
+            self._last = None
+            return
         for line in self.path.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if stripped:
@@ -482,6 +484,9 @@ class SearchQueryBody(KnowledgeSearchBody):
     access_context: AccessContextBody = Field(default_factory=AccessContextBody)
     caller_decision_type: str | None = None
     source_event_id: str | None = None
+    # Optional keyword leg terms: any one term matches. The count/length bounds are enforced by
+    # SearchRequest and answered with HTTP 400 (not a schema 422).
+    keyword_terms: list[Any] | None = None
 
 
 class StructuredAlphaQueryBody(KnowledgeSearchBody):
@@ -708,8 +713,11 @@ def create_app(
     alpha_engine: StructuredAlphaEngine | None = None,
     retrieval_backend: Any | None = None,
     evidence_repository: InMemoryEvidenceRepository | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Pantheon Search Service", version="0.2.0")
+    # Source of the logged query latency (seconds). Injectable so a test can prove which work it covers.
+    _clock = clock or time.perf_counter
     store = build_search_index_store(index_store_path or INDEX_STORE_PATH)
     durable_repository = (
         evidence_repository
@@ -1081,7 +1089,12 @@ def create_app(
         *,
         allow_request_documents_compat: bool = False,
         auth_ctx: AuthContext | None = None,
+        started: float | None = None,
     ) -> dict[str, Any]:
+        # ``started`` is taken by the route before authentication so the logged latency covers the
+        # request from authentication to the finished response body (everything but the log write).
+        if started is None:
+            started = _clock()
         try:
             if activation_error:
                 raise SearchCapabilityUnavailableError(activation_error)
@@ -1097,17 +1110,18 @@ def create_app(
                         "allow_request_documents_compat=true or /api/search/query/request-documents-compat"
                     )
                 repository = _repository_from_documents(body.documents)
-                adapter_state = "request_documents_compat"
+                # The request's own in-memory documents: a bounded, local summary (no database).
+                index_adapter: KeywordIndexAdapter | None = KeywordIndexAdapter(
+                    repository,
+                    source_watermarks=_source_watermarks(repository),
+                    adapter_state="request_documents_compat",
+                )
             else:
                 _refresh_evidence()
                 repository = durable_repository
-                adapter_state = "durable"
-
-            index_adapter = KeywordIndexAdapter(
-                repository,
-                source_watermarks=_source_watermarks(repository),
-                adapter_state=adapter_state,
-            )
+                # No whole-table summary on the query path: the diagnostic field is read from the
+                # last recorded materialize snapshot below.
+                index_adapter = None
             context = _resolve_search_access_context(body, auth_ctx)
 
             request = SearchRequest(
@@ -1129,22 +1143,28 @@ def create_app(
                 require_citations=body.require_citations,
                 trace_id=body.trace_id,
                 filters_applied=body.filters_applied,
+                keyword_terms=body.keyword_terms or (),
             )
 
             gateway = _build_gateway(repository, adapter=index_adapter, query_body=body)
-            started = time.perf_counter()
             response = gateway.search(request, context)
-            if isinstance(gateway.retrieval_backend, _CapturingBackend):
-                _record_served_query(retrieval_backend, gateway.retrieval_backend, response, context, body,
-                                     (time.perf_counter() - started) * 1000.0)
             snapshot = store.get_snapshot(response.request_id)
-            return {
+            payload = {
                 **response.to_dict(),
                 "retrieval_backend": "postgres_pgvector" if retrieval_backend is not None else "jsonl",
                 "capabilities": capabilities(),
-                "index_adapter": index_adapter.snapshot().to_dict(),
+                "index_adapter": (
+                    index_adapter.snapshot().to_dict()
+                    if index_adapter is not None
+                    else recorded_index_adapter_view(materialize_store.get_last(), adapter_state="durable")
+                ),
                 "index_snapshot": snapshot.to_dict() if snapshot else None,
             }
+            if isinstance(gateway.retrieval_backend, _CapturingBackend):
+                # The body is finished: the log write is the only work left out of the latency.
+                _record_served_query(retrieval_backend, gateway.retrieval_backend, response, context, body,
+                                     (_clock() - started) * 1000.0)
+            return payload
         except SearchCapabilityUnavailableError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except (EvidenceValidationError, SearchPolicyError, ValueError) as exc:
@@ -1155,16 +1175,18 @@ def create_app(
         body: SearchQueryBody,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        started = _clock()
         auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
-        return _query_search(body, auth_ctx=auth_ctx)
+        return _query_search(body, auth_ctx=auth_ctx, started=started)
 
     @app.post("/api/search/v2/query")
     def query_search_v2(
         body: SearchQueryBody,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        started = _clock()
         auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
-        return _query_search(body, auth_ctx=auth_ctx)
+        return _query_search(body, auth_ctx=auth_ctx, started=started)
 
     @app.post("/api/search/v2/citations/resolve")
     def resolve_citation(
@@ -1257,10 +1279,11 @@ def create_app(
         response: Response,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        started = _clock()
         auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
         response.headers["Deprecation"] = "true"
         response.headers["X-Search-Path"] = "request_documents_compat"
-        return _query_search(body, allow_request_documents_compat=True, auth_ctx=auth_ctx)
+        return _query_search(body, allow_request_documents_compat=True, auth_ctx=auth_ctx, started=started)
 
     @app.get("/api/search/snapshots/{request_id}")
     def get_snapshot(request_id: str) -> dict[str, Any]:
