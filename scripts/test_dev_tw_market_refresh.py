@@ -3269,7 +3269,7 @@ def test_finmind_prepare_and_missing_secret_paths_exist():
     assert "FinMindTaiwanBrokerDailyReportAdapter(connector_id=connector_id)" in script
     assert '=~ ^(tw-taifex-futures-options-chip|tw-finmind-broker-daily-report)$ ]]; then\n    extra_bounded_env_args' in script
     guard = script.index(
-        '=~ ^(tw-finmind-broker-daily-report|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation)$ && -z "${FINMIND_API_TOKEN:-}"'
+        '=~ ^(tw-finmind-broker-daily-report|tw-finmind-kbar-1m|tw-finmind-monthly-revenue|tw-finmind-quarterly-statements|tw-finmind-valuation)$ && -z "${FINMIND_API_TOKEN:-}"'
     )
     resolve = script.index("  resolve_bounded_source_refresh_active_symbols\n  local broker_whole_market=false")
     assert guard < resolve
@@ -5323,6 +5323,238 @@ def test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_cale
         for sym in active_paper:
             dates = [r.metadata["normalized_row"]["date"] for r in bound if r.metadata["symbol_canonical"] == sym]
             assert len(dates) == 32 and dates[-1] == session
+
+
+# --- TW-REFRESH-FINMIND-KBAR-1M-ENABLE-20261209 -------------------------------------------------
+def _kbar_deploy_script() -> str:
+    return (ROOT / "scripts/deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+
+
+def test_kbar_1m_profile_maps_dataset_and_exact_finmind_host():
+    script = _kbar_deploy_script()
+    assert 'elif sys.argv[2] == "tw-finmind-kbar-1m":\n    required = {"api.finmindtrade.com"}' in script
+    assert 'dataset != "tw_price_1m"' in script
+    assert 'default_allowed_hosts="api.finmindtrade.com"\n    default_bounded_dataset="tw_price_1m"' in script
+    # the dataset/connector pair is the registered owner definition, not a new one
+    from services.source_ingestion.active_universe import INTRADAY_MINUTE_CONNECTOR_ID, INTRADAY_MINUTE_DATASET
+    assert (INTRADAY_MINUTE_CONNECTOR_ID, INTRADAY_MINUTE_DATASET) == ("tw-finmind-kbar-1m", "tw_price_1m")
+
+
+def test_kbar_1m_is_non_blocking_in_every_failure_exit_and_reuses_owner_path():
+    script = _kbar_deploy_script()
+    nb = "tw-taifex-futures-options-chip|tw-finmind-broker-daily-report|tw-finmind-kbar-1m)$"
+    assert script.count(nb) >= 6
+    # missing token: skipped, stack untouched
+    assert "tw-finmind-kbar-1m|tw-finmind-monthly-revenue" in script and "tw-finmind-valuation)$ && -z" in script
+    body = script[script.index("run_finmind_kbar_1m_session() {"):script.index("# Records the call id of this invocation")]
+    body += (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
+    for needle in (
+        "FinMindTaiwanKBarAdapter()",
+        "/api/source-ingest/connectors",
+        "/api/source-ingest/active-universe/schedule",
+        "/api/source-ingest/run-scheduled",
+        '"exclusive_connector_ids": [cid]',
+        "INTRADAY_MINUTE_MAX_SYMBOLS_PER_SESSION",
+        "provider_402_quota_stop",
+    ):
+        assert needle in body, needle
+    # no new schedules, daemons, tables or writers
+    for forbidden in ("crontab", "systemctl", "CREATE TABLE", "nohup", "tw_price_daily"):
+        assert forbidden not in body
+    assert "write_bounded_refresh_outcome" not in body  # receipt only; outcome written by the entrypoint
+
+
+def test_kbar_1m_runs_inside_bounded_runtime_before_generic_prepare_and_never_reaches_daily_readback():
+    script = _kbar_deploy_script()
+    entry = script[script.index("execute_bounded_source_refresh_entrypoint() {"):]
+    runtime = entry.index('manage_source_ingest_refresh_runtime "${steady_env}" "bounded"')
+    hook = entry.index('if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" == "tw-finmind-kbar-1m" ]]; then')
+    prepare = entry.index("  recover_bounded_source_refresh_dlq")
+    assert runtime < hook < prepare
+    assert "restore_bounded_source_refresh 0" in entry[hook:prepare]
+    assert "check_finmind_kbar_1m_preflight" in entry[:runtime]
+
+
+@pytest.mark.parametrize(
+    ("now", "status", "reason"),
+    [
+        ("2026-12-09T07:49:00Z", "skipped", "not_yet_published_before_1550_taipei"),  # 15:49 Taipei (Wed)
+        ("2026-12-09T07:50:00Z", "proceed", None),  # 15:50 Taipei
+        ("2026-12-09T12:30:00Z", "proceed", None),  # 20:30 Taipei
+        ("2026-12-12T08:00:00Z", "skipped", "weekend"),  # Saturday
+        ("2026-12-09T11:05:00Z", "skipped", "broker_window_imminent"),  # 25 min before 11:30Z
+        ("2026-12-09T11:04:00Z", "proceed", None),
+        ("2026-12-09T13:10:00Z", "skipped", "broker_window_imminent"),
+        ("2026-12-09T11:30:00Z", "proceed", None),  # window itself is dispatched separately
+        ("2028-01-05T08:00:00Z", "skipped", "calendar_unavailable"),  # no governed calendar evidence
+    ],
+)
+def test_kbar_1m_post_close_gate_is_1550_taipei(now, status, reason):
+    import json as _json
+    import subprocess as _sp
+    import sys as _sys
+
+    script = _kbar_deploy_script()
+    code = (ROOT / "scripts/finmind_kbar_1m_preflight.py").read_text(encoding="utf-8")
+    proc = _sp.run(
+        [_sys.executable, "-c", code], capture_output=True, text=True, cwd=str(ROOT),
+        env={**os.environ, "PYTHONPATH": str(ROOT), "PANTHEON_REFRESH_PREFLIGHT_NOW": now},
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = _json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["status"] == status and out["connector_id"] == "tw-finmind-kbar-1m" and out["dataset"] == "tw_price_1m"
+    if reason:
+        assert out["reason"] == reason
+
+
+def _run_kbar_py_against_runtime(code, client, token, symbols="2330,2317", run_scheduled=None, session_date="2026-12-09"):
+    """Executes KBAR_RUN_PY verbatim; HTTP is routed into the real SourceIngestionRuntime app.
+
+    Only /run-scheduled is stubbed (it would call the live FinMind provider); every connector,
+    lifecycle, schedule and active-universe call hits the real runtime and its real auth fences.
+    """
+    import contextlib as _cl
+    import io as _io
+    import json as _json
+    import urllib.error as _ue
+    from unittest import mock as _mock
+
+    class _Resp:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self._raw
+
+    def fake_urlopen(req, timeout=None):
+        path = req.full_url.split("://", 1)[1].split("/", 1)[1]
+        path = "/" + path
+        if path == "/api/source-ingest/run-scheduled" and run_scheduled is not None:
+            return _Resp(_json.dumps(run_scheduled).encode())
+        resp = client.request(req.get_method(), path, content=req.data, headers=dict(req.header_items()))
+        if resp.status_code >= 400:
+            raise _ue.HTTPError(req.full_url, resp.status_code, "err", {}, _io.BytesIO(resp.content))
+        return _Resp(resp.content)
+
+    env = {"SOURCE_INGEST_API_URL": "http://runtime.test", "SOURCE_INGEST_CONTROLLER_TOKEN": token,
+           "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": symbols, "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "5",
+           "KBAR_SESSION_DATE": session_date}
+    out = _io.StringIO()
+    with _mock.patch.dict(os.environ, env), _mock.patch("urllib.request.urlopen", fake_urlopen), _cl.redirect_stdout(out):
+        with pytest.raises(SystemExit) as ei:
+            exec(compile(code, "KBAR_RUN_PY", "exec"), {"__name__": "__kbar__"})
+        assert ei.value.code == 0
+    return _json.loads(out.getvalue().strip().splitlines()[-1])
+
+
+def test_kbar_1m_run_py_real_runtime_day1_steady_reconcile_day2(tmp_path, monkeypatch):
+    import importlib
+    import sys as _sys
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", "source-test-secret")
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    monkeypatch.delitem(_sys.modules, "services.source_ingestion.main", raising=False)
+    module = importlib.reload(importlib.import_module("services.source_ingestion.main"))
+    client = TestClient(module.app)
+    runtime = module.runtime
+    token = runtime.controller_token
+    auth = {"Authorization": f"Bearer {token}"}
+    script = _kbar_deploy_script()
+    code = (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
+    cid = "tw-finmind-kbar-1m"
+    ran_ok = {"ran": [{"connector_id": cid, "status": "completed"}], "failed": []}
+
+    day1 = _run_kbar_py_against_runtime(code, client, token, run_scheduled=ran_ok)
+    assert day1["status"] == "completed", day1
+    got = client.get(f"/api/source-ingest/connectors/{cid}").json()["connector"]
+    assert got["status"] == "enabled"
+    # the bounded run must not leave the 86400s connector schedule enabled on exit
+    assert client.get(f"/api/source-ingest/connectors/{cid}/schedule").json()["schedule"]["enabled"] is False
+
+    # steady authoritative reconcile retires the controller-owned connector (not in desired state)
+    runtime._retire_removed_requirement_bindings(current_bindings={})
+    got = client.get(f"/api/source-ingest/connectors/{cid}").json()["connector"]
+    assert got["status"] == "disabled"
+    assert got["metadata"]["persona_source_reconciliation"]["retired_by_authoritative_snapshot"] is True
+    sched = client.get(f"/api/source-ingest/connectors/{cid}/schedule")
+    assert sched.status_code == 404 or sched.json()["schedule"]["enabled"] is False
+
+    day2 = _run_kbar_py_against_runtime(code, client, token, run_scheduled=ran_ok)
+    assert day2["status"] == "completed", day2
+    assert client.get(f"/api/source-ingest/connectors/{cid}").json()["connector"]["status"] == "enabled"
+
+    # run-scheduled ran nothing (e.g. cooling) must not look refreshed
+    day3 = _run_kbar_py_against_runtime(code, client, token, run_scheduled={"ran": [], "failed": []})
+    assert day3["status"] == "skipped" and day3["reason"] != "refreshed"
+
+    # explicit operator stop is respected
+    client.put(f"/api/source-ingest/connectors/{cid}/lifecycle", headers=auth,
+               json={"status": "disabled", "reason": "operator", "actor_id": "op"})
+    runtime._retire_removed_requirement_bindings(current_bindings={})
+    stored = runtime.connector_store.get_config(cid)
+    meta = dict(stored.connector.metadata)
+    meta["operator_stop"] = True
+    from services.source_ingestion.runtime import SourceConnector
+    payload = stored.connector.to_dict()
+    payload["metadata"] = meta
+    runtime.connector_store.upsert_config(SourceConnector.from_dict(payload), stored.fetch)
+    day4 = _run_kbar_py_against_runtime(code, client, token, run_scheduled=ran_ok)
+    assert day4["status"] == "skipped" and day4["reason"] == "operator_stopped"
+
+
+def test_kbar_1m_workflow_fallback_preserves_real_exit_code():
+    wf = (ROOT / ".github/workflows/dev-tw-market-refresh.yml").read_text(encoding="utf-8")
+    line = next(l for l in wf.splitlines() if "--dataset tw_price_1m --output" in l)
+    assert "|| exit 0" not in line
+
+
+def test_kbar_1m_review_items_session_date_skip_reason_and_receipt_detail():
+    script = _kbar_deploy_script()
+    # session_date from preflight is passed through instead of recomputing datetime.now()
+    assert 'KBAR_SESSION_DATE="${KBAR_SESSION_DATE:-}"' in script
+    run_py = (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
+    assert "datetime.now" not in run_py
+    assert 'done("failed", "session_date_missing"' in run_py
+    # error strings and intraday reason come before the (truncated) JSON dump
+    assert 'errors + " | "' in run_py and 'ireason + " | "' in run_py
+
+
+def test_kbar_1m_run_py_receipt_detail_surfaces_error_before_truncation(tmp_path):
+    from services.source_ingestion.active_universe import INTRADAY_MINUTE_CONNECTOR_ID as cid  # noqa: F401
+    script = _kbar_deploy_script()
+    code = (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
+    assert code.index('errors = "; ".join') < code.index("detail=detail[:300]")
+
+
+def test_kbar_1m_run_py_truncates_frontier_error_detail_to_300_chars(tmp_path, monkeypatch):
+    import importlib
+    import sys as _sys
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", "source-test-secret")
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    monkeypatch.delitem(_sys.modules, "services.source_ingestion.main", raising=False)
+    module = importlib.reload(importlib.import_module("services.source_ingestion.main"))
+    client = TestClient(module.app)
+    script = _kbar_deploy_script()
+    code = (ROOT / "scripts/finmind_kbar_1m_run.py").read_text(encoding="utf-8")
+    cid = "tw-finmind-kbar-1m"
+    long_error = "frontier_boom " + "x" * 600
+    failed = {"ran": [], "failed": [{"connector_id": cid, "error": long_error}]}
+    out = _run_kbar_py_against_runtime(code, client, module.runtime.controller_token, run_scheduled=failed)
+    assert out["status"] == "failed" and out["reason"] == "kbar_run_failed"
+    assert len(out["detail"]) == 300 and out["detail"].startswith("frontier_boom ")
+    # schedule is still disabled on a failed run
+    assert client.get(f"/api/source-ingest/connectors/{cid}/schedule").json()["schedule"]["enabled"] is False
 
 
 def test_calendar_coverage_notice_names_last_date_and_never_fails(tmp_path, capsys):

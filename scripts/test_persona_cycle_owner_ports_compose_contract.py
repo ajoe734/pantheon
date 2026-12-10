@@ -229,6 +229,12 @@ CODE_READ_OWNER_ENV_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("alpha-replication-worker", "card_admission_path", "services/research/candidate_registration.py", "RESEARCH_GOVERNANCE_PROPOSER_TOKEN"),
     ("alpha-replication-worker", "card_admission_path", "services/research/candidate_registration.py", "RESEARCH_GOVERNANCE_GATE_TOKEN"),
     ("alpha-replication-worker", "card_admission_path", "services/research/alpha_replication/replication_controller.py", "ALPHA_REPLICATION_CARD_ADMISSION_ENABLED"),
+    # 11. Template pass registration in research-orchestrator-svc (TEMPLATE-PASS-GOVERNANCE-WIRING-20261210)
+    ("research-orchestrator-svc", "template_registration", "services/research/candidate_registration.py", "PANTHEON_GOVERNANCE_URL"),
+    ("research-orchestrator-svc", "template_registration", "services/research/candidate_registration.py", "RESEARCH_GOVERNANCE_PROPOSER_ID"),
+    ("research-orchestrator-svc", "template_registration", "services/research/candidate_registration.py", "RESEARCH_GOVERNANCE_GATE_ID"),
+    ("research-orchestrator-svc", "template_registration", "services/research/candidate_registration.py", "RESEARCH_GOVERNANCE_PROPOSER_TOKEN_FILE"),
+    ("research-orchestrator-svc", "template_registration", "services/research/candidate_registration.py", "RESEARCH_GOVERNANCE_GATE_TOKEN_FILE"),
     # 10. Hypothesis card compile + governed market binding in the distillation worker (HYPOTHESIS-CARD-GOVERNED-BINDING-20261125)
     ("strategy-distillation-worker", "hypothesis_card_binding", "services/source_ingestion/hypothesis_card.py", "PANTHEON_L2_EXTRACTION_ENABLED"),
     ("strategy-distillation-worker", "hypothesis_card_binding", "services/source_ingestion/hypothesis_card.py", "PANTHEON_L2_EXTRACTION_DAILY_CALL_CAP"),
@@ -353,7 +359,7 @@ def test_code_read_owner_env_vars_are_wired_and_missing_var_fails_contract() -> 
         area: (service, rel_file, env_var)
         for service, area, rel_file, env_var in CODE_READ_OWNER_ENV_SPECS
     }
-    assert len(representative_by_area) == 10
+    assert len(representative_by_area) == 11
     for area, (service, rel_file, env_var) in representative_by_area.items():
         mutated = copy.deepcopy(SERVICES)
         del mutated[service]["environment"][env_var]

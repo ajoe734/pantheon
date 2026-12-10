@@ -1191,3 +1191,44 @@ def test_keyed_aux_datasets_write_time_summaries_coverage_and_stale_refusal(tmp_
     s_st = dbs.valid_keyed_survivorship_summary(st_store.read_manifest("2026-11-10"), base_dir=st_store.base)
     assert len(s_st["observations"]) == 1
     assert s_st["observations"][0]["status_known"] is True and s_st["observations"][0]["non_traded"] == ["2314"]
+
+
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210: one rule for retained copies in every merge.
+def test_old_and_new_collector_copies_merge_to_the_publication_time(tmp_path):
+    from scripts.test_restamp_daily_bars_available_time import collector_line, dbs_record, stored, utc
+
+    day = "2025-01-02"
+    store = DailyBarsStore(tmp_path)
+    old = collector_line("2330", day, 100.0)  # run file written before: available_time is the capture
+    new = collector_line("2330", day, 100.0, new_format=True)
+    for copies in ([old, new], [new, old], [old]):
+        rows, rejected, _ = store.extract_rows(map(dbs_record, copies), ingest_run_id="r", default_market="TW")
+        assert not rejected
+        assert [r["available_time"] for r in rows] == [utc(f"{day}T06:30:00Z")]
+    store.write_records([dbs_record(new)], ingest_run_id="r1", default_market="TW")
+    assert store.write_records([dbs_record(old)], ingest_run_id="r2", default_market="TW")["days_written"] == []
+    assert stored(store, day)["2330.TWSE"]["available_time"] == utc(f"{day}T06:30:00Z")
+    assert store.counters["capture_time_without_publication"] == 0
+
+
+@pytest.mark.parametrize("publication", [None, "2025-01-02", "2025-01-03T06:30:00Z", "2025-01-02T05:29:59Z",
+                                         "2026-11-12T06:30:00Z", "not-a-time"])
+def test_collector_copy_without_a_valid_publication_time_is_counted_and_left(tmp_path, publication):
+    from scripts.test_restamp_daily_bars_available_time import CAPTURE, collector_line, dbs_record, utc
+
+    store = DailyBarsStore(tmp_path)
+    line = collector_line("2330", "2025-01-02", 100.0, publication=publication)
+    rows, _, _ = store.extract_rows([dbs_record(line)], ingest_run_id="r", default_market="TW")
+    assert rows[0]["available_time"] == utc(CAPTURE)
+    assert store.counters["capture_time_without_publication"] == 1
+
+
+def test_rows_of_other_sources_keep_their_available_time(tmp_path):
+    from scripts.test_restamp_daily_bars_available_time import CAPTURE, collector_line, dbs_record, utc
+
+    store = DailyBarsStore(tmp_path)
+    line = collector_line("2330", "2025-01-02", 100.0)
+    line["metadata"]["collector"]["source_id"] = "collector-other"
+    rows, _, _ = store.extract_rows([dbs_record(line)], ingest_run_id="r", default_market="TW")
+    assert rows[0]["available_time"] == utc(CAPTURE)
+    assert store.counters["capture_time_without_publication"] == 0

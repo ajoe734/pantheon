@@ -2097,3 +2097,66 @@ def test_null_available_time_in_window_refuses_before_any_template_or_trial(tmp_
     assert result['reason'].startswith('template_search_unavailable:ValueError:bars_available_time_missing')
     assert result['templates_attempted'] == 0 and not result['attempts']
     assert not (tmp_path / 'trials.json').exists()
+
+
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210: the path discovery reads, on a history captured in one day.
+def test_history_captured_on_one_day_is_point_in_time_visible_after_restamp(tmp_path):
+    from scripts import restamp_daily_bars_available_time as rs
+    from scripts.test_restamp_daily_bars_available_time import (
+        collector_line, legacy_store, stored, utc, write_run_file)
+    from services.registry.candidate_pool import _BarIndex, _visible_bars
+    from services.research import governed_market_dataset as gmd
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    def weekdays(first: str, count: int) -> list[str]:
+        out, day = [], date.fromisoformat(first)
+        while len(out) < count:
+            if day.weekday() < 5:
+                out.append(day.isoformat())
+            day += timedelta(days=1)
+        return out
+
+    old_days, recent_days = weekdays('2025-01-02', 15), weekdays('2026-10-21', 15)
+    days = old_days + recent_days  # recent_days ends 2026-11-10; all of it was fetched on 2026-11-11
+    assert recent_days[-1] == '2026-11-10'
+    lines = [collector_line(symbol, day, close + i)
+             for i, day in enumerate(days) for symbol, close in (('2330', 9000.0), ('2317', 8000.0))]
+    store = legacy_store(tmp_path, lines)
+    write_run_file(tmp_path, lines)
+    persist_verified_actions(tmp_path, [])
+    policy = gmd.MarketPolicy(window_days=30, min_history_days=10, liquidity_days=5, min_liquidity_observations=3,
+                              min_median_traded_value=1_000_000.0)
+
+    def bars():
+        boundary = gmd.build_market_boundary(tmp_path, policy=policy, now=datetime(2026, 11, 12, 6, tzinfo=timezone.utc))
+        market = market_from_dataset(gmd.dataset_for(boundary, root=tmp_path), root=tmp_path)
+        assert len(market['symbols']) == 2, sorted(market['symbols'])
+        return market['symbols'][next(s for s in sorted(market['symbols']) if s.startswith('2330'))]
+
+    def seen(payload, cutoff: str) -> list[str]:
+        at = datetime.fromisoformat(cutoff)
+        listed = [b['event_time'][:10] for b in _visible_bars(payload, at)]
+        assert [b['event_time'][:10] for b in _BarIndex(payload).visible(at)] == listed
+        return listed
+
+    def values():
+        fields = ('open', 'high', 'low', 'close', 'volume', 'traded_value', 'trading_status')
+        return {(day, symbol): tuple(row[f] for f in fields)
+                for day in days for symbol, row in stored(store, day).items()}
+
+    decision = '2025-02-03T00:00:00+08:00'
+    values_before = values()
+    assert seen(bars(), decision) == []
+
+    report = rs.restamp(tmp_path, date_from=days[0], date_to=days[-1], apply=True)
+    assert report['rows_changed'] == len(lines)
+    after = bars()
+    assert values() == values_before
+    assert seen(after, decision) == old_days
+    day = old_days[3]
+    next_day = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    assert seen(after, f'{next_day}T00:00:00+08:00')[-1] == day  # from the start of the next Taipei day
+    assert seen(after, f'{day}T00:00:00+08:00')[-1] == old_days[2]  # not on its own decision day
+    assert seen(after, f'{day}T14:29:59+08:00')[-1] == old_days[2]  # not before its 14:30 publication
+    assert seen(after, f'{day}T14:30:00+08:00')[-1] == day
+    assert stored(store, day)['2330.TWSE']['available_time'] == utc(f'{day}T06:30:00Z')

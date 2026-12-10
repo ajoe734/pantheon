@@ -339,3 +339,41 @@ def test_consultation_svc_search_token_is_the_rotating_file_not_the_env_value():
     assert environment["PERSONA_SEARCH_SERVICE_TOKEN_FILE"].endswith("/run/pantheon-principals/PERSONA_SEARCH_SERVICE_TOKEN}")
     # configured_service_token prefers the file over the deploy-written env value.
     assert "dev-paper-consultation-tokens:/run/pantheon-principals:ro" in compose["services"]["consultation-svc"]["volumes"]
+
+
+def test_research_orchestrator_governance_token_files_issue_rotate_and_withdraw(tmp_path):
+    """TEMPLATE-PASS-GOVERNANCE-WIRING-20261210: issue, renewal and withdrawal cover the orchestrator's two governance files."""
+    env = configured()
+    names = ("RESEARCH_GOVERNANCE_PROPOSER_TOKEN", "RESEARCH_GOVERNANCE_GATE_TOKEN")
+    refresh_files(tmp_path, env, now=NOW)
+    before = {}
+    for name in names:
+        orch_path = tmp_path / "research-orchestrator-svc" / name
+        alpha_path = tmp_path / "alpha-replication-worker" / name
+        assert orch_path.exists() and orch_path.stat().st_mode & 0o777 == 0o600
+        tok = configured_service_token(name, {name + "_FILE": str(orch_path), name: "stale-env-must-not-win"})
+        before[name] = tok
+        orch_claims = verify(tok)
+        alpha_claims = verify(alpha_path.read_text())
+        # Same dev-paper subjects, roles and scopes alpha-replication-worker already uses.
+        for key in ("sub", "service", "roles", "scope", "tenant_id", "allowed_tenants"):
+            assert orch_claims[key] == alpha_claims[key]
+
+    assert healthy_files(tmp_path, env, now=NOW + 1)
+    assert not healthy_files(tmp_path, env, now=NOW + TTL_SECONDS - REFRESH_SECONDS)
+    renewed_at = NOW + TTL_SECONDS - REFRESH_SECONDS
+    refresh_files(tmp_path, env, now=renewed_at)
+    assert healthy_files(tmp_path, env, now=NOW + TTL_SECONDS + 1)
+    for name in names:
+        orch_path = tmp_path / "research-orchestrator-svc" / name
+        renewed = configured_service_token(name, {name + "_FILE": str(orch_path)})
+        assert renewed != before[name]
+        assert verify(renewed, now=NOW + TTL_SECONDS + 1)["exp"] == renewed_at + TTL_SECONDS
+
+    # Withdrawal removes both files and request-time reads fail closed.
+    revoke_files(tmp_path, {**env, "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})
+    for name in names:
+        orch_path = tmp_path / "research-orchestrator-svc" / name
+        assert not orch_path.exists()
+        with pytest.raises(RuntimeError, match="credential unavailable"):
+            configured_service_token(name, {name + "_FILE": str(orch_path), name: "stale-env-must-not-win"})

@@ -1234,3 +1234,25 @@ def test_survivorship_fill_disabled_with_zero_days_does_not_stop(tmp_path):
     assert report["stopped"] != "days"
     assert report["survivorship_daily_bars_summarized"] == []
     assert report["survivorship_daily_bars_pending"] == 2
+
+
+# SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210
+def test_completion_fills_publication_time_from_old_run_files_and_restarts_an_old_stage(tmp_path):
+    from scripts.test_restamp_daily_bars_available_time import (
+        collector_line, legacy_store, stored, utc, write_run_file)
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.daily_bars_completion import STAGE_SCHEMA, DailyBarsCompleter
+
+    day = "2025-01-02"
+    line = collector_line("2330", day, 100.0)
+    store = legacy_store(tmp_path, [line])
+    rows = [{**row, "available_time": None} for row in stored(store, day).values()]
+    for row in rows:
+        row["content_hash"] = dbs._row_hash(row)
+    store.write_day(day, rows, ingest_run_id="null-times")
+    write_run_file(tmp_path, [line])
+    completer = DailyBarsCompleter(store)
+    # a stage saved before this change holds capture times and must not be applied
+    assert STAGE_SCHEMA == "daily_bars_completion_stage.v3"
+    completer.run(max_seconds=60, max_rss_mb=100_000, max_growth_mb=100_000)
+    assert stored(store, day)["2330.TWSE"]["available_time"] == utc(f"{day}T06:30:00Z")

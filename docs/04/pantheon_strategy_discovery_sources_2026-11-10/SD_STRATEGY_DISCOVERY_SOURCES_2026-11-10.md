@@ -448,7 +448,7 @@ with `source_type` from the definition (`social`, `news`, `paper`, `macro`, `fil
 reused as is (`services/source_ingestion/external_sources.py:94-180`):
 
 * all external records: `license_scope`, `entitlements`, `event_time` (= published_at),
-  `available_time` (= collector `fetched_at`), sha256 `content_hash`,
+  `available_time` (= collector `fetched_at`, except official daily prices below), sha256 `content_hash`,
   `direct_execution_allowed = false`;
 * social: `platform`, `author_id_hash` (= the collector HMAC, §6.4), `post_id`,
   `platform_policy_ref` (= manifest `terms_ref`), `trust_score` (initial per platform from the
@@ -459,6 +459,23 @@ reused as is (`services/source_ingestion/external_sources.py:94-180`):
 `redistribution_allowed = false` for every collector source; `attribution_required = true` with
 the attribution text in `policy_ref` for every data.gov.tw source. Management surfaces that render
 such data show the attribution.
+
+**Exception: official daily prices (SOURCE-DAILY-BARS-PUBLICATION-AVAILABLE-TIME-20261210).** A
+`tw_price_daily` row of `collector-tw-twse-price-history` or `collector-tw-tpex-price-history` stores
+`available_time` = its validated publication time, the `event_time` of `_market_event_time`: the 14:30
+Taipei label of its own trade date, or the fetch time when it was fetched on that day before the label;
+never before the 13:30 close, never after the fetch. This is the stamp the official OpenAPI price path
+already uses. `DATA_STRATEGY_SOURCE_SYSTEM_DESIGN.md` §9 keeps event time, available time and ingest time
+as three separate facts, and for a price the time it became available to everyone is its publication, not
+the day a backfill fetched it: with the fetch time, the two-year history fetched on 2026-11-11 was invisible
+to every point-in-time read before that day. The time the collector fetched the row is kept in the record
+metadata field `collector_capture_time`. Readers that need the fetch (fetch-before-receipt proof of a
+collector close, connector freshness) read that field. Every other dataset, including
+`tw_market_status_capture`, corporate actions, news and social, keeps `available_time` = fetch time. One
+rule (`price_available_time` in `daily_bars_store.py`) maps retained copies written before this change in
+the store merge, the completion and `scripts/backfill_daily_bars.py`; a copy with no valid publication time
+keeps its capture time and is counted. `scripts/restamp_daily_bars_available_time.py` corrects the stored
+days once (dry run first).
 
 Numeric series (macro, fundamentals, flows, social aggregates of §8.5) are written as normalized
 datasets in the same storage with the point-in-time fields `event_time` / `available_time` /

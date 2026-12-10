@@ -274,36 +274,39 @@ class TemplateCandidateRegistrar:
         governance_url: str | None = None,
         proposer_id: str | None = None,
         gate_id: str | None = None,
+        env: Mapping[str, str] | None = None,
         admission_store: ReplicationAdmissionStore | None = None,
         queue_store: AlphaReplicationQueue | None = None,
         backtest_run_store: SharedBacktestRunStore | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.owner_call = owner_call
+        self._env: Mapping[str, str] = env if env is not None else self._owner_call_env(owner_call)
         self.registry_url = (
             registry_url
-            or os.getenv("PANTHEON_REGISTRY_URL")
-            or os.getenv("REGISTRY_URL")
+            or self._lookup_env("PANTHEON_REGISTRY_URL")
+            or self._lookup_env("REGISTRY_URL")
             or "http://registry:8087"
         ).rstrip("/")
         self.governance_url = (
             governance_url
-            or os.getenv("PANTHEON_GOVERNANCE_URL")
-            or os.getenv("GOVERNANCE_API_URL")
-            or os.getenv("GOVERNANCE_URL")
-            or "http://governance:8006"
-        ).rstrip("/")
+            or self._lookup_env("PANTHEON_GOVERNANCE_URL")
+            or self._lookup_env("GOVERNANCE_API_URL")
+            or self._lookup_env("GOVERNANCE_URL")
+            or self._lookup_env("AUTO_CONSUMER_GOVERNANCE_URL")
+            or ""
+        ).strip().rstrip("/")
         self.proposer_id = (
             proposer_id
-            or os.getenv("RESEARCH_GOVERNANCE_PROPOSER_ID")
-            or os.getenv("AUTO_CONSUMER_PROPOSER_ID")
-            or "research-orchestrator"
+            or self._lookup_env("RESEARCH_GOVERNANCE_PROPOSER_ID")
+            or self._lookup_env("AUTO_CONSUMER_PROPOSER_ID")
+            or ""
         ).strip()
         self.gate_id = (
             gate_id
-            or os.getenv("RESEARCH_GOVERNANCE_GATE_ID")
-            or os.getenv("AUTO_CONSUMER_GATE_ID")
-            or "automated-replication-gate"
+            or self._lookup_env("RESEARCH_GOVERNANCE_GATE_ID")
+            or self._lookup_env("AUTO_CONSUMER_GATE_ID")
+            or ""
         ).strip()
         self.admission_store = admission_store
         self.queue_store = queue_store
@@ -312,9 +315,58 @@ class TemplateCandidateRegistrar:
         )
 
     @staticmethod
-    def _token_var(candidates: tuple[str, ...], fallback: str) -> str:
+    def _owner_call_env(owner_call: Callable[..., Any]) -> Mapping[str, str]:
+        """Read an injected owner-client env mapping when a caller binds one without mutating os.environ."""
+        direct = getattr(owner_call, "env", None)
+        if isinstance(direct, Mapping):
+            return direct
+        for cell in getattr(owner_call, "__closure__", None) or ():
+            try:
+                value = cell.cell_contents
+            except ValueError:
+                continue
+            nested = getattr(value, "env", None)
+            if isinstance(nested, Mapping) and any(
+                k.startswith(("PANTHEON_GOVERNANCE_", "RESEARCH_GOVERNANCE_", "AUTO_CONSUMER_"))
+                for k in nested
+            ):
+                return nested
+        return {}
+
+    def _lookup_env(self, name: str) -> str:
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+        raw = self._env.get(name)
+        return str(raw).strip() if raw is not None else ""
+
+    def require_governance_wiring(self) -> None:
+        """Raise one named reason listing the missing variable names (never values)."""
+        missing = []
+        if not self.governance_url:
+            missing.append("PANTHEON_GOVERNANCE_URL")
+        if not self.proposer_id:
+            missing.append("RESEARCH_GOVERNANCE_PROPOSER_ID")
+        if not self.gate_id:
+            missing.append("RESEARCH_GOVERNANCE_GATE_ID")
+        for var, names in (
+            ("RESEARCH_GOVERNANCE_PROPOSER_TOKEN", (
+                "RESEARCH_GOVERNANCE_PROPOSER_TOKEN", "RESEARCH_GOVERNANCE_SERVICE_TOKEN", "AUTO_CONSUMER_PROPOSER_TOKEN")),
+            ("RESEARCH_GOVERNANCE_GATE_TOKEN", (
+                "RESEARCH_GOVERNANCE_GATE_TOKEN", "RESEARCH_GOVERNANCE_SERVICE_TOKEN", "AUTO_CONSUMER_GATE_TOKEN")),
+        ):
+            if not any(
+                self._lookup_env(n) or self._lookup_env(n + "_FILE") for n in names
+            ):
+                missing.append(var)
+        if missing:
+            raise CandidateRegistrationError(
+                "governance_wiring_missing:" + ",".join(missing)
+            )
+
+    def _token_var(self, candidates: tuple[str, ...], fallback: str) -> str:
         for name in candidates:
-            if os.getenv(name, "").strip() or os.getenv(name + "_FILE", "").strip():
+            if self._lookup_env(name) or self._lookup_env(name + "_FILE"):
                 return name
         return fallback
 
@@ -325,7 +377,7 @@ class TemplateCandidateRegistrar:
                 "RESEARCH_GOVERNANCE_SERVICE_TOKEN",
                 "AUTO_CONSUMER_PROPOSER_TOKEN",
             ),
-            "RESEARCH_GOVERNANCE_SERVICE_TOKEN",
+            "RESEARCH_GOVERNANCE_PROPOSER_TOKEN",
         )
 
     def _gate_token_var(self) -> str:
@@ -335,7 +387,7 @@ class TemplateCandidateRegistrar:
                 "RESEARCH_GOVERNANCE_SERVICE_TOKEN",
                 "AUTO_CONSUMER_GATE_TOKEN",
             ),
-            "RESEARCH_GOVERNANCE_SERVICE_TOKEN",
+            "RESEARCH_GOVERNANCE_GATE_TOKEN",
         )
 
     def _read_optional(
@@ -380,6 +432,7 @@ class TemplateCandidateRegistrar:
             raise CandidateRegistrationError("gate_proof_missing")
         if gate_proof.get("passed") is False or gate_proof.get("admission_status") not in (None, "admitted"):
             raise CandidateRegistrationError("attempt_did_not_pass_gate")
+        self.require_governance_wiring()
 
         validate_strategy_artifact(artifact)
         checksum = strategy_artifact_checksum(artifact)
