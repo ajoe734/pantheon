@@ -5386,7 +5386,7 @@ def test_kbar_1m_runs_inside_bounded_runtime_before_generic_prepare_and_never_re
         ("2026-12-09T11:04:00Z", "proceed", None),
         ("2026-12-09T13:10:00Z", "skipped", "broker_window_imminent"),
         ("2026-12-09T11:30:00Z", "proceed", None),  # window itself is dispatched separately
-        ("2027-01-05T08:00:00Z", "skipped", "calendar_unavailable"),  # no governed calendar evidence
+        ("2028-01-05T08:00:00Z", "skipped", "calendar_unavailable"),  # no governed calendar evidence
     ],
 )
 def test_kbar_1m_post_close_gate_is_1550_taipei(now, status, reason):
