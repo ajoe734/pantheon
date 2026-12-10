@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -968,6 +969,27 @@ def test_fe_vitest_without_installed_dependencies_fails_closed(tmp_path):
     assert not ledger.proven(KEY) and "npm ci" in ledger.refs(KEY)[0]
 
 
+def test_fe_vitest_failure_without_summary_keeps_the_error_headline(tmp_path, monkeypatch):
+    ctx, _, _ = _src_ctx(tmp_path, [{"id": "v", "keys": [KEY], "type": "fe_vitest", "repo": "fe", "files": ["src/x.test.ts"]}])
+    vitest = ctx.fe_repo / "node_modules" / ".bin" / "vitest"
+    vitest.parent.mkdir(parents=True)
+    vitest.write_text("")
+    stderr = "Error: Playwright browser executable(s) missing\n" + "    at file:///node_modules/cac/dist/cac.js:1:1\n" * 40
+    real_run = runner.subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[0] == "npx":
+            return runner.subprocess.CompletedProcess(cmd, 1, "", stderr)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    ledger = runner.Ledger()
+    runner.run_source_checks(ctx, ledger)
+    ref = ledger.refs(KEY)[0]
+    assert not ledger.proven(KEY)
+    assert "vitest rc=1: Error: Playwright browser executable(s) missing" in ref and "cac.js" in ref
+
+
 def test_pg_checks_are_read_only_and_assert_the_scalar(monkeypatch):
     monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
     key = "resource_operation.journeys.journey_10"
@@ -1251,3 +1273,173 @@ def test_run_browser_checks_fails_closed_when_probe_raises_proof_error_from_play
     runner.run_browser_checks(ctx, ledger, probe=probe)
     assert not ledger.proven(key)
     assert any("ERR_NAME_NOT_RESOLVED" in o.detail for o in ledger.outcomes[key])
+
+
+# --------------------------------------------------------------------------- plugin-manifest.json identity
+
+PLUGIN_MANIFEST_URL = f"{FE_URL}/plugin-manifest.json"
+
+
+def _build_manifest():
+    """Shape of the deployed FE's plugin_build_manifest.v2 (two versions of one plugin)."""
+    def artifact(version, digest):
+        entry = f"assets/candidateFunnelBars.{version}-abc.js"
+        return {"manifest_version": "1.0", "plugin_id": "candidate-funnel-bars", "plugin_version": version,
+                "host_api_version": "1.0.0", "source_digest": "sha256:" + "9" * 64,
+                "build_recipe_digest": "sha256:" + "8" * 64, "entry": entry,
+                "files": [{"path": entry, "kind": "js", "bytes": 1365, "sha256": digest}]}
+    return {"manifest_version": "plugin_build_manifest.v2", "catalog_version": "widget_plugin_catalog.v1",
+            "host_api_version": "1.0.0", "artifacts": [artifact("1.0.0", "d" * 64), artifact("1.1.0", "e" * 64)]}
+
+
+def _docs_without_inline_plugins(plugin_manifest=None):
+    deployment = {k: v for k, v in DOCS[f"{FE_URL}/deployment.json"].items() if k != "pluginArtifacts"}
+    docs = {**DOCS, f"{FE_URL}/deployment.json": deployment}
+    if plugin_manifest is not None:
+        docs[PLUGIN_MANIFEST_URL] = plugin_manifest
+    return docs
+
+
+def _fetch_from(docs):
+    def get(url):
+        if url not in docs:
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        if isinstance(docs[url], Exception):
+            raise docs[url]
+        return docs[url]
+    return get
+
+
+def test_identity_reads_entry_digests_from_plugin_build_manifest():
+    manifest = _build_manifest()
+    first = manifest["artifacts"][0]
+    first["files"].insert(0, {"path": "assets/chunk.css", "kind": "css", "bytes": 1, "sha256": "f" * 64})
+    manifest["artifacts"][1]["files"][0]["sha256"] = "sha256:" + "e" * 64
+    observed, problems = runner.check_identity(make_ctx(FakeBff()), _fetch_from(_docs_without_inline_plugins(manifest)))
+    assert problems == []
+    assert observed["plugin_artifacts"] == [
+        {"plugin_id": "candidate-funnel-bars", "digest_sha256": "d" * 64},
+        {"plugin_id": "candidate-funnel-bars", "digest_sha256": "e" * 64}]
+
+
+@pytest.mark.parametrize("empty", [None, []])
+def test_identity_falls_back_when_inline_plugin_list_is_empty(empty):
+    docs = _docs_without_inline_plugins(_build_manifest())
+    docs[f"{BFF_URL}/bff/version"] = {**docs[f"{BFF_URL}/bff/version"], "plugin_artifacts": empty}
+    observed, problems = runner.check_identity(make_ctx(FakeBff()), _fetch_from(docs))
+    assert problems == [] and len(observed["plugin_artifacts"]) == 2
+
+
+def test_identity_prefers_inline_plugin_artifacts_without_fetching_build_manifest():
+    observed, problems = runner.check_identity(make_ctx(FakeBff()), _fetch_from(DOCS))  # no manifest URL served
+    assert problems == []
+    assert observed["plugin_artifacts"] == [{"plugin_id": "p1", "digest_sha256": "c" * 64}]
+
+
+def _mutated(mutate):
+    manifest = _build_manifest()
+    mutate(manifest)
+    return manifest
+
+
+@pytest.mark.parametrize("served", [
+    None,  # 404
+    OSError("connection reset"),
+    urllib.error.URLError("unreachable"),
+    json.JSONDecodeError("Expecting value", "<html>", 0),
+    [],
+    {},
+    _mutated(lambda m: m.update(manifest_version="plugin_build_manifest.v1")),
+    _mutated(lambda m: m.update(artifacts=[])),
+    _mutated(lambda m: m.update(artifacts={"a": 1})),
+    _mutated(lambda m: m["artifacts"].append("junk")),
+    _mutated(lambda m: m["artifacts"][1].pop("plugin_id")),
+    _mutated(lambda m: m["artifacts"][1].update(plugin_id="  ")),
+    _mutated(lambda m: m["artifacts"][1].update(plugin_id=7)),
+    _mutated(lambda m: m["artifacts"][1].pop("files")),
+    _mutated(lambda m: m["artifacts"][1].update(files=[])),
+    _mutated(lambda m: m["artifacts"][1].update(files=["x"])),
+    _mutated(lambda m: m["artifacts"][1]["files"][0].pop("sha256")),
+    _mutated(lambda m: m["artifacts"][1]["files"][0].update(sha256="e" * 63)),
+    _mutated(lambda m: m["artifacts"][1]["files"][0].update(sha256="E" * 64)),
+    _mutated(lambda m: m["artifacts"][1]["files"][0].update(sha256="sha384-" + "e" * 64)),
+])
+def test_missing_or_malformed_plugin_manifest_fails_closed_before_login(served):
+    docs = _docs_without_inline_plugins(served)
+    observed, problems = runner.check_identity(make_ctx(FakeBff()), _fetch_from(docs))
+    assert observed["plugin_artifacts"] == []
+    assert len(problems) == 1 and "/plugin-manifest.json rejected" in problems[0]
+    bff = FakeBff()
+    evidence, report = runner.execute(make_ctx(bff), fetch=_fetch_from(docs), raw=raw, static={}, creds=CREDS,
+                                      manifest_path=verifier.STORAGE_MANIFEST, head_sha=BE, ancestry=anc)
+    assert report["overall_status"] == "failed"
+    assert evidence["areas"]["delivery_truth"]["result"] == "failed"
+    assert not [c for c in bff.calls if c[1] == "/bff/auth/dev-login"]
+
+
+# --------------------------------------------------------------------------- --be-repo binding
+
+def _main_bindings(monkeypatch, tmp_path, extra):
+    for k, v in SECRETS.items():
+        monkeypatch.setenv(k, v)
+    seen = {}
+
+    def fake_execute(ctx, **kwargs):
+        seen.update(kwargs, be_repo=ctx.be_repo)
+        return {"unproven_keys": []}, {"overall_status": "passed"}
+
+    def fake_make_ancestry(be_repo, fe_repo):
+        seen["ancestry_repos"] = (be_repo, fe_repo)
+        return anc
+
+    monkeypatch.setattr(runner, "execute", fake_execute)
+    monkeypatch.setattr(runner.verifier, "make_git_ancestry", fake_make_ancestry)
+    argv = ["--bff-base-url", BFF_URL, "--fe-base-url", FE_URL, "--expected-bff-sha", BE,
+            "--expected-fe-sha", FE, "--output", str(tmp_path / "e.json"), *extra]
+    assert runner.main(argv, transport=FakeBff(), shell=lambda c: (0, ""), browser=lambda u: []) == 0
+    return seen
+
+
+def test_be_repo_binds_context_storage_manifest_head_and_ancestry(tmp_path, monkeypatch):
+    be, head = _git_repo(tmp_path, "be-deployed", {"docs/operations/storage-manifest.json": "{}"})
+    seen = _main_bindings(monkeypatch, tmp_path, ["--be-repo", str(be), "--fe-repo", str(tmp_path / "fe")])
+    assert seen["be_repo"] == be
+    assert seen["manifest_path"] == be / "docs" / "operations" / "storage-manifest.json"
+    assert seen["head_sha"] == head
+    assert seen["ancestry_repos"] == (be, tmp_path / "fe")
+
+
+def test_be_repo_defaults_to_runner_checkout(tmp_path, monkeypatch):
+    seen = _main_bindings(monkeypatch, tmp_path, [])
+    assert seen["be_repo"] == runner.REPO_ROOT
+    assert seen["manifest_path"] == verifier.STORAGE_MANIFEST
+    assert seen["ancestry_repos"][0] == runner.REPO_ROOT
+
+
+def test_be_repo_that_is_not_a_checkout_records_no_head(tmp_path, monkeypatch):
+    seen = _main_bindings(monkeypatch, tmp_path, ["--be-repo", str(tmp_path / "missing")])
+    assert seen["head_sha"] == "0" * 40
+
+
+def test_workflow_runs_dev_runner_against_exact_backend_checkout():
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
+    runner_step = wf[wf.index("Checkout dispatched proof runner"):wf.index("Checkout deployed backend revision")]
+    be_step = wf[wf.index("Checkout deployed backend revision"):wf.index("Checkout deployed execute-plans revision")]
+    assert "ref: ${{ github.sha }}" in runner_step and "path:" not in runner_step
+    assert "ref: ${{ inputs.expected_bff_sha }}" in be_step and "path: .be-repo" in be_step
+    for step in (runner_step, be_step):
+        assert "fetch-depth: 0" in step and "persist-credentials: false" in step
+    assert '[[ "$(git -C .be-repo rev-parse HEAD)" == "${EXPECTED_BFF_SHA}" ]]' in wf
+    assert 'git merge-base --is-ancestor "${EXPECTED_BFF_SHA}" HEAD' in wf
+    assert '--be-repo "${GITHUB_WORKSPACE}/.be-repo"' in wf
+
+
+def test_workflow_installs_fe_node_playwright_browsers_on_node_22():
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
+    node = wf.index("uses: actions/setup-node@v4")
+    install = wf.index("- name: Install execute-plans test dependencies")
+    assert node < install
+    assert "node-version: '22'" in wf[node:install]
+    step = wf[install:wf.index("- name: Require the dispatched revision")]
+    assert ("(cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund && "
+            "npx --no-install playwright install chromium chromium-headless-shell)") in step

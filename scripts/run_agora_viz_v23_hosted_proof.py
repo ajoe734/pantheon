@@ -285,6 +285,37 @@ def login(ctx: Context, name: str, client_id: str, secret: str) -> Actor:
 
 # --------------------------------------------------------------------------- live checks
 
+PLUGIN_MANIFEST_VERSION = "plugin_build_manifest.v2"
+
+
+def parse_plugin_manifest(document: Any) -> list[dict[str, str]]:
+    """``{plugin_id, digest_sha256}`` per artifact of the FE build manifest; any malformed artifact raises.
+
+    The digest is that of the emitted entry file (``files[0]`` when no file path equals ``entry``).
+    """
+    if not isinstance(document, Mapping) or document.get("manifest_version") != PLUGIN_MANIFEST_VERSION:
+        raise ValueError(f"not a {PLUGIN_MANIFEST_VERSION} document")
+    artifacts = document.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise ValueError("artifacts must be a non-empty list")
+    identities: list[dict[str, str]] = []
+    for index, artifact in enumerate(artifacts):
+        if not isinstance(artifact, Mapping):
+            raise ValueError(f"artifacts[{index}] is not an object")
+        plugin_id = artifact.get("plugin_id")
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            raise ValueError(f"artifacts[{index}] has no plugin_id")
+        files = artifact.get("files")
+        if not isinstance(files, list) or not files or not all(isinstance(f, Mapping) for f in files):
+            raise ValueError(f"artifacts[{index}] files must be a non-empty list of objects")
+        entry = next((f for f in files if f.get("path") == artifact.get("entry")), files[0])
+        digest = str(entry.get("sha256") or "").removeprefix("sha256:")
+        if not verifier.SHA256.fullmatch(digest):
+            raise ValueError(f"artifacts[{index}] entry file sha256 is not 64-hex")
+        identities.append({"plugin_id": plugin_id, "digest_sha256": digest})
+    return identities
+
+
 def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> tuple[dict[str, Any], list[str]]:
     problems: list[str] = []
     manifest = fetch(f"{ctx.fe}/deployment.json")
@@ -298,12 +329,19 @@ def check_identity(ctx: Context, fetch: Callable[[str], Mapping[str, Any]]) -> t
     if not str(observed.get("registry_release") or "").strip():
         problems.append("no registry release published by FE manifest or /bff/version")
     plugins = manifest.get("pluginArtifacts") or version.get("plugin_artifacts") or []
-    observed["plugin_artifacts"] = [
-        {"plugin_id": p.get("plugin_id") or p.get("pluginId"),
-         "digest_sha256": p.get("digest_sha256") or p.get("digestSha256")}
-        for p in plugins if isinstance(p, Mapping)]
-    if not observed["plugin_artifacts"]:
-        problems.append("no plugin artifact identities published (pluginArtifacts / plugin_artifacts)")
+    if plugins:
+        observed["plugin_artifacts"] = [
+            {"plugin_id": p.get("plugin_id") or p.get("pluginId"),
+             "digest_sha256": p.get("digest_sha256") or p.get("digestSha256")}
+            for p in plugins if isinstance(p, Mapping)]
+        if not observed["plugin_artifacts"]:
+            problems.append("no plugin artifact identities published (pluginArtifacts / plugin_artifacts)")
+    else:
+        observed["plugin_artifacts"] = []
+        try:
+            observed["plugin_artifacts"] = parse_plugin_manifest(fetch(f"{ctx.fe}/plugin-manifest.json"))
+        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            problems.append(f"no plugin artifact identities: /plugin-manifest.json rejected: {exc}")
     return observed, problems
 
 
@@ -746,7 +784,7 @@ def run_fixture_probes(ctx: Context, ledger: Ledger) -> None:
 
 # --------------------------------------------------------------------------- source / PG / browser verifiers
 # Fixture-declared, fail-closed checks.  Source checks read the *checked-out* trees, and only after proving the
-# tree's HEAD is exactly the expected deployed SHA of that repo (BFF = this repo, FE = --fe-repo); a missing or
+# tree's HEAD is exactly the expected deployed SHA of that repo (BFF = --be-repo, FE = --fe-repo); a missing or
 # mismatched tree fails every check bound to it.  Nothing here reads area_attestations.
 
 def _git(repo: Path, *argv: str) -> "tuple[int, str]":
@@ -930,7 +968,11 @@ def run_source_check(ctx: Context, check: Mapping[str, Any]) -> str:
         out = proc.stdout + proc.stderr
         summary = " | ".join(line.strip() for line in out.splitlines() if re.match(r"\s*(Test Files|Tests)\s", line))
         if proc.returncode != 0:
-            raise ProofError(f"vitest rc={proc.returncode}: {summary or out.strip()[-160:]}")
+            detail = summary
+            if not detail:  # e.g. globalSetup threw: the headline sits far above the stack tail
+                headlines = dict.fromkeys(l.strip()[:200] for l in out.splitlines() if re.search(r"Error:|\bFAIL\b", l))
+                detail = " | ".join([*list(headlines)[:5], out.strip()[-320:]])
+            raise ProofError(f"vitest rc={proc.returncode}: {detail}")
         if not re.search(r"Tests\s+\d+ passed", out) or re.search(r"\b(skipped|todo|failed)\b", summary):
             raise ProofError(f"vitest did not pass every test: {summary}")
         return f"vitest {len(files)} file(s): {summary}"
@@ -1226,6 +1268,8 @@ def main(argv: Sequence[str] | None = None, *, transport: Transport | None = Non
     p.add_argument("--static-evidence", help="reviewed JSON with merged / retirement_ledger / strategy_lenses")
     p.add_argument("--fe-repo", type=Path, default=Path(os.environ["ACCEPTANCE_FE_REPO"])
                    if os.environ.get("ACCEPTANCE_FE_REPO") else None)
+    p.add_argument("--be-repo", type=Path, default=REPO_ROOT,
+                   help="checkout of the deployed backend revision (default: the runner's own checkout)")
     p.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = p.parse_args(argv)
     for url in (args.bff_base_url, args.fe_base_url):
@@ -1256,13 +1300,14 @@ def main(argv: Sequence[str] | None = None, *, transport: Transport | None = Non
                   tenant_id=args.tenant_id, foreign_tenant_id=args.foreign_tenant_id, client=client,
                   fixtures=_load_json(args.fixtures), shell=shell if shell is not None else make_ssh_shell(),
                   browser=browser if browser is not None else playwright_browser_check,
-                  fe_repo=args.fe_repo, static=_load_json(args.static_evidence))
-    head = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
+                  be_repo=args.be_repo, fe_repo=args.fe_repo, static=_load_json(args.static_evidence))
+    head = subprocess.run(["git", "-C", str(args.be_repo), "rev-parse", "HEAD"], capture_output=True, text=True,
                           check=False).stdout.strip()
     evidence, report = execute(
         ctx, fetch=fetch or verifier._fetch_json, raw=raw or verifier._fetch_raw, static=_load_json(args.static_evidence),
-        creds=creds, manifest_path=verifier.STORAGE_MANIFEST, head_sha=head if SHA40.fullmatch(head) else "0" * 40,
-        ancestry=ancestry or verifier.make_git_ancestry(REPO_ROOT, args.fe_repo))
+        creds=creds, manifest_path=args.be_repo / "docs" / "operations" / "storage-manifest.json",
+        head_sha=head if SHA40.fullmatch(head) else "0" * 40,
+        ancestry=ancestry or verifier.make_git_ancestry(args.be_repo, args.fe_repo))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(redact(evidence, secrets), indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(redact({"overall_status": report.get("overall_status"),

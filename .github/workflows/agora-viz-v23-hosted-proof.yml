@@ -58,10 +58,18 @@ jobs:
       DEV_DEPLOY_SSH_USER: ${{ vars.NONPROD_REMOTE_USER }}
 
     steps:
-      - name: Checkout dispatched Pantheon revision
+      - name: Checkout dispatched proof runner and fixtures
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout deployed backend revision
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           ref: ${{ inputs.expected_bff_sha }}
+          path: .be-repo
           fetch-depth: 0
           persist-credentials: false
 
@@ -75,10 +83,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Set up Node for execute-plans
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # execute-plans' vitest globalSetup requires the Node Playwright browsers
+      # under CI=1; the Python playwright install below does not provide them.
       - name: Install execute-plans test dependencies
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
-          (cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund)
+          (cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund && npx --no-install playwright install chromium chromium-headless-shell)
 
       - name: Require the dispatched revision and safe dev origins
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
@@ -89,7 +104,9 @@ jobs:
           [[ -n "${CANONICAL_DEV_BFF_URL}" && -n "${CANONICAL_DEV_FE_URL}" ]]
           [[ "${BFF_BASE_URL%/}" == "${CANONICAL_DEV_BFF_URL%/}" ]]
           [[ "${FE_BASE_URL%/}" == "${CANONICAL_DEV_FE_URL%/}" ]]
-          [[ "$(git rev-parse HEAD)" == "${EXPECTED_BFF_SHA}" ]]
+          [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+          [[ "$(git -C .be-repo rev-parse HEAD)" == "${EXPECTED_BFF_SHA}" ]]
+          git merge-base --is-ancestor "${EXPECTED_BFF_SHA}" HEAD
           [[ "$(git -C .fe-repo rev-parse HEAD)" == "${EXPECTED_FE_SHA}" ]]
           [[ -n "${AGORA_HOSTED_OPERATOR_CLIENT_SECRET}" ]]
           [[ -n "${AGORA_HOSTED_PEER_CLIENT_SECRET}" ]]
@@ -235,6 +252,7 @@ jobs:
             --fe-base-url "${FE_BASE_URL}"
             --expected-bff-sha "${EXPECTED_BFF_SHA}"
             --expected-fe-sha "${EXPECTED_FE_SHA}"
+            --be-repo "${GITHUB_WORKSPACE}/.be-repo"
             --fe-repo "${GITHUB_WORKSPACE}/.fe-repo"
             --tenant-id "${TENANT_ID}"
             --foreign-tenant-id "${FOREIGN_TENANT_ID}"
