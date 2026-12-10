@@ -20,6 +20,8 @@ except ImportError:
     _PGVECTOR_AVAILABLE = False
 
 from services.search.filters import (
+    INDEX_WRITE_STATEMENT_TIMEOUT_MS,
+    QUERY_READ_STATEMENT_TIMEOUT_MS,
     E2E_CONNECTOR_ID_PREFIXES,
     E2E_CONTENT_REF_PREFIXES,
     E2E_DATA_ORIGINS,
@@ -188,7 +190,7 @@ class PostgresRetrievalBackend:
         conn = None
         try:
             conn = psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=5,
-                                   options="-c statement_timeout=10000")
+                                   options=f"-c statement_timeout={INDEX_WRITE_STATEMENT_TIMEOUT_MS}")
             if _PGVECTOR_AVAILABLE and not schema_admin:
                 pgvector.psycopg.register_vector(conn)
             with conn.cursor() as cur:
@@ -617,6 +619,7 @@ class PostgresRetrievalBackend:
         access_context: SearchAccessContext | None = None,
         limit: int | None = None,
         exclude_ids: Sequence[str] | None = None,
+        keyword_terms: Sequence[str] | None = None,
     ) -> list[RetrievalHitItem]:
         ctx = context or access_context
         if ctx is None:
@@ -735,6 +738,18 @@ class PostgresRetrievalBackend:
         """
 
         tsquery_sql = "plainto_tsquery('simple', %(lexical_query)s)"
+        # keyword_terms: the keyword leg matches rows containing ANY one term. Each term is segmented
+        # exactly like the index text and becomes its own plainto_tsquery (terms are bound
+        # parameters, never tsquery syntax), joined with the tsquery OR operator. Terms that segment
+        # to nothing are dropped; with none left the leg keeps using the query. The vector leg always
+        # embeds ``query``. Without keyword_terms the SQL above is unchanged.
+        term_queries = [t for t in (_format_lexical_query(term) for term in (keyword_terms or ())) if t.strip()]
+        if term_queries:
+            for idx, term_query in enumerate(term_queries):
+                params[f"keyword_term_{idx}"] = term_query
+            tsquery_sql = "(" + " || ".join(
+                f"plainto_tsquery('simple', %(keyword_term_{idx})s)" for idx in range(len(term_queries))
+            ) + ")"
 
         if mode in ("keyword", "full_text"):
             sql = f"""
@@ -839,6 +854,8 @@ class PostgresRetrievalBackend:
         hits: list[RetrievalHitItem] = []
         with self._get_connection() as conn:
             with conn.cursor() as cur:
+                # Query reads stop below the case-file client limit; index writes keep their own.
+                cur.execute(f"SET LOCAL statement_timeout = {int(QUERY_READ_STATEMENT_TIMEOUT_MS)}")
                 cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (effective_tenant,))
                 if mode in ("semantic", "hybrid"):
                     # Semantic candidates order by distance alone so idx_search_retrieval_embedding
@@ -895,6 +912,8 @@ class PostgresRetrievalBackend:
                 ranker_ver = "postgres-hybrid-rrf-v1"
 
             query_tokens = [tok for tok in re.findall(r"\w+", query.lower()) if tok]
+            if term_queries:
+                query_tokens = list(dict.fromkeys([*query_tokens, *(str(t).strip().lower() for t in keyword_terms or () if str(t).strip())]))
             combined_text = f"{title} {text}".lower()
             matched_terms = tuple(tok for tok in query_tokens if tok in combined_text)
 

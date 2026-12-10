@@ -18,6 +18,29 @@ class SearchCapabilityUnavailableError(SearchPolicyError):
     """Raised when a requested search retrieval mode or capability is unavailable."""
 
 
+# Database statement limits (milliseconds).
+#
+# Query reads (the retrieval SQL of one search and the evidence point reads that validate its hits)
+# are cut off at QUERY_READ_STATEMENT_TIMEOUT_MS, set with SET LOCAL inside the read transaction so
+# the shared connection option is not changed. Index writes and every other statement keep the
+# connection-level INDEX_WRITE_STATEMENT_TIMEOUT_MS they had before.
+#
+# Ordering the limit against the other budgets of one case-file Search call:
+#   gateway refill budget (5 s)  <  query statement limit (6 s)  <  case-file client limit (8 s,
+#   PANTHEON_CASE_FILE_SEARCH_TIMEOUT_SECONDS default; the client clamps it to 1..15 s).
+# The first backend search is not bounded by the refill budget, so it may use up to this limit and
+# still leave 2 s of the default client limit for the query embedding, hit validation and the
+# response; the refill budget only decides whether an additional backend round is started. A
+# statement that outlives its caller is cancelled by the database instead of running on for up to
+# 10 s. An operator who lowers PANTHEON_CASE_FILE_SEARCH_TIMEOUT_SECONDS below 6 s must lower this
+# constant with it; the contract test in test_query_path_statements.py pins the default ordering.
+QUERY_READ_STATEMENT_TIMEOUT_MS = 6000
+INDEX_WRITE_STATEMENT_TIMEOUT_MS = 10000
+
+# Optional keyword leg terms of a v2 query (any one term must match).
+KEYWORD_TERMS_MAX_COUNT = 16
+KEYWORD_TERM_MAX_CHARS = 64
+
 # Test-origin provenance. Records written by the L12 deployed E2E (or another
 # probe connector) are not product evidence. The rule reads only provenance the
 # stored rows already carry: connector id, content ref, bundle/item metadata.
@@ -361,6 +384,26 @@ class CitationResolutionRequest:
             object.__setattr__(self, "source_types", resolved_filters.source_types)
 
 
+def _validated_keyword_terms(terms: Sequence[str] | None) -> tuple[str, ...]:
+    """Bound the optional keyword_terms list; refuse (SearchPolicyError -> HTTP 400) instead of truncating."""
+    if terms is None:
+        return ()
+    if isinstance(terms, str) or not isinstance(terms, (list, tuple)):
+        raise SearchPolicyError("keyword_terms must be a list of strings")
+    if len(terms) > KEYWORD_TERMS_MAX_COUNT:
+        raise SearchPolicyError(f"keyword_terms accepts at most {KEYWORD_TERMS_MAX_COUNT} terms")
+    cleaned: list[str] = []
+    for term in terms:
+        if not isinstance(term, str):
+            raise SearchPolicyError("keyword_terms must be a list of strings")
+        term = term.strip()
+        if len(term) > KEYWORD_TERM_MAX_CHARS:
+            raise SearchPolicyError(f"keyword_terms terms are limited to {KEYWORD_TERM_MAX_CHARS} characters")
+        if term and term not in cleaned:
+            cleaned.append(term)
+    return tuple(cleaned)
+
+
 @dataclass(frozen=True)
 class SearchRequest:
     query: str = ""
@@ -381,6 +424,9 @@ class SearchRequest:
     require_citations: bool = True
     trace_id: str = field(default_factory=lambda: f"trace-search-{uuid4().hex[:12]}")
     filters_applied: Mapping[str, Any] = field(default_factory=dict)
+    # Optional: the keyword leg matches rows containing ANY one of these terms (each segmented with
+    # the index segmentation); the vector leg still uses ``query``. Empty means "use query".
+    keyword_terms: Sequence[str] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         mode = str(self.retrieval_mode or "keyword").strip().lower()
@@ -398,6 +444,7 @@ class SearchRequest:
         if int(self.top_k) <= 0 or int(self.top_k) > 100:
             raise SearchPolicyError("top_k must be between 1 and 100")
 
+        object.__setattr__(self, "keyword_terms", _validated_keyword_terms(self.keyword_terms))
         object.__setattr__(self, "query", str(self.query or "").strip())
         object.__setattr__(self, "top_k", int(self.top_k))
         object.__setattr__(self, "role_refs", _strings(self.role_refs) or ("researcher",))
@@ -494,6 +541,7 @@ class SearchRequest:
             "require_citations": self.require_citations,
             "trace_id": self.trace_id,
             "filters_applied": dict(self.filters_applied),
+            **({"keyword_terms": list(self.keyword_terms)} if self.keyword_terms else {}),
         }
 
     @classmethod
@@ -518,6 +566,7 @@ class SearchRequest:
             require_citations=bool(data.get("require_citations", True)),
             trace_id=str(data.get("trace_id") or f"trace-search-{uuid4().hex[:12]}"),
             filters_applied=dict(data.get("filters_applied") or {}),
+            keyword_terms=list(data.get("keyword_terms") or ()),
         )
 
 

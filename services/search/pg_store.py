@@ -26,6 +26,7 @@ from services.knowledge.evidence.models import EvidenceValidationError
 from services.knowledge.evidence.repository import _UNSCOPED
 from services.source_ingestion.connectors.base import SourceRecord
 
+from .filters import QUERY_READ_STATEMENT_TIMEOUT_MS
 from .index_store import (
     SNAPSHOT_MAX_AGE_SECONDS,
     SNAPSHOT_MAX_COUNT,
@@ -274,8 +275,11 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
             self._loaded_seq += 1
 
     # -- point reads ----------------------------------------------------
-    def _query(self, sql: str, params: tuple[Any, ...]) -> list[Any]:
+    def _query(self, sql: str, params: tuple[Any, ...], *, statement_timeout_ms: int | None = None) -> list[Any]:
         with self._connect() as conn:
+            if statement_timeout_ms is not None:
+                # Transaction-local: the connection's own setting is left alone.
+                conn.execute(f"SET LOCAL statement_timeout = {int(statement_timeout_ms)}")
             return list(conn.execute(sql, params).fetchall())
 
     @staticmethod
@@ -287,9 +291,11 @@ class PostgresStreamingEvidenceRepository(PostgresReadOnlyEvidenceRepository):
         if not object_id:
             return None
         if tenant_id is not _UNSCOPED:
+            # The point read of the query path (hit validation): stops below the case-file client limit.
             rows = self._query(
                 f"SELECT payload FROM {self.table} WHERE record_type = %s AND record_id = %s",
                 (record_type, _scoped_record_id(tenant_id, object_id)),
+                statement_timeout_ms=QUERY_READ_STATEMENT_TIMEOUT_MS,
             )
         else:
             rows = self._query(
