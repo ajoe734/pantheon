@@ -172,8 +172,49 @@
   "post_merge_run": "Re-run on the merged head: lease contract + artifact workflow tests 439 passed, 1 failed (test_dev_root_phase_failure_prevents_release_admission_and_switch, same failure on origin/dev). Every other test file that references the deploy script, workflow or controller (43 files): the set of failing test ids is identical to the same files run on origin/dev (44 ids, none new on this branch, none fixed). Failures need services or data this runner lacks and are listed in the base run."
  },
  "criterion_9_delivery": {
-  "status": "pending",
-  "note": "merged then deployed then accepted. The comparison with the step 1a acceptance Root (stack build, steady-service check, BFF readiness, public smoke; no removed option on any deploy script command line) can only be made from the first Root after the merge; to be appended by the closeout after that Root runs."
+  "status": "accepted",
+  "checked_at": "2026-12-10",
+  "merged": "PR #8694 head b225dd475 merged into dev as e366fc53003c03cc4a616ab72899446e9cd37f74 at 2026-12-10T07:00:19Z",
+  "deployed": {
+   "root_run_id": 48633732654,
+   "payload": "c0c5ccba4a41b2622f8e9be4e61357c78dba28be (contains e366fc530: git merge-base --is-ancestor); frontend 271c822311eb5958b531b08f571f3c0fbb01ebe6",
+   "deploy_script_checkout": ".agora-gate-controller, PANTHEON_DEV_ARTIFACT_CONTROLLER_SHA c0c5ccba4",
+   "jobs": {
+    "deploy": 149464310081,
+    "admit_and_switch": 149498616819,
+    "post_deploy_acceptance": 149537331117
+   },
+   "result": "run success; deploy 2026-12-10T19:55:37Z-20:44:11Z, switch 20:44:15Z-21:41:27Z, acceptance job 21:41:30Z-21:52:35Z",
+   "hosted_readback_by_human_ops": "2026-12-10T21:55Z: /bff/version reads c0c5ccba4 and FE deployment.json bffCommit is c0c5ccba4 (reported in the task row; not re-read by Claude2)"
+  },
+  "earlier_root": "48619569876 (deploy job 149413829183, same payload) was the first nonprod-deploy run created after the merge. It failed in step 'Deploy dev VM stack under lease' with consultation-svc health unhealthy, owned by CONSULT-PANEL-LEASE-RENEWAL-AND-LIVENESS-20261210. Its log has no removed option string. The comparison uses 48633732654, the first run after the merge that completed.",
+  "step_1a_baseline": {
+   "root_run_id": 48358542477,
+   "jobs": {
+    "deploy": 148498383233,
+    "admit_and_switch": 148535851224,
+    "post_deploy_acceptance": 148582548861
+   },
+   "result": "run success"
+  },
+  "log_comparison": {
+   "executed_steps": "non-skipped step names are identical and in the same order: deploy job 34 and 34, admit-and-switch job 15 and 15, post-deploy acceptance job 17 and 17",
+   "method": "gh api repos/ajoe734/pantheon/actions/jobs/<deploy job id>/logs; take text from [remote-deploy] on, skipping echoed script source; replace hex runs of 7-64 characters and then digits with placeholders; keep first occurrence",
+   "normalized_remote_deploy_messages": {
+    "step_1a": 55,
+    "this_root": 55,
+    "common_lines_same_order": true
+   },
+   "only_in_step_1a": [
+    "[remote-deploy] dev Management AI attachment bucket not configured; using local attachment store (path removed by this task)"
+   ],
+   "only_in_this_root": [
+    "[remote-deploy] warning: dangling images timed out after Ns (status N); continuing deployment (disk cleanup, not changed by this task)"
+   ],
+   "stages_present_in_both": "root stack build, steady-service check (paper fleet reconciler ready, all desired workers active), BFF source SHA and strict auth readiness, public ingress verification, exact component verification, component root deployed"
+  },
+  "removed_options": "deploy script command line in job 149464310081: --environment dev --component root --sha --project-id --deadline-seconds --rollback-sha (ALLOW_DIRTY false). grep for strict-functional-checks, STRICT_FUNCTIONAL, BOOTSTRAP_PREDECESSOR, staging-live returns no line in jobs 149464310081 and 149498616819. ADVISORY_CHECK_RESULT lines still record mode advisory.",
+  "release_verdict_outside_this_task": "Human/Ops reports the release-level acceptance verdict of 48633732654 as failed on product probes meeting-review-disposition and paper-pool-drawdown-ladder, owned elsewhere (the acceptance job itself concluded success)."
  },
  "merge_of_8703": "#8703 changed nonprod-deploy.yml, deploy_nonprod_vm.sh and test_dev_environment_lease_deploy_contract.py after the earlier head. Merged with no conflicts; its served-backend baseline (capture/compensation steps, 15 lines in the deploy script, new contract tests) is intact: git diff origin/dev HEAD shows no line of #8703 removed.",
  "artifact_list_check": "every file in git diff --name-only origin/dev...HEAD is in the task artifact list (24 entries); no other file changed"
