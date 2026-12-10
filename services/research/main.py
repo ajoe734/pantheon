@@ -1331,6 +1331,9 @@ def _build_alpha_replication_entry(
         "authority_run_ids": auth_run_ids,
         "last_revalidation_at": q.get("last_revalidation_at") if has_q else None,
         "last_error": q.get("failure_reason") if has_q else None,
+        # CARD-GATE-EVALUATION-READY-20261210: a final gate verdict and a deferral (data/memory) are named, never an error
+        "rejection_reason": q.get("rejection_reason") if has_q else None,
+        "deferred_reason": q.get("deferred_reason") if has_q else None,
         "replay_count": q.get("replay_count") if has_q else None,
         "last_replayed_at": q.get("last_replayed_at") if has_q else None,
         "revalidation_count": q.get("revalidation_count") if has_q else None,
@@ -3660,19 +3663,11 @@ def _active_template_search_run_for_demand(demand: Mapping[str, Any]) -> Optiona
 
 
 def _template_search_market_policy():
-    """Replication-gate PIT history thresholds applied to template search only.
-
-    TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203: applies the existing replication gate minimums
-    (480 observed PIT bars and 730 calendar days) before liquidity ranking so newly listed high-liquidity
-    securities do not enter the 60-symbol dataset and fail every candidate before numerical evaluation.
-    Other governed-dataset consumers retain the default ``MarketPolicy()``."""
+    """Replication-gate PIT history thresholds applied to template search (and the card gate): one definition,
+    ``governed_market_dataset.settled_market_policy``."""
     from services.research import governed_market_dataset as _governed
-    from services.research.replication.gate_config import GateConfig
 
-    return _governed.MarketPolicy(
-        min_history_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS,
-        min_history_calendar_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS,
-    )
+    return _governed.settled_market_policy()
 
 
 def _load_template_search_governed_dataset(
@@ -3712,18 +3707,8 @@ def _load_template_search_governed_dataset(
                     resolved_as_of = _normalize_utc(active_as_of)
                 else:
                     resolved_as_of = _template_search_as_of(_active_template_search_run_for_demand(demand))
-            end_day = _governed.settled_end_day(resolved_as_of)
-            policy = _template_search_market_policy()
-            boundary = _governed.build_market_boundary(end_date=end_day, now=resolved_as_of, policy=policy)
-            _governed.refuse_stale_boundary(boundary, end_day)
-            dataset = _governed.dataset_for(
-                boundary,
-                strategy_id=str(demand["demand_id"]),
-                verify_pit_history=True,
-            )
-            dataset["market_boundary"]["end_day"] = end_day
-            dataset["boundary_exclusions"] = dict(boundary.exclusions)
-            return dataset
+            return _governed.load_settled_market_dataset(
+                strategy_id=str(demand["demand_id"]), as_of=resolved_as_of, policy=_template_search_market_policy())
         except _governed.GovernedMarketDatasetError as exc:
             raise ValueError(str(exc)) from exc
     dataset = _RETRAIN_DATASET_LOADER({"strategy_id": demand["demand_id"]}, {}) if callable(_RETRAIN_DATASET_LOADER) else None

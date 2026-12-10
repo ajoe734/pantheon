@@ -184,6 +184,41 @@ def refuse_stale_boundary(boundary: MarketBoundary, end_day: str) -> None:
             f" (limit {boundary.policy.max_stale_calendar_days})")
 
 
+def settled_market_policy() -> MarketPolicy:
+    """Replication-gate PIT history thresholds (480 observed bars, 730 calendar days) applied before liquidity
+    ranking, so newly listed high-liquidity securities never enter the 60-symbol dataset and fail every candidate
+    before numerical evaluation. Shared by template search and the hypothesis-card gate."""
+    from services.research.replication.gate_config import GateConfig
+
+    return MarketPolicy(
+        min_history_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS,
+        min_history_calendar_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS,
+    )
+
+
+def load_settled_market_dataset(
+    *, strategy_id: str, as_of: datetime, env: Mapping[str, str] | None = None,
+    policy: MarketPolicy | None = None,
+) -> dict[str, Any]:
+    """The one governed whole-market dataset read of template search and the card gate.
+
+    The window ends at the settled end day of ``as_of`` (``settled_end_day``), the boundary applies the 480-bar and
+    730-day history policy, a store too old for that end day is refused (``daily_bars_store_stale``), up to
+    ``MAX_DATASET_SYMBOLS`` of the most liquid symbols are read and every selected symbol's PIT bars are verified
+    after the ``available_time`` filter. ``dataset['dataset_id']`` is the snapshot actually read.
+    Raises ``GovernedMarketDatasetError`` with a readable ``<code>: <detail>`` reason; never falls back."""
+    value = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+    value = value.astimezone(timezone.utc)
+    end_day = settled_end_day(value)
+    env_kwargs = {} if env is None else {"env": env}  # callers that pass no env keep the exact historical call shape
+    boundary = build_market_boundary(end_date=end_day, now=value, policy=policy or settled_market_policy(), **env_kwargs)
+    refuse_stale_boundary(boundary, end_day)
+    dataset = dataset_for(boundary, strategy_id=strategy_id, verify_pit_history=True, **env_kwargs)
+    dataset["market_boundary"]["end_day"] = end_day
+    dataset["boundary_exclusions"] = dict(boundary.exclusions)
+    return dataset
+
+
 def _reader(root: Path):
     os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
     try:
