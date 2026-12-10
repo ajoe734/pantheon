@@ -1,25 +1,27 @@
 {
-  "task": "AGORA-VIZ-R2-HOSTED-PROOF-FIXTURES-20261209",
-  "status": "partial_fail_closed",
-  "acceptance_claimed": false,
-  "delivered": {
-    "fixtures": "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json: widget_payload and template_payload (accepted by the real Library POST /assets validator via TestClient), writer_budget_sql for all 21 WRITER_CEILINGS keys (parsed with the PostgreSQL grammar via pglast; not executed, no Postgres available), hosted_active_users_sql (measured, not hard-coded), workspace_ids.peer=auto, plugin_status_context=auto, one real probe (Data V2 unsupported request_version -> 422). Update 2026-12-10: widget_registry.v4 vega_widget_payload (renderer_adapter=vega_lite, pins vega_lite 6.5.0/vega 6.4.0/vega_interpreter 2.3.2 = execute-plans package.json) and plugin_widget_payload (candidate_funnel, approved candidate-funnel-bars 1.1.0 + digest) created and published through the real LibraryService via TestClient; plugin_widget_ids set; journey_5 now passes against ContractBff.",
-    "static_evidence": "static-evidence.json: 18 merged R2 PRs (14 ajoe734/pantheon, 4 ajoe734/execute-plans) with merge commits from gh; retirement_ledger 9 retired rows + 2 KEEP rows, checked against pantheon dev and execute-plans dev 95a26459a635; strategy_lenses winner_branch/breakout_momentum/statistical_arbitrage from lenses.py.",
-    "runner": "scripts/run_agora_viz_v23_hosted_proof.py: resolve_auto_fixtures() resolves workspace_ids.peer and plugin_status_context from GET /bff/agora/trading-room/workspaces/lookup; failure fails closed and is recorded in notes.",
-    "tests": "scripts/test_run_agora_viz_v23_hosted_proof.py + scripts/test_verify_agora_viz_v22_hosted_acceptance.py: 102 passed. All source_checks were additionally executed locally against pantheon (this branch) and execute-plans dev 0893348 with FE deps installed: every check passed (pytest and vitest included).",
-    "verifiers": "scripts/run_agora_viz_v23_hosted_proof.py: new fail-closed engines run_source_checks (files_sha_equal, grep_present/absent, path_exists, json_equals, ancestor, merged_prs_ancestors, pytest, fe_vitest), run_pg_checks (read-only SQL via remote_psql) and run_browser_checks. Source checks require the checkout HEAD to equal expected_bff_sha / expected_fe_sha (--fe-repo); a skipped pytest/vitest, missing checkout or contradiction is a failed outcome. fixtures.json binds 32 of the 36 previously unproven keys to such observations. static area_attestations never flip a key.",
-    "workflow": "agora-viz-v23-hosted-proof.yml checks out ajoe734/execute-plans at inputs.expected_fe_sha (COORDINATION_REPO_TOKEN, fetch-depth 0, path .fe-repo, persist-credentials false), runs npm ci --ignore-scripts there, verifies its HEAD, and passes --fe-repo."
-  },
-  "deviations_from_brief": [
-    "overall_status=passed with unproven_keys=[] is NOT achieved and no hosted run was executed (no DEV_BFF_DEV_LOGIN_*/DEV_DEPLOY_SSH_* secrets here). Four keys have no honest executable verifier yet and stay unproven/false: plugin_runtime.d1_trace.ci (execute-plans has no CI step that runs the plugin manifest check), product_boundaries.negative_controls.no_internal_identity_leak_ui, vega_lite.checks.measured_budget and resource_operation.checks.per_route_renderer_build_costs (both need a vite production build, which needs VITE_GCP_IDENTITY_API_KEY and a budget definition that does not exist; inventing thresholds would be fabrication).",
-    "Several keys are bound to existing BE pytest / FE vitest suites rather than live HTTP probes because the BFF exposes no route that observes them (e.g. Data V2 PIT/null/parity run in the BE evaluator tests). PG-backed pytest cases skip without Postgres and therefore count as unproven; migration_backfill/journey_10 are bound to live read-only PG16 checks instead.",
-    "The BFF has no GET/POST /bff/agora/trading-room/workspaces route; peer workspace discovery uses GET /bff/agora/trading-room/workspaces/lookup."
-  ],
-  "unproven_keys": [
-    "plugin_runtime.d1_trace.ci",
-    "product_boundaries.negative_controls.no_internal_identity_leak_ui",
-    "resource_operation.checks.per_route_renderer_build_costs",
-    "vega_lite.checks.measured_budget"
-  ],
-  "not_executed": "No hosted run (no secrets). pg_checks, live probes and the Playwright path were exercised only against test doubles."
+ "task": "AGORA-VIZ-R2-HOSTED-PROOF-FIXTURES-20261209",
+ "status": "partial_fail_closed",
+ "acceptance_claimed": false,
+ "delivered": {
+  "fixtures": "docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json: widget_payload and template_payload (accepted by the real Library POST /assets validator via TestClient), writer_budget_sql for all 21 WRITER_CEILINGS keys (parsed with the PostgreSQL grammar via pglast; not executed, no Postgres available), hosted_active_users_sql (measured, not hard-coded), workspace_ids.peer=auto, plugin_status_context=auto, one real probe (Data V2 unsupported request_version -> 422). Update 2026-12-10: widget_registry.v4 vega_widget_payload (renderer_adapter=vega_lite, pins vega_lite 6.5.0/vega 6.4.0/vega_interpreter 2.3.2 = execute-plans package.json) and plugin_widget_payload (candidate_funnel, approved candidate-funnel-bars 1.1.0 + digest) created and published through the real LibraryService via TestClient; plugin_widget_ids set; journey_5 now passes against ContractBff.",
+  "static_evidence": "static-evidence.json: 18 merged R2 PRs (14 ajoe734/pantheon, 4 ajoe734/execute-plans) with merge commits from gh; retirement_ledger 9 retired rows + 2 KEEP rows, checked against pantheon dev and execute-plans dev 95a26459a635; strategy_lenses winner_branch/breakout_momentum/statistical_arbitrage from lenses.py.",
+  "runner": "scripts/run_agora_viz_v23_hosted_proof.py: resolve_auto_fixtures() resolves workspace_ids.peer and plugin_status_context from GET /bff/agora/trading-room/workspaces/lookup; failure fails closed and is recorded in notes.",
+  "tests": "scripts/test_run_agora_viz_v23_hosted_proof.py + scripts/test_verify_agora_viz_v22_hosted_acceptance.py: 102 passed. All source_checks were additionally executed locally against pantheon (this branch) and execute-plans dev 0893348 with FE deps installed: every check passed (pytest and vitest included).",
+  "verifiers": "scripts/run_agora_viz_v23_hosted_proof.py: new fail-closed engines run_source_checks (files_sha_equal, grep_present/absent, path_exists, json_equals, ancestor, merged_prs_ancestors, pytest, fe_vitest), run_pg_checks (read-only SQL via remote_psql) and run_browser_checks. Source checks require the checkout HEAD to equal expected_bff_sha / expected_fe_sha (--fe-repo); a skipped pytest/vitest, missing checkout or contradiction is a failed outcome. fixtures.json binds 32 of the 36 previously unproven keys to such observations. static area_attestations never flip a key.",
+  "workflow": "agora-viz-v23-hosted-proof.yml checks out ajoe734/execute-plans at inputs.expected_fe_sha (COORDINATION_REPO_TOKEN, fetch-depth 0, path .fe-repo, persist-credentials false), runs npm ci --ignore-scripts there, verifies its HEAD, and passes --fe-repo.",
+  "review_fixes_2026_12_10": "fixtures.json compacted to <=400 lines (diff_budget); pg_checks library-normalized-tables threshold corrected to gte 9 (001_agora_library_and_idempotency.sql defines 9 library_* tables; contract test derives the count from the migration); static-evidence adds pantheon#8715 (LIB-V3) and execute-plans#1222 (REGISTRY-V4-SYNC-FE), 20 PRs; grep_absent fails closed when a target path is missing at the sha."
+ },
+ "deviations_from_brief": [
+  "overall_status=passed with unproven_keys=[] is NOT achieved and no hosted run was executed (no DEV_BFF_DEV_LOGIN_*/DEV_DEPLOY_SSH_* secrets here). Four keys have no honest executable verifier yet and stay unproven/false: plugin_runtime.d1_trace.ci (execute-plans has no CI step that runs the plugin manifest check), product_boundaries.negative_controls.no_internal_identity_leak_ui, vega_lite.checks.measured_budget and resource_operation.checks.per_route_renderer_build_costs (both need a vite production build, which needs VITE_GCP_IDENTITY_API_KEY and a budget definition that does not exist; inventing thresholds would be fabrication).",
+  "Several keys are bound to existing BE pytest / FE vitest suites rather than live HTTP probes because the BFF exposes no route that observes them (e.g. Data V2 PIT/null/parity run in the BE evaluator tests). PG-backed pytest cases skip without Postgres and therefore count as unproven; migration_backfill/journey_10 are bound to live read-only PG16 checks instead.",
+  "The BFF has no GET/POST /bff/agora/trading-room/workspaces route; peer workspace discovery uses GET /bff/agora/trading-room/workspaces/lookup.",
+  "Four keys remain without an honest verifier and are NOT claimed: plugin_runtime.d1_trace.ci (execute-plans has no CI job running generate-plugin-manifest.mjs --check), measured_budget and per_route_renderer_build_costs (no vega/per-route budget definition exists in execute-plans; scripts/bundle-budget-check.mjs only budgets management index/evidence chunks; needs a production vite build), no_internal_identity_leak_ui (no served-FE assertion exists upstream). Inventing thresholds would be fabrication; follow-up needs an upstream FE task defining them. overall_status=passed is therefore not achievable yet."
+ ],
+ "unproven_keys": [
+  "plugin_runtime.d1_trace.ci",
+  "product_boundaries.negative_controls.no_internal_identity_leak_ui",
+  "resource_operation.checks.per_route_renderer_build_costs",
+  "vega_lite.checks.measured_budget"
+ ],
+ "not_executed": "No hosted run (no secrets). pg_checks, live probes and the Playwright path were exercised only against test doubles."
 }

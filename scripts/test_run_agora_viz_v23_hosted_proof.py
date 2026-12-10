@@ -794,7 +794,7 @@ def test_committed_fixtures_are_well_formed_and_target_only_known_keys():
 def test_committed_static_evidence_satisfies_verifier_static_checks():
     static = _load("static-evidence.json")
     prs = static["merged"]["pull_requests"]
-    assert len(prs) == 18 and {p["repo"] for p in prs} == {"ajoe734/pantheon", "ajoe734/execute-plans"}
+    assert len(prs) == 20 and {p["repo"] for p in prs} == {"ajoe734/pantheon", "ajoe734/execute-plans"}
     assert all(p["merged"] is True and verifier.SHA40.fullmatch(p["merge_commit"]) for p in prs)
     rep = verifier.Report()
     verifier.check_retirement(rep, {"retirement_ledger": static["retirement_ledger"]})
@@ -901,6 +901,7 @@ def test_source_checks_pass_only_on_real_observations(tmp_path):
     {"type": "grep_present", "repo": "be", "path": "a/code.py", "patterns": ["def missing"]},
     {"type": "grep_absent", "repo": "fe", "pattern": "const a", "paths": ["src"]},
     {"type": "path_exists", "repo": "fe", "paths": ["src/nope.ts"]},
+    {"type": "grep_absent", "repo": "fe", "pattern": "zzz_never", "paths": ["src_missing"]},
     {"type": "json_equals", "repo": "be", "path": "a/reg.json", "pointer": "v", "equals": 2},
     {"type": "ancestor", "repo": "be", "commit": "1" * 40},
     {"type": "path_exists", "repo": "be", "paths": ["../etc/passwd"]},
@@ -1009,3 +1010,23 @@ def test_workflow_checks_out_fe_sha_and_passes_fe_repo():
     assert "token: ${{ secrets.COORDINATION_REPO_TOKEN }}" in wf and "path: .fe-repo" in wf
     assert "fetch-depth: 0" in wf and "persist-credentials: false" in wf
     assert '--fe-repo "${GITHUB_WORKSPACE}/.fe-repo"' in wf and "npm ci --ignore-scripts" in wf
+
+
+def test_committed_pg_checks_pass_against_the_migrations_real_library_table_count(monkeypatch):
+    monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    """The hosted threshold must match what 001_agora_library_and_idempotency.sql actually creates."""
+    sql = (Path(__file__).resolve().parents[1] / "services/control-plane/bff/agora/trading_room/migrations/001_agora_library_and_idempotency.sql").read_text()
+    created = len(set(re.findall(r'CREATE TABLE IF NOT EXISTS "\$\{AGORA_SCHEMA\}"\."(library_[a-z_]+)"', sql)))
+    fx = _load("fixtures.json")
+    ctx = make_ctx(None, {"pg_checks": fx["pg_checks"]})
+    ctx.shell = lambda cmd: (0, f"{created}\n" if "information_schema" in cmd else "0\n")
+    ledger = runner.Ledger()
+    runner.run_pg_checks(ctx, ledger)
+    for key in {k for c in fx["pg_checks"] for k in c["keys"]}:
+        assert ledger.proven(key), (key, [o.detail for o in ledger.outcomes[key]])
+
+
+def test_static_evidence_records_lib_v3_and_registry_v4_sync_prs():
+    prs = {(p["repo"], p["number"]): p["merge_commit"] for p in _load("static-evidence.json")["merged"]["pull_requests"]}
+    assert prs[("ajoe734/pantheon", 8715)] == "dcb6686a85143a496a3c1ffd46ad1d32d9112a62"
+    assert prs[("ajoe734/execute-plans", 1222)] == "08933480e0df4b027f4e2cf99792fb6da029c2c0"

@@ -781,6 +781,12 @@ def _read_blob(repo: Path, sha: str, path: str) -> bytes:
     return proc.stdout
 
 
+def _git_tree_exists(repo: Path, sha: str, rel: str) -> None:
+    rc, _ = _git(repo, "cat-file", "-e", f"{sha}:{_safe_rel(rel)}")
+    if rc != 0:
+        raise ProofError(f"{rel} not present at {sha[:12]}; grep_absent fails closed")
+
+
 def _canonical_json_sha(raw_bytes: bytes) -> str:
     return hashlib.sha256(json.dumps(json.loads(raw_bytes), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -812,6 +818,8 @@ def run_source_check(ctx: Context, check: Mapping[str, Any]) -> str:
                 raise ProofError(f"{check['path']} lacks /{pattern}/")
         return f"{check['path']} contains {len(check['patterns'])} required pattern(s)"
     if kind == "grep_absent":
+        for rel in check["paths"]:
+            _git_tree_exists(repo, sha, rel)
         rc, out = _git(repo, "grep", "-I", "-l", "-E", check["pattern"], sha, "--", *[_safe_rel(p) for p in check["paths"]])
         if rc == 0:
             raise ProofError(f"/{check['pattern']}/ still present in {out.strip().splitlines()[:3]}")
