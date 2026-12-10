@@ -256,7 +256,8 @@ empty result as today) and the smoke scripts.
 ## 4. Steps
 
 One step at a time. The next opens after the previous one is served and its
-check has passed on hosted dev.
+check has passed on hosted dev. One exception, approved on 2026-12-10: 1c runs
+alongside 1b, because 1b cannot pass its check for 2330 before 1c is served.
 
 | Step | Change | Check on hosted dev |
 |---|---|---|
@@ -290,7 +291,11 @@ space recovered is measured in step 2, not assumed here.
 
 1. Step 1: approved on 2026-12-10 (1a and 1b).
 2. Retire the older snapshots of the same page from the search index (1c). Source
-   records stay.
+   records stay. Approved on 2026-12-10 and opened as
+   `SEARCH-INDEX-ONE-ROW-PER-PAGE-20261210`. A board page such as the cmoney forum
+   page holds many posts in one capture, so its older posts leave the index.
+   Splitting a board page into posts is a collector change for the market data
+   owner, recorded as a residual in the register.
 3. Take market rows out of the research search index (step 2).
 4. Delete the code in 2.6 after the second check (step 3).
 
