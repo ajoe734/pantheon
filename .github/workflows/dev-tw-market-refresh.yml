@@ -329,6 +329,85 @@ jobs:
           print(f"TAIFEX contract refresh outcome recorded: status={status} reason={reason}")
           PY
 
+      - name: Execute bounded FinMind KBar 1m refresh
+        # Non-blocking, post-close only (KBar publishes after 15:50 Asia/Taipei): afternoon crons and manual
+        # dispatch. Reuses the INTRADAY-EXISTING-OWNER-WRITER-20261204 owner path (connector config upsert,
+        # active-universe schedule, run-scheduled). No new schedule, daemon, table or writer; tw_price_daily
+        # official truth is untouched. A missing token, 402 or any provider error is a recorded outcome,
+        # never a failed official close refresh.
+        if: ${{ env.REFRESH_SLOT != '0 7 * * 1-5' && env.REFRESH_SLOT != '0 8 * * 1-5' && env.REFRESH_SLOT != 'broker_window' }}
+        id: finmind_kbar_1m_refresh
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS: 900
+          DEV_DEPLOY_DEADLINE_SECONDS: 840
+          PANTHEON_DEPLOY_WORKTREE_ROOT: ${{ vars.DEV_DEPLOY_WORKTREE_ROOT }}
+          TARGET_ENV: dev
+          PANTHEON_ENVIRONMENT_LEASE_TOKEN: ${{ secrets.COORDINATION_REPO_TOKEN }}
+          PANTHEON_DEV_ENVIRONMENT_LEASE_STATE_FILE: ${{ steps.lease.outputs.ld }}/state.json
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_PID_FILE: ${{ steps.lease.outputs.ld }}/heartbeat.pid
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_IDENTITY_FILE: ${{ steps.lease.outputs.ld }}/heartbeat-identity.json
+          PANTHEON_DEV_ENVIRONMENT_LEASE_FAILURE_FILE: ${{ steps.lease.outputs.ld }}/heartbeat-failure.json
+          PANTHEON_DEV_ENVIRONMENT_LEASE_HEARTBEAT_LOG: ${{ steps.lease.outputs.ld }}/heartbeat.log
+          PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS: api.finmindtrade.com
+          PANTHEON_COLLECTOR_HOST: ${{ vars.PANTHEON_COLLECTOR_HOST }}
+          PANTHEON_COLLECTOR_BUNDLE_TOKEN: ${{ secrets.PANTHEON_COLLECTOR_BUNDLE_TOKEN }}
+          FINMIND_API_TOKEN: ${{ secrets.FINMIND_API_TOKEN }}
+          REFRESH_OUTPUT_PATH: ${{ runner.temp }}/tw-finmind-kbar-1m-refresh-outcome.json
+          FORCE_REFRESH: ${{ inputs.force || false }}
+          PANTHEON_RUN_HOSTS: ${{ steps.plan.outputs.hosts }}
+          PANTHEON_RUN_FINMIND: ${{ steps.plan.outputs.finmind }}
+          PANTHEON_RUN_MAX_RECORDS: ${{ steps.plan.outputs.max_records }}
+        run: |
+          refresh_rc=0
+          skip_reason=""
+          if [[ -z "${FINMIND_API_TOKEN}" ]]; then
+            skip_reason="missing_credential"
+          elif [[ "${PANTHEON_RUN_FINMIND}" != "true" ]]; then
+            skip_reason="run_plan_has_no_finmind"
+          elif [[ "$(TZ=Asia/Taipei date +%H%M)" < "1550" ]]; then
+            # Cheap local clock gate before any SSH/lease work: KBar publishes after 15:50 Asia/Taipei.
+            skip_reason="not_yet_published_before_1550_taipei"
+          fi
+          if [[ -n "${skip_reason}" ]]; then
+            printf '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","log":"","reason":"%s","status":"skipped"}\n' "${skip_reason}" > "${REFRESH_OUTPUT_PATH}"
+            echo "FinMind KBar 1m refresh skipped: ${skip_reason}"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              echo "- FinMind KBar 1m (non-blocking): status=skipped reason=${skip_reason}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+            exit 0
+          fi
+          rc_file="${RUNNER_TEMP}/kbar-1m-step-rc.txt"
+          rm -f "${rc_file}"
+          export RC_FILE="${rc_file}"
+          # The guarded command always exits 0 so a KBar failure never quarantines the dev lease for the
+          # downstream finmind_refresh/chip_refresh/fundamentals steps; the real exit code is read back
+          # from RC_FILE (same pattern as the refresh step).
+          .lease-controller/scripts/run_with_dev_environment_lease.sh \
+            bash -c '
+              force_arg=()
+              [[ "${FORCE_REFRESH}" == "true" ]] && force_arg=(--force)
+              rc=0
+              run_args=(--bounded-runtime-run --run-hosts "${PANTHEON_RUN_HOSTS}" --run-max-records "${PANTHEON_RUN_MAX_RECORDS}" --run-finmind)
+              ./scripts/deploy_nonprod_vm.sh --refresh-only --non-blocking "${force_arg[@]}" "${run_args[@]}" --connector-id tw-finmind-kbar-1m --allowed-hosts api.finmindtrade.com --dataset tw_price_1m --output "${REFRESH_OUTPUT_PATH}" || rc=$?
+              echo "${rc}" > "${RC_FILE}"
+              exit 0
+            ' || refresh_rc=$?
+          if [[ "${refresh_rc}" == "0" ]]; then
+            refresh_rc="$(tr -d '[:space:]' < "${rc_file}" 2>/dev/null || true)"
+            refresh_rc="${refresh_rc:-unknown}"
+          fi
+          if [[ ! -s "${REFRESH_OUTPUT_PATH}" ]]; then
+            printf '{"connector_id":"tw-finmind-kbar-1m","dataset":"tw_price_1m","log":"","reason":"exit_%s","status":"failed"}\n' "${refresh_rc}" > "${REFRESH_OUTPUT_PATH}"
+          fi
+          echo "FinMind KBar 1m refresh rc=${refresh_rc} (non-blocking)"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("FinMind KBar 1m outcome: status=%s reason=%s" % (d.get("status"), d.get("reason")))' "${REFRESH_OUTPUT_PATH}" || true
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d.get("receipt") if isinstance(d.get("receipt"), dict) else d; print("- FinMind KBar 1m (non-blocking): status=%s reason=%s intraday_status=%s" % (d.get("status"), d.get("reason"), r.get("intraday_status") or d.get("intraday_status") or "n/a"))' "${REFRESH_OUTPUT_PATH}" >> "${GITHUB_STEP_SUMMARY}" || true
+          fi
+          exit 0
+
       - name: Execute bounded FinMind broker branch refresh
         # Dedicated collection windows; ordinary dispatch retains the original short profile when its window is open.
         if: ${{ steps.broker_preflight.outputs.complete != 'true' && steps.plan.outputs.broker_window_open == 'true' && (env.REFRESH_SLOT == 'broker_window' || github.event_name == 'workflow_dispatch') }}
@@ -710,6 +789,7 @@ jobs:
             ${{ runner.temp }}/tw-finmind-monthly-revenue-refresh-outcome.json
             ${{ runner.temp }}/tw-finmind-quarterly-statements-refresh-outcome.json
             ${{ runner.temp }}/tw-finmind-valuation-refresh-outcome.json
+            ${{ runner.temp }}/tw-finmind-kbar-1m-refresh-outcome.json
 
       - name: Stop heartbeat and release lease
         if: ${{ always() && steps.lease.outcome == 'success' }}

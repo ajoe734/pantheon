@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -2237,3 +2238,79 @@ def test_lease_step_uses_job_token_no_new_secret_and_isolates_token_from_pinned_
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert len(acquires) == 1
     assert details["acquire_envs"] == [{"has_github_token": False, "has_lease_token": True}]
+
+
+def test_kbar_1m_step_is_non_blocking_post_close_and_reuses_the_bounded_lane():
+    steps = _load_workflow()["jobs"]["refresh"]["steps"]
+    ids = [s.get("id") for s in steps]
+    step = next(s for s in steps if s.get("id") == "finmind_kbar_1m_refresh")
+    assert step["continue-on-error"] is True
+    env = step["env"]
+    # connector id / dataset come from --connector-id / --dataset (deploy script exports them); the
+    # fixed-env contract only allows a closed set of SOURCE_INGEST_BOUNDED_CONNECTOR_ID values.
+    assert "SOURCE_INGEST_BOUNDED_CONNECTOR_ID" not in env
+    assert env["PANTHEON_COLLECTOR_HOST"] == "${{ vars.PANTHEON_COLLECTOR_HOST }}"
+    assert env["PANTHEON_COLLECTOR_BUNDLE_TOKEN"] == "${{ secrets.PANTHEON_COLLECTOR_BUNDLE_TOKEN }}"
+    assert env["PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS"] == "api.finmindtrade.com"
+    assert env["FINMIND_API_TOKEN"] == "${{ secrets.FINMIND_API_TOKEN }}"
+    run = step["run"]
+    assert "--non-blocking" in run and "--connector-id tw-finmind-kbar-1m" in run
+    assert "--allowed-hosts api.finmindtrade.com --dataset tw_price_1m" in run
+    assert "missing_credential" in run and run.rstrip().endswith("exit 0")
+    assert 'echo "${FINMIND_API_TOKEN}"' not in run
+    # post-close slots only: never the 07:00Z / 08:00Z morning crons or the dedicated broker window
+    cond = step["if"]
+    for slot in ("'0 7 * * 1-5'", "'0 8 * * 1-5'", "'broker_window'"):
+        assert f"env.REFRESH_SLOT != {slot}" in cond
+    # layout: after the official refresh and the fundamentals step, before re-arm and the steady restore
+    assert ids.index("refresh") < ids.index("taifex_refresh") < ids.index("finmind_kbar_1m_refresh")
+    assert ids.index("finmind_kbar_1m_refresh") < ids.index("finmind_refresh") < ids.index("finmind_fundamentals_refresh")
+    assert ids.index("finmind_kbar_1m_refresh") < ids.index("steady_check")
+    # 0 new cron schedules, 0 new jobs
+    wf = _load_workflow()
+    assert len(wf[True]["schedule"]) == 4 and list(wf["jobs"]) == ["refresh"]
+    # the official close refresh and the lease release do not depend on the KBar outcome
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "steps.finmind_kbar_1m_refresh.outcome" not in text
+    assert "tw-finmind-kbar-1m-refresh-outcome.json" in text
+
+
+def test_kbar_1m_step_distinguishes_skip_reasons_and_writes_summary_line():
+    wf = yaml.safe_load((ROOT / ".github/workflows/dev-tw-market-refresh.yml").read_text())
+    step = next(st for st in next(iter(wf["jobs"].values()))["steps"] if st.get("id") == "finmind_kbar_1m_refresh")
+    run = step["run"]
+    assert "run_plan_has_no_finmind" in run and "missing_credential" in run
+    assert run.index('skip_reason="missing_credential"') < run.index('skip_reason="run_plan_has_no_finmind"')
+    assert run.count("GITHUB_STEP_SUMMARY") >= 2 and "FinMind KBar 1m (non-blocking)" in run
+    assert step["continue-on-error"] is True and run.rstrip().endswith("exit 0")
+
+
+def test_kbar_1m_step_pre_ssh_clock_skip_and_rc_file_lease_isolation():
+    wf = _load_workflow()
+    step = next(st for st in wf["jobs"]["refresh"]["steps"] if st.get("id") == "finmind_kbar_1m_refresh")
+    run = step["run"]
+    guard = run.index(".lease-controller/scripts/run_with_dev_environment_lease.sh")
+    # cheap local Taipei clock skip happens before any SSH/lease work
+    clock = run.index("TZ=Asia/Taipei date +%H%M")
+    assert clock < guard and 'skip_reason="not_yet_published_before_1550_taipei"' in run
+    assert run.index('skip_reason="not_yet_published_before_1550_taipei"') < guard
+    # RC_FILE pattern: the guarded bash -c always exits 0 so a KBar failure never quarantines the lease
+    assert 'export RC_FILE="${rc_file}"' in run
+    inner = run[guard:]
+    assert 'echo "${rc}" > "${RC_FILE}"' in inner
+    assert inner.index('echo "${rc}" > "${RC_FILE}"') < inner.index("exit 0\n  '")
+    assert "|| rc=$?" in inner and '< "${rc_file}"' in run
+
+
+def test_kbar_1m_runs_before_the_broker_window_imminent_guard():
+    import subprocess
+    # routine 10:50Z dispatch: preflight starts ~10:56Z after taifex_refresh -> proceeds; 11:09Z -> skip
+    py = (ROOT / "scripts/finmind_kbar_1m_preflight.py").read_text(encoding="utf-8")
+    assert "broker_window_imminent" in py
+    def verdict(now):
+        env = {**os.environ, "PANTHEON_REFRESH_PREFLIGHT_NOW": now, "PYTHONPATH": str(ROOT)}
+        out = subprocess.run([sys.executable, "-c", py], env=env, capture_output=True, text=True, cwd=ROOT).stdout
+        return json.loads(out.strip().splitlines()[-1])
+    assert verdict("2026-12-09T10:56:00Z")["status"] == "proceed"
+    late = verdict("2026-12-09T11:09:00Z")
+    assert (late["status"], late["reason"]) == ("skipped", "broker_window_imminent")
