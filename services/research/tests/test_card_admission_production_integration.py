@@ -184,6 +184,21 @@ class World:
 
         store_root = store_from_records(tmp_path / "market_data_store", dataset["records"])
         monkeypatch.setattr(gmd, "_as_of", lambda now: datetime(2026, 11, 2, tzinfo=timezone.utc))
+        # CARD-GATE-EVALUATION-READY-20261210: a card is evaluated on the dataset read at gate time through the one
+        # shared loader. The recorded bars are 2 symbols over a short window, so the loader's 480-bar policy and
+        # settled-day rules are exercised in test_card_gate_evaluation_ready.py; here the loader reads the recorded
+        # store as it is (a "current" snapshot that equals the compile-time pin).
+        real_resolve = gmd.resolve_governed_dataset
+        monkeypatch.setattr(
+            gmd, "load_settled_market_dataset",
+            lambda *, strategy_id, as_of, env=None, policy=None: real_resolve(
+                root=store_root, now=lambda: datetime(2026, 11, 2, tzinfo=timezone.utc), strategy_id=strategy_id))
+        from services.research import template_demand_search as _tds
+
+        # the weekly template evaluation thread would run a batch of its own and hold the evaluation lock
+        monkeypatch.setattr(controller, "start_template_evaluation", lambda config: None)
+        monkeypatch.setattr(_tds, "process_rss_bytes", lambda *a, **k: 100 * 1024 * 1024)
+        monkeypatch.setattr(_tds, "container_memory_limit_bytes", lambda *a, **k: 768 * 1024 * 1024)
         # the card binds to the governed market reference (as the distillation env does), not a persona dataset
         monkeypatch.setattr(card_candidate, "_dataset", lambda: dataset)
         env = {
@@ -367,13 +382,17 @@ def test_paper_record_to_gated_admission_on_the_governed_market_end_to_end(tmp_p
     (row,) = [r for r in rows.json() if r["strategy_spec_id"] == registry_id]
     assert row["demand_ref"] == demand["demand_id"] and row["persona_id"] == PERSONA
     assert state["reconcile"]["card_path"] == {"enabled": True, "reason": None, "missing": [], "error": None}
-    # the worker health file records the refusal as an acknowledged gate failure of this spec
-    (refused,) = state["reconcile"]["errors"]
-    assert state["reconcile"]["processed"] == 1 and refused["strategy_spec_id"] == registry_id
-    assert refused["failure_acknowledged"] is True and "real_backtest_validation" in refused["error"]
+    # the worker health file records the refusal as a final verdict of this spec (not a retryable failure)
+    assert state["reconcile"]["errors"] == []
+    assert state["reconcile"]["processed"] == 1 and state["reconcile"]["rejected_strategy_spec_ids"] == [registry_id]
+    from services.research.alpha_replication.queue import AlphaReplicationQueue
+
+    queue_entry = AlphaReplicationQueue(world.owners.data_dir).get_entry(TENANT, registry_id)
+    assert queue_entry["status"] == "rejected" and queue_entry["attempt_count"] == 1
+    assert any(c["criterion_id"] == "real_backtest_validation" and not c["passed"]
+               for c in queue_entry["gate_result"]["criteria"])
     # the gate run the worker recorded for the spec carries the refusal (what the run list / board shows)
     from services.research.alpha_replication.revalidation_worker import AlphaRevalidationWorker
-    from services.research.alpha_replication.queue import AlphaReplicationQueue
 
     worker = AlphaRevalidationWorker(AlphaReplicationQueue(world.owners.data_dir), world.owners.data_dir)
     (run,) = worker.list_runs(tenant_id=TENANT, strategy_spec_id=registry_id)

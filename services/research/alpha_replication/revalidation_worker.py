@@ -1478,9 +1478,9 @@ class AlphaRevalidationWorker:
             )
         # A gate verdict on this candidate: final. The ExperimentRun keeps the schema's ``failed`` status; the
         # queue ends ``rejected`` (no retry, no DLQ) because ``terminal_verdict`` says the gate itself decided.
-        if admission_status == CandidateAdmissionStatus.REJECTED:
-            run_metadata["replication_status"] = "rejected"
-            run_metadata["terminal_verdict"] = True
+        # (The gate returns only admitted, rejected or insufficient_history; the last is handled above.)
+        run_metadata["replication_status"] = "rejected"
+        run_metadata["terminal_verdict"] = True
         return ExperimentRun(
             **common,
             status="failed",

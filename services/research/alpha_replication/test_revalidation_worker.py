@@ -525,22 +525,19 @@ def test_crash_after_authority_write_reclaims_same_attempt_without_duplicate(tmp
 
 def test_failure_to_dlq_and_operator_replay_create_one_new_generation(tmp_path) -> None:
     authority = FakeAuthority()
+    authority.fail_run_write = True  # a process failure (the owner is down), not a gate verdict
     queue, worker = _worker(tmp_path, authority)
     payload = _queue_payload()
     queue.enqueue(payload)
 
     for _ in range(3):
-        result = _run_with_registry(
-            worker,
-            _registry_entry(payload),
-            gate_passed=False,
-        )
+        result = _run_with_registry(worker, _registry_entry(payload))
         assert len(result["errors"]) == 1
 
+    authority.fail_run_write = False
     entry = queue.list_all()[0]
     assert entry["status"] == "dlq"
     assert entry["attempt_count"] == 3
-    assert len(authority.runs) == 3
 
     assert worker.replay_dlq(
         "tenant-a",
@@ -551,7 +548,7 @@ def test_failure_to_dlq_and_operator_replay_create_one_new_generation(tmp_path) 
     )
     replay_result = _run_with_registry(worker, _registry_entry(payload))
     assert len(replay_result["created_run_ids"]) == 1
-    assert len(authority.runs) == 4
+    assert len(authority.runs) == 1
     replayed = queue.list_all()[0]
     assert replayed["status"] == "completed"
     assert replayed["replay_count"] == 1
@@ -694,8 +691,9 @@ def test_gate_rejection_does_not_invoke_persona_teaching(tmp_path) -> None:
         gate_passed=False,
     )
 
-    assert len(result["errors"]) == 1
-    assert "replication rejected" in result["errors"][0]["error"]
+    assert result["errors"] == []  # a gate verdict is final, not a failed attempt
+    assert result["rejected_strategy_spec_ids"] == [payload["strategy_spec_id"]]
+    assert queue.list_all()[0]["status"] == "rejected"
     assert authority.create_teaching_session_calls == 0
     assert authority.get_teaching_session_calls == 0
     assert result["created_teaching_session_ids"] == []

@@ -333,7 +333,7 @@ def test_whole_market_binding_gets_the_unattested_pool_market_of_the_same_bars(t
     as ``survivorship_limited`` until the source owner attests coverage)."""
     from services.research.tests.test_governed_market_dataset import NOW, build_store
 
-    build_store(tmp_path / "market_data_store", days=70)
+    build_store(tmp_path / "market_data_store", days=530)  # the 480-bar / 730-day policy of the card gate
     resolve = build_dataset_resolver(_env(tmp_path), now=lambda: NOW)
     plain = resolve({"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "symbols": ["2330.TW", "2317.TW"]})
     pinned = plain["snapshot_id"]
@@ -341,8 +341,13 @@ def test_whole_market_binding_gets_the_unattested_pool_market_of_the_same_bars(t
     bound = resolve({"dataset_id": pinned, "symbols": ["2317.TW", "2330.TW"],
                      "binding": "governed_reference", "source_dataset_refs": [f"daily_bars:{pinned}"]})
     market = bound["candidate_pool_market"]
-    assert bound["dataset_id"] == pinned and sorted(market["symbols"]) == ["2317.TW", "2330.TW"]
-    assert market["scope"] == "all_governed_tw" and market["source_refs"] == [f"daily_bars:{pinned}"]
+    # CARD-GATE-EVALUATION-READY-20261210: the card is evaluated on the snapshot read now; the pinned one is
+    # provenance, and every name in the dataset is the snapshot actually read
+    current = bound["snapshot_id"]
+    assert bound["dataset_id"] == current and bound["compiled_dataset_ref"] == pinned
+    assert current != pinned and bound["source_dataset_refs"] == [f"daily_bars:{current}"]
+    assert sorted(market["symbols"]) == ["2317.TW", "2330.TW"]
+    assert market["scope"] == "all_governed_tw" and market["source_refs"] == [f"daily_bars:{current}"]
     assert market["includes_delisted"] is False and market["includes_suspended"] is False
     # a legacy symbol binding by logical id keeps the old shape (no pool market added)
     legacy = resolve({"dataset_id": wiring.GOVERNED_MARKET_DATASET_ID, "symbols": ["2330.TW"],
@@ -356,7 +361,7 @@ def test_card_uses_shared_owner_read_for_exact_sessions_and_configured_root(tmp_
     from services.research.tests.test_governed_market_dataset import NOW, build_store
     from services.research.tests.test_template_demand_search import _owner_window
 
-    build_store(tmp_path / 'market_data_store', days=70)
+    build_store(tmp_path / 'market_data_store', days=530)
     env = _env(tmp_path)
     # A process default must never override the card wiring's explicit source root.
     monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(tmp_path / 'wrong-store'))
@@ -421,7 +426,8 @@ def test_pinned_binding_reapplies_pinned_action_version_and_legacy_binding_uses_
     # Re-resolving pinned binding on a later day re-applies v1 ONLY (never v2 or new_2330).
     later = datetime(2026, 11, 28, 0, 0, tzinfo=timezone.utc)
     resolve = build_dataset_resolver(env, now=lambda: later)
-    resolved = resolve({**binding, "binding": "governed_reference"})
+    # an explicit-symbol binding (not the whole-market card path) keeps reproducing its pinned snapshot exactly
+    resolved = resolve({**{k: v for k, v in binding.items() if k != "scope"}, "binding": "pinned_symbols"})
     assert resolved["price_adjustment"]["resolution"] == "pinned"
     assert [a["action_id"] for a in resolved["price_adjustment"]["applied_actions"]] == [v1["action_id"]]
     assert resolved["price_adjustment"]["applied_actions"][0]["version"] == 1
@@ -433,8 +439,8 @@ def test_pinned_binding_reapplies_pinned_action_version_and_legacy_binding_uses_
 
     # Legacy binding (no price_adjustment block) resolves with actions available at snapshot cutoff (ds[-1]),
     # so it gets v1 (available before snapshot end) and NOT v2/new_2330 (available 2026-11-26), and records it!
-    legacy_binding = {k: v for k, v in binding.items() if k != "price_adjustment"}
-    legacy_binding["binding"] = "governed_reference"
+    legacy_binding = {k: v for k, v in binding.items() if k not in ("price_adjustment", "scope")}
+    legacy_binding["binding"] = "pinned_symbols"
     legacy_resolved = resolve(legacy_binding)
     assert legacy_resolved["price_adjustment"]["resolution"] == "legacy_binding_snapshot_cutoff"
     assert [a["action_id"] for a in legacy_resolved["price_adjustment"]["applied_actions"]] == [v1["action_id"]]
@@ -444,5 +450,5 @@ def test_pinned_binding_reapplies_pinned_action_version_and_legacy_binding_uses_
     with sqlite3.connect(ca_reader._path(store_dir)) as conn:
         conn.execute("DELETE FROM revisions WHERE seq = 1")
     with pytest.raises(gmd.GovernedMarketDatasetError) as exc:
-        resolve({**binding, "binding": "governed_reference"})
+        resolve({**{k: v for k, v in binding.items() if k != "scope"}, "binding": "pinned_symbols"})
     assert exc.value.code == "pinned_price_adjustment_unavailable"
