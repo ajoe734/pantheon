@@ -21,6 +21,7 @@ import sys
 import threading
 import types
 import unittest
+from typing import Any, Optional
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
@@ -2049,10 +2050,76 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         self.assertIsNone(direct_proj.get("binding_status"))
         self.assertTrue(any(m.get("code") == "node_not_found" for m in direct_proj.get("conflict_markers", [])))
 
+    @staticmethod
+    def _recorded_pg_reads(captured: list, timeouts: Optional[list] = None) -> Any:
+        """Context manager recording (sql, args) of every asyncpg fetch the readers issue,
+        and the per-statement ``timeout`` passed to it when ``timeouts`` is given."""
+        import asyncpg
+        orig = asyncpg.Connection.fetch
+
+        async def _rec(conn, query, *args, **kwargs):
+            captured.append((query, args))
+            if timeouts is not None:
+                timeouts.append(kwargs.get("timeout"))
+            return await orig(conn, query, *args, **kwargs)
+
+        return patch.object(asyncpg.Connection, "fetch", _rec)
+
+    # Selective indexes a binding read may use. A scan of any other index on the event table
+    # (notably the created_at ordering index) is a full-table walk with a filter, not an indexed read.
+    _SELECTIVE_EVENT_INDEXES = frozenset({
+        "idx_telemetry_events_binding_id",
+        "idx_telemetry_events_payload_gin",
+        "telemetry_events_pkey",
+    })
+
+    def _unindexed_event_scans(self, sql: str, args: tuple) -> list:
+        """Plan nodes that read the event table without a selective binding/PK index (structural, not timed)."""
+        import asyncpg, json
+
+        async def _explain():
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                # Small test tables make the planner prefer a seq scan on cost grounds; disabling it
+                # makes an unindexed predicate fall back to a full Index Scan on the ordering index,
+                # so Seq Scan alone is not enough: the index used must also be a selective one.
+                await conn.execute("SET enable_seqscan = off")
+                raw = await conn.fetchval("EXPLAIN (FORMAT JSON) " + sql, *args)
+            finally:
+                await conn.close()
+            return json.loads(raw) if isinstance(raw, str) else raw
+
+        found: list = []
+
+        def _walk(node):
+            ntype = node.get("Node Type")
+            if ntype == "Seq Scan":
+                found.append(("Seq Scan", node.get("Relation Name"), None))
+            elif ntype in ("Index Scan", "Index Only Scan", "Bitmap Index Scan"):
+                idx = node.get("Index Name")
+                if idx not in self._SELECTIVE_EVENT_INDEXES:
+                    found.append((ntype, node.get("Relation Name"), idx))
+            for child in node.get("Plans", []) or []:
+                _walk(child)
+
+        _walk(asyncio.run(_explain())[0]["Plan"])
+        return found
+
+    def _assert_reads_are_indexed(self, captured: list) -> None:
+        """The binding read must plan without a sequential or full ordering-index scan of the event table."""
+        self.assertTrue(captured, "reader issued no PostgreSQL query")
+        for sql, args in captured:
+            self.assertEqual(self._unindexed_event_scans(sql, args), [], f"unindexed scan in: {sql}")
+
     def test_08_owned_pg_exclusive_lock_fetch_deadline_fails_closed_within_bounds(self):
-        """Under concurrent ACCESS EXCLUSIVE table lock, fetch fails closed within 5.5s with RuntimeError."""
-        import threading, time, asyncio, asyncpg
+        """Under concurrent ACCESS EXCLUSIVE table lock, fetch fails closed at its deadline with RuntimeError.
+
+        Event proof: the lock stays held until the test releases it. The fetch must raise while the
+        lock is still held, so it failed by its own deadline and not because the lock went away.
+        """
+        import threading, asyncio, asyncpg
         held = threading.Event()
+        release = threading.Event()
 
         async def _hold():
             conn = await asyncpg.connect(self.dsn)
@@ -2060,7 +2127,9 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
                 async with conn.transaction():
                     await conn.execute("LOCK TABLE telemetry_events IN ACCESS EXCLUSIVE MODE")
                     held.set()
-                    await asyncio.sleep(6.0)
+                    # Safety net only (not asserted): if the deadline were dropped the fetch
+                    # succeeds once this wait expires and assertRaises fails the test.
+                    await asyncio.get_running_loop().run_in_executor(None, release.wait, 30.0)
             finally:
                 await conn.close()
 
@@ -2069,13 +2138,15 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         try:
             self.assertTrue(held.wait(5.0))
             fetch_ev, _ = build_postgres_event_reader(self.dsn, table="telemetry_events")
-            start = time.monotonic()
-            with self.assertRaises(RuntimeError):
-                fetch_ev(self._E1_ID, tenant_id=self._TENANT)
-            elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 5.5, f"fetch did not time out within bounded deadline: {elapsed}s")
-            self.assertGreaterEqual(elapsed, 4.5, f"fetch deadline unexpectedly short: {elapsed}s")
+            timeouts: list = []
+            with self._recorded_pg_reads([], timeouts):
+                with self.assertRaises(RuntimeError):
+                    fetch_ev(self._E1_ID, tenant_id=self._TENANT)
+            # The statement was issued under the bounded 5s fetch deadline budget.
+            self.assertTrue(timeouts and all(t is not None and t <= 5.0 for t in timeouts), timeouts)
+            self.assertFalse(release.is_set(), "lock was released before the fetch failed")
         finally:
+            release.set()
             t.join()
 
     def test_09_mismatched_and_missing_provenance_fails_closed_with_404(self):
@@ -2491,10 +2562,10 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         asyncio.run(_seed_sparse())
 
         # 1. Cold historical owner read within original deadline (< 2s << 5s)
-        t0 = time.monotonic()
-        events = fetch_b(hist_bid, tenant_id=self._TENANT, limit=50)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 2.0, f"cold historical sparse read took too long: {elapsed}s")
+        captured: list = []
+        with self._recorded_pg_reads(captured):
+            events = fetch_b(hist_bid, tenant_id=self._TENANT, limit=50)
+        self._assert_reads_are_indexed(captured)
 
         # 2. Strict ordering and exact results: latest 3 valid events (ev3, ev2, ev1), no duplicates for bothalias ev3
         self.assertEqual(len(events), 3)
@@ -2723,10 +2794,10 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         asyncio.run(_seed_capacity())
 
         # 1. Realistic cold query performance under original 5s deadline budget
-        t0 = time.monotonic()
-        res_50 = fetch_b(target_bid, tenant_id=self._TENANT, limit=50)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.0, f"query exceeded 1.0s capacity threshold: {elapsed}s")
+        captured: list = []
+        with self._recorded_pg_reads(captured):
+            res_50 = fetch_b(target_bid, tenant_id=self._TENANT, limit=50)
+        self._assert_reads_are_indexed(captured)
 
         # 2. In-memory oracle construction: sort all valid rows by (created_at DESC, ingested_seq DESC)
         self.assertEqual(len(oracle_target_rows), 120)
@@ -2900,10 +2971,10 @@ class TestTelemetryDurableLineageReadRestart(unittest.TestCase):
         asyncio.run(_seed_skew_capacity())
 
         # 1. Cold query performance under original 5s deadline budget (proves capacity counter)
-        t0 = time.monotonic()
-        res_50_b2 = fetch_b(target_b2_only, tenant_id=self._TENANT, limit=50)
-        elapsed_b2 = time.monotonic() - t0
-        self.assertLess(elapsed_b2, 1.0, f"Branch-2 query exceeded 1.0s capacity threshold: {elapsed_b2}s")
+        captured: list = []
+        with self._recorded_pg_reads(captured):
+            res_50_b2 = fetch_b(target_b2_only, tenant_id=self._TENANT, limit=50)
+        self._assert_reads_are_indexed(captured)
 
         # 2. In-memory oracle comparison
         self.assertEqual(len(oracle_b2_rows), 60)

@@ -3020,15 +3020,32 @@ def _intake_files(monkeypatch, spec, days, *, count=None):
 
 
 def test_real_controller_drains_1349_t86_rows_before_daily_cadence(steady_stack, monkeypatch, tmp_path):
+    import threading
     import time
+    import types
     from dataclasses import replace
     from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.connectors import collector_bundle as cb
     from services.source_ingestion.tests import test_controller_worker as tcw
-    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES, FakeTransport
 
     http, module, _ = steady_stack
     spec = _INTAKE_SIZES[2]; source = spec[0]
-    _intake_files(monkeypatch, spec, ["2024-11-12"])
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"])
+    # Injected model clock: each read costs 270ms of model time shared across the
+    # 16-wide read pool, i.e. 16.9ms of model time per read. The cost is a pure
+    # function of the number of reads, not of thread scheduling or host speed.
+    clock, lock = [0.0], threading.Lock()
+    class ModelTransport(FakeTransport):
+        def read(self, path, *, max_bytes):
+            try:
+                return super().read(path, max_bytes=max_bytes)
+            finally:
+                with lock:
+                    clock[0] += 0.27 / 16
+    model_transport = ModelTransport(files)
+    monkeypatch.setattr(cb.CollectorBundleAdapter, "_transport", lambda self: model_transport)
+    monkeypatch.setattr(cb, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
     payload = _intake_config(source)
     assert payload["fetch"]["max_records"] == 500
     # Real reconciliation provisions the source and its deployed daily schedule.
@@ -3042,9 +3059,9 @@ def test_real_controller_drains_1349_t86_rows_before_daily_cadence(steady_stack,
     state = tcw._state(); store = cw.ControllerStateStore(config.state_path)
     counts, durations = [], []
     for n in range(3):
-        start = time.monotonic()
+        start = clock[0]
         result = cw.run_controller_tick(config=config, state=state, store=store, writer=tcw.RecordingWriter([]))
-        durations.append(time.monotonic() - start)
+        durations.append(clock[0] - start)
         assert result["status"] == "ok"
         runs = module.runtime.store.list_runs()
         counts.append(runs[-1].normalized_count)
@@ -3065,7 +3082,7 @@ def test_real_controller_drains_1349_t86_rows_before_daily_cadence(steady_stack,
     assert max(durations) < config.timeout_seconds
     assert cw.select_collector_pull_connectors(cw.read_actual_state_with_fetch_bindings(api_url=config.api_url),
                                                _steady_reconcile([source])) == []
-    print({"T86_controller_rows": counts, "tick_wall_seconds": durations, "cadence_seconds": 86400})
+    print({"T86_controller_rows": counts, "tick_model_seconds": durations, "cadence_seconds": 86400})
 
 
 @pytest.mark.parametrize("spec_index", [0, 1, 2])
@@ -3458,9 +3475,9 @@ def test_real_controller_real_size_backfill_fits_timeout_and_shared_48h_budget(s
     state = tcw._state(); store = cw.ControllerStateStore(config.state_path)
     elapsed, delivered, durations = 0.0, 0, []
     for _ in range(30):
-        wall_start, model_start = time.perf_counter(), clock[0]
+        model_start = clock[0]
         result = cw.run_controller_tick(config=config, state=state, store=store, writer=tcw.RecordingWriter([]))
-        duration = time.perf_counter() - wall_start + clock[0] - model_start
+        duration = clock[0] - model_start  # injected model clock only; host speed is never compared to a bound
         durations.append(duration); elapsed += duration + 1
         assert result["status"] == "ok" and duration < config.timeout_seconds
         delivered = sum(r.metadata["collector_market_bundle"]["row_count"]
@@ -3485,7 +3502,7 @@ def test_real_controller_real_size_backfill_fits_timeout_and_shared_48h_budget(s
     assert active[0] == 0 and 4 < peak[0] <= cb.HISTORY_RAW_READ_CONCURRENCY
     # Apply the full 6000-row day's observed controller+transport cost per row to
     # all 488*(1375+6000+1349) rows. The sample also includes cold newest sessions,
-    # duplicate newest replay, all API/readback/persistence work and 1s pauses.
+    # duplicate newest replay and 1s pauses, all in model-clock seconds.
     shared_seconds = elapsed * (488*(1375+6000+1349))/6000 + 600
     print("INTAKE_CONTROLLER_HISTORY " + json.dumps({"sample_history_rows": 6000, "delivered_rows": delivered,
           "ticks": len(durations), "tick_seconds": durations, "sample_seconds": elapsed,

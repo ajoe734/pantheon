@@ -533,3 +533,14 @@ def test_finmind_non_statutory_future_stamps_are_rejected():
     assert not finmind_fundamental_publication_fresh("tw_quarterly_statements", _utc(2027, 2, 15, 10), _utc(2027, 1, 5, 10, 50))
     # statutory deadline of the newest closed quarter (Q4 -> 2027-03-31) is not yet closed on 2027-01-05
     assert finmind_fundamental_publication_fresh("tw_quarterly_statements", _utc(2026, 11, 14, 10), _utc(2027, 1, 5, 10, 50))
+
+
+def test_2027_year_boundary_and_lunar_new_year_session_days() -> None:
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day, latest_closed_trading_session
+
+    for closed in [date(2027, 1, 1)] + [date(2027, 2, d) for d in (2, 3, 4, 5, 8, 9, 10)]:
+        assert governed_chip_session_day(closed) is False, closed
+    for session in (date(2026, 12, 31), date(2027, 1, 4), date(2027, 2, 1), date(2027, 2, 11)):
+        assert governed_chip_session_day(session) is True, session
+    assert latest_closed_trading_session(_taipei_dt(2027, 2, 10, 15, 0)) == date(2027, 2, 1)
+    assert latest_closed_trading_session(_taipei_dt(2027, 2, 11, 14, 0)) == date(2027, 2, 11)
