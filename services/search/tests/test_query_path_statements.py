@@ -1,0 +1,407 @@
+"""The Search query path must not aggregate or list the evidence table (SEARCH-QUERY-NO-FULL-TABLE-SUMMARY-20261210).
+
+Measured on hosted dev on 2026-12-10: every query paid two aggregates over JSON payloads
+(source_watermarks over 88,517 source_record rows, knowledge_object_index_summary over 98,762
+knowledge_object rows), about 8-10 s, while the case-file client gives up after 8 s.
+
+Nothing here asserts elapsed time. The statement test records every SQL statement the Postgres evidence
+repository receives during one query and allows only point reads by record id; the refill tests use an
+injected clock; the hosted-shape rows are the research rows the case files actually read
+(collector_public_web licence, research access scope, news/social entitlement tags).
+"""
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services.knowledge.evidence import InMemoryEvidenceRepository
+from services.search import pg_store
+from services.search.filters import (
+    INDEX_WRITE_STATEMENT_TIMEOUT_MS,
+    QUERY_READ_STATEMENT_TIMEOUT_MS,
+    SearchAccessContext,
+    SearchFilters,
+    SearchRequest,
+)
+from services.search.gateway import SearchGateway
+from services.search.main import JsonlMaterializedIndexStore, create_app
+from services.search.pg_retrieval import RetrievalHitItem
+from services.search.tests.test_e2e_eligibility_before_rank import _seed_doc
+
+TENANT = "tenant-dev"
+LICENSE_BODY = {"redistribution_allowed": False, "attribution_required": True, "attribution": "public web collector"}
+SENTENCE = "鴻海（2317）近期營收、股價動能與下跌風險"
+# (id, source_type, title, entitlement tag): titles are the real research-row shapes behind the case files.
+ROWS = (
+    ("social-2317-rev", "social", "[情報] 2317 鴻海 115年11月營收", "social-research"),
+    ("news-2317-1", "news", "鴻海11月營收年增 AI伺服器出貨動能強", "news-research"),
+    ("news-2330-1", "news", "台積電法說會 資本支出上修", "news-research"),
+    ("paper-mom-1", "paper", "Returns to Buying Winners and Selling Losers", "paper-research"),
+)
+
+
+def _seeded_repository() -> InMemoryEvidenceRepository:
+    repo = InMemoryEvidenceRepository()
+    for ko_id, source_type, title, tag in ROWS:
+        _seed_doc(
+            repo, ko_id=ko_id, bundle_id=f"b-{ko_id}", tenant_id=TENANT, source_type=source_type,
+            license_scope="collector_public_web", entitlement_tags=(tag,), title=title,
+            body=f"{title}。內文摘要。", content_ref=f"https://example.test/{ko_id}",
+            ko_metadata=LICENSE_BODY, bundle_metadata=LICENSE_BODY,
+        )
+    return repo
+
+
+class _EvidenceTable:
+    """Fake ``source_ingest.source_evidence`` that records every statement it receives."""
+
+    def __init__(self, repo: InMemoryEvidenceRepository) -> None:
+        self.rows: dict[tuple[str, str], dict[str, Any]] = {}
+        for ko in repo.list_knowledge_objects(tenant_id=TENANT):
+            for record_type, obj in (
+                ("source_record", repo.get_source_record(ko.source_id, tenant_id=TENANT)),
+                ("evidence_item", repo.get_evidence_item(ko.evidence_item_id, tenant_id=TENANT)),
+                ("evidence_bundle", repo.get_bundle(ko.evidence_bundle_id, tenant_id=TENANT)),
+                ("knowledge_object", ko),
+            ):
+                oid = {
+                    "source_record": getattr(obj, "source_id", None),
+                    "evidence_item": getattr(obj, "evidence_item_id", None),
+                    "evidence_bundle": getattr(obj, "evidence_bundle_id", None),
+                    "knowledge_object": getattr(obj, "knowledge_object_id", None),
+                }[record_type]
+                self.rows[(record_type, pg_store._scoped_record_id(obj.tenant_id, oid))] = obj.to_dict()
+        self.statements: list[tuple[str, tuple[Any, ...]]] = []
+
+    def connect(self) -> Any:
+        table = self
+
+        class _Result:
+            def __init__(self, rows: list[Any]) -> None:
+                self._rows = rows
+
+            def fetchall(self) -> list[Any]:
+                return self._rows
+
+        class _Conn:
+            def __enter__(self) -> "_Conn":
+                return self
+
+            def __exit__(self, *exc: Any) -> bool:
+                return False
+
+            def execute(self, sql: str, params: Sequence[Any] = ()) -> _Result:
+                flat = " ".join(sql.split())
+                table.statements.append((flat, tuple(params)))
+                if flat.startswith("SET LOCAL"):
+                    return _Result([])
+                if "WHERE record_type = %s AND record_id = %s" in flat:
+                    payload = table.rows.get((params[0], params[1]))
+                    return _Result([(payload,)] if payload is not None else [])
+                if "GROUP BY" in flat and "'source_record'" in flat:  # source_watermarks
+                    return _Result([("social", "2026-12-10T08:00:00Z"), ("news", "2026-12-10T07:30:00Z")])
+                if "GROUP BY" in flat:  # knowledge_object_index_summary
+                    return _Result([("news", "2026-12-10T07:31:00Z"), ("social", "2026-12-10T08:01:00Z")])
+                if flat.startswith("SELECT count(*)"):
+                    return _Result([(len(table.rows),)])
+                return _Result([])
+
+        return _Conn()
+
+
+class _Backend:
+    """PostgresRetrievalBackend stand-in: returns the given ids in order and logs what it is asked."""
+
+    def __init__(self, ordered_ids: Sequence[str]) -> None:
+        self.ordered_ids = list(ordered_ids)
+        self.search_calls: list[dict[str, Any]] = []
+        self.recorded: list[dict[str, Any]] = []
+
+    def check_health(self) -> dict[str, Any]:
+        return {"status": "ok", "backend": "postgres_pgvector"}
+
+    def search(self, query, context=None, filters=None, top_k=10, mode="hybrid", record_kind=None, *,
+               exclude_ids=None, keyword_terms=None):
+        self.search_calls.append({"query": query, "keyword_terms": keyword_terms, "top_k": top_k})
+        excluded = set(exclude_ids or ())
+        return [
+            RetrievalHitItem(
+                id=doc_id, record_kind="knowledge_object", score=0.9, title=doc_id, search_text=doc_id,
+                content_ref=f"https://example.test/{doc_id}", citation_label=f"cite:{doc_id}",
+                evidence_bundle_id=f"b-{doc_id}", evidence_item_id=f"evi-{doc_id}", component_scores={},
+                metadata={}, updated_at="", ranker_version="postgres-hybrid-rrf-v1",
+            )
+            for doc_id in [d for d in self.ordered_ids if d not in excluded][:top_k]
+        ]
+
+    def record_query(self, **kwargs: Any) -> str:
+        self.recorded.append(kwargs)
+        return "q1"
+
+
+def _body(path_version: str = "v2", **extra: Any) -> dict[str, Any]:
+    return {
+        "query": SENTENCE, "retrieval_mode": "hybrid", "purpose": "decision_case_file",
+        "request_id": f"stmt-{path_version}", "trace_id": f"trace-stmt-{path_version}",
+        "persona_id": "p1", "workspace_id": TENANT, "top_k": 8,
+        "source_types": ["news", "social", "paper"],
+        "caller_decision_type": "case_file", "source_event_id": "evt-1",
+        "access_context": {
+            "persona_id": "p1", "workspace_id": TENANT, "tenant_id": TENANT, "environment": "paper",
+            "access_scopes": ["research"], "license_scopes": ["internal", "open", "collector_public_web"],
+            "entitlements": ["news-research", "social-research", "paper-research"],
+        },
+        **extra,
+    }
+
+
+@pytest.fixture()
+def stack(tmp_path, monkeypatch):
+    monkeypatch.setenv("SEARCH_INDEX_STORE_BACKEND", "jsonl")
+    monkeypatch.setenv("SEARCH_EVIDENCE_BACKEND", "jsonl")
+    table = _EvidenceTable(_seeded_repository())
+    repo = pg_store.PostgresStreamingEvidenceRepository(dsn="postgres://unused")
+    repo._connect = table.connect  # the real repository code over a recording connection
+    backend = _Backend([ko_id for ko_id, *_ in ROWS])
+    materialize_path = tmp_path / "m.jsonl"
+
+    def build(*, clock=None) -> TestClient:
+        return TestClient(create_app(
+            index_store_path=tmp_path / "i.jsonl", evidence_store_path=tmp_path / "e.jsonl",
+            materialize_store_path=materialize_path, pipeline_store_path=tmp_path / "p.jsonl",
+            durable_index_only=True, retrieval_backend=backend, evidence_repository=repo, clock=clock,
+        ))
+
+    return table, backend, build, materialize_path
+
+
+def _only_point_reads(table: _EvidenceTable) -> None:
+    point_read = f"SELECT payload FROM {pg_store._quote_pg('source_ingest.source_evidence')} " \
+                 "WHERE record_type = %s AND record_id = %s"
+    limit = f"SET LOCAL statement_timeout = {QUERY_READ_STATEMENT_TIMEOUT_MS}"
+    assert table.statements, "the query validated hits, so it must have read their owner rows"
+    for flat, params in table.statements:
+        if flat == limit:
+            continue
+        assert flat == point_read, f"query path ran a statement that is not a point read by record id: {flat}"
+        assert params in {key for key in table.rows}, f"point read of an unknown id: {params}"
+
+
+@pytest.mark.parametrize("path", ["/api/search/query", "/api/search/v2/query"])
+def test_query_runs_only_point_reads_by_record_id(stack, path):
+    table, backend, build, _ = stack
+    with build() as client:
+        table.statements.clear()  # app start-up is not the query
+        response = client.post(path, json=_body())
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert [r["result_id"] for r in payload["results"]] == [ko_id for ko_id, *_ in ROWS]
+        _only_point_reads(table)
+        assert not any(("GROUP BY" in s or "count(" in s or "MAX(" in s) for s, _ in table.statements)
+        # No recorded snapshot: the query still succeeds and says so.
+        assert payload["index_adapter"]["snapshot_status"] == "not_recorded"
+        assert payload["index_adapter"]["snapshot_recorded_at"] is None
+        assert payload["index_adapter"]["adapter_state"] == "durable"
+
+
+def test_index_adapter_field_is_the_recorded_materialize_snapshot_and_says_when(stack):
+    table, backend, build, materialize_path = stack
+    with build() as client:
+        materialized = client.post("/api/search/index/materialize")  # index maintenance keeps its aggregates
+        assert materialized.status_code == 200, materialized.text
+        assert any("GROUP BY" in s for s, _ in table.statements), "materialize must still compute the snapshot"
+        assert materialized.json()["index"]["adapter_state"] == "materialized"
+        table.statements.clear()
+
+        payload = client.post("/api/search/v2/query", json=_body()).json()
+        _only_point_reads(table)
+        adapter = payload["index_adapter"]
+        recorded = materialized.json()["index"]
+        assert adapter["snapshot_status"] == "recorded"
+        assert adapter["snapshot_recorded_at"] == materialized.json()["materialized_at"]
+        assert adapter["indexed_source_types"] == recorded["indexed_source_types"] == ["news", "social"]
+        assert adapter["source_watermarks"] == recorded["source_watermarks"]
+        assert adapter["snapshot_at"] == recorded["snapshot_at"]
+
+        # index status / reload keep their current content (their own summary, not the recorded one)
+        status = client.get("/api/search/index/status").json()
+        assert status["index"]["adapter_state"] == "durable"
+        assert status["index"]["indexed_source_types"] == ["news", "social"]
+        assert "snapshot_status" not in status["index"]
+        reloaded = client.post("/api/search/index/reload").json()
+        assert reloaded["index"]["adapter_state"] == "durable"
+        assert "snapshot_status" not in reloaded["index"]
+
+    # the recorded snapshot survives a restart without any table read
+    with build() as client:
+        table.statements.clear()
+        adapter = client.post("/api/search/v2/query", json=_body()).json()["index_adapter"]
+        assert adapter["snapshot_status"] == "recorded"
+    assert JsonlMaterializedIndexStore(materialize_path).get_last()["materialized_at"] == adapter["snapshot_recorded_at"]
+
+
+def test_query_reads_the_recorded_snapshot_from_memory_not_from_the_file(stack, monkeypatch):
+    table, backend, build, materialize_path = stack
+    with build() as client:
+        client.post("/api/search/index/materialize")
+        reads: list[str] = []
+        original = type(materialize_path).read_text
+        monkeypatch.setattr(type(materialize_path), "read_text",
+                            lambda self, *a, **k: (reads.append(str(self)), original(self, *a, **k))[1])
+        for _ in range(3):
+            assert client.post("/api/search/v2/query", json=_body()).status_code == 200
+        assert reads == []
+
+
+def test_statement_limit_ordering_is_stated_and_below_the_case_file_client_limit():
+    from services.knowledge.case_file import SEARCH_TIMEOUT_DEFAULT, search_timeout_seconds
+
+    assert INDEX_WRITE_STATEMENT_TIMEOUT_MS == 10000  # index writes keep their present limit
+    assert SearchGateway._BACKEND_REFILL_TIME_BUDGET_SECONDS < QUERY_READ_STATEMENT_TIMEOUT_MS / 1000.0
+    assert QUERY_READ_STATEMENT_TIMEOUT_MS / 1000.0 < SEARCH_TIMEOUT_DEFAULT == search_timeout_seconds({})
+
+
+# ---------------------------------------------------------------------------
+# Refill budget: bounds additional backend rounds only (injected clock, no sleeping)
+# ---------------------------------------------------------------------------
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _TimedBackend(_Backend):
+    """Each search call advances the injected clock by ``round_seconds[i]``."""
+
+    def __init__(self, ordered_ids, clock: _Clock, round_seconds: Sequence[float]) -> None:
+        super().__init__(ordered_ids)
+        self.clock = clock
+        self.round_seconds = list(round_seconds)
+
+    def search(self, *args, **kwargs):
+        hits = super().search(*args, **kwargs)
+        index = len(self.search_calls) - 1
+        self.clock.now += self.round_seconds[min(index, len(self.round_seconds) - 1)]
+        return hits
+
+
+def _gateway_world(rejected: Sequence[str], total: int = 12):
+    repo = InMemoryEvidenceRepository()
+    ids = []
+    for n in range(total):
+        ko_id = f"research-{n:02d}"
+        ids.append(ko_id)
+        denied = ko_id in rejected
+        _seed_doc(
+            repo, ko_id=ko_id, bundle_id=f"b-{ko_id}", tenant_id=TENANT, source_type="news",
+            license_scope="collector_public_web", entitlement_tags=("news-research",),
+            title=f"[情報] 2317 鴻海 115年11月營收 {n}", body="鴻海 2317 營收", content_ref=f"https://example.test/{ko_id}",
+            item_metadata={"e2e_run_token": "tok"} if denied else None,  # test-origin rows are refused by policy
+            ko_metadata=LICENSE_BODY, bundle_metadata=LICENSE_BODY,
+        )
+    return repo, ids
+
+
+def _context() -> SearchAccessContext:
+    return SearchAccessContext(
+        persona_id="p1", workspace_id=TENANT, tenant_id=TENANT, access_scopes=("research",),
+        license_scopes=("internal", "open", "collector_public_web"), entitlements=("news-research",),
+    )
+
+
+def _request(top_k: int = 8) -> SearchRequest:
+    return SearchRequest(
+        query=SENTENCE, retrieval_mode="hybrid", purpose="decision_case_file", persona_id="p1",
+        workspace_id=TENANT, source_types=("news",), top_k=top_k,
+    )
+
+
+def test_slow_first_search_with_eight_permitted_hits_serves_eight():
+    repo, ids = _gateway_world(rejected=())
+    clock = _Clock()
+    backend = _TimedBackend(ids, clock, round_seconds=[9.3])  # the 2026-12-10 slow first search (9315 ms)
+    response = SearchGateway(repo, retrieval_backend=backend, clock=clock).search(_request(8), _context())
+    assert [r.result_id for r in response.results] == ids[:8]
+    assert response.results_incomplete is False and response.incomplete_reason is None
+    assert len(backend.search_calls) == 1
+
+
+def test_slow_first_search_validates_every_hit_and_reports_incomplete_instead_of_cutting_hits():
+    repo, ids = _gateway_world(rejected=("research-02", "research-05"))
+    clock = _Clock()
+    backend = _TimedBackend(ids, clock, round_seconds=[6.3])
+    response = SearchGateway(repo, retrieval_backend=backend, clock=clock).search(_request(8), _context())
+    # all eight first-round hits were checked: six accepted, two refused by policy, none dropped by time
+    assert [r.result_id for r in response.results] == [i for i in ids[:8] if i not in ("research-02", "research-05")]
+    assert response.rejected_by_reason == {"test_origin": 2}
+    # the budget is spent, so no additional round starts and the shortfall is reported honestly
+    assert len(backend.search_calls) == 1
+    assert response.results_incomplete is True and response.incomplete_reason == "refill_time_budget_exceeded"
+
+
+def test_refill_round_starts_while_budget_remains_and_fills_to_top_k():
+    repo, ids = _gateway_world(rejected=("research-02", "research-05"))
+    clock = _Clock()
+    backend = _TimedBackend(ids, clock, round_seconds=[1.0, 1.0])
+    response = SearchGateway(repo, retrieval_backend=backend, clock=clock).search(_request(8), _context())
+    assert len(response.results) == 8 and response.results_incomplete is False
+    assert len(backend.search_calls) == 2  # additional round bounded by budget, not by hits
+
+
+def test_budget_cuts_only_the_additional_round_and_keeps_the_first_round_results():
+    repo, ids = _gateway_world(rejected=("research-02", "research-05"))
+    clock = _Clock()
+    backend = _TimedBackend(ids, clock, round_seconds=[1.0, 6.0])  # the refill search itself is slow
+    response = SearchGateway(repo, retrieval_backend=backend, clock=clock).search(_request(8), _context())
+    served = [r.result_id for r in response.results]
+    assert len(served) >= 6 and set(served) >= set(i for i in ids[:8] if i not in ("research-02", "research-05"))
+    assert response.results_incomplete is True and response.incomplete_reason == "refill_time_budget_exceeded"
+
+
+def test_round_limit_and_excluded_id_cap_still_report_incomplete():
+    repo, ids = _gateway_world(rejected=tuple(f"research-{n:02d}" for n in range(0, 12, 2)))
+    clock = _Clock()
+    rounds = SearchGateway(repo, retrieval_backend=_TimedBackend(ids, clock, [0.0]), clock=clock)
+    rounds._MAX_BACKEND_REFILL_ROUNDS = 0
+    resp = rounds.search(_request(8), _context())
+    assert resp.results_incomplete is True and resp.incomplete_reason == "refill_round_limit_reached"
+
+    capped = SearchGateway(repo, retrieval_backend=_TimedBackend(ids, clock, [0.0]), clock=clock)
+    capped._MAX_BACKEND_EXCLUDED_IDS = 1
+    resp = capped.search(_request(8), _context())
+    assert resp.results_incomplete is True and resp.incomplete_reason == "refill_excluded_id_cap_reached"
+
+
+def test_keyword_terms_reach_every_backend_round_and_are_reported_in_filters_applied():
+    repo, ids = _gateway_world(rejected=("research-02",))
+    clock = _Clock()
+    backend = _TimedBackend(ids, clock, round_seconds=[0.5])
+    request = SearchRequest(
+        query=SENTENCE, retrieval_mode="hybrid", purpose="decision_case_file", persona_id="p1",
+        workspace_id=TENANT, source_types=("news",), top_k=8, keyword_terms=["鴻海", "2317", "鴻海"],
+    )
+    response = SearchGateway(repo, retrieval_backend=backend, clock=clock).search(request, _context())
+    assert len(backend.search_calls) >= 2
+    assert all(call["keyword_terms"] == ["鴻海", "2317"] for call in backend.search_calls)
+    assert all(call["query"] == SENTENCE for call in backend.search_calls)  # the vector leg keeps the query
+    assert response.filters_applied["keyword_terms"] == ["鴻海", "2317"]
+
+
+def test_without_keyword_terms_the_backend_call_is_unchanged():
+    repo, ids = _gateway_world(rejected=())
+    clock = _Clock()
+    seen: list[dict[str, Any]] = []
+
+    class _Strict(_TimedBackend):
+        def search(self, query, context=None, filters=None, top_k=10, mode="hybrid", record_kind=None, *, exclude_ids=None):
+            seen.append({"top_k": top_k})
+            return super().search(query, context, filters, top_k, mode, record_kind, exclude_ids=exclude_ids)
+
+    response = SearchGateway(repo, retrieval_backend=_Strict(ids, clock, [0.1]), clock=clock).search(_request(8), _context())
+    assert len(response.results) == 8 and "keyword_terms" not in response.filters_applied
+    assert seen == [{"top_k": 8}]
