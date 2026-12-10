@@ -750,6 +750,58 @@ def persona_mcp_environment(env: Mapping[str, str]) -> dict[str, str]:
     return result
 
 
+def _existing_secret_value(path: Path) -> str | None:
+    """Read an existing private regular secret file; never create or rotate it."""
+    resolved = path.expanduser()
+    try:
+        if resolved.is_symlink() or resolved.parent.is_symlink():
+            return None
+        if not resolved.is_file():
+            return None
+        if resolved.stat().st_mode & 0o077:
+            return None
+        value = resolved.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def runtime_environment(env: Mapping[str, str]) -> dict[str, str]:
+    """Non-JWT broker/P2 MCP runtime env from existing host secret files only.
+
+    Strictly read-only: never creates or rotates a file, never mints a JWT and
+    never touches paper grants. Missing or unsafe files simply omit their group.
+    Values are never logged.
+    """
+    if env.get("PANTHEON_ENV") != "dev":
+        raise ValueError("Runtime env restore is dev-only")
+    result: dict[str, str] = {}
+    broker_path = Path(env.get(BROKER_TOKEN_FILE_ENV) or BROKER_TOKEN_FILE_DEFAULT)
+    broker = _existing_secret_value(broker_path)
+    if broker:
+        result["PERSONA_TOOL_BROKER_ENABLED"] = "true"
+        result["PERSONA_TOOL_BROKER_TOKEN"] = broker
+    secrets_dir = (env.get(SECRETS_DIR_ENV) or "").strip()
+    mcp: dict[str, str] = {}
+    for variable, file_env, default_path in DEV_P2_MCP_SECRET_SPECS:
+        override = (env.get(file_env) or "").strip()
+        if override:
+            path = Path(override)
+        elif secrets_dir:
+            path = Path(secrets_dir) / Path(default_path).name
+        else:
+            path = Path(default_path)
+        value = _existing_secret_value(path)
+        if not value:
+            mcp = {}
+            break
+        mcp[variable] = value
+    if mcp:
+        result.update(DEV_P2_MCP_ACTIVATION_FLAGS)
+        result.update(mcp)
+    return result
+
+
 def write_environment(path: Path, values: Mapping[str, str]) -> None:
     # Refuse existing files and symlinks. Never truncate a credential or follow a
     # caller-selected symlink; the deploy lane supplies its own fresh private dir.
@@ -763,12 +815,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output-env", type=Path)
+    mode.add_argument("--output-runtime-env", type=Path)
     mode.add_argument("--serve", action="store_true")
     mode.add_argument("--healthcheck", action="store_true")
     mode.add_argument("--revoke", action="store_true")
     parser.add_argument("--credentials-root", type=Path, default=Path("/issued"))
     args = parser.parse_args()
     try:
+        if args.output_runtime_env is not None:
+            write_environment(args.output_runtime_env, runtime_environment(os.environ))
+            print("Prepared non-JWT dev runtime configuration; values withheld")
+            return 0
         if args.revoke:
             revoke_files(args.credentials_root, os.environ)
             print("Dev paper grant withdrawn; scoped credential files removed; values withheld")
