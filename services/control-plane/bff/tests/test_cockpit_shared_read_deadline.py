@@ -64,6 +64,13 @@ SNAP = "2026-12-03T14:02:08Z"
 TENANT = "tenant-dev"
 COCKPIT_DEADLINE_SECONDS = 3.0
 INBOX_DEADLINE_SECONDS = 1.0
+# The eight-request test freezes the logical clock at 0.0, so product waits
+# derived from remaining_management_read_budget() (ReadSnapshots event.wait,
+# cached_owner_call lock.acquire, _futures_wait, future.result) use the raw
+# deadline values as real timeouts. Keep them above the test's 15s wait bounds
+# while preserving the inbox < cockpit ordering.
+EIGHT_REQUEST_INBOX_DEADLINE_SECONDS = 20.0
+EIGHT_REQUEST_COCKPIT_DEADLINE_SECONDS = 60.0
 EXPECTED_RUNTIME_IDS = {t["runtime_id"] for t in TRADERS}
 
 # Exact path strings recorded in BFF-COCKPIT-DIRECTORY-TIMEOUT-NOT-EMPTY-ROSTER-20261203 evidence.
@@ -563,7 +570,9 @@ def test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait(
     monkeypatch.setattr(reads, "time", SimpleNamespace(monotonic=now_monotonic))
     monkeypatch.setattr(management, "time", SimpleNamespace(monotonic=now_monotonic))
     monkeypatch.setattr(
-        management, "human_inbox_surface_timeout_seconds", lambda: INBOX_DEADLINE_SECONDS
+        management,
+        "human_inbox_surface_timeout_seconds",
+        lambda: EIGHT_REQUEST_INBOX_DEADLINE_SECONDS,
     )
     monkeypatch.setattr(cycle_views, "read_fleet_cycle_health", _stub_cycle_health)
     reads.cockpit_snapshots.clear()
@@ -635,8 +644,14 @@ def test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait(
             assert release_all.wait(15), "test must release all 8 concurrent requests"
             if mode == "persona_directory_timeout":
                 raise TimeoutError("persona directory owner timed out")
-            if mode == "inbox_short_deadline_only" and dl is not None and dl <= INBOX_DEADLINE_SECONDS:
-                raise TimeoutError("persona directory timed out under 1.0s inbox deadline")
+            if (
+                mode == "inbox_short_deadline_only"
+                and dl is not None
+                and dl <= EIGHT_REQUEST_INBOX_DEADLINE_SECONDS
+            ):
+                raise TimeoutError(
+                    f"persona directory timed out under {EIGHT_REQUEST_INBOX_DEADLINE_SECONDS}s inbox deadline"
+                )
             return list(dataset["personas"])
 
         def runtime_owner() -> List[Dict[str, Any]]:
@@ -647,11 +662,14 @@ def test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait(
                 # RuntimePort catches this TimeoutError and converts it into
                 # ("unavailable", []) -> list_runtime_bindings() returns [].
                 raise TimeoutError("runtime bindings owner timed out")
-            if mode == "inbox_short_deadline_only" and dl is not None and dl <= INBOX_DEADLINE_SECONDS:
-                try:
-                    raise TimeoutError("runtime bindings timed out under 1.0s inbox deadline")
-                finally:
-                    per_caller_inbox_done[caller].set()
+            if (
+                mode == "inbox_short_deadline_only"
+                and dl is not None
+                and dl <= EIGHT_REQUEST_INBOX_DEADLINE_SECONDS
+            ):
+                raise TimeoutError(
+                    f"runtime bindings timed out under {EIGHT_REQUEST_INBOX_DEADLINE_SECONDS}s inbox deadline"
+                )
             return list(dataset["runtime_bindings"])
 
         return _build_store_with_narrow_ports(
@@ -672,22 +690,34 @@ def test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait(
         caller = f"caller-{index}"
         auth_tok = reads.authorization.set(None)
         tenant_tok = reads.selected_tenant.set(TENANT)
-        deadline_tok = reads.management_read_deadline.set(COCKPIT_DEADLINE_SECONDS)
+        deadline_tok = reads.management_read_deadline.set(EIGHT_REQUEST_COCKPIT_DEADLINE_SECONDS)
         try:
             store = _make_request_store(caller)
             svc = ManagementService(read_store=store)
             if mode == "inbox_short_deadline_only":
                 orig_health = svc.get_operator_health_status
                 orig_pulse = svc.get_trading_pulse
+                orig_inbox = svc.get_human_inbox
 
                 def _gated_health(*args: Any, _orig=orig_health, _ev=per_caller_inbox_done[caller], **kwargs: Any):
-                    assert _ev.wait(15), "inbox short read must finish before 3.0s health read"
+                    assert _ev.wait(15), (
+                        f"inbox short read must finish before {EIGHT_REQUEST_COCKPIT_DEADLINE_SECONDS}s health read"
+                    )
                     return _orig(*args, **kwargs)
 
                 def _gated_pulse(*args: Any, _orig=orig_pulse, _ev=per_caller_inbox_done[caller], **kwargs: Any):
-                    assert _ev.wait(15), "inbox short read must finish before 3.0s pulse read"
+                    assert _ev.wait(15), (
+                        f"inbox short read must finish before {EIGHT_REQUEST_COCKPIT_DEADLINE_SECONDS}s pulse read"
+                    )
                     return _orig(*args, **kwargs)
 
+                def _signalled_inbox(*args: Any, _orig=orig_inbox, _ev=per_caller_inbox_done[caller], **kwargs: Any):
+                    try:
+                        return _orig(*args, **kwargs)
+                    finally:
+                        _ev.set()
+
+                svc.get_human_inbox = _signalled_inbox  # type: ignore[method-assign]
                 svc.get_operator_health_status = _gated_health  # type: ignore[method-assign]
                 svc.get_trading_pulse = _gated_pulse  # type: ignore[method-assign]
             monkeypatch.setattr(
@@ -712,7 +742,11 @@ def test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait(
             reads.selected_tenant.reset(tenant_tok)
             reads.authorization.reset(auth_tok)
 
-    with ThreadPoolExecutor(max_workers=16, thread_name_prefix="test-ac4-leaf") as leaf:
+    # 8 concurrent cockpit requests can each hold up to 8 leaf owner reads at once
+    # (3 cockpit warm reads + 5 runtime_health group reads) while blocked on
+    # release_all; 8 * 8 = 64 lets all 8 requests hold their reads without starving.
+    leaf_workers = 8 * 8
+    with ThreadPoolExecutor(max_workers=leaf_workers, thread_name_prefix="test-ac4-leaf") as leaf:
         monkeypatch.setattr(leaf, "submit", _track_submit(leaf, leaf_futures))
         monkeypatch.setattr(management, "_HEALTH_OWNER_READ_EXECUTOR", leaf)
         with ThreadPoolExecutor(max_workers=8) as callers:
