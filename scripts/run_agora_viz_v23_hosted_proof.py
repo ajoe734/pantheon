@@ -984,32 +984,40 @@ def run_pg_checks(ctx: Context, ledger: Ledger) -> None:
 
 
 def playwright_page_probe(url: str, steps: Mapping[str, Any]) -> list[str]:
-    """Open ``url`` in Chromium; return a list of failures (empty = every assertion held)."""
+    """Open ``url`` in Chromium; return a list of failures (empty = every assertion held).
+
+    Any playwright error (navigation failure, timeout, ...) becomes a ProofError so the runner fails closed."""
     try:
+        from playwright.sync_api import Error as PlaywrightError  # type: ignore[import-not-found]
         from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ProofError("playwright is not installed") from exc
     failures: list[str] = []
     errors: list[str] = []
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        page = browser.new_page()
-        page.on("pageerror", lambda e: errors.append(str(e)[:200]))
-        page.goto(url, wait_until="networkidle", timeout=45_000)
-        for selector in steps.get("selectors_present", []):
-            if page.locator(selector).count() < 1:
-                failures.append(f"selector {selector} absent")
-        for text in steps.get("text_absent", []):
-            if text in page.content():
-                failures.append(f"text {text!r} present")
-        for rx in steps.get("text_absent_regex", []):
-            hit = re.search(rx, page.inner_text("body") + page.content(), re.I)
-            if hit:
-                failures.append(f"internal token {hit.group(0)!r} present")
-        expr = steps.get("evaluate_true")
-        if expr and page.evaluate(expr) is not True:
-            failures.append(f"evaluate {expr!r} not true")
-        browser.close()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.on("pageerror", lambda e: errors.append(str(e)[:200]))
+                page.goto(url, wait_until="networkidle", timeout=45_000)
+                for selector in steps.get("selectors_present", []):
+                    if page.locator(selector).count() < 1:
+                        failures.append(f"selector {selector} absent")
+                for text in steps.get("text_absent", []):
+                    if text in page.content():
+                        failures.append(f"text {text!r} present")
+                for rx in steps.get("text_absent_regex", []):
+                    hit = re.search(rx, page.inner_text("body") + page.content(), re.I)
+                    if hit:
+                        failures.append(f"internal token {hit.group(0)!r} present")
+                expr = steps.get("evaluate_true")
+                if expr and page.evaluate(expr) is not True:
+                    failures.append(f"evaluate {expr!r} not true")
+            finally:
+                browser.close()
+    except PlaywrightError as exc:
+        raise ProofError(f"playwright probe of {url} failed: {str(exc).splitlines()[0][:200]}") from exc
     return failures + ([f"pageerror: {e}" for e in errors] if steps.get("fail_on_pageerror") else [])
 
 
@@ -1074,17 +1082,23 @@ def check_edge(ctx: Context, ledger: Ledger, fetch: Callable[[str], Mapping[str,
 
 def playwright_browser_check(fe_url: str) -> list[str]:
     try:
+        from playwright.sync_api import Error as PlaywrightError  # type: ignore[import-not-found]
         from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ProofError("playwright is not installed") from exc
     violations: list[str] = []
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        page = browser.new_page()
-        page.on("console", lambda m: violations.append(m.text[:200])
-                if "content security policy" in m.text.lower() else None)
-        page.goto(fe_url, wait_until="networkidle", timeout=45_000)
-        browser.close()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.on("console", lambda m: violations.append(m.text[:200])
+                        if "content security policy" in m.text.lower() else None)
+                page.goto(fe_url, wait_until="networkidle", timeout=45_000)
+            finally:
+                browser.close()
+    except PlaywrightError as exc:
+        raise ProofError(f"playwright check of {fe_url} failed: {str(exc).splitlines()[0][:200]}") from exc
     return violations
 
 

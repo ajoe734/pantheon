@@ -806,6 +806,9 @@ def test_committed_fixtures_fail_closed_when_checkouts_do_not_match_the_deployed
     """Runs the committed fixtures + static evidence through ContractBff.  Source checks that need the real deployed
     checkouts fail closed here (the stub SHAs are not the checkouts' HEADs), so nothing is flipped without observation."""
     monkeypatch.setenv("DEV_REMOTE_DIR", "/srv/pantheon")
+    # hermetic: never reach a real browser / network even when playwright is installed
+    monkeypatch.setattr(runner, "playwright_page_probe", lambda url, steps: [])
+    monkeypatch.setattr(runner, "playwright_browser_check", lambda url: [])
     fx, static = _load("fixtures.json"), _load("static-evidence.json")
     ctx = make_ctx(DeskBff(), fx)
     plan = json.dumps([{"Plan": {"Node Type": "Index Scan"}}])
@@ -1178,3 +1181,73 @@ def test_browser_check_records_a_leak_as_failure():
     ctx = make_ctx(FakeBff(), {"browser_checks": [{"id": "ui", "keys": ["product_boundaries.negative_controls.no_internal_identity_leak_ui"], "path": "/"}]})
     runner.run_browser_checks(ctx, ledger, probe=lambda url, steps: ["internal token 'openclaw' present"])
     assert ledger.proven("product_boundaries.negative_controls.no_internal_identity_leak_ui") is False
+
+
+def _fake_playwright(monkeypatch, *, goto_error):
+    """Install a fake ``playwright.sync_api`` whose page.goto raises a playwright-style Error (a plain Exception)."""
+    import sys
+    import types
+
+    class PwError(Exception):
+        pass
+
+    closed = []
+
+    class Page:
+        def on(self, *a):
+            pass
+
+        def goto(self, *a, **k):
+            if goto_error:
+                raise PwError("Page.goto: net::ERR_NAME_NOT_RESOLVED at https://fe.dev.example/\nCall log: ...")
+
+    class Browser:
+        def new_page(self):
+            return Page()
+
+        def close(self):
+            closed.append(True)
+
+    class Pw:
+        chromium = types.SimpleNamespace(launch=lambda: Browser())
+
+    class Ctx:
+        def __enter__(self):
+            return Pw()
+
+        def __exit__(self, *a):
+            return False
+
+    mod = types.ModuleType("playwright.sync_api")
+    mod.Error, mod.sync_playwright = PwError, lambda: Ctx()
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", mod)
+    return closed
+
+
+def test_playwright_page_probe_converts_playwright_errors_to_proof_error_and_closes_browser(monkeypatch):
+    closed = _fake_playwright(monkeypatch, goto_error=True)
+    with pytest.raises(runner.ProofError, match="ERR_NAME_NOT_RESOLVED"):
+        runner.playwright_page_probe("https://fe.dev.example/", {})
+    assert closed == [True]
+
+
+def test_playwright_browser_check_converts_playwright_errors_to_proof_error_and_closes_browser(monkeypatch):
+    closed = _fake_playwright(monkeypatch, goto_error=True)
+    with pytest.raises(runner.ProofError):
+        runner.playwright_browser_check("https://fe.dev.example/")
+    assert closed == [True]
+
+
+def test_run_browser_checks_fails_closed_when_probe_raises_proof_error_from_playwright():
+    key = "vega_lite.checks.adapter"
+    ctx = make_ctx(None, {"browser_checks": [{"id": "p", "keys": [key], "path": "/agora"}]})
+    ctx.browser = lambda url: []
+
+    def probe(url, steps):
+        raise runner.ProofError("playwright probe failed: ERR_NAME_NOT_RESOLVED")
+
+    ledger = runner.Ledger()
+    runner.run_browser_checks(ctx, ledger, probe=probe)
+    assert not ledger.proven(key)
+    assert any("ERR_NAME_NOT_RESOLVED" in o.detail for o in ledger.outcomes[key])
