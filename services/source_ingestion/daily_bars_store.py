@@ -1130,13 +1130,20 @@ class DailyBarsStore:
         """Replace ``available_time`` of priced rows of a stored date: ``changes`` maps a row key to
         ``(expected stored time, new time)``. A row that no longer holds the expected time is left as it is. Only
         that column (and the row hash over it) changes. One new generation, digest and survivorship summary when
-        any row changed, none otherwise. Returns the rows changed."""
+        any row changed, none otherwise. Part files an interrupted write of this date left behind are removed
+        under the same lock. Returns the rows changed."""
         pa, pq = _require_pyarrow()
         with self._lock, open(self.manifest_dir / ".lock", "a+") as lock_handle:
             fcntl.flock(lock_handle, fcntl.LOCK_EX)
             try:
                 manifest = self.read_manifest(trade_date)
                 if manifest is None:
+                    return 0
+                committed = {self.bars_dir / entry["path"] for entry in manifest.get("files", ())}
+                for part in self.bars_dir.glob(f"market=*/date={trade_date}/*"):
+                    if part not in committed:
+                        part.unlink(missing_ok=True)
+                if not changes:
                     return 0
                 current = self._read_day_rows(manifest)
                 merged = {key: {k: old.get(k) for k in _RAW_ROW_FIELDS} for key, old in current.items()}
