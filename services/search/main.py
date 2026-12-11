@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from fastapi import Body, FastAPI, Header, HTTPException, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from services.runtime_auth_inbound import AuthContext, AuthError, validate_request_auth
@@ -68,6 +70,7 @@ FRESHNESS_SLA_SECONDS = max(1, int(os.getenv("SEARCH_FRESHNESS_SLA_SECONDS", "36
 PIPELINE_RETENTION_RUNS = max(1, int(os.getenv("SEARCH_PIPELINE_RETENTION_RUNS", "500")))
 DURABLE_INDEX_ONLY = os.getenv("SEARCH_DURABLE_INDEX_ONLY", "false").strip().lower() in ("1", "true", "yes")
 VECTOR_EMBEDDING_ENABLED = os.getenv("SEARCH_VECTOR_EMBEDDING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+SCHEMA_RETRY_INTERVAL_SECONDS = 5.0
 PRODUCTION_POSTURE = require_source_search_posture("search")
 
 
@@ -754,12 +757,83 @@ def create_app(
     elif retrieval_backend is None and backend_mode != "jsonl":
         activation_error = "retrieval_backend_unknown"
 
+    # The retrieval schema is applied by the service itself before it serves any index or search
+    # route (initdb only covers a fresh volume). The first pass runs here, at start; if it fails the
+    # service reports not ready with the exact error and keeps /api/search/* closed. A failed step
+    # is retried from the readiness probes (no thread, no job) until it succeeds once.
+    schema_log = logging.getLogger("uvicorn.error")
+    schema_setup = getattr(retrieval_backend, "setup_schema", None) if retrieval_backend is not None else None
+    schema_state: dict[str, Any] = {"ready": schema_setup is None, "error": None, "last_attempt": None}
+    schema_attempt_lock = threading.Lock()
+
+    def _describe_error(exc: BaseException) -> str:
+        parts: list[str] = []
+        current: BaseException | None = exc
+        while current is not None and len(parts) < 4:
+            parts.append(f"{type(current).__name__}: {current}")
+            current = current.__cause__ or current.__context__
+        return " <- ".join(parts)
+
+    def _apply_retrieval_schema() -> None:
+        if schema_setup is None or schema_state["ready"]:
+            return
+        if not schema_attempt_lock.acquire(blocking=False):
+            return  # another probe is already running the step
+        try:
+            if schema_state["ready"]:
+                return
+            last = schema_state["last_attempt"]
+            if last is not None and time.monotonic() - last < SCHEMA_RETRY_INTERVAL_SECONDS:
+                return
+            started = time.monotonic()
+            try:
+                applied = schema_setup(skip_if_current=True)
+            except Exception as exc:  # noqa: BLE001 - reported verbatim through readiness and the gate
+                schema_state["error"] = _describe_error(exc)
+                schema_log.error("search retrieval schema step failed: %s", schema_state["error"])
+            else:
+                schema_state["ready"] = True
+                schema_state["error"] = None
+                schema_log.info(
+                    "search retrieval schema step completed: %s in %.3fs",
+                    "applied" if applied else "already current (no DDL)",
+                    time.monotonic() - started,
+                )
+            finally:
+                schema_state["last_attempt"] = time.monotonic()
+        finally:
+            schema_attempt_lock.release()
+
+    _apply_retrieval_schema()
+
     def retrieval_status() -> dict[str, Any]:
         if activation_error:
             return {"status": "unavailable", "backend": backend_mode, "reason": activation_error}
         if retrieval_backend is not None:
+            _apply_retrieval_schema()
+            if not schema_state["ready"]:
+                return {
+                    "status": "unavailable",
+                    "backend": "postgres_pgvector",
+                    "reason": "retrieval_schema_unavailable",
+                    "error": schema_state["error"],
+                }
             return retrieval_backend.check_health()
         return {"status": "ok", "backend": "jsonl", "reason": "explicit_jsonl_fallback"}
+
+    @app.middleware("http")
+    async def close_routes_until_schema_ready(request, call_next):
+        path = request.url.path
+        if (
+            not schema_state["ready"]
+            and path.startswith("/api/search/")
+            and path != "/api/search/capabilities"
+        ):
+            return JSONResponse(
+                status_code=503,
+                content={"detail": {"reason": "retrieval_schema_unavailable", "error": schema_state["error"]}},
+            )
+        return await call_next(request)
 
     @app.middleware("http")
     async def report_retrieval_mode(request, call_next):

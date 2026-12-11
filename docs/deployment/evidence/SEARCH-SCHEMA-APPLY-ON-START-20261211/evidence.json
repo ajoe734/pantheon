@@ -1,0 +1,40 @@
+{
+  "task_id": "SEARCH-SCHEMA-APPLY-ON-START-20261211",
+  "class": "service SQL schema applied only at initdb or a manual rebuild (first instance; class registration owned by the delivery coordinator, problem register not touched here)",
+  "changes": [
+    "pg_retrieval.PostgresRetrievalBackend.setup_schema(schema_file=None, *, skip_if_current=False) -> bool: takes pg_advisory_xact_lock(sha256-derived constant) first; with skip_if_current it reads the table comment (catalog read: obj_description(to_regclass(...))) and returns False without DDL when it equals pantheon_search_schema_sha256:<digest of retrieval_index.sql + the fixed pkey migration statement>; otherwise applies the file, the pkey migration and FORCE RLS exactly as before and writes the digest with COMMENT ON TABLE in the same transaction. The pkey migration DO block moved to a module constant (same text). rebuild_index calls setup_schema() unchanged (always applies).",
+    "main.create_app: when the retrieval backend has setup_schema, runs setup_schema(skip_if_current=True) once during create_app, i.e. at uvicorn lifespan start before the first request. Success logs 'search retrieval schema step completed: applied|already current (no DDL) in <s>' on uvicorn.error. Failure stores the exact exception chain (type: message <- cause) and: retrieval_status()/healthz/readyz report status unavailable, reason retrieval_schema_unavailable, error=<exact text> (readyz 503); a middleware answers every /api/search/* request except GET /api/search/capabilities with 503 {detail:{reason,error}} so no index or search request reaches the table.",
+    "Retry after a failed step (deliberate addition): the readiness/health probes re-run the step at most once per 5 s (non-blocking lock, no thread/job) until it succeeds once, so a start that raced a database restart recovers without a manual restart (docker does not restart an unhealthy container). After one success nothing runs again in that process.",
+    "retrieval_index.sql unchanged; docker-compose initdb mount unchanged; no deploy script, migrate job, table or file added."
+  ],
+  "why_marker_not_rerun": "Re-running the schema file on a current table is not lock-free: ALTER TABLE .. ADD COLUMN IF NOT EXISTS and DROP/CREATE POLICY take ACCESS EXCLUSIVE and CREATE INDEX IF NOT EXISTS takes SHARE, which would stall index writers at every start. The digest comment makes the already-current check a catalog read and makes every future change to the schema file apply itself on the next start with no hand-written SQL.",
+  "acceptance": {
+    "1_apply_on_start_idempotent_advisory_lock": "test_start_adds_superseded_by_to_a_pre_8778_table_and_refresh_writes_it, test_two_concurrent_starts_serialize_on_the_advisory_lock (4 concurrent starts: exactly one applied, three saw it current), test_schema_change_is_reapplied_and_rebuild_path_still_applies_unconditionally",
+    "2_pre_8778_table_real_rows": "Table built from the schema file with the #8778 block removed (test_pre_8778_fixture_is_the_real_historical_file asserts it is byte-identical to `git show ce7e652e7a^1:services/search/sql/retrieval_index.sql`; skips only on shallow checkouts). Seeded with the three real hosted cmoney 2330 row ids/event_times (ko-evi-005121a7a7b5855b-7229d5c27dd7, ko-evi-008995b414afea16-d33cb40c2381, ko-evi-00ce4a56cd24d990-4d5b172c788f) sharing source_dedupe_key url:https://www.cmoney.tw/forum/stock/2330. After create_app: column superseded_by present, idx_search_retrieval_page_dedupe_key indisvalid true, the three rows unchanged, POST /api/search/index/refresh force_full returns 200 and the older two rows get is_active=false, embedding NULL, superseded_by=<newest id>.",
+    "3_current_schema_no_rows_no_lock": {
+      "test": "test_second_start_on_a_current_schema_writes_nothing_and_takes_no_lock: a second connection holds LOCK TABLE .. IN ROW EXCLUSIVE MODE for the whole start (any ALTER/CREATE INDEX/POLICY would block and time out); the start completes, row xmin and updated_at are unchanged.",
+      "measured_local_table": {
+        "database": "pgvector/pgvector:pg16 disposable container, pre-#8778 table",
+        "rows": 120000,
+        "rows_mix": "5 source types, 30000 page keys, 10% with 1024-d embeddings",
+        "first_start_that_applies_s": 0.608,
+        "start_on_current_schema_s": [
+          0.0119,
+          0.0133,
+          0.0118,
+          0.0125,
+          0.0112
+        ]
+      }
+    },
+    "4_failure_not_ready": "test_failed_schema_step_reports_not_ready_with_the_error_and_serves_nothing: real PostgreSQL DuplicateColumn error inside the step; /readyz 503 with dependencies.retrieval.reason retrieval_schema_unavailable and error containing 'DuplicateColumn' and 'superseded_by'; refresh, query, v2 query, materialize, index status all 503 with the reason; the failed transaction left no column. test_failed_step_recovers_when_the_database_comes_back_without_a_restart covers the retry.",
+    "5_no_manual_sql": "No script or manual SQL; initdb mount and rebuild_index unchanged (test_rebuild_entry_point_fails_closed_without_model still passes; setup_schema() default behaviour unchanged).",
+    "6_runtime_budget": "No new writer, job, table or file. One schema pass per start: one connection, one advisory-lock transaction, one catalog read on a current schema (about 12 ms at 120000 rows). The only persistent write is the table comment, made by the pass that applies. Retry runs only after a failed pass, at most every 5 s from probes.",
+    "7_hosted_acceptance": "Not claimed here (no hosted access). Operator acceptance after a dev release serving this change: search-svc log line 'search retrieval schema step completed', zero UndefinedColumn after the switch, search-index-scheduler healthy. Hosted dev already has the manual repair, so its first start takes the apply path once (all statements are IF NOT EXISTS; covered by test_first_run_on_an_up_to_date_unmarked_database_is_idempotent) and writes the digest.",
+    "8_existing_tests": "No existing test modified, weakened or deleted; no assertion changed."
+  },
+  "results": {
+    "baseline_before_change": "services/search: 374 passed, 40 skipped",
+    "after_change": "services/search: 382 passed, 40 skipped (8 new tests in test_retrieval_schema_on_start.py, all on real PostgreSQL + pgvector, none skipped)"
+  }
+}

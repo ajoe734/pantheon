@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -35,6 +36,31 @@ from services.search.filters import (
 )
 from services.search.local_embeddings import LocalEmbeddingEngine
 from services.search.zh_segmentation import lexical_text
+
+
+# Schema application at service start. The advisory lock id is a fixed literal so every search-svc
+# (and rebuild_index) contends on the same lock.
+_SCHEMA_LOCK_ID = int.from_bytes(hashlib.sha256(b"search_retrieval_index_schema").digest()[:8], "big", signed=True)
+_PRIMARY_KEY_MIGRATION_SQL = """
+    DO $$
+    BEGIN
+        IF EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'search_retrieval_index'::regclass
+              AND conname = 'search_retrieval_index_pkey'
+              AND pg_get_constraintdef(oid) = 'PRIMARY KEY (id)'
+        ) THEN
+            ALTER TABLE search_retrieval_index DROP CONSTRAINT search_retrieval_index_pkey;
+            ALTER TABLE search_retrieval_index ADD PRIMARY KEY (tenant_id, id);
+        END IF;
+    END $$;
+"""
+
+
+def _schema_marker(sql: str) -> str:
+    """Table comment proving this schema file (and the fixed statements after it) was applied."""
+    digest = hashlib.sha256((sql + "\n--\n" + _PRIMARY_KEY_MIGRATION_SQL).encode("utf-8")).hexdigest()
+    return f"pantheon_search_schema_sha256:{digest}"
 
 
 def _now_iso() -> str:
@@ -128,8 +154,6 @@ def capture_order_key(
 
 def _page_lock_id(tenant_id: str) -> int:
     """Stable signed 64-bit advisory lock id for the page writers of one tenant."""
-    import hashlib
-
     digest = hashlib.sha256(f"search_index_one_row_per_page:{tenant_id}".encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
 
@@ -356,31 +380,39 @@ class PostgresRetrievalBackend:
         except Exception as exc:
             return {"status": "unavailable", "backend": "postgres_pgvector", "reason": "retrieval_database_unavailable"}
 
-    def setup_schema(self, schema_file: str | None = None) -> None:
+    def setup_schema(self, schema_file: str | None = None, *, skip_if_current: bool = False) -> bool:
+        """Apply the idempotent retrieval schema; return True when DDL ran, False when skipped as current.
+
+        Runs under a transaction-scoped advisory lock so two starts (or a start and a rebuild)
+        cannot interleave their DDL. With ``skip_if_current`` (the service start path) the schema
+        file is applied only when the table comment does not carry the digest of this exact file:
+        the check is a catalog read that writes no row and takes no table lock, whereas re-running
+        the file would take ACCESS EXCLUSIVE (ALTER TABLE, POLICY) and SHARE (CREATE INDEX) locks
+        on a live table even when nothing changes. rebuild_index applies unconditionally.
+        """
         sql_path = schema_file or str(Path(__file__).parent / "sql" / "retrieval_index.sql")
         if not os.path.exists(sql_path):
-            return
+            return False
         with open(sql_path, "r", encoding="utf-8") as f:
             sql = f.read()
+        marker = _schema_marker(sql)
         with self._get_connection(schema_admin=True) as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_ID,))
+                if skip_if_current:
+                    cur.execute(
+                        "SELECT obj_description(to_regclass('search_retrieval_index'), 'pg_class') AS marker"
+                    )
+                    row = cur.fetchone()
+                    if row and row["marker"] == marker:
+                        conn.rollback()
+                        return False
                 cur.execute(sql)
-                cur.execute("""
-                    DO $$
-                    BEGIN
-                        IF EXISTS (
-                            SELECT 1 FROM pg_constraint
-                            WHERE conrelid = 'search_retrieval_index'::regclass
-                              AND conname = 'search_retrieval_index_pkey'
-                              AND pg_get_constraintdef(oid) = 'PRIMARY KEY (id)'
-                        ) THEN
-                            ALTER TABLE search_retrieval_index DROP CONSTRAINT search_retrieval_index_pkey;
-                            ALTER TABLE search_retrieval_index ADD PRIMARY KEY (tenant_id, id);
-                        END IF;
-                    END $$;
-                """)
+                cur.execute(_PRIMARY_KEY_MIGRATION_SQL)
                 cur.execute("ALTER TABLE search_retrieval_index FORCE ROW LEVEL SECURITY;")
+                cur.execute(f"COMMENT ON TABLE search_retrieval_index IS '{marker}'")
             conn.commit()
+        return True
 
     def index_documents(self, records: Sequence[RetrievalIndexRecord]) -> int:
         if not records:
