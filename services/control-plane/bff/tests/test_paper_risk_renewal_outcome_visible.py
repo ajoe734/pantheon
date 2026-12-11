@@ -7,9 +7,11 @@ attempt without leaking secrets, while staying informational (outside readiness)
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 import pytest
@@ -25,6 +27,7 @@ from services.control_plane.bff.persona_provisioning_coordinator import (
     deterministic_provisioning_ids,
 )
 from services.control_plane.bff.personas import service as ps
+from services.foundation.health import health_payload, readiness_status_code
 
 
 TENANT = "tenant-dev"
@@ -508,13 +511,31 @@ def test_bearer_secret_is_redacted_and_healthz_remains_informational(monkeypatch
     assert payload["degraded"] is True
     assert payload["pools"][PERSONA]["expiring_without_renewal"] is True
 
-    # Verify /bff/readyz readiness status code is unaffected by degraded paper_risk_renewal.
-    from services.control_plane.bff import main as bff_main
-
-    monkeypatch.setattr(bff_main, "_bff_readiness_dependencies", lambda: {})
-    health = bff_main._sem_bff_health_payload()
+    # Verify /bff/readyz readiness status code is unaffected by degraded paper_risk_renewal
+    # without importing the BFF composition root (main.py) in a non-composition test suite.
+    health = health_payload("operator-bff", dependencies={})
+    health["paper_risk_renewal"] = payload
     assert health["paper_risk_renewal"]["degraded"] is True
-    assert bff_main.readiness_status_code(health) == 200
+    assert health["status"] == "ok"
+    assert health["ready"] is True
+    assert readiness_status_code(health) == 200
+
+    # Confirm via AST that _sem_bff_health_payload attaches paper_risk_renewal outside
+    # health_payload() readiness dependencies and never modifies readiness status.
+    main_source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(main_source)
+    health_fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_sem_bff_health_payload"
+    )
+    fn_src = ast.get_source_segment(main_source, health_fn) or ""
+    health_call_pos = fn_src.index("health_payload(")
+    renewal_assign_pos = fn_src.index('payload["paper_risk_renewal"] = paper_risk_renewal_status()')
+    assert renewal_assign_pos > health_call_pos
+    assert "paper_risk_renewal" not in fn_src[:health_call_pos]
+    assert 'payload["status"]' not in fn_src
+    assert 'payload["ready"]' not in fn_src
 
 
 def test_transient_owner_outage_preserves_previous_approval_expiry_for_expiring_flag(monkeypatch, caplog):

@@ -39,14 +39,28 @@
   },
   "tests": {
     "pre_fix_red_on_origin_dev": "services/control-plane/bff/tests/test_paper_risk_renewal_outcome_visible.py: 13 failed on unmodified origin/dev (d29123f66)",
+    "ci_red_repair": {
+      "pr": 8790,
+      "prior_head": "715554c1b156a8a89e8ede9e5cb55c5c9464faa7",
+      "cause": "test_paper_risk_renewal_outcome_visible.py imported services.control_plane.bff.main to verify readiness_status_code, tripping test_bff_test_architecture.py::test_non_whitelisted_main_importers_is_live_scanned_and_bounded (Smoke acceptance) and test_main_composition_seam_extraction_004.py::test_true_live_scan_non_whitelisted_importer_count (Test sweep shard 0).",
+      "fix": "Replaced the main import with services.foundation.health (health_payload, readiness_status_code) plus an AST check of _sem_bff_health_payload in main.py confirming paper_risk_renewal is attached outside readiness dependencies and never mutates readiness status."
+    },
     "post_fix_batch_1": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_paper_risk_renewal_outcome_visible.py services/control-plane/bff/tests/test_paper_risk_renewal_pass_liveness.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_persona_enrollment_proposer_principal.py services/control-plane/bff/tests/test_persona_paper_enrollment.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py",
-      "result": "128 passed in 57.14s (exit 0)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py services/control-plane/bff/tests/test_paper_risk_renewal_outcome_visible.py services/control-plane/bff/tests/test_paper_risk_renewal_pass_liveness.py",
+      "result": "197 passed, 1 skipped in 93.27s (exit 0)",
       "new_tests_count": 14
     },
     "post_fix_batch_2": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
-      "result": "12 passed in 45.43s (exit 0)"
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_main_composition_seam_extraction_004.py",
+      "result": "15 passed in 31.21s (exit 0)"
+    },
+    "post_fix_batch_3": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_paper_risk_renewal_outcome_visible.py services/control-plane/bff/tests/test_paper_risk_renewal_pass_liveness.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py services/control-plane/bff/tests/test_paper_risk_policy_gate_real_chain.py services/control-plane/bff/tests/test_persona_enrollment_proposer_principal.py services/control-plane/bff/tests/test_persona_paper_enrollment.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py",
+      "result": "128 passed in 48.88s (exit 0)"
+    },
+    "storage_manifest_check": {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report.json",
+      "result": "passed: true, failures: [] (exit 0)"
     }
   },
   "residual": [
