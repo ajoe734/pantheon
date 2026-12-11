@@ -1,0 +1,51 @@
+{
+  "task_id": "PAPER-RISK-FACTS-SINGLE-SOURCE-20261210",
+  "status": "merged_pending_hosted_acceptance",
+  "functional_evidence": {
+    "tests": "services/execution + acceptance: 2215 passed, 1 skipped (python 3.12, pytest)",
+    "new_tests": [
+      "test_expression_inputs.UsedTurnoverTests",
+      "test_expression_inputs.SingleSourceDecisionTests",
+      "test_paper_runtime.TestRiskFactsSingleSourceGate",
+      "acceptance/test_paper_risk_facts_available.py"
+    ],
+    "criteria_covered": {
+      "2": "window of trading sessions; Friday, holiday (2027-01-01), one session after a fill; fill written 2026-11-30T23:38Z belongs to 2026-11-30",
+      "3": "empty window -> zero; null/missing ledger_book -> turnover_unavailable blocks increase, close_leg and gate sell stay allowed",
+      "5": "2000 classified symbols -> recorded sector/adv maps hold only the decided symbol",
+      "6": "parity of turnover, sector, adv between decision and gate incl. restart from ledger file",
+      "7": "hosted 3.0 limit sets 2330/0050/2317: LONG gives an entry, SHORT is not stopped by turnover_unavailable or sector_exposures_unavailable"
+    }
+  },
+  "net_production_lines": {
+    "expression_inputs.py": "+69/-110",
+    "paper_runtime.py": "+10/-251",
+    "paper_signal_producer.py": "+3/-2",
+    "total": -281
+  },
+  "runtime_budget": {
+    "new_writer": false,
+    "new_job": false,
+    "new_table": false,
+    "recorded_decision_sector_map_bytes": {
+      "before_with_2001_classified": 28026,
+      "after": 40
+    }
+  },
+  "changed_assertions": [
+    {
+      "test": "test_expression_inputs.test_blueprint_limits_sector_turnover_and_liquidity_facts_surface_in_risk_budget",
+      "justification": "the guessed summary key `fills` is deleted; the same 20,000 traded notional now arrives as ledger_book.account_facts.turnover_by_session for the fill session. Expected values unchanged."
+    }
+  ],
+  "removed_without_replacement": [
+    "summary keys turnover, turnover_ratio, turnover_notional, traded_notional, rolling_turnover_notional, window_turnover_notional, fills, virtual_book_fills, recent_fills",
+    "signal metadata keys turnover_*, fills, liquidity, avg_daily_volume*, sector*, expression_replay_input budget fallbacks",
+    "PaperExecutionAlgorithm._ledger_fill_history, member virtual book turnover fallback, _resolve_pool_record_for_facts"
+  ],
+  "notes": [
+    "acceptance/probes/paper-risk-facts-available is a state probe (needs hosted ADV and industry data); coordinator should list it in acceptance/state_probes.json, not changed here (outside scoped artifacts)",
+    "decision fill session is taken from the provider clock (next trading session whose open follows now); producer passes decision_symbols so sector/adv are recorded only for held and decided symbols; screened portfolios pass None and keep the full map",
+    "hosted acceptance (criterion 11) is done by the operator acceptance task after release"
+  ]
+}

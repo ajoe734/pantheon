@@ -15,6 +15,11 @@ from services.capital.risk_policy import (
     resolve_pool_risk_policy_binding,
     risk_policy_digest,
 )
+from services.execution.lean_runtime import expression_policy as ep
+from services.execution.lean_runtime.test_expression_policy import (
+    PARAMS as EP_PARAMS_FACTS,
+    TJ_2317_CANDIDATES as TJ_2317_CANDIDATES_FOR_FACTS,
+)
 from services.execution.lean_runtime.test_instrument_candidates import write_daily_bars_store
 from services.execution.lean_runtime.expression_inputs import (
     CapitalPoolReadError,
@@ -188,6 +193,10 @@ def _summary(**overrides: Any) -> dict[str, Any]:
     }
     summary.update(overrides)
     return summary
+
+
+def _book(turnover: Any) -> dict[str, Any]:
+    return {"revision": 3, "account_facts": {"turnover_by_session": turnover}, "refusal": None}
 
 
 def _binding() -> dict[str, Any]:
@@ -766,14 +775,7 @@ class ProducerComposeEnvironmentTest(unittest.TestCase):
                         "currency": "TWD",
                     }
                 ],
-                fills=[
-                    {
-                        "symbol": "2330.TW",
-                        "quantity": 20.0,
-                        "fill_price": 1000.0,
-                        "trade_date": "2026-11-24",
-                    }
-                ],
+                ledger_book=_book({"2026-11-25": 20_000.0}),
             )
             inputs = build_expression_inputs(
                 pool=_pool(budget=100_000.0),
@@ -781,6 +783,7 @@ class ProducerComposeEnvironmentTest(unittest.TestCase):
                 summary=summary,
                 normalized_root=root,
                 as_of_trading_day="2026-11-24",
+                fill_session="2026-11-25",
             )
             budget = inputs["risk_budget"]
             self.assertEqual(budget["max_sector_exposure"], {"24": 0.30, "*": 0.25})
@@ -811,6 +814,125 @@ class ProducerComposeEnvironmentTest(unittest.TestCase):
             )
             self.assertIsNone(inputs_no_turnover["risk_budget"]["turnover_used"])
             self.assertTrue(inputs_no_turnover["risk_budget"]["turnover_unavailable"])
+
+
+HOSTED_3_0 = {
+    "2330": {"max_sector_exposure": {"24": 0.15, "*": 0.15}, "liquidity_constraints": {"max_order_pct_adv": 0.0001}},
+    "0050": {"max_sector_exposure": None, "liquidity_constraints": {"max_order_pct_adv": 0.001}},
+    "2317": {"max_sector_exposure": None},
+}
+FACT_PRICE = {"2330": 1000.0, "0050": 60.0, "2317": 221.0}
+
+
+def _cash_candidate(code: str) -> dict[str, Any]:
+    return {**TJ_2317_CANDIDATES_FOR_FACTS[0], "instrument_id": f"eq:{code}", "underlying": code,
+            "price": FACT_PRICE[code]}
+
+
+def _facts_root(tmp: str, codes: dict[str, str], volumes: dict[str, float]):
+    from pathlib import Path
+
+    root = Path(tmp)
+    ind = root / "normalized" / "tw_industry_classification" / "date=2026-11-24"
+    ind.mkdir(parents=True)
+    with (ind / "ingest-ind.jsonl").open("w", encoding="utf-8") as handle:
+        for sym, code in codes.items():
+            row = {"symbol": sym, "industry_code": int(code), "industry_code_raw": code,
+                   "venue": "TWSE", "observed_at": "2026-11-24T02:00:00Z"}
+            handle.write(json.dumps({"source_id": "tw_official_industry_classification",
+                                     "metadata": {"normalized_row": row}}) + "\n")
+    write_daily_bars_store(root, [f"2026-11-{d:02d}" for d in range(1, 21)], volumes)
+    return root
+
+
+class UsedTurnoverTests(unittest.TestCase):
+    def test_window_counts_trading_sessions_ending_with_the_fill_session(self) -> None:
+        from services.execution.lean_runtime.expression_inputs import used_turnover_notional as used
+
+        book = {"2026-11-27": 5.0, "2026-11-30": 7.0, "2026-12-01": 11.0}
+        self.assertEqual(used(book, "2026-11-30", 1), 7.0)  # the fill of the previous decision (27th) is not charged
+        self.assertEqual(used(book, "2026-11-30", 2), 12.0)  # a window of two sessions reaches the Friday
+        self.assertEqual(used(book, "2026-12-01", 1), 11.0)  # one session after a fill
+        self.assertEqual(used(book, "2026-12-02", 1), 0.0)  # no entry: zero
+        self.assertEqual(used({}, "2026-12-02", 1), 0.0)
+        self.assertIsNone(used(None, "2026-12-02", 1))
+        self.assertIsNone(used(book, None, 1))
+
+    def test_friday_and_holiday_decisions_fill_at_the_next_trading_session(self) -> None:
+        from datetime import datetime, timezone
+        from services.execution.lean_runtime.expression_inputs import target_fill_session
+
+        def at(text: str) -> str:
+            return target_fill_session(datetime.fromisoformat(text).astimezone(timezone.utc)).isoformat()
+
+        self.assertEqual(at("2026-12-04T14:00:00+08:00"), "2026-12-07")  # Friday after the close: Monday
+        self.assertEqual(at("2026-12-07T08:30:00+08:00"), "2026-12-07")  # before the open: today
+        self.assertEqual(at("2026-12-07T14:00:00+08:00"), "2026-12-08")  # one session after
+        self.assertEqual(at("2026-12-31T14:00:00+08:00"), "2027-01-04")  # 2027-01-01 holiday, then the weekend
+        self.assertEqual(at("2026-12-04T20:00:00-05:00"), "2026-12-07")  # the zone is Taiwan, not the caller's
+
+
+class SingleSourceDecisionTests(unittest.TestCase):
+    def _inputs(self, code: str, root, book: Any, **kw):
+        policy = RiskPolicy.from_mapping({
+            **POLICY, "risk_policy_id": f"rp-{code}", "version": "3.0", "gross_limit": 3.0, "net_limit": 3.0,
+            "max_leverage": 3.0, "max_single_name_weight": 0.2, "turnover_limit": 0.3, **HOSTED_3_0[code]})
+        summary = _summary(ledger_fill_count=2, executed_trade_count=2, ledger_cash=100_000.0, positions=[],
+                           **({} if book is False else {"ledger_book": book}))
+        return build_expression_inputs(pool=_pool(budget=100_000.0), policy=policy, summary=summary,
+                                       normalized_root=str(root), as_of_trading_day="2026-11-24",
+                                       fill_session="2026-11-25", **kw)
+
+    def test_hosted_3_0_limits_with_a_flat_book_that_has_fills_open_a_long_and_never_stop_a_short(self) -> None:
+        import tempfile
+        from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache
+
+        clear_market_fact_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _facts_root(tmp, {"2330": "24", "0050": "00", "2317": "25"},
+                               {"2330": 5_000_000.0, "0050": 50_000_000.0, "2317": 9_000_000.0})
+            for code in ("2330", "0050", "2317"):
+                inputs = self._inputs(code, root, _book({"2026-11-20": 9_000.0}), symbols=[code])
+                budget = inputs["risk_budget"]
+                self.assertEqual(budget["turnover_used_notional"], 0.0, code)
+                for direction in ("LONG", "SHORT"):
+                    view = {"decision_id": "d1", "underlying": code, "direction": direction, "strength": 0.9}
+                    out = ep.decide_validated(view, [_cash_candidate(code)], inputs["persona_book"], budget, EP_PARAMS_FACTS)
+                    self.assertNotIn(out.get("detail"), ("turnover_unavailable", "sector_exposures_unavailable"))
+                    if direction == "LONG":
+                        self.assertEqual(out.get("instrument_id"), f"eq:{code}", (code, out))
+
+    def test_a_missing_or_null_ledger_book_blocks_an_increase_and_never_a_close(self) -> None:
+        import tempfile
+        from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache
+
+        clear_market_fact_cache()
+        held = {"positions": [{"underlying": "2317", "instrument_id": "eq:2317", "direction": "LONG", "units": 5}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _facts_root(tmp, {"2317": "25"}, {"2317": 9_000_000.0})
+            for book in (False, _book(None)):
+                budget = self._inputs("2317", root, book, symbols=["2317"])["risk_budget"]
+                self.assertTrue(budget["turnover_unavailable"])
+                long = {"decision_id": "d1", "underlying": "2317", "direction": "LONG", "strength": 0.9}
+                out = ep.decide_validated(long, [_cash_candidate("2317")], {"positions": [], "gross_notional": 0.0},
+                                          budget, EP_PARAMS_FACTS)
+                self.assertEqual((out["reason_code"], out["detail"]), ("no_feasible_instrument", "turnover_unavailable"))
+                flat = {**long, "direction": "FLAT"}
+                out = ep.decide_validated(flat, [_cash_candidate("2317")], held, budget, EP_PARAMS_FACTS)
+                self.assertEqual(out["reason_code"], "close_leg")
+
+    def test_the_recorded_budget_carries_sectors_only_for_held_and_decided_symbols(self) -> None:
+        import tempfile
+        from services.execution.lean_runtime.instrument_candidates import clear_market_fact_cache
+
+        clear_market_fact_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            codes = {f"{1100 + i}": "24" for i in range(2000)}
+            codes["2330"] = "24"
+            root = _facts_root(tmp, codes, {"2330": 5_000_000.0})
+            budget = self._inputs("2330", root, _book({}), symbols=["2330"])["risk_budget"]
+            self.assertEqual(set(budget["sector_by_underlying"]), {"2330"})
+            self.assertEqual(set(budget["avg_daily_volume_by_underlying"]), {"2330"})
 
 
 if __name__ == "__main__":

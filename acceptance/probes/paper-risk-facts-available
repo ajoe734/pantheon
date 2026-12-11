@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+# acceptance-owner: PAPER-RISK-FACTS-SINGLE-SOURCE-20261210
+# acceptance-compose-service: paper-signal-producer
+"""Read-only: every limit a current paper persona sets has its used value available to the decision.
+
+For each active paper binding the probe builds the decision inputs exactly as the producer does
+(``build_production_expression_inputs``: capital pool, runtime summary ``ledger_book``, official sector
+list, official daily bars) and fails naming the persona and the limit when a limit is set and its used
+value is unavailable: ``turnover_limit``, ``max_sector_exposure`` or ``liquidity_constraints``.
+Exit 0: every set limit has its used value. 77: no read configuration or no active paper binding.
+1: any unavailable value. Writes nothing; prints persona ids and limit names only, never a token or path.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+
+def decided_symbols(binding):
+    """The symbols the persona decides on, from the binding the producer reads."""
+    meta = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
+    params = (binding.get("strategy_artifact") or {}).get("parameters") or {}
+    raw = binding.get("symbols") or binding.get("symbol") or meta.get("symbols") or meta.get("symbol") or params.get("symbols")
+    raw = [raw] if isinstance(raw, str) else raw
+    return [str(s) for s in raw or [] if str(s).strip()]
+
+
+def unavailable_limits(budget, symbols):
+    """Limit names set by the policy whose used value is missing for the persona."""
+    from services.execution.lean_runtime.instrument_candidates import normalize_underlying_code
+
+    out = []
+    if budget.get("turnover_limit") is not None and (budget.get("turnover_unavailable") or budget.get("turnover_used") is None):
+        out.append("turnover_limit")
+    codes = {normalize_underlying_code(s) for s in symbols}
+    if budget.get("max_sector_exposure") not in (None, {}):
+        sectors = budget.get("sector_by_underlying") or {}
+        if budget.get("missing_sector_underlyings") or any(c not in sectors for c in codes):
+            out.append("max_sector_exposure")
+    liquidity = budget.get("liquidity_constraints") or {}
+    if liquidity:
+        adv = budget.get("avg_daily_volume_by_underlying") or {}
+        if any(c not in adv for c in codes):
+            out.append("liquidity_constraints")
+    return out
+
+
+def judge(bindings, provider):
+    from services.execution.lean_runtime.expression_inputs import ExpressionInputsUnavailable
+
+    failures, checked = [], 0
+    for binding in bindings:
+        persona = str(binding.get("persona_id") or binding.get("binding_id") or "unknown")
+        symbols = decided_symbols(binding)
+        if not symbols:
+            failures.append({"persona": persona, "limit": "decided_symbol_unknown"})
+            continue
+        try:
+            budget = provider({**binding, "decision_symbols": symbols})["risk_budget"]
+        except ExpressionInputsUnavailable as exc:
+            failures.append({"persona": persona, "limit": f"inputs_unavailable:{exc.missing}"})
+            continue
+        checked += 1
+        failures.extend({"persona": persona, "limit": limit} for limit in unavailable_limits(budget, symbols))
+    return failures, checked
+
+
+def main():
+    from services.execution.lean_runtime.expression_inputs import build_production_expression_inputs
+    from services.execution.lean_runtime.paper_signal_producer import fetch_eligible_paper_bindings
+
+    url = os.getenv("PANTHEON_RUNTIME_MANAGER_URL", "").strip()
+    if not url:
+        print(json.dumps({"status": "unverifiable", "code": "read_configuration_missing"}))
+        return 77
+    try:
+        bindings = [b for b in fetch_eligible_paper_bindings(url, raise_on_error=True) if b.get("status") == "active"]
+        if not bindings:
+            print(json.dumps({"status": "unverifiable", "code": "no_active_paper_binding"}))
+            return 77
+        failures, checked = judge(bindings, build_production_expression_inputs())
+    except Exception as exc:  # noqa: BLE001 - class name only
+        print(json.dumps({"status": "failed", "code": "paper_risk_facts_unreadable", "error": type(exc).__name__}))
+        return 1
+    print(json.dumps({"status": "failed" if failures else "passed", "personas_checked": checked, "failures": failures}))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
