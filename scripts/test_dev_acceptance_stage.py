@@ -1987,6 +1987,15 @@ def _case_file_probe():
     return module
 
 
+def _cf_meeting_detail(meeting_id, case_file):
+    """The real /bff/meetings/{id} shape: no case_file, only evidence_search (question, reason, items)."""
+    group = case_file["groups"]["evidence"]
+    return {"meeting_id": meeting_id, "evidence_search": {
+        "status": group["status"], "query": None, "request_ref": None, "result_count": len(group["items"]),
+        "unavailable": group["unavailable"], "reason": group.get("reason"), "question": group["question"],
+        "items": group["items"]}}
+
+
 def _cf_fetch(meetings, packets):
     """Fake read-only BFF: lists plus per-id details (whole case files); records every path asked."""
     seen = []
@@ -1999,7 +2008,7 @@ def _cf_fetch(meetings, packets):
             return {"items": [{"packet_id": p["id"]} for p in packets]}
         if path.startswith("/bff/meetings/"):
             m = next(x for x in meetings if x["id"] == path.rsplit("/", 1)[1])
-            return {"data": {"case_file": m["case_file"]}}
+            return {"data": _cf_meeting_detail(m["id"], m["case_file"])}
         p = next(x for x in packets if x["id"] == path.rsplit("/", 1)[1])
         return {"data": {"case_file_view": {"case_files": [p["case_file"]]}}}
     fetch.seen = seen
@@ -2105,7 +2114,7 @@ def test_case_file_research_probe_paginates_page_info_and_fails_closed_on_unavai
             token = path.split("page_token=")[1] if "page_token=" in path else None
             return pages[token]
         if path.startswith("/bff/meetings/"):
-            return {"data": {"case_file_view": {"case_file": _cf_file(GOOD, cid=path.rsplit("/", 1)[1])}}}
+            return {"data": _cf_meeting_detail(path.rsplit("/", 1)[1], _cf_file(GOOD))}
         return {"items": []}
     report = probe_module.run(fetch)
     assert report["passed"] and report["case_files_from_new_composer"] == 2

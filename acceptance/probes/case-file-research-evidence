@@ -16,7 +16,7 @@ relevant, and on zero relevant case files (a failure, not a skip). It skips (77)
 the new composer exists.
 
 Existing read-only product reads only, GET apart from the viewer login exchange:
-  * GET /bff/meetings (every page) then GET /bff/meetings/{id}: case_file groups;
+  * GET /bff/meetings (every page) then GET /bff/meetings/{id}: evidence_search (question, reason, items);
   * GET /bff/ooda/packets then GET /bff/ooda/packets/{id}: case_file_view.case_files[].groups.
 It never sends a Search query, never convenes a meeting and never starts a cycle. Output names each case file, its
 query terms and, for each counted excerpt, its item id and the matched term; it never prints excerpt text, tokens
@@ -129,6 +129,11 @@ def _case_files(detail):
     if isinstance(view.get("case_file"), dict):
         found.append(view["case_file"])
     found.extend(c for c in view.get("case_files") or [] if isinstance(c, dict))
+    search = data.get("evidence_search") if isinstance(data.get("evidence_search"), dict) else None
+    if search and isinstance(search.get("question"), dict):  # /bff/meetings/{id} shape: the evidence group only
+        found.append({"case_file_id": str(data.get("meeting_id") or "meeting"), "groups": {"evidence": {
+            "status": search.get("status"), "reason": search.get("reason"), "items": search.get("items") or [],
+            "unavailable": search.get("unavailable") or [], "question": search["question"]}}})
     return found
 
 

@@ -24,13 +24,45 @@
     "scripts/test_dev_acceptance_stage.py": "123 passed"
   },
   "changed_assertions": [
-    {"test": "test_case_file.py::test_same_strategy_two_questions_issue_distinct_search_queries", "why": "query no longer starts with the typed question or carries the strategy family; asserts the question is inside the sentence and the family is absent"},
-    {"test": "test_case_file.py::test_composer_requests_exact_narrative_evidence_source_types", "why": "evidence query is now the question sentence; lesson_query is asserted unchanged; pinned digest re-pinned because the evidence group gains the question object"},
-    {"test": "test_case_file.py citation-resolution test", "why": "jsonl in-memory Search has no any-term keyword leg (Postgres only); the bridge drops keyword_terms; access alignment asserted as before"},
-    {"test": "test_persona_meetings.py::test_meeting_case_file_and_operator_readback_keep_the_actual_search_query", "why": "meeting subject has no underlying; the fake owner now serves the hosted persona instruments shape; query assertion is containment"},
-    {"test": "test_research_demand_case_file_search.py fixture", "why": "a demand has no artifact; the fake owner serves the persona instruments shape"},
-    {"test": "test_dev_acceptance_stage.py case-file-research-evidence tests", "why": "the probe contract changed (acceptance 8-10): fixed instant and variable removed; replaced by relevance tests, no old assertion kept for removed behaviour"}
+    {
+      "test": "test_case_file.py::test_same_strategy_two_questions_issue_distinct_search_queries",
+      "why": "query no longer starts with the typed question or carries the strategy family; asserts the question is inside the sentence and the family is absent"
+    },
+    {
+      "test": "test_case_file.py::test_composer_requests_exact_narrative_evidence_source_types",
+      "why": "evidence query is now the question sentence; lesson_query is asserted unchanged; pinned digest re-pinned because the evidence group gains the question object"
+    },
+    {
+      "test": "test_case_file.py citation-resolution test",
+      "why": "jsonl in-memory Search has no any-term keyword leg (Postgres only); the bridge drops keyword_terms; access alignment asserted as before"
+    },
+    {
+      "test": "test_persona_meetings.py::test_meeting_case_file_and_operator_readback_keep_the_actual_search_query",
+      "why": "meeting subject has no underlying; the fake owner now serves the hosted persona instruments shape; query assertion is containment"
+    },
+    {
+      "test": "test_research_demand_case_file_search.py fixture",
+      "why": "a demand has no artifact; the fake owner serves the persona instruments shape"
+    },
+    {
+      "test": "test_dev_acceptance_stage.py case-file-research-evidence tests",
+      "why": "the probe contract changed (acceptance 8-10): fixed instant and variable removed; replaced by relevance tests, no old assertion kept for removed behaviour"
+    },
+    {
+      "test": "test_panel_case_file.py::test_meeting_case_file_search_carries_consult_and_owned_meeting_id",
+      "why": "fake owner had an empty pool and no persona instruments, so the meeting now (correctly) records no_question and sends no Search; fixture serves the hosted persona instruments shape, assertions unchanged"
+    }
   ],
-  "not_changed": ["Search code, grants, tokens, timeouts", "problem register", "collapsing repeated forum pages (waits for operator decision)"],
-  "open_notes": "Page identity for the probe uses item.page_ref (matched item source_dedupe_key/url/content_ref/source_id), falling back to citation, source id and identical excerpt text; confirm on hosted which Search field carries the page identity."
+  "not_changed": [
+    "Search code, grants, tokens, timeouts",
+    "problem register",
+    "collapsing repeated forum pages (waits for operator decision)"
+  ],
+  "open_notes": "Page identity for the probe uses item.page_ref (matched item source_dedupe_key/url/content_ref/source_id), falling back to citation, source id and identical excerpt text; confirm on hosted which Search field carries the page identity.",
+  "review_round_2": {
+    "bff_projection": "owner.project_case_file now carries evidence.question and item page_ref/citations; meetings client _shape_evidence_search carries reason, question and up to 8 public excerpt items (private memory filtered); the probe reads evidence_search on /bff/meetings/{id}. Tests run the probe against real project_packet route output and real shape_meeting_detail output (test_case_file_views.py); the acceptance-stage fake meeting detail now has the real shape.",
+    "meetings_reason": "meetings.py keeps reason on empty groups (no_question survives); test added in test_persona_meetings.py",
+    "residual_finding": "services/consultation/workflow_executor.py line ~888 still pops 'reason' on empty groups; outside this task's tests, left as residual for the reviewer/owner",
+    "added_bytes_bff": "evidence_search of a meeting grows by the question object (~280 bytes) plus at most 8 items of <=600 chars excerpt; no stored bytes change"
+  }
 }
