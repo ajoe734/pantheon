@@ -792,5 +792,51 @@ class TestKeywordTermsOnRealPostgres(unittest.TestCase):
             self.assertEqual([h.id for h in self._search("keyword", keyword_terms=[hostile]) if h.id != "row-target"], [])
 
 
+class TestOneRowPerPageHelpers(unittest.TestCase):
+    """Database-free contract tests for one-row-per-page key extraction and deterministic ordering."""
+
+    def test_page_dedupe_key_applies_only_to_news_social_paper_with_non_empty_key(self):
+        from services.search.pg_retrieval import page_dedupe_key
+
+        for st in ("news", "social", "paper"):
+            rec = RetrievalIndexRecord(
+                id="r1", record_kind="knowledge_object", title="t", search_text="s",
+                source_type=st, metadata={"source_dedupe_key": "  url:https://example.test/p  "},
+            )
+            self.assertEqual(page_dedupe_key(rec), "url:https://example.test/p")
+            blank = RetrievalIndexRecord(
+                id="r2", record_kind="knowledge_object", title="t", search_text="s",
+                source_type=st, metadata={"source_dedupe_key": "   "},
+            )
+            self.assertIsNone(page_dedupe_key(blank))
+        for excluded in ("macro", "market", "internal_note"):
+            rec = RetrievalIndexRecord(
+                id="r3", record_kind="knowledge_object", title="t", search_text="s",
+                source_type=excluded, metadata={"source_dedupe_key": "series:TW_CPI"},
+            )
+            self.assertIsNone(page_dedupe_key(rec))
+
+    def test_capture_order_key_matches_newest_first_sql_including_pre_1970_and_nulls(self):
+        from services.search.pg_retrieval import capture_order_key
+
+        rows = [
+            ("ko-evi-005121a7a7b5855b-7229d5c27dd7", "2026-12-05T18:18:45Z", "2026-11-12T06:18:44Z"),
+            ("ko-evi-008995b414afea16-d33cb40c2381", "2026-11-25T12:19:28Z", "2026-11-12T06:18:44Z"),
+            ("ko-evi-00ce4a56cd24d990-4d5b172c788f", "2026-11-11T06:17:45Z", "2026-11-12T06:18:44Z"),
+        ]
+        winner = max(rows, key=lambda r: capture_order_key(r[1], r[2], r[0]))
+        self.assertEqual(winner[0], "ko-evi-005121a7a7b5855b-7229d5c27dd7")
+        # Pre-1970 timestamp beats NULL (NULLS LAST).
+        self.assertGreater(
+            capture_order_key("1965-01-01T00:00:00Z", None, "a"),
+            capture_order_key(None, "2026-12-10T00:00:00Z", "z"),
+        )
+        # Tie on event_time and available_time breaks deterministically by id DESC.
+        self.assertGreater(
+            capture_order_key("2026-12-08T00:00:00Z", "2026-12-08T00:00:00Z", "ko-b"),
+            capture_order_key("2026-12-08T00:00:00Z", "2026-12-08T00:00:00Z", "ko-a"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
