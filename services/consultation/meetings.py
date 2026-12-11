@@ -1588,7 +1588,9 @@ def compose_meeting_case_file(
             grp.pop("reason", None)
         else:
             grp["status"] = "ok" if g_items else "empty"
-            grp.pop("reason", None)
+            if g_items:
+                # An empty group keeps its reason (e.g. evidence no_question).
+                grp.pop("reason", None)
 
     all_items: List[Dict[str, Any]] = []
     for g_name in decision_case.GROUPS:

@@ -5337,6 +5337,27 @@ def test_trigger_generated_topic_is_not_part_of_the_search_sentence(monkeypatch)
     assert "鴻海 (2317)" in sent[0]["query"]
 
 
+def test_meeting_case_file_keeps_no_question_reason_on_empty_evidence(monkeypatch) -> None:
+    from services.knowledge import case_file as cf
+
+    sent: list[dict] = []
+
+    def _read(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        if path == "/api/search/v2/query":
+            sent.append(kwargs["body"])
+            return {"retrieval_mode": "hybrid", "results": []}
+        return {"pool_version": 4, "members": []} if path.endswith("/strategy-pool") else {}
+
+    monkeypatch.setattr(cf, "http_json", _read)
+    case_file, _items, _ = meetings_mod.compose_meeting_case_file(
+        meeting_id="mtg-nq-1", meeting_code="MT-1", topic="Pool evolution review for persona-q (2026-W50)",
+        subject_ref="persona:persona-q", convened_by={"kind": "persona", "id": "persona-q"},
+        evidence_refs=[], attribution_record_id=None, attribution_record=None, supplied_case_file=None,
+        tenant_id=TENANT, owners=cf.Owners(search=cf.OwnerEndpoint("http://search")))
+    evidence = case_file["groups"]["evidence"]
+    assert sent == [] and evidence["status"] == "empty" and evidence["reason"] == "no_question"
+
+
 def test_named_original_continuation_is_persisted_and_distinguished_on_retry(tmp_path):
     store = ConsultationStore(str(tmp_path / "named"))
     wf_state = WorkflowStateStore(tmp_path / "named.sqlite3")

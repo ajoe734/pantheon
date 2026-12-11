@@ -40,7 +40,7 @@ INTERNAL_SCAN = (
 class Run:
     """Composes one case file with the owner calls stubbed; records what was sent."""
 
-    def __init__(self, subject, *, pool_members=(), instruments=("2330.TWSE",), instruments_down=False, search_down=False):
+    def __init__(self, subject, *, pool_members=(), instruments=("2330.TWSE",), instruments_down=False, search_down=False, registry_down=False):
         self.search, self.instrument_reads, self.paths = [], 0, []
         members = [{"artifact_ref": m, "stage": "active"} for m in pool_members]
 
@@ -52,6 +52,8 @@ class Run:
                     raise cf.OwnerUnavailable("http_404")
                 return {"persona_id": "p", "instruments": list(instruments)}
             if path.startswith("/api/registry/entries/"):
+                if registry_down:
+                    raise cf.OwnerUnavailable("http_404")
                 return ENTRY
             if path.endswith("/strategy-pool"):
                 return {"pool_version": 1, "members": members}
@@ -85,7 +87,8 @@ def subj(decision_type, family, **kw):
 
 def hosted_runs():
     return {
-        "empty_pool_instrument": Run(subj("weight_change", FAMILY, member_artifact_refs=("x",))),
+        "empty_pool_instrument": Run(subj("weight_change", FAMILY, member_artifact_refs=("artifact-removed",)),
+                                   registry_down=True),
         "active_member_0050": Run(subj("weight_change", FAMILY, member_artifact_refs=(MEMBER,)),
                                   pool_members=(MEMBER,)),
         "weekly_pool_meeting": Run(subj("consult", "MT-1", question=""), pool_members=(MEMBER,)),
