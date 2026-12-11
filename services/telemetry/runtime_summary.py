@@ -1011,10 +1011,11 @@ def _book_view(current: dict[str, Any]) -> Optional[dict[str, Any]]:
     facts = stored["account_facts"]
     refusal = stored.get("refusal")
     if isinstance(refusal, dict) and refusal.get("code") and _later_than(refusal.get("at"), stored.get("event_time")):
-        return {"unavailable": str(refusal["code"])}
+        return {"unavailable": str(refusal["code"]), "lineage": facts.get("binding_lineage")}
     rows = facts.get("positions")
     if not isinstance(rows, list):
-        return {"unavailable": str(facts.get("unavailable_reason") or "paper_ledger_positions_unavailable")}
+        return {"unavailable": str(facts.get("unavailable_reason") or "paper_ledger_positions_unavailable"),
+                "lineage": facts.get("binding_lineage")}
     instrument_by_key = current.get("_instrument_by_key")
     instrument_by_key = instrument_by_key if isinstance(instrument_by_key, dict) else {}
     positions: dict[str, Any] = {}

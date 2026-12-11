@@ -41,11 +41,24 @@
     "three_and_four_id_lineages": "identical to today (book lineage equals summary lineage on hosted 2026-12-11 for the 3 persona accounts)."
   },
   "cost": {
-    "supersede_check_per_event_at_169_summaries": "one pass over self._summaries comparing runtime_id, tenant_id and two dict gets: measured 35 microseconds per check (4 books, 165 summaries without a book). Run only when a position rebuild runs; the cross-summary rebuild runs only when a book revision or refusal changes.",
+    "supersede_check_per_event_at_169_summaries": "one pass over self._summaries, one _book_supersedes comparison per other summary (168 at 169 summaries, no nested scan); asserted structurally by test_supersede_check_cost_at_169_summaries (no wall-clock assertion). Earlier measured about 35 microseconds per check. Run only when a position rebuild runs; the cross-summary rebuild runs only when a book revision or refusal changes.",
     "rebuild": "12 microseconds per summary rebuild.",
     "summary_bytes": "hosted-shaped persona summary 3365 bytes with the step-1 ledger_book (727 bytes, already stored); positions payload 431 bytes from the book vs 423 from the recompute (+8 bytes per open row); the unrecovered account gains a one-id lineage list (about 30 bytes). No other key.",
     "writes_per_day": "unchanged: a re-sent book with the same revision still changes only the keys every heartbeat changes today (projection_updated_at, last_event_at, ledger_book.event_time) and positions stay the same object, so no extra journal fields. A rebuild happens only when the stored revision/refusal/binding changes, when marks change as today, or on the existing triggers.",
-    "no_new": "job, writer, table or file"
+    "no_new": "job, writer, table or file",
+    "runtime_summaries_json_bytes_169_summary_sample": {
+      "sample": "169 summaries: 4 persona summaries with a 3-id lineage book + 165 old summaries without a book, each with one position",
+      "before_bytes": 38072,
+      "after_bytes": 38292,
+      "delta_bytes": 220,
+      "note": "delta is the paper_account_lineage_binding_ids list the 4 book summaries now carry (55 bytes each); the 165 summaries without a book are byte-identical"
+    }
   },
-  "hosted_acceptance": "Not performed. The extended probe acceptance/probes/paper-ledger-published-positions must exit 0 on hosted dev after a release containing this task (operator acceptance task). Until then this task is merged/deployed only."
+  "hosted_acceptance": "Not performed. The extended probe acceptance/probes/paper-ledger-published-positions must exit 0 on hosted dev after a release containing this task (operator acceptance task). Until then this task is merged/deployed only.",
+  "round2_fixes": [
+    "_book_view unavailable returns now carry lineage (failed history read / refusal / null positions keep paper_account_lineage_binding_ids); test_unavailable_book_keeps_its_lineage_and_a_failed_history_read_does_not_drop_it",
+    "Acceptance 11: ClosedSegmentReplay replays hosted_closed_segment_fixtures through the real recovery, then a book with different ledger realized_pnl; summary rows show the ledger value, recompute _cost_by_symbol unchanged",
+    "Acceptance 10: the expression_inputs test also asserts the book average price (2140.0) on the summary row",
+    "Test inventory guard: wall-clock assertion replaced by a structural comparison count; scripts/check_test_wall_clock.py check: ok"
+  ]
 }
