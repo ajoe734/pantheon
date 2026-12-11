@@ -523,6 +523,8 @@ jobs:
           tw-official-twse-margin-balances tw_margin_short_balance openapi.twse.com.tw,www.tpex.org.tw
           tw-official-tpex-margin-balances tw_margin_short_balance openapi.twse.com.tw,www.tpex.org.tw
           tw-official-tpex-institutional-flow tw_institutional_flow openapi.twse.com.tw,www.tpex.org.tw
+          tw-official-twse-industry-classification tw_industry_classification openapi.twse.com.tw,www.tpex.org.tw
+          tw-official-tpex-industry-classification tw_industry_classification openapi.twse.com.tw,www.tpex.org.tw
           tw-taifex-institutional-positions taifex_futures_chip openapi.taifex.com.tw,www.taifex.com.tw
           tw-taifex-put-call taifex_options_chip openapi.taifex.com.tw,www.taifex.com.tw
           tw-taifex-tx-daily taifex_tx_daily openapi.taifex.com.tw,www.taifex.com.tw
@@ -783,6 +785,8 @@ jobs:
             ${{ runner.temp }}/tw-official-twse-margin-balances-refresh-outcome.json
             ${{ runner.temp }}/tw-official-tpex-margin-balances-refresh-outcome.json
             ${{ runner.temp }}/tw-official-tpex-institutional-flow-refresh-outcome.json
+            ${{ runner.temp }}/tw-official-twse-industry-classification-refresh-outcome.json
+            ${{ runner.temp }}/tw-official-tpex-industry-classification-refresh-outcome.json
             ${{ runner.temp }}/tw-taifex-institutional-positions-refresh-outcome.json
             ${{ runner.temp }}/tw-taifex-put-call-refresh-outcome.json
             ${{ runner.temp }}/tw-taifex-tx-daily-refresh-outcome.json

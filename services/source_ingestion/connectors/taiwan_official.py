@@ -1021,7 +1021,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         from ..connector_definitions import TW_CHIP_REFRESH_PROFILES
 
         profile = TW_CHIP_REFRESH_PROFILES.get(self.connector_id) or {}
-        budget = int(profile.get("max_records") or 0) if profile.get("full_market") else 0
+        budget = int(profile.get("max_records") or 0) if (profile.get("full_market") or profile.get("whole_market")) else 0
         if budget and self.max_records < budget:
             object.__setattr__(self, "max_records", budget)
 
@@ -1684,6 +1684,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             available_time=available_time,
         )
         full_market = self._is_full_market_chip(dataset)
+        whole_market_profile = self._is_company_profile(dataset)
         provider_listed_count = 0
         if full_market:
             normalized_rows = self._stamp_full_market_sessions(dataset, normalized_rows, fetch_time)
@@ -1692,12 +1693,17 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             normalized_rows,
             _priority_symbols_for_venue(priority_symbols, venue),
         )
-        if full_market:
+        if whole_market_profile:
+            # Every company of the response with a valid two-digit code is stored; rows without one are counted.
+            provider_row_count = len(_rows_from_payload(payload))
+            provider_listed_count = len(normalized_rows)
+            invalid_code_count = provider_row_count - provider_listed_count
+        if full_market or whole_market_profile:
             limit = max_records if max_records is not None else self.max_records
             if limit and len(normalized_rows) > limit:
                 raise SourceEvidenceError(
                     f"{self.connector_id} {dataset} {venue} returned {len(normalized_rows)} rows which exceed "
-                    f"max_records {limit}; refusing to truncate a full-market chip dataset"
+                    f"max_records {limit}; refusing to truncate a whole-market dataset"
                 )
         records = self._records_from_normalized_rows(
             dataset=dataset,
@@ -1710,11 +1716,21 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             max_records=max_records,
             trace_id=trace_id,
         )
-        if full_market:
+        if full_market or whole_market_profile:
             # The readback compares the stored count of the run with this provider listed count (partial/complete).
             for record in records:
                 record.metadata["provider_listed_count"] = provider_listed_count
+                if whole_market_profile:
+                    record.metadata["provider_row_count"] = provider_row_count
+                    record.metadata["rejected_invalid_industry_code_count"] = invalid_code_count
         return records
+
+    def _is_company_profile(self, dataset: str) -> bool:
+        if dataset != "tw_industry_classification":
+            return False
+        from ..chip_publication_schedule import is_company_profile_connector
+
+        return is_company_profile_connector(self.connector_id)
 
     def _is_full_market_chip(self, dataset: str) -> bool:
         if dataset not in _GOVERNED_DAILY_FLOW_DATASETS:
@@ -1859,11 +1875,20 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                 row = {**row, "ingest_time": normalized_row["ingest_time"], "availability_lag_days": lag}
             else:
                 row_available_time = row.get("available_time") or available_time or _utc_now()
-            row_hash = _stable_hash(
-                {"dataset": dataset, "venue": normalized_row["venue"], "row": normalized_row}
-            )
+            if dataset == "tw_industry_classification":
+                # Identity = the classification itself. The report date and the observation time change every day
+                # while the code rarely does; an unchanged company must stay the same source record.
+                row_hash = _stable_hash({"dataset": dataset, "venue": normalized_row["venue"],
+                                         "symbol": normalized_row.get("symbol"),
+                                         "industry_code_raw": normalized_row.get("industry_code_raw")})
+            else:
+                row_hash = _stable_hash(
+                    {"dataset": dataset, "venue": normalized_row["venue"], "row": normalized_row}
+                )
             symbol = _text(normalized_row.get("symbol"), "market")
             as_of_date = _text(normalized_row.get("date"), row_hash)
+            if dataset == "tw_industry_classification":
+                as_of_date = "profile"  # the observation day is not part of a company profile's identity
             content_ref = f"tw-official://{dataset}/{row['venue']}/{symbol}/{as_of_date}/{row_hash}"
             records.append(
                 SourceRecord(
@@ -1907,7 +1932,9 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
                             if row.get("history_window")
                             else {}
                         ),
-                        "body": json.dumps(normalized_row, ensure_ascii=False, sort_keys=True),
+                        **({} if dataset == "tw_industry_classification" else
+                           {"body": json.dumps(normalized_row, ensure_ascii=False, sort_keys=True)}),
+                        **({"raw_storage_policy": {"compression": "gzip"}} if dataset == "tw_industry_classification" else {}),
                         "access_scope": ["public", "research"],
                         "license_scope": "official_reference",
                         "schema_hash": _DATASET_SCHEMA_HASHES[dataset],
@@ -3973,6 +4000,10 @@ def normalize_industry_classification_rows(
         )
         item.update(industry_code=int(code), industry_code_raw=code, observed_at=observed,
                     source_report_date=_roc_date_to_iso(_first(row, "出表日期", "Date")))
+        # Only what the readers need plus provenance: the provider row carries 32-33 company fields (~1.2 KB) of which
+        # none but the code, the name and the report date is read; storing them in every copy (raw, normalized,
+        # record, body) would be the whole disk cost of this dataset.
+        item.pop("raw_row", None)  # code, name, report date and provenance are already fields of the row
         out.append(item)
     return tuple(out)
 

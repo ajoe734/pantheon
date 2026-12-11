@@ -32,7 +32,8 @@ def _taipei_dt(year: int, month: int, day: int, hour: int, minute: int, second: 
 
 def test_schedule_covers_all_six_official_and_taifex_chip_profiles_and_probes() -> None:
     expected_ids = {
-        cid for cid, prof in TW_CHIP_REFRESH_PROFILES.items() if prof.get("base") != "tw-finmind-fundamentals"
+        cid for cid, prof in TW_CHIP_REFRESH_PROFILES.items()
+        if prof.get("base") != "tw-finmind-fundamentals" and not prof.get("company_profile")
     } | {"tw-taifex-futures-options-chip"}
     assert len(expected_ids) == 7
     assert set(OFFICIAL_CHIP_REFRESH_PROFILES) == expected_ids

@@ -1920,6 +1920,7 @@ expected_dataset = bounded_dataset or (
 )
 from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
 profile = TW_CHIP_REFRESH_PROFILES.get(connector_id)
+is_company_profile = profile is not None and bool(profile.get("company_profile"))
 if profile is not None and expected_dataset != profile["dataset"]:
     raise SystemExit(
         f"bounded chip dataset is outside the governed profile: "
@@ -1975,7 +1976,7 @@ if freshness.get("source_timestamp_status") != "valid":
         f"controller freshness does not report valid provider source time: "
         f"source_timestamp_status={freshness.get('source_timestamp_status')!r} != 'valid'"
     )
-if provenance.get("source_ingest_run_id") != run_id or not source_id:
+if (provenance.get("source_ingest_run_id") != run_id and not is_company_profile) or not source_id:
     raise SystemExit(
         f"controller source record does not bind the new ingest run: "
         f"provenance.source_ingest_run_id={provenance.get('source_ingest_run_id')!r} expected_run_id={run_id!r} source_id={source_id!r}"
@@ -2069,6 +2070,8 @@ if profile is not None:
                 print("WARNING " + coverage["status"] + ": " + coverage["detail"], file=sys.stderr)
             elif coverage["is_failure"]:
                 raise SystemExit(f"{coverage['status']}: {coverage['detail']}")
+    elif is_company_profile:
+        pass  # not a trading session; an unchanged venue keeps its stored record, the receipt above binds this run
     elif profile["base"] == "tw-finmind-fundamentals":
         from services.source_ingestion.connectors.finmind_taiwan import (
             latest_published_broker_session,
@@ -3204,12 +3207,14 @@ if force:
     emit("proceed")
 from services.source_ingestion.chip_publication_schedule import (
     CHIP_PUBLICATION_SCHEDULES,
+    company_profile_collected_today,
     evaluate_chip_provider_session,
     expected_finmind_fundamental_period_ends,
     latest_published_chip_session,
 )
 profile = TW_CHIP_REFRESH_PROFILES.get(connector_id)
 is_finmind_fundamental = profile is not None and profile.get("base") == "tw-finmind-fundamentals"
+is_company_profile = profile is not None and bool(profile.get("company_profile"))
 if connector_id == "tw-finmind-broker-daily-report" or is_finmind_fundamental:
     from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
     session_date = latest_published_broker_session(now_u, is_session_day=is_session_day)
@@ -3327,6 +3332,11 @@ if connector_id in CHIP_CONNECTORS:
             )
         if not session_ok or obs_dt is None or obs_dt < session_close:
             emit("proceed", reason="closed_session_missing", connector_id=connector_id, dataset=bounded_dataset, session_date=str(session_date))
+    elif is_company_profile:
+        # A company profile is not a trading session: at most one fetch per venue and Taipei day, judged by the
+        # observation time of the last successful fetch (an unchanged day stores no new record).
+        if not company_profile_collected_today(obs_dt, now_u):
+            emit("proceed", reason="company_profile_not_collected_today", connector_id=connector_id, dataset=bounded_dataset)
     elif connector_id in CHIP_PUBLICATION_SCHEDULES:
         verdict = evaluate_chip_provider_session(
             connector_id,
