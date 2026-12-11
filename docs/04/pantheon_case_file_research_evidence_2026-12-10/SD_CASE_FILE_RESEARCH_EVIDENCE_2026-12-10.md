@@ -178,6 +178,25 @@ The coordinator told the operator the following on 2026-12-09. They were wrong.
 | BFF and memory get around the authorization | BFF calls only index operations; the memory client is dead code. The open door is real, but the only live composer path without a Search credential is the evolution executor |
 | One service should compose case files | This contradicts M3 and is withdrawn |
 
+### 2.8 Index backlog (2026-12-11)
+
+Read-only on hosted dev at about 10:35Z. The backlog is the count of indexable
+knowledge objects above the phase A cursor, so new captures wait behind it in
+append order.
+
+| Type | Objects waiting |
+|---|---|
+| market | 17,850 |
+| news | 2,366 |
+| social | 681 |
+| paper | 91 |
+
+Each 300 s scheduler tick indexed 4 objects (batch 16, chunk 4, 15 s budget),
+about 1,150 a day. About 3,700 market, 500 to 640 news and 100 social objects
+arrive per day, so the backlog grew from 16,291 (2026-12-09) to 21,065. The
+newest indexed news event was 2026-12-06T23:15Z and no news was indexed in the
+last 24 hours. The 88 real queries logged since 2026-11-17 returned no market row.
+
 ## 3. Target: one path per responsibility
 
 | Responsibility | Single owner | Removed |
@@ -300,7 +319,9 @@ space recovered is measured in step 2, not assumed here.
    so those posts are out of search until the
    source-ingest key fix and a re-key of the old rows land (market data owner);
    1c has no per-connector case and re-activates a row whose key changes.
-3. Take market rows out of the research search index (step 2).
+3. Take market rows out of the research search index (step 2). Approved on
+   2026-12-11 after the backlog measurement in 2.8; opened as
+   `SEARCH-INDEX-NO-MARKET-ROWS-20261211`.
 4. Delete the code in 2.6 after the second check (step 3).
 
 ## 7. Not covered
