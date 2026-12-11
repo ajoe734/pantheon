@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import gzip
+import logging
 import os
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from .connectors.base import SourceConnector, SourceRecord
+
+logger = logging.getLogger(__name__)
+TAIPEI_TZ = timezone(timedelta(hours=8))
 
 
 # SOURCE-MARKET-STORE-BACKFILL-AND-CLEANUP-20261118-R2: two named settings, both default to today's behaviour.
@@ -330,41 +334,67 @@ def _industry_codes(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
 INDUSTRY_RETAINED_LISTS_PER_VENUE = 60
 
 
-def _industry_venue_files(root: str | Path, venue: str) -> list[tuple[str, int, Path, dict[str, str]]]:
-    """Stored run files of ``venue``, newest first: (partition, mtime_ns, path, {symbol: code})."""
+def _mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _industry_venue_files(
+    root: str | Path, venue: str, as_of: date | None = None, unreadable: list[Path] | None = None,
+) -> Iterator[tuple[Path, dict[str, str]]]:
+    """Stored run files of ``venue``, newest first, parsed only as far as the caller reads: (path, {symbol: code}).
+
+    ``as_of`` keeps lists observed (``observed_at``, Taipei date) on or before that day. The partition name is the
+    UTC date, which is never later than the Taipei date, so a later partition is skipped without opening it.
+    """
     base = Path(root) / "normalized" / INDUSTRY_CLASSIFICATION_DATASET
-    found: list[tuple[str, int, Path, dict[str, str]]] = []
     if not base.is_dir():
-        return found
-    for partition in (p for p in base.iterdir() if p.is_dir() and p.name.startswith("date=")):
-        for path in partition.glob("*.jsonl"):
+        return
+    for partition in sorted((p for p in base.iterdir() if p.is_dir() and p.name.startswith("date=")), reverse=True):
+        if as_of is not None and partition.name > f"date={as_of.isoformat()}":
+            continue
+        for path in sorted(partition.glob("*.jsonl"), key=lambda p: (_mtime_ns(p), p.name), reverse=True):
             rows: list[Mapping[str, Any]] = []
             try:
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
+                with path.open(encoding="utf-8") as handle:
+                    for line in handle:
+                        if not line.strip():
+                            continue
+                        meta = (json.loads(line) or {}).get("metadata") or {}
+                        row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else meta
+                        if str(row.get("venue") or meta.get("venue") or "").upper() == venue.upper():
+                            rows.append(row)
+                if as_of is not None and rows:
+                    observed = max(
+                        datetime.fromisoformat(str(row.get("observed_at")).replace("Z", "+00:00")) for row in rows
+                    )
+                    if observed.astimezone(TAIPEI_TZ).date() > as_of:
                         continue
-                    meta = (json.loads(line) or {}).get("metadata") or {}
-                    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else meta
-                    if str(row.get("venue") or meta.get("venue") or "").upper() == venue.upper():
-                        rows.append(row)
-                mtime = path.stat().st_mtime_ns
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                logger.warning("unreadable industry classification file %s: %s", path, type(exc).__name__)
+                if unreadable is not None:
+                    unreadable.append(path)
                 continue
             if rows:
-                found.append((partition.name, mtime, path, _industry_codes(rows)))
-    return sorted(found, key=lambda f: (f[0], f[1], f[2].name), reverse=True)
+                yield path, _industry_codes(rows)
 
 
-def latest_stored_industry_codes(root: str | Path, venue: str) -> dict[str, str] | None:
-    """Complete list of ``venue`` from its newest stored run file, or None when nothing is stored."""
-    files = _industry_venue_files(root, venue)
-    return files[0][3] if files else None
+def latest_stored_industry_codes(
+    root: str | Path, venue: str, *, as_of: date | None = None, unreadable: list[Path] | None = None,
+) -> dict[str, str] | None:
+    """Complete list of ``venue`` from its newest stored run file (observed by ``as_of``), or None when there is none.
+
+    Files that could not be read on the way are logged and appended to ``unreadable``.
+    """
+    return next((codes for _path, codes in _industry_venue_files(root, venue, as_of, unreadable)), None)
 
 
 def prune_industry_history(root: str | Path, venue: str, keep: int = INDUSTRY_RETAINED_LISTS_PER_VENUE) -> int:
     """Keep the newest ``keep`` stored lists of a venue; delete older normalized and raw run files (the cap)."""
     removed = 0
-    for _partition, _mtime, path, _codes in _industry_venue_files(root, venue)[max(1, int(keep)):]:
+    for path, _codes in list(_industry_venue_files(root, venue))[max(1, int(keep)):]:
         run = path.stem
         raw_dir = Path(root) / "raw"
         targets = [path, *raw_dir.glob(f"*/{INDUSTRY_CLASSIFICATION_DATASET}/{path.parent.name}/{run}.*")]
