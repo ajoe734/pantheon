@@ -69,8 +69,12 @@ from .corporate_action_reader import (
 from .market_data_storage import (
     CORPORATE_ACTION_RUN_FILE_DATASETS,
     SURVIVORSHIP_AUX_KEYED_DATASETS,
+    INDUSTRY_CLASSIFICATION_DATASET,
     MarketDataStorageWriter,
     _compact_keyed_record,
+    _dataset_for_record,
+    _industry_row,
+    _slug,
 )
 from .requirement_state import LatestMarketSnapshotStore
 from .scheduler import IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore, SourceWatermark
@@ -493,13 +497,23 @@ def persist_source_evidence_refs(
             combined["evidence_bundle_ids"].append(refs["evidence_bundle_id"])
         return combined
 
+    # A venue whose classification is unchanged was not stored: it sends no evidence and no distillation job.
+    unchanged_profile_venues = {
+        str(v).upper() for v in ((storage_refs or {}).get("summary") or {}).get("unchanged_company_profile_venues", ())
+    }
+
+    def _unchanged_profile(record: SourceRecord) -> bool:
+        return bool(unchanged_profile_venues and connector is not None
+                    and _slug(_dataset_for_record(record, connector)) == INDUSTRY_CLASSIFICATION_DATASET
+                    and str(_industry_row(record).get("venue") or "").upper() in unchanged_profile_venues)
+
     source_records = [
         with_source_ingest_run(
             compact_bulk_market_record(record, storage_refs),
             result.run.ingest_run_id,
         )
         for record in result.records
-        if not record.is_rejected
+        if not record.is_rejected and not _unchanged_profile(record)
     ]
     if not source_records:
         return {
@@ -992,7 +1006,7 @@ def post_processing_typed_failure(exc: Exception, *, stage: str) -> dict[str, An
     return {
         "schema_version": "source_ingest_typed_failure.v1",
         "category": "persistence",
-        "code": "post_processing_failed",
+        "code": getattr(exc, "typed_code", None) or "post_processing_failed",
         "error_type": type(exc).__name__,
         "retryable": isinstance(exc, OSError),
         "stage": stage,

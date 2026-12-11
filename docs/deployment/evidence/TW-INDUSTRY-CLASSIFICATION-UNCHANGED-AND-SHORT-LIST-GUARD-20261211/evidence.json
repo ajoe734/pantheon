@@ -1,0 +1,19 @@
+{
+  "task": "TW-INDUSTRY-CLASSIFICATION-UNCHANGED-AND-SHORT-LIST-GUARD-20261211",
+  "delivery_state": "merged_pending",
+  "changes": {
+    "pipeline.persist_source_evidence_refs": "records of venues listed in storage summary unchanged_company_profile_venues are not sent to source evidence or the distillation queue",
+    "market_data_storage._refuse_incomplete_company_profiles": "before any write: empty list, or fewer than 98% of the venue's stored latest list, raises IndustryClassificationListRefused (typed code industry_classification_list_incomplete); first collection with nothing stored is not subject to the threshold (empty is still refused)",
+    "pipeline.post_processing_typed_failure": "uses the exception's typed_code when present, so the receipt shows its own reason instead of post_processing_failed"
+  },
+  "per_day_at_hosted_scale_unchanged_day": {
+    "base": {"twse_1098": {"evidence_items": 1098, "distillation_jobs": 1098, "outbox_bytes_measured_in_preview": 6300000}, "tpex_900": {"evidence_items": 900, "distillation_jobs": 900, "outbox_bytes_estimate_scaled_from_twse": 5160000}},
+    "after": {"twse_1098": {"evidence_items": 0, "distillation_jobs": 0, "bytes": 0}, "tpex_900": {"evidence_items": 0, "distillation_jobs": 0, "bytes": 0}},
+    "measured_by": "services/source_ingestion/tests/test_industry_classification_storage_guard.py::test_unchanged_day_sends_nothing_to_evidence_or_distillation_and_changed_venue_sends_its_full_list (real writer + persist_source_evidence_refs; with pipeline.py reverted to base the same test reports 1098 evidence items for the unchanged TWSE day)"
+  },
+  "retention_cap": "INDUSTRY_RETAINED_LISTS_PER_VENUE = 60 unchanged and still applied (prune_industry_history)",
+  "runtime_budget": "no new job, writer or file; no stored file rewritten or deleted",
+  "tests": {"new": "5 passed", "existing_industry_and_profile_tests_in_test_taiwan_official_connectors": "8 passed"},
+  "not_run": "nothing run on hosted; no provider called; services/execution and problem-register untouched",
+  "hosted_acceptance_pending": "criterion 8: market-data coordinator after the serving Root"
+}

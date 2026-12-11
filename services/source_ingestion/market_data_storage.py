@@ -332,6 +332,22 @@ def _industry_codes(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
 
 
 INDUSTRY_RETAINED_LISTS_PER_VENUE = 60
+# A new official list holding fewer than this share of the venue's stored latest list is an incomplete response.
+INDUSTRY_MIN_LIST_SHARE = 0.98
+INDUSTRY_LIST_REFUSED_CODE = "industry_classification_list_incomplete"
+
+
+class IndustryClassificationListRefused(ValueError):
+    """An empty or short official list for a venue; the previous stored list stays the latest."""
+
+    typed_code = INDUSTRY_LIST_REFUSED_CODE
+
+    def __init__(self, venue: str, received: int, stored: int | None, reason: str) -> None:
+        self.venue, self.received, self.stored, self.reason = venue, received, stored, reason
+        super().__init__(
+            f"{venue} industry classification refused ({reason}): received {received} companies, "
+            f"stored latest list has {stored}; nothing stored"
+        )
 
 
 def _mtime_ns(path: Path) -> int:
@@ -439,6 +455,28 @@ class MarketDataStorageWriter:
         self.keyed_errors: dict[str, str] = {}
         self.keyed_counters: dict[str, int] = {"partitions_written": 0, "partitions_unchanged": 0, "rejected_no_key": 0}
         self.corporate_action_run_file_cleanup: dict[str, int] | None = None
+
+    def _refuse_incomplete_company_profiles(self, records: list[SourceRecord], connector: SourceConnector) -> None:
+        """Raise before any write when a venue's official list is empty or below 98 percent of its stored latest list."""
+        by_venue: dict[str, list[Mapping[str, Any]]] = {}
+        for record in records:
+            if _slug(_dataset_for_record(record, connector)) == INDUSTRY_CLASSIFICATION_DATASET:
+                row = _industry_row(record)
+                by_venue.setdefault(str(row.get("venue") or "").upper(), []).append(row)
+        from .chip_publication_schedule import is_company_profile_connector
+        if is_company_profile_connector(connector.connector_id):
+            from .connector_definitions import TW_CHIP_REFRESH_PROFILES
+            for venue in TW_CHIP_REFRESH_PROFILES[connector.connector_id]["venues"]:
+                by_venue.setdefault(str(venue).upper(), [])
+        for venue, rows in sorted(by_venue.items()):
+            if not venue:
+                continue
+            received = len(_industry_codes(rows))
+            stored = latest_stored_industry_codes(self.root, venue)
+            if received == 0:
+                raise IndustryClassificationListRefused(venue, 0, len(stored) if stored is not None else None, "empty")
+            if stored and received < INDUSTRY_MIN_LIST_SHARE * len(stored):
+                raise IndustryClassificationListRefused(venue, received, len(stored), "short")
 
     def _drop_unchanged_company_profiles(
         self, records: list[SourceRecord], connector: SourceConnector,
@@ -765,6 +803,7 @@ class MarketDataStorageWriter:
             records = kept
         if provider_run:
             self.listing_provider.record_run(result.run.ingest_run_id, run_filter)
+        self._refuse_incomplete_company_profiles(records, connector)
         records, unchanged_venues = self._drop_unchanged_company_profiles(records, connector)
         if not records:
             return MarketDataStorageManifest(
