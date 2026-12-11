@@ -777,6 +777,65 @@ def test_failed_discovery_fails_closed_without_inventing_ids():
     assert any("discovery FAILED" in n for n in evidence["notes"])
 
 
+def _desk_lookup(created_at, *, views=None, patch_status=200, patch_etag='"desk:v2"'):
+    """(ctx, actor, requests) over a transport serving one desk workspace lookup and its layout PATCH."""
+    if views is None:
+        views = [{"widgets": [{"id": "desk_position_action_queue", "placement": {"x": 2, "y": 1}}]}]
+    requests = []
+
+    def transport(method, url, headers, body):
+        requests.append((method, url.replace(BFF_URL, ""), dict(headers), body))
+        if method == "GET":
+            return 200, {"etag": '"desk:v1"'}, {"data": {"id": "ws-desk", "createdAt": created_at, "views": views}}
+        return patch_status, ({"etag": patch_etag} if patch_etag else {}), {}
+    return make_ctx(transport), runner.Actor("operator", "tok-op", "tenant-dev"), requests
+
+
+def test_default_desk_created_at_matches_the_bff_constant():
+    common = (Path(__file__).resolve().parents[1]
+              / "services/control-plane/bff/agora/trading_room/routes/common.py").read_text(encoding="utf-8")
+    assert f'DESK_WORKSPACE_DEFAULT_CREATED_AT = "{runner.DEFAULT_DESK_CREATED_AT}"' in common
+
+
+def test_unpersisted_desk_workspace_is_persisted_and_returns_post_patch_etag():
+    ctx, actor, requests = _desk_lookup(runner.DEFAULT_DESK_CREATED_AT)
+    assert runner.lookup_desk_workspace(ctx, actor) == ("ws-desk", '"desk:v2"')
+    assert [r[0] for r in requests] == ["GET", "PATCH"]
+    _, path, headers, body = requests[1]
+    assert path == "/bff/agora/trading-room/workspaces/ws-desk/layout"
+    assert headers["If-Match"] == '"desk:v1"' and headers["Idempotency-Key"]
+    assert body == {"operations": [{"kind": "move_widget", "widgetId": "desk_position_action_queue",
+                                    "payload": {"x": 2, "y": 1}}]}
+
+
+def test_unpersisted_desk_widget_without_placement_defaults_to_origin():
+    ctx, actor, requests = _desk_lookup(runner.DEFAULT_DESK_CREATED_AT,
+                                        views=[{"widgets": []}, {"widgets": [{"id": "w2"}]}])
+    runner.lookup_desk_workspace(ctx, actor)
+    assert requests[1][3]["operations"][0] == {"kind": "move_widget", "widgetId": "w2", "payload": {"x": 0, "y": 0}}
+
+
+def test_persisted_desk_workspace_is_returned_without_any_write():
+    ctx, actor, requests = _desk_lookup("2026-12-10T08:00:00Z")
+    assert runner.lookup_desk_workspace(ctx, actor) == ("ws-desk", '"desk:v1"')
+    assert [r[0] for r in requests] == ["GET"]
+
+
+@pytest.mark.parametrize("views", [[], [{"widgets": []}], [{"widgets": [{"placement": {}}]}]])
+def test_unpersisted_desk_workspace_without_widget_fails_closed(views):
+    ctx, actor, requests = _desk_lookup(runner.DEFAULT_DESK_CREATED_AT, views=views)
+    with pytest.raises(runner.ProofError, match="no widget"):
+        runner.lookup_desk_workspace(ctx, actor)
+    assert [r[0] for r in requests] == ["GET"]
+
+
+@pytest.mark.parametrize("kwargs,message", [({"patch_status": 412}, "HTTP 412"), ({"patch_etag": ""}, "no etag")])
+def test_unpersisted_desk_workspace_failed_persist_fails_closed(kwargs, message):
+    ctx, actor, _ = _desk_lookup(runner.DEFAULT_DESK_CREATED_AT, **kwargs)
+    with pytest.raises(runner.ProofError, match=message):
+        runner.lookup_desk_workspace(ctx, actor)
+
+
 def test_committed_fixtures_are_well_formed_and_target_only_known_keys():
     fx = _load("fixtures.json")
     assert set(fx["writer_budget_sql"]) == set(verifier.WRITER_CEILINGS)

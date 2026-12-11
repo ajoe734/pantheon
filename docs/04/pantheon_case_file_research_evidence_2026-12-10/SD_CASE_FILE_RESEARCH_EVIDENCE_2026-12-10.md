@@ -256,7 +256,8 @@ empty result as today) and the smoke scripts.
 ## 4. Steps
 
 One step at a time. The next opens after the previous one is served and its
-check has passed on hosted dev.
+check has passed on hosted dev. One exception, approved on 2026-12-10: 1c runs
+alongside 1b, because 1b cannot pass its check for 2330 before 1c is served.
 
 | Step | Change | Check on hosted dev |
 |---|---|---|
@@ -290,7 +291,15 @@ space recovered is measured in step 2, not assumed here.
 
 1. Step 1: approved on 2026-12-10 (1a and 1b).
 2. Retire the older snapshots of the same page from the search index (1c). Source
-   records stay.
+   records stay. Approved on 2026-12-10 and opened as
+   `SEARCH-INDEX-ONE-ROW-PER-PAGE-20261210`. Correction to 2.2: the cmoney forum
+   and Instagram popular rows are distinct posts, not re-captures. The collector
+   gives each post its own URL fragment (`#article-<id>`, `#reel-<code>`), but
+   `normalize_url` drops the fragment, so every post gets the board key and the
+   first post's source owner. The operator chose on 2026-12-11 not to hold 1c,
+   so those posts are out of search until the
+   source-ingest key fix and a re-key of the old rows land (market data owner);
+   1c has no per-connector case and re-activates a row whose key changes.
 3. Take market rows out of the research search index (step 2).
 4. Delete the code in 2.6 after the second check (step 3).
 

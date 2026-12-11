@@ -1,0 +1,52 @@
+{
+  "task": "PAPER-POOL-RISK-SNAPSHOT-KEEP-RESOLVED-POLICY-20261210",
+  "root_cause_class": "RC2",
+  "delivery_state": "merged only after PR; not deployed, not accepted",
+  "defect": "upsert replaced an equal-rank same-day row by a row whose policy was unavailable, and POLICY_KEY was overwritten by unavailable facts, nulling drawdown_limit, gross_limit and ladder_state (hosted 2026-12-10, four pools).",
+  "fix": [
+    "services/telemetry/pool_risk_snapshot.py upsert: a row whose policy_ref has unavailable_reason never replaces resolved policy facts of the same pool and day. Policy fields (policy_ref, gross_limit, drawdown_limit, drawdown_warn_limit and their nulls) stay; other newer facts (equity) still apply by the existing rank/valuation_as_of order; the unavailability is recorded as row.policy_unavailable {reason, observed_at}.",
+    "When an existing resolved row already has the same _BASE_FIELDS digest (for example an idle pool row written before a later failed policy read), upsert still records a newer base.policy_unavailable on that row (and returns unchanged on replay/older timestamps); digest-changing updates also keep the newer policy_unavailable.",
+    "A resolved observation with equal or higher (rank, valuation_as_of) replaces an unavailable-only row cleanly without adding policy_unavailable. When an older resolved observation arrives after a newer unavailable row of the same day (new_key < old_key), upsert takes only the policy fields from the older resolved base, keeps the newer row's measured facts, and records policy_unavailable from the newer unavailable row (_observed_at or valuation_as_of) so both arrival orders converge. Unavailable-only rows stay fail-closed with null limits and no policy_unavailable key.",
+    "POLICY_KEY and POLICY_RESOLVED_DAY_KEY: _store_policy keeps the last resolved facts and records _unavailable {reason, observed_at} separately without regressing on out-of-order older reads, while POLICY_RESOLVED_DAY_KEY records the Taipei date of the latest resolved read. On an idle day where a policy read failed and no resolved policy was seen that day, the new idle row stays fail-closed (never carrying an earlier day's resolved policy over the failed read); on a day where a resolved read was seen that day (or a resolved row already existed), the resolved policy stays with policy_unavailable; heartbeat-only days with no failed read keep carrying POLICY_KEY without another day's policy_unavailable, and past-day idle backfill never stamps today's failure onto past days."
+  ],
+  "tests": {
+    "new": [
+      "test_resolved_then_unavailable_same_day_keeps_policy_and_records_reason",
+      "test_resolved_then_unavailable_for_an_idle_pool_keeps_policy",
+      "test_idle_row_written_before_a_failed_policy_read_records_the_failure[runtime_state_snapshot,heartbeat]",
+      "test_idle_backfill_does_not_stamp_todays_policy_unavailable_on_past_days",
+      "test_policy_key_keeps_last_resolved_facts_and_records_unavailability_separately",
+      "test_unavailable_then_resolved_gives_the_resolved_row",
+      "test_unavailable_only_stays_null_fail_closed",
+      "test_out_of_order_older_resolved_and_newer_unavailable_converge_in_both_orders",
+      "test_idle_day_with_only_failed_policy_read_stays_fail_closed_while_heartbeat_only_day_carries[06:30:00Z,01:00:00Z]"
+    ],
+    "fail_on_old_code": "resolved-then-unavailable, idle-pool (row written before or after failure), idle backfill isolation, out-of-order convergence, and POLICY_KEY tests fail on pre-fix dev HEAD (row-written-before-failure and backfill also failed on prior head 57bdae824; out-of-order convergence and cross-day idle fail-closed failed on prior head 047e70f4b); unavailable-then-resolved and unavailable-only pin unchanged behaviour",
+    "suite": "test_pool_risk_snapshot.py + test_runtime_summary_projection.py + acceptance/test_pool_risk_snapshot_day.py + acceptance/test_paper_pool_drawdown_ladder.py: 237 passed (53 subtests); remaining 25 services/telemetry test files: 558 passed, 3 skipped (114 subtests) (total 795 passed, 3 skipped, 167 subtests, 0 failed)",
+    "contract_change_for_reviewer": "services/telemetry/test_runtime_summary_projection.py::test_runtime_state_snapshot_account_and_policy_facts_are_bounded_and_replay_idempotent asserted the defect itself (a resolved 01:00 snapshot then an unavailable 06:00 snapshot gave policy_ref unavailable and POLICY_KEY unavailable-only). Acceptance 3 requires the opposite, so that one block was changed to assert the new contract (resolved facts kept, _unavailable / policy_unavailable recorded). Not weakened: it asserts more fields. No test deleted."
+  },
+  "readers": {
+    "acceptance/probes/paper-pool-drawdown-ladder": "reads the newest served row drawdown_limit and ladder_state against the policy; it needed the resolved values, did not rely on the null overwrite",
+    "acceptance/pool_risk_snapshot_day.py": "reads served rows for presence and nulls; did not rely on the overwrite",
+    "services/persona/persona_cycle_controller.py and integrations/openclaw/persona_ooda_runtime.py": "read pool_observations / pool_risk_snapshots as a daily series; extra row key policy_unavailable is ignored, no reliance on null",
+    "services/telemetry/runtime_summary.py": "only carries POLICY_KEY in the retained key list; _unavailable lives inside the same dict, and POLICY_RESOLVED_DAY_KEY is only consulted when POLICY_KEY holds a resolved risk_policy_digest (cleared/reset when unavailable-only or fresh resolved POLICY_KEY is stored)",
+    "services/telemetry/heartbeat_retention.py": "invariance of pool_risk_snapshots only",
+    "cockpit": "no reader of these rows or POLICY_KEY exists in this repository (execute-plans frontend consumes the served summary; extra key is additive); coordinator to confirm on hosted",
+    "conclusion": "none relied on the null overwrite"
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_tables": 0,
+    "row_size_change": "+0 bytes normally; +~90 bytes only on a row that saw an unavailable read (policy_unavailable {reason, observed_at}, or internal _observed_at on unavailable-only rows stripped from served_view); at most 400 rows per pool, ~36 KB worst case per pool, within existing retention",
+    "policy_key_size_change": "+~90 bytes for _unavailable in POLICY_KEY (one dict replaced in place, cleared on the next newer resolved read) plus ~45 bytes for POLICY_RESOLVED_DAY_KEY (one ISO date string replaced in place)"
+  },
+  "hosted_acceptance": "Pending a release containing this task: the next day with a policy read failure after a resolved row keeps that row and the drawdown-ladder probe stays green. Done by the coordinator. Until then merged or deployed only.",
+  "review_independence": {
+    "owner": "Antigravity2",
+    "reviewer": "Claude2",
+    "cross_family": true
+  },
+  "residuals": [
+    "The 2026-12-10 rows already written null stay null until a resolved event for that day replaces them (existing rule); no backfill was done."
+  ]
+}
