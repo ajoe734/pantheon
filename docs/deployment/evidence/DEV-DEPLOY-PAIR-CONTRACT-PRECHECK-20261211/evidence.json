@@ -39,11 +39,11 @@
         "message": "[contract-drift] Agora bundle aligned: 60 schemas, 99 routes, 92 sha256 entries, 3 widget registry releases (753f8f2e7066)."
       },
       {
-        "backend": "388c667d8c68e1a9137666d3bc41771c8fbd1495",
+        "backend": "1520b2bdc368e15e72b1bc92c79a63a514ea8b65",
         "frontend": "453e04844f673ecfb2b306f6d9fe89e288409c8e",
-        "origin": "origin/dev tips of both repositories when run (backend 388c667d8 was origin/dev at the start; frontend tip read with git ls-remote)",
+        "origin": "origin/dev tips of both repositories at the resubmitted handoff (frontend tip read with git ls-remote)",
         "exit": 0,
-        "seconds": 1.18,
+        "seconds": 1.04,
         "message": "[contract-drift] Agora bundle aligned: 61 schemas, 99 routes, 94 sha256 entries, 4 widget registry releases (a05e896e8fbe)."
       }
     ]
@@ -58,11 +58,25 @@
     "the automatic pair selector is unchanged; a failed pair is already not retried, so no second copy of the check was added",
     "the frontend gate's own contract check after the switch stays (step 4)",
     "the Node version on the runner is not pinned by this change",
-    "a frontend commit older than the check script's existence fails the step (node cannot find the script); that is a pair that must not deploy"
+    "a frontend commit older than the check script's existence fails the step (node cannot find the script); that is a pair that must not deploy",
+    "test_dev_environment_lease_guard.py has an apparent timing race (see ci_returns); the file is outside this task's artifacts and needs its own task: wait for the extended expiresAt in state.json instead of the mock server's put_count"
   ],
   "delivery": {
     "merged": "pending PR",
     "deployed": "pending: the first nonprod-deploy run dispatched after the merge that executes the new step; run and job ids go here",
     "accepted": "pending: that Root's log shows the check passed before Acquire shared dev environment lease and the Root reached the frontend switch"
-  }
+  },
+  "ci_returns": [
+    {
+      "head": "300ce39518d6c82dec453eb8717cc6cd101f451a",
+      "run": 48689720563,
+      "job": 149675599247,
+      "job_name": "Smoke acceptance",
+      "result": "1 failed, 1360 passed, 2 skipped, 2 deselected",
+      "failed_test": "scripts/test_dev_environment_lease_guard.py::test_guard_and_heartbeat_survive_primary_quota_403_inside_verified_expires_at_without_starving_command",
+      "analysis": "inferred from source and the failure values, not reproduced: the mock server increments put_count before it sends the PUT response, and the test reads state.json as soon as put_count >= 1, so it can read the file before the heartbeat writes the renewal. The value read (02:30:58Z) equals the initial expiry (now + 30 s). This task changes neither that test nor the lease scripts.",
+      "local_rerun": "the same test, unmodified, on merge commit 66efe4c0a: 1 passed",
+      "action": "merged origin/dev 1520b2bdc and pushed a new head for a new full CI run; no code or test change"
+    }
+  ]
 }
