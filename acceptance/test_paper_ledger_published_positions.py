@@ -56,12 +56,6 @@ class Fixture:
             **base, "binding_id": "new", "deployment_stage": "paper", "environment": "paper",
             "metrics": {"state_snapshot": 1}, "metadata": {"account_facts": facts}})
         summary = next(iter(self.store._summaries.values()))
-        if positions and facts["positions"]:
-            summary["positions"] = [{  # the hosted summary row shape
-                "symbol": r["symbol"], "quantity": r["quantity"], "instrument_id": r["instrument_id"],
-                "kind": r["kind"], "multiplier": 1.0, "average_price": r["average_entry_price"],
-                "gross_realized_pnl": 0.0, "costs": r["costs"], "realized_pnl": -r["costs"]}
-                for r in facts["positions"]]
         return summary
 
     def snapshot(self, summary):
@@ -88,13 +82,37 @@ def test_equal_book_and_rows_with_an_open_position_pass_and_name_the_holder(fx):
     assert code == 0, out
     assert out["runtimes_with_open_position"] == [fx.runtime_id]
     assert out["accounts"][0]["differences"] == []
-    assert out["accounts"][0]["realized_pnl_reported_not_judged"][0]["instrument_id"] == "eq:2330"
+    assert "realized_pnl_reported_not_judged" not in out["accounts"][0]
+    row = fx.publish()["positions"][0]  # built by the real store from the published book
+    assert (row["gross_realized_pnl"], row["realized_pnl"], row["costs"]) == (0.0, -30.495, 30.495)
 
 
-def test_realized_pnl_is_reported_and_never_judged(fx):
+def test_realized_pnl_is_judged_per_row_against_the_book(fx):
+    for field, value, code in (("realized_pnl", 99999.0, "summary_realized_pnl"),
+                               ("gross_realized_pnl", 5.0, "summary_gross_realized_pnl")):
+        summary = fx.publish()
+        summary["positions"][0][field] = value
+        status, out = run(fx.args(summary))
+        assert status == 1 and code in out["accounts"][0]["differences"], out
     summary = fx.publish()
-    summary["positions"][0]["realized_pnl"] = 99999.0
+    summary["positions"][0]["realized_pnl"] += 5e-7
     assert run(fx.args(summary))[0] == 0
+
+
+def test_positions_status_and_lineage_are_judged(fx):
+    summary = fx.publish()
+    summary.update(positions=[], position_count=None, positions_status="unavailable")
+    assert "summary_positions_status" in run(fx.args(summary))[1]["accounts"][0]["differences"]
+    summary = fx.publish()
+    summary["paper_account_lineage_binding_ids"] = ["new"]
+    assert "summary_lineage" in run(fx.args(summary))[1]["accounts"][0]["differences"]
+    summary = fx.publish()
+    summary.pop("paper_account_lineage_binding_ids")
+    assert "summary_lineage" in run(fx.args(summary))[1]["accounts"][0]["differences"]
+    summary = fx.publish()
+    summary["ledger_book"]["refusal"] = {"code": "paper_ledger_persist_error", "at": "x"}
+    summary.update(positions=[], position_count=None, positions_status="unavailable")
+    assert "summary_positions_status" not in run(fx.args(summary))[1]["accounts"][0]["differences"]
 
 
 @pytest.mark.parametrize("mutate,code", [

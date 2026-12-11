@@ -1,4 +1,4 @@
-"""The telemetry summary stores the runtime's published ledger book; nothing reads it yet."""
+"""The telemetry summary stores the runtime's published ledger book; only positions and lineage read it."""
 
 from __future__ import annotations
 
@@ -119,7 +119,9 @@ class StoreRules(unittest.TestCase):
         summary["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
         self.store.project_event(heartbeat(facts(6, cash=2.0), n=2, at="2026-12-04T01:00:15Z"))
         self.assertEqual(self.book()["account_facts"]["cash"], 2.0)
-        self.assertEqual(summary["positions_status"], "unavailable")  # recovery behaviour is unchanged
+        # Step 2: a current book keeps positions available while the recompute is in error.
+        self.assertNotIn("positions_status", summary)
+        self.assertEqual(summary["positions"][0]["quantity"], 10.0)
         self.store.project_event(heartbeat(REFUSED, n=3, at="2026-12-04T01:00:30Z"))
         self.assertEqual(self.book()["revision"], 6)
         reopened = RuntimeSummaryProjectionStore(str(self.path))
@@ -160,7 +162,7 @@ class StoreRules(unittest.TestCase):
         self.assertEqual((current["ledger_book"]["revision"], current["ledger_book"]["binding_id"]), (6, "rb2"))
 
 
-class NothingReadsTheBookYet(unittest.TestCase):
+class OnlyBookSourcedKeysDependOnTheBook(unittest.TestCase):
     @staticmethod
     def _fill(n, qty, price, at):
         return {
@@ -193,9 +195,14 @@ class NothingReadsTheBookYet(unittest.TestCase):
             with_book, book = self._run(published, recovery_error=recovery_error)
             self.assertIsNone(no_book)
             self.assertEqual(book["revision"], 9)
-            self.assertEqual(base, with_book)
-            self.assertEqual(with_book["positions"][0]["quantity"] if with_book["positions"] else None,
-                             base["positions"][0]["quantity"] if base["positions"] else None)
+            # Step 2 (changed assertion): positions and lineage now come from the book; every other key is equal.
+            sourced = ("positions", "position_count", "positions_by_underlying", "positions_status",
+                       "positions_unavailable_reason", "positions_unavailable_error_class",
+                       "paper_account_lineage_binding_ids")
+            self.assertEqual({k: v for k, v in base.items() if k not in sourced},
+                             {k: v for k, v in with_book.items() if k not in sourced})
+            self.assertEqual([r["quantity"] for r in with_book["positions"]], [10.0])
+            self.assertNotIn("positions_status", with_book)
 
 
 class PublishedRowsEqualTheTelemetryRecompute(unittest.TestCase):

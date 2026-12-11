@@ -1,0 +1,43 @@
+{
+  "task_id": "AGORA-VIZ-R2-FACTOR-FAIRNESS-TEST-TIMING-20261211",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "recorded_on": "2026-12-11",
+  "verified_code_head": "bb346bca7b55be832633b2bce2c40bc47c78b696",
+  "scope": {
+    "changed": "services/control-plane/bff/agora/trading_data/test_factor_series.py",
+    "production_factor_executor_changed": false
+  },
+  "diagnosis": {
+    "reported_failure": "Hosted Proof runs 48755422360 and 48757162117: source:factor-cpu-queue-bounds, pytest rc=1, 1 failed 1 passed (from the task brief; run logs were not re-read here)",
+    "cause": "Part A relied on the heavy fa1 job outliving a 0.15s queue deadline on wall-clock speed. A warm run of that case measured 0.342s on the worker host.",
+    "ci_failure_reproduced_locally": false
+  },
+  "fix": [
+    "A test-side gate on factor_executor._read_exact_fd, applied only to the fa1 thread, holds fa1 in flight until fa2 has expired; the gate wait is bounded at 20s.",
+    "Part A queue_deadline_seconds 0.15 -> 0.5; execution_deadline_seconds 5 -> 30 and total_deadline_seconds 8 -> 40 to cover the hold.",
+    "Part B queue_deadline_seconds 0.1 -> 0.5.",
+    "Existing COMPUTE_BUSY, COMPUTE_DEADLINE_EXCEEDED, Tenant B queue_wait_ms < 200, multi-replica and stat-zero assertions are unchanged; one assertion added (fa1 not done when fa2 has expired).",
+    "Most of the diff is re-indentation from an inner try/finally; review with git diff -w."
+  ],
+  "verification": [
+    {
+      "command": "pytest -q -p no:cacheprovider test_factor_series.py::test_cpu_cost_cap_and_ast_input_byte_budgets test_factor_series.py::test_aggregate_tenant_fairness_queue_expiry_and_multi_replica_coordination (10 consecutive runs)",
+      "head": "bb346bca7b55be832633b2bce2c40bc47c78b696",
+      "result": "10/10 runs: 2 passed, rc=0"
+    },
+    {
+      "command": "pytest -q -p no:cacheprovider services/control-plane/bff/agora/trading_data/test_factor_series.py",
+      "head": "bb346bca7b55be832633b2bce2c40bc47c78b696",
+      "result": "44 passed, 3 warnings, rc=0"
+    },
+    {
+      "command": "taskset -c 0,1 pytest on the same two nodes (10 consecutive runs)",
+      "head": "working tree before commit 66c177139",
+      "result": "10/10 runs: 2 passed, rc=0"
+    }
+  ],
+  "not_verified": [
+    "Hosted Proof workflow on a GitHub runner has not been re-run."
+  ]
+}

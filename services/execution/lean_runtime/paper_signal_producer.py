@@ -545,7 +545,7 @@ class CurrentArtifactStrategy:
                 unavailable = ExpressionInputsUnavailable(error["missing"], error.get("detail", ""))
         elif self._expression_inputs is not None:
             try:
-                inputs = dict(self._expression_inputs(b_dict) or {})
+                inputs = dict(self._expression_inputs({**b_dict, "decision_symbols": [symbol]}) or {})
             except ExpressionInputsUnavailable as exc:
                 log.warning("expression inputs unavailable for %s: %s", symbol, exc)
                 unavailable = exc
@@ -678,7 +678,8 @@ class CurrentArtifactStrategy:
         derived: set[str] = set()
         try:
             if self._expression_inputs is not None:
-                inputs = dict(self._expression_inputs(binding) or {})
+                inputs = dict(self._expression_inputs(
+                    {**binding, "decision_symbols": None if screened else list(artifact["parameters"]["symbols"])}) or {})
             else:
                 inputs = dict(metadata.get("expression_inputs") or {})
         except ExpressionInputsUnavailable as exc:
