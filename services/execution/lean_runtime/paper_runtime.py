@@ -69,8 +69,11 @@ from services.execution.lean_runtime.futures_session_inputs import (
     DatasetFuturesMarkProvider,
 )
 from services.execution.lean_runtime.bootstrap_contract import ALLOWED_ENGINE_BRIDGE_REMOTES, ALLOWED_ENGINE_BRIDGE_SOURCE_PATHS
+from services.execution.lean_runtime.expression_inputs import (
+    turnover_window_sessions,
+    used_turnover_notional,
+)
 from services.execution.lean_runtime.instrument_candidates import (
-    _optional_date,
     _sector_limit_for_key,
     governed_twse_holidays,
     is_trading_day,
@@ -1170,7 +1173,6 @@ class PaperExecutionAlgorithm:
         self._completed_signal_submissions: dict[str, dict[str, Any]] = {}
         self._uncertain_broker_submissions: dict[str, dict[str, Any]] = {}
         self._last_submission_outcome: dict[str, Any] | None = None
-        self._ledger_fill_history: list[dict[str, Any]] = []
         # Published book: replaced only after the ledger file write succeeded.
         self._ledger_revision: int | None = None
         self._published_book: dict[str, Any] | None = None
@@ -3010,7 +3012,7 @@ class PaperExecutionAlgorithm:
         order_notional_abs = abs(float(signed_order_qty)) * float(multiplier) * ref_price
         prior_turnover_notional, turnover_fact_unavailable = self._resolve_prior_turnover_notional(
             policy,
-            as_of_trading_day=parsed_trade_date,
+            session=self._fill_trade_session(is_market=is_market, price_as_of=price_as_of),
         )
         if turnover_fact_unavailable or prior_turnover_notional is None:
             observed_turnover: float | None = None
@@ -3320,37 +3322,12 @@ class PaperExecutionAlgorithm:
             **policy_provenance,
         }
 
-    def _resolve_pool_record_for_facts(self) -> Mapping[str, Any]:
-        pool_id = str(
-            self._capital_pool_id
-            or self._current_signal_metadata.get("capital_pool_id")
-            or self._taiwan_capital_pool_id()
-            or ""
-        ).strip()
-        if self._capital_pool_reader is not None and pool_id:
-            try:
-                rec = self._capital_pool_reader(pool_id)
-                if isinstance(rec, Mapping):
-                    return rec
-            except Exception:
-                pass
-        if pool_id:
-            try:
-                rec = read_capital_pool_record(pool_id)
-                if isinstance(rec, Mapping):
-                    return rec
-            except Exception:
-                pass
-        return {}
-
     def _resolve_sector_classifications(
         self,
         underlyings: Iterable[str],
         *,
         as_of_trading_day: Any = None,
     ) -> tuple[dict[str, str], list[str]]:
-        if self._current_signal_metadata.get("sector_exposures_unavailable") is True:
-            return {}, [str(u).strip() for u in sorted(set(underlyings)) if str(u).strip()]
         sector_by_u: dict[str, str] = {}
         raw_root = (
             self._current_signal_metadata.get("normalized_root")
@@ -3365,47 +3342,6 @@ class PaperExecutionAlgorithm:
                     if v not in (None, ""):
                         sector_by_u[str(k)] = str(v).strip()
 
-        pool_rec = self._resolve_pool_record_for_facts()
-        pool_meta = pool_rec.get("metadata") if isinstance(pool_rec.get("metadata"), Mapping) else {}
-        replay_in = (
-            self._current_signal_metadata.get("expression_replay_input")
-            if isinstance(self._current_signal_metadata.get("expression_replay_input"), Mapping)
-            else {}
-        )
-        replay_budget = replay_in.get("risk_budget") if isinstance(replay_in.get("risk_budget"), Mapping) else {}
-        for src in (
-            pool_meta.get("sector_by_underlying"),
-            pool_rec.get("sector_by_underlying"),
-            replay_budget.get("sector_by_underlying"),
-            self._current_signal_metadata.get("sector_by_underlying"),
-        ):
-            if isinstance(src, Mapping):
-                for raw_u, raw_sec in src.items():
-                    if raw_sec in (None, ""):
-                        continue
-                    try:
-                        u_code = normalize_underlying_code(str(raw_u))
-                    except Exception:
-                        u_code = str(raw_u).strip()
-                    if u_code:
-                        sector_by_u[u_code] = str(raw_sec).strip()
-
-        for (_b_id, u_code, _inst_id), pos in self._instrument_positions.items():
-            raw_sec = pos.get("sector") or pos.get("industry_code")
-            if raw_sec not in (None, "") and u_code and u_code not in sector_by_u:
-                sector_by_u[u_code] = str(raw_sec).strip()
-
-        direct_sec = self._current_signal_metadata.get("sector") or self._current_signal_metadata.get("industry_code")
-        if direct_sec not in (None, ""):
-            raw_u = self._current_signal_metadata.get("underlying") or self._current_signal_metadata.get("symbol")
-            if raw_u:
-                try:
-                    u_code = normalize_underlying_code(str(raw_u))
-                except Exception:
-                    u_code = str(raw_u).strip()
-                if u_code:
-                    sector_by_u[u_code] = str(direct_sec).strip()
-
         missing = [str(u).strip() for u in sorted(set(underlyings)) if str(u).strip() and str(u).strip() not in sector_by_u]
         return sector_by_u, missing
 
@@ -3413,86 +3349,11 @@ class PaperExecutionAlgorithm:
         self,
         policy: RiskPolicy,
         *,
-        as_of_trading_day: Any = None,
+        session: str | None,
     ) -> tuple[float | None, bool]:
-        if self._current_signal_metadata.get("turnover_unavailable") is True:
-            return None, True
-        for key in ("turnover_notional", "traded_notional", "rolling_turnover_notional", "turnover_used_notional"):
-            raw = self._current_signal_metadata.get(key)
-            if raw is not None and not isinstance(raw, bool):
-                try:
-                    val = float(raw)
-                    if math.isfinite(val) and val >= 0.0:
-                        return val, False
-                except (TypeError, ValueError):
-                    pass
-        replay_in = (
-            self._current_signal_metadata.get("expression_replay_input")
-            if isinstance(self._current_signal_metadata.get("expression_replay_input"), Mapping)
-            else {}
-        )
-        replay_budget = replay_in.get("risk_budget") if isinstance(replay_in.get("risk_budget"), Mapping) else {}
-        if replay_budget.get("turnover_used_notional") is not None:
-            try:
-                val = float(replay_budget["turnover_used_notional"])
-                if math.isfinite(val) and val >= 0.0:
-                    return val, False
-            except (TypeError, ValueError):
-                pass
-
-        window_days = 1
-        if isinstance(policy.metadata, Mapping) and policy.metadata.get("turnover_window_days") is not None:
-            try:
-                w = int(float(policy.metadata["turnover_window_days"]))
-                if w >= 1:
-                    window_days = w
-            except (TypeError, ValueError):
-                pass
-        ref_day = _optional_date(as_of_trading_day)
-
-        fill_records: list[Mapping[str, Any]] = []
-        meta_fills = self._current_signal_metadata.get("fills") or self._current_signal_metadata.get("virtual_book_fills")
-        if isinstance(meta_fills, list):
-            fill_records.extend(f for f in meta_fills if isinstance(f, Mapping))
-        elif self._ledger_fill_history:
-            fill_records.extend(self._ledger_fill_history)
-        elif self._member_virtual_books is not None:
-            try:
-                books = getattr(self._member_virtual_books, "_load", lambda: {})()
-                if isinstance(books, Mapping):
-                    for b in books.values():
-                        if isinstance(b, Mapping) and isinstance(b.get("fills"), list):
-                            fill_records.extend(f for f in b["fills"] if isinstance(f, Mapping))
-            except Exception:
-                pass
-
-        if fill_records:
-            total = 0.0
-            for item in fill_records:
-                if ref_day is not None:
-                    raw_ts = item.get("trade_date") or item.get("filled_at") or item.get("timestamp")
-                    f_day = _optional_date(str(raw_ts)[:10]) if raw_ts else None
-                    if f_day is not None and (ref_day - f_day).days >= window_days:
-                        continue
-                raw_n = item.get("notional") if item.get("notional") is not None else item.get("gross_notional")
-                if raw_n is not None and not isinstance(raw_n, bool):
-                    try:
-                        total += max(0.0, float(raw_n))
-                        continue
-                    except (TypeError, ValueError):
-                        pass
-                try:
-                    q = abs(float(item.get("quantity") if item.get("quantity") is not None else (item.get("units") or 0.0)))
-                    m = float(item.get("multiplier") if item.get("multiplier") is not None else (item.get("unit") or 1.0))
-                    p = float(item.get("fill_price") if item.get("fill_price") is not None else (item.get("price") or 0.0))
-                    total += max(0.0, q * m * p)
-                except (TypeError, ValueError):
-                    pass
-            return round(total, 6), False
-
-        if self._fill_count == 0:
-            return 0.0, False
-        return None, bool(policy.turnover_limit is not None)
+        """Used turnover of the window ending with the order's fill session, from this ledger only."""
+        used = used_turnover_notional(self._turnover_by_session, session, turnover_window_sessions(policy))
+        return used, used is None
 
     def _resolve_order_avg_daily_volume(
         self,
@@ -3502,63 +3363,6 @@ class PaperExecutionAlgorithm:
         *,
         as_of_trading_day: Any = None,
     ) -> float | None:
-        if self._current_signal_metadata.get("liquidity_unavailable") is True:
-            return None
-        for direct in (
-            self._current_signal_metadata.get("avg_daily_volume"),
-            (self._current_signal_metadata.get("liquidity") or {}).get("avg_daily_volume")
-            if isinstance(self._current_signal_metadata.get("liquidity"), Mapping)
-            else None,
-        ):
-            if direct is not None and not isinstance(direct, bool):
-                try:
-                    val = float(direct)
-                    if math.isfinite(val) and val > 0.0:
-                        return val
-                except (TypeError, ValueError):
-                    pass
-
-        raw_cands = self._current_signal_metadata.get("candidates") or self._current_signal_metadata.get("admitted_candidates")
-        if isinstance(raw_cands, (list, tuple)):
-            for cand in raw_cands:
-                if not isinstance(cand, Mapping):
-                    continue
-                if str(cand.get("instrument_id") or "").strip() == instrument_id:
-                    c_liq = cand.get("liquidity")
-                    if isinstance(c_liq, Mapping):
-                        raw_v = c_liq.get("avg_daily_volume")
-                        if raw_v is None and kind == "stock_future":
-                            raw_v = c_liq.get("volume")
-                        if raw_v is not None and not isinstance(raw_v, bool):
-                            try:
-                                val = float(raw_v)
-                                if math.isfinite(val) and val > 0.0:
-                                    return val
-                            except (TypeError, ValueError):
-                                pass
-
-        pool_rec = self._resolve_pool_record_for_facts()
-        pool_meta = pool_rec.get("metadata") if isinstance(pool_rec.get("metadata"), Mapping) else {}
-        replay_in = (
-            self._current_signal_metadata.get("expression_replay_input")
-            if isinstance(self._current_signal_metadata.get("expression_replay_input"), Mapping)
-            else {}
-        )
-        replay_budget = replay_in.get("risk_budget") if isinstance(replay_in.get("risk_budget"), Mapping) else {}
-        for adv_map in (
-            self._current_signal_metadata.get("avg_daily_volume_by_underlying"),
-            replay_budget.get("avg_daily_volume_by_underlying"),
-            pool_rec.get("avg_daily_volume_by_underlying"),
-            pool_meta.get("avg_daily_volume_by_underlying"),
-        ):
-            if isinstance(adv_map, Mapping) and underlying in adv_map and adv_map[underlying] is not None:
-                try:
-                    val = float(adv_map[underlying])
-                    if math.isfinite(val) and val > 0.0:
-                        return val
-                except (TypeError, ValueError):
-                    pass
-
         raw_root = (
             self._current_signal_metadata.get("normalized_root")
             or os.getenv("PANTHEON_TAIFEX_SSF_NORMALIZED_ROOT")
@@ -5607,26 +5411,6 @@ class PaperExecutionAlgorithm:
             ),
             abs(u) * m * p_fill,
         )
-        self._ledger_fill_history.append(
-            {
-                "symbol": symbol,
-                "underlying": norm_u,
-                "instrument_id": instrument_id,
-                "quantity": abs(u),
-                "multiplier": m,
-                "fill_price": p_fill,
-                "notional": abs(u) * m * p_fill,
-                "trade_date": str(
-                    self._current_signal_metadata.get("as_of_trading_day")
-                    or self._current_signal_metadata.get("trade_date")
-                    or price_as_of
-                    or _iso_now()
-                )[:10],
-                "filled_at": _iso_now(),
-            }
-        )
-        if len(self._ledger_fill_history) > 256:
-            self._ledger_fill_history = self._ledger_fill_history[-256:]
         self._record_fill()
         snap = self.assert_ledger_reconciliation()
         if self._margin_call_active and snap["equity"] >= snap["maintenance_margin_required"]:
@@ -8621,33 +8405,8 @@ class PaperExecutionAlgorithm:
                     u for u in self._applied_corporate_action_units
                     if str(u.get("action_id")) not in gone
                 ]
-            prev_hist_len = len(self._ledger_fill_history)
             self._note_turnover(fill_session, abs(u_eq) * eff_price)
-            self._ledger_fill_history.append(
-                {
-                    "symbol": holding_symbol,
-                    "underlying": norm_u,
-                    "instrument_id": eq_inst_id,
-                    "quantity": abs(u_eq),
-                    "multiplier": 1.0,
-                    "fill_price": eff_price,
-                    "notional": abs(u_eq) * eff_price,
-                    "trade_date": str(
-                        self._current_signal_metadata.get("as_of_trading_day")
-                        or self._current_signal_metadata.get("trade_date")
-                        or price_as_of
-                        or _iso_now()
-                    )[:10],
-                    "filled_at": _iso_now(),
-                }
-            )
-            if len(self._ledger_fill_history) > 256:
-                self._ledger_fill_history = self._ledger_fill_history[-256:]
-            try:
-                self._record_fill(filled_at=filled_at)
-            except Exception:
-                self._ledger_fill_history = self._ledger_fill_history[:prev_hist_len]
-                raise
+            self._record_fill(filled_at=filled_at)
             self.assert_ledger_reconciliation()
             self._last_commit_event_price = (
                 (holding_symbol, self._fill_count, booked_event_price)
