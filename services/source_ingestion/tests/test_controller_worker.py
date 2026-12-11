@@ -4997,3 +4997,223 @@ def test_latest_eligible_session_2027_governed_closures(now: str, expected: str)
 
     parsed = datetime.fromisoformat(now.replace("Z", "+00:00"))
     assert _latest_eligible_session("tw-taifex-futures-options-chip", parsed).isoformat() == expected
+
+
+# --- SOURCE-INGEST-STEADY-PULL-VENUE-ALTERNATION-20261211 ---
+
+
+@pytest.mark.parametrize(
+    ("tpex_last_success_at", "tpex_already_continuing", "expected_twse_first_tick"),
+    [
+        ("2026-12-11T06:38:00Z", True, 2),
+        ("2026-12-11T06:40:00Z", True, 1),
+        ("2026-12-11T06:38:00Z", False, 2),
+    ],
+)
+def test_steady_pull_alternates_twse_and_tpex_20261211_restart_shape(
+    tpex_last_success_at: str,
+    tpex_already_continuing: bool,
+    expected_twse_first_tick: int,
+) -> None:
+    """Replay 2026-12-11 post-restart shape: TPEx continuing for 54 pulls and TWSE due."""
+    tpex_id = "collector-tw-tpex-price-history"
+    twse_id = "collector-tw-twse-price-history"
+    holidays_id = "collector-tw-trading-holidays"
+    suspension_id = "collector-tw-trading-suspension"
+
+    remaining = {tpex_id: 54, twse_id: 6}
+    connectors = {
+        tpex_id: _rc2_collector_item(
+            tpex_id,
+            is_due=not tpex_already_continuing,
+            last_success_at=tpex_last_success_at,
+            continuation_pending=tpex_already_continuing,
+            newest_session_pending=True if tpex_already_continuing else False,
+        ),
+        twse_id: _rc2_collector_item(
+            twse_id,
+            is_due=True,
+            last_success_at="2026-12-11T06:39:32Z",
+            continuation_pending=False,
+            newest_session_pending=False,
+        ),
+        holidays_id: _rc2_collector_item(
+            holidays_id,
+            is_due=True,
+            last_success_at="2026-12-10T12:00:00Z",
+        ),
+        suspension_id: _rc2_collector_item(
+            suspension_id,
+            is_due=True,
+            last_success_at="2026-12-10T12:05:00Z",
+        ),
+    }
+    reconcile = _collector_reconcile(tpex_id, twse_id, holidays_id, suspension_id)
+    now = datetime(2026, 12, 11, 7, 2, 59, tzinfo=timezone.utc)
+    order: list[str] = []
+
+    for _ in range(62):
+        actual = _collector_actual(connector_id=tpex_id, definition_id=tpex_id)
+        actual["connectors"] = [connectors[cid] for cid in (tpex_id, twse_id, holidays_id, suspension_id)]
+        selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+        batch = controller_worker.limit_collector_pull_batch(
+            actual, selected, limit=controller_worker.STEADY_PULLS_PER_REQUEST
+        )
+        assert len(batch) == 1
+        picked = batch[0]
+        order.append(picked)
+
+        now += timedelta(seconds=25)
+        now_iso = now.isoformat().replace("+00:00", "Z")
+        item = connectors[picked]
+        item["freshness"]["last_success_at"] = now_iso
+        item["freshness"]["is_due"] = False
+        item["source_health"]["last_success_at"] = now_iso
+        if picked in remaining:
+            remaining[picked] -= 1
+            still_pending = remaining[picked] > 0
+            obs = item["fetch_state"]["collector_outcome"]["observed"]
+            obs["continuation_pending"] = still_pending
+            obs["newest_session_pending"] = still_pending
+
+    twse_ticks = [idx + 1 for idx, cid in enumerate(order) if cid == twse_id]
+    assert twse_ticks[0] == expected_twse_first_tick
+    assert twse_ticks[0] <= 2
+
+    # While both venues are draining their newest session, ticks strictly alternate.
+    overlap_end = twse_ticks[-1]
+    overlap = order[:overlap_end]
+    assert set(overlap) == {tpex_id, twse_id}
+    assert all(overlap[i] != overlap[i - 1] for i in range(1, len(overlap)))
+
+    # After TWSE finishes, TPEx finishes its remaining pulls ahead of non-price connectors.
+    assert order[overlap_end:60] == [tpex_id] * (60 - overlap_end)
+    assert order[60:] == [holidays_id, suspension_id]
+
+
+def test_steady_pull_due_venue_preempts_continuing_venue_on_next_tick() -> None:
+    """A due venue whose newest session has not started runs no later than the next tick."""
+    tpex_id = "collector-tw-tpex-price-history"
+    twse_id = "collector-tw-twse-price-history"
+    holidays_id = "collector-tw-trading-holidays"
+
+    tpex = _rc2_collector_item(
+        tpex_id,
+        is_due=False,
+        last_success_at="2026-12-11T07:10:00Z",
+        continuation_pending=True,
+        newest_session_pending=True,
+    )
+    twse = _rc2_collector_item(
+        twse_id,
+        is_due=True,
+        last_success_at="2026-12-11T06:59:32Z",
+        continuation_pending=False,
+        newest_session_pending=False,
+    )
+    holidays = _rc2_collector_item(
+        holidays_id,
+        is_due=True,
+        last_success_at="2026-12-10T06:00:00Z",
+    )
+    actual = _collector_actual(connector_id=tpex_id, definition_id=tpex_id)
+    actual["connectors"] = [tpex, twse, holidays]
+    reconcile = _collector_reconcile(tpex_id, twse_id, holidays_id)
+
+    # Tick 1: TWSE became due while TPEx was continuing; TWSE runs immediately.
+    selected_1 = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected_1, limit=1) == [twse_id]
+
+    # Tick 2: TWSE starts continuing; TPEx now has the older last_attempt and takes the next tick.
+    twse["freshness"]["is_due"] = False
+    twse["freshness"]["last_success_at"] = "2026-12-11T07:10:25Z"
+    twse["fetch_state"]["collector_outcome"]["observed"].update(
+        {"continuation_pending": True, "newest_session_pending": True}
+    )
+    selected_2 = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected_2, limit=1) == [tpex_id]
+
+    # Tick 3: TPEx advances; TWSE takes the next tick.
+    tpex["freshness"]["last_success_at"] = "2026-12-11T07:10:50Z"
+    selected_3 = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected_3, limit=1) == [twse_id]
+
+    # If TWSE finishes (no_new_data / complete), single continuing TPEx still runs ahead of due holidays.
+    twse["freshness"]["last_success_at"] = "2026-12-11T07:11:15Z"
+    twse["fetch_state"]["collector_outcome"]["observed"].update(
+        {"continuation_pending": False, "newest_session_pending": False}
+    )
+    selected_4 = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert selected_4 == [tpex_id, holidays_id]
+    assert controller_worker.limit_collector_pull_batch(actual, selected_4, limit=1) == [tpex_id]
+
+
+def test_steady_pull_single_continuing_venue_failure_rotation_and_history_backlog_unchanged() -> None:
+    """Acceptance 3: single continuing venue, failing rotation, and history backlog stay unchanged."""
+    tpex_id = "collector-tw-tpex-price-history"
+    twse_id = "collector-tw-twse-price-history"
+    holidays_id = "collector-tw-trading-holidays"
+    suspension_id = "collector-tw-trading-suspension"
+    reconcile = _collector_reconcile(tpex_id, twse_id, holidays_id, suspension_id)
+
+    # 1. Single continuing newest-session venue still runs ahead of due non-price connectors.
+    tpex_only = _rc2_collector_item(
+        tpex_id,
+        is_due=False,
+        last_success_at="2026-12-11T07:15:00Z",
+        continuation_pending=True,
+        newest_session_pending=True,
+    )
+    twse_idle = _rc2_collector_item(
+        twse_id,
+        is_due=False,
+        last_success_at="2026-12-11T07:14:00Z",
+        continuation_pending=False,
+        newest_session_pending=False,
+    )
+    holidays = _rc2_collector_item(holidays_id, is_due=True, last_success_at="2026-12-10T12:00:00Z")
+    suspension = _rc2_collector_item(suspension_id, is_due=True, last_success_at="2026-12-10T12:05:00Z")
+    actual = _collector_actual(connector_id=tpex_id, definition_id=tpex_id)
+    actual["connectors"] = [tpex_only, twse_idle, holidays, suspension]
+    selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [tpex_id]
+
+    # 2. A venue draining history backlog (newest_session_pending=False) does not displace a continuing newest close.
+    twse_history = _rc2_collector_item(
+        twse_id,
+        is_due=True,
+        last_success_at="2026-12-11T06:00:00Z",
+        continuation_pending=True,
+        newest_session_pending=False,
+    )
+    actual["connectors"] = [tpex_only, twse_history, holidays, suspension]
+    selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [tpex_id]
+
+    # 3. A failing price venue does not enter newest_pending and rotates behind older due non-price connectors.
+    twse_failing = _rc2_collector_item(
+        twse_id,
+        is_due=True,
+        last_success_at="2026-12-11T06:39:32Z",
+        last_failure_at="2026-12-11T07:16:00Z",
+        last_error="collector fetch timed out",
+        consecutive_failures=1,
+        run_status="failed",
+        continuation_pending=True,
+        newest_session_pending=True,
+    )
+    actual["connectors"] = [tpex_only, twse_failing, holidays, suspension]
+    selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [tpex_id]
+
+    # Once TPEx finishes, failing TWSE yields to older due holidays and suspension.
+    tpex_done = _rc2_collector_item(
+        tpex_id,
+        is_due=False,
+        last_success_at="2026-12-11T07:17:00Z",
+        continuation_pending=False,
+        newest_session_pending=False,
+    )
+    actual["connectors"] = [tpex_done, twse_failing, holidays, suspension]
+    selected = controller_worker.select_collector_pull_connectors(actual, reconcile)
+    assert controller_worker.limit_collector_pull_batch(actual, selected, limit=1) == [holidays_id]
