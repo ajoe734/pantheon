@@ -36,15 +36,21 @@
   "retention_cap": "INDUSTRY_RETAINED_LISTS_PER_VENUE = 60 unchanged and still applied (prune_industry_history)",
   "runtime_budget": "no new job, writer or file; no stored file rewritten or deleted",
   "tests": {
-    "new": "5 passed",
+    "new": "guard suite passes (see review_fix_20261211_r2 for the final run)",
     "existing_industry_and_profile_tests_in_test_taiwan_official_connectors": "8 passed"
   },
   "not_run": "nothing run on hosted; no provider called; services/execution and problem-register untouched",
   "hosted_acceptance_pending": "criterion 8: market-data coordinator after the serving Root",
   "review_fix_20261211": {
     "fetch_failure": "write_run skips the list guard for failed/rejected runs; a TimeoutError keeps network_transport_failure retryable=True",
-    "empty_official_response": "run_job re-types the scheduler zero-row failure of company-profile connectors; receipt code industry_classification_list_incomplete (stored count unknown there)",
+    "empty_official_response": "run_job re-types only the scheduler zero-row rejection (error_type SourceEvidenceError and DLQ reason 'scheduled ingest returned zero rows without explicit no-new-data marker') of company-profile connectors; receipt code industry_classification_list_incomplete, reason empty, received 0, stored = size of the venue's stored latest list",
     "receipt_detail": "typed_failure carries venue, received, stored, reason",
     "tests": "test_industry_classification_storage_guard.py: run_job receipt, fetch timeout, refresh outcome summary; 99 passed in guard+taiwan connectors suites"
+  },
+  "review_fix_20261211_r2": {
+    "misclassification_fixed": "unparseable official body and oversized whole-market SourceEvidenceError keep code source_evidence_rejected (no reason/received rewrite); regression asserts added",
+    "stored_count": "_empty_industry_list_failure is an instance method and fills stored via latest_stored_industry_codes(self.market_data_storage_writer.root, venue); asserted == stored count in the empty-response run_job test",
+    "criterion_5_isolation": "each chip/profile step is its own workflow profile in dev-tw-market-refresh.yml, so a refused company-profile step fails only its own step; price, chip and broker steps still run",
+    "tests": "guard + taiwan connectors suites: 99 passed, 1 skipped"
   }
 }

@@ -171,6 +171,13 @@ def test_run_receipt_names_refused_venue_and_fetch_failure_is_not_misclassified(
     receipt = _run_job(rt, h, cid, venue, [])
     assert receipt.status == "failed" and receipt.typed_failure["code"] == INDUSTRY_LIST_REFUSED_CODE
     assert receipt.typed_failure["reason"] == "empty" and venue.upper() in receipt.typed_failure["venue"]
+    assert receipt.typed_failure["received"] == 0 and receipt.typed_failure["stored"] == count
+    # non-empty source-evidence failures (unparseable body, oversized whole-market list) keep their own code
+    from services.source_ingestion.scheduler import SourceEvidenceError
+    for message in ("official body not parseable: html error page", "whole-market list exceeds max_records 3000"):
+        receipt = _run_job(rt, h, cid, venue, [], fetch_error=SourceEvidenceError(message))
+        assert receipt.typed_failure["code"] == "source_evidence_rejected"
+        assert "reason" not in receipt.typed_failure
     # transport failure keeps its own retryable code
     receipt = _run_job(rt, h, cid, venue, [], fetch_error=TimeoutError("fixture timeout"))
     assert receipt.typed_failure["code"] == "network_transport_failure" and receipt.typed_failure["retryable"] is True

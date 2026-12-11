@@ -1146,6 +1146,9 @@ def _corporate_action_cursor_committed(receipt_watermark: str | None, committed_
     return _corporate_action_cursor_order(receipt_watermark) <= _corporate_action_cursor_order(committed_watermark)
 
 
+_ZERO_ROW_REJECTION = "scheduled ingest returned zero rows without explicit no-new-data marker"
+
+
 class IngestPipelineService:
     """Consolidated ingest execution and post-processing pipeline service."""
 
@@ -1307,21 +1310,25 @@ class IngestPipelineService:
             "receipt": receipt.to_dict() if receipt is not None else None,
         }
 
-    @staticmethod
-    def _empty_industry_list_failure(connector: SourceConnector, result: Any) -> Any:
+    def _empty_industry_list_failure(self, connector: SourceConnector, result: Any) -> Any:
         """A genuinely empty official industry list carries its own typed reason, not the generic zero-row rejection."""
         from .chip_publication_schedule import is_company_profile_connector
         failure = result.typed_failure
         if (result.run.status.value != "failed" or result.run.raw_count != 0 or not failure
                 or failure.get("code") != "source_evidence_rejected"
+                or failure.get("error_type") != "SourceEvidenceError"
+                or not any(entry.reason == _ZERO_ROW_REJECTION for entry in result.dlq_entries)
                 or not is_company_profile_connector(connector.connector_id)):
             return result
         from .connector_definitions import TW_CHIP_REFRESH_PROFILES
-        from .market_data_storage import INDUSTRY_LIST_REFUSED_CODE
-        venues = "/".join(str(v).upper() for v in TW_CHIP_REFRESH_PROFILES[connector.connector_id]["venues"])
+        from .market_data_storage import INDUSTRY_LIST_REFUSED_CODE, latest_stored_industry_codes
+        venue_ids = TW_CHIP_REFRESH_PROFILES[connector.connector_id]["venues"]
+        venues = "/".join(str(v).upper() for v in venue_ids)
+        stored_lists = [latest_stored_industry_codes(self.market_data_storage_writer.root, v) for v in venue_ids]
+        stored = sum(len(c) for c in stored_lists if c is not None) if any(c is not None for c in stored_lists) else None
         return replace(result, typed_failure={
             **failure, "category": "persistence", "code": INDUSTRY_LIST_REFUSED_CODE, "retryable": False,
-            "venue": venues, "received": 0, "stored": None, "reason": "empty"})
+            "venue": venues, "received": 0, "stored": stored, "reason": "empty"})
 
     def run_job(
         self,
