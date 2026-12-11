@@ -69,8 +69,12 @@ from .corporate_action_reader import (
 from .market_data_storage import (
     CORPORATE_ACTION_RUN_FILE_DATASETS,
     SURVIVORSHIP_AUX_KEYED_DATASETS,
+    INDUSTRY_CLASSIFICATION_DATASET,
     MarketDataStorageWriter,
     _compact_keyed_record,
+    _dataset_for_record,
+    _industry_row,
+    _slug,
 )
 from .requirement_state import LatestMarketSnapshotStore
 from .scheduler import IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore, SourceWatermark
@@ -493,13 +497,23 @@ def persist_source_evidence_refs(
             combined["evidence_bundle_ids"].append(refs["evidence_bundle_id"])
         return combined
 
+    # A venue whose classification is unchanged was not stored: it sends no evidence and no distillation job.
+    unchanged_profile_venues = {
+        str(v).upper() for v in ((storage_refs or {}).get("summary") or {}).get("unchanged_company_profile_venues", ())
+    }
+
+    def _unchanged_profile(record: SourceRecord) -> bool:
+        return bool(unchanged_profile_venues and connector is not None
+                    and _slug(_dataset_for_record(record, connector)) == INDUSTRY_CLASSIFICATION_DATASET
+                    and str(_industry_row(record).get("venue") or "").upper() in unchanged_profile_venues)
+
     source_records = [
         with_source_ingest_run(
             compact_bulk_market_record(record, storage_refs),
             result.run.ingest_run_id,
         )
         for record in result.records
-        if not record.is_rejected
+        if not record.is_rejected and not _unchanged_profile(record)
     ]
     if not source_records:
         return {
@@ -992,10 +1006,11 @@ def post_processing_typed_failure(exc: Exception, *, stage: str) -> dict[str, An
     return {
         "schema_version": "source_ingest_typed_failure.v1",
         "category": "persistence",
-        "code": "post_processing_failed",
+        "code": getattr(exc, "typed_code", None) or "post_processing_failed",
         "error_type": type(exc).__name__,
         "retryable": isinstance(exc, OSError),
         "stage": stage,
+        **(getattr(exc, "typed_detail", None) or {}),
     }
 
 
@@ -1129,6 +1144,9 @@ def _corporate_action_cursor_committed(receipt_watermark: str | None, committed_
     if not receipt_watermark or not committed_watermark:
         return False
     return _corporate_action_cursor_order(receipt_watermark) <= _corporate_action_cursor_order(committed_watermark)
+
+
+_ZERO_ROW_REJECTION = "scheduled ingest returned zero rows without explicit no-new-data marker"
 
 
 class IngestPipelineService:
@@ -1292,6 +1310,26 @@ class IngestPipelineService:
             "receipt": receipt.to_dict() if receipt is not None else None,
         }
 
+    def _empty_industry_list_failure(self, connector: SourceConnector, result: Any) -> Any:
+        """A genuinely empty official industry list carries its own typed reason, not the generic zero-row rejection."""
+        from .chip_publication_schedule import is_company_profile_connector
+        failure = result.typed_failure
+        if (result.run.status.value != "failed" or result.run.raw_count != 0 or not failure
+                or failure.get("code") != "source_evidence_rejected"
+                or failure.get("error_type") != "SourceEvidenceError"
+                or not any(entry.reason == _ZERO_ROW_REJECTION for entry in result.dlq_entries)
+                or not is_company_profile_connector(connector.connector_id)):
+            return result
+        from .connector_definitions import TW_CHIP_REFRESH_PROFILES
+        from .market_data_storage import INDUSTRY_LIST_REFUSED_CODE, latest_stored_industry_codes
+        venue_ids = TW_CHIP_REFRESH_PROFILES[connector.connector_id]["venues"]
+        venues = "/".join(str(v).upper() for v in venue_ids)
+        stored_lists = [latest_stored_industry_codes(self.market_data_storage_writer.root, v) for v in venue_ids]
+        stored = sum(len(c) for c in stored_lists if c is not None) if any(c is not None for c in stored_lists) else None
+        return replace(result, typed_failure={
+            **failure, "category": "persistence", "code": INDUSTRY_LIST_REFUSED_CODE, "retryable": False,
+            "venue": venues, "received": 0, "stored": stored, "reason": "empty"})
+
     def run_job(
         self,
         *,
@@ -1325,6 +1363,7 @@ class IngestPipelineService:
             frontier_id=frontier_id,
             defer_commit=True,
         )
+        result = self._empty_industry_list_failure(connector, result)
         evidence_refs: dict[str, Any] = {
             "source_ids": [],
             "evidence_item_ids": [],
