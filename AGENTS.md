@@ -11,21 +11,18 @@ On 2026-11-17 the operator approved the remediation plan in
 chatbox and every worker until the operator lifts it. Current state, owners and
 open instances live in `docs/operations/problem-register.md`.
 
-### Feature Freeze
+### Feature Freeze (lifted 2026-12-01)
 
-Until the three trading personas complete one full day on hosted dev, do not
-open new feature tasks. A full day means that on one trading day each of the
-three is enrolled, its daily cycle ticked, a decision used memory and results
-were written back, and that each held a meeting within its current week
-(operator decision 2026-11-27: MT-1 runs on a fixed weekday per persona and
-MT-2 on the lesson count, so the three never meet on the same day). Results
-written back includes the cycle's pool publication: it must end published or
-unchanged, not held for a consultation or an operator decision; the probe
-passing alone is not enough (operator decision 2026-11-27). Open only
-tasks that belong to a root-cause class in the problem register or that finish
-or repair work that is already merged. An operator instruction in the current
-conversation that names a specific feature overrides the freeze for that
-feature only.
+The feature freeze is lifted (operator decision 2026-12-01). Its criterion was
+met at 2026-12-01 10:15:35Z: on the 2026-11-30 trading day each of the three
+trading personas was enrolled, its daily cycle ticked, a decision used memory
+and results were written back with the pool publication ending published, and
+each held a meeting within week 49. The meeting ids, releases and read sources
+are in `docs/operations/problem-register.md` (RC2 freeze paragraph). New
+feature tasks may be opened again. Every other rule of this remediation plan
+stays in force: a fix for a symptom still belongs to its register class, and
+delivery states, the runtime budget, findings outside scope and review
+independence apply to feature tasks as well.
 
 ### One Problem, One Class
 
@@ -68,6 +65,8 @@ A task that adds or changes a recurring job, an emitter or a persistent writer
 acceptance the cadence, size and count at hosted scale, the growth per day, the
 cap, and how it is cleaned. Once the storage manifest exists the writer must be
 registered there. Reviewers reject a change that adds a writer without this.
+Start a throwaway container on the development host through
+`scripts/disposable_container.py <purpose> <hours> <docker run arguments>`.
 
 ### Findings Outside Scope
 

@@ -38,7 +38,7 @@ class FakeDocker:
         if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
             service = artifacts.SERVICES[int(args[-1], 16) - 1]
             row = self.containers[service]
-            return json.dumps({"service": service, "oneoff": "False", "image_id": row["image_id"],
+            return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
                                "status": row["status"], "exit_code": 0, "health_test": ["CMD", "true"],
                                "health": row["health"]})
         if args[0] == "inspect" and args[2] == artifacts.STACK_ENV_FORMAT:
@@ -78,6 +78,9 @@ class FakeDocker:
             self.images[row["id"]] = row
             return "loaded"
         if args[0] == "compose" and "config" in args:
+            # Like the real file, every service is profiled: none renders without a profile.
+            if "--profile" not in args:
+                return json.dumps({"name": "pantheon"})
             return json.dumps({"services": {name: {"build": {"context": "."}, "image": "pantheon-" + name}
                                             for name in artifacts.SERVICES}})
         if args[0] == "compose":
@@ -650,7 +653,7 @@ class StackDocker:
             if args[2] == "{{json .State.OOMKilled}}":
                 return json.dumps(service in self.oom)
             if args[2] == artifacts.STACK_FORMAT:
-                return json.dumps({"service": service, "oneoff": "False", "image_id": row["image_id"],
+                return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
                                    "status": row["status"], "exit_code": row["exit_code"],
                                    "health_test": row["health_test"], "health": row["health"]})
             if args[2] == artifacts.STACK_ENV_FORMAT:
@@ -690,6 +693,8 @@ class StackDocker:
             row["status"], row["health"] = "running", "healthy"
             return ""
         if args[0] == "compose" and "config" in args:
+            if "--profile" not in args:
+                return json.dumps({"name": "pantheon"})   # profiled services render only on request
             return json.dumps({"services": {name: ({"image": self.pinned[name]} if name in self.pinned else
                                                    {"build": {"context": "."}, "image": "pantheon-" + name})
                                             for name in self.names}})
@@ -1490,14 +1495,82 @@ def test_legacy_issuer_baseline_without_posture_is_rejected_not_migrated(stack_c
 
 # --- Source journal streaming qualification (DEV-SOURCE-JOURNAL-QUALIFY-STREAMING-R2) ---
 
+_HWM_WRAPPER = r"""
+import atexit, os, sys
+def _report():
+    peak = None
+    try:
+        with open("/proc/self/status") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    peak = int(line.split()[1])
+                    break
+    except OSError:
+        pass
+    if peak is None:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    with open(os.environ["HWM_OUT"], "w") as out:
+        out.write(str(peak))
+atexit.register(_report)
+mode = sys.argv[1]
+if mode == "probe":
+    code = os.environ["HWM_CODE"]
+    sys.argv = ["-c", "journal", sys.argv[2]]
+    exec(compile(code, "<source_probe>", "exec"), {"__name__": "__main__"})
+else:
+    exec(compile(sys.argv[2], "<child>", "exec"), {"__name__": "__main__"})
+"""
+
+
+def _spawn_measured(mode, arg, **kwargs):
+    """Run a child; return (returncode, stdout, peak_kib) for exactly that child.
+
+    wait4 / RUSAGE_* ru_maxrss are NOT usable: fork copies the parent's (~205 MiB pytest)
+    RSS high-water mark into the child before exec. Only /proc/self/status VmHWM read inside
+    the post-exec child reflects the child's own mm. It is written to a dedicated temp file
+    so the child's stdout/stderr stay untouched.
+    """
+    env = dict(kwargs.pop("env", None) or os.environ)
+    with tempfile.TemporaryDirectory() as tmp:
+        hwm_file = Path(tmp) / "hwm"
+        env["HWM_OUT"] = str(hwm_file)
+        if mode == "probe":
+            env["HWM_CODE"] = artifacts.SOURCE_PROBE
+        done = subprocess.run([sys.executable, "-c", _HWM_WRAPPER, mode, arg],
+                              capture_output=True, text=True, env=env, timeout=900, **kwargs)
+        peak = int(hwm_file.read_text()) if hwm_file.exists() else 0
+    return done.returncode, done.stdout, peak
+
+
 def _run_probe(path):
-    import resource
     repo = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(repo)}
-    done = subprocess.run([sys.executable, "-c", artifacts.SOURCE_PROBE, "journal", str(path)],
-                          capture_output=True, text=True, env=env, cwd=repo, timeout=900)
-    peak_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return json.loads(done.stdout.strip().splitlines()[-1]), peak_kib
+    rc, stdout, peak_kib = _spawn_measured("probe", str(path), env=env, cwd=repo)
+    assert rc == 0, stdout
+    return json.loads(stdout.strip().splitlines()[-1]), peak_kib
+
+
+_TOUCH = "b = bytearray({n}*1024*1024); b[::4096] = b'x' * len(b[::4096])"
+
+
+def test_run_probe_peak_rss_measures_child_only_not_inherited_parent_rss():
+    # (a) a genuinely large child is measured as large, without any sleep.
+    rc, _, big = _spawn_measured("code", _TOUCH.format(n=300))
+    assert rc == 0 and big > 250 * 1024
+    # (b) a small child spawned from an intermediate >220 MiB parent is not polluted by it.
+    # Measure the small grandchild via the same wrapper, launched from the heavy parent.
+    inner = (_TOUCH.format(n=220) + "\nimport subprocess, sys, os\n"
+             "sys.exit(subprocess.run([sys.executable, '-c', " + repr(_HWM_WRAPPER) + ", 'code', 'pass'],"
+             " env=os.environ).returncode)")
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "small"
+        env = {**os.environ, "HWM_OUT": str(out)}
+        done = subprocess.run([sys.executable, "-c", inner], env=env, capture_output=True,
+                              text=True, timeout=900)
+        assert done.returncode == 0, done.stderr
+        small = int(out.read_text())
+    assert 0 < small < 200 * 1024
 
 
 def _legacy_identity(raw: bytes):
@@ -1837,7 +1910,7 @@ class LeftoverDocker:
             return "".join(cid + "\n" for cid in self.containers)
         if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
             row = self.containers[args[-1]]
-            return json.dumps({"service": "worker", "oneoff": "False", "image_id": self.image,
+            return json.dumps({"service": "worker", "oneoff": "False", "container_number": "1", "image_id": self.image,
                                "status": row["status"], "exit_code": row.get("exit_code", 0),
                                "started_at": row["started_at"], "health_test": ["CMD", "true"],
                                "health": "healthy" if row["status"] == "running" else None})
@@ -2140,3 +2213,141 @@ def test_multiple_failed_ups_keep_all_diagnostics_and_wrong_image_is_hard(stack_
     assert len(failed_names) == 3
     assert artifacts.remote_failure_record(json.dumps(record).encode()) == record
     assert all(docker.tags['pantheon-' + s] == row['image_id'] for s, row in stack['services'].items())
+
+
+class LabelledDocker(LeftoverDocker):
+    """Containers of one service with explicit oneoff / container-number labels."""
+
+    def __init__(self, labels):
+        super().__init__({cid: {"status": "running", "started_at": STARTED} for cid in labels})
+        self.labels = labels
+
+    def call(self, *args, **kwargs):
+        if args[0] == "inspect" and args[2] == artifacts.STACK_FORMAT:
+            row = json.loads(super().call(*args, **kwargs))
+            oneoff, number = self.labels[args[-1]]
+            row.update(oneoff=oneoff, container_number=number, name="/" + args[-1] + "-activity",
+                       image="worker:img")
+            return json.dumps(row)
+        return super().call(*args, **kwargs)
+
+
+def test_docker_run_container_with_inherited_labels_is_ignored_and_listed(capsys):
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("", "")})
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+    assert stack["services"]["worker"]["state"] == "running" and docker.removed == []
+    out = capsys.readouterr().out
+    assert out.count(f"ignored container {NEW}-activity service worker image worker:img") == 1
+    assert "no container-number" not in out or "oneoff label is not False" in out
+
+
+def test_compose_run_one_off_is_ignored():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("True", "1")})
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+    assert stack["services"]["worker"]["state"] == "running"
+
+
+def test_oneoff_false_without_container_number_is_ignored():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("False", "")})
+    artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+
+
+def test_two_real_compose_containers_still_raise():
+    docker = LabelledDocker({OLD: ("False", "1"), NEW: ("False", "2")})
+    with pytest.raises(artifacts.StackError, match="worker: expected exactly one"):
+        artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lambda: None)
+
+
+# --- Restore compose-up deadline reads the services it starts (DEV-RESTORE-UP-DEADLINE-PROFILES-20261210) ---
+
+# The running group of Root 48490847004 (job 148989080037), which timed out at the 300 s floor.
+ROOT_48490847004_RUNNING = (
+    "alpha-replication-worker", "broker", "capital", "consultation-svc", "deployment",
+    "deployment-outbox-consumer", "dev-paper-principal-issuer", "evaluation", "evolution",
+    "evolution-daily-sweep-scheduler", "evolution-dispatch-worker", "evolution-threshold-sweep-producer",
+    "feedback", "governance", "hindsight", "incidents", "learning-feedback-bridge", "lineage-read", "memory",
+    "memory-index-postgres", "monitor-agent", "openclaw-gateway", "openclaw-gateway-adapter", "optimizer-svc",
+    "paper-fleet-reconciler", "paper-signal-producer", "persona", "persona-evaluator-agent",
+    "policy-learning-shadow-eval-scheduler", "policy-learning-svc", "postmortems", "promotion",
+    "reconciliation-drift-consumer", "reconciliation-drift-incident-listener", "reconciliation-drift-scheduler",
+    "reconciliation-drift-svc", "registry", "research-orchestrator-svc", "research-worker-gateway-compute-svc",
+    "research-worker-gateway-svc", "router", "runtime-manager", "search-index-scheduler", "search-svc",
+    "source-ingest", "source-ingest-scheduler", "strategy-distillation-worker", "telemetry",
+    "training-session-preview-worker", "training-session-svc", "web-channel"
+)
+REPOSITORY_COMPOSE = Path(__file__).resolve().parents[1] / "docker-compose.yml"
+
+
+class RealComposeConfigDocker(StackDocker):
+    """StackDocker whose "compose ... config" is the real Docker Compose, run as the driver does."""
+
+    def __init__(self):
+        super().__init__()
+        self.deadlines = {}
+
+    def call(self, *args, **kwargs):
+        if args[0] == "compose" and "config" in args:
+            self.calls.append(args)
+            env = {**os.environ, "COMPOSE_PROFILES": ""}   # the driver sets this before restore
+            return subprocess.run(["docker", *args], capture_output=True, text=True, check=True, env=env).stdout
+        if args[0] == "compose" and "up" in args:
+            names = tuple(sorted(n for n in args[args.index("up") + 1:] if n in self.containers))
+            self.deadlines[names] = kwargs.get("timeout_seconds")
+        return super().call(*args, **kwargs)
+
+
+def _docker_compose_present():
+    return shutil.which("docker") is not None and subprocess.run(
+        ["docker", "compose", "version"], capture_output=True).returncode == 0
+
+
+def test_restore_up_deadline_reads_the_repository_compose_with_empty_profiles(tmp_path, monkeypatch):
+    # Probed lazily: importing this module must not run docker.
+    if not _docker_compose_present():
+        pytest.skip("docker compose command is absent")
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "STACK_SIZE", len(SEALED) + len(ROOT_48490847004_RUNNING) + 1)
+    monkeypatch.setattr(module, "OTHERS", ROOT_48490847004_RUNNING)
+    monkeypatch.setattr(module, "ONE_SHOT", "source-ingest-controller-migrate")
+    root = tmp_path / "archives"
+    root.mkdir(mode=0o700)
+    docker = RealComposeConfigDocker()
+    lease = lambda: None
+    bundle = artifacts.capture_images(docker=docker, archive_root=root, source_sha=SOURCE, check_lease=lease)
+    stack = artifacts.capture_stack(docker=docker, source_sha=SOURCE, check_lease=lease)
+    docker.mutate_to_candidate()
+    raw = artifacts.manifest_bytes(bundle)
+    clock = Clock()
+    artifacts.restore_images(
+        raw, expected_sha256=hashlib.sha256(raw).hexdigest(), expected_source_sha=SOURCE, archive_root=root,
+        compose_files=((REPOSITORY_COMPOSE, hashlib.sha256(REPOSITORY_COMPOSE.read_bytes()).hexdigest()),),
+        docker=docker, check_lease=lease, environment="dev", stack=stack,
+        sleep=clock.sleep, monotonic=clock.monotonic)
+    running = docker.deadlines[tuple(sorted(ROOT_48490847004_RUNNING))]
+    assert 300 < running <= 900
+    assert all(300 <= seconds <= 900 for seconds in docker.deadlines.values())
+    # The compose up command itself still names the same services and adds no profile.
+    ups = [c for c in docker.calls if c[0] == "compose" and "up" in c]
+    assert ups and all("--profile" not in c for c in ups)
+
+
+def test_restore_up_deadline_names_services_missing_from_the_rendered_config():
+    model = {"services": {"present": {"healthcheck": {"start_period": "500s"}}}}
+    with pytest.raises(artifacts.StackError, match="omits services to start: absent-a, absent-b") as caught:
+        artifacts.restore_up_deadline(model, ["present", "absent-b", "absent-a"])
+    assert caught.value.services == ("absent-a", "absent-b")
+    assert artifacts.restore_up_deadline({"services": {}}, []) == 300
+
+
+def test_restore_without_profiles_in_the_config_call_fails_instead_of_counting_zero(stack_case):
+    _, docker, _, _, _, _, _ = stack_case
+    docker.mutate_to_candidate()
+    original = docker.call
+
+    def old_shape(*args, **kwargs):
+        if args[0] == "compose" and "config" in args:
+            args = tuple(a for a in args if a not in ("--profile", "*"))
+        return original(*args, **kwargs)
+    docker.call = old_shape
+    with pytest.raises(artifacts.StackError, match="omits services to start"):
+        restore_stack(stack_case)

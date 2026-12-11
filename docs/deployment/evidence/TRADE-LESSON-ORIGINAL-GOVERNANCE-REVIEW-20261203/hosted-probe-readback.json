@@ -1,0 +1,97 @@
+{
+  "at": "2026-12-08T13:19:03.888105+00:00",
+  "method": "GET only",
+  "rows": [
+    {
+      "persona_id": "persona-6507750312870d03a241",
+      "original_candidates": 5,
+      "candidates": [
+        {
+          "candidate_id": "04bb1caa-c074-496e-ba15-1dfac47201d5",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        },
+        {
+          "candidate_id": "4150a6d6-c6bf-42ef-8bad-a1a2f678ffc7",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        },
+        {
+          "candidate_id": "51dc4653-f5b9-4549-923d-70ee0ab3f1f1",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        },
+        {
+          "candidate_id": "5297cf82-77c6-481d-9627-0fcef0a6423f",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        },
+        {
+          "candidate_id": "b931d813-c4d1-4fb9-8e7e-801f14c1c973",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        }
+      ]
+    },
+    {
+      "persona_id": "persona-2448c7053e33ea48da47",
+      "original_candidates": 4,
+      "candidates": [
+        {
+          "candidate_id": "0a2121e9-a9c8-4ac6-8450-d84fbeeb4d0f",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        },
+        {
+          "candidate_id": "3bbdf2e9-2c4b-4ca7-afc8-6a32d42d23da",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        },
+        {
+          "candidate_id": "851b15ae-f49c-4ce6-8437-eb4941a2123d",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        },
+        {
+          "candidate_id": "afd6f770-7b2c-4fe2-a32b-ee748b0cb3ce",
+          "review_state": "proposed",
+          "receipt_present": false,
+          "governance_status": "not_requested",
+          "governance_decision_id": null,
+          "endorsement_ready": false
+        }
+      ]
+    }
+  ],
+  "status": "passed",
+  "release": {
+    "frontend_sha": "1f228445b71639d45729e6420c54a040d8726f6b",
+    "expected_bff": "468294c346e43efaa19beb8d00b2954da4873487",
+    "served_bff": "468294c346e43efaa19beb8d00b2954da4873487",
+    "root_run": "48039381445"
+  }
+}

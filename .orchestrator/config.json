@@ -286,7 +286,7 @@
     "claude2": {
       "display_name": "Claude2",
       "provider": "claude2",
-      "max_parallel": 3,
+      "max_parallel": 4,
       "adapter": "claude_cli",
       "wake_template": ".orchestrator/templates/wakeup.txt"
     },
@@ -515,7 +515,7 @@
     },
     "antigravity2": {
       "delivery_mode": "antigravity",
-      "account": "antigravity",
+      "account": "antigravity2",
       "runtime": {
         "env": {
           "AGY_CLI_DISABLE_AUTO_UPDATE": "true"
@@ -820,7 +820,7 @@
     "max_active_workers_per_task": 1,
     "max_concurrent_per_account": {
       "claude1": 6,
-      "claude2": 3,
+      "claude2": 4,
       "antigravity": 6,
       "antigravity2": 4,
       "codex1": 7,

@@ -1,0 +1,38 @@
+{
+  "task": "CONSULT-ENVELOPE-PUBLICATION-EMPTY-POOL-SUBJECT-20261208",
+  "change": {
+    "file": "services/consultation/workflow_executor.py",
+    "summary": "_compose_panel_case_file: for decision type envelope_publication, when the pool has no live member the subject is the pool's removed members that the newest confirmed publication still pins (owner reads: persona strategy-pool + BFF publish-history). Live pools, registry/binding resolution and member budget unchanged; empty set blocks with 'panel_case_file: no subject member artifacts: pool has no live member and the running envelope holds no removed member'.",
+    "new_helper": "_removed_running_member_refs",
+    "new_config": {"url_env": "PANTHEON_BFF_URL", "token_env": "CONSULTATION_CASE_FILE_PUBLISH_HISTORY_READ_TOKEN (or _FILE)", "unconfigured_behaviour": "named WorkflowBlocked, no panel bypass"}
+  },
+  "tests": {
+    "file": "services/consultation/tests/test_panel_case_file.py",
+    "added": [
+      "test_empty_pool_publication_subject_is_removed_member_still_running",
+      "test_live_pool_publication_subject_is_unchanged",
+      "test_member_removed_earlier_and_not_running_is_not_in_subject",
+      "test_empty_pool_with_nothing_running_blocks_with_named_reason (2 params)",
+      "test_empty_pool_without_publish_history_owner_names_the_gap"
+    ],
+    "results": {"test_panel_case_file.py": "32 passed", "services/consultation": "600 passed, 18 skipped"}
+  },
+  "downstream_trace": [
+    {"step": "pool_autonomy_cycle._publish", "ref": "services/persona/pool_autonomy_cycle.py:249-340", "covered_by": "services/persona/test_pool_autonomy_cycle.py:1423 (removed-only member) ; no cycle test drives an empty live set through envelope_publication_consultation to publish_pool", "note": "empty live set != previously pinned set => membership_changed => panel required (this is the path that dead-lettered)"},
+    {"step": "pool_publish_port.envelope_publication_consultation / membership_digest", "ref": "services/persona/pool_publish_port.py:25-120", "covered_by": "services/persona/test_pool_publish_port.py (live members); empty signature () not tested"},
+    {"step": "BFF POST strategy-pool/publish", "ref": "services/control-plane/bff/personas/routes/lifecycle.py:~520", "covered_by": "services/control-plane/bff/tests/test_persona_pool_publish_route.py:818 test_last_member_removal_publishes_empty_flat_envelope_and_keeps_runtime"},
+    {"step": "persona_pool_publisher empty_template branch", "ref": "services/control-plane/bff/persona_pool_publisher.py:752-766", "covered_by": "test_persona_pool_publisher.py:351 test_empty_pool_end_to_end_remove_publish_demand_admit_publish"},
+    {"step": "build_portfolio_envelope (empty)", "ref": "services/registry/portfolio_envelope.py:192-250", "covered_by": "services/registry/test_portfolio_envelope.py test_last_member_removal_publishes_a_pinned_flat_envelope"},
+    {"step": "paper approval scope verification", "ref": "services/governance/test_paper_approval_scope.py:1176", "covered_by": "test_empty_pool_envelope_must_continue_the_approved_previous_envelope"},
+    {"step": "persona_provisioning_coordinator.publish_pool_envelope", "ref": "services/control-plane/bff/persona_provisioning_coordinator.py:5981", "covered_by": "exercised through the route test above (fake owners)"},
+    {"step": "Deployment replace saga / RuntimeManager binding", "ref": "services/deployment/runtime_manager_dispatch_adapter.py:178 ; services/runtime_manager/service.py:1090", "covered_by": "forward-replace tests in services/deployment/test_runtime_manager_dispatch_adapter.py and services/runtime_manager/test_runtime_binding.py use non-empty envelopes; none with an empty pool envelope (read-only trace; no misbehaviour found by reading, not reproduced)"},
+    {"step": "paper runtime with zero strategies", "ref": "services/execution/lean_runtime/test_paper_runtime.py:423", "covered_by": "test_empty_pool_envelope_tick_holds_no_position_and_does_not_raise"},
+    {"step": "paper ledger carry to the new binding", "ref": "acceptance/probes/paper-ledger-carry-across-bindings ; test_paper_runtime.py:3655", "covered_by": "probe tests are not empty-pool specific"}
+  ],
+  "residual_findings": [
+    {"id": "R1", "finding": "consultation-svc has no PANTHEON_BFF_URL nor a publish-history read credential in docker-compose.yml; until a principal is issued (like CONSULTATION_CASE_FILE_RESEARCH_READ_TOKEN in scripts/issue_dev_paper_principals.py) the empty-pool panel blocks with a named 'publish history owner unconfigured' or 'persona owner credential missing' reason. Not fixed here (credential issuance is an operator/deploy step).", "owner": "deploy/operator"},
+    {"id": "R2", "finding": "No existing test drives an empty live set through the saga/RuntimeManager forward replace or through pool_autonomy_cycle._publish to publish_pool. Read-only trace found no refusal, but this is unverified on hosted.", "owner": "follow-up"}
+  ],
+  "runtime_budget": "none; no new job, emitter or writer; one extra owner GET per empty-pool panel compose",
+  "delivery": "not merged, deployed or accepted"
+}

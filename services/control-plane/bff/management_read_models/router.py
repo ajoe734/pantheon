@@ -36,7 +36,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 from fastapi import APIRouter, Body, Cookie, Header, HTTPException, Query, Response
 from starlette.responses import JSONResponse, StreamingResponse
 
@@ -53,6 +53,7 @@ import contextvars
 from services.control_plane.bff.core.owner_reads import management_read_deadline, remaining_management_read_budget
 from .service import ManagementService, _MANAGEMENT_STORE_OVERRIDE, _human_inbox_contributors_for_source_type
 
+from services.control_plane.bff.management_read_models.cockpit_read_model import cockpit_key
 from services.control_plane.bff.models import ErrorCode
 from services.control_plane.bff.operations_read_model import OperationsReadModelEnvelope
 
@@ -1693,7 +1694,9 @@ def create_management_router(
     @router.get("/bff/management/cockpit")
     @json_read_response
     async def bff_management_cockpit(
+        view: Optional[Literal["overview"]] = Query(default=None),
         authorization: Optional[str] = Header(default=None),
+        x_tenant_id: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
         """BFF-B3-001: Pantheon Management cockpit aggregate."""
         identity = _extract_id(authorization)
@@ -1724,7 +1727,20 @@ def create_management_router(
         # Keep injected legacy composers compatible; production forwards kwargs
         # to ManagementService, which records per-request completed sections.
         params = inspect.signature(cockpit_composer).parameters
-        if "completed_sections" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        accepts_any = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if view == "overview":
+            # The overview is served from the tenant read model: the caller was
+            # checked above (read role) and the tenant is verified here; the
+            # stored copy is keyed by verified tenant and exact role set. No
+            # section is composed on this path and no response deadline applies.
+            composer_kwargs["view"] = view
+            if "read_model_key" in params or accepts_any:
+                composer_kwargs["read_model_key"] = cockpit_key(
+                    _extract_tenant_id(identity, tenant_payload_fn, requested_tenant=(x_tenant_id or "").strip() or None),
+                    getattr(identity, "roles", ()), "overview",
+                )
+            return await asyncio.to_thread(cockpit_composer, **composer_kwargs)
+        if "completed_sections" in params or accepts_any:
             composer_kwargs["completed_sections"] = completed_sections
 
         if run_management_read is not None:
@@ -1736,7 +1752,7 @@ def create_management_router(
                 )
             except Exception as exc:
                 from ..personas.routes.common import ManagementReadSaturated, ManagementReadTimeout
-                if isinstance(exc, ManagementReadTimeout):
+                if isinstance(exc, (ManagementReadTimeout, TimeoutError)):
                     reason = "read_timeout"
                 elif isinstance(exc, ManagementReadSaturated):
                     reason = "read_capacity_saturated"

@@ -1,0 +1,43 @@
+{
+  "task_id": "OPS-MERGED-REVIEW-RECOVERY-MEETING-CARDS-20261203",
+  "source_task_id": "FE-MEETINGS-CARD-NO-RAW-CODE-OR-ID-20261202",
+  "record": ".orchestrator/review-evidence/fe_meetings_card_merged_recovery_20261203.md",
+  "record_sha256": "c7e4b50206a51a3fbbf1b4c66556300a9d1302ab86c6fb8522756539c15a508a",
+  "procedure_reference": "https://github.com/ajoe734/pantheon/pull/8151",
+  "read_only_sources": [
+    {
+      "command": "sha256sum /tmp/pantheon-delivery-audit-20261201/fe_meetings_card_merged_recovery_20261203.md .orchestrator/review-evidence/fe_meetings_card_merged_recovery_20261203.md",
+      "output": "Both match exact SHA-256 c7e4b50206a51a3fbbf1b4c66556300a9d1302ab86c6fb8522756539c15a508a"
+    },
+    {
+      "command": "gh pr view 1168 -R ajoe734/execute-plans --json number,state,headRefOid,mergeCommit,mergedAt,baseRefName; gh api repos/ajoe734/execute-plans/pulls/1168/reviews",
+      "output": "MERGED 2026-12-02T08:50:16Z into dev, head 8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6, merge ef2ef005a9aefc84daf9dd910b44387542bad7e7; single review 6147174727 state COMMENTED on commit 8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6 submitted 2026-12-02T08:31:07Z, bridge marker task=FE-MEETINGS-CARD-NO-RAW-CODE-OR-ID-20261202 actor=Claude decision=approve head=8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6 intent=649c8ebc922e8f229c2c19d66aa202ac (notes reliance on owner's 108/108 vitest evidence because reviewer worktree lacked node_modules)"
+    },
+    {
+      "command": "gh api repos/ajoe734/execute-plans/git/matching-refs/tags/pantheon-review/approve/8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6; gh api repos/ajoe734/execute-plans/git/tags/259f65d1fc713005996d09a25b1f50bf39e18a6e; gh api repos/ajoe734/execute-plans/git/matching-refs/tags/pantheon-review/revoke/8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6",
+      "output": "annotated tag refs/tags/pantheon-review/approve/8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6 -> tag object 259f65d1fc713005996d09a25b1f50bf39e18a6e -> commit 8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6, tagger Pantheon Review Bridge 2026-12-02T08:31:09Z, payload actor Claude decision approve pr 1168 intent_nonce 649c8ebc922e8f229c2c19d66aa202ac; revoke matching-refs empty ([])"
+    },
+    {
+      "command": "gh api 'repos/ajoe734/execute-plans/contents/docs/deployment/evidence/FE-MEETINGS-CARD-NO-RAW-CODE-OR-ID-20261202/evidence.json?ref=8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6' --jq '.content' | base64 -d | git hash-object --stdin",
+      "output": "3da2aaa743a3ef9814c72245f3abcdae61f4f8d3 (equals GitHub contents API .sha)"
+    },
+    {
+      "command": "gh api repos/ajoe734/execute-plans/commits/ef2ef005a9aefc84daf9dd910b44387542bad7e7; gh api repos/ajoe734/execute-plans/commits/8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6; gh api repos/ajoe734/execute-plans/compare/ef2ef005a9aefc84daf9dd910b44387542bad7e7...dev; gh api repos/ajoe734/execute-plans/compare/ef2ef005a9aefc84daf9dd910b44387542bad7e7...ade17797baa4a8a188ccc20c1dbd438d4d23409d",
+      "output": "merge ef2ef005a9aefc84daf9dd910b44387542bad7e7 parents f5a9a327710ed9a9e0623ba37043face84fa5f9a and 8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6 (2026-12-02T08:50:15Z); ancestor of dev (ahead_by 57, behind_by 0, tip 7c8db4d5a5f47d6dc05e3c6ade59053fbf273f8c) and of served FE ade17797baa4a8a188ccc20c1dbd438d4d23409d (ahead_by 52, behind_by 0); head trailers LLM-Agent: Antigravity, Task-ID: FE-MEETINGS-CARD-NO-RAW-CODE-OR-ID-20261202, Reviewer: Claude"
+    },
+    {
+      "command": "python3 scan of $PANTHEON_TASK_STATE_EVENT_LOG status_activity_outbox events for FE-MEETINGS-CARD-NO-RAW-CODE-OR-ID-20261202; $PANTHEON_COMMAND_ROOT/scripts/ai-status.sh show FE-MEETINGS-CARD-NO-RAW-CODE-OR-ID-20261202",
+      "output": "18 activity events: 94083 assign Antigravity/Claude; 94095 start; 94122 handoff PR #1168 head 8d55c24bc manifest docs/deployment/evidence/FE-MEETINGS-CARD-NO-RAW-CODE-OR-ID-20261202/evidence.json; 94125 review_approved Claude (journal event task-state-5896b7db5f49534cdf529f5ce77deb562e031d1baed2f4d3c38798107ccc4f4f, activity ts 2026-12-02T08:31:13Z, github_review_id 6147174727, proof ref refs/tags/pantheon-review/approve/8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6); 94133 hosted external_wait; 94179 Antigravity blocker waiting on hosted AC7; 94850 note; 96183/96193 earlier hosted capture during switch and 96185 closeout-only reopen (04:03:02Z); 96212 blocker; 96238/96348 notes; 96400 Human/Ops hosted milestone done (2026-12-03T05:11:49Z, journal event task-state-b5ed1df7fce89de02470808c5e51a15dbab581e237b29f273c7fe96c63485565, stable pair Root 47025250067); 96402 Human/Ops closeout-only reopen (2026-12-03T05:12:04Z, journal event task-state-0d7a7bbc076865fe8b44544d4284d43ea5be2714b46726c74baa4798a605df34, explicitly referring to merged PR #1168 / approved head 8d55c24bc / review 6147174727); 96410 review_requeue_materialized; 96415 Antigravity blocker on non-retryable in_progress --done--> gate. Canonical row preserves integration_receipt (observed_at 2026-12-02T08:50:17Z, task_generation 1, landed ef2ef005a) and completion_tracks.hosted=done; never reassigned and no reviewer rejection exists"
+    },
+    {
+      "command": "gh run view 47025250067 -R ajoe734/pantheon --json databaseId,displayTitle,event,status,conclusion,createdAt,updatedAt,headSha,url; sha256sum ~/claude-evidence/meetings-center-20261201/browser_20261203_ade17797b/history_text.txt",
+      "output": "Root 47025250067 ('Dev release 9fb826f8d36d7053ecb231cfc105302968d70823 + ade17797baa4a8a188ccc20c1dbd438d4d23409d', workflow_dispatch, conclusion success, updatedAt 2026-12-03T05:07:14Z); history_text.txt SHA-256 e908febb71eab96c83aa27c45e186af6226b501b6a0bf4fd69c4c058b4660c9c; read-only text check confirms both affected history cards render 結論無法讀取，待操作員處置 with no raw REVIEW code and named personas without persona- ids"
+    },
+    {
+      "command": "python3 regex verification against scripts/ai_status.py validate_merged_done_evidence (lines 7763-7826)",
+      "output": "All required patterns matched: literal '# Task Brief: FE-MEETINGS-CARD-NO-RAW-CODE-OR-ID-20261202', '- Status: review_approved', '- Owner: Antigravity', '- Reviewer: Claude', target slug 'ajoe734/execute-plans', approved head '8d55c24bc65b6fddae9f8396c3a46e4fcfebdde6', and delivered merge commit 'ef2ef005a9aefc84daf9dd910b44387542bad7e7'"
+    }
+  ],
+  "runtime_budget": "Documentation and recovery evidence only; 0 recurring jobs, 0 emitters, 0 persistent runtime writers",
+  "scope": "Three scoped documents only (.orchestrator/review-evidence/fe_meetings_card_merged_recovery_20261203.md, docs/operations/problem-register.md RC4 WP4.3 and RC6 WP6.1 rows, and this manifest); no product code, no tooling change, no source task row mutation, no new approval or proof tag, no hosted write, reconcile_merged_done left to the operations coordinator after merge to dev"
+}

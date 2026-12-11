@@ -15,6 +15,7 @@ from services.capital.risk_policy import (
     resolve_pool_risk_policy_binding,
     risk_policy_digest,
 )
+from services.execution.lean_runtime.test_instrument_candidates import write_daily_bars_store
 from services.execution.lean_runtime.expression_inputs import (
     CapitalPoolReadError,
     CapitalPoolReader,
@@ -742,33 +743,15 @@ class ProducerComposeEnvironmentTest(unittest.TestCase):
                                         "symbol": sym,
                                         "industry_code": int(code),
                                         "industry_code_raw": code,
+                                        "venue": "TWSE",
+                                        "observed_at": "2026-11-24T02:00:00Z",
                                     }
                                 },
                             }
                         )
                         + "\n"
                     )
-            price_dir = root / "normalized" / "tw_price_daily" / "date=2026-11-24"
-            price_dir.mkdir(parents=True)
-            with (price_dir / "ingest-price.jsonl").open("w", encoding="utf-8") as handle:
-                for day_idx in range(1, 21):
-                    d_str = f"2026-11-{day_idx:02d}"
-                    handle.write(
-                        json.dumps(
-                            {
-                                "source_id": "tw_price_daily",
-                                "metadata": {
-                                    "normalized_row": {
-                                        "symbol": "2330",
-                                        "trade_date": d_str,
-                                        "close": 1000.0,
-                                        "volume": 500_000.0,
-                                    }
-                                },
-                            }
-                        )
-                        + "\n"
-                    )
+            write_daily_bars_store(root, [f"2026-11-{day_idx:02d}" for day_idx in range(1, 21)], {"2330": 500_000.0})
             summary = _summary(
                 ledger_fill_count=1,
                 executed_trade_count=1,

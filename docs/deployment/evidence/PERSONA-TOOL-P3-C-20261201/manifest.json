@@ -1,0 +1,375 @@
+{
+  "task_id": "PERSONA-TOOL-P3-C-20261201",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "review_independence": {
+    "independent": true,
+    "owner_family": "Antigravity",
+    "reviewer_family": "Claude",
+    "note": "Cross-family independent review: owner=Antigravity and reviewer=Claude belong to distinct model families."
+  },
+  "base_branch": "dev",
+  "base_dev_sha": "d541fac0b7c7268667c5cff8138fa8fa42e3a6f9",
+  "source_head": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+  "ci_red_repair": {
+    "prior_pr_head": "bbe5aa9fce0253c2676255022fa661a444f4855e",
+    "prior_ci_run_id": 47860670277,
+    "root_cause": "services/persona/tool_lifecycle_governance.py imported integrations.* and services.* at top level without adding the repository root to sys.path under __main__, causing direct CLI probe execution with stripped env (env -i PATH=/usr/bin:/bin) on CI's non-editable Python interpreter in Service suites (misc) to exit 1 with ModuleNotFoundError: No module named 'integrations' instead of exit 77.",
+    "fix_commit": "a0706f2b5ba6b4ca27817ffa17b2b34102a566b3",
+    "merge_dev_commit": "4676c72eccbfd8c644f6413c82f2133de275bde5"
+  },
+  "design_prs": [8196],
+  "prerequisite_tasks": [
+    "PERSONA-TOOL-P3-B-20261201",
+    "PERSONA-TOOL-P1-B-20261201"
+  ],
+  "requirements": [
+    "REQ-011",
+    "REQ-013",
+    "REQ-014",
+    "L02",
+    "V05",
+    "C01",
+    "S01",
+    "SEC-02",
+    "CLEAN-01"
+  ],
+  "delivery_states": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "lifecycle_governance_contract": {
+    "recommendation_schema_version": "persona_tool_lifecycle_recommendation.v1",
+    "comparison_schema_version": "persona_tool_version_comparison.v1",
+    "probe_schema_version": "p3c_tool_lifecycle_probe.v1",
+    "actions": [
+      "retain",
+      "deprioritise",
+      "disable",
+      "revoke",
+      "replace",
+      "propose_new_tool"
+    ],
+    "governance_reuse": {
+      "decision_kinds": [
+        "tool_use_grant",
+        "tool_replace",
+        "tool_revoke"
+      ],
+      "single_authority": "services/governance/main.py & services/governance/approval_targets.py + services/persona/tool_profile_revisions.py (P1-B)",
+      "three_fact_separation": "Every lifecycle execution records decision_recorded, profile_revision_submitted, and runtime_readback_verified independently; runtime_readback_verified becomes true only after real OpenClaw Gateway sync+readback verification with must_exclude_tools enforced.",
+      "zero_permission_amplification": "retain and deprioritise never mutate Governance grants or tool_profile_revision and cannot widen guardrails.allowed_tools; tool_revoke enforces empty granted_tools; tool_replace rejects no-ops, forbidden tools, and widening without P1 re-review; separate service rollbacks never resurrect revoked tools."
+    },
+    "revocation_five_contexts": {
+      "old_session_in_flight": "PersonaToolBroker.handle() re-verifies live Persona authority after tool execution and before result delivery; mid-flight revoke quarantines the completed receipt in SQLite (calls table) and returns HTTP 403 capability_access_revoked_before_delivery with delivery_quarantined=true, historical_evidence_preserved=true, and zero leaked payload.",
+      "new_session": "Fresh authorize/call checks live Persona policy snapshot and fails closed (403) with revoked tool absent from effective_tools and Gateway tools.allow.",
+      "cached_plugin_session": "OpenClaw plugin filters revoked_tools from cached allowedTools, blocks immediately on kill_switch_active=true, and immediately poisons warm session cache on capability_access_revoked_before_delivery or capability_grant_kill_switch.",
+      "queued_authorizations": "PersonaToolBroker.reconcile_revoked_work() cancels unused pending authorizations for revoked tools so subsequent /call attempts return 403.",
+      "child_delegations": "PersonaToolBroker.record_child_announce() re-verifies live parent authority and delegated dynamic tools before adopting child results; revoked parent/tool results are quarantined (status='revoked_quarantined', adopted=false, deliverable_to_persona=false, historical_evidence_preserved=true).",
+      "sla_observability": "ReconcileRevocationRequest computes revocation_timing (propagation_latency_ms, policy_sla_seconds, last_allowed_at, first_denied_at, sla_breached, sla_alert) and preserves owner-metered billing and historical receipts."
+    },
+    "replacement_and_canary": {
+      "same_task_comparison": "compare_tool_versions_for_replacement compares baseline vs candidate across P3-A receipts on quality, latency, owner-metered cost, and failure rate; run_replacement_canary_comparison reuses P3-B run_authorized_tool_canary_comparison on fixed inputs.",
+      "blocked_candidate_and_fallback": "Failing/blocked canary or widening candidate blocks replacement cutover (422); select_approved_fallback_tool selects only verified currently-authorized non-revoked fallback tools without auto-granting.",
+      "tenant_and_persona_isolation": "Replacement/revocation for Persona A never revokes or alters Persona B or other tenant subscriptions."
+    },
+    "single_failure_guard": "A single tool failure emits risk_clue_only=true and blocks non-emergency execute/revoke/replace until multi-work P3-A/P3-B evidence or explicit emergency_security_revoke override is supplied."
+  },
+  "changed_files_and_symbols": {
+    "services/governance/approval_targets.py": [
+      "TOOL_CAPABILITY_DECISION_KINDS (+tool_replace, +tool_revoke)",
+      "_GRANT_SCOPE_ALLOWED_KEYS (+replaces_tool, +replaces_version, +replaces_decision_id, +canary_comparison_ref, +revoked_tools, +target_decision_id, +revocation_scope, +revocation_reason, +lifecycle_action)",
+      "grant_scope_errors (enforces pinned replacement identity, no-op rejection, forbidden tool rejection, zero widening, and empty granted_tools on tool_revoke)"
+    ],
+    "services/governance/main.py": [
+      "_approval_command (exempts tool_revoke from requiring a future expires_at while preserving validation when provided and keeping future expires_at mandatory for tool_use_grant and tool_replace)"
+    ],
+    "services/control-plane/persona/persona_policy_resolver.py": [
+      "_extract_effective_profile_grants (tracks replaced revisions and approved_delta.removed_tools; fixes post-revoke recovery poisoning via revoked_or_expired_tools -= effective_granted_tools while preserving revoked_decisions stripping on old snapshots)"
+    ],
+    "services/openclaw-gateway-adapter/persona_tool_broker.py": [
+      "_REVOKED_RESULT_QUARANTINE_MARKER, _CHILD_RESULT_QUARANTINE_MARKER (inside _INTERNAL_CHILD_MARKERS, stored in existing SQLite calls table)",
+      "_Store.cancel_queued_authorizations, list_runs_for_persona, list_quarantined_results_for_persona, revocation_audit_window",
+      "PersonaToolBroker.handle (post-execution / pre-delivery live grant re-verification & receipt quarantine returning 403 capability_access_revoked_before_delivery)",
+      "PersonaToolBroker.record_child_announce (live parent authority & dynamic delegated tool re-verification quarantining revoked child results with status='revoked_quarantined')",
+      "PersonaToolBroker.reconcile_revoked_work (invalidates registry cache, cancels queued authorizations, revokes active child delegations, summarizes quarantined receipts, timing window, and owner-metered costs)"
+    ],
+    "integrations/openclaw/persona_agent_sync.py": [
+      "sync_and_verify_persona_tool_profile (+must_exclude_tools pre-sync and post-readback verification that revoked/replaced tools are absent from Gateway tools.allow and pantheon_tool_grants)"
+    ],
+    "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts": [
+      "revoked_tools filtering from cached allowedTools, immediate kill_switch_active blocking, and immediate warm-session cache poisoning on capability_access_revoked_before_delivery and capability_grant_kill_switch"
+    ],
+    "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts": [
+      "P3-C: pre-delivery revoke quarantine and kill-switch immediately poison warm session cache"
+    ],
+    "services/persona/tool_profile_revisions.py": [
+      "MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50 & _prune_bounded_state pruning",
+      "verify_decision_for_request (+allowed_decision_kinds)",
+      "apply_replacement_decision (CAS, removes replaced tool/decision, adds candidate pin, records replacement_binding)",
+      "sync_and_activate_revision (supports tool_replace, enforces must_exclude_tools on Gateway readback, atomically adds replaces_decision_id to revoked_decisions on activation)",
+      "ReconcileRevocationRequest & reconcile_revocation (+policy_sla_seconds, +last_allowed_at, +first_denied_at, +revocation_timing with propagation_latency_ms/sla_breached/sla_alert)"
+    ],
+    "services/persona/tool_lifecycle_governance.py": [
+      "tool_lifecycle_apply_enabled (PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED rollback toggle)",
+      "PersistentToolLifecycleOwner (propose/execute retain, deprioritise, disable, revoke, replace, propose_new_tool with server-side P3-A/P3-B evidence verification, single-failure risk-clue guard, CAS expected_profile_revision 409, idempotency, 3-fact tracking, consultable deny-all 403)",
+      "compare_tool_versions_for_replacement, run_replacement_canary_comparison, select_approved_fallback_tool, validate_deprioritise_harness_preference",
+      "register_tool_lifecycle_routes (POST/GET /api/personas/{persona_id}/tool-lifecycle/recommendations, execute, canary-compare, version-compare)",
+      "probe_p3c_tool_lifecycle & CLI --probe (strictly read-only acceptance probe)"
+    ],
+    "services/persona/write_owner.py": [
+      "create_app (wires PersistentToolLifecycleOwner and register_tool_lifecycle_routes)"
+    ],
+    "services/persona/test_tool_lifecycle_governance.py": [
+      "test_p3c_retain_deprioritise_consecutive_ooda_selection_and_zero_grant_mutation",
+      "test_p3c_revoke_five_contexts_quarantine_sla_separate_service_rollback_and_recovery",
+      "test_p3c_replace_bounded_canary_blocked_candidate_approved_fallback_and_cross_tenant_isolation",
+      "test_p3c_new_connector_proposal_approved_and_rejected_consultable_deny_all_and_readonly_probe"
+    ],
+    "services/governance/test_lesson_rule_targets.py": [
+      "test_p3c_tool_replace_and_tool_revoke_grant_scope_contracts"
+    ],
+    "services/openclaw-gateway-adapter/test_persona_tool_broker.py": [
+      "test_p3c_pre_delivery_revoke_quarantine_child_announce_quarantine_and_work_reconciliation"
+    ]
+  },
+  "existing_implementation_inventory_and_reuse_matrix": {
+    "baseline_sha": "e948a534013c8b04c508695107c82dc6e5702049",
+    "reuse_matrix": [
+      {
+        "surface": "services/governance/main.py & services/governance/approval_targets.py",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "services/governance/main.py",
+        "named_consumers": [
+          "services/persona/tool_profile_revisions.py",
+          "services/persona/tool_lifecycle_governance.py",
+          "services/control-plane/bff/"
+        ],
+        "notes": "Reuses single Governance approval decision model for tool_use_grant, tool_replace, and tool_revoke without creating a second approval store or workflow engine."
+      },
+      {
+        "surface": "services/persona/tool_profile_revisions.py (P1-B)",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersistentToolProfileOwner (persona.personas metadata.tool_profile_state)",
+        "named_consumers": [
+          "services/persona/write_owner.py",
+          "services/persona/tool_lifecycle_governance.py",
+          "services/control-plane/persona/persona_policy_resolver.py"
+        ],
+        "notes": "Reuses existing revision state machine, CAS concurrency, Gateway sync+readback verification, kill switch, and rollback/revocation endpoints."
+      },
+      {
+        "surface": "services/persona/tool_usage_measurements.py (P3-A) & services/persona/tool_experience.py (P3-B)",
+        "disposition": "reused_unchanged",
+        "single_writer": "PersistentToolMeasurementOwner & PersistentToolExperienceOwner",
+        "named_consumers": [
+          "services/persona/tool_lifecycle_governance.py"
+        ],
+        "notes": "Consumes verified P3-A usage receipts and P3-B experiences/canary helper directly without duplicating measurement, memory, or canary stores."
+      },
+      {
+        "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py & integrations/openclaw/",
+        "disposition": "reuse_and_extend_in_place",
+        "single_writer": "PersonaToolBroker + sync_and_verify_persona_tool_profile",
+        "named_consumers": [
+          "integrations/openclaw/plugins/pantheon-persona-tools/",
+          "services/persona/tool_profile_revisions.py"
+        ],
+        "notes": "Extends existing single broker & Gateway syncer for pre-delivery quarantine, child-announce quarantine, queued authorization cancellation, and must_exclude_tools readback enforcement."
+      }
+    ]
+  },
+  "legacy_removal_report": {
+    "deleted_or_replaced_legacy_paths": [
+      "Closed pre-delivery revocation gap in services/openclaw-gateway-adapter/persona_tool_broker.py::PersonaToolBroker.handle() so mid-flight revokes can no longer leak completed results to Persona.",
+      "Closed child-announce revocation gap in services/openclaw-gateway-adapter/persona_tool_broker.py::PersonaToolBroker.record_child_announce() so revoked parents/delegations cannot adopt completed child results.",
+      "Fixed post-revoke recovery poisoning in services/control-plane/persona/persona_policy_resolver.py::_extract_effective_profile_grants() where revoked_or_expired_tools stayed permanently poisoned even after a brand-new active Governance decision re-granted a tool, while retaining strict revoked_decisions stripping for old snapshots.",
+      "Repo-wide audit confirmed zero duplicate tool-lifecycle writers, duplicate approval stores, or deprecated tool-disable flags on dev (baseline e948a53401)."
+    ],
+    "retained_consumers_with_retirement_conditions": [
+      {
+        "surface": "integrations/openclaw/persona_agent_sync.py::LEGACY_PERSONA_BROKERED_TOOLS",
+        "named_consumers": [
+          "integrations/openclaw/persona_agent_sync.py",
+          "integrations/openclaw/test_persona_agent_sync.py",
+          "services/persona/test_trading_persona_agent_adapter.py"
+        ],
+        "owner": "Persona / OpenClaw integration owner (RES-P0A-001)",
+        "retirement_condition": "Retain until all v1-synced managed-dev Persona agents complete P0-A/P1-B profile migration and test_trading_persona_agent_adapter.py removes legacy tool-name assertions."
+      },
+      {
+        "surface": "services/control-plane/persona/main.py::_DEFAULT_POLICY_RESOLVER",
+        "named_consumers": [
+          "services/control-plane/persona/main.py"
+        ],
+        "owner": "Control-plane Persona owner",
+        "retirement_condition": "Retained as fallback resolver wiring; outside PERSONA-TOOL-P3-C-20261201 artifact contract."
+      }
+    ],
+    "duplicate_service_audit": "Zero new dispatchers, schedulers, catalogs, queues, research engines, storage tables, files, or recurring jobs were created."
+  },
+  "verification": {
+    "post_rebase_exact_head_verification": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py services/control-plane/persona/test_persona_policy_resolver.py integrations/openclaw/test_persona_agent_sync.py services/governance/test_lesson_rule_targets.py",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "97 passed, 0 failed in 23.09s (exit 0)",
+        "proves": "Full P3-C HTTP E2E lifecycle suite (retain/deprioritise + next OODA selection, 5-context revoke + quarantine + SLA + separate service rollback + recovery, bounded replacement canary + blocked candidate + approved fallback + cross-tenant isolation, new connector approved/rejected + consultable deny-all + live read-only HTTP probe) plus P1-B revisions, policy resolver, agent sync, and Governance approval target contracts on exact merged head."
+      },
+      {
+        "command": "PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q services/persona/test_tool_lifecycle_governance.py",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "4 passed, 0 failed in 6.42s (exit 0)",
+        "proves": "Exact CI Service suites (misc) non-editable Python interpreter simulation passes including direct script CLI probe invocation with stripped env."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k 'test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_receipt or test_p3c_pre_delivery_revoke_quarantine_child_announce_quarantine_and_work_reconciliation'",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "2 passed, 69 deselected in 26.33s (exit 0)",
+        "proves": "P3-C broker pre-delivery revoke quarantine, child-announce quarantine, queued authorization cancellation, and reconciliation work alongside full P2-C 3-tool-type real E2E replay & late-receipt suite."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && git diff --check origin/dev...HEAD",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "passed (exit 0; storage manifest failures=[], ci_stage0 validate passed, git diff --check clean)"
+      },
+      {
+        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm ci --no-audit --no-fund && npm test",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "37 passed, 0 failed in 335ms (exit 0)",
+        "proves": "Plugin TypeScript build, revoked_tools cache filtering, kill_switch_active blocking, and immediate warm-session poisoning on pre-delivery quarantine."
+      },
+      {
+        "command": "env -i PATH='/usr/bin:/bin' \"$PANTHEON_DEPENDENCY_PYTHON\" services/persona/tool_lifecycle_governance.py --probe (from both repo root and /tmp)",
+        "head_sha": "4676c72eccbfd8c644f6413c82f2133de275bde5",
+        "result": "exit 77 (skipped with missing_env JSON)",
+        "proves": "Read-only CLI acceptance probe bootstraps repository root under __main__ and fails closed with standard skip exit code 77 even on a non-editable interpreter with stripped environment and foreign cwd."
+      }
+    ],
+    "broader_regression_and_ci_simulation_suites": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/governance/test_lesson_rule_targets.py services/control-plane/bff/tests/test_persona_governance_caller_contract.py services/control-plane/bff/test_bff_approvals_decide_contract.py -k 'not test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_receipt and not test_tdb_01_to_05_real_http_broker_runs_and_records_three_tool_types'",
+        "result": "236 passed, 4 skipped, 2 deselected in 135.63s (exit 0; both deselected E2E tests verified individually GREEN)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_lifecycle_governance.py services/persona/test_tool_profile_revisions.py services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py services/persona/test_harness.py services/control-plane/persona/test_persona_policy_resolver.py integrations/openclaw/test_persona_agent_sync.py",
+        "result": "152 passed, 0 failed in 26.86s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_tool_usage_measurements.py services/persona/test_harness_adoption.py services/persona/test_harness_shadow_eval.py",
+        "result": "44 passed (4 P3-A + 40 harness adoption/shadow eval), 0 failed (exit 0)"
+      },
+      {
+        "command": "PYTHONPATH='$PWD/services/control-plane/governance' .venv-pantheon/bin/python3 -m pytest -q services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey'",
+        "result": "92 passed, 4 deselected (PG-DSN-only) in 5.02s (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -c '<meta_path hook blocking vectorbt, statsmodels, QuantLib>; pytest.main([\"-q\", \"services/persona/test_tool_lifecycle_governance.py\", \"services/governance/test_lesson_rule_targets.py\"])'",
+        "result": "22 passed, 0 failed in 5.00s (exit 0)",
+        "proves": "Pure-Python CI environment compatibility with no scientific package imports required."
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && git diff --check origin/dev...HEAD",
+        "result": "11 passed, git diff --check clean (exit 0)"
+      }
+    ],
+    "executable_readonly_acceptance_probe": {
+      "command": ".venv-pantheon/bin/python3 services/persona/tool_lifecycle_governance.py --probe --persona-url http://127.0.0.1:8105 --persona-id <persona_id> --tenant-id <tenant_id> --persona-auth-token <token>",
+      "verified_in": "services/persona/test_tool_lifecycle_governance.py::test_p3c_new_connector_proposal_approved_and_rejected_consultable_deny_all_and_readonly_probe"
+    }
+  },
+  "negative_samples": [
+    "Stale expected_profile_revision on lifecycle execution -> HTTP 409 profile_revision_conflict (CAS enforced).",
+    "Single tool failure evidence submitted for non-emergency disable/revoke/replace -> risk_clue_only=true, execution blocked fail-closed until multi-work P3-A/P3-B evidence or emergency_security_revoke override.",
+    "deprioritise Harness preference attempting to add an ungranted tool or widen guardrails.allowed_tools -> HTTP 422 permission amplification rejected; zero grant mutation.",
+    "Mid-flight revoke between broker tool execution and result delivery -> HTTP 403 capability_access_revoked_before_delivery with delivery_quarantined=true, historical_evidence_preserved=true, zero leaked result payload.",
+    "Child task announcing completed result after parent dynamic tool/grant revocation -> status='revoked_quarantined', adopted=false, deliverable_to_persona=false, historical_evidence_preserved=true.",
+    "Queued broker authorization executed after revoke reconciliation -> HTTP 403 (cancelled queued authorization).",
+    "Separate service rollbacks (broker restart, Persona Harness rollback, profile rollback) after genuine revoke -> revoked tool stays denied and is never resurrected without a brand-new Governance decision.",
+    "Replacement canary failing regression/error gate -> HTTP 422 replacement cutover blocked; Persona falls back only to verified currently-authorized approved tool.",
+    "Replacement candidate widening scope beyond replaced tool -> blocked requiring full P1 capability review.",
+    "Rejected new connector proposal -> preserves governance rejection rationale and keeps candidate unauthorized across Persona, broker, and Gateway.",
+    "Consultable persona calling tool-lifecycle routes -> HTTP 403 consultable_persona_forbidden (deny-all preserved).",
+    "Forbidden surfaces (shell/order/capital/runtime_binding/secrets) in lifecycle recommendation or Governance grant_scope -> HTTP 422 rejected fail-closed.",
+    "Governance tool_revoke with non-empty granted_tools, or tool_replace with no-op (replaces_tool == granted_tool) or forbidden tool -> rejected fail-closed by approval_targets.grant_scope_errors."
+  ],
+  "rollback_and_readback": {
+    "mechanisms": [
+      "Set PANTHEON_TOOL_LIFECYCLE_APPLY_ENABLED=false on Persona owner to immediately disable new lifecycle recommendation executions (503) while keeping GET readback, historical evidence, and existing revocations intact.",
+      "Existing POST /api/personas/{persona_id}/tool-profile/rollback reverts active profile revision to rollback_target while preserving revoked_decisions so revoked tools are never resurrected.",
+      "Existing PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH=true immediately blocks all dynamic tool grants across broker, policy resolver, and OpenClaw plugin.",
+      "Separate service rollbacks (OpenClaw broker restart, Persona Harness version rollback) verified never to widen permissions or resurrect revoked tools."
+    ],
+    "verified_by": [
+      "services/persona/test_tool_lifecycle_governance.py::test_p3c_revoke_five_contexts_quarantine_sla_separate_service_rollback_and_recovery",
+      "services/persona/test_tool_lifecycle_governance.py::test_p3c_replace_bounded_canary_blocked_candidate_approved_fallback_and_cross_tenant_isolation"
+    ]
+  },
+  "runtime_budget_and_storage": {
+    "new_recurring_jobs": 0,
+    "new_storage_tables": 0,
+    "new_files_or_queues": 0,
+    "storage_manifest_check_passed": true,
+    "changed_existing_emitters_and_writers": [
+      {
+        "writer": "services/persona/tool_lifecycle_governance.py -> existing persona.personas metadata.tool_profile_state.lifecycle_recommendations (via PersistentPersonaOwner.try_metadata_cas)",
+        "cadence": "Event-driven on operator/Persona lifecycle recommendation create/execute; 0 recurring jobs",
+        "hosted_count_and_size": "3 enrolled dev personas x <=50 retained recommendations/persona x <= ~2.5 KB = <= ~125 KB/persona (<= ~375 KB total)",
+        "growth_per_day": "<= ~15 KB/day before reaching steady-state cap; 0 B/day net once MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50 is reached",
+        "cap": "MAX_LIFECYCLE_RECOMMENDATIONS_PER_PERSONA=50 per persona",
+        "cleanup": "Synchronous write-time pruning in services/persona/tool_profile_revisions.py::_prune_bounded_state"
+      },
+      {
+        "writer": "services/governance/main.py & approval_targets.py -> existing governance.approval_decisions (in-place metadata.grant_scope keys for tool_replace and tool_revoke)",
+        "cadence": "Event-driven on rare Governance tool_replace / tool_revoke approval decisions; 0 recurring jobs",
+        "hosted_count_and_size": "<= ~1-5 decisions/persona/month x <= ~1.5 KB metadata = <= ~22.5 KB/month across 3 personas",
+        "growth_per_day": "<= ~1 KB/day (bounded by Governance approval audit retention)",
+        "cap": "Bounded by Governance approval_targets schema allowlist (_GRANT_SCOPE_ALLOWED_KEYS) and existing approval_decisions table retention",
+        "cleanup": "Existing Governance immutable audit table retention policy (historical evidence intentionally preserved per REQ-013/S01)"
+      },
+      {
+        "writer": "services/openclaw-gateway-adapter/persona_tool_broker.py -> existing SQLite calls & authorizations tables (quarantine markers inside existing calls rows)",
+        "cadence": "Event-driven only when a revoke coincides with an in-flight call or child announce; 0 recurring jobs",
+        "hosted_count_and_size": "Zero new tables/columns; shares existing MAX_CALLS=10000 and MAX_AUTHORIZATIONS=2000 caps (~2-4 KB/quarantined row)",
+        "growth_per_day": "0 B/day net steady-state under existing SQLite ring/TTL bounds",
+        "cap": "MAX_CALLS=10000, MAX_AUTHORIZATIONS=2000, run_ttl_seconds=3600s",
+        "cleanup": "Existing _Store._prune() synchronous TTL + row-cap pruning in services/openclaw-gateway-adapter/persona_tool_broker.py"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RES-P3C-001",
+      "category": "hosted_deployment_and_acceptance",
+      "severity": "delivery_state",
+      "status": "open_post_merge",
+      "summary": "This PR delivers source implementation, unit/contract/CI-sim suites, OpenClaw plugin tests, real service-bound HTTP E2E suites (Persona + Governance + Gateway syncer + SQLite PersonaToolBroker), and executable read-only CLI probe (services/persona/tool_lifecycle_governance.py --probe). Hosted dev deployment, live hosted readback acceptance with release SHA/digest and trace IDs, and accepted status follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages pass.",
+      "recommended_owner": "Deployment coordinator / Persona & Governance owners"
+    },
+    {
+      "id": "RES-P3C-002",
+      "category": "storage_manifest_runtime_budget_registration",
+      "severity": "low",
+      "status": "open_followup_or_contract_amendment",
+      "summary": "Zero new storage tables, files, queues, or recurring jobs were introduced (scripts/check_storage_manifest.py passes with 0 failures), and full runtime budgets for the changed existing writers are documented in this manifest. docs/operations/storage-manifest.json was outside the declared initial artifact contract for PERSONA-TOOL-P3-C-20261201; if independent review requires adding explicit prose/runtime_budgets entries to docs/operations/storage-manifest.json, Human/Ops can amend the task artifact-contract or track under RC3.",
+      "recommended_owner": "Human/Ops / Reviewer / RC3 storage owner"
+    },
+    {
+      "id": "RES-P3C-003",
+      "category": "governance_postgres_test_env",
+      "severity": "informational",
+      "status": "ci_verification",
+      "summary": "4 PostgreSQL-DSN-only tests in services/governance/test_approval_targets.py (test_scheduled_paper_candidacy_inbox_decision_journey) were deselected in the local SQLite/in-memory worker environment while the remaining 92 tests passed; CI Service suites with PostgreSQL verify the PG-DSN cases.",
+      "recommended_owner": "CI Service suites / Governance owner"
+    },
+    {
+      "id": "RES-P3C-004",
+      "category": "outside_scope_ci_flake",
+      "severity": "medium",
+      "status": "open_outside_scope",
+      "summary": "PR #8557 CI run 47860670277 job Test sweep (shard 0) (146774554986) failed on services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[inbox_short_deadline_only] with KeyError: 'summary'. PR #8557 does not touch services/control-plane/bff/; the same test passed 11/11 locally in 1.92s (.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py). Coordinator must attach this BFF cockpit deadline flake to its owning problem-register class or open one before closing the chain.",
+      "recommended_owner": "BFF / Control-plane owner (coordinator register triage)"
+    }
+  ]
+}

@@ -1,0 +1,330 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://pantheon/agora/data/v2",
+  "title": "AgoraDataV2",
+  "description": "Widget data query/response v2 (WidgetDataQueryRequestV2, TradingSourceQueryV2, FactorSeriesQueryV2, FactorSeriesResultV2). Factor semantics: evaluator_semantics_version factor_rule_eval.v2 with per-point validity_reason.",
+  "definitions": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "utc_instant": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "TradingSourceQueryV2": {
+      "type": "object",
+      "properties": {
+        "strategy_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        }
+      },
+      "additionalProperties": false
+    },
+    "FactorSeriesQueryV2": {
+      "type": "object",
+      "required": [
+        "rule_ref",
+        "rule_digest",
+        "evaluator_semantics_version",
+        "dataset_ref",
+        "instrument",
+        "frequency",
+        "window"
+      ],
+      "properties": {
+        "rule_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rule_digest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evaluator_semantics_version": {
+          "const": "factor_rule_eval.v2"
+        },
+        "dataset_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "instrument": {
+          "type": "string",
+          "minLength": 1
+        },
+        "frequency": {
+          "enum": [
+            "1d",
+            "1m",
+            "5m",
+            "15m",
+            "30m",
+            "60m"
+          ]
+        },
+        "window": {
+          "type": "object",
+          "required": [
+            "start",
+            "end"
+          ],
+          "properties": {
+            "start": {
+              "$ref": "#/definitions/utc_instant"
+            },
+            "end": {
+              "$ref": "#/definitions/utc_instant"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "WidgetDataQueryRequestV2": {
+      "type": "object",
+      "required": [
+        "request_version",
+        "widget_type",
+        "data_source_id",
+        "query",
+        "registry_version",
+        "registry_checksum"
+      ],
+      "properties": {
+        "request_version": {
+          "const": "2.0"
+        },
+        "widget_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "data_source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "query": {
+          "oneOf": [
+            {
+              "$ref": "#/definitions/TradingSourceQueryV2"
+            },
+            {
+              "$ref": "#/definitions/FactorSeriesQueryV2"
+            }
+          ]
+        },
+        "registry_version": {
+          "type": "string",
+          "pattern": "^widget_registry\\.v[1-9][0-9]*$"
+        },
+        "registry_checksum": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "cutoff": {
+          "$ref": "#/definitions/utc_instant"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FactorPointV2": {
+      "type": "object",
+      "required": [
+        "timestamp",
+        "value",
+        "validity_reason"
+      ],
+      "properties": {
+        "timestamp": {
+          "$ref": "#/definitions/utc_instant"
+        },
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "validity_reason": {
+          "enum": [
+            null,
+            "missing_input",
+            "insufficient_history",
+            "not_yet_available",
+            "zero_denominator",
+            "zero_variance",
+            "non_finite"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "value": {
+                "type": "number"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "validity_reason": {
+                "const": null
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "validity_reason": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "FactorSeriesResultV2": {
+      "type": "object",
+      "required": [
+        "rule_ref",
+        "rule_version",
+        "rule_digest",
+        "evaluator_semantics_version",
+        "dataset_ref",
+        "dataset_version",
+        "calendar_id",
+        "calendar_version",
+        "pit_policy_version",
+        "instrument",
+        "frequency",
+        "unit",
+        "adjustment",
+        "window",
+        "points",
+        "warmup_count",
+        "missing_value_policy",
+        "truncated"
+      ],
+      "properties": {
+        "rule_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rule_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rule_digest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evaluator_semantics_version": {
+          "const": "factor_rule_eval.v2"
+        },
+        "dataset_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dataset_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "calendar_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "calendar_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pit_policy_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "instrument": {
+          "type": "string",
+          "minLength": 1
+        },
+        "frequency": {
+          "enum": [
+            "1d",
+            "1m",
+            "5m",
+            "15m",
+            "30m",
+            "60m"
+          ]
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "adjustment": {
+          "type": "string",
+          "minLength": 1
+        },
+        "window": {
+          "type": "object",
+          "required": [
+            "start",
+            "end"
+          ],
+          "properties": {
+            "start": {
+              "$ref": "#/definitions/utc_instant"
+            },
+            "end": {
+              "$ref": "#/definitions/utc_instant"
+            }
+          },
+          "additionalProperties": false
+        },
+        "points": {
+          "type": "array",
+          "maxItems": 5000,
+          "items": {
+            "$ref": "#/definitions/FactorPointV2"
+          }
+        },
+        "warmup_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing_value_policy": {
+          "const": "null"
+        },
+        "truncated": {
+          "const": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "DataV2ErrorCode": {
+      "enum": [
+        "RULE_NOT_FOUND",
+        "RULE_DIGEST_MISMATCH",
+        "DATASET_NOT_ENTITLED",
+        "DATASET_UNAVAILABLE",
+        "WINDOW_TOO_LARGE",
+        "INVALID_RULE",
+        "INVALID_REQUEST",
+        "SOURCE_UNAVAILABLE",
+        "UNWIRED_WIDGET_TYPE",
+        "SOURCE_NOT_ALLOWED",
+        "REGISTRY_MISMATCH",
+        "EVALUATOR_VERSION_UNSUPPORTED",
+        "PIT_METADATA_REQUIRED",
+        "INVALID_TIME_AXIS",
+        "COMPUTE_BUDGET_EXCEEDED",
+        "COMPUTE_BUSY",
+        "COMPUTE_DEADLINE_EXCEEDED"
+      ]
+    }
+  }
+}

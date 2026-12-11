@@ -1,0 +1,42 @@
+{
+  "task": "DEV-RESTORE-UP-DEADLINE-PROFILES-20261210",
+  "class": "WP1.3/WP1.5 compensation: restore compose-up deadline",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "incident": {
+    "root_run": "48490847004",
+    "job": "148989080037",
+    "problem": "restore-compose-up for 51 services logged deadline_seconds 300 and timed out after 300.058 s; search-index-scheduler stayed created. The deadline was computed from a docker compose config rendered without a profile while the driver sets COMPOSE_PROFILES to the empty string; every service in docker-compose.yml is profiled, so the config had no services and the deadline fell to the 300 s floor."
+  },
+  "reproduction": {
+    "host": "development host, Docker Compose v5.5.0, repository docker-compose.yml at cc619e50c",
+    "without_profile": "0 services",
+    "with_profile_star": "73 services (none of the 51 missing; deadline 745 s per the coordinator)"
+  },
+  "solution": {
+    "compose_up": "The config read that feeds restore_up_deadline adds --profile '*' after '-p pantheon', as compose_image_refs already does. The compose up command keeps its arguments, so the services it starts are unchanged.",
+    "restore_up_deadline": "A service asked for but absent from the rendered config raises StackError (an ArtifactError) naming the services, instead of counting a zero budget. A model with no services key is treated as empty so the services are named. The 300 s floor and 900 s cap are unchanged.",
+    "fakes": "FakeDocker and StackDocker render no services for a config call without --profile, so the old call shape fails in every restore test."
+  },
+  "verification": {
+    "commands": [
+      "python -m pytest -q scripts/test_dev_release_artifacts.py scripts/test_dev_release_artifact_driver.py",
+      "python -m pytest -q scripts/test_dev_release_artifacts.py -k 'empty_profiles or rendered_config or without_profiles'"
+    ],
+    "result": "scripts/test_dev_release_artifacts.py + scripts/test_dev_release_artifact_driver.py at head after merging dev: 553 passed, 2 skipped (both skips unrelated: a pgvector image variable and the FE digest helper); the real-compose test ran, not skipped.",
+    "fails_before_change": "The three new tests fail on scripts/dev_release_artifacts.py at HEAD (3 failed); with the change they pass.",
+    "real_compose_test": "test_restore_up_deadline_reads_the_repository_compose_with_empty_profiles renders the repository docker-compose.yml with real docker compose and COMPOSE_PROFILES empty for the 51 services of Root 48490847004 and asserts a deadline above 300 s and at most 900 s. It skips only where docker compose is absent.",
+    "branch_ci_job": "Smoke acceptance, job 149362099221 of Branch CI run 48604108535 on PR #8747 (step 'Run delivery diagnostics and exit-status regressions' concluded success: 1383 passed, 2 skipped, which includes scripts/test_dev_release_artifacts.py). Docker Compose is present on that runner, so the real-compose test ran there.",
+    "prior_ci_red": "Test sweep (shard 0) failed once on services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[inbox_short_deadline_only] (KeyError 'summary': a real-time wait under runner load produced the degraded cockpit payload); 'Service suites' only aggregates that shard. The file is untouched by this task (no product file changed); it passes 11 of 11 locally on the merged head. Resubmitted on a new head that contains current dev."
+  },
+  "delivery": {
+    "merged": "when the pull request merges",
+    "deployed": "when a dev release payload contains it",
+    "accepted": "when the next natural restore logs a deadline above 300 s for the running group and its readback finds every recorded running service running; no failed release is induced to prove it"
+  },
+  "unchanged": [
+    "docker-compose.yml",
+    ".github/workflows/*",
+    "product service files"
+  ]
+}

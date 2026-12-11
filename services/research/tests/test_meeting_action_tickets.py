@@ -914,3 +914,177 @@ def test_operator_inbox_alias_requires_a_real_human_operator_for_input(world, ac
     denied = command(world, waiting, "provide_input", actor=actor, roles=roles, evidence_note=inline_report())
     assert denied.status_code == 403, denied.text
     assert world[2]._tickets_store.get(waiting["ticket_id"]) == before and note_count(world) == 0
+
+
+def test_meeting_note_retains_exact_equal_id_snapshot_references(world):
+    ticket=create(world)
+    refs=[{'kind':'meeting_case_item','artifact_id':'facts:member_book:equal-id',
+        'meeting_id':mid,'case_file_id':'case-'+digest[:8],'checksum':digest}
+        for mid,digest in [('mtg-origin','a'*64),('mtg-review','b'*64)]]
+    payload={'meeting_ticket_id':ticket['ticket_id'],'idempotency_key':'exact-snapshots',
+             'title':'Comparison','body':'Compare the two owner snapshots.','source_refs':refs}
+    response=world[1].post('/api/research/notes',json=payload,headers=headers('persona-1',('persona',)))
+    saved=advance(response)
+    readback=advance(world[1].get('/api/research/notes/'+saved['note_id'],headers=headers('consultation-svc',('service',))))
+    assert readback['source_refs']==refs and readback['_meeting_digest']==saved['_meeting_digest']
+    assert advance(world[1].post('/api/research/notes',json=payload,headers=headers('persona-1',('persona',))))==saved
+    swapped=copy.deepcopy(payload)
+    swapped['source_refs'][1]['checksum']=refs[0]['checksum']
+    assert world[1].post('/api/research/notes',json=swapped,headers=headers('persona-1',('persona',))).status_code==409
+
+
+def duplicate_pair(world):
+    original = create(world)
+    submitted = advance(command(world, original, "submit", evidence_refs=[note(world, original)]))
+    original = advance(command(world, submitted, "return", actor="consultation-svc", roles=("service",),
+                               reason="Correct the original analysis", review_source="mtg-week-48"))
+    payload = assignment(original["ticket_id"])
+    payload["meeting_action"]["meeting_id"] = "mtg-week-48"
+    duplicate = create(world, payload)
+    return original, duplicate
+
+
+def retire(world, original, duplicate, **fields):
+    return command(world, duplicate, "retire_duplicate", actor="operator", roles=("operator",),
+                   original_ticket_id=original["ticket_id"], expected_original_revision=original["revision"],
+                   reason="Historical chair reissued the returned original", **fields)
+
+
+def test_duplicate_retirement_is_atomic_auditable_idempotent_and_not_completion(world):
+    original, duplicate = duplicate_pair(world)
+    unrelated = create(world, assignment("independent"))
+    store = world[2]._tickets_store
+    before = {t["ticket_id"]: store.get(t["ticket_id"]) for t in (original, duplicate, unrelated)}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        responses = list(pool.map(lambda _: retire(world, original, duplicate), range(4)))
+    assert {r.status_code for r in responses} == {200}
+    retired = responses[0].json()
+    # Lost-reply recovery of historical assignment reads must still accept
+    # the real owner receipt, without changing frozen minutes or dispatching.
+    from services.consultation import meeting_outputs as mo
+    receipt = mo._ticket_receipt(retired, "tenant-a", ticket_id=duplicate["ticket_id"],
+                                 origin=duplicate["meeting_action"])
+    assert mo.action_snapshot(receipt)["state"] == "superseded"
+    assert all(r.json() == retired for r in responses)
+    assert retired["action_state"] == "superseded" and retired["status"] == "closed"
+    assert retired["revision"] == 1 and retired["required_actor"] is None
+    assert not retired["review_decision"] and not retired["submitted_at"] and not retired["reviewed_at"]
+    disposition = retired["duplicate_disposition"]
+    assert disposition["original_ticket_id"] == original["ticket_id"]
+    assert disposition["original_revision"] == 2
+    assert retired["lifecycle_history"][:-1] == duplicate["lifecycle_history"]
+    assert retired["lifecycle_history"][-1]["duplicate_disposition"] == disposition
+    assert store.get(original["ticket_id"]) == before[original["ticket_id"]]
+    assert store.get(unrelated["ticket_id"]) == before[unrelated["ticket_id"]]
+    assert store.get(duplicate["ticket_id"])["meeting_action"] == before[duplicate["ticket_id"]]["meeting_action"]
+    runnable = advance(world[1].get(URL, headers=headers("persona-1", ("persona",)), params={
+        "meeting_linked": "true", "action_state": "open,in_progress,returned", "owner": "persona-1"}))["data"]
+    assert original["ticket_id"] in {t["ticket_id"] for t in runnable}
+    assert duplicate["ticket_id"] not in {t["ticket_id"] for t in runnable}
+    detail = advance(world[1].get(f"{URL}/{duplicate['ticket_id']}", headers=headers("operator", ("operator",))))
+    assert detail == retired
+    assert command(world, retired, "start").status_code == 409
+    assert world[1].post("/api/research/notes", headers=headers("persona-1", ("persona",)), json={
+        "meeting_ticket_id": duplicate["ticket_id"], "idempotency_key": "late-work",
+        "title": "Late", "body": "Must not attach work to a terminal duplicate"}).status_code == 409
+    assert retire(world, original, duplicate, key="different-command").status_code == 409
+    assert retire(world, original, duplicate).json() == retired
+
+
+@pytest.mark.parametrize("actor,roles", [("persona-1", ("persona",)), ("consultation-svc", ("service", "operator")),
+                                         ("operator", ("viewer",)), ("other", ("viewer",))])
+def test_duplicate_retirement_requires_human_operator_even_for_replay(world, actor, roles):
+    original, duplicate = duplicate_pair(world)
+    patch = {"action": "retire_duplicate", "expected_revision": 0, "idempotency_key": "retire_duplicate-0",
+             "original_ticket_id": original["ticket_id"], "expected_original_revision": 2,
+             "reason": "Historical chair reissued the returned original"}
+    for _ in range(2):
+        response = world[1].patch(f"{URL}/{duplicate['ticket_id']}", headers=headers(actor, roles), json={"patch": patch})
+        assert response.status_code == 403
+        advance(retire(world, original, duplicate))
+    assert world[1].patch(f"{URL}/{duplicate['ticket_id']}", headers=headers("operator", ("operator",), "other-tenant"),
+                          json={"patch": patch}).status_code == 404
+
+
+@pytest.mark.parametrize("field,value", [
+    ("owner", "persona-2"), ("tenant_id", "other-tenant"),
+    ("meeting_type", "MT-2"), ("subject_ref", "independent-pool"),
+    ("source_action_id", "legitimate-independent-followup"), ("meeting_id", "mtg-week-47"),
+    ("assignee_kind", "human"), ("revision", 1), ("expected_original_revision", 1),
+    ("expected_revision", 1), ("expected_original_revision", True), ("submitted_at", "2026-12-03T00:00:00Z"),
+    ("closed_at", "2026-12-03T00:00:00Z"), ("archived_at", "2026-12-03T00:00:00Z"),
+    ("required_actor", "another-actor"),
+])
+def test_duplicate_retirement_fails_closed_on_identity_work_or_revision_mismatch(world, field, value):
+    original, duplicate = duplicate_pair(world)
+    store = world[2]._tickets_store
+    record = store.get(duplicate["ticket_id"])
+    fields = {}
+    if field.startswith("expected_"):
+        fields[field] = value
+    elif field in record["meeting_action"]:
+        record["meeting_action"][field] = value
+    else:
+        record[field] = value
+    store.put(duplicate["ticket_id"], record)
+    before = copy.deepcopy(store.list_all())
+    patch = {"action": "retire_duplicate", "expected_revision": 0, "idempotency_key": "retire",
+             "original_ticket_id": original["ticket_id"], "expected_original_revision": 2, "reason": "Duplicate", **fields}
+    response = world[1].patch(f"{URL}/{duplicate['ticket_id']}", headers=headers("operator", ("operator",)), json={"patch": patch})
+    assert response.status_code in (404, 409), response.text
+    assert store.list_all() == before
+
+
+@pytest.mark.parametrize("work", ["start", "submit", "note", "original_advanced", "review_unbound"])
+def test_duplicate_retirement_preserves_existing_work_and_current_original(world, work):
+    original, duplicate = duplicate_pair(world)
+    if work == "start":
+        duplicate = advance(command(world, duplicate, "start"))
+    elif work == "submit":
+        duplicate = advance(command(world, duplicate, "submit", evidence_refs=[note(world, duplicate)]))
+    elif work == "note":
+        note(world, duplicate)
+    elif work == "original_advanced":
+        advance(command(world, original, "start"))
+    else:
+        record = world[2]._tickets_store.get(original["ticket_id"])
+        record["review_decision"]["review_source"] = "unrelated-meeting"
+        world[2]._tickets_store.put(original["ticket_id"], record)
+    before = copy.deepcopy(world[2]._tickets_store.list_all())
+    assert retire(world, original, duplicate).status_code == 409
+    assert world[2]._tickets_store.list_all() == before
+
+
+def test_duplicate_saved_work_and_retirement_serialize(world):
+    original, duplicate = duplicate_pair(world)
+    def save():
+        return world[1].post("/api/research/notes", headers=headers("persona-1", ("persona",)), json={
+            "meeting_ticket_id": duplicate["ticket_id"], "idempotency_key": "racing-work",
+            "title": "Actual work", "body": "Must prevent retirement if acknowledged first"})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        write, disposition = pool.submit(save), pool.submit(retire, world, original, duplicate)
+        codes = (write.result().status_code, disposition.result().status_code)
+    assert codes in {(200, 409), (409, 200)}
+    assert world[2]._tickets_store.get(original["ticket_id"])["revision"] == original["revision"]
+
+
+def test_duplicate_budget_and_fields_changed(world, monkeypatch):
+    original, duplicate = duplicate_pair(world)
+    store = world[2]._tickets_store
+    before = store.get(duplicate["ticket_id"])
+    # Owner timestamps have second precision; force a later command time
+    # instead of depending on wall-clock rollover inside this fast fixture.
+    monkeypatch.setattr("services.research.write_owner._utc_now_rfc3339", lambda: "2026-12-04T00:00:00Z")
+    advance(retire(world, original, duplicate))
+    after = store.get(duplicate["ticket_id"])
+    changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    assert changed == sorted(["action_state", "status", "revision", "updated_at", "closed_at", "required_actor",
+                              "duplicate_disposition", "lifecycle_history"])
+    growth = len(json.dumps(after).encode()) - len(json.dumps(before).encode())
+    assert growth < 8192 and len(after["lifecycle_history"]) == 2
+    with store._connect() as conn:
+        pg_bytes = conn.execute(f"SELECT octet_length(payload::text) FROM {store.table} WHERE record_id = %s",
+                                (duplicate["ticket_id"],)).fetchone()[0]
+    print("DUPLICATE_BUDGET " + json.dumps({"changed_fields": changed, "growth_encoded_bytes": growth,
+        "event_encoded_bytes": len(json.dumps(after["lifecycle_history"][-1]).encode()),
+        "row_postgres_text_bytes": pg_bytes, "history_entries": len(after["lifecycle_history"])}))

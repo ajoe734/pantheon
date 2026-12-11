@@ -1,0 +1,30 @@
+{
+  "task_id": "SOURCE-TW-CORPORATE-ACTION-PREFERRED-SHARE-DETAIL-20261203",
+  "status": "source_only_pending_review",
+  "claims": "no deployed or accepted claim; worker did not touch collector host or hosted",
+  "captures": "services/source_ingestion/tests/fixtures/tw_corporate_action/provenance.json (twse-1312A-20260611, twse-8112A-20260706, twse-1312-20260611, twse-3717-20260528 detail)",
+  "results": {
+    "1312A": {
+      "action_type": "rights_issue",
+      "ratio_as_published": "0 股",
+      "quantity_factor": 1.0,
+      "cash_dividend": 0
+    },
+    "8112A": {
+      "action_type": "rights_issue",
+      "ratio_as_published": "0 股",
+      "quantity_factor": 1.0,
+      "cash_dividend": 2.025
+    },
+    "1312_3717": "unchanged common layout"
+  },
+  "tests": "deploy/collector/tests/test_tw_corporate_action_reports.py: 66 passed (preferred, common, unknown layout, window 7 replay)",
+  "runtime_budget": {
+    "new_request_kinds": 0,
+    "detail_requests_per_window": "unchanged",
+    "per_run_caps": "1024 requests / 64 MiB unchanged",
+    "raw_cache_cleanup": "128 MiB unchanged",
+    "daily_seven_day_run": "1 run/day, 11-31 requests, 7141-110904 B, 1 bundle/day, 0 new writers"
+  },
+  "follow_up": "cb4f6795 resumes history from window 7 after merge"
+}

@@ -1,0 +1,101 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://pantheon/agora/widget_registry/v2",
+  "title": "WidgetRegistryV2",
+  "type": "object",
+  "required": ["registry_version", "schema_version", "created_at", "supersedes", "entries"],
+  "properties": {
+    "registry_version": {"const": "widget_registry.v2"},
+    "schema_version": {"const": "2.0.0"},
+    "created_at": {"type": "string"},
+    "supersedes": {"const": "widget_registry.v1"},
+    "entries": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/entry"}}
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "entry": {
+      "type": "object",
+      "required": ["widget_type", "display_name", "description", "category", "renderer", "allowed_chart_kinds", "allowed_data_sources", "required_fields", "optional_fields", "allowed_transforms", "allowed_interactions", "sensitivity", "phase", "status", "allowed_renderer_adapters", "allowed_composition", "allowed_selections", "release"],
+      "properties": {
+        "widget_type": {"type": "string", "minLength": 1},
+        "display_name": {"type": "string"},
+        "description": {"type": "string"},
+        "category": {"type": "string"},
+        "renderer": {"enum": ["builtin", "chart_spec", "plugin"]},
+        "allowed_chart_kinds": {"type": "array", "items": {"type": "string"}},
+        "allowed_data_sources": {"type": "array", "items": {"type": "string"}},
+        "required_fields": {"type": "array", "items": {"type": "string"}},
+        "optional_fields": {"type": "array", "items": {"type": "string"}},
+        "allowed_transforms": {"type": "array", "items": {"type": "string"}},
+        "allowed_interactions": {"type": "array", "items": {"type": "string"}},
+        "sensitivity": {"enum": ["public_market", "user_private", "broker_sensitive", "restricted"]},
+        "phase": {"enum": ["any", "candidate_review", "monitoring", "position_monitoring", "post_trade_review"]},
+        "status": {"enum": ["active", "deprecated", "revoked"]},
+        "allowed_renderer_adapters": {"type": "array", "uniqueItems": true, "items": {"enum": ["echarts", "recharts", "builtin", "vega_lite"]}},
+        "allowed_composition": {
+          "type": "object",
+          "required": ["layer", "facet", "concat"],
+          "properties": {
+            "layer": {"type": "boolean"},
+            "facet": {"type": "boolean"},
+            "concat": {"type": "boolean"}
+          },
+          "additionalProperties": false
+        },
+        "allowed_selections": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["type", "fields", "resolve"],
+            "properties": {
+              "type": {"enum": ["point", "interval"]},
+              "fields": {"type": "array", "items": {"type": "string"}},
+              "resolve": {"type": "array", "items": {"enum": ["global", "union", "intersect"]}}
+            },
+            "additionalProperties": false
+          }
+        },
+        "plugin": {
+          "type": "object",
+          "required": ["plugin_id", "plugin_version", "artifact_digest", "host_api_version", "module_key", "config_schema", "accepts_chart_spec", "capabilities"],
+          "properties": {
+            "plugin_id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"},
+            "plugin_version": {"type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z.-]+)?$"},
+            "artifact_digest": {"$ref": "#/definitions/sha256"},
+            "host_api_version": {"type": "string", "minLength": 1},
+            "module_key": {"type": "string", "pattern": "^[a-z][a-z0-9_./-]{0,127}$"},
+            "config_schema": {"type": "object"},
+            "accepts_chart_spec": {"type": "boolean"},
+            "capabilities": {
+              "type": "object",
+              "required": ["data", "interactions"],
+              "properties": {
+                "data": {"type": "array", "items": {"type": "string"}},
+                "interactions": {"type": "array", "items": {"type": "string"}}
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "release": {
+          "type": "object",
+          "required": ["state"],
+          "properties": {
+            "state": {"enum": ["active", "deprecated", "revoked"]},
+            "deprecated_at": {"type": "string"},
+            "revoked_at": {"type": "string"},
+            "replacement": {"type": "string"}
+          },
+          "additionalProperties": false
+        }
+      },
+      "allOf": [
+        {"if": {"properties": {"renderer": {"const": "plugin"}}, "required": ["renderer"]}, "then": {"required": ["plugin"]}, "else": {"not": {"required": ["plugin"]}}},
+        {"if": {"properties": {"renderer": {"const": "plugin"}, "plugin": {"properties": {"accepts_chart_spec": {"const": false}}, "required": ["accepts_chart_spec"]}}, "required": ["renderer", "plugin"]}, "then": {"properties": {"allowed_chart_kinds": {"maxItems": 0}}}}
+      ],
+      "additionalProperties": false
+    }
+  }
+}

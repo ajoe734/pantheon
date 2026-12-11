@@ -20,8 +20,9 @@ import test_supervisor as fixtures
 from rewrite import dispatch_admission as admission
 from rewrite import provider_health as health
 
-# Lanes that share one account in the source config, and the next owner
-# fallback for them that is on a different account.
+# No two lanes share an account in the source config since 2026-12-10, so the
+# shared-account tests put this pair on one account in memory. FALLBACK_* is the
+# next owner fallback for them that is on a different account.
 SHARED_PAIR = ("antigravity", "antigravity2")
 FALLBACK_LANE, FALLBACK_OWNER = "claude", "Claude"
 
@@ -34,6 +35,9 @@ class SharedQuotaConfigTests(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
         self.config = json.loads(Path(__file__).with_name("config.json").read_text())
+        self.source_config = copy.deepcopy(self.config)
+        providers = self.config["providers"]
+        providers[SHARED_PAIR[1]]["account"] = providers[SHARED_PAIR[0]]["account"]
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
         self.clock = mock.patch.object(health, "_utc_now", side_effect=lambda: self.now)
         self.clock.start()
@@ -149,16 +153,18 @@ class SharedQuotaConfigTests(unittest.TestCase):
                         for lane in self.lanes:
                             self.assertEqual(self.decision(state, lane).eligible, source == "live")
 
-    def test_claude_lanes_have_separate_accounts(self):
-        claude, claude2 = (supervisor.delivery_lane_for_agent(self.config, name)
-                           for name in ("claude", "claude2"))
-        self.assertNotEqual(claude.endpoints[0].account_id, claude2.endpoints[0].account_id)
-        for exhausted, peer in ((claude, claude2), (claude2, claude)):
-            state = self.healthy(("claude", "claude2"))
-            self.fail_quota(state, exhausted)
-            self.assertEqual(self.decision(state, exhausted).reason,
-                             admission.DispatchBlockReason.ACCOUNT_RETRY_AFTER)
-            self.assertTrue(self.decision(state, peer).eligible)
+    def test_source_sibling_lanes_have_separate_accounts(self):
+        self.config = self.source_config
+        for pair in (("claude", "claude2"), ("antigravity", "antigravity2")):
+            left, right = (supervisor.delivery_lane_for_agent(self.config, name) for name in pair)
+            self.assertNotEqual(left.endpoints[0].account_id, right.endpoints[0].account_id)
+            for exhausted, peer in ((left, right), (right, left)):
+                with self.subTest(exhausted=exhausted.lane_id):
+                    state = self.healthy(pair)
+                    self.fail_quota(state, exhausted)
+                    self.assertEqual(self.decision(state, exhausted).reason,
+                                     admission.DispatchBlockReason.ACCOUNT_RETRY_AFTER)
+                    self.assertTrue(self.decision(state, peer).eligible)
 
     def test_auth_failure_remains_endpoint_local(self):
         for failed_lane, peer in (self.lanes, self.lanes[::-1]):

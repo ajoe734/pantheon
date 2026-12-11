@@ -51,8 +51,62 @@ compose() {
     docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" "$@" </dev/null
 }
 
+# Every configuration CLI process runs in ONE one-off container of the same
+# compose service (same image, environment and openclaw-data volume) so none of
+# them shares the serving gateway's memory cgroup (a 12/5 deploy lost the
+# gateway and the CLI to one CONSTRAINT_MEMCG kill). The entrypoint is replaced
+# by sleep so the one-off never starts a second gateway; --rm removes it, and the
+# EXIT trap removes it on failure. Only live-state reads (readyz, cgroup
+# counters) still use compose exec into the serving gateway.
+CFG_CTR="pantheon-openclaw-configure-$$"
+cfg_cleanup() { docker rm -f "$CFG_CTR" >/dev/null 2>&1 || true; }
+trap cfg_cleanup EXIT
+gateway_cgroup_line() {
+  local peak events
+  peak="$(compose exec -T openclaw-gateway cat /sys/fs/cgroup/memory.peak 2>/dev/null || true)"
+  events="$(compose exec -T openclaw-gateway cat /sys/fs/cgroup/memory.events 2>/dev/null | awk '$1=="oom_kill"{print $2}' || true)"
+  printf 'openclaw-gateway cgroup %s: memory.peak=%s oom_kill=%s\n' "$1" "${peak:-unknown}" "${events:-unknown}"
+}
+gateway_cgroup_line "before configure"
+compose run -d --rm --no-deps -T --name "$CFG_CTR" --entrypoint sleep openclaw-gateway 3600 >/dev/null
+cfg_node() {
+  docker exec -u node "$CFG_CTR" node "$@" </dev/null
+}
 openclaw() {
-  compose exec -T -u node openclaw-gateway node dist/index.js "$@"
+  cfg_node dist/index.js "$@"
+}
+# One keyRef-only auth profile per present API route (public plugin SDK, see
+# the inline ROUTE_AUTH_JS below) so a billing failure puts that
+# route's profile into cooldown and the gateway skips it. Only the env NAME is
+# passed; the key value never enters argv, logs or the store.
+IFS= read -r -d '' route_auth_script <<'ROUTE_AUTH_JS' || true
+// Registers / removes ONE keyRef-only auth profile for an API route through the
+// public plugin SDK. Run inside the one-off configure container:
+//   node --input-type=module -e "<this file>" upsert <provider> <ENV_NAME>
+//   node --input-type=module -e "<this file>" remove <provider>
+// upsert prints the {profiles, order} config fragment for the caller to write.
+// The credential is {type: api_key, provider, keyRef: {source: env, provider:
+// default, id: ENV_NAME}}: the key value is never read, logged or persisted.
+const [action, provider, envName] = process.argv.slice(1);
+const sdkModule = (process.env.OPENCLAW_PROVIDER_AUTH_MODULE || "").trim() || "openclaw/plugin-sdk/provider-auth";
+const sdk = await import(sdkModule);
+const profileId = `${provider}:pantheon-env`;
+if (!provider || !["upsert", "remove"].includes(action)) throw new Error("usage: upsert|remove <provider> [env]");
+if (action === "remove") {
+  await sdk.removeProviderAuthProfilesWithLock({ provider });
+  process.stdout.write(JSON.stringify({ profileId, provider }));
+} else {
+  if (!/^[A-Z][A-Z0-9_]*$/.test(envName || "")) throw new Error("env name required");
+  await sdk.upsertAuthProfileWithLock({
+    profileId,
+    credential: { type: "api_key", provider, keyRef: { source: "env", provider: "default", id: envName } },
+  });
+  const cfg = sdk.applyAuthProfileConfig({}, { profileId, provider, mode: "api_key", preferProfileFirst: true });
+  process.stdout.write(JSON.stringify({ profileId, provider, auth: cfg.auth || {} }));
+}
+ROUTE_AUTH_JS
+route_auth_profile() {
+  cfg_node --input-type=module -e "$route_auth_script" "$@"
 }
 
 parse_chain() {
@@ -70,7 +124,7 @@ else
   chain_source=default
 fi
 
-# OpenAI API route (per-token billing): one provider per key, each reading its
+# API routes (Anthropic + OpenAI, per-token billing): one provider per key, each reading its
 # key through an env SecretRef (container variables OPENCLAW_API_ROUTE_KEY_1/_2,
 # never the ambient OpenAI/Codex key names). A key that is missing or empty drops its
 # provider and its refs from the shipped default chain, so the gateway still
@@ -80,20 +134,33 @@ present_routes='[]'
 while IFS= read -r route; do
   route_provider="$(jq -r '.provider' <<<"$route")"
   route_env="$(jq -r '.env' <<<"$route")"
-  if compose exec -T -u node openclaw-gateway node -e \
+  if cfg_node -e \
     'process.exit(process.env[process.argv[1]]?.trim() ? 0 : 1)' "$route_env"; then
     present_routes="$(jq -c --arg p "$route_provider" '. + [$p]' <<<"$present_routes")"
     route_models="$( (printf '%s\n' "$requested_chain" "$default_chain") | jq -s -c --arg p "$route_provider" \
       '[.[][] | select(startswith($p + "/")) | .[($p | length) + 1:]] | unique')"
+    # Per-route non-secret workspace id is read from the container (not the host).
+    route_ws_env="$(jq -r '.workspace_env // empty' <<<"$route")"
+    route_ws=""
+    if [[ -n "$route_ws_env" ]]; then
+      route_ws="$(cfg_node -e 'process.stdout.write((process.env[process.argv[1]] || "").trim())' "$route_ws_env" || true)"
+    fi
     route_value="$(PYTHONPATH="$REPO_ROOT" python3 -c '
 import json, sys
 from services.persona.runtime_profile import api_route_provider_value
-print(json.dumps(api_route_provider_value(sys.argv[1], json.loads(sys.argv[2])), separators=(",", ":")))
-' "$route_env" "$route_models")"
+print(json.dumps(api_route_provider_value(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], {sys.argv[4]: sys.argv[5]} if sys.argv[4] else {}), separators=(",", ":")))
+' "$route_env" "$route_models" "$route_provider" "$route_ws_env" "$route_ws")"
     openclaw config set --batch-json "$(jq -n -c --arg p "models.providers.$route_provider" --argjson v "$route_value" '[{"path":$p,"value":$v}]')" >/dev/null
+    profile_result="$(route_auth_profile upsert "$route_provider" "$route_env")"
+    openclaw config set --batch-json "$(jq -c --arg id "$route_provider:pantheon-env" --arg p "$route_provider" \
+      '[{"path":("auth.profiles[\"" + $id + "\"]"),"value":(.auth.profiles[$id] // {provider:$p,mode:"api_key"})},
+        {"path":("auth.order[\"" + $p + "\"]"),"value":(.auth.order[$p] // [$id])}]' <<<"$profile_result")" >/dev/null
   else
-    printf 'OpenAI API route %s: %s is empty; provider not registered.\n' "$route_provider" "$route_env" >&2
+    printf 'API route %s: %s is empty; provider not registered.\n' "$route_provider" "$route_env" >&2
     openclaw config unset "models.providers.$route_provider" >/dev/null 2>&1 || true
+    route_auth_profile remove "$route_provider" >/dev/null 2>&1 || true
+    openclaw config unset "auth.profiles[\"$route_provider:pantheon-env\"]" >/dev/null 2>&1 || true
+    openclaw config unset "auth.order[\"$route_provider\"]" >/dev/null 2>&1 || true
   fi
 done < <(jq -c '.[]' <<<"$api_routes")
 default_chain="$(jq -c --argjson p "$present_routes" --argjson r "$api_routes" \
@@ -169,7 +236,7 @@ openclaw config set --batch-json "$CLAUDE_TOOLSEARCH_BATCH" >/dev/null
 # valid if rolled back to an incumbent compose definition that does not export
 # ANTHROPIC_WORKSPACE_ID. When the env var is absent, preserve any existing
 # persisted literal header untouched.
-compose exec -T -u node openclaw-gateway node -e '
+cfg_node -e '
   const { execFileSync } = require("child_process");
   const ws = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
   if (!ws) process.exit(0);
@@ -192,7 +259,7 @@ compose exec -T -u node openclaw-gateway node -e '
     { env, stdio: ["ignore", "ignore", "inherit"] },
   );
 '
-if compose exec -T -u node openclaw-gateway node -e \
+if cfg_node -e \
   'process.exit(process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() ? 0 : 1)'; then
   # The argv contains only the literal reference, never the credential value.
   openclaw config set --batch-json "$CLAUDE_TOKEN_BATCH" >/dev/null
@@ -233,7 +300,7 @@ openclaw config validate
 # files are never touched, and a second run moves nothing.
 structured_agents_b64="$(base64 < "$REPO_ROOT/integrations/openclaw/service_agents/structured-extraction/AGENTS.md" | tr -d '\r\n')"
 memory_agents_b64="$(base64 < "$REPO_ROOT/integrations/openclaw/service_agents/memory-index/AGENTS.md" | tr -d '\r\n')"
-compose exec -T -u node openclaw-gateway node -e '
+cfg_node -e '
   // RETIRE_STOCK_FIRST_RUN
   const crypto = require("crypto");
   const fs = require("fs");
@@ -448,6 +515,7 @@ if [[ "$write_chain" == true ]]; then
 fi
 
 openclaw --version
+gateway_cgroup_line "after configure"
 printf 'Configured OpenClaw model chain (%s): %s\n' "$chain_source" "$effective_chain"
 printf 'Configured OpenClaw shared model pool and enabled the OpenResponses HTTP endpoint.\n'
 if [[ "$chain_refused" == true ]]; then

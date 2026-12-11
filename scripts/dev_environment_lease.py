@@ -52,6 +52,10 @@ TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
 HTTP_TIMEOUT_SECONDS = 5
 READ_ATTEMPTS = 3
 DEFAULT_MAX_HEARTBEAT_AGE_SECONDS = 120
+MAX_LEASE_TTL_SECONDS = 3600
+EXTENDED_EXPIRY_RESET_BUFFER_SECONDS = 120
+PRIMARY_QUOTA_WAIT_SAFETY_MARGIN_SECONDS = 30.0
+PRIMARY_QUOTA_WAIT_DEFERRED_EXIT_CODE = 76
 HEARTBEAT_RETRY_SLEEP_SECONDS = 5.0
 MIN_RENEWAL_BUDGET_SECONDS = 1.0
 RATE_LIMITED_REASON = "rate_limited"
@@ -114,6 +118,27 @@ class RateLimitedRollbackPending(LeaseError):
     reason = RATE_LIMITED_ROLLBACK_PENDING_REASON
 
 
+class PrimaryQuotaWaitDeferred(LeaseError):
+    """Raised when periodic wrapper verify defers a bounded primary quota wait."""
+
+    reason = RATE_LIMITED_REASON
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        wait_seconds: float,
+        remaining_safe_seconds: float,
+        reset_at: datetime,
+        verified_expires_at: datetime,
+    ) -> None:
+        super().__init__(message)
+        self.wait_seconds = wait_seconds
+        self.remaining_safe_seconds = remaining_safe_seconds
+        self.reset_at = reset_at
+        self.verified_expires_at = verified_expires_at
+
+
 class GitHubApiError(LeaseError):
     def __init__(self, status: int, message: str, body: str = "") -> None:
         super().__init__(f"GitHub API {status}: {message}")
@@ -168,19 +193,10 @@ def is_rate_limit_error(exc: Exception) -> bool:
     return isinstance(exc, GitHubRateLimitError)
 
 
-def classify_github_http_error(
-    status: int,
-    message: str,
-    body: str = "",
-    headers: Mapping[str, str] | None = None,
-) -> GitHubApiError:
+def parse_rate_limit_headers(
+    headers: Mapping[str, str] | None,
+) -> tuple[int | None, int | None, datetime | None]:
     hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
-    server_now: datetime | None = None
-    if "date" in hdrs:
-        try:
-            server_now = github_server_now(hdrs)
-        except LeaseError:
-            server_now = None
     remaining: int | None = None
     raw_remaining = hdrs.get("x-ratelimit-remaining", "").strip()
     if raw_remaining:
@@ -198,6 +214,23 @@ def classify_github_http_error(
         except (ValueError, OverflowError, OSError):
             reset_epoch = None
             reset_at = None
+    return remaining, reset_epoch, reset_at
+
+
+def classify_github_http_error(
+    status: int,
+    message: str,
+    body: str = "",
+    headers: Mapping[str, str] | None = None,
+) -> GitHubApiError:
+    hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    server_now: datetime | None = None
+    if "date" in hdrs:
+        try:
+            server_now = github_server_now(hdrs)
+        except LeaseError:
+            server_now = None
+    remaining, reset_epoch, reset_at = parse_rate_limit_headers(hdrs)
     retry_after_seconds: float | None = None
     raw_retry_after = hdrs.get("retry-after", "").strip()
     if raw_retry_after:
@@ -267,6 +300,8 @@ class RemoteContent:
     server_now: datetime
     request_started_monotonic: float | None = None
     completed_monotonic: float | None = None
+    rate_limit_remaining: int | None = None
+    rate_limit_reset_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -277,6 +312,16 @@ class VerifiedRenewalBudget:
     content_sha: str
     heartbeat_at: datetime
     expires_at: datetime
+
+
+@dataclass(frozen=True)
+class VerifiedPrimaryQuotaWaitBudget:
+    verified_expires_at: datetime
+    reset_at: datetime
+    wait_seconds: float
+    safe_deadline_monotonic: float
+    expires_deadline_monotonic: float
+    server_now: datetime
 
 
 def utc_iso(value: datetime) -> str:
@@ -567,6 +612,18 @@ class GitHubClient:
         self._deadline_monotonic: float | None = None
         self._sleep_offset: float = 0.0
         self._logical_monotonic: float | None = None
+        self.last_rate_limit_remaining: int | None = None
+        self.last_rate_limit_reset_at: datetime | None = None
+
+    def _record_rate_limit_headers(
+        self, headers: Mapping[str, str] | None
+    ) -> tuple[int | None, datetime | None]:
+        remaining, _, reset_at = parse_rate_limit_headers(headers)
+        if remaining is not None:
+            self.last_rate_limit_remaining = remaining
+        if reset_at is not None:
+            self.last_rate_limit_reset_at = reset_at
+        return remaining, reset_at
 
     def now_monotonic(self) -> float:
         current = time.monotonic() + self._sleep_offset
@@ -811,6 +868,7 @@ class GitHubClient:
             "GET", self._content_route(repository, path, branch), allowed=(200, 404)
         )
         now = github_server_now(response.headers)
+        remaining, reset_at = self._record_rate_limit_headers(response.headers)
         if response.status == 404:
             return None
         payload = response.payload
@@ -830,6 +888,8 @@ class GitHubClient:
             server_now=now,
             request_started_monotonic=response.request_started_monotonic,
             completed_monotonic=response.completed_monotonic,
+            rate_limit_remaining=remaining,
+            rate_limit_reset_at=reset_at,
         )
 
     def put_content(
@@ -862,6 +922,7 @@ class GitHubClient:
             if exc.status in (409, 422):
                 raise LeaseConflict(str(exc)) from exc
             raise
+        self._record_rate_limit_headers(response.headers)
         try:
             content_sha = str(response.payload["content"]["sha"])
         except (KeyError, TypeError) as exc:
@@ -907,11 +968,132 @@ class LeaseManager:
         self.path = path
         self.resource = resource
         self.max_heartbeat_age_seconds = DEFAULT_MAX_HEARTBEAT_AGE_SECONDS
+        self.min_remaining_quota: int | None = None
         self.rate_limit_jitter_seconds: float = DEFAULT_RATE_LIMIT_JITTER_SECONDS
         self._sleep_offset: float = 0.0
         self._logical_monotonic: float | None = None
         self._active_deadline_monotonic: float | None = None
+        self._primary_quota_expires_deadline_monotonic: float | None = None
         self._recovery_anchor: VerifiedRenewalBudget | None = None
+
+    def _effective_min_remaining_quota(self, override: int | None = None) -> int:
+        if override is not None:
+            return int(override)
+        if self.min_remaining_quota is not None:
+            return int(self.min_remaining_quota)
+        return _resolve_min_remaining_quota(None)
+
+    def _renewal_expires_at(
+        self,
+        *,
+        now: datetime,
+        ttl_seconds: int,
+        remote: RemoteContent,
+        min_remaining_quota: int | None = None,
+    ) -> datetime:
+        base_expires_at = now + timedelta(seconds=ttl_seconds)
+        floor = self._effective_min_remaining_quota(min_remaining_quota)
+        if floor <= 0:
+            return base_expires_at
+        remaining = remote.rate_limit_remaining
+        reset_at = remote.rate_limit_reset_at
+        if remaining is None or reset_at is None:
+            client_remaining = getattr(self.client, "last_rate_limit_remaining", None)
+            client_reset_at = getattr(self.client, "last_rate_limit_reset_at", None)
+            if (
+                isinstance(client_remaining, int)
+                and isinstance(client_reset_at, datetime)
+                and client_reset_at > now
+            ):
+                remaining = client_remaining
+                reset_at = client_reset_at
+        if remaining is None or reset_at is None or remaining >= floor:
+            return base_expires_at
+        extended_target = reset_at + timedelta(
+            seconds=EXTENDED_EXPIRY_RESET_BUFFER_SECONDS
+        )
+        max_expires_at = now + timedelta(seconds=MAX_LEASE_TTL_SECONDS)
+        extended_expires_at = min(extended_target, max_expires_at)
+        return max(base_expires_at, extended_expires_at)
+
+    def _primary_quota_wait_plan(
+        self,
+        exc: GitHubRateLimitError,
+        *,
+        verified_expires_at: datetime | None,
+        read_started_monotonic: float,
+        prior_expires_deadline_monotonic: float | None = None,
+    ) -> VerifiedPrimaryQuotaWaitBudget | None:
+        if (
+            exc.status != 403
+            or exc.rate_limit_kind != "primary"
+            or exc.reset_at is None
+            or exc.server_now is None
+            or verified_expires_at is None
+        ):
+            return None
+        server_now = exc.server_now
+        safe_deadline_utc = verified_expires_at - timedelta(
+            seconds=PRIMARY_QUOTA_WAIT_SAFETY_MARGIN_SECONDS
+        )
+        remaining_to_safe_utc = (safe_deadline_utc - server_now).total_seconds()
+        remaining_to_expires_utc = (verified_expires_at - server_now).total_seconds()
+        if (
+            remaining_to_safe_utc <= 0
+            or remaining_to_expires_utc <= PRIMARY_QUOTA_WAIT_SAFETY_MARGIN_SECONDS
+        ):
+            return None
+        raw_wait = max(0.0, (exc.reset_at - server_now).total_seconds())
+        wait_seconds = max(1.0, raw_wait + self._bounded_jitter())
+        if server_now + timedelta(seconds=wait_seconds) >= safe_deadline_utc:
+            return None
+        expires_deadline_monotonic = read_started_monotonic + remaining_to_expires_utc
+        if prior_expires_deadline_monotonic is not None:
+            expires_deadline_monotonic = min(
+                expires_deadline_monotonic, prior_expires_deadline_monotonic
+            )
+        safe_deadline_monotonic = (
+            expires_deadline_monotonic - PRIMARY_QUOTA_WAIT_SAFETY_MARGIN_SECONDS
+        )
+        remaining_safe_monotonic = safe_deadline_monotonic - self._now_monotonic()
+        if remaining_safe_monotonic <= 0 or wait_seconds >= remaining_safe_monotonic:
+            return None
+        return VerifiedPrimaryQuotaWaitBudget(
+            verified_expires_at=verified_expires_at,
+            reset_at=exc.reset_at,
+            wait_seconds=wait_seconds,
+            safe_deadline_monotonic=safe_deadline_monotonic,
+            expires_deadline_monotonic=expires_deadline_monotonic,
+            server_now=server_now,
+        )
+
+    def _log_primary_quota_wait(
+        self,
+        *,
+        phase: str,
+        reset_at: datetime,
+        wait_seconds: float,
+        verified_expires_at: datetime,
+        owner: str = "",
+        error: Exception | None = None,
+    ) -> None:
+        event: dict[str, Any] = {
+            "schemaVersion": SCHEMA_VERSION,
+            "status": "rate_limit_waiting",
+            "phase": phase,
+            "resource": self.resource,
+            "reason": RATE_LIMITED_REASON,
+            "rateLimitKind": "primary",
+            "rateLimitResetAt": utc_iso(reset_at),
+            "waitSeconds": round(wait_seconds, 3),
+            "verifiedExpiresAt": utc_iso(verified_expires_at),
+            "safetyMarginSeconds": PRIMARY_QUOTA_WAIT_SAFETY_MARGIN_SECONDS,
+        }
+        if owner:
+            event["owner"] = owner
+        if error is not None:
+            event["error"] = str(error)
+        print(json.dumps(event, sort_keys=True), file=sys.stderr, flush=True)
 
     def _bounded_jitter(self) -> float:
         base = max(0.0, min(float(self.rate_limit_jitter_seconds), MAX_RATE_LIMIT_JITTER_SECONDS))
@@ -1437,6 +1619,29 @@ class LeaseManager:
         # its heartbeat starts. A running guard must fail promptly on loss.
         return 0.0
 
+    def _wait_for_local_heartbeat_renewal(
+        self,
+        *,
+        state_file: str,
+        required_after: datetime,
+        max_wait_seconds: float,
+    ) -> None:
+        if max_wait_seconds <= 0 or not state_file:
+            return
+        deadline = self._now_monotonic() + max_wait_seconds
+        while True:
+            try:
+                disk_state = read_json_file(state_file, "lease state file")
+                disk_hb = parse_utc_iso(disk_state.get("heartbeatAt"), "heartbeatAt")
+                if disk_hb >= required_after:
+                    return
+            except LeaseError:
+                pass
+            remaining = deadline - self._now_monotonic()
+            if remaining <= 0:
+                return
+            self._sleep(min(0.5, remaining))
+
     def verify(
         self,
         local_state: Mapping[str, Any],
@@ -1447,6 +1652,10 @@ class LeaseManager:
         rate_limit_wait_seconds: float | None = None,
         ttl_seconds: int = 300,
         state_file: str = "",
+        require_heartbeat_after: datetime | None = None,
+        wait_for_heartbeat_renewal_seconds: float = 0.0,
+        defer_primary_quota_wait_out: str = "",
+        min_remaining_quota: int | None = None,
     ) -> dict[str, Any]:
         if initial_visibility_wait_seconds < 0 or initial_visibility_wait_seconds > 30:
             raise LeaseError(
@@ -1458,6 +1667,10 @@ class LeaseManager:
             )
         if max_heartbeat_age_seconds <= 0:
             raise LeaseError("max-heartbeat-age-seconds must be positive")
+        if wait_for_heartbeat_renewal_seconds < 0 or wait_for_heartbeat_renewal_seconds > 30:
+            raise LeaseError(
+                "wait-for-heartbeat-renewal-seconds must be between 0 and 30"
+            )
         effective_rate_limit_wait = self._resolve_verify_rate_limit_wait_seconds(
             local_state, rate_limit_wait_seconds
         )
@@ -1470,20 +1683,102 @@ class LeaseManager:
         )
         current_local: dict[str, Any] = dict(local_state)
         waited_for_rate_limit = False
+        primary_quota_reset_at: datetime | None = require_heartbeat_after
+        primary_quota_expires_deadline_monotonic: float | None = None
+        waited_for_heartbeat_renewal = False
+        post_quota_conflict_retries = 0
 
         while True:
+            read_started_monotonic = self._now_monotonic()
             try:
-                state, remote = self._matching_remote(
-                    current_local,
-                    require_active=False,
-                    allow_exact_stale_predecessor=(
-                        initial_visibility_wait_seconds > 0
-                    ),
-                    allow_initial_missing=initial_visibility_wait_seconds > 0,
-                )
+                with self._client_deadline(primary_quota_expires_deadline_monotonic):
+                    state, remote = self._matching_remote(
+                        current_local,
+                        require_active=False,
+                        allow_exact_stale_predecessor=(
+                            initial_visibility_wait_seconds > 0
+                        ),
+                        allow_initial_missing=initial_visibility_wait_seconds > 0,
+                    )
                 heartbeat = parse_utc_iso(state["heartbeatAt"], "heartbeatAt")
+                expires_at = parse_utc_iso(state["expiresAt"], "expiresAt")
                 age = (remote.server_now - heartbeat).total_seconds()
-                expired = parse_utc_iso(state["expiresAt"], "expiresAt") <= remote.server_now
+                expired = expires_at <= remote.server_now
+                if primary_quota_reset_at is not None:
+                    if expired:
+                        raise LeaseLost(
+                            f"dev environment lease expired at {state['expiresAt']}"
+                        )
+                    if heartbeat < primary_quota_reset_at or age > max_heartbeat_age_seconds:
+                        remaining_until_expires = (
+                            expires_at - remote.server_now
+                        ).total_seconds()
+                        if (
+                            wait_for_heartbeat_renewal_seconds > 0
+                            and state_file
+                            and not waited_for_heartbeat_renewal
+                        ):
+                            waited_for_heartbeat_renewal = True
+                            grace = min(
+                                float(wait_for_heartbeat_renewal_seconds),
+                                max(0.0, remaining_until_expires - 5.0),
+                            )
+                            if grace > 0:
+                                self._wait_for_local_heartbeat_renewal(
+                                    state_file=state_file,
+                                    required_after=primary_quota_reset_at,
+                                    max_wait_seconds=grace,
+                                )
+                                continue
+                        renewed = dict(state)
+                        renewed["heartbeatAt"] = utc_iso(remote.server_now)
+                        renewed["expiresAt"] = utc_iso(
+                            self._renewal_expires_at(
+                                now=remote.server_now,
+                                ttl_seconds=ttl_seconds,
+                                remote=remote,
+                                min_remaining_quota=min_remaining_quota,
+                            )
+                        )
+                        try:
+                            with self._client_deadline(
+                                primary_quota_expires_deadline_monotonic
+                            ):
+                                new_sha, _ = self.client.put_content(
+                                    self.repository,
+                                    self.branch,
+                                    self.path,
+                                    renewed,
+                                    expected_sha=remote.content_sha,
+                                    message=(
+                                        f"lease: heartbeat {self.resource} "
+                                        f"for {state['owner']}"
+                                    ),
+                                )
+                        except LeaseConflict as exc:
+                            post_quota_conflict_retries += 1
+                            if post_quota_conflict_retries > 2:
+                                raise LeaseLost(
+                                    "dev environment lease post-quota CAS renewal "
+                                    "lost repeated conflicts"
+                                ) from exc
+                            continue
+                        state = renewed
+                        remote = RemoteContent(
+                            state=renewed,
+                            content_sha=new_sha,
+                            server_now=remote.server_now,
+                            request_started_monotonic=remote.request_started_monotonic,
+                            completed_monotonic=remote.completed_monotonic,
+                            rate_limit_remaining=remote.rate_limit_remaining,
+                            rate_limit_reset_at=remote.rate_limit_reset_at,
+                        )
+                        age = 0.0
+                        updated_local = public_state(state, content_sha=new_sha)
+                        current_local = updated_local
+                        if state_file:
+                            atomic_write_json(state_file, updated_local, 0o600)
+                    break
                 if expired or age > max_heartbeat_age_seconds:
                     if waited_for_rate_limit and effective_rate_limit_wait > 0:
                         current_local = self._reacquire_after_rate_limit_wait(
@@ -1503,7 +1798,73 @@ class LeaseManager:
                 break
             except GitHubRateLimitError as exc:
                 if effective_rate_limit_wait <= 0:
-                    raise
+                    try:
+                        verified_expires_at = parse_utc_iso(
+                            current_local.get("expiresAt"), "expiresAt"
+                        )
+                    except LeaseError:
+                        raise exc from None
+                    plan = self._primary_quota_wait_plan(
+                        exc,
+                        verified_expires_at=verified_expires_at,
+                        read_started_monotonic=read_started_monotonic,
+                        prior_expires_deadline_monotonic=primary_quota_expires_deadline_monotonic,
+                    )
+                    if plan is None:
+                        raise
+                    owner = str(current_local.get("owner") or "")
+                    self._log_primary_quota_wait(
+                        phase="verify",
+                        reset_at=plan.reset_at,
+                        wait_seconds=plan.wait_seconds,
+                        verified_expires_at=plan.verified_expires_at,
+                        owner=owner,
+                        error=exc,
+                    )
+                    if defer_primary_quota_wait_out:
+                        remaining_safe = max(
+                            0.0, plan.safe_deadline_monotonic - self._now_monotonic()
+                        )
+                        atomic_write_json(
+                            defer_primary_quota_wait_out,
+                            {
+                                "schemaVersion": SCHEMA_VERSION,
+                                "status": "rate_limit_waiting",
+                                "phase": "verify",
+                                "reason": RATE_LIMITED_REASON,
+                                "rateLimitKind": "primary",
+                                "rateLimitResetAt": utc_iso(plan.reset_at),
+                                "waitSeconds": round(plan.wait_seconds, 3),
+                                "remainingSafeSeconds": round(remaining_safe, 3),
+                                "verifiedExpiresAt": utc_iso(plan.verified_expires_at),
+                                "safetyMarginSeconds": PRIMARY_QUOTA_WAIT_SAFETY_MARGIN_SECONDS,
+                            },
+                            0o644,
+                        )
+                        raise PrimaryQuotaWaitDeferred(
+                            f"primary quota 403 wait deferred for {plan.wait_seconds:.1f}s "
+                            f"until {utc_iso(plan.reset_at)} within verified expiresAt "
+                            f"{utc_iso(plan.verified_expires_at)}",
+                            wait_seconds=plan.wait_seconds,
+                            remaining_safe_seconds=remaining_safe,
+                            reset_at=plan.reset_at,
+                            verified_expires_at=plan.verified_expires_at,
+                        ) from exc
+                    primary_quota_expires_deadline_monotonic = (
+                        plan.expires_deadline_monotonic
+                    )
+                    if (
+                        primary_quota_reset_at is None
+                        or plan.reset_at > primary_quota_reset_at
+                    ):
+                        primary_quota_reset_at = plan.reset_at
+                    waited_for_heartbeat_renewal = False
+                    self._sleep(plan.wait_seconds)
+                    visibility_deadline = max(
+                        visibility_deadline,
+                        self._now_monotonic() + initial_visibility_wait_seconds,
+                    )
+                    continue
                 owner = str(current_local.get("owner") or "unknown")
                 self._sleep_for_rate_limit_or_raise(
                     exc,
@@ -1615,8 +1976,10 @@ class LeaseManager:
         *,
         ttl_seconds: int,
         max_heartbeat_age_seconds: int | None = None,
+        min_remaining_quota: int | None = None,
+        allow_stale_heartbeat_after_quota_wait: bool = False,
     ) -> tuple[dict[str, Any], str, datetime]:
-        if ttl_seconds < 30 or ttl_seconds > 3600:
+        if ttl_seconds < 30 or ttl_seconds > MAX_LEASE_TTL_SECONDS:
             raise LeaseError("ttl-seconds must be between 30 and 3600")
         configured_freshness = (
             self.max_heartbeat_age_seconds
@@ -1640,6 +2003,21 @@ class LeaseManager:
             with self._client_deadline(self._active_deadline_monotonic):
                 state, remote = self._matching_remote(local_state, require_active=True)
         except GitHubRateLimitError as exc:
+            local_expires_at: datetime | None = None
+            try:
+                local_expires_at = parse_utc_iso(
+                    local_state.get("expiresAt"), "expiresAt"
+                )
+            except LeaseError:
+                local_expires_at = None
+            primary_plan = self._primary_quota_wait_plan(
+                exc,
+                verified_expires_at=local_expires_at,
+                read_started_monotonic=read_started_monotonic,
+                prior_expires_deadline_monotonic=self._primary_quota_expires_deadline_monotonic,
+            )
+            if primary_plan is not None:
+                setattr(exc, "_verified_primary_quota_wait", primary_plan)
             fallback_budget = self._fallback_budget_from_local_state(
                 local_state,
                 effective_freshness_seconds=effective_freshness_seconds,
@@ -1675,12 +2053,15 @@ class LeaseManager:
         freshness_deadline = heartbeat_at + timedelta(
             seconds=effective_freshness_seconds
         )
-        if freshness_deadline <= now:
-            raise LeaseLost(
-                f"dev environment lease heartbeat is stale: {age:.0f}s >= "
-                f"{effective_freshness_seconds}s"
-            )
-        validity_deadline_utc = min(expires_at, freshness_deadline)
+        if allow_stale_heartbeat_after_quota_wait:
+            validity_deadline_utc = expires_at
+        else:
+            if freshness_deadline <= now:
+                raise LeaseLost(
+                    f"dev environment lease heartbeat is stale: {age:.0f}s >= "
+                    f"{effective_freshness_seconds}s"
+                )
+            validity_deadline_utc = min(expires_at, freshness_deadline)
         remaining_validity_seconds = (validity_deadline_utc - now).total_seconds()
         if remaining_validity_seconds <= 0:
             raise LeaseLost(
@@ -1695,7 +2076,8 @@ class LeaseManager:
         )
         prior = self._recovery_anchor
         if (
-            prior is not None
+            not allow_stale_heartbeat_after_quota_wait
+            and prior is not None
             and remote.content_sha == prior.content_sha
             and validity_deadline_utc <= prior.validity_deadline_utc
         ):
@@ -1721,7 +2103,14 @@ class LeaseManager:
         self._active_deadline_monotonic = deadline_monotonic
         renewed = dict(state)
         renewed["heartbeatAt"] = utc_iso(now)
-        renewed["expiresAt"] = utc_iso(now + timedelta(seconds=ttl_seconds))
+        renewed["expiresAt"] = utc_iso(
+            self._renewal_expires_at(
+                now=now,
+                ttl_seconds=ttl_seconds,
+                remote=remote,
+                min_remaining_quota=min_remaining_quota,
+            )
+        )
         try:
             with self._client_deadline(deadline_monotonic):
                 content_sha, written_at = self.client.put_content(
@@ -1733,6 +2122,16 @@ class LeaseManager:
                     message=f"lease: heartbeat {self.resource} for {state['owner']}",
                 )
         except (GitHubApiError, GitHubTransportError) as exc:
+            if is_rate_limit_error(exc):
+                assert isinstance(exc, GitHubRateLimitError)
+                primary_plan = self._primary_quota_wait_plan(
+                    exc,
+                    verified_expires_at=expires_at,
+                    read_started_monotonic=anchor_monotonic,
+                    prior_expires_deadline_monotonic=self._primary_quota_expires_deadline_monotonic,
+                )
+                if primary_plan is not None:
+                    setattr(exc, "_verified_primary_quota_wait", primary_plan)
             if is_transient_error(exc) or is_rate_limit_error(exc):
                 if self._now_monotonic() >= deadline_monotonic:
                     if is_rate_limit_error(exc):
@@ -1748,6 +2147,7 @@ class LeaseManager:
             )
         self._recovery_anchor = None
         self._active_deadline_monotonic = None
+        self._primary_quota_expires_deadline_monotonic = None
         return renewed, content_sha, written_at
 
     def release(self, local_state: Mapping[str, Any]) -> dict[str, Any]:
@@ -1837,6 +2237,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum seconds to wait for a GitHub rate-limit reset during verification",
     )
     verify.add_argument("--ttl-seconds", type=int, default=300)
+    verify.add_argument("--require-heartbeat-after", default="")
+    verify.add_argument("--wait-for-heartbeat-renewal-seconds", type=float, default=0.0)
+    verify.add_argument("--defer-primary-quota-wait-out", default="")
 
     heartbeat = subparsers.add_parser(
         "heartbeat-loop", help="renew the lease until signalled; fail closed on ownership loss"
@@ -1947,6 +2350,7 @@ def heartbeat_loop(args: argparse.Namespace, manager: LeaseManager) -> int:
             0o644,
         )
     sleep_seconds = args.interval_seconds
+    recovering_from_quota_wait = False
     while not stop:
         slept = 0.0
         while not stop and slept < sleep_seconds:
@@ -1957,23 +2361,69 @@ def heartbeat_loop(args: argparse.Namespace, manager: LeaseManager) -> int:
             break
         try:
             local = read_json_file(args.state_file, "lease state file")
-            state, content_sha, _ = manager.heartbeat(
-                local, ttl_seconds=args.ttl_seconds
-            )
+            if recovering_from_quota_wait:
+                state, content_sha, _ = manager.heartbeat(
+                    local,
+                    ttl_seconds=args.ttl_seconds,
+                    allow_stale_heartbeat_after_quota_wait=True,
+                )
+            else:
+                state, content_sha, _ = manager.heartbeat(
+                    local, ttl_seconds=args.ttl_seconds
+                )
             atomic_write_json(
                 args.state_file, public_state(state, content_sha=content_sha), 0o600
             )
+            recovering_from_quota_wait = False
             sleep_seconds = args.interval_seconds
         except Exception as exc:
             # A transient PUT failure after a verified fresh authoritative
             # same-owner GET may recover while conservative validity remains
             # within min(remote expiresAt, remote heartbeatAt + freshness<=120s).
-            # On rate_limited, heartbeat never certifies unverified freshness;
-            # it may retry only when the rate-limit wait fits within the
-            # remaining verified freshness budget, and otherwise reports lost
-            # with reason="rate_limited" so compensation knows to wait for reset.
+            # On primary quota 403, heartbeat may wait for the reset only while
+            # server now and wakeup stay earlier than verified expiresAt minus
+            # PRIMARY_QUOTA_WAIT_SAFETY_MARGIN_SECONDS; after the reset it proves
+            # ownership again with a fresh authoritative GET and fresh CAS PUT.
+            # On secondary rate limits, heartbeat retries only within verified
+            # freshness; resets beyond verified expiresAt and plain 401/403
+            # fail closed immediately.
+            primary_quota_wait = getattr(exc, "_verified_primary_quota_wait", None)
             budget = getattr(exc, "_verified_renewal_budget", None)
-            if is_rate_limit_error(exc) and isinstance(budget, VerifiedRenewalBudget):
+            if (
+                is_rate_limit_error(exc)
+                and isinstance(primary_quota_wait, VerifiedPrimaryQuotaWaitBudget)
+            ):
+                assert isinstance(exc, GitHubRateLimitError)
+                remaining_safe = (
+                    primary_quota_wait.safe_deadline_monotonic
+                    - manager._now_monotonic()
+                )
+                if (
+                    primary_quota_wait.wait_seconds > 0
+                    and primary_quota_wait.wait_seconds < remaining_safe
+                ):
+                    manager._primary_quota_expires_deadline_monotonic = (
+                        primary_quota_wait.expires_deadline_monotonic
+                    )
+                    manager._active_deadline_monotonic = (
+                        primary_quota_wait.expires_deadline_monotonic
+                    )
+                    recovering_from_quota_wait = True
+                    sleep_seconds = primary_quota_wait.wait_seconds
+                    manager._log_primary_quota_wait(
+                        phase="heartbeat",
+                        reset_at=primary_quota_wait.reset_at,
+                        wait_seconds=primary_quota_wait.wait_seconds,
+                        verified_expires_at=primary_quota_wait.verified_expires_at,
+                        owner=str(local.get("owner") or "") if "local" in locals() else "",
+                        error=exc,
+                    )
+                    continue
+            elif (
+                is_rate_limit_error(exc)
+                and isinstance(budget, VerifiedRenewalBudget)
+                and getattr(exc, "rate_limit_kind", "") != "primary"
+            ):
                 assert isinstance(exc, GitHubRateLimitError)
                 remaining = budget.deadline_monotonic - manager._now_monotonic()
                 rate_limit_wait, reset_at_opt = manager._rate_limit_wait_seconds(exc)
@@ -2117,6 +2567,11 @@ def run(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "verify":
         local = read_json_file(args.state_file, "lease state file")
+        require_heartbeat_after = (
+            parse_utc_iso(args.require_heartbeat_after, "require-heartbeat-after")
+            if args.require_heartbeat_after
+            else None
+        )
         emit(
             manager.verify(
                 local,
@@ -2126,6 +2581,9 @@ def run(argv: Sequence[str] | None = None) -> int:
                 rate_limit_wait_seconds=args.rate_limit_wait_seconds,
                 ttl_seconds=args.ttl_seconds,
                 state_file=args.state_file,
+                require_heartbeat_after=require_heartbeat_after,
+                wait_for_heartbeat_renewal_seconds=args.wait_for_heartbeat_renewal_seconds,
+                defer_primary_quota_wait_out=args.defer_primary_quota_wait_out,
             ),
             args.json_out,
         )
@@ -2142,6 +2600,9 @@ def run(argv: Sequence[str] | None = None) -> int:
 def main() -> None:
     try:
         raise SystemExit(run())
+    except PrimaryQuotaWaitDeferred as exc:
+        print(f"environment lease {RATE_LIMITED_REASON}: {exc}", file=sys.stderr)
+        raise SystemExit(PRIMARY_QUOTA_WAIT_DEFERRED_EXIT_CODE) from exc
     except RateLimitedRollbackPending as exc:
         print(
             f"environment lease {RATE_LIMITED_ROLLBACK_PENDING_REASON}: {exc}",

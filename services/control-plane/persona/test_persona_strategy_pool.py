@@ -1037,3 +1037,98 @@ def test_envelope_republish_appends_one_identical_version_and_is_never_a_reweigh
     assert len(store.versions("persona-1", "tenant-a")) == 2
     read = client.get("/api/personas/persona-1/strategy-pool", headers=_auth(READ))
     assert read.status_code == 200
+
+
+def test_persona_admission_follows_the_operator_decision_the_owner_reads_itself(env):
+    """An escalated admission carries the operator decision id; the owner reads and binds the record, never the claim."""
+    from services.persona.consult_triggers import trial_admission_requirement
+    from services.persona.pool_publish_port import operator_decision_from_record, trial_admission_operator_decision_id
+    client, body = _admission_fixture(env)
+    store = sys.modules["persona_main_pool_test_module"].POOL_STORE
+    ref, checksum = body["candidate"]["artifact_ref"], body["candidate"]["checksum"]
+    consult = trial_admission_requirement("tenant-a", "persona-1", ref, checksum, 1).decision_id
+    op_id = trial_admission_operator_decision_id(consult)
+    state = {"decision_state": "approved", "candidate": {"artifact_ref": ref, "checksum": checksum},
+             "consultation_decision_id": consult, "tenant_id": "tenant-a", "persona_id": "persona-1"}
+    reads = []
+
+    def reader(tenant, persona, decision_id, consultation_decision_id, candidate):
+        reads.append(decision_id)
+        if state.get("missing"):
+            return None
+        record = {"decision_id": decision_id, "tenant_id": state["tenant_id"], "persona_id": state["persona_id"],
+                  "decision_state": state["decision_state"], "review_chain": [{"actor_id": "op-1"}],
+                  "metadata": {"consultation_decision_id": state["consultation_decision_id"],
+                               "candidate": state["candidate"]}}
+        return operator_decision_from_record(record, decision_id=decision_id, tenant_id=tenant, persona_id=persona,
+                                             consultation_decision_id=consultation_decision_id, candidate=candidate)
+    store._read_operator_decision = reader
+    store._verify_memo = lambda *a: (_ for _ in ()).throw(AssertionError("no memo on the operator path"))
+
+    def attempt(version, **extra):
+        return _decision(client, version, "admit", initiated_by="persona", consultation_pool_version=1,
+                         **{**body, **({"operator_decision_id": op_id} | extra)}).json()
+
+    version = 1
+
+    def refused(reason_prefix, **extra):
+        nonlocal version
+        out = attempt(version, **extra)
+        version += 1
+        assert out["decision"]["status"] == "refused" and out["decision"]["reasons"][0].startswith(reason_prefix), out["decision"]
+        assert "operator_decision_id" not in out["decision"] and len(out["members"]) == 1
+        return out
+
+    refused("operator_decision_not_approved:operator_decision_not_for_this_candidate", operator_decision_id="trial-admission-op-forged")  # claim alone
+    state["missing"] = True
+    refused("operator_decision_not_approved:operator_decision_not_found")
+    state["missing"] = False
+    for field, value in (("decision_state", "proposed"), ("decision_state", "rejected")):
+        state[field] = value
+        refused("operator_decision_not_approved:operator_decision_" + value)
+    state["decision_state"] = "approved"
+    for field, value in (("tenant_id", "tenant-b"), ("persona_id", "persona-2"), ("consultation_decision_id", "other"),
+                         ("candidate", {"artifact_ref": ref, "checksum": "sha256:other"}),
+                         ("candidate", {"artifact_ref": "other", "checksum": checksum})):
+        saved = state[field]
+        state[field] = value
+        refused("operator_decision_binding_mismatch")
+        state[field] = saved
+    store._read_operator_decision = lambda *a: (_ for _ in ()).throw(RuntimeError("evolution down"))
+    refused("consultation_unavailable:RuntimeError")
+    store._read_operator_decision = reader
+    applied = attempt(version)
+    decision = applied["decision"]
+    assert decision["status"] == "applied", decision
+    assert decision["operator_decision_id"] == op_id and "consultation_memo_id" not in decision
+    assert decision["evidence_refs"] == [{"ref_type": "operator_decision", "ref_id": op_id}]
+    assert reads.count(op_id) == len(reads) and len(reads) == 9  # the forged id is never read; every other attempt reads once
+
+
+def test_operator_decision_does_not_cover_a_pool_whose_membership_changed(env):
+    client, body = _admission_fixture(env)
+    store = sys.modules["persona_main_pool_test_module"].POOL_STORE
+    store._read_operator_decision = lambda *a: (_ for _ in ()).throw(AssertionError("stale: must not be read"))
+    assert _decision(client, 1, "admit", **body).json()["decision"]["status"] == "applied"  # membership changes
+    out = _decision(client, 2, "admit", initiated_by="persona", consultation_pool_version=1,
+                    operator_decision_id="trial-admission-op-x", **body).json()
+    assert out["decision"]["reasons"] == ["consultation_stale_pool_membership_changed"]
+
+
+def test_instruments_route_is_narrow_scoped_and_leaves_full_record_closed(env):
+    client, _reg, owner = env
+    rec = dict(owner._records.get("persona-1"))
+    rec["metadata"] = {"traits": {"instruments": ["2330.TWSE", " "]}, "secret": "x"}
+    owner._records.put("persona-1", rec)
+    ok = client.get("/api/personas/persona-1/instruments", headers=_auth(["persona_pool_reader"]))
+    assert ok.status_code == 200
+    assert ok.json() == {"persona_id": "persona-1", "instruments": ["2330.TWSE"]}
+    # a persona with no traits reads as an empty list, not an error
+    assert client.get("/api/personas/persona-2/instruments",
+                      headers=_auth(["persona_pool_reader"], tenant="tenant-b")).json()["instruments"] == []
+    # other tenant: hidden; no credential: refused
+    assert client.get("/api/personas/persona-1/instruments",
+                      headers=_auth(["persona_pool_reader"], tenant="tenant-b")).status_code == 404
+    assert client.get("/api/personas/persona-1/instruments").status_code in (401, 403)
+    # the full persona record route still refuses the pool-reader role
+    assert client.get("/api/personas/persona-1", headers=_auth(["persona_pool_reader"])).status_code in (401, 403)

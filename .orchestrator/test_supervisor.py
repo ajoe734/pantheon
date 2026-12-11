@@ -2262,23 +2262,25 @@ class RuntimeConfigurationContractTests(unittest.TestCase):
                 for slot_id in supervisor.logical_worker_slot_ids(config, agent_id):
                     self.assertNotIn("max_parallel", config["agents"][slot_id])
 
-    def test_repo_antigravity_dispatch_uses_the_shared_account_cap(self) -> None:
+    def test_repo_antigravity_dispatch_uses_separate_account_caps(self) -> None:
         config = json.loads(Path(__file__).with_name("config.json").read_text())
-        account = supervisor.agent_account_id(config, "antigravity")
-        self.assertTrue(bool(account) and account == supervisor.agent_account_id(config, "antigravity2"))
-        # Operator 2026-11-16: raise the shared Antigravity account cap from 4 back to 6
-        # while both Codex accounts are quota-terminal; both lanes share this cap.
-        self.assertEqual(config["ready_dispatcher"]["max_concurrent_per_account"][account], 6)
+        # Operator 2026-12-10: Antigravity2 is logged in to its own Google account.
+        accounts = [supervisor.agent_account_id(config, name) for name in ("antigravity", "antigravity2")]
+        self.assertTrue(all(accounts))
+        self.assertNotEqual(*accounts)
+        caps = config["ready_dispatcher"]["max_concurrent_per_account"]
+        self.assertEqual([caps[account] for account in accounts], [6, 4])
 
     def test_repo_claude_dispatch_uses_separate_account_caps(self) -> None:
         config = json.loads(Path(__file__).with_name("config.json").read_text())
         # Operator 2026-11-27: each Claude lane has its own login and account cap.
+        # Operator 2026-12-09: Claude2 moved to a separate Max account; raise its cap to 4.
         accounts = {name: supervisor.agent_account_id(config, name) for name in ("claude", "claude2")}
         self.assertTrue(all(accounts.values()))
         self.assertNotEqual(accounts["claude"], accounts["claude2"])
         caps = config["ready_dispatcher"]["max_concurrent_per_account"]
-        self.assertEqual([caps[accounts["claude"]], caps[accounts["claude2"]]], [6, 3])
-        expected_capacity = {"claude": 3, "claude2": 3}
+        self.assertEqual([caps[accounts["claude"]], caps[accounts["claude2"]]], [6, 4])
+        expected_capacity = {"claude": 3, "claude2": 4}
         for agent_id, capacity in expected_capacity.items():
             account = accounts[agent_id]
             with self.subTest(agent_id=agent_id, capacity=capacity):
@@ -14973,6 +14975,921 @@ class ReviewIndependenceExceptionEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["claude"], "available:claude2")
 
 
+class ManualReviewerRecoveryExceptionTests(unittest.TestCase):
+    TASK_ID = "BFF-COCKPIT-PARALLEL-READS-REVERT-20261203"
+    HEAD_SHA = "ceeedc06c4177f570804ee30ac455b6047a711c3"
+    PR_NUMBER = 8369
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        temp_root = Path(self.temp.name)
+        self.root = temp_root / "status"
+        (self.root / ".orchestrator").mkdir(parents=True)
+        (temp_root / "runtime").mkdir()
+        self.config = config_fixture(self.root)
+        self.config["paths"]["activity_log"] = str(self.root / "ai-activity-log.jsonl")
+        event_log = temp_root / "runtime" / "tasks.jsonl"
+        self.config["task_state_store"] = {
+            "mode": "authoritative",
+            "event_log": str(event_log),
+        }
+        self._configure_pr_8369_topology()
+
+    def _configure_pr_8369_topology(self) -> None:
+        self.config["agents"]["codex2"].update(
+            max_parallel=4,
+            worker_slots=["codex2_1", "codex2_4"],
+        )
+        self.config["agents"]["codex2_1"] = {
+            "id": "codex2_1",
+            "display_name": "Codex2",
+            "provider": "codex2-1",
+            "adapter": "codex",
+            "dispatch_slot_for": "codex2",
+            "slot_id": "codex2-1",
+        }
+        self.config["agents"]["codex2_4"] = {
+            "id": "codex2_4",
+            "display_name": "Codex2",
+            "provider": "codex2-4",
+            "adapter": "codex",
+            "dispatch_slot_for": "codex2",
+            "slot_id": "codex2-4",
+        }
+        self.config["providers"]["codex"]["account"] = "codex1"
+        self.config["providers"]["codex2"]["account"] = "lupinchen"
+        self.config["providers"]["codex2-1"] = {
+            "delivery_mode": "codex",
+            "account": "lupinchen",
+        }
+        self.config["providers"]["codex2-4"] = {
+            "delivery_mode": "codex",
+            "account": "codex1",
+        }
+        self.config["ready_dispatcher"]["max_concurrent_per_account"]["lupinchen"] = 1
+        self.config["ready_dispatcher"]["max_concurrent_per_account"]["codex1"] = 1
+        for agent_id, display_name in (
+            ("claude", "Claude"),
+            ("claude2", "Claude2"),
+            ("antigravity", "Antigravity"),
+        ):
+            self.config["agents"][agent_id] = {
+                "id": agent_id,
+                "display_name": display_name,
+                "provider": agent_id,
+                "adapter": "claude" if agent_id.startswith("claude") else "antigravity",
+                "max_parallel": 1,
+            }
+            self.config["providers"][agent_id] = {
+                "delivery_mode": "claude_cli" if agent_id.startswith("claude") else "antigravity",
+                "account": f"{agent_id}_account",
+            }
+            self.config["ready_dispatcher"]["max_concurrent_per_account"][
+                f"{agent_id}_account"
+            ] = 1
+        # Live PR #8369 routing: Claude/Claude2 are Codex reviewer fallbacks;
+        # Antigravity is configured/healthy in agents but absent from Codex fallbacks.
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {
+            "Codex": ["Claude", "Claude2"],
+            "Codex2": ["Claude", "Claude2"],
+            "Claude": ["Claude2"],
+            "Claude2": ["Claude"],
+        }
+
+    def _task(self, *, generation: int = 3, head_sha: str | None = None) -> dict[str, Any]:
+        head = head_sha or self.HEAD_SHA
+        task = task_fixture(
+            self.TASK_ID,
+            status="review",
+            owner="Codex",
+            reviewer="Codex2",
+        )
+        task["generation"] = generation
+        task["review_file"] = f"docs/deployment/evidence/{self.TASK_ID}/evidence.json"
+        task["delivery_binding"] = {
+            "kind": "pull_request",
+            "pr": self.PR_NUMBER,
+            "head_sha": head,
+            "head_branch": f"task/{self.TASK_ID}",
+            "base": "dev",
+            "base_sha": "88c9797f64e3c06e22ded66c7c72a50ac48ebfda",
+            "required_merge_method": "MERGE",
+            "evidence_manifest": {
+                "path": task["review_file"],
+                "blob_sha": "44f8af6678ee8d2755ef9ea3c082f7f0b24d088d",
+            },
+        }
+        return task
+
+    def _manual_exception(self) -> dict[str, Any]:
+        return {
+            "owner_family": "codex",
+            "reviewer_family": "codex",
+            "considered": [
+                {
+                    "family": "antigravity",
+                    "reason": "Operator excludes AGY from reviewer selection",
+                },
+                {
+                    "family": "claude",
+                    "reason": "Claude and Claude2 returned retryable OAuth HTTP 429",
+                },
+                {"family": "copilot", "reason": "Configured review execution capacity zero"},
+                {"family": "piastra", "reason": "Configured review execution capacity zero"},
+            ],
+            "source": "caller",
+            "stated_evidence": (
+                "claude=Claude and Claude2 returned retryable OAuth HTTP 429;"
+                "antigravity=Operator excludes AGY from reviewer selection;"
+                "copilot=Configured review execution capacity zero;"
+                "piastra=Configured review execution capacity zero"
+            ),
+        }
+
+    def _handoff_event(
+        self,
+        *,
+        head_sha: str | None = None,
+        ts: str = "2026-12-03T18:43:42Z",
+    ) -> dict[str, Any]:
+        head = head_sha or self.HEAD_SHA
+        return {
+            "ts": ts,
+            "agent": "Codex",
+            "type": "handoff",
+            "task_id": self.TASK_ID,
+            "message": "Ready for exact-head review",
+            "delivery_binding": {
+                "kind": "pull_request",
+                "pr": self.PR_NUMBER,
+                "head_sha": head,
+                "head_branch": f"task/{self.TASK_ID}",
+                "base": "dev",
+            },
+        }
+
+    def _human_ops_reassign_event(
+        self,
+        *,
+        old_owner: str = "Codex",
+        new_owner: str = "Codex",
+        old_reviewer: str = "Claude",
+        new_reviewer: str = "Codex2",
+        old_generation: int = 2,
+        new_generation: int = 3,
+        actor: str = "Human/Ops",
+        exception: dict[str, Any] | None = None,
+        ts: str = "2026-12-03T22:04:03Z",
+    ) -> dict[str, Any]:
+        transition = supervisor.rewrite_task_machine.assignment_transition(
+            old_owner,
+            old_reviewer,
+            new_owner,
+            new_reviewer,
+            actor=actor,
+            reason="DEC03_8369_SCOPED_REVIEW_CAPACITY_EXCEPTION",
+        )
+        event = supervisor.rewrite_task_machine.build_assignment_activity_event(
+            task_id=self.TASK_ID,
+            timestamp=ts,
+            assignment=transition,
+            old_generation=old_generation,
+            new_generation=new_generation,
+        )
+        if exception is not None:
+            event["review_independence_exception"] = exception
+        event["operator_mode"] = "local_human_ops"
+        return event
+
+    def _write_activity(self, events: list[dict[str, Any]]) -> None:
+        log_path = Path(self.config["paths"]["activity_log"])
+        log_path.write_text(
+            "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events),
+            encoding="utf-8",
+        )
+
+    def _pr_8369_state(self) -> dict[str, Any]:
+        state = runtime_state.default_state()
+        state["delivery_health"] = healthy_delivery_health(self.config)
+        # Failed physical slot codex2_4 shares quota-limited account codex1.
+        state["delivery_health"]["accounts"]["codex1"].update(
+            state="retry_after",
+            reason_kind="quota_terminal",
+            retry_at="2999-01-02T06:00:00Z",
+        )
+        # Cross-family fallback Claude/Claude2 are retryable HTTP 429 (not terminal).
+        for account in ("claude_account", "claude2_account"):
+            state["delivery_health"]["accounts"][account].update(
+                state="retry_after",
+                reason_kind="rate_limit",
+                retry_at="2999-01-01T22:30:00Z",
+            )
+        return state
+
+    def _failed_reviewer_worker(self, *, generation: int = 3) -> dict[str, Any]:
+        run_id = "codex-20261203T220708Z-dc4c957e"
+        queue_event_id = "evt-20261203T220652Z-ef276273"
+        worker: dict[str, Any] = {
+            "run_id": run_id,
+            "task_id": self.TASK_ID,
+            "task_generation": generation,
+            "provider": "codex2-4",
+            "agent_id": "codex2_4",
+            "logical_agent_id": "codex2",
+            "queue_event_id": queue_event_id,
+            "status": "running",
+            "pid": 819527,
+            "pid_start_ticks": 98983859,
+            "lease_acquired_at": "2026-12-03T22:07:08Z",
+            "lease_expires_at": "2026-12-04T00:07:08Z",
+            "request_snapshot": {
+                "reason": supervisor.REASON_REVIEW_READY,
+                "task_generation": generation,
+                "metadata": {"task_generation": generation},
+            },
+        }
+        worker["process_generation"] = supervisor.worker_process_generation_id(
+            task_id=self.TASK_ID,
+            worker_run_id=run_id,
+            queue_event_id=queue_event_id,
+            pid=819527,
+            pid_start_ticks=98983859,
+        )
+        return worker
+
+    def _seed_status(self, status: dict[str, Any]) -> None:
+        supervisor.rewrite_task_state_store.append_state_commit(
+            self.config["task_state_store"]["event_log"],
+            status,
+            source="test-manual-reviewer-recovery-seed",
+        )
+        Path(self.config["paths"]["status_file"]).write_text(
+            json.dumps(status), encoding="utf-8"
+        )
+
+    def _drain_and_append_outbox(self, captured: list[dict[str, Any]]):
+        def drain(config: dict[str, Any]) -> bool:
+            status = supervisor.load_status(config)
+            outbox = status.get("status_activity_outbox")
+            if outbox in (None, {}, []):
+                return True
+            events = list(outbox.get("events") or [])
+            captured.extend(copy.deepcopy(events))
+            log_path = Path(config["paths"]["activity_log"])
+            if log_path.exists():
+                with log_path.open("a", encoding="utf-8") as handle:
+                    for event in events:
+                        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+            status.pop("status_activity_outbox", None)
+            supervisor.write_status(config, status, source="test-outbox-drain")
+            return True
+
+        return drain
+
+    def test_pr_8369_replay_recovers_audited_manual_reviewer_on_healthy_slot_once(self) -> None:
+        human_event = self._human_ops_reassign_event(exception=self._manual_exception())
+        note_event = {
+            "ts": "2026-12-03T22:11:33Z",
+            "agent": "Human/Ops",
+            "type": "note",
+            "task_id": self.TASK_ID,
+            "message": "DEC03_8369_REVIEW_SLOT_USAGE_LIMIT",
+        }
+        self._write_activity([self._handoff_event(), human_event, note_event])
+
+        task = self._task(generation=3)
+        status = {
+            "tasks": [task],
+            "blockers": [
+                {
+                    "task_id": self.TASK_ID,
+                    "status": "resolved",
+                    "waiting_for": "Human/Ops",
+                }
+            ],
+            "handoffs": [
+                {
+                    "task_id": self.TASK_ID,
+                    "from": "Codex",
+                    "to": "Claude",
+                    "status": "pending",
+                }
+            ],
+        }
+        self._seed_status(status)
+
+        state = self._pr_8369_state()
+        worker = self._failed_reviewer_worker(generation=3)
+        state["workers"][worker["run_id"]] = worker
+        state["queue"]["events"][worker["queue_event_id"]] = {
+            "status": "processing",
+            "intent": {
+                "event_id": worker["queue_event_id"],
+                "task_id": self.TASK_ID,
+                "reason": supervisor.REASON_REVIEW_READY,
+                "target_agent": "Codex2",
+                "task_generation": 3,
+            },
+        }
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertFalse(supervisor.other_review_families_terminal(self.config, state, "Codex"))
+
+        captured: list[dict[str, Any]] = []
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            recovered = supervisor.recover_lost_worker_lease(
+                self.config,
+                state,
+                worker,
+                reason_kind="worker_process_missing",
+                reason="Worker process missing after usage limit on codex2_4.",
+                status=supervisor.load_status(self.config),
+            )
+        self.assertTrue(recovered)
+        latest_status = supervisor.load_status(self.config)
+        latest_task = latest_status["tasks"][0]
+        # Native lease fence once (3 -> 4) and recovery assignment once (4 -> 5).
+        self.assertEqual(latest_task["status"], "review")
+        self.assertEqual((latest_task["owner"], latest_task["reviewer"]), ("Codex", "Codex2"))
+        self.assertEqual(latest_task["generation"], 5)
+        self.assertEqual(latest_task["delivery_binding"]["head_sha"], self.HEAD_SHA)
+        self.assertEqual(
+            latest_task["review_file"], f"docs/deployment/evidence/{self.TASK_ID}/evidence.json"
+        )
+        receipt = supervisor._canonical_worker_recovery_receipt(latest_status, latest_task)
+        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt["status"], "reassigned")
+        self.assertEqual(receipt["task_generation"], 3)
+        self.assertEqual(receipt["fence_generation"], 4)
+        self.assertEqual(receipt["replacement"]["owner"], "Codex")
+        self.assertEqual(receipt["replacement"]["reviewer"], "Codex2")
+        self.assertEqual(receipt["replacement"]["agent"], "Codex2")
+        self.assertEqual(receipt["replacement"]["task_generation"], 5)
+
+        reassign_events = [e for e in captured if e.get("type") == "task_reassigned"]
+        self.assertEqual(len(reassign_events), 1)
+        reused_exc = reassign_events[0]["review_independence_exception"]
+        self.assertEqual(reused_exc["source"], "caller")
+        self.assertEqual(reused_exc["preserved_from_event_id"], human_event["event_id"])
+        self.assertIn("Claude and Claude2", reused_exc["stated_evidence"])
+
+        # Existing account limit evidence and failed queue proof remain intact.
+        self.assertEqual(state["delivery_health"]["accounts"]["codex1"]["state"], "retry_after")
+        self.assertEqual(
+            state["delivery_health"]["accounts"]["codex1"]["reason_kind"], "quota_terminal"
+        )
+        self.assertEqual(
+            state["delivery_health"]["accounts"]["codex1"]["retry_at"], "2999-01-02T06:00:00Z"
+        )
+        self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "failed")
+        self.assertEqual(
+            state["queue"]["events"][worker["queue_event_id"]]["lost_lease_receipt_id"],
+            receipt["receipt_id"],
+        )
+
+        # Next reconciliation reserves ONE replacement on the separate healthy slot codex2_1.
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            self.assertTrue(supervisor.reconcile_pending_worker_recoveries(self.config, state))
+        queued_replacements = [
+            record
+            for event_id, record in state["queue"]["events"].items()
+            if event_id != worker["queue_event_id"]
+        ]
+        self.assertEqual(len(queued_replacements), 1)
+        intent = queued_replacements[0]["intent"]
+        self.assertEqual(intent["target_agent"], "codex2")
+        self.assertEqual(intent["target_display_name"], "Codex2")
+        self.assertEqual(intent["reason"], supervisor.REASON_REVIEW_READY)
+        self.assertEqual(intent["task_generation"], 5)
+        self.assertEqual(intent["recovery_receipt_id"], receipt["receipt_id"])
+        self.assertEqual(intent["delivery_endpoint_id"], "codex2_1")
+        self.assertEqual(
+            supervisor.agent_account_id(self.config, intent["delivery_endpoint_id"]),
+            "lupinchen",
+        )
+
+        # Duplicate launch protection: repeated reconciliation and planning emit zero duplicates.
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            supervisor.reconcile_pending_worker_recoveries(self.config, state)
+        queued_after = [
+            record
+            for event_id, record in state["queue"]["events"].items()
+            if event_id != worker["queue_event_id"]
+        ]
+        self.assertEqual(len(queued_after), 1)
+        plan = supervisor.build_dispatch_plan(
+            self.config, state, supervisor.load_status(self.config),
+            supervisor.queue_events(state), live_total=0,
+        )
+        self.assertEqual(plan["events"], [])
+        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["generation"], 5)
+
+    def _pending_receipt_fixture(
+        self,
+        *,
+        task_generation: int = 3,
+        fence_generation: int = 4,
+        head_sha: str | None = None,
+        owner: str = "Codex",
+        reviewer: str = "Codex2",
+        role: str = "reviewer",
+        reason_kind: str = "worker_process_missing",
+        receipt_status: str = "pending",
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        head = head_sha or self.HEAD_SHA
+        task = self._task(generation=fence_generation, head_sha=head)
+        task["owner"] = owner
+        task["reviewer"] = reviewer
+        receipt_id = "lost-lease-5db1fe821a5b6ff547fcba123968cd523c523f2ea4eae695a6b28b613fa05de4"
+        receipt = {
+            "receipt_id": receipt_id,
+            "type": "worker_lost_lease",
+            "schema_version": 1,
+            "status": receipt_status,
+            "task_id": self.TASK_ID,
+            "task_generation": task_generation,
+            "fence_generation": fence_generation,
+            "recovery_role": role,
+            "reason_kind": reason_kind,
+            "worker_run_id": "codex-20261203T220708Z-dc4c957e",
+            "worker": {
+                "agent": reviewer,
+                "agent_id": "codex2_4",
+                "logical_agent_id": reviewer.casefold(),
+                "provider": "codex2-4",
+            },
+            "previous": {
+                "agent": reviewer,
+                "owner": owner,
+                "reviewer": reviewer,
+                "status": "review",
+                "task_generation": task_generation,
+                "continuation": {
+                    "source": {
+                        "pr": self.PR_NUMBER,
+                        "head_sha": head,
+                        "head_branch": f"task/{self.TASK_ID}",
+                        "base": "dev",
+                    }
+                },
+            },
+        }
+        task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+            "receipt_id": receipt_id,
+            "status": receipt_status,
+            "task_generation": task_generation,
+            "fence_generation": fence_generation,
+            "replacement_generation": None,
+        }
+        status = {
+            "tasks": [task],
+            "blockers": [],
+            "handoffs": [],
+            supervisor.WORKER_RECOVERY_RECEIPTS_KEY: {receipt_id: receipt},
+        }
+        return status, task, receipt
+
+    def test_newly_eligible_cross_family_reviewer_wins_and_busy_cross_family_waits(self) -> None:
+        self._write_activity(
+            [self._handoff_event(), self._human_ops_reassign_event(exception=self._manual_exception())]
+        )
+        status, task, receipt = self._pending_receipt_fixture()
+        self._seed_status(status)
+
+        # Case 1: Claude recovers and is idle -> newly eligible cross-family wins.
+        state_idle = self._pr_8369_state()
+        state_idle["delivery_health"]["accounts"]["claude_account"].update(
+            state="healthy", reason_kind="", retry_at=None
+        )
+        self.assertEqual(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state_idle, status, task, receipt
+            ),
+            ("Codex", "Claude"),
+        )
+
+        # Case 2: Claude recovers and is healthy, but momentarily busy -> must NOT
+        # reuse same-family manual exception; must wait under existing eligibility.
+        state_busy = copy.deepcopy(state_idle)
+        state_busy["workers"]["w-claude-busy"] = {
+            "run_id": "w-claude-busy",
+            "provider": "claude",
+            "agent_id": "claude",
+            "logical_agent_id": "claude",
+            "queue_event_id": "evt-claude-busy",
+            "status": "running",
+            "task_id": "OTHER-TASK",
+        }
+        state_busy["queue"]["events"]["evt-claude-busy"] = {
+            "status": "processing",
+            "intent": {
+                "event_id": "evt-claude-busy",
+                "task_id": "OTHER-TASK",
+                "reason": supervisor.REASON_REVIEW_READY,
+                "target_agent": "Claude",
+                "task_generation": 1,
+            },
+        }
+        runtime_state.save_runtime_state(self.config, state_busy)
+        self.assertIsNone(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state_busy, status, task, receipt
+            )
+        )
+        self.assertFalse(
+            supervisor.persist_task_reassignment(
+                self.config,
+                task_id=self.TASK_ID,
+                new_owner="Codex",
+                new_reviewer="Codex2",
+                message="must not bypass newly eligible Claude",
+                expected_owner="Codex",
+                expected_reviewer="Codex2",
+                expected_status="review",
+                expected_generation=4,
+                worker_recovery_receipt=receipt,
+            )
+        )
+
+    def test_ordinary_cross_family_retry_and_new_reassignment_keep_cross_family_policy(self) -> None:
+        # Without manual exception: same-family recovery waits while Claude is retryable,
+        # and picks Claude once Claude becomes healthy.
+        status, task, receipt = self._pending_receipt_fixture()
+        self._seed_status(status)
+        state = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertIsNone(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state, status, task, receipt
+            )
+        )
+        state["delivery_health"]["accounts"]["claude_account"].update(
+            state="healthy", reason_kind="", retry_at=None
+        )
+        self.assertEqual(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state, status, task, receipt
+            ),
+            ("Codex", "Claude"),
+        )
+
+        # New reassignment (different reviewer or no recovery receipt) still enforces
+        # cross-family policy even when an audited manual exception exists.
+        self._write_activity(
+            [self._handoff_event(), self._human_ops_reassign_event(exception=self._manual_exception())]
+        )
+        self.config["agents"]["codex3"] = {
+            "id": "codex3",
+            "display_name": "Codex3",
+            "provider": "codex2-1",
+            "adapter": "codex",
+            "max_parallel": 1,
+        }
+        retryable_state = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, retryable_state)
+        self.assertFalse(
+            supervisor.persist_task_reassignment(
+                self.config,
+                task_id=self.TASK_ID,
+                new_owner="Codex",
+                new_reviewer="Codex3",
+                message="changed reviewer must follow cross-family policy",
+                expected_owner="Codex",
+                expected_reviewer="Codex2",
+                expected_status="review",
+                expected_generation=4,
+                worker_recovery_receipt=receipt,
+            )
+        )
+        # Ordinary reassignment without recovery receipt also stays rejected.
+        plain_task = self._task(generation=3)
+        self._seed_status({"tasks": [plain_task], "blockers": [], "handoffs": []})
+        self.assertFalse(
+            supervisor.persist_task_reassignment(
+                self.config,
+                task_id=self.TASK_ID,
+                new_owner="Codex",
+                new_reviewer="Codex2",
+                message="non-recovery reassignment must stay cross-family",
+                expected_owner="Codex",
+                expected_reviewer="Codex2",
+                expected_status="review",
+                expected_generation=3,
+            )
+        )
+
+    def test_stale_missing_or_invalidated_authority_fails_closed(self) -> None:
+        other_head = "1111111111111111111111111111111111111111"
+        base_state = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, base_state)
+
+        cases = (
+            "absent_audit_log",
+            "missing_appointment",
+            "forged_event_id",
+            "unauthorized_actor",
+            "runtime_snapshot_not_manual",
+            "changed_head_vs_receipt",
+            "changed_head_handoff_after_appointment",
+            "reopen_after_appointment",
+            "prior_handoff_head_mismatch",
+            "stale_generation",
+            "wrong_receipt_role",
+            "wrong_reason_kind",
+            "changed_prior_identity",
+            "explicit_hold_waiting_for",
+            "explicit_hold_open_blocker",
+            "explicit_hold_blocked_status",
+            "explicit_hold_review_decision_intent",
+            "held_receipt_status",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                log_path = Path(self.config["paths"]["activity_log"])
+                if log_path.exists():
+                    log_path.unlink()
+                status, task, receipt = self._pending_receipt_fixture()
+                events: list[dict[str, Any]] = [
+                    self._handoff_event(),
+                    self._human_ops_reassign_event(exception=self._manual_exception()),
+                ]
+                if case == "absent_audit_log":
+                    events = []
+                elif case == "missing_appointment":
+                    events = [self._handoff_event()]
+                elif case == "forged_event_id":
+                    events[1]["event_id"] = "human-ops-task-reassigned-" + "0" * 64
+                elif case == "unauthorized_actor":
+                    events[1] = self._human_ops_reassign_event(
+                        actor="Orchestrator", exception=self._manual_exception()
+                    )
+                elif case == "runtime_snapshot_not_manual":
+                    snap_exc = self._manual_exception()
+                    snap_exc["source"] = "runtime_snapshot"
+                    snap_exc.pop("stated_evidence", None)
+                    events[1] = self._human_ops_reassign_event(exception=snap_exc)
+                elif case == "changed_head_vs_receipt":
+                    task["delivery_binding"]["head_sha"] = other_head
+                elif case == "changed_head_handoff_after_appointment":
+                    events.append(
+                        self._handoff_event(
+                            head_sha=other_head, ts="2026-12-03T22:05:00Z"
+                        )
+                    )
+                    task["delivery_binding"]["head_sha"] = other_head
+                    receipt["previous"]["continuation"]["source"]["head_sha"] = other_head
+                elif case == "reopen_after_appointment":
+                    events.append(
+                        {
+                            "ts": "2026-12-03T22:05:00Z",
+                            "agent": "Codex2",
+                            "type": "reopen",
+                            "task_id": self.TASK_ID,
+                            "message": "Reopened for changes",
+                        }
+                    )
+                elif case == "prior_handoff_head_mismatch":
+                    events[0] = self._handoff_event(head_sha=other_head)
+                elif case == "stale_generation":
+                    events[1] = self._human_ops_reassign_event(
+                        old_generation=1,
+                        new_generation=2,
+                        exception=self._manual_exception(),
+                    )
+                elif case == "wrong_receipt_role":
+                    receipt["recovery_role"] = "owner"
+                elif case == "wrong_reason_kind":
+                    receipt["reason_kind"] = "worker_lease_expired"
+                elif case == "changed_prior_identity":
+                    receipt["previous"]["reviewer"] = "Claude"
+                elif case == "explicit_hold_waiting_for":
+                    task["waiting_for"] = "Human/Ops"
+                elif case == "explicit_hold_open_blocker":
+                    status["blockers"] = [
+                        {
+                            "task_id": self.TASK_ID,
+                            "status": "open",
+                            "waiting_for": "Human/Ops",
+                        }
+                    ]
+                elif case == "explicit_hold_blocked_status":
+                    task["status"] = "blocked"
+                elif case == "explicit_hold_review_decision_intent":
+                    task["review_decision_intent"] = {"nonce": "n-1", "actor": "Codex2"}
+                elif case == "held_receipt_status":
+                    receipt["status"] = "held"
+                    task[supervisor.WORKER_RECOVERY_TASK_KEY]["status"] = "held"
+
+                if events:
+                    self._write_activity(events)
+                self._seed_status(status)
+                if case != "wrong_receipt_role":
+                    self.assertIsNone(
+                        supervisor.worker_recovery_assignment_pair(
+                            self.config, copy.deepcopy(base_state), status, task, receipt
+                        )
+                    )
+                self.assertFalse(
+                    supervisor.persist_task_reassignment(
+                        self.config,
+                        task_id=self.TASK_ID,
+                        new_owner="Codex",
+                        new_reviewer="Codex2",
+                        message=f"must fail closed for {case}",
+                        expected_owner="Codex",
+                        expected_reviewer="Codex2",
+                        expected_status=str(task["status"]),
+                        expected_generation=int(task["generation"]),
+                        worker_recovery_receipt=receipt,
+                    )
+                )
+
+    def test_account_quota_saturation_holds_pending_until_separate_slot_is_free(self) -> None:
+        self._write_activity(
+            [self._handoff_event(), self._human_ops_reassign_event(exception=self._manual_exception())]
+        )
+        status, task, receipt = self._pending_receipt_fixture()
+        self._seed_status(status)
+
+        # lupinchen account limit (1) is occupied by another active worker on codex2_1,
+        # while codex1 (codex2_4) is quota_terminal.
+        state_full = self._pr_8369_state()
+        state_full["workers"]["w-lupin-busy"] = {
+            "run_id": "w-lupin-busy",
+            "provider": "codex2-1",
+            "agent_id": "codex2_1",
+            "logical_agent_id": "codex2",
+            "queue_event_id": "evt-lupin-busy",
+            "status": "running",
+            "task_id": "OTHER-TASK",
+        }
+        state_full["queue"]["events"]["evt-lupin-busy"] = {
+            "status": "processing",
+            "intent": {
+                "event_id": "evt-lupin-busy",
+                "task_id": "OTHER-TASK",
+                "reason": supervisor.REASON_REVIEW_READY,
+                "target_agent": "Codex2",
+                "task_generation": 1,
+                "delivery_endpoint_id": "codex2_1",
+                "delivery_account_id": "lupinchen",
+            },
+        }
+        runtime_state.save_runtime_state(self.config, state_full)
+        self.assertIsNone(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state_full, status, task, receipt
+            )
+        )
+        captured: list[dict[str, Any]] = []
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            supervisor.reconcile_pending_worker_recoveries(self.config, state_full)
+        rechecked = supervisor.load_status(self.config)
+        self.assertEqual(rechecked["tasks"][0]["generation"], 4)
+        self.assertEqual(
+            rechecked[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt["receipt_id"]]["status"],
+            "pending",
+        )
+        self.assertEqual(
+            state_full["delivery_health"]["accounts"]["codex1"]["retry_at"],
+            "2999-01-02T06:00:00Z",
+        )
+
+        # Once the unrelated worker on codex2_1 completes, recovery succeeds once.
+        state_free = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, state_free)
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            self.assertTrue(supervisor.reconcile_pending_worker_recoveries(self.config, state_free))
+        recovered = supervisor.load_status(self.config)
+        self.assertEqual(recovered["tasks"][0]["generation"], 5)
+        self.assertEqual(
+            recovered[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt["receipt_id"]]["status"],
+            "reassigned",
+        )
+
+    def test_chained_second_slot_loss_and_gen1_assign_manual_exception(self) -> None:
+        # Part A: chained second lost lease after recovery #1 preserves originating Human/Ops id.
+        human_event = self._human_ops_reassign_event(
+            old_generation=2, new_generation=3, exception=self._manual_exception()
+        )
+        first_recovery_transition = supervisor.rewrite_task_machine.assignment_transition(
+            "Codex",
+            "Codex2",
+            "Codex",
+            "Codex2",
+            actor="Orchestrator",
+            reason="Supervisor recovered lost lease #1",
+        )
+        first_recovery_event = supervisor.rewrite_task_machine.build_assignment_activity_event(
+            task_id=self.TASK_ID,
+            timestamp="2026-12-03T22:08:00Z",
+            assignment=first_recovery_transition,
+            old_generation=4,
+            new_generation=5,
+        )
+        first_recovery_event["review_independence_exception"] = {
+            **self._manual_exception(),
+            "preserved_from_event_id": human_event["event_id"],
+        }
+        first_recovery_event["worker_recovery_receipt"] = {
+            "receipt_id": "lost-lease-first",
+            "task_id": self.TASK_ID,
+            "task_generation": 3,
+            "fence_generation": 4,
+            "recovery_role": "reviewer",
+            "reason_kind": "worker_process_missing",
+            "previous": {
+                "continuation": {"source": {"head_sha": self.HEAD_SHA, "pr": self.PR_NUMBER}}
+            },
+        }
+        self._write_activity([self._handoff_event(), human_event, first_recovery_event])
+        status, task, receipt = self._pending_receipt_fixture(
+            task_generation=5, fence_generation=6
+        )
+        self._seed_status(status)
+        state = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, state)
+        exc = supervisor._audited_manual_reviewer_recovery_exception(
+            self.config, status, task, receipt, owner="Codex", reviewer="Codex2"
+        )
+        self.assertIsNotNone(exc)
+        self.assertEqual(exc["preserved_from_event_id"], human_event["event_id"])
+        self.assertEqual(
+            supervisor.worker_recovery_assignment_pair(self.config, state, status, task, receipt),
+            ("Codex", "Codex2"),
+        )
+
+        # Part B: generation-1 Human/Ops assign with manual exception + single matching handoff.
+        assign_event: dict[str, Any] = {
+            "ts": "2026-12-03T18:00:00Z",
+            "agent": "Human/Ops",
+            "type": "assign",
+            "task_id": self.TASK_ID,
+            "message": f"Assigned {self.TASK_ID} to Codex with reviewer Codex2",
+            "old_owner": "",
+            "new_owner": "Codex",
+            "old_reviewer": "",
+            "new_reviewer": "Codex2",
+            "review_independence_exception": self._manual_exception(),
+        }
+        assign_event["event_id"] = "ai-status-event-" + hashlib.sha256(
+            json.dumps(assign_event, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        self._write_activity([assign_event, self._handoff_event()])
+        status_g1, task_g1, receipt_g1 = self._pending_receipt_fixture(
+            task_generation=1, fence_generation=2
+        )
+        self._seed_status(status_g1)
+        self.assertEqual(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state, status_g1, task_g1, receipt_g1
+            ),
+            ("Codex", "Codex2"),
+        )
+        # Adding a second handoff (changed head) invalidates the gen-1 exception.
+        self._write_activity(
+            [
+                assign_event,
+                self._handoff_event(head_sha="2222222222222222222222222222222222222222"),
+                self._handoff_event(ts="2026-12-03T19:00:00Z"),
+            ]
+        )
+        self.assertIsNone(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state, status_g1, task_g1, receipt_g1
+            )
+        )
+
+
+class _ReadCountingRecord(dict):
+    """A queue record that counts how often the code under test reads it."""
+
+    def __init__(self, *args: Any, counter: dict[str, int], key: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._counter = counter
+        self._key = key
+
+    def get(self, name: Any, default: Any = None) -> Any:
+        self._counter[self._key] = self._counter.get(self._key, 0) + 1
+        return super().get(name, default)
+
+    def __getitem__(self, name: Any) -> Any:
+        self._counter[self._key] = self._counter.get(self._key, 0) + 1
+        return super().__getitem__(name)
+
+
 class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -15044,6 +15961,42 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             supervisor._run_reserved_worktree_prunes(self.config, self.state)
             self.assertEqual(mock_cleanup.call_count, 1)
             self.assertEqual(mock_orphan.call_count, 1)
+            mock_orphan.assert_called_once_with(
+                self.config,
+                self.state,
+                sweep_worker_temp=True,
+                reclaim_codex_catalog=True,
+            )
+            mock_cleanup.assert_called_once_with(
+                self.config,
+                self.state,
+                reclaim_codex_catalog=True,
+            )
+
+    def test_reserved_worktree_prunes_preserve_worker_outcome_when_catalog_cleanup_fails(self) -> None:
+        """A catalog cleanup exception must not abort worktree cleanup or alter worker state."""
+        worker = {
+            "run_id": "codex-20261204T161324Z-aed26856",
+            "task_id": "TASK-1",
+            "agent_id": "codex",
+            "provider": "codex1-1",
+            "status": "completed",
+            "exit_code": 0,
+        }
+        self.state["workers"] = {worker["run_id"]: dict(worker)}
+        from rewrite import worker_workspace as _ww
+
+        with (
+            mock.patch.object(_ww, "prune_orphan_worker_temp", return_value=[]),
+            mock.patch.object(_ww, "reclaim_codex_worker_catalogs", side_effect=OSError("disk error")) as mock_reclaim,
+            mock.patch.object(_ww, "_cleanup_registered_worker_worktrees", return_value=True) as mock_wt,
+        ):
+            changed = supervisor._run_reserved_worktree_prunes(self.config, self.state)
+
+        self.assertTrue(changed)
+        self.assertEqual(mock_reclaim.call_count, 2)
+        self.assertEqual(mock_wt.call_count, 2)
+        self.assertEqual(self.state["workers"][worker["run_id"]], worker)
 
     def test_idle_delivery_health_refresh_targets_filters_by_status_snapshot(self) -> None:
         """Idle delivery health probes are restricted to active delivery lanes."""
@@ -15674,9 +16627,10 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
     def test_large_queue_records_reconciliation_is_bounded(self) -> None:
         """Reconciliation and queue scanning remain bounded with 1600+ historic records."""
         events: dict[str, dict[str, Any]] = {}
+        reads: dict[str, int] = {}
         for i in range(1600):
             event_id = f"evt-hist-{i}"
-            events[event_id] = {
+            events[event_id] = _ReadCountingRecord(counter=reads, key=event_id, **{
                 "status": "completed",
                 "processed_at": "2026-08-01T00:00:00Z",
                 "intent": {
@@ -15687,7 +16641,7 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
                     "delivery_endpoint_id": "codex",
                     "reason": "owned_ready_dispatch",
                 },
-            }
+            })
         # Add 1 active event with a finished worker and 1 active event with running worker
         events["evt-finished"] = {
             "status": "started",
@@ -15731,27 +16685,26 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             },
         }
 
-        # Time queue_events
-        t0 = datetime.now()
-        loaded_events = supervisor.queue_events(self.state)
-        t_load = (datetime.now() - t0).total_seconds()
-        self.assertEqual(len(loaded_events), 1602)
-        self.assertLess(t_load, 0.1)
+        # Bounded by structure, not by time: each historic record is read at
+        # most a constant number of times per pass, never once per other record.
+        def max_historic_reads() -> int:
+            return max(reads.values(), default=0)
 
-        # Time reconcile_queue_records
-        t0 = datetime.now()
+        loaded_events = supervisor.queue_events(self.state)
+        self.assertEqual(len(loaded_events), 1602)
+        self.assertLessEqual(max_historic_reads(), 1)
+        reads.clear()
+
         changed = supervisor.reconcile_queue_records(self.config, self.state)
-        t_reconcile = (datetime.now() - t0).total_seconds()
         self.assertTrue(changed)
-        self.assertLess(t_reconcile, 0.1)
+        # Only records that have workers are looked at; the 1600 history is not.
+        self.assertEqual(max_historic_reads(), 0)
+        reads.clear()
         self.assertEqual(self.state["queue"]["events"]["evt-finished"]["status"], "completed")
         self.assertEqual(self.state["queue"]["events"]["evt-running"]["status"], "started")
 
-        # Time reconcile_queue_intents
-        t0 = datetime.now()
         supervisor.reconcile_queue_intents(self.config, self.state)
-        t_intents = (datetime.now() - t0).total_seconds()
-        self.assertLess(t_intents, 0.1)
+        self.assertLessEqual(max_historic_reads(), 3)
 
     def test_queued_counts_and_admission_skip_completed_records_bounded(self) -> None:
         """queued count helpers skip completed records without evaluating skip messages."""
@@ -15839,9 +16792,11 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             source="test-load",
         )
 
-        t0 = datetime.now()
         with (
             mock.patch.object(supervisor, "probe_demanded_delivery_health", return_value=False),
+            mock.patch.object(
+                supervisor, "stale_dispatch_skip_message", wraps=supervisor.stale_dispatch_skip_message
+            ) as stale_check,
             mock.patch.object(
                 supervisor,
                 "start_worker_for_request",
@@ -15861,17 +16816,23 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             ),
         ):
             supervisor.run_once(self.config, quiet=True)
-        elapsed = (datetime.now() - t0).total_seconds()
 
-        # Entire supervisor cycle under 1600-record fixture load must finish in < 5.0 seconds
-        # (far below the 30-second poll interval threshold)
-        self.assertLess(elapsed, 5.0)
+        # Cost is bounded by structure, not by time: the 1600 completed historic
+        # records are never evaluated for staleness, so cycle work does not scale
+        # with history.
+        historic_ids = {f"evt-hist-{i}" for i in range(1600)}
+        evaluated = {
+            str(call.args[1].get("event_id"))
+            for call in stale_check.call_args_list
+            if len(call.args) > 1 and isinstance(call.args[1], dict)
+        }
+        self.assertEqual(evaluated & historic_ids, set())
 
         # Inspect recorded cycle metrics
         reloaded_state = runtime_state.load_runtime_state(self.config)
         metrics = reloaded_state.get("supervisor", {}).get("last_cycle_metrics")
         self.assertIsNotNone(metrics)
-        self.assertLess(float(metrics.get("cycle_elapsed_seconds", 99.0)), 5.0)
+        self.assertIn("cycle_elapsed_seconds", metrics)
         phase_elapsed = metrics.get("phase_elapsed", {})
         self.assertIn("dispatch_plan_transaction", phase_elapsed)
         self.assertIn("process_queue_reserved", phase_elapsed)
@@ -22547,8 +23508,8 @@ class ShippedReviewerFallbackPolicyTests(unittest.TestCase):
 
     def test_no_lane_falls_back_to_a_reviewer_on_its_own_account(self) -> None:
         # Independence here is about upstream account, not display name:
-        # Claude/Claude2 and Antigravity/Antigravity2 are one account each, so
-        # pairing siblings would buy availability with a self-review.
+        # pairing lanes that share one account would buy availability with a
+        # self-review.
         for lane, chain in self.fallbacks.items():
             lane_account = self.account_of.get(lane)
             self.assertIsNotNone(lane_account, f"lane {lane} has no account")
@@ -22731,6 +23692,1181 @@ class ClaudeQuotaResetEnvelopeTests(unittest.TestCase):
             unstructured = self.worker(tmpdir, [self.rejected_event(), self.GENERIC])
             unstructured["command"] = ["codex", "exec"]
             self.assertIsNone(supervisor.detect_worker_failure(unstructured))
+
+
+class TaskBriefDispatchPersistenceTests(unittest.TestCase):
+    """Verify worker brief and dispatch payload keep `brief` next to `next` across dispatches."""
+
+    def test_creation_start_note_second_dispatch_and_review_keep_brief(self) -> None:
+        import scripts.ai_status as ai_status_mod
+
+        creation_brief = (
+            "Operator decision 2026-12-02: keep this creation brief visible on every "
+            "owner dispatch, re-dispatch, and reviewer dispatch even after start and notes."
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status_root = root / "status"
+            (status_root / ".orchestrator").mkdir(parents=True)
+            config = config_fixture(status_root)
+            journal = root / "runtime" / "task-state-events-v2.jsonl"
+            config["task_state_store"] = {
+                "mode": "authoritative",
+                "event_log": str(journal),
+            }
+
+            # Create task via ai_status.command_assign using TASK_NEXT (real coordinator path).
+            state = ai_status_mod.default_state()
+            state["tasks"] = []
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AI_NAME": "Human/Ops",
+                    "TASK_NEXT": creation_brief,
+                    "TASK_PHASE": "Implementation",
+                    "TASK_ARTIFACTS": "scripts/ai_status.py,.orchestrator/supervisor.py",
+                    "TASK_ACCEPTANCE": "brief survives every dispatch",
+                },
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_config", return_value={}
+            ), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_assign(
+                    state,
+                    [
+                        "BRIEF-DISPATCH-001",
+                        "Antigravity2",
+                        "Codex2",
+                        "Brief survives dispatch",
+                    ],
+                )
+            task = state["tasks"][0]
+            self.assertEqual(task.get("brief"), creation_brief)
+            self.assertEqual(task.get("next"), creation_brief)
+
+            # Commit status to authoritative TaskStore for supervisor._generated_worker_task_brief.
+            def commit_state(source: str) -> None:
+                ai_status_mod.append_state_commit(journal, state, source=source)
+                Path(config["paths"]["status_file"]).write_text(
+                    json.dumps(state), encoding="utf-8"
+                )
+
+            commit_state("Human/Ops")
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("PANTHEON_", "ORCH_"))
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # First dispatch (owner, status=todo).
+                first_event = supervisor.build_dispatch_event(
+                    task,
+                    "Antigravity2",
+                    supervisor.REASON_OWNED_READY,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(first_event["task"].get("brief"), creation_brief)
+                self.assertEqual(first_event["task"].get("next"), creation_brief)
+                first_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", first_brief_md)
+                self.assertIn(creation_brief, first_brief_md)
+
+                # Supervisor auto-start + coordinator note overwrite `next`.
+                start_note = (
+                    "Supervisor auto-started BRIEF-DISPATCH-001 after successful dispatch."
+                )
+                followup_note = (
+                    "Second dispatch after worker retry; inspect failing assertion."
+                )
+                with mock.patch.dict(
+                    os.environ, {"AI_NAME": "Antigravity2"}, clear=False
+                ), mock.patch.object(ai_status_mod, "append_log"):
+                    ai_status_mod.command_start(
+                        state, ["BRIEF-DISPATCH-001", start_note]
+                    )
+                    ai_status_mod.command_note(
+                        state, ["BRIEF-DISPATCH-001", followup_note]
+                    )
+                commit_state("Antigravity2")
+
+                # Second dispatch (owner, status=in_progress): both payload and worker brief carry `brief` next to `next`.
+                second_event = supervisor.build_dispatch_event(
+                    task,
+                    "Antigravity2",
+                    supervisor.REASON_OWNED_IN_PROGRESS,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(second_event["task"].get("brief"), creation_brief)
+                self.assertEqual(second_event["task"].get("next"), followup_note)
+                second_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", second_brief_md)
+                self.assertIn(creation_brief, second_brief_md)
+                self.assertIn(f"- Next: {followup_note}", second_brief_md)
+
+                # Reviewer dispatch (reviewer, status=review): both payload and worker brief carry `brief` next to `next`.
+                task["status"] = "review"
+                task["next"] = "PR #9999 ready for independent review"
+                commit_state("Antigravity2")
+                review_event = supervisor.build_dispatch_event(
+                    task,
+                    "Codex2",
+                    supervisor.REASON_REVIEW_READY,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(review_event["task"].get("brief"), creation_brief)
+                self.assertEqual(
+                    review_event["task"].get("next"),
+                    "PR #9999 ready for independent review",
+                )
+                review_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", review_brief_md)
+                self.assertIn(creation_brief, review_brief_md)
+                self.assertIn(
+                    "- Next: PR #9999 ready for independent review", review_brief_md
+                )
+
+                # Finalize dispatch also preserves creation brief without transcribing dynamic approval.
+                task["status"] = "review_approved"
+                task["next"] = "dynamic approval text"
+                commit_state("Codex2")
+                finalize_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001", finalization_context=True
+                )
+                self.assertIn("## Brief", finalize_brief_md)
+                self.assertIn(creation_brief, finalize_brief_md)
+                self.assertNotIn("dynamic approval text", finalize_brief_md)
+
+    @staticmethod
+    def _git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def _worktree_fixture(
+        self,
+        root: Path,
+        task_id: str,
+        brief_path: str,
+        *,
+        tracked_brief: str | None = None,
+        status_root_brief: str | None = None,
+    ) -> tuple[dict[str, object], Path, Path]:
+        status_root = root / "status"
+        source_root = root / "pantheon"
+        status_root.mkdir()
+        source_root.mkdir()
+        self._git(source_root, "init", "-b", "dev")
+        self._git(source_root, "config", "user.name", "Test")
+        self._git(source_root, "config", "user.email", "test@example.com")
+        (source_root / ".gitignore").write_text(
+            ".orchestrator/worker-runtime/\n", encoding="utf-8"
+        )
+        (source_root / "AI_COLLABORATION_GUIDE.md").write_text(
+            "worker instructions\n", encoding="utf-8"
+        )
+        if tracked_brief is not None:
+            tracked = source_root / brief_path
+            tracked.parent.mkdir(parents=True, exist_ok=True)
+            tracked.write_text(tracked_brief, encoding="utf-8")
+        self._git(source_root, "add", ".gitignore", "AI_COLLABORATION_GUIDE.md")
+        if tracked_brief is not None:
+            self._git(source_root, "add", brief_path)
+        self._git(source_root, "commit", "-m", "initial")
+        head = self._git(source_root, "rev-parse", "HEAD")
+        self._git(
+            source_root,
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/ajoe734/pantheon.git",
+        )
+        self._git(source_root, "update-ref", "refs/remotes/origin/dev", head)
+        if status_root_brief is not None:
+            src_brief = status_root / brief_path
+            src_brief.parent.mkdir(parents=True, exist_ok=True)
+            src_brief.write_text(status_root_brief, encoding="utf-8")
+
+        config = config_fixture(status_root)
+        config.update(
+            {
+                "branch_workflow": {
+                    "task_branch_prefix": "task/",
+                    "dev_branch": "dev",
+                },
+                "worker_worktrees": {
+                    "enabled": True,
+                    "root": str(root / "worker-worktrees"),
+                    "base_ref": "origin/dev",
+                    "reuse_existing": True,
+                    "execution_reasons": [
+                        supervisor.REASON_OWNED_READY,
+                        supervisor.REASON_OWNED_IN_PROGRESS,
+                        supervisor.REASON_REVIEW_READY,
+                        supervisor.REASON_OWNED_FINALIZE,
+                    ],
+                },
+                "coordination": {
+                    "repositories": {
+                        "pantheon": {"local_path": str(source_root)},
+                    }
+                },
+            }
+        )
+        return config, status_root, source_root
+
+    def _prepare_materialized_request(
+        self,
+        config: dict[str, object],
+        runtime_state: dict[str, object],
+        task: dict[str, object],
+        brief_path: str,
+        *,
+        agent_id: str,
+        reason: str,
+        queue_event_id: str,
+    ) -> supervisor.DeliveryRequest:
+        event = supervisor.build_dispatch_event(
+            task,
+            agent_id,
+            reason,
+            {str(task["id"]): task},
+            config=config,
+        )
+        request = supervisor.DeliveryRequest(
+            agent_id=agent_id.lower(),
+            provider=agent_id.lower(),
+            delivery_mode="codex",
+            message=f"wake\n\n- {brief_path}\n",
+            task_id=str(task["id"]),
+            reason=reason,
+            context_files=[brief_path],
+            target_files=list(task.get("artifacts") or []),
+            metadata={"task": event["task"], "task_generation": 1},
+        )
+        with (
+            mock.patch.object(
+                worker_workspace, "_fetch_worker_base_ref", return_value=(True, None)
+            ),
+            mock.patch.object(supervisor, "write_activity_log"),
+            mock.patch.object(
+                supervisor, "load_status", return_value={"tasks": [task]}
+            ),
+        ):
+            ok, error = supervisor.prepare_worker_workspace(
+                config,
+                runtime_state,
+                request,
+                queue_event_id=queue_event_id,
+                target_agent=agent_id,
+            )
+        self.assertTrue(ok, error)
+        return request
+
+    def test_materialized_tracked_brief_carries_canonical_brief_without_mutating_tracked_file(
+        self,
+    ) -> None:
+        import scripts.ai_status as ai_status_mod
+
+        task_id = "BRIEF-TRACKED-CTX-001"
+        brief_path = ".orchestrator/task-briefs/brief_tracked_ctx_001.md"
+        tracked_bytes = "# Tracked Brief\nImmutable reviewed static content.\n"
+        initial_brief = "canonical original task requirements"
+        replaced_brief = "coordinator clarified canonical brief via set-brief"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _status_root, _source_root = self._worktree_fixture(
+                root, task_id, brief_path, tracked_brief=tracked_bytes
+            )
+            board = ai_status_mod.default_state()
+            board["tasks"] = []
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AI_NAME": "Human/Ops",
+                    "TASK_NEXT": initial_brief,
+                    "TASK_ARTIFACTS": ".orchestrator/supervisor.py",
+                },
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_config", return_value={}
+            ), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_assign(
+                    board, [task_id, "Antigravity2", "Codex2", "Tracked brief test"]
+                )
+            task = board["tasks"][0]
+            runtime_state: dict[str, object] = {"worker_worktrees": {"leases": {}}}
+            companion_path = supervisor._generated_worker_task_brief_path(task_id)
+
+            # 1. Owner dispatch: tracked file stays read-only, companion carries canonical brief + next.
+            owner_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_READY,
+                queue_event_id="evt-tracked-1",
+            )
+            workspace = Path(str(owner_req.metadata["workspace_path"]))
+            self.assertEqual(
+                (workspace / brief_path).read_text(encoding="utf-8"), tracked_bytes
+            )
+            self.assertEqual(owner_req.context_files, [brief_path, companion_path])
+            self.assertIn(f"- {companion_path}", owner_req.message)
+            companion_text = (workspace / companion_path).read_text(encoding="utf-8")
+            self.assertIn(initial_brief, companion_text)
+            self.assertIn(f"- Next: {initial_brief}", companion_text)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+            # 2. start + note overwrite `next`; second dispatch preserves canonical brief next to new next.
+            with mock.patch.dict(
+                os.environ, {"AI_NAME": "Antigravity2"}, clear=False
+            ), mock.patch.object(ai_status_mod, "append_log"):
+                ai_status_mod.command_start(
+                    board, [task_id, "Supervisor auto-started task"]
+                )
+                ai_status_mod.command_note(board, [task_id, "Redispatch follow-up note"])
+            redispatch_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_IN_PROGRESS,
+                queue_event_id="evt-tracked-2",
+            )
+            self.assertEqual(
+                (workspace / brief_path).read_text(encoding="utf-8"), tracked_bytes
+            )
+            companion_text = (workspace / companion_path).read_text(encoding="utf-8")
+            self.assertIn(initial_brief, companion_text)
+            self.assertIn("- Next: Redispatch follow-up note", companion_text)
+            self.assertEqual(redispatch_req.metadata["task"]["brief"], initial_brief)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+            # 3. Explicit set-brief updates canonical brief on subsequent owner/reviewer/finalize dispatches.
+            with mock.patch.dict(
+                os.environ,
+                {"AI_NAME": "Human/Ops", ai_status_mod.LOCAL_HUMAN_OPS_ENV: "1"},
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_set_brief(
+                    board, [task_id, replaced_brief, "Clarified requirements"]
+                )
+            task["status"] = "review"
+            task["next"] = "PR ready for independent review"
+            review_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Codex2",
+                reason=supervisor.REASON_REVIEW_READY,
+                queue_event_id="evt-tracked-3",
+            )
+            self.assertEqual(
+                (workspace / brief_path).read_text(encoding="utf-8"), tracked_bytes
+            )
+            companion_text = (workspace / companion_path).read_text(encoding="utf-8")
+            self.assertIn(replaced_brief, companion_text)
+            self.assertNotIn(initial_brief, companion_text)
+            self.assertIn("- Next: PR ready for independent review", companion_text)
+            self.assertEqual(review_req.metadata["task"]["brief"], replaced_brief)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+            # 4. Finalize dispatch carries updated brief without transcribing dynamic approval text.
+            task["status"] = "review_approved"
+            task["next"] = "dynamic approval text must stay out of context"
+            finalize_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_FINALIZE,
+                queue_event_id="evt-tracked-4",
+            )
+            self.assertEqual(finalize_req.context_files, [brief_path, companion_path])
+            self.assertEqual(
+                (workspace / brief_path).read_text(encoding="utf-8"), tracked_bytes
+            )
+            finalize_text = (workspace / companion_path).read_text(encoding="utf-8")
+            self.assertIn(replaced_brief, finalize_text)
+            self.assertNotIn("dynamic approval text", finalize_text)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+    def test_materialized_status_root_static_brief_carries_canonical_brief_across_dispatches(
+        self,
+    ) -> None:
+        import scripts.ai_status as ai_status_mod
+
+        task_id = "BRIEF-STATIC-SRC-001"
+        brief_path = ".orchestrator/task-briefs/brief_static_src_001.md"
+        static_bytes = "# Static Status-Root Brief\nLegacy packet summary.\n"
+        initial_brief = "canonical original task requirements"
+        replaced_brief = "updated canonical requirements from set-brief"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, status_root, _source_root = self._worktree_fixture(
+                root,
+                task_id,
+                brief_path,
+                tracked_brief=None,
+                status_root_brief=static_bytes,
+            )
+            board = ai_status_mod.default_state()
+            board["tasks"] = []
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AI_NAME": "Human/Ops",
+                    "TASK_NEXT": initial_brief,
+                    "TASK_ARTIFACTS": ".orchestrator/supervisor.py",
+                },
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_config", return_value={}
+            ), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_assign(
+                    board, [task_id, "Antigravity2", "Codex2", "Static source brief test"]
+                )
+            task = board["tasks"][0]
+            runtime_state: dict[str, object] = {"worker_worktrees": {"leases": {}}}
+            generated_path = supervisor._generated_worker_task_brief_path(task_id)
+
+            # Owner dispatch enriches the ignored runtime copy without modifying status_root.
+            owner_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_READY,
+                queue_event_id="evt-static-1",
+            )
+            workspace = Path(str(owner_req.metadata["workspace_path"]))
+            self.assertEqual(owner_req.context_files, [generated_path])
+            materialized_text = (workspace / generated_path).read_text(encoding="utf-8")
+            self.assertIn("Legacy packet summary.", materialized_text)
+            self.assertIn("## Brief", materialized_text)
+            self.assertIn(initial_brief, materialized_text)
+            self.assertIn(f"- Next: {initial_brief}", materialized_text)
+            self.assertEqual(
+                (status_root / brief_path).read_text(encoding="utf-8"), static_bytes
+            )
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+            # start + note then second dispatch keeps original brief next to new next.
+            with mock.patch.dict(
+                os.environ, {"AI_NAME": "Antigravity2"}, clear=False
+            ), mock.patch.object(ai_status_mod, "append_log"):
+                ai_status_mod.command_start(board, [task_id, "Supervisor auto-started"])
+                ai_status_mod.command_note(board, [task_id, "Second dispatch note"])
+            self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_IN_PROGRESS,
+                queue_event_id="evt-static-2",
+            )
+            materialized_text = (workspace / generated_path).read_text(encoding="utf-8")
+            self.assertIn("Legacy packet summary.", materialized_text)
+            self.assertIn(initial_brief, materialized_text)
+            self.assertIn("- Next: Second dispatch note", materialized_text)
+            self.assertEqual(
+                (status_root / brief_path).read_text(encoding="utf-8"), static_bytes
+            )
+
+            # Explicit set-brief then reviewer dispatch reflects updated canonical brief.
+            with mock.patch.dict(
+                os.environ,
+                {"AI_NAME": "Human/Ops", ai_status_mod.LOCAL_HUMAN_OPS_ENV: "1"},
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_set_brief(
+                    board, [task_id, replaced_brief, "Updated brief"]
+                )
+            task["status"] = "review"
+            task["next"] = "Review static-source task"
+            self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Codex2",
+                reason=supervisor.REASON_REVIEW_READY,
+                queue_event_id="evt-static-3",
+            )
+            materialized_text = (workspace / generated_path).read_text(encoding="utf-8")
+            self.assertIn(replaced_brief, materialized_text)
+            self.assertNotIn(initial_brief, materialized_text)
+            self.assertIn("- Next: Review static-source task", materialized_text)
+
+            # Finalize dispatch keeps updated brief without dynamic approval next.
+            task["status"] = "review_approved"
+            task["next"] = "dynamic approval text"
+            self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_FINALIZE,
+                queue_event_id="evt-static-4",
+            )
+            finalize_text = (workspace / generated_path).read_text(encoding="utf-8")
+            self.assertIn(replaced_brief, finalize_text)
+            self.assertNotIn("dynamic approval text", finalize_text)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+    def test_external_repo_static_brief_inlines_canonical_brief_without_dirtying_worktree(
+        self,
+    ) -> None:
+        task_id = "FE-BRIEF-STATIC-001"
+        brief_path = ".orchestrator/task-briefs/fe_brief_static_001.md"
+        static_bytes = "# External Static Brief\nOriginal static notes.\n"
+        canonical_brief = "canonical execute-plans original task requirements"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status_root = root / "pantheon"
+            execute_root = root / "execute-plans"
+            status_root.mkdir()
+            execute_root.mkdir()
+            (status_root / brief_path).parent.mkdir(parents=True, exist_ok=True)
+            (status_root / brief_path).write_text(static_bytes, encoding="utf-8")
+            self._git(execute_root, "init", "-b", "dev")
+            self._git(execute_root, "config", "user.name", "Test")
+            self._git(execute_root, "config", "user.email", "test@example.com")
+            (execute_root / "README.md").write_text("execute plans\n", encoding="utf-8")
+            self._git(execute_root, "add", "README.md")
+            self._git(execute_root, "commit", "-m", "initial")
+            self._git(
+                execute_root,
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ajoe734/execute-plans.git",
+            )
+            self._git(execute_root, "update-ref", "refs/remotes/origin/dev", "HEAD")
+
+            config = config_fixture(status_root)
+            config.update(
+                {
+                    "branch_workflow": {
+                        "task_branch_prefix": "task/",
+                        "dev_branch": "dev",
+                    },
+                    "worker_worktrees": {
+                        "enabled": True,
+                        "root": str(root / "worker-worktrees"),
+                        "base_ref": "origin/dev",
+                        "reuse_existing": True,
+                        "execution_reasons": [supervisor.REASON_OWNED_READY],
+                    },
+                    "coordination": {
+                        "repositories": {
+                            "execute_plans": {"local_path": str(execute_root)}
+                        }
+                    },
+                }
+            )
+            task = task_fixture(task_id)
+            task["brief"] = canonical_brief
+            task["next"] = "Supervisor auto-started FE task"
+            task["artifacts"] = ["execute-plans/src/App.tsx"]
+            request = supervisor.DeliveryRequest(
+                agent_id="codex",
+                provider="codex",
+                delivery_mode="codex",
+                message=f"wake\n- {brief_path}\n",
+                task_id=task_id,
+                reason=supervisor.REASON_OWNED_READY,
+                context_files=[brief_path],
+                target_files=list(task["artifacts"]),
+                metadata={"task": task, "task_generation": 1},
+            )
+            runtime_state: dict[str, object] = {"worker_worktrees": {"leases": {}}}
+            with (
+                mock.patch.object(
+                    worker_workspace,
+                    "_fetch_worker_base_ref",
+                    return_value=(True, None),
+                ),
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(
+                    supervisor, "load_status", return_value={"tasks": [task]}
+                ),
+            ):
+                ok, error = supervisor.prepare_worker_workspace(
+                    config,
+                    runtime_state,
+                    request,
+                    queue_event_id="evt-ext-static",
+                    target_agent="Codex",
+                )
+            self.assertTrue(ok, error)
+            workspace = Path(str(request.metadata["workspace_path"]))
+            self.assertIn(canonical_brief, request.message)
+            self.assertIn("- Next: Supervisor auto-started FE task", request.message)
+            self.assertEqual(
+                (status_root / brief_path).read_text(encoding="utf-8"), static_bytes
+            )
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+
+class StructuredPrResultPrecedenceTests(unittest.TestCase):
+    """RC4 WP4.3 regressions for structured PR result precedence over log_scrape hints."""
+
+    @staticmethod
+    def _setup_env(tmp_dir: str, initial_status: dict[str, Any]) -> dict[str, Any]:
+        temp_root = Path(tmp_dir)
+        status_root = temp_root / "status"
+        (status_root / ".orchestrator").mkdir(parents=True)
+        (temp_root / "runtime").mkdir(parents=True)
+        config = config_fixture(status_root)
+        config["agents"]["antigravity"] = {
+            "id": "antigravity",
+            "display_name": "Antigravity",
+            "provider": "antigravity",
+            "adapter": "antigravity",
+            "max_parallel": 2,
+        }
+        config["agents"]["antigravity2"] = {
+            "id": "antigravity2",
+            "display_name": "Antigravity2",
+            "provider": "antigravity2",
+            "adapter": "antigravity",
+            "max_parallel": 2,
+        }
+        event_log = temp_root / "runtime" / "tasks.jsonl"
+        config["task_state_store"] = {
+            "mode": "authoritative",
+            "event_log": str(event_log),
+        }
+        supervisor.rewrite_task_state_store.append_state_commit(
+            event_log, initial_status, source="test-seed"
+        )
+        Path(config["paths"]["status_file"]).write_text(
+            json.dumps(initial_status), encoding="utf-8"
+        )
+        return config
+
+    @staticmethod
+    def _w2_scraped_citation_line() -> str:
+        return json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "type": "agent_response",
+                    "text_delta": (
+                        "Rebased onto merged prerequisite "
+                        "https://github.com/ajoe734/pantheon/pull/8444.\n\n"
+                        "Prior base commits verified."
+                    ),
+                },
+            }
+        )
+
+    def test_two_pass_w2_scraped_pr_hint_is_superseded_by_valid_structured_result(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        actual_pr = "https://github.com/ajoe734/pantheon/pull/8437"
+        expected_scraped = "https://github.com/ajoe734/pantheon/pull/8444.\\n\\nPrior"
+        result_envelopes = {
+            "agy_stream_json": {
+                "event": "result",
+                "result": {"status": "success", "pr_url": actual_pr},
+            },
+            "claude_stream_json": {
+                "type": "result",
+                "subtype": "success",
+                "pr_url": actual_pr,
+            },
+        }
+        for label, result_event in result_envelopes.items():
+            for reason in (supervisor.REASON_OWNED_IN_PROGRESS, supervisor.REASON_OWNED_READY):
+                with self.subTest(envelope=label, reason=reason), tempfile.TemporaryDirectory() as tmp_dir:
+                    log_path = Path(tmp_dir) / "worker.log"
+                    citation_line = self._w2_scraped_citation_line()
+                    result_line = json.dumps(result_event)
+
+                    # Control: structured result only records authoritative PR immediately.
+                    ctrl_log = Path(tmp_dir) / "control.log"
+                    ctrl_log.write_text(result_line + "\n", encoding="utf-8")
+                    ctrl_worker = {
+                        "log_path": str(ctrl_log),
+                        "request_snapshot": {"reason": reason},
+                    }
+                    supervisor.update_from_log({}, ctrl_worker, now=now)
+                    self.assertEqual(ctrl_worker["pr_url"], actual_pr)
+                    self.assertEqual(ctrl_worker["pr_url_source"], "result_payload")
+                    self.assertTrue(ctrl_worker["prepared_review_head"])
+                    self.assertTrue(supervisor.worker_prepared_review_head(ctrl_worker))
+
+                    # Pass 1: quoted prerequisite PR #8444 with JSON escapes is scraped as a hint.
+                    log_path.write_text(citation_line + "\n", encoding="utf-8")
+                    worker = {
+                        "log_path": str(log_path),
+                        "request_snapshot": {"reason": reason},
+                    }
+                    supervisor.update_from_log({}, worker, now=now)
+                    self.assertEqual(worker["pr_url"], expected_scraped)
+                    self.assertEqual(worker["pr_url_source"], "log_scrape")
+                    self.assertNotIn("prepared_review_head", worker)
+                    self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+                    # Pass 2: valid structured result supersedes the scraped #8444 hint.
+                    log_path.write_text(citation_line + "\n" + result_line + "\n", encoding="utf-8")
+                    self.assertTrue(supervisor.update_from_log({}, worker, now=now))
+                    self.assertEqual(worker["pr_url"], actual_pr)
+                    self.assertEqual(worker["pr_url_source"], "result_payload")
+                    self.assertTrue(worker["prepared_review_head"])
+                    self.assertTrue(supervisor.worker_prepared_review_head(worker))
+
+                    # Pass 3 (reread + later prose mentioning other PRs): authoritative evidence stays intact.
+                    trailing_prose = (
+                        json.dumps(
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "type": "agent_response",
+                                    "text_delta": "Follow-up prose citing https://github.com/ajoe734/pantheon/pull/8445",
+                                },
+                            }
+                        )
+                        + "\nPlain trailing line https://github.com/ajoe734/pantheon/pull/8446\n"
+                    )
+                    log_path.write_text(
+                        citation_line + "\n" + result_line + "\n" + trailing_prose,
+                        encoding="utf-8",
+                    )
+                    self.assertFalse(supervisor.update_from_log({}, worker, now=now))
+                    self.assertEqual(worker["pr_url"], actual_pr)
+                    self.assertEqual(worker["pr_url_source"], "result_payload")
+                    self.assertTrue(worker["prepared_review_head"])
+                    self.assertTrue(supervisor.worker_prepared_review_head(worker))
+
+    def test_mention_only_log_stays_untrusted_and_does_not_mutate_canonical_status(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            task = task_fixture(
+                task_id="TASK-MENTION-ONLY-1",
+                status="in_progress",
+                owner="Antigravity",
+                reviewer="Codex",
+            )
+            config = self._setup_env(tmp_dir, {"tasks": [task], "blockers": []})
+            log_path = Path(tmp_dir) / "mention.log"
+            citation_line = self._w2_scraped_citation_line()
+            result_without_pr = json.dumps(
+                {"event": "result", "result": {"status": "success"}}
+            )
+            log_path.write_text(citation_line + "\n" + result_without_pr + "\n", encoding="utf-8")
+            worker = {
+                "run_id": "run-mention-only-1",
+                "task_id": "TASK-MENTION-ONLY-1",
+                "provider": "antigravity",
+                "agent_id": "antigravity",
+                "status": "running",
+                "task_generation": 1,
+                "log_path": str(log_path),
+                "request_snapshot": {
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "task_generation": 1,
+                },
+            }
+            supervisor.update_from_log(config, worker, now=now)
+            self.assertEqual(worker["pr_url_source"], "log_scrape")
+            self.assertNotIn("prepared_review_head", worker)
+            self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+            # Defense-in-depth: even a stale prepared_review_head flag cannot elevate log_scrape.
+            self.assertFalse(
+                supervisor.worker_prepared_review_head(
+                    {**worker, "prepared_review_head": True}
+                )
+            )
+
+            state = runtime_state.default_state()
+            with (
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+                mock.patch.object(supervisor, "finalize_queue_event_record"),
+            ):
+                outcome = supervisor.poll_worker_completion_stage(
+                    config,
+                    state,
+                    worker,
+                    task_map={"TASK-MENTION-ONLY-1": task},
+                    redispatch_statuses={"in_progress"},
+                )
+
+            self.assertEqual(outcome, {"changed": True, "stop": True})
+            self.assertEqual(worker["last_error"], supervisor.GENERIC_WORKER_EXIT_REASON)
+            persisted = supervisor.load_status(config)
+            self.assertEqual(persisted["tasks"][0]["status"], "in_progress")
+            self.assertEqual(persisted.get("blockers") or [], [])
+
+    def test_rejected_structured_pr_url_leaves_handoff_flag_and_canonical_state_untouched(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        rejected_values: list[tuple[str, Any]] = [
+            ("foreign_repo_url", "https://github.com/other/repo/pull/999"),
+            ("whitespace_only", "   "),
+            ("non_string", 12345),
+        ]
+        for label, bad_url in rejected_values:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp_dir:
+                task = task_fixture(
+                    task_id="TASK-REJECTED-PR-1",
+                    status="in_progress",
+                    owner="Antigravity",
+                    reviewer="Codex",
+                )
+                config = self._setup_env(tmp_dir, {"tasks": [task], "blockers": []})
+                bad_result = json.dumps(
+                    {"event": "result", "result": {"status": "success", "pr_url": bad_url}}
+                )
+
+                # Subcase 1: rejected structured URL alone leaves pr_url and handoff flags empty.
+                alone_log = Path(tmp_dir) / "alone.log"
+                alone_log.write_text(bad_result + "\n", encoding="utf-8")
+                alone_worker = {
+                    "log_path": str(alone_log),
+                    "request_snapshot": {"reason": supervisor.REASON_OWNED_IN_PROGRESS},
+                }
+                supervisor.update_from_log(config, alone_worker, now=now)
+                self.assertIsNone(alone_worker["pr_url"])
+                self.assertNotIn("pr_url_source", alone_worker)
+                self.assertNotIn("prepared_review_head", alone_worker)
+                self.assertFalse(supervisor.worker_prepared_review_head(alone_worker))
+
+                # Subcase 2: rejected structured URL + prose mention must not poison prepared_review_head.
+                combo_log = Path(tmp_dir) / "combo.log"
+                combo_log.write_text(
+                    self._w2_scraped_citation_line() + "\n" + bad_result + "\n",
+                    encoding="utf-8",
+                )
+                combo_worker = {
+                    "log_path": str(combo_log),
+                    "request_snapshot": {"reason": supervisor.REASON_OWNED_IN_PROGRESS},
+                }
+                supervisor.update_from_log(config, combo_worker, now=now)
+                self.assertEqual(combo_worker["pr_url_source"], "log_scrape")
+                self.assertNotIn("prepared_review_head", combo_worker)
+                self.assertFalse(supervisor.worker_prepared_review_head(combo_worker))
+
+                # Subcase 3: two-pass scraped hint followed by rejected structured URL leaves state untouched.
+                two_pass_log = Path(tmp_dir) / "two_pass.log"
+                two_pass_log.write_text(self._w2_scraped_citation_line() + "\n", encoding="utf-8")
+                worker = {
+                    "run_id": "run-rejected-1",
+                    "task_id": "TASK-REJECTED-PR-1",
+                    "provider": "antigravity",
+                    "agent_id": "antigravity",
+                    "status": "running",
+                    "task_generation": 1,
+                    "log_path": str(two_pass_log),
+                    "request_snapshot": {
+                        "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                        "task_generation": 1,
+                    },
+                }
+                supervisor.update_from_log(config, worker, now=now)
+                hint_before = worker["pr_url"]
+                two_pass_log.write_text(
+                    self._w2_scraped_citation_line() + "\n" + bad_result + "\n",
+                    encoding="utf-8",
+                )
+                supervisor.update_from_log(config, worker, now=now)
+                self.assertEqual(worker["pr_url"], hint_before)
+                self.assertEqual(worker["pr_url_source"], "log_scrape")
+                self.assertNotIn("prepared_review_head", worker)
+                self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+                state = runtime_state.default_state()
+                with (
+                    mock.patch.object(supervisor, "write_activity_log"),
+                    mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+                    mock.patch.object(supervisor, "finalize_queue_event_record"),
+                ):
+                    outcome = supervisor.poll_worker_completion_stage(
+                        config,
+                        state,
+                        worker,
+                        task_map={"TASK-REJECTED-PR-1": task},
+                        redispatch_statuses={"in_progress"},
+                    )
+                self.assertEqual(outcome, {"changed": True, "stop": True})
+                self.assertEqual(worker["last_error"], supervisor.GENERIC_WORKER_EXIT_REASON)
+                persisted = supervisor.load_status(config)
+                self.assertEqual(persisted["tasks"][0]["status"], "in_progress")
+                self.assertEqual(persisted.get("blockers") or [], [])
+
+    def test_two_pass_supersede_records_fenced_missing_handoff_for_actual_pr_without_review_mutation(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        actual_pr = "https://github.com/ajoe734/pantheon/pull/8437"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            task = task_fixture(
+                task_id="TASK-W2-SUPERSEDE-1",
+                status="in_progress",
+                owner="Antigravity",
+                reviewer="Codex",
+            )
+            config = self._setup_env(tmp_dir, {"tasks": [task], "blockers": []})
+            log_path = Path(tmp_dir) / "w2.log"
+            citation_line = self._w2_scraped_citation_line()
+            result_line = json.dumps(
+                {
+                    "event": "result",
+                    "result": {"status": "success", "pr_url": actual_pr},
+                }
+            )
+            worker = {
+                "run_id": "antigravity2-20261204T154926Z-72d2ca73",
+                "task_id": "TASK-W2-SUPERSEDE-1",
+                "provider": "antigravity",
+                "agent_id": "antigravity",
+                "status": "running",
+                "task_generation": 1,
+                "log_path": str(log_path),
+                "request_snapshot": {
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "task_generation": 1,
+                },
+            }
+
+            # Pass 1: scraped prerequisite PR #8444 hint does not arm prepared-head.
+            log_path.write_text(citation_line + "\n", encoding="utf-8")
+            supervisor.update_from_log(config, worker, now=now)
+            self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+            # Pass 2: structured #8437 result supersedes the hint and arms missing-handoff guard.
+            log_path.write_text(citation_line + "\n" + result_line + "\n", encoding="utf-8")
+            supervisor.update_from_log(config, worker, now=now)
+            self.assertEqual(worker["pr_url"], actual_pr)
+            self.assertEqual(worker["pr_url_source"], "result_payload")
+            self.assertTrue(supervisor.worker_prepared_review_head(worker))
+
+            state = runtime_state.default_state()
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", return_value=True),
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(supervisor, "finalize_queue_event_record"),
+            ):
+                outcome = supervisor.poll_worker_completion_stage(
+                    config,
+                    state,
+                    worker,
+                    task_map={"TASK-W2-SUPERSEDE-1": task},
+                    redispatch_statuses={"in_progress"},
+                )
+
+            self.assertEqual(outcome, {"changed": True, "stop": True})
+            self.assertEqual(worker["last_error"], supervisor.MISSING_HANDOFF_EXIT_REASON)
+            persisted = supervisor.load_status(config)
+            persisted_task = persisted["tasks"][0]
+            # Records fenced missing_handoff hold only — never auto-moves to review/approved/done.
+            self.assertEqual(persisted_task["status"], "blocked")
+            self.assertEqual(persisted_task["waiting_for"], "Codex")
+            self.assertNotIn("delivery_binding", persisted_task)
+            self.assertNotIn("review_binding", persisted_task)
+            self.assertEqual(len(persisted["blockers"]), 1)
+            blocker = persisted["blockers"][0]
+            self.assertEqual(blocker["blocker_kind"], "missing_handoff")
+            self.assertEqual(blocker["pr_url"], actual_pr)
+            self.assertIn(actual_pr, blocker["message"])
+            self.assertNotIn("8444", blocker["message"])
+
+    def test_finalize_and_reviewer_dispatches_stay_excluded_after_two_pass_supersede(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        actual_pr = "https://github.com/ajoe734/pantheon/pull/8437"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            task = task_fixture(
+                task_id="TASK-FINALIZE-EXCL-1",
+                status="review_approved",
+                owner="Antigravity",
+                reviewer="Codex",
+            )
+            config = self._setup_env(tmp_dir, {"tasks": [task], "blockers": []})
+            log_path = Path(tmp_dir) / "finalize.log"
+            citation_line = self._w2_scraped_citation_line()
+            result_line = json.dumps(
+                {"event": "result", "result": {"status": "success", "pr_url": actual_pr}}
+            )
+
+            for excluded_reason in (supervisor.REASON_OWNED_FINALIZE, "review_ready_dispatch"):
+                with self.subTest(reason=excluded_reason):
+                    worker = {
+                        "run_id": f"run-{excluded_reason}",
+                        "task_id": "TASK-FINALIZE-EXCL-1",
+                        "provider": "antigravity",
+                        "agent_id": "antigravity",
+                        "status": "running",
+                        "task_generation": 1,
+                        "log_path": str(log_path),
+                        "request_snapshot": {
+                            "reason": excluded_reason,
+                            "task_generation": 1,
+                        },
+                    }
+                    log_path.write_text(citation_line + "\n", encoding="utf-8")
+                    supervisor.update_from_log(config, worker, now=now)
+                    log_path.write_text(citation_line + "\n" + result_line + "\n", encoding="utf-8")
+                    supervisor.update_from_log(config, worker, now=now)
+                    self.assertEqual(worker["pr_url"], actual_pr)
+                    self.assertEqual(worker["pr_url_source"], "result_payload")
+                    self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+            # Owner finalize exit on review_approved must not record a missing-handoff blocker.
+            finalize_worker = {
+                "run_id": "run-finalize-boundary",
+                "task_id": "TASK-FINALIZE-EXCL-1",
+                "provider": "antigravity",
+                "agent_id": "antigravity",
+                "status": "running",
+                "task_generation": 1,
+                "log_path": str(log_path),
+                "request_snapshot": {
+                    "reason": supervisor.REASON_OWNED_FINALIZE,
+                    "task_generation": 1,
+                },
+            }
+            supervisor.update_from_log(config, finalize_worker, now=now)
+            state = runtime_state.default_state()
+            with (
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+                mock.patch.object(supervisor, "finalize_queue_event_record"),
+            ):
+                outcome = supervisor.poll_worker_completion_stage(
+                    config,
+                    state,
+                    finalize_worker,
+                    task_map={"TASK-FINALIZE-EXCL-1": task},
+                    redispatch_statuses={"review_approved"},
+                )
+            self.assertEqual(outcome, {"changed": True, "stop": True})
+            self.assertNotEqual(
+                finalize_worker.get("last_error"), supervisor.MISSING_HANDOFF_EXIT_REASON
+            )
+            persisted = supervisor.load_status(config)
+            self.assertEqual(persisted["tasks"][0]["status"], "review_approved")
+            self.assertEqual(persisted.get("blockers") or [], [])
+
+    def test_drain_assistant_dev_packet_inbox_surfaces_sanitized_tool_gap_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            (repo_root / "ai-status.json").write_text('{"tasks": []}\n', encoding="utf-8")
+            (repo_root / "ai-activity-log.jsonl").write_text("", encoding="utf-8")
+            config = {
+                "status_file": str(repo_root / "ai-status.json"),
+                "activity_log": str(repo_root / "ai-activity-log.jsonl"),
+                "assistant_dev_bridge": {"enabled": True, "max_packets_per_tick": 2},
+                "coordination": {
+                    "repositories": {
+                        "pantheon": {
+                            "display_name": "pantheon",
+                            "path": str(repo_root),
+                            "default_branch": "dev",
+                        }
+                    }
+                },
+            }
+            fake_drain_result = {
+                "status": "drained",
+                "inbox": str(repo_root / ".orchestrator" / "assistant-dev-packets"),
+                "processedCount": 1,
+                "errorCount": 0,
+                "dryRun": False,
+                "packets": [
+                    {
+                        "packetId": "persona-tool-gap-tcr-abc-v1",
+                        "status": "processed",
+                        "result": {
+                            "auditRefs": {
+                                "materializationReadback": {
+                                    "status": "verified",
+                                    "taskIds": ["PERSONA-TOOL-GAP-ABCDEF1234-V1"],
+                                }
+                            }
+                        },
+                        "personaToolGapReceipt": {
+                            "schema_version": "persona_tool_gap_engineering_receipt.v1",
+                            "request_id": "tcr-abc",
+                            "version": 1,
+                            "tenant_id": "tenant-alpha",
+                            "persona_id": "persona-alpha",
+                            "capability_gap_type": "missing_mcp_facade",
+                            "routing_outcome": "admitted_engineering_task",
+                            "target_owner": "research_worker_gateway_owner",
+                            "engineering_task_id": "PERSONA-TOOL-GAP-ABCDEF1234-V1",
+                            "engineering_task_status": "todo",
+                            "profile_changed": False,
+                        },
+                    }
+                ],
+                "errors": [],
+            }
+            state: dict[str, object] = {}
+            activity_events: list[dict[str, object]] = []
+            with (
+                mock.patch.object(
+                    supervisor,
+                    "status_command_runtime_env",
+                    return_value={"PANTHEON_COMMAND_ROOT": str(repo_root)},
+                ),
+                mock.patch(
+                    "development_bridge.dev_bridge_inbox.drain_task_packet_inbox",
+                    return_value=fake_drain_result,
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "write_activity_log",
+                    side_effect=lambda _cfg, event: activity_events.append(event),
+                ),
+            ):
+                changed = supervisor.drain_assistant_dev_packet_inbox(config, state)
+
+            self.assertTrue(changed)
+            bridge_state = state["assistant_dev_bridge"]
+            assert isinstance(bridge_state, dict)
+            self.assertEqual(len(bridge_state["last_tool_gap_receipts"]), 1)
+            self.assertEqual(bridge_state["last_tool_gap_receipts"][0]["request_id"], "tcr-abc")
+            self.assertEqual(len(activity_events), 1)
+            event = activity_events[0]
+            self.assertEqual(event["type"], "assistant_dev_packet_inbox_drained")
+            self.assertEqual(event["tool_capability_request_ids"], ["tcr-abc"])
+            self.assertEqual(event["tool_gap_receipts"][0]["engineering_task_id"], "PERSONA-TOOL-GAP-ABCDEF1234-V1")
+            self.assertIs(event["tool_gap_receipts"][0]["profile_changed"], False)
 
 
 if __name__ == "__main__":
