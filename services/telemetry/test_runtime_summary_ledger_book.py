@@ -125,8 +125,34 @@ class StoreRules(unittest.TestCase):
         reopened = RuntimeSummaryProjectionStore(str(self.path))
         self.assertEqual(reopened._summaries[key_of(reopened)]["ledger_book"], self.book())
 
-    def test_rollover_drops_a_book_of_another_verified_account_and_keeps_the_same_one(self):
-        # unit-level: the store keeps ledger_book across a binding replacement of the same account.
+    def _rollover(self, *, first_account_error, lineage):
+        store = RuntimeSummaryProjectionStore(None)
+        store.project_event(heartbeat(facts(5, binding_lineage=("rb",))))
+        summary = store._summaries[key_of(store)]
+        summary["ledger_book"]["paper_account"] = None if first_account_error else IDENTITY
+        if first_account_error:
+            summary["_paper_account_recovery_error"] = "paper_account_history_page_timeout"
+        event = heartbeat(REFUSED, n=2, at="2026-12-04T02:00:00Z", binding="rb2")
+        event["rollback_parent"] = "rb"  # explicit replacement lineage so the rollover is accepted
+        if lineage is not None:
+            event["metadata"]["account_facts"] = facts(6, binding_lineage=lineage)
+        store.project_event(event)
+        return store._summaries[key_of(store)].get("ledger_book")
+
+    def test_rollover_to_another_account_never_carries_the_book_even_without_a_recovered_book(self):
+        # Account B's first snapshot does not show Account A's binding in its lineage.
+        for stored_without_account in (False, True):
+            book = self._rollover(first_account_error=stored_without_account, lineage=("rb2",))
+            self.assertEqual(book["revision"], 6)  # B's own book only
+            self.assertEqual(book["account_facts"]["binding_lineage"], ["rb2"])
+            self.assertIsNone(self._rollover(first_account_error=stored_without_account, lineage=None))
+
+    def test_rollover_in_the_same_account_keeps_and_advances_the_book(self):
+        for stored_without_account in (False, True):
+            book = self._rollover(first_account_error=stored_without_account, lineage=("rb", "rb2"))
+            self.assertEqual((book["revision"], book["binding_id"]), (6, "rb2"))
+
+    def test_store_keeps_the_same_account_across_binding_replacement(self):
         current = {"ledger_book": {"revision": 5, "binding_id": "rb", "paper_account": IDENTITY,
                                    "account_facts": facts(5)}}
         rs._store_ledger_book(current, facts(6, binding_lineage=("rb", "rb2")), event_time="2026-12-04T02:00:00Z",

@@ -2024,10 +2024,22 @@ class RuntimeSummaryProjectionStore:
                 for key in _PAPER_ACCOUNT_BOOK_KEYS:
                     current.pop(key, None)
                 kept_book = current.get("ledger_book")
-                new_account = (recovered_book or {}).get("_paper_account")
-                if (isinstance(kept_book, dict) and kept_book.get("paper_account")
-                        and new_account and kept_book["paper_account"] != new_account):
-                    current.pop("ledger_book", None)  # never carried to another account
+                if isinstance(kept_book, dict):
+                    new_account = (recovered_book or {}).get("_paper_account")
+                    kept_account = kept_book.get("paper_account")
+                    incoming = metadata.get("account_facts")
+                    incoming_lineage = incoming.get("binding_lineage") if isinstance(incoming, dict) else None
+                    lineage_proof = isinstance(incoming_lineage, (list, tuple)) and (
+                        existing_binding in incoming_lineage or kept_book.get("binding_id") in incoming_lineage
+                    )
+                    conflict = bool(kept_account and new_account and kept_account != new_account)
+                    proven_same = not conflict and (
+                        verified_forward
+                        or bool(kept_account and new_account and kept_account == new_account)
+                        or lineage_proof
+                    )
+                    if not proven_same:
+                        current.pop("ledger_book", None)  # never carried to another account
 
                 self._set_binding_boundary(
                     current,

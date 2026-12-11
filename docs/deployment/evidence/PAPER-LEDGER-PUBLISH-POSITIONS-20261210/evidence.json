@@ -122,12 +122,18 @@
     },
     {
       "test": "scripts/test_dev_acceptance_stage.py (probe inventory, container service list, container_probes 11 -> 12)",
-      "why": "a new repo probe with a compose service is listed; this file is not in the task artifact list, the three edits are mechanical inventory counts and need reviewer attention"
+      "why": "a new repo probe with a compose service is listed; this file is now in the task artifact contract; the three edits are mechanical inventory counts"
     }
   ],
+  "review_rework_20261211": [
+    "acceptance 10: on binding rollover ledger_book is dropped unless proven the same account (verified forward, same recovered paper_account, or incoming binding_lineage naming the old binding) and never when accounts conflict; tests StoreRules.test_rollover_* drive project_event for same-account and other-account rollovers, also with the book stored during _paper_account_recovery_error (paper_account null)",
+    "acceptance 5: TurnoverSessions.test_verified_closed_segment_turnover_is_counted_from_its_events replays a real verified closed ancestor segment with a pnl_snapshot and asserts its turnover",
+    "acceptance 1: PublishedBookIsThePersistedBook.test_forced_liquidation_cash_change_is_never_visible_before_it_is_saved triggers a real paper_forced_liquidation and reads account_facts inside the event sink and the write hook",
+    "test_rebuild_adoption_fill_in_and_lineage waits 5 ms before the missing-file rebuild"
+  ],
   "tests_run": {
-    "services/execution/lean_runtime": "1217 passed, 1 skipped",
-    "services/telemetry": "759 passed, 3 skipped",
+    "services/execution/lean_runtime": "1197 passed, 23 skipped (rework run, this environment skips more; was 1217 passed, 1 skipped)",
+    "services/telemetry": "761 passed, 3 skipped",
     "acceptance (new probe test, pool risk snapshot day, drawdown ladder)": "70 passed",
     "scripts/test_dev_acceptance_stage.py": "120 passed",
     "not run": "services/control-plane/bff full suite: collection error in an unrelated test module (test_persona_paper_owner_lifecycle_contract.py) in this environment"

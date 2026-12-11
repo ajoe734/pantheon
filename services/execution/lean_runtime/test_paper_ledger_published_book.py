@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -139,6 +140,50 @@ class PublishedBookIsThePersistedBook(_Base):
         facts = svc._account_facts()
         self.assertEqual(facts["positions"][0]["quantity"], 150.0)
         self.assertEqual(facts, {**_disk_book(self.path), "unavailable_reason": None})
+
+    def test_forced_liquidation_cash_change_is_never_visible_before_it_is_saved(self):
+        """paper_forced_liquidation changes cash and publishes its event before the final persist."""
+        seen = {}
+
+        def sink(event):
+            if event.event_type == "paper_forced_liquidation":
+                seen["event"] = svc._account_facts()
+                seen["event_disk"] = _disk_book(self.path)
+                seen["event_live_cash"] = a._cash
+
+        a = self.algo(event_sink=sink, in_process_broker=True, futures_costs_enabled=False)
+        a._cash = a._initial_cash = 40_000.0
+        svc = _service(a)
+        real_write = pr.atomic_write_text
+        writes = []
+
+        def checked_write(path, text):
+            facts = svc._account_facts()
+            disk = _disk_book(path)
+            writes.append(facts["ledger_revision"])
+            self.assertEqual({k: facts[k] for k in disk if k != "unavailable_reason"},
+                             {k: v for k, v in disk.items() if k != "unavailable_reason"})
+            real_write(path, text)
+
+        _future(a, "buy", 2247.0)
+        a.MarkFuturesSession("2026-11-09", {FUT: 1940.0})  # margin call
+        before = svc._account_facts()
+        self.assertEqual(before, {**_disk_book(self.path), "unavailable_reason": None})
+        patcher = mock.patch.object(pr, "atomic_write_text", checked_write)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        a.MarkFuturesSession("2026-11-10", {FUT: 1935.0})  # forced liquidation
+        self.assertIn("event", seen)
+        # at the event the in-memory book is already liquidated, the published one is still the saved one
+        self.assertNotEqual(seen["event_live_cash"], seen["event"]["cash"])
+        self.assertEqual(seen["event"]["cash"], before["cash"])
+        self.assertEqual(seen["event"]["positions"], before["positions"])
+        self.assertEqual(seen["event"]["ledger_revision"], seen["event_disk"]["ledger_revision"])
+        after = svc._account_facts()
+        self.assertEqual(after["positions"], [])
+        self.assertEqual(after["cash"], a._cash)
+        self.assertGreater(after["ledger_revision"], before["ledger_revision"])
+        self.assertEqual(after, {**_disk_book(self.path), "unavailable_reason": None})
 
     def test_failed_persist_keeps_old_book_and_refuses(self):
         a = self.algo()
@@ -323,6 +368,39 @@ class TurnoverSessions(_Base):
         self.assertEqual(rep._turnover_by_session, live._turnover_by_session)
         self.assertEqual(rep._turnover_by_session, {"2026-11-30": 600.0, "2026-12-02": 200.0})
 
+    def test_verified_closed_segment_turnover_is_counted_from_its_events(self):
+        bindings = _tpr.PaperAccountCarryTest.native_bindings()
+        identity = paper_account_identity(bindings[-1])
+        base = {k: v for k, v in identity.items() if k != "deployment_mode"}
+
+        def ev(eid, bid, qty, price, created, count, cash, as_of, legacy):
+            meta = {"symbol": SYM, "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": count,
+                    "ledger_cash": cash, "paper_account": identity, "ledger_initial_cash": 1_000_000.0,
+                    "order_type": "market", "market_price_as_of": as_of}
+            if not legacy:
+                meta.update(fee=0.0, tax=0.0)
+            return {"event_id": eid, "event_type": "paper_fill_simulated", "created_at": created, **base,
+                    "binding_id": bid, "runtime_binding_id": bid, "deployment_stage": "paper",
+                    "metrics": {"fill_quantity": qty, "fill_price": price}, "metadata": meta}
+
+        old = bindings[0]["binding_id"]
+        new = bindings[-1]["binding_id"]
+        ids = [b["binding_id"] for b in bindings]
+        events = [
+            ev("o1", old, 6, 100.0, COMMIT, 1, 999_400.0, OPEN_S, True),
+            ev("o2", old, -6, 110.0, "2026-12-01T23:38:21Z", 2, 1_000_060.0, "2026-12-02T09:00:00+08:00", True),
+            ev("n1", new, 1, 100.0, "2026-12-03T05:00:00Z", 3, 999_960.0, "2026-12-03T09:00:00+08:00", False),
+        ]
+        snapshot = {"event_id": "snap", "event_type": "pnl_snapshot", "created_at": "2026-12-02T00:00:00Z", **base,
+                    "binding_id": old, "runtime_binding_id": old, "deployment_stage": "paper",
+                    "metrics": {"fill_count": 2, "open_position_count": 0, "initial_cash": 1_000_000.0,
+                                "cash": 1_000_060.0}, "metadata": {}}
+        rep = PaperExecutionAlgorithm._replay_account_fills(
+            identity, ids, events, 1_000_000.0, pnl_snapshots={old: snapshot})
+        self.assertEqual(rep._verified_closed_segments, [old])
+        # the closed segment fills are not committed one by one; their turnover comes from the same events
+        self.assertEqual(rep._turnover_by_session, {"2026-11-30": 600.0, "2026-12-02": 660.0, "2026-12-03": 100.0})
+
     def test_keeps_newest_30_sessions(self):
         a = self.algo()
         for day in range(1, 41):
@@ -369,6 +447,7 @@ class BindAndRebuild(_Base):
         self.assertEqual(first["positions"][0]["quantity"], 12.0)
         # lost file rebuilt from history: the revision keeps rising
         self.path.unlink()
+        time.sleep(0.005)  # the rebuilt revision comes from the clock: be sure it is a later millisecond
         b = PaperExecutionAlgorithm(state_path=self.path)
         self.assertTrue(b.BindPerformanceAccount(bindings[-1], bindings, history=history))
         self.assertGreater(b.published_ledger_book()["ledger_revision"], first["ledger_revision"])
