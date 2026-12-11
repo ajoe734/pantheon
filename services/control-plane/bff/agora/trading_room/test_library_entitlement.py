@@ -448,3 +448,45 @@ def test_v4_plugin_and_vega_widgets_install_into_a_workspace_and_revalidate():
         installed = [w for v in data["workspace"]["views"] for w in v["widgets"] if w["id"].startswith(payload["id"])]
         assert len(installed) == 1 and installed[0]["registryVersion"] == _V4
         ws = {"workspace": data["workspace"], "etag": applied.headers["etag"]}
+
+
+def test_dev_login_jwt_grants_governed_library_sources(monkeypatch, tmp_path):
+    """Dev-login JWT -> verified identity -> claimed_data_sources -> governed provider, against the real registry."""
+    import asyncio
+    import os
+
+    from ...auth.handlers import bff_auth_dev_login
+    from ...auth.policy import create_auth_dependencies, extract_identity_jwt
+    from ...session_lifecycle_store import SessionLifecycleStore
+    from ..widget_registry import REGISTRY_RELEASE_FILES, load_registry
+
+    for key in list(os.environ):
+        if key.startswith("PANTHEON_BFF_"):
+            monkeypatch.delenv(key)
+    monkeypatch.delenv("PANTHEON_ENV", raising=False)
+    monkeypatch.delenv("PANTHEON_DEPLOYMENT_STAGE", raising=False)
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", "synthetic-test-key-32-chars-long-xxx")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_ISSUER", "synthetic-test-issuer")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_AUDIENCE", "bff-operators")
+    for name in ("OPERATOR_B", "VIEWER"):
+        monkeypatch.setenv(f"PANTHEON_BFF_DEV_LOGIN_{name}_CLIENT_ID", f"client-{name}")
+        monkeypatch.setenv(f"PANTHEON_BFF_DEV_LOGIN_{name}_CLIENT_SECRET", f"synthetic-{name}")
+
+    known = {s for v in REGISTRY_RELEASE_FILES for e in load_registry(v)[0].values()
+             for s in (e.get("allowed_data_sources") or [])}
+    assert "options.greeks" in known  # denial below must come from the missing claim, not an unknown source
+    provider = make_fail_closed_entitlement_fn(make_governed_library_entitlement_provider(lambda: known))
+    deps = create_auth_dependencies(session_lifecycle_store=SessionLifecycleStore(str(tmp_path / "sessions.json")))
+
+    def allowed(name):
+        issued = asyncio.run(bff_auth_dev_login(
+            payload={"client_id": f"client-{name}", "client_secret": f"synthetic-{name}"}, deps=deps))
+        identity = extract_identity_jwt(f"Bearer {issued['access_token']}")
+        claimed = claimed_data_sources(identity)
+        return provider("tenant-dev", identity.operator_id, claimed_sources=claimed)
+
+    operator = allowed("OPERATOR_B")
+    assert {"agora.candidate.members", "winner_branch.branch_flow_daily"} <= operator
+    assert "options.greeks" not in operator
+    assert allowed("VIEWER") == set()
