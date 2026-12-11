@@ -1,0 +1,135 @@
+{
+  "task": "PAPER-LEDGER-PUBLISH-POSITIONS-20261210",
+  "scope": "RC4 WP4.4 step 1: runtime publishes its saved book in account_facts; telemetry stores it as ledger_book and nothing reads it; read-only probe compares both. Steps 2 and 3 are not started.",
+  "base": "1b4071819",
+  "functional_evidence_only": "No VM or SSH access was used. Hosted acceptance (item 15) is done later by the operator acceptance task; this task is reported as merged or deployed, not hosted-accepted.",
+  "design": {
+    "runtime": "paper_runtime.py: ledger_book_from_state(state) builds the book from the persist payload only (module function, also used by the probe). _persist_state compares it with the last saved book; on a difference ledger_revision = max(previous + 1, unix ms) is written in the ledger file; only after the write succeeds _published_book is replaced. _account_facts returns that attribute (published_ledger_book). turnover_by_session is kept in the ledger file and updated in _commit_fill and _commit_futures_fill next to _ledger_fill_history (same fills, same rollback via the _commit_fill checkpoint); the session comes from the existing _fill_trade_session. BindPerformanceAccount: the new fields are in the copied list; an old file without turnover_by_session gets it from the replay in the adoption branch; a closed segment's turnover is taken from the same events.",
+    "telemetry": "runtime_summary.py: _store_ledger_book, called where project_event reads account_facts (independent of _paper_account_recovery_error). Key ledger_book {revision,event_time,binding_id,paper_account,account_facts,refusal}. Not stored under account_facts. No summary key named realized_pnl added.",
+    "probe": "acceptance/probes/paper-ledger-published-positions (compose service paper-fleet-reconciler), listed in acceptance/state_probes.json."
+  },
+  "acceptance": {
+    "1": "test_paper_ledger_published_book.py::PublishedBookIsThePersistedBook (facts equal the file on disk at every ledger write and every event of fill, futures open, expiry settlement, settlement_pending, corporate action; failed persist keeps old book and refuses).",
+    "2": "RevisionRule: rises on fills, unchanged by performance window and by marks, restart, old file without ledger_revision loads and gets its first revision at its first persist, floor is unix ms; BindAndRebuild: rebuild of a missing file and of a behind file, binding replacement.",
+    "3": "test_facts_keys_rows_and_sort, test_rows_sorted_by_underlying_then_instrument; rows carry no mark/margin/binding field; realized_pnl and total_costs are the ledger account totals.",
+    "4": "BindAndRebuild.test_binding_replacement_adds_new_id_at_the_end_and_keeps_rows; Refusal.test_lineage_limit (1000 ok, 1001 null, other values kept).",
+    "5": "TurnoverSessions: recorded 2330 fill priced 2026-11-30T09:00:00+08:00 recorded 2026-11-30T23:38:21Z -> 2026-11-30; limit fill with and without market_price_as_of; market fill with and without it; live equals replay; closed segment turnover; newest 30 sessions kept; forced liquidation and settlement not counted; failed persist leaves old value; file without the field is null until bind (RevisionRule.test_restart_and_old_file_without_revision, BindAndRebuild.test_rebuild_adoption_fill_in_and_lineage).",
+    "6": "No change to _resolve_prior_turnover_notional, _ledger_fill_history, expression_inputs.py or paper_account_lineage_binding_ids (git diff shows none); the existing 1217 runtime tests pass.",
+    "7": "RevisionRule.test_100_marks_keep_revision_and_both_digests (one cash share and one stock future, 100 marks with persist after each: same revision, same account_facts digests in _state_change_digest and _state_structural_digest).",
+    "8": "Refusal.test_each_refusal_source_is_a_fixed_code covers state_load_error, state_binding_error, state_error, _performance_state_restore_error (and an existing paper_account_ code passes as is). Codes: paper_ledger_load_error, paper_ledger_binding_error, paper_ledger_persist_error, paper_ledger_restore_error, paper_ledger_book_unsaved, paper_account_position_row_limit. performance_telemetry.detail is unchanged.",
+    "9": "Refusal.test_row_limit_gives_null_positions_not_a_short_list (200 rows ok, 201 -> positions null + paper_account_position_row_limit, other values kept).",
+    "10": "test_runtime_summary_ledger_book.py::StoreRules (stored with revision, event time, binding id; lower revision never replaces for same account; other account not held back; refusal next to book and cleared by same or higher revision; stored while _paper_account_recovery_error is set; survives restart; rollover drops a book of another verified account).",
+    "11": "NothingReadsTheBookYet: same events with and without the new fields, with and without a recovery error: every summary key except ledger_book identical (positions, position_count, positions_status, ledger_cash ...).",
+    "12": "PublishedRowsEqualTheTelemetryRecompute: cash buys, partial sell, full close, reversal; corporate action on a held share; stock future opened, marked, settlement_pending, settled; forced liquidation; rebuild; binding replacement. Differences are listed under differences.",
+    "13": "acceptance/test_paper_ledger_published_positions.py (19 tests): 0 equal with an open row, 77 all flat or inputs unavailable, 1 for any difference or missing book, 60 s re-read, tolerance 1e-6, realized_pnl reported not judged, no token/path/exception text, writes nothing.",
+    "14": "see runtime_budget",
+    "15": "Not claimed. Pending the operator acceptance task after a release that contains this task."
+  },
+  "runtime_budget": {
+    "bytes_per_row": 310,
+    "account_facts_bytes_before": 57,
+    "bytes_added_per_snapshot": {
+      "0_rows": 1139,
+      "1_row": 1449,
+      "10_rows": 4248,
+      "200_rows": 63338,
+      "note": "4 lineage ids and 30 turnover sessions included"
+    },
+    "binding_lineage_bytes": {
+      "4_ids": 173,
+      "1000_ids": 43001
+    },
+    "turnover_by_session_bytes_30_sessions": 811,
+    "snapshots_per_day_same_event_sequence": {
+      "before": 5,
+      "after": 7,
+      "events": "3 fills, 1 corporate action, 1 lineage change, 1 turnover fill-in over 5760 ticks of 15 s with a mark on every tick",
+      "added": "only the lineage change and the turnover fill-in: they leave cash and fill_count unchanged (the corporate action already changed cash)"
+    },
+    "ledger_file_growth_bytes": {
+      "empty_book": 106,
+      "30_sessions_turnover": "about 866"
+    },
+    "runtime_summaries_json_growth": "ledger_book 888 bytes for 1 row, 4 lineage ids, 1 session; 4 hosted accounts about 3.6 KB of 4.2 MB; worst case 200 rows per account about 64 KB per account",
+    "row_cap": 200,
+    "cleanup": "existing heartbeat_retention keeps the latest snapshot row per runtime; ledger_book is one key replaced in place. No new job, table or file.",
+    "measured_with": "scratch script run on the task branch; numbers above are from json.dumps(separators=(',',':')) of real row shapes"
+  },
+  "differences": [
+    {
+      "case": "row realized_pnl",
+      "ledger": "gross realized (costs in its own column)",
+      "telemetry": "gross minus costs",
+      "right": "neither: different definitions; account totals in the ledger are gross; test asserts telemetry == ledger - costs",
+      "fixed": false
+    },
+    {
+      "case": "fill priced the session before an applied ex-date",
+      "ledger": "books it in post-action units (105 after selling 10 pre-ex of 150)",
+      "telemetry": "sums raw fill quantity (110)",
+      "right": "ledger (PAPER-FILL-TRADE-SESSION-EX-DATE-20261210)",
+      "fixed": false
+    },
+    {
+      "case": "stock future forced liquidation (MarkFuturesSession)",
+      "ledger": "position closed",
+      "telemetry": "contract still shown open -1 (no rule for the liquidation event)",
+      "right": "ledger",
+      "fixed": false
+    },
+    {
+      "case": "account recovered with a verified closed segment",
+      "ledger": "row realized differs from telemetry per row, account total matches",
+      "telemetry": "see brief (hosted 2317 112.5 vs -531.0)",
+      "right": "known and correct; probe reports it and does not judge it",
+      "fixed": false
+    }
+  ],
+  "readers_of_account_facts_and_summary": [
+    {
+      "reader": "services/telemetry/runtime_summary.py project_event (about 2735)",
+      "effect": "still reads only fill_count; new store is additive"
+    },
+    {
+      "reader": "services/telemetry/pool_risk_snapshot.py (about 621)",
+      "effect": "reads initial_cash, cash, fill_count: same keys and meaning; a refusal still gives nulls so it does nothing, as before"
+    },
+    {
+      "reader": "services/control-plane/bff/management_read_models/trading_performance.py (168, 638)",
+      "effect": "reads raw summary account_facts.currency/cash, not the new key ledger_book; output unchanged; _extract_fill_ledger_realized_pnl still reads _cost_by_symbol and no summary realized_pnl key was added"
+    },
+    {
+      "reader": "acceptance/trading_pulse_facts.py (46)",
+      "effect": "reads account_facts.currency of a summary; unchanged"
+    },
+    {
+      "reader": "whole-summary readers: GET /api/telemetry/runtime-summaries and /<runtime_id>, BFF read models, persona service",
+      "effect": "new key ledger_book is additive and no reader selects it; existing keys identical (NothingReadsTheBookYet)"
+    },
+    {
+      "reader": "expression_inputs.py, _resolve_prior_turnover_notional, _ledger_fill_history, paper_account_lineage_binding_ids",
+      "effect": "untouched"
+    }
+  ],
+  "changed_assertions": [
+    {
+      "test": "services/execution/lean_runtime/test_paper_runtime.py::test_runtime_state_snapshot_carries_account_and_policy_facts_under_change_digest",
+      "why": "account_facts has the new keys; the three old values are asserted unchanged"
+    },
+    {
+      "test": "services/execution/lean_runtime/test_paper_runtime.py::test_hosted_shape_ledger_loads_and_new_ledger_adds_no_keys",
+      "why": "the persisted ledger gains exactly ledger_revision (required by item 2); a file without turnover_by_session still gets no such key until a bind"
+    },
+    {
+      "test": "scripts/test_dev_acceptance_stage.py (probe inventory, container service list, container_probes 11 -> 12)",
+      "why": "a new repo probe with a compose service is listed; this file is not in the task artifact list, the three edits are mechanical inventory counts and need reviewer attention"
+    }
+  ],
+  "tests_run": {
+    "services/execution/lean_runtime": "1217 passed, 1 skipped",
+    "services/telemetry": "759 passed, 3 skipped",
+    "acceptance (new probe test, pool risk snapshot day, drawdown ladder)": "70 passed",
+    "scripts/test_dev_acceptance_stage.py": "120 passed",
+    "not run": "services/control-plane/bff full suite: collection error in an unrelated test module (test_persona_paper_owner_lifecycle_contract.py) in this environment"
+  }
+}
