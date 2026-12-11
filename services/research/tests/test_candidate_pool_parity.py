@@ -5,7 +5,7 @@ import json
 import pytest
 
 from services.registry.test_candidate_pool import FIXTURE, recorded_market, screen_artifact
-from services.registry.candidate_pool import MARKET_FEATURE_KEY
+from services.registry.candidate_pool import MARKET_FEATURE_KEY, build_candidate_pool_snapshot
 from services.execution.lean_runtime.paper_signal_producer import CurrentArtifactStrategy, PaperSignalProducer
 from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
 from services.execution.lean_runtime.test_current_artifact_signal import _binding
@@ -80,7 +80,7 @@ def test_real_vectorbt_entry_and_paper_replay_match_every_bar(monkeypatch):
     assert exit_count > 0
 
 
-def test_paper_persists_pool_even_on_hold_day_and_digest_changes_decision_key():
+def test_paper_persists_pool_even_on_hold_day_and_rewritten_pool_keeps_same_bar_decision_id():
     artifact, market = screen_artifact(), recorded_market()
     artifact["parameters"]["pool_min"] = 2  # rank keeps one, so everyone must HOLD
     for control in artifact["mutation_surface"]["controls"]:
@@ -94,12 +94,31 @@ def test_paper_persists_pool_even_on_hold_day_and_digest_changes_decision_key():
     snapshot = before[0]["metadata"]["candidate_pool_snapshot"]
     assert all(o["action"] == "HOLD" for o in before)
     assert store.get_decision_record(f"candidate-pool-{binding['binding_id']}-{snapshot['digest']}") == snapshot
-    # Fault injection changes yesterday's membership, keeping artifact and bar
-    # identities fixed; the pool digest alone must alter the decision identity.
+    # Fault injection rewrites yesterday's stored bar (marking 2317.TW suspended)
+    # while keeping artifact and decision bar fixed; under the same-bar identity
+    # contract this remains the same decision per symbol while metadata records
+    # the changed pool snapshot and digest.
     changed = copy.deepcopy(binding)
     changed["features"][MARKET_FEATURE_KEY]["symbols"]["2317.TW"]["bars"][0]["suspended"] = True
     after = CurrentArtifactStrategy()(changed, "2026-09-02T12:00:00Z")["portfolio_decisions"]
-    assert before[0]["decision_id"] != after[0]["decision_id"]
+    expected_changed_snapshot = build_candidate_pool_snapshot(
+        artifact, changed["features"][MARKET_FEATURE_KEY], "2026-09-02"
+    )
+    before_by_symbol = {o["symbol"]: o for o in before}
+    after_by_symbol = {o["symbol"]: o for o in after}
+    assert before_by_symbol.keys() == after_by_symbol.keys() == {"2317.TW", "2330.TW"}
+    assert all(o["action"] == "HOLD" for o in after)
+    assert snapshot["digest"] != expected_changed_snapshot["digest"]
+    assert expected_changed_snapshot["members"] == ["2330.TW"]
+    assert {"symbol": "2317.TW", "reason": "suspended"} in expected_changed_snapshot["excluded"]
+    for symbol in before_by_symbol:
+        assert before_by_symbol[symbol]["decision_id"] == after_by_symbol[symbol]["decision_id"]
+        after_meta = after_by_symbol[symbol]["metadata"]
+        assert after_meta["candidate_pool_snapshot"] == expected_changed_snapshot
+        assert after_meta["candidate_pool_snapshot"]["digest"] != (
+            before_by_symbol[symbol]["metadata"]["candidate_pool_snapshot"]["digest"]
+        )
+        assert after_meta["candidate_pool_digest"] == expected_changed_snapshot["digest"]
 
 
 def test_survivorship_limited_history_cannot_enter_replication_admission():
