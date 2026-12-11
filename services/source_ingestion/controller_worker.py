@@ -1767,10 +1767,13 @@ def limit_collector_pull_batch(actual: Mapping[str, Any], selected: Sequence[str
     """Bound one steady tick to what the scheduler can claim (its max concurrency).
 
     The scheduler claims at most ``limit`` exclusively selected connectors per tick and reports the
-    rest as failed, so more due Collector sources than slots must be spread over ticks. The
-    least recently attempted sources go first (latest of last success and last failure from the
-    readback), so a source that keeps failing rotates behind the others instead of monopolising
-    the slots; the remainder stay due and are picked up on the next tick.
+    rest as failed, so more due Collector sources than slots must be spread over ticks. Healthy
+    ``tw_price_daily`` connectors with a newest session pending (due or continuing) share the top
+    priority tier ahead of other due Collector connectors; within each tier, the least recently
+    attempted sources go first (latest of last success and last failure from the readback). That
+    lets two venues with pending newest sessions alternate tick by tick (and gives a newly due
+    venue its first pull within two ticks while the other venue is continuing), keeps a single
+    continuing venue ahead of non-price backlog, and rotates failing sources behind the others.
     """
 
     from .connector_definitions import deployed_connector_definitions
@@ -1778,7 +1781,6 @@ def limit_collector_pull_batch(actual: Mapping[str, Any], selected: Sequence[str
     definitions = deployed_connector_definitions()
     last_attempt: dict[str, str] = {}
     newest_pending: set[str] = set()
-    newest_continuing: set[str] = set()
     for item in actual.get("connectors") or []:
         if isinstance(item, Mapping):
             freshness = item.get("freshness") if isinstance(item.get("freshness"), Mapping) else {}
@@ -1813,10 +1815,7 @@ def limit_collector_pull_batch(actual: Mapping[str, Any], selected: Sequence[str
                           and not (continuing and observed.get("newest_session_pending") is False))
                          or (continuing and observed.get("newest_session_pending") is not False))):
                 newest_pending.add(cid)
-                if continuing and observed.get("newest_session_pending") is True:
-                    newest_continuing.add(cid)
-    ranked = sorted(selected, key=lambda connector_id: (connector_id not in newest_continuing,
-                                                       connector_id not in newest_pending,
+    ranked = sorted(selected, key=lambda connector_id: (connector_id not in newest_pending,
                                                        last_attempt.get(connector_id, ""), connector_id))
     return sorted(ranked[: max(int(limit), 1)])
 

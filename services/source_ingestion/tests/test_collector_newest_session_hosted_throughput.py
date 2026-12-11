@@ -10,7 +10,7 @@ import threading
 import time
 import types
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -286,6 +286,8 @@ def test_recorded_candidate_repeats_full_metadata_downloads(tmp_path, source, co
 
 
 def test_full_hosted_size_sessions_use_real_controller_ticks(admission_stack, monkeypatch):
+    from services.source_ingestion.connectors import base
+
     http, module, reads, wanted, files, transport, _tick = admission_stack
     entries = [e for e in json.loads(files["bundles/index.json"])["bundles"] if e["source_id"] not in {TWSE, TPEX}]
     for source, count in ((TWSE, 1377), (TPEX, 6090)):
@@ -305,13 +307,16 @@ def test_full_hosted_size_sessions_use_real_controller_ticks(admission_stack, mo
     # Drive actual controller ticks with the production loop's 60s idle/1s
     # continuation sleep decisions. Charge real CPU/disk wall time on two cores.
     clock = HostedClock(transport.read)
+    start_utc = datetime.now(timezone.utc).replace(microsecond=0)
     monkeypatch.setattr(transport, "read", clock.read)
     monkeypatch.setattr(cb, "time", types.SimpleNamespace(monotonic=clock.now))
+    monkeypatch.setattr(base, "_utc_now", lambda: start_utc + timedelta(seconds=int(clock.now())))
     monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "11376.TWSE,16089.TPEX")
     affinity = os.sched_getaffinity(0)
     cores = set(sorted(affinity)[:2])
     os.sched_setaffinity(0, cores)
     pulls, last_start, counts = [], {}, {}
+    twse_priority_tick = None
     elapsed_phase = 600.0
     start = clock.now()
     try:
@@ -336,6 +341,10 @@ def test_full_hosted_size_sessions_use_real_controller_ticks(admission_stack, mo
                           "start_seconds": tick_start - start, "same_source_gap_seconds": gap,
                           "metadata_remote_seconds": sum(r["remote_seconds"] for r in metadata)})
             snapshots = module.runtime.latest_market_snapshot_store.reload()
+            if twse_priority_tick is None:
+                snap_twse = module.runtime.latest_market_snapshot_store.get("11376.TWSE")
+                if snap_twse is not None and snap_twse.points[-1].event_time[:10] == DAY:
+                    twse_priority_tick = n + 1
             counts = {s: sum(snap.points[-1].connector_id == s and snap.points[-1].event_time[:10] == DAY
                              for snap in snapshots.values()) for s in (TWSE, TPEX)}
             if counts == {TWSE: 1377, TPEX: 6090}:
@@ -343,6 +352,14 @@ def test_full_hosted_size_sessions_use_real_controller_ticks(admission_stack, mo
             assert result["continuation_pending"] is True
             clock.advance(min(config.interval_seconds, cw.CONTINUATION_PAUSE_SECONDS))
         assert counts == {TWSE: 1377, TPEX: 6090}
+        # Both venues start pending together: TWSE must get its first pull (carrying
+        # priority symbol 11376.TWSE) within two ticks and alternate with TPEx while both drain.
+        order = [p["source"] for p in pulls]
+        twse_indices = [idx for idx, src in enumerate(order) if src == TWSE]
+        assert twse_indices[0] <= 1, f"TWSE starved behind TPEx: first_index={twse_indices[0]}"
+        assert twse_priority_tick == twse_indices[0] + 1
+        overlap = order[: twse_indices[-1] + 1]
+        assert all(overlap[i] != overlap[i - 1] for i in range(1, len(overlap))), overlap
         elapsed = elapsed_phase + clock.now() - start
         assert elapsed < 1800, elapsed
         assert len(cb._METADATA_CACHE) <= cb.VERIFIED_METADATA_CACHE_ENTRIES
@@ -352,3 +369,127 @@ def test_full_hosted_size_sessions_use_real_controller_ticks(admission_stack, mo
               "counts": counts, "elapsed_with_worst_cadence_phase_seconds": elapsed}))
     finally:
         os.sched_setaffinity(0, affinity)
+
+
+def test_verified_metadata_cache_holds_two_hosted_size_whole_day_bundles_across_alternating_pulls(
+    tmp_path, monkeypatch
+):
+    """Acceptance 5: two whole-day hosted-size bundles stay cached across alternating venue pulls."""
+    from services.source_ingestion.tests.test_collector_bundle_whole_market_day import (
+        CountingTransport,
+        HOSTED_ROWS,
+        make_market_day,
+    )
+
+    # 2026-11-22 hosted whole-day TPEx measurement: manifest 5,674,342 + items 16,081,983 = 21,756,325 bytes.
+    target_manifest_bytes = 5_674_342
+    target_items_bytes = 16_081_983
+    files: dict[str, bytes] = {}
+    entries: list[dict] = []
+    measured_bytes: dict[str, int] = {}
+
+    for seed, source, run_id in (
+        (20261211, TPEX, "close-2026-12-11-1440-tpex"),
+        (20261212, TWSE, "close-2026-12-11-1440-twse"),
+    ):
+        venue_files, entry = make_market_day(
+            rows=HOSTED_ROWS,
+            seed=seed,
+            source=source,
+            day="2026-12-11",
+            run_id=run_id,
+            with_raw=True,
+        )
+        base_dir = f"bundles/{source}/{entry['date']}/{entry['run_id']}"
+        if source == TWSE:
+            # Place priority symbol 2330 at the tail of the TWSE bundle and tag exchange TWSE.
+            manifest = json.loads(venue_files[f"{base_dir}/manifest.json"])
+            rows = [json.loads(line) for line in venue_files[f"{base_dir}/items.jsonl"].splitlines()]
+            for row in rows:
+                row["exchange"] = "TWSE"
+            rows[-1]["symbol"] = "2330"
+            venue_files[f"{base_dir}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+            venue_files[f"{base_dir}/manifest.json"] = json.dumps(manifest).encode()
+        for filename, target in (("manifest.json", target_manifest_bytes), ("items.jsonl", target_items_bytes)):
+            path = f"{base_dir}/{filename}"
+            if len(venue_files[path]) < target:
+                venue_files[path] += b" " * (target - len(venue_files[path]))
+        measured_bytes[source] = len(venue_files[f"{base_dir}/manifest.json"]) + len(
+            venue_files[f"{base_dir}/items.jsonl"]
+        )
+        files.update(venue_files)
+        entries.append(entry)
+
+    files["bundles/index.json"] = json.dumps({"bundles": entries}).encode()
+    files["status.json"] = json.dumps(
+        {
+            "sources": {
+                s: {"status": "ok", "last_run_at": "2026-12-11T16:15:29Z", "cadence_seconds": 21600}
+                for s in (TPEX, TWSE)
+            }
+        }
+    ).encode()
+
+    total_two_venue_bytes = sum(measured_bytes.values())
+    assert measured_bytes[TPEX] >= target_manifest_bytes + target_items_bytes
+    assert measured_bytes[TWSE] >= target_manifest_bytes + target_items_bytes
+    assert total_two_venue_bytes <= cb.VERIFIED_METADATA_CACHE_BYTES, (
+        measured_bytes,
+        total_two_venue_bytes,
+        cb.VERIFIED_METADATA_CACHE_BYTES,
+    )
+
+    transport = CountingTransport(files)
+    verify_calls: list[str] = []
+    real_verify_bundle = cb.verify_bundle
+
+    def spy_verify_bundle(*args, **kwargs):
+        verify_calls.append(str(kwargs.get("expected_source_id") or ""))
+        return real_verify_bundle(*args, **kwargs)
+
+    monkeypatch.setattr(cb, "verify_bundle", spy_verify_bundle)
+
+    # Alternate pulls across adapter rebuilds (matching configured steady pulls).
+    cap = cb.LATEST_CLOSE_PERSISTED_ROWS_PER_PULL
+    cold_metadata_bytes: dict[str, int] = {}
+    for round_idx in range(3):
+        for source in (TPEX, TWSE):
+            before_meta = transport.metadata_bytes()
+            before_verify = len(verify_calls)
+            adapter = make_adapter(tmp_path, transport, source=source, cap=cap)
+            priority = ("2330.TWSE",) if source == TWSE else ()
+            result = adapter.pull(priority_symbols=priority)
+            adapter.save_resume_cursor(result)
+            delta_meta = transport.metadata_bytes() - before_meta
+            delta_verify = len(verify_calls) - before_verify
+            assert len(result.records) == cap
+            assert result.observed["continuation_pending"] is True
+            assert result.observed["newest_session_pending"] is True
+            if round_idx == 0:
+                cold_metadata_bytes[source] = delta_meta
+                assert delta_verify == 1
+                if source == TWSE:
+                    assert any(r.metadata["symbol"] == "2330" for r in result.records)
+            else:
+                assert delta_meta == 0, f"re-read {delta_meta} metadata bytes on alternating round {round_idx} for {source}"
+                assert delta_verify == 0, f"re-verified metadata on alternating round {round_idx} for {source}"
+
+    assert len(cb._METADATA_CACHE) == 2
+    cached_total = sum(entry[2] for entry in cb._METADATA_CACHE.values())
+    assert cached_total == total_two_venue_bytes
+    assert cached_total <= cb.VERIFIED_METADATA_CACHE_BYTES
+    print(
+        "HOSTED_TWO_VENUE_CACHE "
+        + json.dumps(
+            {
+                "rows_per_venue": HOSTED_ROWS,
+                "measured_bytes": measured_bytes,
+                "total_cached_bytes": cached_total,
+                "cache_byte_cap": cb.VERIFIED_METADATA_CACHE_BYTES,
+                "cache_entries": len(cb._METADATA_CACHE),
+                "cache_entries_cap": cb.VERIFIED_METADATA_CACHE_ENTRIES,
+                "cold_metadata_bytes": cold_metadata_bytes,
+                "verify_calls_total": len(verify_calls),
+            }
+        )
+    )

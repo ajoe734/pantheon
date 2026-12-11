@@ -1,0 +1,158 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "SOURCE-INGEST-STEADY-PULL-VENUE-ALTERNATION-20261211",
+  "title": "Steady pull alternates the TWSE and TPEx newest-session drains",
+  "delivery_state": "implemented_not_merged_not_deployed",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "branch": "task/SOURCE-INGEST-STEADY-PULL-VENUE-ALTERNATION-20261211",
+  "base_commit_before_fix": "bffa275a7ea30f361918b1f289e09273f2edf43a",
+  "problem_register_reference": {
+    "row": "Collector intake re-verifies six whole-day TPEx bundles ... (RC2; market-data owner cb4f6795)",
+    "instance_pr": 8794,
+    "problem_register_modified": false
+  },
+  "cause": {
+    "summary": "services/source_ingestion/controller_worker.py::limit_collector_pull_batch ranked selected connectors by (connector_id not in newest_continuing, connector_id not in newest_pending, last_attempt, connector_id). newest_continuing (added in 7eb6bb2b5) forced whichever tw_price_daily venue started continuing first to monopolise every steady pull slot (STEADY_PULLS_PER_REQUEST = 1) until its entire newest session drained. On 2026-12-11 after scheduler recreation at 07:00:37Z, TPEx drained 54 consecutive pulls (07:02:59-07:25:52Z, 256 items each except the last 178, ~25 s apart) before TWSE received its first pull at 07:26:11Z (2330.TWSE snapshot 07:26:18Z)."
+  },
+  "changes": {
+    "controller_worker": {
+      "file": "services/source_ingestion/controller_worker.py",
+      "details": [
+        "Removed newest_continuing precedence from limit_collector_pull_batch so all healthy tw_price_daily connectors with a newest session pending (due or continuing) share the single newest_pending priority tier.",
+        "Within newest_pending, connectors are ordered by least-recent last_attempt (max of last_success_at and last_failure_at) and connector_id, so two venues with pending newest sessions alternate tick by tick and a newly due venue receives its first pull (carrying priority symbols as today) no later than the next tick (within two ticks).",
+        "Preserved all other selection and ranking invariants: a single continuing newest-session venue still runs every tick ahead of all other due collector connectors; history-only backlog (continuing with newest_session_pending is False) remains outside newest_pending; failing connectors remain excluded from newest_pending and rotate by last_attempt; non-price connector cadences are unchanged."
+      ]
+    },
+    "tests": {
+      "files": [
+        "services/source_ingestion/tests/test_controller_worker.py",
+        "services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py"
+      ],
+      "details": [
+        "Added test_steady_pull_alternates_twse_and_tpex_20261211_restart_shape (3 parametrized restart states with 54 TPEx pulls + 6 TWSE pulls + due holidays/suspension) verifying TWSE first pull happens within 2 ticks, both drains strictly interleave tick by tick, and remaining TPEx pulls finish ahead of non-price connectors.",
+        "Added test_steady_pull_due_venue_preempts_continuing_venue_on_next_tick verifying a newly due venue preempts a continuing venue on the next tick, interleaves while continuing, and yields back to uninterrupted single-venue draining once finished.",
+        "Added test_steady_pull_single_continuing_venue_failure_rotation_and_history_backlog_unchanged verifying Acceptance 3 invariants.",
+        "Extended test_full_hosted_size_sessions_use_real_controller_ticks to drive virtual clock timestamps on base._utc_now and assert TWSE first pull (with priority symbol 11376.TWSE) lands within 2 ticks and alternates with TPEx while both drain with zero metadata re-reads.",
+        "Added test_verified_metadata_cache_holds_two_hosted_size_whole_day_bundles_across_alternating_pulls verifying two 13,870-row whole-day hosted-size bundles (~21.85 MB each, 43.71 MB total) stay cached in existing _METADATA_CACHE (71.68 MB / 16 entries) across alternating adapter-rebuilt pulls with zero per-pull re-verification and priority symbol 2330 delivered on TWSE first pull."
+      ]
+    },
+    "unchanged": [
+      "services/source_ingestion/connectors/collector_bundle.py (VERIFIED_METADATA_CACHE_BYTES=71680000, VERIFIED_METADATA_CACHE_ENTRIES=16, LATEST_CLOSE_PERSISTED_ROWS_PER_PULL=256)",
+      "STEADY_PULLS_PER_REQUEST=1 and CONTINUATION_PAUSE_SECONDS=1",
+      "select_collector_pull_connectors and _collector_continuation_pending",
+      "dev Taiwan refresh timing and bounded runtime, collector host, and docs/operations/problem-register.md"
+    ]
+  },
+  "verified_metadata_cache_fit_proof": {
+    "cache_changed": false,
+    "cache_entries_cap": 16,
+    "cache_byte_cap": 71680000,
+    "measured_two_venue_whole_day_bundles": {
+      "rows_per_venue": 13870,
+      "tpex_metadata_bytes": 21854748,
+      "twse_metadata_bytes": 21855053,
+      "total_cached_bytes": 43709801,
+      "headroom_bytes": 27970199,
+      "utilization_pct": 60.98,
+      "cache_entries_used": 2,
+      "verify_calls_across_6_alternating_pulls": 2,
+      "metadata_bytes_reread_on_alternating_continuation_pulls": 0
+    }
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": [],
+    "new_emitters": [],
+    "new_persistent_writers_or_files": [],
+    "pulls_per_tick": 1,
+    "items_per_pull": 256,
+    "expected_20261211_shape_timing": {
+      "observed_baseline_20261211": {
+        "steady_pull_resumed_utc": "2026-12-11T07:02:59Z",
+        "tpex_pulls": 54,
+        "tpex_items": 13746,
+        "average_pull_spacing_seconds": 25,
+        "tpex_drain_duration_seconds": 1373,
+        "twse_first_pull_utc": "2026-12-11T07:26:11Z",
+        "twse_first_pull_delay_seconds": 1392,
+        "twse_2330_snapshot_utc": "2026-12-11T07:26:18Z"
+      },
+      "expected_with_venue_alternation": {
+        "twse_first_pull_ticks_after_due": "1 to 2 ticks (tick 1 if TWSE last_attempt < TPEx last_attempt; tick 2 otherwise)",
+        "expected_time_to_first_twse_pull_seconds": "0 to ~25 s after steady pull resumes (~07:02:59Z to ~07:03:24Z; 2330.TWSE snapshot ~07:03:06Z to ~07:03:31Z, ~22.8 min earlier than 2026-12-11)",
+        "expected_time_to_both_drains_completing": "Unchanged total pull count (54 + N_twse pulls at ~25 s/pull with zero per-pull metadata re-verification): ~25.0 min (~1500 s) for 54 TPEx + 6 TWSE pulls (~1377 TWSE rows), or ~45.4 min (~2725 s) at full warrant-included upper bound (54 TPEx + 55 TWSE pulls for ~13870 TWSE rows).",
+        "real_controller_tick_hosted_model_comparison": {
+          "rows": {"twse": 1377, "tpex": 6090},
+          "before_twse_first_pull_tick": 25,
+          "before_twse_first_pull_start_seconds": 382.26,
+          "before_elapsed_with_worst_cadence_phase_seconds": 1068.28,
+          "after_twse_first_pull_tick": 2,
+          "after_twse_first_pull_start_seconds": 17.46,
+          "after_elapsed_with_worst_cadence_phase_seconds": 1061.84,
+          "after_first_14_pulls": ["tpex", "twse", "tpex", "twse", "tpex", "twse", "tpex", "twse", "tpex", "twse", "tpex", "twse", "tpex", "tpex"]
+        }
+      }
+    }
+  },
+  "validation": {
+    "pre_fix_red_on_origin_dev_bffa275a7": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -s services/source_ingestion/tests/test_controller_worker.py -k \"steady_pull_alternates or steady_pull_due_venue_preempts or steady_pull_single_continuing_venue\"",
+        "exit_status": 1,
+        "result": "4 failed, 1 passed in 3.04s (twse_ticks[0] == 55 instead of <= 2; continuing TPEx blocked due TWSE)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py -k \"test_full_hosted_size_sessions_use_real_controller_ticks\"",
+        "exit_status": 1,
+        "result": "1 failed in 39.36s (TWSE starved behind TPEx until index 24)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -s services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py -k \"test_verified_metadata_cache_holds_two_hosted_size_whole_day_bundles_across_alternating_pulls\"",
+        "exit_status": 0,
+        "result": "1 passed in 12.01s (43,709,801 / 71,680,000 bytes; 0 re-verification across alternating pulls)"
+      }
+    ],
+    "post_fix_batches": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_controller_worker.py",
+        "exit_status": 0,
+        "result": "241 passed, 1 warning in 43.90s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -s services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py",
+        "exit_status": 0,
+        "result": "15 passed, 1 warning in 50.66s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_newest_session_progress.py services/source_ingestion/tests/test_collector_bundle_whole_market_day.py",
+        "exit_status": 0,
+        "result": "29 passed, 1 warning in 84.84s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_scheduled_connector.py -k \"steady or close_continuation or collector\"",
+        "exit_status": 0,
+        "result": "21 passed, 64 deselected, 1 warning in 25.50s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_priority_metadata_reads.py",
+        "exit_status": 0,
+        "result": "9 passed in 2.64s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
+        "exit_status": 0,
+        "result": "117 passed in 56.82s"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-venue-alt.json",
+        "exit_status": 0,
+        "result": "passed: true, failures: []"
+      }
+    ]
+  },
+  "residual_findings": [
+    "Hosted acceptance (Acceptance 7: on a trading day where both venues have a new close pending at the same time, read-only hosted run list shows the two connectors interleaved and TWSE first pull within two ticks of becoming due) is owned by the market-data coordinator (cb4f6795) after deploy; do not report accepted until that probe passes on hosted dev.",
+    "Out-of-scope 2026-12-11 factors remain outside this task: dev Taiwan refresh timing and its bounded runtime (48730100181 holding 06:40:43-07:00:30Z), collector host capture timing, and LATEST_CLOSE_PERSISTED_ROWS_PER_PULL (256 items per pull).",
+    "docs/operations/problem-register.md was intentionally left untouched for the coordinator."
+  ]
+}
