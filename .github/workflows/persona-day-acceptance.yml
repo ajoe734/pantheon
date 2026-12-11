@@ -42,7 +42,8 @@ jobs:
           retention-days: 30
 
   # State probes (acceptance/state_probes.json): probes whose answer waits for the daily cycle, a daily
-  # ledger, a natural event or an operator decision. Same stage, state mode, against the pair hosted serves.
+  # ledger, a natural event or an operator decision. Same stage, state mode, against the pair hosted serves. The probe manifest, probe files and acceptance imports come from the
+  # served backend revision (verified dev-line source), not the scheduled branch head.
   # Advisory and read-only: never gates or rolls back a deploy; the verdict artifact is the evidence.
   state-probes:
     name: State probes against the served pair
@@ -57,6 +58,8 @@ jobs:
       STATE_VERDICT_FILE: ${{ github.workspace }}/acceptance-state-verdict.json
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
       - name: Prepare pinned direct SSH transport
         id: ssh
         continue-on-error: true
@@ -93,6 +96,7 @@ jobs:
           export DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE="${credentials_dir}/known_hosts"
           # Advisory: the stage exits 0 on every outcome; the verdict file carries the result.
           python3 scripts/dev_acceptance_stage.py state \
+            --pin-served-source "${GITHUB_WORKSPACE}" \
             --fe-url "${DEV_FE_URL}" --bff-url "${DEV_BFF_URL}" --verdict-out "${STATE_VERDICT_FILE}" || true
           exit 0
       - uses: actions/upload-artifact@v4

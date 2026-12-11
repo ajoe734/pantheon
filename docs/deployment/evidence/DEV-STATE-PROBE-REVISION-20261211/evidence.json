@@ -1,0 +1,9 @@
+{
+  "task": "DEV-STATE-PROBE-REVISION-20261211",
+  "officialRun": "https://github.com/ajoe734/pantheon/actions/runs/48714231668",
+  "workflowHead": "78c7b506",
+  "servedBff": "c0c5ccba",
+  "change": "state mode --pin-served-source: probe manifest, probes and acceptance imports come from the served backend revision",
+  "tests": ["scripts/test_dev_acceptance_stage.py::test_pinned_state_*", "scripts/test_acceptance_workflows_truthful.py::test_persona_day_state_job_pins_probes_to_served_revision"],
+  "hostedProof": "pending: separate tracking (scheduled state workflow after merge)"
+}

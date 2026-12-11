@@ -929,9 +929,86 @@ def read_served_identity(*, fe_url: str, bff_url: str, fetch=_fetch_json) -> dic
             "manifest_backend_sha": str(manifest.get("bffCommit") or "")}
 
 
+PROBE_SOURCE_PATHS = ("acceptance", "scripts/acceptance")
+PROBE_SOURCE_BASE_REF = "dev"
+PROBE_SOURCE_FETCH_DEPTH = 1000
+
+
+class ProbeSourceUnavailable(Exception):
+    """The served revision's probe source could not be read from verified repository source."""
+
+
+def _git(repo: Path, argv: list[str], *, runner=_run, timeout: int = 300) -> tuple[int, str]:
+    return runner(["git", "-C", str(repo), *argv], {**{k: v for k, v in os.environ.items()
+                                                       if k in ("PATH", "HOME", "LANG")},
+                                                     "GIT_TERMINAL_PROMPT": "0"}, timeout)
+
+
+def materialize_probe_source(sha: str, *, repo: Path, dest: Path, runner=_run) -> dict:
+    """Extract the probe manifest, probe files and acceptance imports of the served revision ``sha``.
+
+    Only repository source is accepted: the commit must exist in (or be fetched into) the checkout and be an
+    ancestor of the repository's ``dev`` line. Returns ``{"probes_dirs", "state_probes", "source"}``.
+    """
+    if not SHA_RE.match(sha):
+        raise ProbeSourceUnavailable("served backend revision is not an exact 40-hex commit")
+    code, head = _git(repo, ["rev-parse", "HEAD"], runner=runner)
+    head = head.strip()
+    if code == 0 and head == sha:
+        return {"probes_dirs": [repo / d / "probes" if d == "acceptance" else repo / d for d in PROBE_SOURCE_PATHS],
+                "state_probes": repo / STATE_PROBES_PATH, "source": "checkout"}
+    code, _ = _git(repo, ["cat-file", "-e", f"{sha}^{{commit}}"], runner=runner)
+    base = f"refs/remotes/origin/{PROBE_SOURCE_BASE_REF}"
+    fetch = ["fetch", "--no-tags", f"--depth={PROBE_SOURCE_FETCH_DEPTH}", "origin",
+             f"+refs/heads/{PROBE_SOURCE_BASE_REF}:{base}", sha]
+    fcode, fout = _git(repo, fetch, runner=runner)
+    if fcode != 0:
+        raise ProbeSourceUnavailable(f"could not fetch served revision {sha[:12]}: {fout.strip()[-300:]}")
+    code, _ = _git(repo, ["cat-file", "-e", f"{sha}^{{commit}}"], runner=runner)
+    if code != 0:
+        raise ProbeSourceUnavailable(f"served revision {sha[:12]} is not a commit in the repository")
+    code, _ = _git(repo, ["merge-base", "--is-ancestor", sha, base], runner=runner)
+    if code != 0:
+        raise ProbeSourceUnavailable(f"served revision {sha[:12]} is not on the repository {PROBE_SOURCE_BASE_REF} line")
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = dest / "source.tar"
+    present = []
+    for path in PROBE_SOURCE_PATHS:  # a revision may lack a directory; only a missing acceptance/ is fatal
+        code, listed = _git(repo, ["ls-tree", "--name-only", sha, "--", path], runner=runner)
+        if code == 0 and listed.strip():
+            present.append(path)
+    if "acceptance" not in present:
+        raise ProbeSourceUnavailable(f"served revision {sha[:12]} has no acceptance/ directory")
+    code, out = _git(repo, ["archive", "--format=tar", f"--output={archive}", sha, *present], runner=runner)
+    if code != 0:
+        raise ProbeSourceUnavailable(f"could not read probe source at {sha[:12]}: {out.strip()[-300:]}")
+    tree = dest / "tree"
+    tree.mkdir(exist_ok=True)
+    code, out = runner(["tar", "-x", "-f", str(archive), "-C", str(tree)], {"PATH": os.environ.get("PATH", "")}, 120)
+    if code != 0:
+        raise ProbeSourceUnavailable(f"could not extract probe source at {sha[:12]}: {out.strip()[-300:]}")
+    return {"probes_dirs": [tree / "acceptance" / "probes", tree / "scripts" / "acceptance"],
+            "state_probes": tree / STATE_PROBES_PATH, "source": "served-revision"}
+
+
+def load_served_probes(sha: str, *, repo: Path, dest: Path, runner=_run) -> tuple[list[dict], dict[str, dict], dict]:
+    """(state probes, classification, source info) of the served revision; raises ProbeSourceUnavailable."""
+    source = materialize_probe_source(sha, repo=repo, dest=dest, runner=runner)
+    try:
+        state = load_state_probes(source["state_probes"])
+        probes = split_probes(discover_probes_in(source["probes_dirs"]), state)[1]
+    except Exception as exc:
+        raise ProbeSourceUnavailable(f"served revision {sha[:12]} probe manifest unreadable: {exc}") from exc
+    return probes, state, {"probeRevision": sha, "probeSource": source["source"]}
+
+
 def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: dict, runner=_run,
-              container_transport=_ssh_exec, fetch=_fetch_json, clock=time.monotonic) -> dict:
-    """State mode: only the listed probes against the served pair. Returns the state verdict document."""
+              container_transport=_ssh_exec, fetch=_fetch_json, clock=time.monotonic,
+              resolve_probes=None) -> dict:
+    """State mode: only the listed probes against the served pair. Returns the state verdict document.
+
+    ``resolve_probes(backend_sha) -> (probes, state, info)`` pins the probe manifest, files and acceptance imports
+    to the served backend revision; ``ProbeSourceUnavailable`` makes the run pending, never a pass."""
     started = clock()
     detail = ""
     try:
@@ -947,6 +1024,15 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
                 "detail": "bff/version backend and deployment.json bffCommit differ", "results": []}
     identity = {"backend_sha": before["backend_sha"], "frontend_sha": before["frontend_sha"],
                 "fe_url": fe_url, "bff_url": bff_url}
+    pinned: dict = {}
+    if resolve_probes is not None:
+        try:
+            state_probes, pinned_state, info = resolve_probes(before["backend_sha"])
+            pinned = {"state": pinned_state, **info}
+        except Exception as exc:
+            return {"status": "pending", "served": before, "reason": "probe_source_unavailable",
+                    "detail": f"served revision probe source unavailable: {redact(str(exc), base_env)}",
+                    "results": []}
     results = run_stage(probes=state_probes, identity=identity, base_env=base_env,
                         runner=runner, container_transport=container_transport,
                         identity_fn=lambda **_: {"status": "passed", "detail": "served pair read before probes"},
@@ -957,12 +1043,14 @@ def run_state(*, state_probes: list[dict], fe_url: str, bff_url: str, base_env: 
         after, detail = None, f"served identity re-read failed: {redact(str(exc), base_env)}"
     if after is None or after != before:
         return {"status": "pending", "served": before, "after": after, "reason": "identity_changed",
-                "detail": detail or "served pair changed while the state probes ran", "results": results}
-    return {"status": verdict_status(results), "served": before, "reason": "", "detail": "", "results": results}
+                "detail": detail or "served pair changed while the state probes ran", "results": results, **pinned}
+    return {"status": verdict_status(results), "served": before, "reason": "", "detail": "", "results": results,
+            **pinned}
 
 
 def build_state_verdict(outcome: dict, *, state: dict[str, dict], run: dict) -> dict:
     served = outcome.get("served") or {}
+    state = outcome.get("state", state)
     rows = [{"id": item["id"], "owner": item["owner"], "status": item["status"],
              "exit_code": item["exit_code"], "detail": item["detail"], "seconds": item["seconds"],
              **({"reason": item["reason"]} if item.get("reason") else {})}
@@ -975,6 +1063,9 @@ def build_state_verdict(outcome: dict, *, state: dict[str, dict], run: dict) -> 
         "servedPair": {"backendSha": served.get("backend_sha", ""), "frontendSha": served.get("frontend_sha", "")},
         "pendingReason": outcome.get("reason", ""),
         "pendingDetail": outcome.get("detail", ""),
+        "probeRevision": outcome.get("probeRevision", ""),
+        "probeSource": outcome.get("probeSource", ""),
+        "checkoutRevision": os.environ.get("GITHUB_SHA", ""),
         "evidenceRun": run,
         "failed": [row for row in rows if row["status"] == "failed"],
         "probes": rows,
@@ -1059,6 +1150,9 @@ def main(argv=None) -> int:
     parser.add_argument("--fe-url", default="")
     parser.add_argument("--bff-url", default="")
     parser.add_argument("--state-probes", type=Path, default=STATE_PROBES_PATH)
+    parser.add_argument("--pin-served-source", type=Path, default=None, metavar="REPO",
+                        help="state mode: take the probe manifest, probes and acceptance imports from the "
+                             "served backend revision in this git checkout instead of the checked-out tree")
     parser.add_argument("--verdict-out", type=Path, default=Path("acceptance-verdict.json"))
     parser.add_argument("--deployed", default="success")
     parser.add_argument("--crawl-frontend-dir", type=Path, default=None,
@@ -1079,10 +1173,18 @@ def main(argv=None) -> int:
         if not (args.fe_url and args.bff_url):
             raise SystemExit("state mode needs --fe-url and --bff-url")
         try:
-            if load_error:
-                raise ValueError(load_error)
-            outcome = run_state(state_probes=probes, fe_url=args.fe_url, bff_url=args.bff_url,
-                                base_env=dict(os.environ))
+            if args.pin_served_source is not None:
+                import tempfile
+                with tempfile.TemporaryDirectory(prefix="acceptance-served-source-") as work:
+                    outcome = run_state(
+                        state_probes=[], fe_url=args.fe_url, bff_url=args.bff_url, base_env=dict(os.environ),
+                        resolve_probes=lambda sha: load_served_probes(sha, repo=args.pin_served_source,
+                                                                      dest=Path(work)))
+            else:
+                if load_error:
+                    raise ValueError(load_error)
+                outcome = run_state(state_probes=probes, fe_url=args.fe_url, bff_url=args.bff_url,
+                                    base_env=dict(os.environ))
         except Exception as exc:
             outcome = {"status": "failed", "served": None, "reason": "", "detail": "",
                        "results": [_result({"id": "check:stage-internal", "kind": "check", "owner": SELF_OWNER},

@@ -2749,3 +2749,131 @@ def test_official_open_probe_does_not_judge_direction_for_several_trading_member
     report = probe_module.run(_oo_fetch({_OO_PID: detail}, journeys)[0], now=_oo_dt("2026-12-10T01:00:00Z"))
     assert report["decision_not_judged_multi_member"] == [_OO_PID]
     assert not any("settled_decision" in f for f in report["failed"].get(_OO_PID, []))
+
+
+# --- state probes pinned to the served backend revision (DEV-STATE-PROBE-REVISION-20261211) ---
+
+def _git_repo(tmp_path, probe_body):
+    repo = tmp_path / "repo"
+    (repo / "acceptance" / "probes").mkdir(parents=True)
+    (repo / "acceptance" / "helper.py").write_text("VALUE = 1\n")
+    path = repo / "acceptance" / "probes" / "st"
+    path.write_text("#!/bin/sh\n# acceptance-owner: OWN-ST\n" + probe_body)
+    path.chmod(0o755)
+    (repo / "acceptance" / "state_probes.json").write_text(json.dumps(
+        {"schemaVersion": stage.STATE_PROBES_SCHEMA, "probes": [{"id": "st", "owner": "OWN-ST", "reason": "r"}]}))
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t"}
+
+    def git(*argv):
+        return subprocess.run(["git", "-C", str(repo), *argv], env=env, check=True, capture_output=True,
+                              text=True).stdout.strip()
+    git("init", "-q", "-b", "dev")
+    git("add", "-A")
+    git("commit", "-q", "-m", "served")
+    served = git("rev-parse", "HEAD")
+    return repo, served, git, env
+
+
+def _offline_runner(repo, *, fetch_ok=True):
+    """Runs git/tar for real, but treats the origin fetch as already satisfied (or failing)."""
+    def run(argv, env, timeout):
+        if "fetch" in argv:
+            if not fetch_ok:
+                return 128, "unable to access origin"
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/dev", "dev"], check=True)
+            return 0, ""
+        return stage._run(argv, {**os.environ}, timeout)
+    return run
+
+
+def test_pinned_state_uses_served_revision_probe_not_newer_checkout(tmp_path):
+    repo, served, git, _ = _git_repo(tmp_path, "[ \"$ACCEPTANCE_BACKEND_SHA\" = " + SHA_A + " ]\n")
+    probe_path = repo / "acceptance" / "probes" / "st"
+    probe_path.write_text("#!/bin/sh\n# acceptance-owner: OWN-ST\nexit 9\n")  # newer checkout probe would fail
+    git("commit", "-aq", "-m", "newer probe")
+    assert git("rev-parse", "HEAD") != served
+    runner = _offline_runner(repo)
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ),
+        fetch=_served(backend=served),
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path / "w", runner=runner))
+    assert outcome["probeRevision"] == served and outcome["probeSource"] == "served-revision"
+    # the served-revision probe compares against SHA_A, the served sha is different: genuine same-revision failure
+    assert outcome["status"] == "failed"
+    document = stage.build_state_verdict(outcome, state={}, run={})
+    assert document["probeRevision"] == served and document["servedPair"]["backendSha"] == served
+    assert [p["id"] for p in document["probes"]] == ["probe:st"]
+
+
+def test_pinned_state_passes_with_served_revision_probe_even_if_checkout_probe_is_newer(tmp_path):
+    repo, served, git, _ = _git_repo(tmp_path, "exit 0\n")
+    (repo / "acceptance" / "probes" / "st").write_text("#!/bin/sh\n# acceptance-owner: OWN-ST\nexit 9\n")
+    git("commit", "-aq", "-m", "newer")
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ),
+        fetch=_served(backend=served),
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path / "w",
+                                                            runner=_offline_runner(repo)))
+    assert outcome["status"] == "passed", outcome["detail"]
+
+
+def test_pinned_state_matching_checkout_uses_checkout_without_fetch(tmp_path):
+    repo, served, _, _ = _git_repo(tmp_path, "exit 0\n")
+
+    def no_fetch(argv, env, timeout):
+        assert "fetch" not in argv
+        return stage._run(argv, {**os.environ}, timeout)
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ),
+        fetch=_served(backend=served),
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path / "w", runner=no_fetch))
+    assert outcome["status"] == "passed" and outcome["probeSource"] == "checkout"
+
+
+def test_pinned_state_unavailable_source_is_pending_without_running_probes(tmp_path):
+    repo, served, git, _ = _git_repo(tmp_path, "exit 0\n")
+    (repo / "x").write_text("x")
+    git("add", "-A")
+    git("commit", "-q", "-m", "later")
+    for runner, why in ((_offline_runner(repo, fetch_ok=False), "fetch"),):
+        outcome = stage.run_state(
+            state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ),
+            fetch=_served(backend=served),
+            resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path / "w", runner=runner))
+        assert outcome["status"] == "pending" and outcome["reason"] == "probe_source_unavailable", why
+        assert outcome["results"] == []
+
+
+def test_pinned_state_rejects_revision_off_the_dev_line(tmp_path):
+    repo, served, git, _ = _git_repo(tmp_path, "exit 0\n")
+    git("checkout", "-q", "-b", "side")
+    (repo / "y").write_text("y")
+    git("add", "-A")
+    git("commit", "-q", "-m", "side")
+    side = git("rev-parse", "HEAD")
+    git("checkout", "-q", "dev")
+    (repo / "z").write_text("z")
+    git("add", "-A")
+    git("commit", "-q", "-m", "dev tip")
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ),
+        fetch=_served(backend=side),
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path / "w",
+                                                            runner=_offline_runner(repo)))
+    assert outcome["status"] == "pending" and outcome["reason"] == "probe_source_unavailable"
+
+
+def test_pinned_state_identity_change_stays_pending_with_probe_revision(tmp_path):
+    repo, served, _, _ = _git_repo(tmp_path, "exit 0\n")
+    calls = {"n": 0}
+
+    def drifting(url):
+        calls["n"] += 1
+        return _served(backend=served if calls["n"] <= 2 else "c" * 40)(url)
+    outcome = stage.run_state(
+        state_probes=[], fe_url="https://fe", bff_url="https://bff", base_env=dict(os.environ), fetch=drifting,
+        resolve_probes=lambda sha: stage.load_served_probes(sha, repo=repo, dest=tmp_path / "w",
+                                                            runner=_offline_runner(repo)))
+    assert outcome["status"] == "pending" and outcome["reason"] == "identity_changed"
+    assert outcome["probeRevision"] == served
