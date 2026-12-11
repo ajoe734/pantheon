@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import subprocess
 import threading
-import time
 import uuid
 from pathlib import Path
 
@@ -171,19 +170,18 @@ def test_second_start_on_a_current_schema_writes_nothing_and_takes_no_lock(old_d
             ).fetchall()
 
     rows_before = snapshot()
-    # A writer holds ACCESS EXCLUSIVE-incompatible locks open for the whole second start: a start that
-    # took any table lock (ALTER TABLE, CREATE INDEX, POLICY) would block here and hit the timeout.
+    # A writer keeps ROW EXCLUSIVE open for the whole second start: a start that took a conflicting
+    # table lock (ALTER TABLE, CREATE INDEX, POLICY) would hit lock_timeout and report not ready.
     writer = psycopg.connect(old_db, autocommit=False)
     writer.execute("SET row_security = off")
     writer.execute("LOCK TABLE search_retrieval_index IN ROW EXCLUSIVE MODE")
+    with psycopg.connect(old_db, autocommit=True) as conn:
+        conn.execute("ALTER DATABASE CURRENT_DATABASE SET lock_timeout = '5s'".replace("CURRENT_DATABASE", f'"{conn.info.dbname}"'))
     try:
-        started = time.monotonic()
         with caplog.at_level("INFO", logger="uvicorn.error"):
             client = TestClient(_app(_backend(old_db), tmp_path))
-        elapsed = time.monotonic() - started
         assert any("already current (no DDL)" in r.getMessage() for r in caplog.records)
         assert client.get("/readyz").status_code == 200
-        assert elapsed < 5
     finally:
         writer.rollback()
         writer.close()
