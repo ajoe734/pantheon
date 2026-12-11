@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import sys
+import textwrap
 import urllib.error
 from pathlib import Path
 
@@ -1502,3 +1505,63 @@ def test_workflow_installs_fe_node_playwright_browsers_on_node_22():
     step = wf[install:wf.index("- name: Require the dispatched revision")]
     assert ("(cd .fe-repo && npm ci --ignore-scripts --no-audit --no-fund && "
             "npx --no-install playwright install chromium chromium-headless-shell)") in step
+
+
+@pytest.mark.parametrize("key,table,user_column", [
+    ("mutations_per_user_per_day", "library_audit_events", "actor_user_id"),
+    ("payload_writes_per_user_per_day", "library_audit_events", "actor_user_id"),
+    ("idempotency_records_per_user_per_day", "trading_room_idempotency", "user_id"),
+    ("audit_records_per_user_per_day", "library_audit_events", "actor_user_id"),
+])
+def test_per_day_writer_budget_sql_aggregates_per_utc_calendar_day(key, table, user_column):
+    sql = _load("fixtures.json")["writer_budget_sql"][key]
+    assert sql.startswith("select coalesce(max(v),0) from (select count(*) from agora." + table + " where ")
+    assert "created_at >= now() - interval '24 hours'" in sql  # bounded window
+    assert sql.endswith(f"group by tenant_id, {user_column}, ((created_at at time zone 'UTC')::date)) t(v)")
+
+
+def test_per_day_writer_budget_sql_covers_every_per_day_ceiling():
+    per_day = {k for k in verifier.WRITER_CEILINGS if k.endswith("_per_user_per_day")}
+    assert len(per_day) == 4
+    sqls = _load("fixtures.json")["writer_budget_sql"]
+    assert all("(created_at at time zone 'UTC')::date" in sqls[k] for k in per_day)
+    assert verifier.WRITER_CEILINGS["payload_writes_per_user_per_day"] == 20
+
+
+def _proof_workflow():
+    return (Path(__file__).resolve().parent.parent / ".github/workflows/agora-viz-v23-hosted-proof.yml").read_text()
+
+
+def test_workflow_declares_optional_swap_operator_peer_input_defaulting_off():
+    wf = _proof_workflow()
+    inputs = wf[wf.index("workflow_dispatch:"):wf.index("\npermissions:")]
+    block = inputs[inputs.index("      swap_operator_peer:"):]
+    for line in ("required: false", "default: false", "type: boolean"):
+        assert line in block
+    proof_step = wf[wf.index("id: proof"):wf.index("Upload redacted")]
+    assert "SWAP_OPERATOR_PEER: ${{ inputs.swap_operator_peer }}" in proof_step
+    # The swap must take effect before the runner is launched.
+    assert proof_step.index('"${SWAP_OPERATOR_PEER}" == "true"') < proof_step.index("run_with_dev_environment_lease.sh")
+
+
+@pytest.mark.parametrize("flag,swapped", [("true", True), ("false", False), ("", False)])
+def test_workflow_swap_operator_peer_exchanges_only_operator_and_peer_credentials(flag, swapped):
+    wf = _proof_workflow()
+    proof_step = wf[wf.index("id: proof"):wf.index("Upload redacted")]
+    start = proof_step.index('          if [[ "${SWAP_OPERATOR_PEER}" == "true" ]]; then')
+    end = proof_step.index("\n          fi\n", start) + len("\n          fi\n")
+    names = [f"AGORA_HOSTED_{role}_CLIENT_{part}" for role in ("OPERATOR", "PEER", "VIEWER", "ADMIN")
+             for part in ("ID", "SECRET")]
+    env = {name: f"value-of-{name}" for name in names}
+    env.update(PATH=os.environ["PATH"], SWAP_OPERATOR_PEER=flag)
+    # Read the values from a child process: that is how the runner receives them.
+    script = textwrap.dedent(proof_step[start:end]) + "env -0\n"
+    out = subprocess.run(["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", script],
+                         env=env, capture_output=True, text=True, check=True).stdout
+    seen = dict(item.split("=", 1) for item in out.split("\0") if item)
+    exchange = {"OPERATOR": "PEER", "PEER": "OPERATOR"} if swapped else {}
+    for name in names:
+        role = name.split("_")[2]
+        assert seen[name] == env[name.replace(f"_{role}_", f"_{exchange.get(role, role)}_")], name
+    assert "operator_secret" not in seen and "operator_id" not in seen
+

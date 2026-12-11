@@ -21,6 +21,11 @@ on:
         required: true
         default: "tenant-dev-forbidden-proof"
         type: string
+      swap_operator_peer:
+        description: "Run the proof with operator B as operator and operator A as peer"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -241,12 +246,23 @@ jobs:
           PANTHEON_DEV_ENVIRONMENT_LEASE_VERIFY_INTERVAL_SECONDS: "30"
           PROOF_FIXTURES: docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/fixtures.json
           PROOF_STATIC_EVIDENCE: docs/deployment/evidence/AGORA-VIZ-R2-HOSTED-PROOF-RUNNER-20261209/static-evidence.json
+          SWAP_OPERATOR_PEER: ${{ inputs.swap_operator_peer }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
           controller="${GITHUB_WORKSPACE}/.lease-controller"
           artifacts="${RUNNER_TEMP}/agora-viz-v23-proof-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           mkdir -p "${artifacts}"
           echo "artifacts=${artifacts}" >> "${GITHUB_OUTPUT}"
+          # Daily Library write quotas are per user; swapping spends the other operator's quota.
+          if [[ "${SWAP_OPERATOR_PEER}" == "true" ]]; then
+            operator_id="${AGORA_HOSTED_OPERATOR_CLIENT_ID}"
+            operator_secret="${AGORA_HOSTED_OPERATOR_CLIENT_SECRET}"
+            export AGORA_HOSTED_OPERATOR_CLIENT_ID="${AGORA_HOSTED_PEER_CLIENT_ID}"
+            export AGORA_HOSTED_OPERATOR_CLIENT_SECRET="${AGORA_HOSTED_PEER_CLIENT_SECRET}"
+            export AGORA_HOSTED_PEER_CLIENT_ID="${operator_id}"
+            export AGORA_HOSTED_PEER_CLIENT_SECRET="${operator_secret}"
+            unset operator_id operator_secret
+          fi
           args=(
             --bff-base-url "${BFF_BASE_URL}"
             --fe-base-url "${FE_BASE_URL}"
