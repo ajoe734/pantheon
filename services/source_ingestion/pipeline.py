@@ -103,6 +103,34 @@ def stable_ref(prefix: str, value: str) -> str:
     return f"{prefix}-{slug}-{digest}" if slug else f"{prefix}-{digest}"
 
 
+# Collector sources whose items are individual posts of one board page. The collector gives every
+# post a native item id and a "#article-"/"#reel-" URL fragment, but URL normalization drops the
+# fragment, so the page URL is not an identity. Other social sources (PTT, Threads, YouTube) have
+# one URL per post and keep their URL key.
+SOCIAL_BOARD_POST_SOURCES: Mapping[str, str] = {
+    "collector-tw-cmoney-forum": "cmoney-",
+    "collector-tw-instagram-popular": "ig-reel-",
+}
+
+
+def social_board_post_key(collector_source: str, post_id: Any) -> str | None:
+    """Per-post source dedupe key for a collector cmoney/Instagram native post id, else None."""
+    prefix = SOCIAL_BOARD_POST_SOURCES.get(str(collector_source or ""))
+    post = str(post_id or "").strip()
+    if not prefix or not post.startswith(prefix) or len(post) == len(prefix) or re.search(r"\s", post):
+        return None
+    return f"collector-post:{collector_source}:{post}"
+
+
+def social_board_post_dedupe_key(record: SourceRecord) -> str | None:
+    """Per-post source dedupe key of a collector cmoney/Instagram post record, else None (URL key stays)."""
+    if record.source_type.value != "social":
+        return None
+    collector = record.metadata.get("collector")
+    collector_source = str(collector.get("source_id") or "") if isinstance(collector, Mapping) else ""
+    return social_board_post_key(collector_source, record.metadata.get("post_id"))
+
+
 def list_metadata(value: Any, default: list[str]) -> list[str]:
     if isinstance(value, list):
         normalized = [str(item).strip() for item in value if str(item).strip()]
@@ -524,11 +552,15 @@ def persist_source_evidence_refs(
     connector_license_scope = connector.license_scope if connector else None
     for record in source_records:
         candidate_source = normalize_source_record(record, connector_license_scope=connector_license_scope)
+        delivered = isinstance(getattr(result, "collector_delivery", None), CollectorDelivery)
         verified_market = (
-            isinstance(getattr(result, "collector_delivery", None), CollectorDelivery)
+            delivered
             and record.source_type.value == "market"
             and isinstance(record.metadata.get("collector"), Mapping)
         )
+        # A verified cmoney article or Instagram reel keeps its own source identity; the
+        # normalized page URL (fragment dropped) is only the board and would merge every post.
+        social_post_key = social_board_post_dedupe_key(record) if delivered else None
         if verified_market:
             # One exchange URL describes thousands of distinct verified market
             # items. URL-only dedupe retained the first prefix's run forever,
@@ -538,6 +570,10 @@ def persist_source_evidence_refs(
                       "collector-bundle" if record.metadata.get("collector_market_bundle") else "collector-market")
             candidate_source = replace(candidate_source, metadata={
                 **candidate_source.metadata, "source_dedupe_key": f"{prefix}:{record.source_id}",
+            })
+        elif social_post_key:
+            candidate_source = replace(candidate_source, metadata={
+                **candidate_source.metadata, "source_dedupe_key": social_post_key,
             })
         source_dedupe_key = str(candidate_source.metadata["source_dedupe_key"])
         # Verified collector market dedupe keys contain the complete native source id
@@ -550,8 +586,9 @@ def persist_source_evidence_refs(
             or candidate_source
         )
         source_owner_by_dedupe_key[source_dedupe_key] = source_owner
-        if verified_market:
-            normalized_source = candidate_source
+        if verified_market or social_post_key:
+            # The evidence key is derived from the overridden source key, never the page URL.
+            normalized_source = candidate_source if source_owner.source_id == candidate_source.source_id else source_owner
             normalized_item = normalize_evidence_item(
                 candidate_source, evidence_item_for_record(record, result.run),
                 source_owner_id=source_owner.source_id,
